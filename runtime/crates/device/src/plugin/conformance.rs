@@ -386,11 +386,26 @@ pub enum ConformanceCheck {
     /// word), `let_go_drafting` refuses a seat context naming no workspace, never fencing; with any undeclared the host
     /// refuses it as an undeclared capability.
     LetGoDraftingIsAdmitted,
+    /// **Check 69 (ABI 87): the speech words are admitted before any effect.** The host's admission refuses an
+    /// unwritten or self-contradicting model answer, an empty or oversized position list, an id past the vocabulary, a
+    /// patch index past the latents, a flow longer than `max_steps`, a non-finite `cfg`, a reference that is not whole
+    /// patches, a destination shorter than `patch_samples` and a slot named twice, and admits the well-formed calls; its
+    /// answer admission refuses a row that wrote other than a patch or stops twice over. With `model-artifact-load`,
+    /// `model-execution-state`, `seat-lifecycle` and `speech-patches` declared (in process and over the bridge, which
+    /// carries the group), the four words refuse a model and a seat context nobody holds, never fencing; with any
+    /// undeclared the host refuses them as an undeclared capability.
+    SpeechPatchesAdmitted,
+    /// **Check 70 (ABI 87): a speech row alone equals the row in a batch.** The judge
+    /// ([`speech_rows_alone_equal_batch`]) holds every row of calls of one, two and five rows to the call naming it
+    /// alone, sample bits and stop flag, over two patches; the suite asks its rules of answers it builds (a flipped bit
+    /// and a flipped stop flag refused, equal answers held), and the device crate's tests drive it on the conformance
+    /// fixture in both hosting modes.
+    SpeechRowAloneEqualsBatch,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 70] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -508,6 +523,9 @@ impl ConformanceCheck {
         Self::ShapeSuppressedTokensAreAdmitted,
         // Check 68, appended in its turn (ABI 86).
         Self::LetGoDraftingIsAdmitted,
+        // Checks 69 and 70, appended in their turn (ABI 87).
+        Self::SpeechPatchesAdmitted,
+        Self::SpeechRowAloneEqualsBatch,
     ];
 
     #[must_use]
@@ -597,6 +615,8 @@ impl ConformanceCheck {
             Self::VerifyCallRowsFollowDeclaration => "verify-call-rows-follow-declaration",
             Self::ShapeSuppressedTokensAreAdmitted => "shape-suppressed-tokens-are-admitted",
             Self::LetGoDraftingIsAdmitted => "let-go-drafting-is-admitted",
+            Self::SpeechPatchesAdmitted => "speech-patches-admitted",
+            Self::SpeechRowAloneEqualsBatch => "speech-row-alone-equals-batch",
         }
     }
 
@@ -980,6 +1000,19 @@ impl ConformanceCheck {
                  words out of its head's rows behind the product, and the Apple GPU holds a served text of a file that \
                  names them to llama.cpp's (ADR-0013 amendment of 2026-12-17 on suppressed words).",
             ),
+            Self::SpeechPatchesAdmitted => Some(
+                "that a backend refuses what it is handed by its own model's answer. The suite loads no speech model, so \
+                 the words are refused for their model and seat before the backend is reached. What IS checked: the host's \
+                 admission of every hostile call and answer, that the group follows the declaration, that the bridge \
+                 carries it, and that nothing fences. Each backend that declares the predicate holds its own refusals by \
+                 its tests (ADR-0013 amendment of 2026-12-17 on speech patches).",
+            ),
+            Self::SpeechRowAloneEqualsBatch => Some(
+                "that a backend's speech rows are their own alone and in a batch. The suite loads no speech model; what IS \
+                 checked here is the judge's rule. The device crate's tests drive the judge on the conformance fixture in \
+                 both hosting modes, and each backend that declares the predicate keeps a permanent solo-versus-batch \
+                 card test of its patches (ADR-0013 amendment of 2026-12-17 on speech patches).",
+            ),
             Self::LetGoDraftingIsAdmitted => Some(
                 "that a backend feeds its drafter nothing for a seat let go and breaks no chain for it. The suite loads \
                  no model, so the word is refused for its seat before the backend is reached. What IS checked: that it \
@@ -1281,7 +1314,7 @@ impl ConformanceReport {
 pub struct ConformanceWorld {
     pub physical_device: u64,
     pub security: SecurityEnvelope,
-    pub expected_predicates: u64,
+    pub expected_predicates: u128,
     /// The compliance scopes the fixture confirms, as the bitset that crosses.
     ///
     /// Checked beside the predicates because the field it lands in used to be a hard-coded zero:
@@ -1361,8 +1394,11 @@ impl ConformanceWorld {
             // Bit thirty-two, the first of ABI 30's `u64` mask, is batched prefill, declared beside
             // bits twelve and fourteen because group 31's presence is `WhenAllDeclared` over the
             // three: the fixture runs the chunks of several seats in one call.
+            // Bit sixty-four, the first of ABI 87's second word, is speech patches, declared beside bits twelve, fourteen
+            // and forty because group 51's presence is `WhenAllDeclared` over the four: the fixture streams a
+            // deterministic patch a step, a pure function of its seat's prompt, the patch index and the row's noise.
             expected_predicates:
-                0b1110_1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
+                0b1_1110_1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
             // Bit thirty-three is ABI 31's speech window, declared beside bits twelve and fourteen
             // because group 32's presence is `WhenAllDeclared` over the three: the fixture runs a
             // deterministic encoder and cross-attends to its product.
@@ -1932,7 +1968,7 @@ pub fn model_encode_check<A: BackendAdapter + TrustedModelTransport + ?Sized>(
     adapter: &mut A,
     executable: crate::plugin::repr::ExecutableHandle,
     seat: &SeatContextRepr,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome {
     let tokens = [1_u32, 2, 3];
     let ask = |adapter: &mut A, output, pair: bool| {
@@ -2053,7 +2089,7 @@ pub fn speculative_verify_check<A: BackendAdapter + TrustedModelTransport + ?Siz
     seat: &SeatContextRepr,
     drafter: Option<&SeatContextRepr>,
     width: usize,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome {
     let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
         | (1 << CapabilityPredicate::ModelExecutionState.bit())
@@ -2103,7 +2139,7 @@ pub fn async_step_check<A: BackendAdapter + TrustedModelTransport + ?Sized>(
     seat: &SeatContextRepr,
     other: &SeatContextRepr,
     width: usize,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome {
     let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
         | (1 << CapabilityPredicate::ModelExecutionState.bit())
@@ -2296,7 +2332,7 @@ pub fn tower_attachment_check<A: BackendAdapter + TrustedModelTransport + ?Sized
     text: &SeatContextRepr,
     tower: &SeatContextRepr,
     width: usize,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome {
     let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
         | (1 << CapabilityPredicate::ModelExecutionState.bit())
@@ -2904,7 +2940,7 @@ pub fn precision_plan_check<A, S>(
     adapter: &mut A,
     subject: &mut S,
     device: crate::plugin::repr::DeviceHandle,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome
 where
     A: BackendAdapter + TrustedModelTransport + ?Sized,
@@ -3229,7 +3265,7 @@ pub fn device_span_check<A, S>(
     other: crate::plugin::repr::DeviceHandle,
     layers: u32,
     unspanned_row: &[f32],
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome
 where
     A: BackendAdapter + TrustedModelTransport + ?Sized,
@@ -5292,7 +5328,7 @@ pub fn unit_tiers_follows_declaration(
 fn unit_tiers_check_held<A: BackendAdapter + TrustedModelTransport + ?Sized>(
     adapter: &mut A,
     device: crate::plugin::repr::DeviceHandle,
-    expected_predicates: u64,
+    expected_predicates: u128,
     security: SecurityEnvelope,
     source_operation: crate::plugin::repr::SourceOperationContext,
 ) -> CheckOutcome {
@@ -5476,7 +5512,7 @@ pub fn tensor_span_check<A, S>(
     other: crate::plugin::repr::DeviceHandle,
     model: TensorSpanModel<'_>,
     unspanned_row: &[f32],
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome
 where
     A: BackendAdapter + TrustedModelTransport + ?Sized,
@@ -5926,7 +5962,7 @@ pub fn placement_capabilities_follow_declaration(
 pub fn placement_capabilities_check<A: BackendAdapter + ?Sized>(
     adapter: &mut A,
     device: crate::plugin::repr::DeviceHandle,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> PluginResult<CheckOutcome> {
     let placement_declared =
         expected_predicates & (1 << CapabilityPredicate::PlacementCapabilities.bit()) != 0;
@@ -6098,7 +6134,7 @@ pub fn weight_streaming_follows_declaration(
 pub fn weight_streaming_check<B>(
     port: &ModelPort,
     device: &crate::plugin::session::DeviceFront,
-    expected_predicates: u64,
+    expected_predicates: u128,
     source: &CurrentSourceOperation<'_, B>,
 ) -> PluginResult<CheckOutcome> {
     let (_, device, security) = port.source_device(source, device)?;
@@ -6110,7 +6146,7 @@ pub fn weight_streaming_check<B>(
 fn weight_streaming_check_held<A: BackendAdapter + TrustedModelTransport + ?Sized, B>(
     adapter: &mut A,
     device: crate::plugin::repr::DeviceHandle,
-    expected_predicates: u64,
+    expected_predicates: u128,
     security: SecurityEnvelope,
     port: &ModelPort,
     source: &CurrentSourceOperation<'_, B>,
@@ -6422,7 +6458,7 @@ fn run_conformance_graph(
 fn tensor_graph_check<B>(
     adapter: &mut dyn WorkerTransport,
     device: crate::plugin::repr::DeviceHandle,
-    expected_predicates: u64,
+    expected_predicates: u128,
     security: SecurityEnvelope,
     source: &CurrentSourceOperation<'_, B>,
 ) -> (CheckOutcome, Option<&'static str>) {
@@ -7500,7 +7536,7 @@ pub fn onnx_graph_check(
 pub fn seat_lifecycle_check(
     adapter: &mut dyn WorkerTransport,
     workspace: &SeatContextRepr,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome {
     use crate::plugin::repr::SeatAcquireRepr;
     let violated = |refusal: PluginRefusal| CheckOutcome::Violated(refusal.code());
@@ -7637,7 +7673,7 @@ pub fn shared_graph_weights_check(
     adapter: &mut dyn WorkerTransport,
     device: crate::plugin::repr::DeviceHandle,
     context: &crate::plugin::repr::ModelLoadContextRepr,
-    expected_predicates: u64,
+    expected_predicates: u128,
 ) -> CheckOutcome {
     let violated = |refusal: PluginRefusal| CheckOutcome::Violated(refusal.code());
     let mask = (1 << CapabilityPredicate::TensorGraph.bit())
@@ -7879,6 +7915,342 @@ pub fn shape_layer_kinds_host_rules_hold() -> bool {
             .is_some_and(|layout| KvLayoutRepr::of(Some(&layout)) == layered.kv_layout)
 }
 
+/// **The speech model the suite's rules are asked against** (ABI 87): VoxCPM2's shape at a toy's size.
+#[must_use]
+pub fn conformance_speech_patches_info() -> crate::plugin::repr::SpeechPatchesInfoRepr {
+    crate::plugin::repr::SpeechPatchesInfoRepr {
+        struct_size: std::mem::size_of::<crate::plugin::repr::SpeechPatchesInfoRepr>(),
+        out_sample_rate: 48_000,
+        patch_samples: 24,
+        patch_frames: 2,
+        latent_width: 3,
+        reference_sample_rate: 16_000,
+        reference_patch_samples: 8,
+        max_patches: 12,
+        max_positions: 64,
+        max_steps: 4,
+        default_steps: 2,
+        default_cfg: 2.0,
+        default_min_patches: 2,
+        text_vocab: 128,
+        audio_start: 101,
+        audio_end: 102,
+        ref_start: 103,
+        ref_end: 104,
+        reserved: 0,
+        stream_state_bytes: 256,
+    }
+}
+
+/// **A well-formed speech prompt for a model** (ABI 87): two text ids and one audio position over one latent patch, a
+/// two-step flow, `cfg` 2, from one patch to the model's most.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConformanceSpeechPrompt(pub crate::plugin::repr::SpeechPrefill);
+
+impl ConformanceSpeechPrompt {
+    /// The prompt for `info`.
+    #[must_use]
+    pub fn of(info: &crate::plugin::repr::SpeechPatchesInfoRepr) -> Self {
+        use crate::plugin::repr::{
+            SPEECH_POSITION_AUDIO, SPEECH_POSITION_TEXT, SpeechFlowStepRepr, SpeechPositionRepr,
+        };
+        let text = |value| SpeechPositionRepr {
+            kind: SPEECH_POSITION_TEXT,
+            value,
+        };
+        let step = |t: f32, guided| SpeechFlowStepRepr {
+            t,
+            dt: 0.5,
+            guided,
+            reserved: 0,
+        };
+        Self(crate::plugin::repr::SpeechPrefill {
+            positions: vec![
+                text(1),
+                text(2),
+                SpeechPositionRepr {
+                    kind: SPEECH_POSITION_AUDIO,
+                    value: 0,
+                },
+            ],
+            latents: (0..info.patch_floats())
+                .map(|index| index as f32 * 0.25)
+                .collect(),
+            flow: vec![step(1.0, 0), step(0.5, 1)],
+            cfg: 2.0,
+            min_patches: 1,
+            max_patches: info.max_patches,
+        })
+    }
+
+    /// The borrowed spelling of the prompt.
+    #[must_use]
+    pub fn input(&self) -> crate::plugin::repr::SpeechPrefillInput<'_> {
+        self.0.input()
+    }
+}
+
+/// **The host's rules for the speech words, asked with hostile calls (check 69)**: every call and answer below is
+/// refused and every well-formed one admitted. Answers whether every one held.
+#[must_use]
+pub fn speech_patches_host_rules_hold() -> bool {
+    use crate::plugin::repr::{
+        SPEECH_POSITION_AUDIO, SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPositionRepr,
+        SpeechStepAnswerRepr, SpeechStepInput, admit_speech_prefill, admit_speech_rows,
+    };
+    let info = conformance_speech_patches_info();
+    let answers = [
+        SpeechPatchesInfoRepr::UNWRITTEN.admit().is_err(),
+        info.admit().is_ok(),
+        SpeechPatchesInfoRepr {
+            default_cfg: f32::NAN,
+            ..info
+        }
+        .admit()
+        .is_err(),
+        SpeechPatchesInfoRepr {
+            stream_state_bytes: u64::MAX,
+            ..info
+        }
+        .admit()
+        .is_err(),
+        SpeechPatchesInfoRepr {
+            default_steps: info.max_steps + 1,
+            ..info
+        }
+        .admit()
+        .is_err(),
+    ];
+    let well = ConformanceSpeechPrompt::of(&info).0;
+    let refused = |edit: &dyn Fn(&mut crate::plugin::repr::SpeechPrefill)| {
+        let mut prompt = well.clone();
+        edit(&mut prompt);
+        admit_speech_prefill(&info, &prompt.input()).is_err()
+    };
+    let text = |value| SpeechPositionRepr {
+        kind: SPEECH_POSITION_TEXT,
+        value,
+    };
+    let prompts = [
+        admit_speech_prefill(&info, &well.input()).is_ok(),
+        refused(&|prompt| prompt.positions.clear()),
+        refused(&|prompt| prompt.positions = vec![text(1); info.max_positions as usize + 1]),
+        refused(&|prompt| {
+            if let Some(first) = prompt.positions.first_mut() {
+                *first = text(info.text_vocab);
+            }
+        }),
+        refused(&|prompt| {
+            if let Some(third) = prompt.positions.get_mut(2) {
+                *third = SpeechPositionRepr {
+                    kind: SPEECH_POSITION_AUDIO,
+                    value: 1,
+                };
+            }
+        }),
+        refused(&|prompt| {
+            if let Some(first) = prompt.positions.first_mut() {
+                first.kind = 2;
+            }
+        }),
+        refused(&|prompt| {
+            if let Some(&step) = prompt.flow.first() {
+                prompt.flow = vec![step; info.max_steps as usize + 1];
+            }
+        }),
+        refused(&|prompt| prompt.flow.clear()),
+        refused(&|prompt| prompt.cfg = f32::NAN),
+        refused(&|prompt| prompt.cfg = f32::INFINITY),
+        refused(&|prompt| prompt.min_patches = prompt.max_patches + 1),
+        refused(&|prompt| prompt.max_patches = info.max_patches + 1),
+        refused(&|prompt| prompt.latents.pop().map_or((), |_| ())),
+    ];
+    let noise = vec![0.0_f32; info.patch_floats()];
+    let row = |slot| SpeechStepInput {
+        slot,
+        patch: 0,
+        noise: &noise,
+    };
+    let patch = info.patch_samples as usize;
+    let many: Vec<SpeechStepInput<'_>> = (0..33).map(row).collect();
+    let short_noise = [0.0_f32; 1];
+    let rows = [
+        admit_speech_rows(&info, &[row(0), row(1)], &[patch, patch]).is_ok(),
+        admit_speech_rows(&info, &[row(0), row(1)], &[patch, patch - 1]).is_err(),
+        admit_speech_rows(&info, &[row(0), row(0)], &[patch, patch]).is_err(),
+        admit_speech_rows(&info, &[], &[]).is_err(),
+        admit_speech_rows(&info, &many, &vec![patch; 33]).is_err(),
+        admit_speech_rows(&info, &[row(0)], &[patch, patch]).is_err(),
+        admit_speech_rows(
+            &info,
+            &[SpeechStepInput {
+                slot: 0,
+                patch: 0,
+                noise: &short_noise,
+            }],
+            &[patch],
+        )
+        .is_err(),
+    ];
+    let ok = crate::plugin::status::Status::OK.0;
+    let invalid = crate::plugin::status::Status::INVALID.0;
+    let answer = |samples, stop, status| SpeechStepAnswerRepr {
+        samples,
+        stop,
+        status,
+    };
+    let full = u64::from(info.patch_samples);
+    let replies = [
+        answer(full, 1, ok).admit(&info, patch).is_ok(),
+        answer(0, 0, invalid).admit(&info, patch).is_ok(),
+        SpeechStepAnswerRepr::UNWRITTEN.admit(&info, patch).is_err(),
+        answer(full - 1, 0, ok).admit(&info, patch).is_err(),
+        answer(full, 2, ok).admit(&info, patch).is_err(),
+        answer(full, 0, invalid).admit(&info, patch).is_err(),
+        answer(0, 1, invalid).admit(&info, patch).is_err(),
+    ];
+    let per_patch = info.reference_patch_samples as usize;
+    let floats = info.patch_floats();
+    let references = [
+        info.admit_reference(per_patch * 2, floats * 2) == Ok(2),
+        info.admit_reference(per_patch + 1, floats * 2).is_err(),
+        info.admit_reference(0, floats).is_err(),
+        info.admit_reference(per_patch * 2, floats * 2 - 1).is_err(),
+        info.admit_reference(per_patch * (info.max_patches as usize + 1), usize::MAX)
+            .is_err(),
+    ];
+    answers
+        .iter()
+        .chain(&prompts)
+        .chain(&rows)
+        .chain(&replies)
+        .chain(&references)
+        .all(|held| *held)
+}
+
+/// **One row's answer of a speech step**, as the judge compares it (ABI 87): the samples' bits and the stop flag.
+pub type SpeechRowAnswer = (Vec<u32>, u32);
+
+/// **Whether every row of `batched` is its row alone** (ABI 87, check 70): the same count of rows, each row's
+/// sample bits and stop flag equal to the call naming it alone.
+#[must_use]
+pub fn speech_rows_match(alone: &[SpeechRowAnswer], batched: &[SpeechRowAnswer]) -> bool {
+    alone.len() == batched.len() && alone.iter().zip(batched).all(|(one, many)| one == many)
+}
+
+/// **The judge's rule asked of answers it builds (check 70)**: equal rows held, a flipped sample bit, a flipped stop
+/// flag and a missing row refused.
+#[must_use]
+pub fn speech_rows_judge_holds() -> bool {
+    let row = |seed: u32, stop| {
+        (
+            (0..4).map(|index| seed * 7 + index).collect::<Vec<_>>(),
+            stop,
+        )
+    };
+    let alone = [row(1, 0), row(2, 1)];
+    let mut flipped = alone.clone();
+    if let Some(sample) = flipped.get_mut(1).and_then(|row| row.0.get_mut(2)) {
+        *sample ^= 1;
+    }
+    let mut stopped = alone.clone();
+    if let Some(row) = stopped.first_mut() {
+        row.1 = 1;
+    }
+    speech_rows_match(&alone, &alone.clone())
+        && !speech_rows_match(&alone, &flipped)
+        && !speech_rows_match(&alone, &stopped)
+        && !speech_rows_match(&alone, &alone[..1])
+}
+
+/// **Check 70 driven on a loaded speech model** (ABI 87): for calls of one, two and five rows, each of fresh seats
+/// prefilled with [`ConformanceSpeechPrompt`] and stepped two patches, every row's samples and stop flag equal the call
+/// naming that row alone. `workspace` names the model's workspace (its slot zero) and `executable` is bound to it; seats
+/// 0 to 4 are prefilled and released by the judge. Answers `Held`, `Unrefused` where a row differs, or the refusal a word
+/// answered.
+pub fn speech_rows_alone_equal_batch(
+    adapter: &mut dyn WorkerTransport,
+    executable: crate::plugin::repr::ExecutableHandle,
+    workspace: &SeatContextRepr,
+    info: &crate::plugin::repr::SpeechPatchesInfoRepr,
+) -> CheckOutcome {
+    const PATCHES: u32 = 2;
+    let prompt = ConformanceSpeechPrompt::of(info);
+    let noise_of = |slot: u32, patch: u32| -> Vec<f32> {
+        (0..info.patch_floats())
+            .map(|index| (slot * 31 + patch * 7 + index as u32) as f32 * 0.0625 - 1.0)
+            .collect()
+    };
+    // `slots` prefilled fresh and stepped together `PATCHES` times: each patch's answers, a row a slot.
+    let run = |adapter: &mut dyn WorkerTransport,
+               slots: &[u32]|
+     -> PluginResult<Vec<Vec<SpeechRowAnswer>>> {
+        let seat = |slot| SeatContextRepr { slot, ..*workspace };
+        for slot in slots {
+            adapter.prefill_speech(executable, &seat(*slot), &prompt.input())?;
+        }
+        let mut patches = Vec::new();
+        for patch in 0..PATCHES {
+            let noises: Vec<Vec<f32>> = slots.iter().map(|slot| noise_of(*slot, patch)).collect();
+            let rows: Vec<crate::plugin::repr::SpeechStepInput<'_>> = slots
+                .iter()
+                .zip(&noises)
+                .map(|(slot, noise)| crate::plugin::repr::SpeechStepInput {
+                    slot: *slot,
+                    patch,
+                    noise,
+                })
+                .collect();
+            let mut store = vec![vec![0.0_f32; info.patch_samples as usize]; slots.len()];
+            let mut destinations: Vec<&mut [f32]> =
+                store.iter_mut().map(Vec::as_mut_slice).collect();
+            let answers =
+                adapter.step_speech_rows(executable, &seat(0), &rows, &mut destinations)?;
+            let mut answered = Vec::new();
+            for (answer, samples) in answers.iter().zip(&store) {
+                if answer.status != crate::plugin::status::Status::OK.0 {
+                    return Err(PluginRefusal::MalformedBuffer {
+                        function: crate::plugin::groups::GroupFunction::StepSpeechRows,
+                    });
+                }
+                answered.push((
+                    samples.iter().map(|value| value.to_bits()).collect(),
+                    answer.stop,
+                ));
+            }
+            patches.push(answered);
+        }
+        for slot in slots {
+            adapter.release_seat(&seat(*slot))?;
+        }
+        Ok(patches)
+    };
+    let mut alone: Vec<Vec<SpeechRowAnswer>> = Vec::new();
+    for slot in 0..5 {
+        match run(adapter, &[slot]) {
+            Ok(patches) => alone.push(patches.into_iter().flatten().collect()),
+            Err(refusal) => return CheckOutcome::Violated(refusal.code()),
+        }
+    }
+    for count in [1_u32, 2, 5] {
+        let slots: Vec<u32> = (0..count).collect();
+        let patches = match run(adapter, &slots) {
+            Ok(patches) => patches,
+            Err(refusal) => return CheckOutcome::Violated(refusal.code()),
+        };
+        for (patch, answered) in patches.iter().enumerate() {
+            let expected: Option<Vec<SpeechRowAnswer>> = slots
+                .iter()
+                .map(|slot| alone.get(*slot as usize)?.get(patch).cloned())
+                .collect();
+            if !expected.is_some_and(|expected| speech_rows_match(&expected, answered)) {
+                return CheckOutcome::Unrefused;
+            }
+        }
+    }
+    CheckOutcome::Held
+}
+
 /// **The host's rules for a shape's suppressed words, asked with hostile blocks (check 67, ABI 85)**: every block the
 /// list holds must be refused by the shape's admission, the well-formed list admitted and read back. Answers whether every
 /// one held.
@@ -8030,7 +8402,7 @@ fn run_held<B>(
         ConformanceCheck::CapabilitiesMatchDeclaration,
         match capabilities {
             Ok(blob)
-                if blob.predicates == expected_predicates
+                if blob.predicate_bits() == expected_predicates
                     && blob.compliance_scopes == world.expected_scopes
                     && blob.reserved == 0 =>
             {
@@ -10129,6 +10501,91 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::LetGoDraftingIsAdmitted,
         outcome: let_go_outcome,
+        not_applicable: None,
+    });
+    // **Check 69 (ABI 87)**: the host's admission of the four words, then each word on a model and a seat nobody holds.
+    let speech_outcome = {
+        let context = crate::plugin::repr::ModelLoadContextRepr {
+            struct_size: std::mem::size_of::<crate::plugin::repr::ModelLoadContextRepr>() as u64,
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            source_operation: *source.context(),
+        };
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let info = conformance_speech_patches_info();
+        let prompt = ConformanceSpeechPrompt::of(&info);
+        let noise = vec![0.0_f32; info.patch_floats()];
+        let mut latents = vec![0.0_f32; info.patch_floats()];
+        let reference = vec![0.0_f32; info.reference_patch_samples as usize];
+        let mut samples = vec![0.0_f32; info.patch_samples as usize];
+        let rows = [crate::plugin::repr::SpeechStepInput {
+            slot: 0,
+            patch: 0,
+            noise: &noise,
+        }];
+        let answers = [
+            adapter
+                .get_speech_patches(ModelHandle::NULL, &context)
+                .map(|info| u64::from(info.patch_samples)),
+            adapter.encode_reference(ModelHandle::NULL, &context, &reference, &mut latents),
+            adapter
+                .prefill_speech(
+                    crate::plugin::repr::ExecutableHandle::NULL,
+                    &seat,
+                    &prompt.input(),
+                )
+                .map(|()| 0),
+            adapter
+                .step_speech_rows(
+                    crate::plugin::repr::ExecutableHandle::NULL,
+                    &seat,
+                    &rows,
+                    &mut [samples.as_mut_slice()],
+                )
+                .map(|answers| answers.len() as u64),
+        ];
+        let mask = CapabilityPredicate::ModelArtifactLoad.mask()
+            | CapabilityPredicate::ModelExecutionState.mask()
+            | CapabilityPredicate::SeatLifecycle.mask()
+            | CapabilityPredicate::SpeechPatches.mask();
+        let declared = expected_predicates & mask == mask;
+        let fenced = adapter.terminally_fenced();
+        let follows = answers
+            .iter()
+            .map(|answer| match answer {
+                // every word here names what nobody holds: answering one is never admissible
+                Ok(_) => CheckOutcome::Unrefused,
+                Err(_) => serving_support_follows_declaration(declared, answer, fenced),
+            })
+            .find(|outcome| *outcome != CheckOutcome::Held)
+            .unwrap_or(CheckOutcome::Held);
+        if speech_patches_host_rules_hold() {
+            follows
+        } else {
+            CheckOutcome::Unrefused
+        }
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::SpeechPatchesAdmitted,
+        outcome: speech_outcome,
+        not_applicable: None,
+    });
+    // **Check 70 (ABI 87)**: the judge's rule, asked of answers it builds.
+    results.push(CheckResult {
+        check: ConformanceCheck::SpeechRowAloneEqualsBatch,
+        outcome: if speech_rows_judge_holds() {
+            CheckOutcome::Held
+        } else {
+            CheckOutcome::Unrefused
+        },
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

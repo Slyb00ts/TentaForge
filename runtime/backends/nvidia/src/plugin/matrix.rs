@@ -393,9 +393,7 @@ pub(crate) fn on_a_card() -> BackendConformanceMatrix {
             GroupFunction::GetCapabilities,
             CapabilityBlobRepr {
                 struct_size: 0,
-                predicates: 0,
-                compliance_scopes: 0,
-                reserved: 0,
+                ..CapabilityBlobRepr::new(0, 0)
             },
             |out| get(device, out),
         );
@@ -405,7 +403,7 @@ pub(crate) fn on_a_card() -> BackendConformanceMatrix {
             "capabilities_are_exact",
             reason::TABLES,
             held_if(answer.is_ok_and(|blob| {
-                blob.predicates == capability::declared_predicates().bits()
+                blob.predicate_bits() == capability::declared_predicates().bits()
                     && blob.compliance_scopes == capability::nvidia_scopes().flags().bits()
             })),
         );

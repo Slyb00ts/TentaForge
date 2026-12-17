@@ -37,7 +37,7 @@ pub const CAPABILITY_PREDICATES: [CapabilityPredicate; CapabilityPredicate::ALL.
 /// questions the ABI has a flag for, and carrying the whole declaration into the check would let
 /// the check ask one the ABI cannot carry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PredicateSet(u64);
+pub struct PredicateSet(u128);
 
 impl PredicateSet {
     #[must_use]
@@ -47,35 +47,53 @@ impl PredicateSet {
 
     #[must_use]
     pub const fn with(mut self, predicate: CapabilityPredicate) -> Self {
-        self.0 |= 1_u64 << predicate.bit();
+        self.0 |= predicate.mask();
         self
     }
 
     #[must_use]
     pub const fn holds(self, predicate: CapabilityPredicate) -> bool {
-        self.0 & (1_u64 << predicate.bit()) != 0
+        self.0 & predicate.mask() != 0
     }
 
+    /// Every bit, both blob words as one number (ABI 87: 128 bits).
     #[must_use]
-    pub const fn bits(self) -> u64 {
+    pub const fn bits(self) -> u128 {
         self.0
+    }
+
+    /// Bits 0 to 63, `CapabilityBlobRepr::predicates`.
+    #[must_use]
+    pub const fn low(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// Bits 64 to 127, `CapabilityBlobRepr::predicates_high` (ABI 87).
+    #[must_use]
+    pub const fn high(self) -> u64 {
+        (self.0 >> 64) as u64
     }
 
     /// Reads a set back off the wire, refusing a bit this build has no predicate for.
     ///
     /// An unknown bit is not ignored: it is a declaration this build cannot evaluate, and a
     /// registry that dropped it would admit a plugin on the strength of a capability it does not
-    /// understand.
-    pub fn from_bits(bits: u64) -> PluginResult<Self> {
+    /// understand. Either word's unknown bits are refused alike (ABI 87).
+    pub fn from_bits(bits: u128) -> PluginResult<Self> {
         let known = CAPABILITY_PREDICATES
             .iter()
-            .fold(0_u64, |mask, predicate| mask | (1_u64 << predicate.bit()));
+            .fold(0_u128, |mask, predicate| mask | predicate.mask());
         if bits & !known != 0 {
             return Err(PluginRefusal::UnknownVariant {
                 subject: crate::plugin::error::VariantSubject::CapabilityPredicate,
             });
         }
         Ok(Self(bits))
+    }
+
+    /// Reads a blob's two words back as a set, refusing an unknown bit in either (ABI 87).
+    pub fn of_blob(blob: &CapabilityBlobRepr) -> PluginResult<Self> {
+        Self::from_bits(blob.predicate_bits())
     }
 }
 
@@ -223,6 +241,13 @@ fn declares(
             capabilities.region_lending && capabilities.prefix_transfer_async
         }
         // A step's side rows are the step's input: declared only beside the step word (ABI 78).
+        // A speech model's seats are group 15's, handed out by the seat lifecycle words (ABI 87).
+        CapabilityPredicate::SpeechPatches => {
+            capabilities.speech_patches
+                && capabilities.model_artifact_load
+                && capabilities.model_execution_state
+                && capabilities.seat_lifecycle
+        }
         CapabilityPredicate::StepSideRows => {
             capabilities.step_side_rows && capabilities.model_step_rows
         }
@@ -377,7 +402,8 @@ impl<'plugin> PluginDeclaration<'plugin> {
     pub fn blob(&self) -> CapabilityBlobRepr {
         CapabilityBlobRepr {
             struct_size: std::mem::size_of::<CapabilityBlobRepr>(),
-            predicates: self.predicates.bits(),
+            predicates: self.predicates.low(),
+            predicates_high: self.predicates.high(),
             compliance_scopes: self.scopes.bits(),
             reserved: 0,
         }

@@ -336,6 +336,17 @@ pub enum Opcode {
     VerifyCallRows = 138,
     // ABI 86's seat let go: a seat context; its reply nothing.
     LetGoDrafting = 139,
+    // ABI 87's speech patches (group 51): a model and its load context; its reply a `SpeechPatchesInfoRepr`.
+    GetSpeechPatches = 140,
+    // A model, its load context, the reference's samples and the latents' capacity; its reply the patch count and the
+    // latents written.
+    EncodeReference = 141,
+    // An executable, a seat context and the prompt (positions, latents, flow, cfg, least and most patches); its reply
+    // nothing.
+    PrefillSpeech = 142,
+    // An executable, a workspace context and the rows (slot, patch, noise, destination capacity); its reply every row's
+    // answer and, in row order, the samples the row wrote.
+    StepSpeechRows = 143,
 }
 
 /// Maximum encoded payload, excluding the four-byte frame prefix.
@@ -779,7 +790,7 @@ pub(crate) fn checked_frame_length(current: usize, additional: usize) -> PluginR
 }
 
 impl Opcode {
-    const ALL: [Opcode; 139] = [
+    const ALL: [Opcode; 143] = [
         Opcode::Create,
         Opcode::Destroy,
         Opcode::OpenDevice,
@@ -919,6 +930,10 @@ impl Opcode {
         Opcode::StageSideRows,
         Opcode::VerifyCallRows,
         Opcode::LetGoDrafting,
+        Opcode::GetSpeechPatches,
+        Opcode::EncodeReference,
+        Opcode::PrefillSpeech,
+        Opcode::StepSpeechRows,
     ];
 
     fn from_raw(raw: u32) -> PluginResult<Self> {
@@ -1082,6 +1097,10 @@ impl Opcode {
             Self::StageSideRows => Some(GroupFunction::StageSideRows),
             Self::VerifyCallRows => Some(GroupFunction::VerifyCallRows),
             Self::LetGoDrafting => Some(GroupFunction::LetGoDrafting),
+            Self::GetSpeechPatches => Some(GroupFunction::GetSpeechPatches),
+            Self::EncodeReference => Some(GroupFunction::EncodeReference),
+            Self::PrefillSpeech => Some(GroupFunction::PrefillSpeech),
+            Self::StepSpeechRows => Some(GroupFunction::StepSpeechRows),
         }
     }
 }
@@ -1764,6 +1783,7 @@ wire_struct!(BlockRangeRepr {
 wire_struct!(CapabilityBlobRepr {
     struct_size: usize,
     predicates: u64,
+    predicates_high: u64,
     compliance_scopes: u32,
     reserved: u32,
 });
@@ -2912,6 +2932,45 @@ wire_struct!(crate::plugin::repr::SeatAcquireRepr {
     seat: u32,
     exhausted: u32,
 });
+// ABI 87's speech model description, every word as it is laid out; the client admits it.
+wire_struct!(crate::plugin::repr::SpeechPatchesInfoRepr {
+    struct_size: usize,
+    out_sample_rate: u32,
+    patch_samples: u32,
+    patch_frames: u32,
+    latent_width: u32,
+    reference_sample_rate: u32,
+    reference_patch_samples: u32,
+    max_patches: u32,
+    max_positions: u32,
+    max_steps: u32,
+    default_steps: u32,
+    default_cfg: f32,
+    default_min_patches: u32,
+    text_vocab: u32,
+    audio_start: u32,
+    audio_end: u32,
+    ref_start: u32,
+    ref_end: u32,
+    reserved: u32,
+    stream_state_bytes: u64,
+});
+// ABI 87's prompt position, flow step and row answer, every word as it is laid out; each side admits them.
+wire_struct!(crate::plugin::repr::SpeechPositionRepr {
+    kind: u32,
+    value: u32,
+});
+wire_struct!(crate::plugin::repr::SpeechFlowStepRepr {
+    t: f32,
+    dt: f32,
+    guided: u32,
+    reserved: u32,
+});
+wire_struct!(crate::plugin::repr::SpeechStepAnswerRepr {
+    samples: u64,
+    stop: u32,
+    status: u32,
+});
 // ABI 43's row answer, every word as it is laid out; the client admits it.
 wire_struct!(crate::plugin::repr::SynthesisAnswerRepr {
     written: u64,
@@ -3841,6 +3900,146 @@ impl Wire for SynthesisRowsMessage {
             return Err(PluginRefusal::MalformedBuffer {
                 function: GroupFunction::SynthesizeRows,
             });
+        }
+        let mut values = Vec::new();
+        try_reserve_exact(&mut values, rows).map_err(|_| PluginRefusal::BridgeProtocol {
+            defect: BridgeDefect::LengthPastFrame,
+        })?;
+        for _ in 0..rows {
+            values.push(decoder.slice_f32()?);
+        }
+        Ok(Self { answers, values })
+    }
+}
+
+/// Bytes one [`crate::plugin::repr::SpeechPositionRepr`] takes on the wire.
+const SPEECH_POSITION_BYTES: usize = 8;
+/// Bytes one [`crate::plugin::repr::SpeechFlowStepRepr`] takes on the wire.
+const SPEECH_FLOW_STEP_BYTES: usize = 16;
+/// The least bytes one speech row takes on the wire: its slot, patch, noise length prefix and capacity.
+const SPEECH_ROW_LEAST_BYTES: usize = 4 + 4 + 8 + 8;
+
+/// **The bytes a request frame of these parts takes**, or `None` past the frame (ABI 87): the client asks it before it
+/// encodes anything, so a call whose frame could not fit is the word's own refusal and never a frame the worker is sent.
+fn speech_frame_fits(parts: &[usize]) -> bool {
+    parts
+        .iter()
+        .try_fold(4_usize, |sum, part| sum.checked_add(*part))
+        .is_some_and(|frame| frame <= MAX_FRAME_PAYLOAD)
+}
+
+/// The prompt of one [`Opcode::PrefillSpeech`] request (ABI 87), owned. Counts past the model-independent bounds, or
+/// past what the frame could hold, are refused before anything is allocated for them.
+fn decode_speech_prefill(
+    decoder: &mut Decoder<'_>,
+) -> PluginResult<crate::plugin::repr::SpeechPrefill> {
+    let function = GroupFunction::PrefillSpeech;
+    let count = decoder.usize()?;
+    ensure_count_fits(decoder, count, SPEECH_POSITION_BYTES)?;
+    if count > crate::plugin::repr::SPEECH_MAX_POSITIONS as usize {
+        return Err(PluginRefusal::MalformedBuffer { function });
+    }
+    let mut positions = Vec::new();
+    try_reserve_exact(&mut positions, count).map_err(|_| PluginRefusal::BridgeProtocol {
+        defect: BridgeDefect::LengthPastFrame,
+    })?;
+    for _ in 0..count {
+        positions.push(crate::plugin::repr::SpeechPositionRepr::decode(decoder)?);
+    }
+    let latents = decoder.slice_f32()?;
+    let steps = decoder.usize()?;
+    ensure_count_fits(decoder, steps, SPEECH_FLOW_STEP_BYTES)?;
+    if steps > crate::plugin::repr::SPEECH_MAX_FLOW_STEPS as usize {
+        return Err(PluginRefusal::MalformedBuffer { function });
+    }
+    let mut flow = Vec::new();
+    try_reserve_exact(&mut flow, steps).map_err(|_| PluginRefusal::BridgeProtocol {
+        defect: BridgeDefect::LengthPastFrame,
+    })?;
+    for _ in 0..steps {
+        flow.push(crate::plugin::repr::SpeechFlowStepRepr::decode(decoder)?);
+    }
+    let cfg = f32::from_bits(decoder.u32()?);
+    let min_patches = decoder.u32()?;
+    let max_patches = decoder.u32()?;
+    Ok(crate::plugin::repr::SpeechPrefill {
+        positions,
+        latents,
+        flow,
+        cfg,
+        min_patches,
+        max_patches,
+    })
+}
+
+/// The rows of one [`Opcode::StepSpeechRows`] request (ABI 87), owned, each with the capacity of the destination it
+/// asks for. A claim of no row, of more than [`crate::plugin::repr::SPEECH_STEP_MAX_ROWS`], or of more than the frame
+/// could hold, is refused before anything is allocated for it.
+fn decode_speech_rows(
+    decoder: &mut Decoder<'_>,
+) -> PluginResult<Vec<(crate::plugin::repr::SpeechStepRow, usize)>> {
+    let count = decoder.usize()?;
+    ensure_count_fits(decoder, count, SPEECH_ROW_LEAST_BYTES)?;
+    if count == 0 || count > crate::plugin::repr::SPEECH_STEP_MAX_ROWS {
+        return Err(PluginRefusal::MalformedBuffer {
+            function: GroupFunction::StepSpeechRows,
+        });
+    }
+    let mut rows = Vec::new();
+    try_reserve_exact(&mut rows, count).map_err(|_| PluginRefusal::BridgeProtocol {
+        defect: BridgeDefect::LengthPastFrame,
+    })?;
+    for _ in 0..count {
+        let slot = decoder.u32()?;
+        let patch = decoder.u32()?;
+        let noise = decoder.slice_f32()?;
+        let capacity = decoder.usize()?;
+        rows.push((
+            crate::plugin::repr::SpeechStepRow { slot, patch, noise },
+            capacity,
+        ));
+    }
+    Ok(rows)
+}
+
+/// The reply of one [`Opcode::StepSpeechRows`] (ABI 87): every row's answer and, in row order, the samples the row
+/// wrote. Bounded as [`SynthesisRowsMessage`] is, by [`synthesis_rows_reply_fits`]: a row's answer is 16 bytes too.
+#[derive(Debug)]
+pub struct SpeechRowsMessage {
+    pub answers: Vec<crate::plugin::repr::SpeechStepAnswerRepr>,
+    pub values: Vec<Vec<f32>>,
+}
+
+impl Wire for SpeechRowsMessage {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.usize(self.answers.len());
+        for answer in &self.answers {
+            answer.encode(encoder);
+        }
+        encoder.usize(self.values.len());
+        for row in &self.values {
+            encoder.slice_f32(row);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> PluginResult<Self> {
+        let function = GroupFunction::StepSpeechRows;
+        let count = decoder.usize()?;
+        ensure_count_fits(decoder, count, 16)?;
+        if count > crate::plugin::repr::SPEECH_STEP_MAX_ROWS {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        let mut answers = Vec::new();
+        try_reserve_exact(&mut answers, count).map_err(|_| PluginRefusal::BridgeProtocol {
+            defect: BridgeDefect::LengthPastFrame,
+        })?;
+        for _ in 0..count {
+            answers.push(crate::plugin::repr::SpeechStepAnswerRepr::decode(decoder)?);
+        }
+        let rows = decoder.usize()?;
+        ensure_count_fits(decoder, rows, std::mem::size_of::<usize>())?;
+        if rows != count {
+            return Err(PluginRefusal::MalformedBuffer { function });
         }
         let mut values = Vec::new();
         try_reserve_exact(&mut values, rows).map_err(|_| PluginRefusal::BridgeProtocol {
@@ -5300,6 +5499,10 @@ fn function_bearing_refusal(opcode: Opcode) -> bool {
             | Opcode::StageSideRows
             | Opcode::VerifyCallRows
             | Opcode::LetGoDrafting
+            | Opcode::GetSpeechPatches
+            | Opcode::EncodeReference
+            | Opcode::PrefillSpeech
+            | Opcode::StepSpeechRows
     )
 }
 
@@ -5746,6 +5949,10 @@ pub struct BridgeClient<S: Read + Write> {
     load_workspaces: std::collections::HashMap<(u64, u64), WorkspaceHandle>,
     sealed_loads: std::collections::HashMap<(u64, u64), ModelHandle>,
     released_models: std::collections::HashSet<(u64, u64)>,
+    /// **What each speech model is** (ABI 87), as its `get_speech_patches` answered through this client: the model's
+    /// seat words are held to it before they are encoded; a model never asked here crosses and is held by the worker.
+    speech_patches:
+        std::collections::HashMap<(u64, u64), crate::plugin::repr::SpeechPatchesInfoRepr>,
     models: std::collections::HashMap<(u64, u64), ModelOwner>,
     workspaces: std::collections::HashMap<(u64, u64), WorkspaceOwner>,
     closing_devices: std::collections::HashSet<(u64, u64)>,
@@ -5810,8 +6017,8 @@ struct DeviceContext {
     physical_device: u64,
     security: SecurityEnvelope,
     /// The predicates the device's `get_capabilities` last answered through this client (masked as the bridge
-    /// masks them), none before it was asked: what a sampled word's records are held to (ABI 71).
-    predicates: u64,
+    /// masks them), none before it was asked: what a sampled word's records are held to (ABI 71). Both blob words (ABI 87).
+    predicates: u128,
 }
 const MAX_HOST_DEVICE_RECORDS: usize = 64;
 /// The most records of each kind the client holds, live or released and not yet reclaimed (see the in-process adapter's constant).
@@ -5910,6 +6117,7 @@ impl<S: Read + Write> BridgeClient<S> {
             load_workspaces: std::collections::HashMap::new(),
             sealed_loads: std::collections::HashMap::new(),
             released_models: std::collections::HashSet::new(),
+            speech_patches: std::collections::HashMap::new(),
             models: std::collections::HashMap::new(),
             workspaces: std::collections::HashMap::new(),
             closing_devices: std::collections::HashSet::new(),
@@ -5945,6 +6153,7 @@ impl<S: Read + Write> BridgeClient<S> {
             load_workspaces: std::collections::HashMap::new(),
             sealed_loads: std::collections::HashMap::new(),
             released_models: std::collections::HashSet::new(),
+            speech_patches: std::collections::HashMap::new(),
             models: std::collections::HashMap::new(),
             workspaces: std::collections::HashMap::new(),
             closing_devices: std::collections::HashSet::new(),
@@ -6435,6 +6644,7 @@ impl<S: Read + Write> BridgeClient<S> {
             self.remember_reclaimed((KIND_MODEL, model.0, model.1), remembered(false));
             self.models.remove(&model);
             self.released_models.remove(&model);
+            self.speech_patches.remove(&model);
             self.graph_models.remove(&model);
         }
         self.model_loads.remove(&load);
@@ -7278,6 +7488,8 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
             .retain(|_, model| self.models.contains_key(&(model.0.raw, model.0.generation)));
         self.released_models
             .retain(|model| self.models.contains_key(model));
+        self.speech_patches
+            .retain(|model, _| self.models.contains_key(model));
         // A graph's load-kind records go with the device's other records (TF-P02-080 S3): kept
         // until the device closes, then dropped, so a device reopened takes new graph loads.
         self.graph_workspaces
@@ -7435,30 +7647,25 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         let mut encoder = Encoder::with_opcode(Opcode::Capabilities);
         device.encode(&mut encoder);
         let mut blob: CapabilityBlobRepr = self.call(Opcode::Capabilities, encoder)?;
-        // a worker-hosted plugin declares the asynchronous transfers absent: a region is the host's own memory (ABI 54)
-        blob.predicates &=
-            !(1_u64 << crate::plugin::groups::CapabilityPredicate::PrefixTransferAsync.bit());
+        use crate::plugin::groups::CapabilityPredicate;
+        // a worker-hosted plugin declares the asynchronous transfers absent: a region is the host's own memory (ABI 54);
         // and graph calls in flight: a call's outputs stay on the worker's device until a collect the bridge has no word
-        // for (ABI 67)
-        blob.predicates &=
-            !(1_u64 << crate::plugin::groups::CapabilityPredicate::TensorGraphAsync.bit());
-        // and chained sampled picks: the bridge carries the chained greedy words only (ABI 70)
-        blob.predicates &=
-            !(1_u64 << crate::plugin::groups::CapabilityPredicate::ChainedSampled.bit());
-        // and side rows behind a chained call: the bridge carries no step that waits on the host (ABI 79)
-        blob.predicates &=
-            !(1_u64 << crate::plugin::groups::CapabilityPredicate::SideRowsBehind.bit());
-        // and prompt chunk runs: a run's count crosses on a refusal, which a reply frame does not carry (ABI 72)
-        blob.predicates &=
-            !(1_u64 << crate::plugin::groups::CapabilityPredicate::PromptChunkRun.bit());
-        // and lent regions: a lent region is a group 44 region, absent over the bridge (ABI 76)
-        blob.predicates &=
-            !(1_u64 << crate::plugin::groups::CapabilityPredicate::RegionLending.bit());
+        // for (ABI 67); and chained sampled picks: the bridge carries the chained greedy words only (ABI 70); and side
+        // rows behind a chained call: the bridge carries no step that waits on the host (ABI 79); and prompt chunk runs: a
+        // run's count crosses on a refusal, which a reply frame does not carry (ABI 72); and lent regions: a lent region is
+        // a group 44 region, absent over the bridge (ABI 76). Both words are masked (ABI 87).
+        let absent = CapabilityPredicate::PrefixTransferAsync.mask()
+            | CapabilityPredicate::TensorGraphAsync.mask()
+            | CapabilityPredicate::ChainedSampled.mask()
+            | CapabilityPredicate::SideRowsBehind.mask()
+            | CapabilityPredicate::PromptChunkRun.mask()
+            | CapabilityPredicate::RegionLending.mask();
+        blob.set_predicate_bits(blob.predicate_bits() & !absent);
         if let Some(context) = self
             .device_contexts
             .get_mut(&(device.0.raw, device.0.generation))
         {
-            context.predicates = blob.predicates;
+            context.predicates = blob.predicate_bits();
         }
         Ok(blob)
     }
@@ -11020,6 +11227,193 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         Ok(())
     }
 
+    fn get_speech_patches(
+        &mut self,
+        model: ModelHandle,
+        context: &ModelLoadContextRepr,
+    ) -> PluginResult<crate::plugin::repr::SpeechPatchesInfoRepr> {
+        let function = GroupFunction::GetSpeechPatches;
+        // the worker admits the model's owner, as `let_go_drafting`'s: a model nobody holds crosses and is refused
+        // there, so the group is held to its declaration over the bridge too
+        self.admit_local(function)?;
+        context.admit(function)?;
+        let mut encoder = Encoder::with_opcode(Opcode::GetSpeechPatches);
+        model.encode(&mut encoder);
+        context.encode(&mut encoder);
+        let answer: crate::plugin::repr::SpeechPatchesInfoRepr =
+            self.call(Opcode::GetSpeechPatches, encoder)?;
+        // Held to the one rule the in-process adapter holds it to.
+        answer.admit().map_err(|error| self.lost(error))?;
+        self.speech_patches
+            .insert((model.0.raw, model.0.generation), answer);
+        Ok(answer)
+    }
+
+    fn encode_reference(
+        &mut self,
+        model: ModelHandle,
+        context: &ModelLoadContextRepr,
+        samples: &[f32],
+        latents: &mut [f32],
+    ) -> PluginResult<u64> {
+        let function = GroupFunction::EncodeReference;
+        self.admit_local(function)?;
+        context.admit(function)?;
+        // the model's answer, asked of the worker, which admits the owner first
+        let info = self.get_speech_patches(model, context)?;
+        let patches = info.admit_reference(samples.len(), latents.len())?;
+        // **Both frames are bounded before the request is sent** (ADR-0012).
+        let mut head = Encoder::new();
+        model.encode(&mut head);
+        context.encode(&mut head);
+        if !speech_frame_fits(&[head.bytes.len(), 8, samples.len().saturating_mul(4), 8])
+            || !verify_rows_reply_fits(1, latents.len())
+        {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        let mut encoder = Encoder::with_opcode(Opcode::EncodeReference);
+        model.encode(&mut encoder);
+        context.encode(&mut encoder);
+        encoder.slice_f32(samples);
+        encoder.usize(latents.len());
+        let answer: EncodeMessage = self.call(Opcode::EncodeReference, encoder)?;
+        let [row] = answer.values.as_slice() else {
+            return Err(self.lost(PluginRefusal::MalformedBuffer { function }));
+        };
+        let floats = usize::try_from(patches)
+            .ok()
+            .and_then(|patches| patches.checked_mul(info.patch_floats()));
+        if answer.written != patches || Some(row.len()) != floats || row.len() > latents.len() {
+            return Err(self.lost(PluginRefusal::MalformedBuffer { function }));
+        }
+        if let Some(head) = latents.get_mut(..row.len()) {
+            head.copy_from_slice(row);
+        }
+        Ok(answer.written)
+    }
+
+    fn prefill_speech(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
+    ) -> PluginResult<()> {
+        let function = GroupFunction::PrefillSpeech;
+        self.admit_local(function)?;
+        seat.admit(function)?;
+        if let Some(info) = self
+            .speech_patches
+            .get(&(seat.model.0.raw, seat.model.0.generation))
+        {
+            crate::plugin::repr::admit_speech_prefill(info, prefill)?;
+        }
+        let mut head = Encoder::new();
+        executable.encode(&mut head);
+        seat.encode(&mut head);
+        let parts = [
+            head.bytes.len(),
+            8,
+            prefill
+                .positions
+                .len()
+                .saturating_mul(SPEECH_POSITION_BYTES),
+            8,
+            prefill.latents.len().saturating_mul(4),
+            8,
+            prefill.flow.len().saturating_mul(SPEECH_FLOW_STEP_BYTES),
+            12,
+        ];
+        if !speech_frame_fits(&parts) {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        // the worker admits the seat's owner, as `let_go_drafting`'s
+        let mut encoder = Encoder::with_opcode(Opcode::PrefillSpeech);
+        executable.encode(&mut encoder);
+        seat.encode(&mut encoder);
+        encoder.usize(prefill.positions.len());
+        for position in prefill.positions {
+            position.encode(&mut encoder);
+        }
+        encoder.slice_f32(prefill.latents);
+        encoder.usize(prefill.flow.len());
+        for step in prefill.flow {
+            step.encode(&mut encoder);
+        }
+        encoder.u32(prefill.cfg.to_bits());
+        encoder.u32(prefill.min_patches);
+        encoder.u32(prefill.max_patches);
+        let _: Unit = self.call(Opcode::PrefillSpeech, encoder)?;
+        Ok(())
+    }
+
+    fn step_speech_rows(
+        &mut self,
+        executable: ExecutableHandle,
+        workspace: &SeatContextRepr,
+        rows: &[crate::plugin::repr::SpeechStepInput<'_>],
+        destinations: &mut [&mut [f32]],
+    ) -> PluginResult<Vec<crate::plugin::repr::SpeechStepAnswerRepr>> {
+        let function = GroupFunction::StepSpeechRows;
+        self.admit_local(function)?;
+        workspace.admit(function)?;
+        let lengths: Vec<usize> = destinations.iter().map(|d| d.len()).collect();
+        let info = self
+            .speech_patches
+            .get(&(workspace.model.0.raw, workspace.model.0.generation))
+            .copied();
+        if let Some(info) = info.as_ref() {
+            crate::plugin::repr::admit_speech_rows(info, rows, &lengths)?;
+        } else if rows.is_empty()
+            || rows.len() > crate::plugin::repr::SPEECH_STEP_MAX_ROWS
+            || lengths.len() != rows.len()
+        {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        // **Both frames are bounded before the request is sent** (ADR-0012).
+        let mut head = Encoder::new();
+        executable.encode(&mut head);
+        workspace.encode(&mut head);
+        let mut parts = vec![head.bytes.len(), 8];
+        for row in rows {
+            parts.push(SPEECH_ROW_LEAST_BYTES);
+            parts.push(row.noise.len().saturating_mul(4));
+        }
+        if !speech_frame_fits(&parts) || !synthesis_rows_reply_fits(&lengths) {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        // the worker admits the workspace's owner, as `let_go_drafting`'s
+        let mut encoder = Encoder::with_opcode(Opcode::StepSpeechRows);
+        executable.encode(&mut encoder);
+        workspace.encode(&mut encoder);
+        encoder.usize(rows.len());
+        for (row, length) in rows.iter().zip(&lengths) {
+            encoder.u32(row.slot);
+            encoder.u32(row.patch);
+            encoder.slice_f32(row.noise);
+            encoder.usize(*length);
+        }
+        let answer: SpeechRowsMessage = self.call(Opcode::StepSpeechRows, encoder)?;
+        if answer.answers.len() != rows.len() || answer.values.len() != rows.len() {
+            return Err(self.lost(PluginRefusal::MalformedBuffer { function }));
+        }
+        for ((row, written), length) in answer.answers.iter().zip(&answer.values).zip(&lengths) {
+            let sound = info
+                .as_ref()
+                .is_none_or(|info| row.admit(info, *length).is_ok())
+                && written.len() as u64 == row.samples
+                && written.len() <= *length;
+            if !sound {
+                return Err(self.lost(PluginRefusal::MalformedBuffer { function }));
+            }
+        }
+        for (destination, written) in destinations.iter_mut().zip(&answer.values) {
+            if let Some(head) = destination.get_mut(..written.len()) {
+                head.copy_from_slice(written);
+            }
+        }
+        Ok(answer.answers)
+    }
+
     fn verify_call_rows(&mut self, workspace: &SeatContextRepr) -> PluginResult<u64> {
         let function = GroupFunction::VerifyCallRows;
         self.admit_local(function)?;
@@ -11756,7 +12150,7 @@ impl<S: Read + Write> BridgeClient<S> {
             .and_then(|owner| self.device_contexts.get(&owner.device))
             .is_some_and(|context| {
                 context.predicates
-                    & (1_u64 << crate::plugin::groups::CapabilityPredicate::SampledSoftCap.bit())
+                    & crate::plugin::groups::CapabilityPredicate::SampledSoftCap.mask()
                     != 0
             })
     }
@@ -12820,6 +13214,26 @@ fn validate_request(opcode: Opcode, decoder: &mut Decoder<'_>) -> PluginResult<(
         }
         Opcode::VerifyCallRows | Opcode::LetGoDrafting => {
             SeatContextRepr::decode(decoder)?;
+        }
+        Opcode::GetSpeechPatches => {
+            ModelHandle::decode(decoder)?;
+            ModelLoadContextRepr::decode(decoder)?;
+        }
+        Opcode::EncodeReference => {
+            ModelHandle::decode(decoder)?;
+            ModelLoadContextRepr::decode(decoder)?;
+            decoder.slice_f32()?;
+            decoder.usize()?;
+        }
+        Opcode::PrefillSpeech => {
+            ExecutableHandle::decode(decoder)?;
+            SeatContextRepr::decode(decoder)?;
+            decode_speech_prefill(decoder)?;
+        }
+        Opcode::StepSpeechRows => {
+            ExecutableHandle::decode(decoder)?;
+            SeatContextRepr::decode(decoder)?;
+            decode_speech_rows(decoder)?;
         }
         Opcode::RunGraph => {
             SeatContextRepr::decode(decoder)?;
@@ -14845,6 +15259,116 @@ fn dispatch(
                     },
                 )
             })
+        }
+        Opcode::GetSpeechPatches => {
+            let model = ModelHandle::decode(decoder)?;
+            let context = ModelLoadContextRepr::decode(decoder)?;
+            decoder.expect_end()?;
+            adapter
+                .get_speech_patches(model, &context)
+                .and_then(|value| encode_reply_into(reply, &value))
+        }
+        Opcode::EncodeReference => {
+            let function = GroupFunction::EncodeReference;
+            let model = ModelHandle::decode(decoder)?;
+            let context = ModelLoadContextRepr::decode(decoder)?;
+            let samples = decoder.slice_f32()?;
+            let capacity = decoder.usize()?;
+            decoder.expect_end()?;
+            // **The reply is bounded before the latents are allocated** (ADR-0012).
+            if !verify_rows_reply_fits(1, capacity) {
+                return Err(PluginRefusal::BridgeProtocol {
+                    defect: BridgeDefect::LengthPastFrame,
+                });
+            }
+            let mut latents = Vec::new();
+            try_reserve_exact(&mut latents, capacity).map_err(|_| {
+                PluginRefusal::BridgeProtocol {
+                    defect: BridgeDefect::LengthPastFrame,
+                }
+            })?;
+            latents.resize(capacity, 0.0);
+            adapter
+                .encode_reference(model, &context, &samples, &mut latents)
+                .and_then(|patches| {
+                    let info = adapter.get_speech_patches(model, &context)?;
+                    let used = usize::try_from(patches)
+                        .ok()
+                        .and_then(|patches| patches.checked_mul(info.patch_floats()))
+                        .filter(|used| *used <= latents.len())
+                        .ok_or(PluginRefusal::MalformedBuffer { function })?;
+                    latents.truncate(used);
+                    encode_reply_into(
+                        reply,
+                        &EncodeMessage {
+                            written: patches,
+                            values: vec![latents],
+                        },
+                    )
+                })
+        }
+        Opcode::PrefillSpeech => {
+            let executable = ExecutableHandle::decode(decoder)?;
+            let seat = SeatContextRepr::decode(decoder)?;
+            let prefill = decode_speech_prefill(decoder)?;
+            decoder.expect_end()?;
+            adapter
+                .prefill_speech(executable, &seat, &prefill.input())
+                .and_then(|()| encode_reply_into(reply, &Unit))
+        }
+        Opcode::StepSpeechRows => {
+            let function = GroupFunction::StepSpeechRows;
+            let executable = ExecutableHandle::decode(decoder)?;
+            let workspace = SeatContextRepr::decode(decoder)?;
+            let rows = decode_speech_rows(decoder)?;
+            decoder.expect_end()?;
+            // **The reply is bounded before the samples are allocated** (ADR-0012).
+            let capacities: Vec<usize> = rows.iter().map(|(_, capacity)| *capacity).collect();
+            if !synthesis_rows_reply_fits(&capacities) {
+                return Err(PluginRefusal::BridgeProtocol {
+                    defect: BridgeDefect::LengthPastFrame,
+                });
+            }
+            let mut buffers: Vec<Vec<f32>> = Vec::new();
+            try_reserve_exact(&mut buffers, rows.len()).map_err(|_| {
+                PluginRefusal::BridgeProtocol {
+                    defect: BridgeDefect::LengthPastFrame,
+                }
+            })?;
+            for capacity in &capacities {
+                let mut samples = Vec::new();
+                try_reserve_exact(&mut samples, *capacity).map_err(|_| {
+                    PluginRefusal::BridgeProtocol {
+                        defect: BridgeDefect::LengthPastFrame,
+                    }
+                })?;
+                samples.resize(*capacity, 0.0);
+                buffers.push(samples);
+            }
+            let inputs: Vec<crate::plugin::repr::SpeechStepInput<'_>> =
+                rows.iter().map(|(row, _)| row.input()).collect();
+            let mut destinations: Vec<&mut [f32]> =
+                buffers.iter_mut().map(Vec::as_mut_slice).collect();
+            let answers =
+                adapter.step_speech_rows(executable, &workspace, &inputs, &mut destinations)?;
+            drop(destinations);
+            if answers.len() != buffers.len() {
+                return Err(PluginRefusal::MalformedBuffer { function });
+            }
+            for (buffer, answer) in buffers.iter_mut().zip(&answers) {
+                let used = usize::try_from(answer.samples)
+                    .ok()
+                    .filter(|used| *used <= buffer.len())
+                    .ok_or(PluginRefusal::MalformedBuffer { function })?;
+                buffer.truncate(used);
+            }
+            encode_reply_into(
+                reply,
+                &SpeechRowsMessage {
+                    answers,
+                    values: buffers,
+                },
+            )
         }
         Opcode::GetVoice => {
             let model = ModelHandle::decode(decoder)?;

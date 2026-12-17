@@ -1221,6 +1221,56 @@ pub trait TrustedModelTransport {
     /// its next pass boundary). `OK` with no effect where no drafter is attached.
     fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> PluginResult<()>;
 
+    // ---- a seated speech model streamed a patch at a time (ABI 87 group 51) ------------------------
+
+    /// **Answers what the loaded speech model is** (`get_speech_patches`), the sealed model and its load context as
+    /// [`Self::get_voice`] takes them. The host writes [`crate::plugin::repr::SpeechPatchesInfoRepr::UNWRITTEN`] first;
+    /// an answer that breaks [`crate::plugin::repr::SpeechPatchesInfoRepr::admit`] fences. From the answer on, the
+    /// model's seat words are held to it before crossing; a model never asked refuses them (`MalformedBuffer`).
+    fn get_speech_patches(
+        &mut self,
+        model: ModelHandle,
+        context: &ModelLoadContextRepr,
+    ) -> PluginResult<crate::plugin::repr::SpeechPatchesInfoRepr>;
+
+    /// **Encodes a reference's samples into latent patches** (`encode_reference`), answering the patch count. Refused
+    /// `MalformedBuffer` before the plugin is reached: a reference that is not a whole number of patches, past
+    /// `max_patches`, or a destination shorter than its patches' latents
+    /// ([`crate::plugin::repr::SpeechPatchesInfoRepr::admit_reference`]). An answer other than the reference's patch
+    /// count fences.
+    fn encode_reference(
+        &mut self,
+        model: ModelHandle,
+        context: &ModelLoadContextRepr,
+        samples: &[f32],
+        latents: &mut [f32],
+    ) -> PluginResult<u64>;
+
+    /// **Runs a seat's prompt** (`prefill_speech`): `seat` names the seat, which must hold no position. Everything
+    /// [`crate::plugin::repr::admit_speech_prefill`] refuses against the model's answer is `MalformedBuffer` before the
+    /// plugin is reached.
+    fn prefill_speech(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
+    ) -> PluginResult<()>;
+
+    /// **Makes each named seat's next patch** (`step_speech_rows`): `workspace` names the workspace (its slot only the
+    /// call's, as [`Self::step_rows`]), `rows[i]`'s samples land in `destinations[i]`, and the answer is one
+    /// [`crate::plugin::repr::SpeechStepAnswerRepr`] a row. Everything [`crate::plugin::repr::admit_speech_rows`]
+    /// refuses is `MalformedBuffer` before the plugin is reached; a row the backend refuses is that row's status and the
+    /// others run; an answer that breaks [`crate::plugin::repr::SpeechStepAnswerRepr::admit`] fences. A `PARTIAL`
+    /// refusal of the call is the backend's word that rows failed after they began to run: the caller releases every
+    /// seat the call named.
+    fn step_speech_rows(
+        &mut self,
+        executable: ExecutableHandle,
+        workspace: &SeatContextRepr,
+        rows: &[crate::plugin::repr::SpeechStepInput<'_>],
+        destinations: &mut [&mut [f32]],
+    ) -> PluginResult<Vec<crate::plugin::repr::SpeechStepAnswerRepr>>;
+
     // ---- a loaded tensor graph on caller-owned tensors (ADR-0045, group 21) --------------------
 
     /// **Begins a group-13 load of a specialised graph** in place of `begin_model_load`.
@@ -2129,6 +2179,9 @@ pub struct InProcessAdapter {
     /// is held to it before it crosses. A model never asked takes the default,
     /// [`crate::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS`].
     verify_call_rows: HandleMap<(u64, u64), u64>,
+    /// **What each speech model is** (ABI 87), as its `get_speech_patches` answered through this adapter: every seat word
+    /// of group 51 naming the model is held to it before it crosses. A model never asked refuses them.
+    speech_patches: HandleMap<(u64, u64), crate::plugin::repr::SpeechPatchesInfoRepr>,
     /// **Tickets accepted and not yet collected** (ADR-0064), by `(executable raw, generation,
     /// ticket)`: what each was accepted for, so a collect is held to it and a seat with a live
     /// ticket refuses every word that would change it. Bounded per executable by
@@ -2295,8 +2348,8 @@ struct DeviceContext {
     physical_device: u64,
     security: SecurityEnvelope,
     /// The predicates the device's `get_capabilities` last answered through this adapter, none before it was asked:
-    /// what a sampled word's records are held to (ABI 71's `sampled-soft-cap`).
-    predicates: u64,
+    /// what a sampled word's records are held to (ABI 71's `sampled-soft-cap`). Both blob words (ABI 87).
+    predicates: u128,
 }
 pub(crate) const MAX_PROBE_ENTRIES: usize = 64;
 const MAX_HOST_DEVICE_RECORDS: usize = 64;
@@ -2368,6 +2421,7 @@ impl InProcessAdapter {
             spanning_loads: HandleSet::default(),
             multi_device_models: HandleSet::default(),
             verify_call_rows: HandleMap::default(),
+            speech_patches: HandleMap::default(),
             async_tickets: HandleMap::default(),
             graph_tickets: HandleMap::default(),
             transfers: Transfers::default(),
@@ -2415,6 +2469,7 @@ impl InProcessAdapter {
             spanning_loads: HandleSet::default(),
             multi_device_models: HandleSet::default(),
             verify_call_rows: HandleMap::default(),
+            speech_patches: HandleMap::default(),
             async_tickets: HandleMap::default(),
             graph_tickets: HandleMap::default(),
             transfers: Transfers::default(),
@@ -3218,6 +3273,28 @@ impl InProcessAdapter {
     }
 
     /// The group-50 table, or the refusal that says the group is not offered (ABI 78).
+    fn speech_patches_table(&self) -> PluginResult<&crate::plugin::api::SpeechPatchesApi> {
+        self.tables.speech_patches.as_ref()?.ok_or(
+            PluginRefusal::CapabilityWithoutGroup {
+                group: crate::plugin::groups::FunctionGroup::SpeechPatches,
+                capability: "model-artifact-load, model-execution-state, seat-lifecycle and speech-patches",
+            },
+        )
+    }
+
+    /// **What the speech model `seat` names is** (ABI 87), as its `get_speech_patches` answered; a model never asked
+    /// refuses the word.
+    fn speech_patches_of(
+        &self,
+        seat: &SeatContextRepr,
+        function: GroupFunction,
+    ) -> PluginResult<crate::plugin::repr::SpeechPatchesInfoRepr> {
+        self.speech_patches
+            .get(&(seat.model.0.raw, seat.model.0.generation))
+            .copied()
+            .ok_or(PluginRefusal::MalformedBuffer { function })
+    }
+
     fn step_side_rows_table(&self) -> PluginResult<&crate::plugin::api::StepSideRowsApi> {
         self.tables.step_side_rows.as_ref()?.ok_or(
             PluginRefusal::CapabilityWithoutGroup {
@@ -3654,7 +3731,7 @@ impl InProcessAdapter {
             .and_then(|owner| self.device_contexts.get(&owner.device))
             .is_some_and(|context| {
                 context.predicates
-                    & (1_u64 << crate::plugin::groups::CapabilityPredicate::SampledSoftCap.bit())
+                    & crate::plugin::groups::CapabilityPredicate::SampledSoftCap.mask()
                     != 0
             })
     }
@@ -4072,6 +4149,7 @@ impl InProcessAdapter {
             self.graph_models.remove(&model);
             self.multi_device_models.remove(&model);
             self.verify_call_rows.remove(&model);
+            self.speech_patches.remove(&model);
         }
         self.model_loads.remove(&load);
         self.load_workspaces.remove(&load);
@@ -5178,6 +5256,8 @@ impl BackendAdapter for InProcessAdapter {
             .retain(|model| self.models.contains_key(model));
         self.verify_call_rows
             .retain(|model, _| self.models.contains_key(model));
+        self.speech_patches
+            .retain(|model, _| self.models.contains_key(model));
         self.uncertain_begins
             .retain(|key| registry.holds_device(*key));
         self.uncertain_writes
@@ -5332,6 +5412,8 @@ impl BackendAdapter for InProcessAdapter {
         self.released_models
             .retain(|model| self.models.contains_key(model));
         self.verify_call_rows
+            .retain(|model, _| self.models.contains_key(model));
+        self.speech_patches
             .retain(|model, _| self.models.contains_key(model));
         // A graph's load-kind records go with the device's other records (TF-P02-080 S3): kept while
         // their family is live, reclaimed with it once fully released when a table is full
@@ -5540,6 +5622,7 @@ impl BackendAdapter for InProcessAdapter {
         let witness = CapabilityBlobRepr {
             struct_size: 0,
             predicates: u64::MAX,
+            predicates_high: u64::MAX,
             compliance_scopes: u32::MAX,
             reserved: u32::MAX,
         };
@@ -5550,7 +5633,7 @@ impl BackendAdapter for InProcessAdapter {
             .device_contexts
             .get_mut(&(device.0.raw, device.0.generation))
         {
-            context.predicates = blob.predicates;
+            context.predicates = blob.predicate_bits();
         }
         Ok(blob)
     }
@@ -6678,6 +6761,7 @@ const fn names_seats_by_entries(function: GroupFunction) -> bool {
             | GroupFunction::CommitVerified
             | GroupFunction::Draft
             | GroupFunction::DraftSampled
+            | GroupFunction::StepSpeechRows
     )
 }
 
@@ -8793,6 +8877,138 @@ impl TrustedModelTransport for InProcessAdapter {
         self.verify_call_rows
             .insert((workspace.model.0.raw, workspace.model.0.generation), rows);
         Ok(rows)
+    }
+
+    fn get_speech_patches(
+        &mut self,
+        model: crate::plugin::repr::ModelHandle,
+        context: &crate::plugin::repr::ModelLoadContextRepr,
+    ) -> PluginResult<crate::plugin::repr::SpeechPatchesInfoRepr> {
+        use crate::plugin::repr::SpeechPatchesInfoRepr;
+        let function = GroupFunction::GetSpeechPatches;
+        self.require(function)?;
+        context.admit(function)?;
+        self.model_owner(model, context, function)?;
+        let get = self
+            .speech_patches_table()?
+            .get_speech_patches
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let answer = self.model_state_out(function, SpeechPatchesInfoRepr::UNWRITTEN, |out| {
+            get(model, context, out)
+        })?;
+        // A model that contradicts itself, or left a field unwritten, is one the host cannot size a request for.
+        if answer.admit().is_err() {
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        self.speech_patches
+            .try_reserve(1)
+            .map_err(|_| PluginRefusal::MalformedBuffer { function })?;
+        self.speech_patches
+            .insert((model.0.raw, model.0.generation), answer);
+        Ok(answer)
+    }
+
+    fn encode_reference(
+        &mut self,
+        model: crate::plugin::repr::ModelHandle,
+        context: &crate::plugin::repr::ModelLoadContextRepr,
+        samples: &[f32],
+        latents: &mut [f32],
+    ) -> PluginResult<u64> {
+        use crate::plugin::repr::{MutSliceRepr, SliceRepr};
+        let function = GroupFunction::EncodeReference;
+        self.require(function)?;
+        context.admit(function)?;
+        self.model_owner(model, context, function)?;
+        let info = self.get_speech_patches(model, context)?;
+        let patches = info.admit_reference(samples.len(), latents.len())?;
+        let encode = self
+            .speech_patches_table()?
+            .encode_reference
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let input = SliceRepr::of(samples);
+        let destination = MutSliceRepr::of(latents);
+        let answer = self.model_state_out(function, u64::MAX, |out| {
+            encode(model, context, input, destination, out)
+        })?;
+        // A count other than the reference's patches has left latents the host cannot read.
+        if answer != patches {
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        Ok(answer)
+    }
+
+    fn prefill_speech(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
+    ) -> PluginResult<()> {
+        let function = GroupFunction::PrefillSpeech;
+        self.admit_seat_call(seat, function, false)?;
+        let info = self.speech_patches_of(seat, function)?;
+        crate::plugin::repr::admit_speech_prefill(&info, prefill)?;
+        let run = self
+            .speech_patches_table()?
+            .prefill_speech
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        // Every pointer in the representation borrows `prefill`, which outlives the call.
+        let repr = prefill.repr();
+        match ffi::call(function, || run(executable, seat, &repr)) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.fenced_if_uncertain(error)),
+        }
+    }
+
+    fn step_speech_rows(
+        &mut self,
+        executable: ExecutableHandle,
+        workspace: &SeatContextRepr,
+        rows: &[crate::plugin::repr::SpeechStepInput<'_>],
+        destinations: &mut [&mut [f32]],
+    ) -> PluginResult<Vec<crate::plugin::repr::SpeechStepAnswerRepr>> {
+        use crate::plugin::repr::{MutSliceRepr, SliceRepr, SpeechStepAnswerRepr};
+        let function = GroupFunction::StepSpeechRows;
+        self.admit_seat_call(workspace, function, false)?;
+        let info = self.speech_patches_of(workspace, function)?;
+        let lengths: Vec<usize> = destinations.iter().map(|d| d.len()).collect();
+        crate::plugin::repr::admit_speech_rows(&info, rows, &lengths)?;
+        let step = self
+            .speech_patches_table()?
+            .step_speech_rows
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        // Every pointer in the representations borrows `rows` and `destinations`, which outlive the call.
+        let reprs: Vec<crate::plugin::repr::SpeechStepRowRepr> =
+            rows.iter().map(|row| row.repr()).collect();
+        let mut dests: Vec<MutSliceRepr<f32>> = Vec::new();
+        try_reserve_exact_vec(&mut dests, destinations.len(), function)?;
+        for destination in destinations.iter_mut() {
+            dests.push(MutSliceRepr::of(destination));
+        }
+        let mut answers = vec![SpeechStepAnswerRepr::UNWRITTEN; rows.len()];
+        let answers_slice = MutSliceRepr::of(&mut answers);
+        match ffi::call(function, || {
+            step(
+                executable,
+                workspace,
+                SliceRepr::of(&reprs),
+                SliceRepr::of(&dests),
+                answers_slice,
+            )
+        }) {
+            Ok(()) => {}
+            Err(error) => return Err(self.fenced_if_uncertain(error)),
+        }
+        // A row left unanswered, or answered with samples it cannot have written, has left audio the host cannot trust.
+        for (answer, length) in answers.iter().zip(&lengths) {
+            if answer.admit(&info, *length).is_err() {
+                self.fence_post_callback();
+                return Err(PluginRefusal::MalformedBuffer { function });
+            }
+        }
+        Ok(answers)
     }
 
     fn begin_graph_load(

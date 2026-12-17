@@ -117,7 +117,7 @@ fn the_m4_registers_and_reports_its_own_declaration() {
     );
     let blob = adapter.capabilities(device).expect("capabilities");
     let declared = capability::declared_predicates(Some(&facts));
-    assert_eq!(blob.predicates, declared.bits());
+    assert_eq!(blob.predicate_bits(), declared.bits());
     assert_eq!(
         blob.compliance_scopes,
         capability::apple_scopes(Some(&facts)).flags().bits()

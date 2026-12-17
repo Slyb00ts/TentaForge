@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 64] = [
+    let expectations: [PredicateCase; 65] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -514,6 +514,12 @@ fn probe_reports_no_false_support() {
             false,
             "the CPU reads no side rows, so no chained step of it waits for rows staged behind it (ABI 79, ADR-0013 \
              amendment of 2026-12-10 on side rows behind a step in flight)",
+        ),
+        (
+            CapabilityPredicate::SpeechPatches,
+            false,
+            "the CPU serves no seated speech model that steps a patch at a time; VoxCPM2's CPU code is the host \
+             oracle, not a served road (ABI 87, ADR-0013 amendment of 2026-12-17 on speech patches)",
         ),
     ];
     for (predicate, expected, why) in expectations {

@@ -17,7 +17,7 @@ struct Open {
     adapter: Box<dyn WorkerTransport>,
     device: DeviceHandle,
     context: ModelLoadContextRepr,
-    expected: u64,
+    expected: u128,
 }
 
 fn open() -> Open {

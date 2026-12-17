@@ -88,7 +88,7 @@ fn start_worker(generation: u64) -> io::Result<(Child, TcpStream)> {
 /// check 24's outcome, the bytes of a round trip, and the refusals with their codes.
 #[derive(Debug, PartialEq, Eq)]
 struct Answers {
-    predicates: u64,
+    predicates: u128,
     scopes: u32,
     figures: (u32, u64, u64, u64, u64, u64, u64, u64, u64, Option<u64>),
     drop_while_held: u64,
@@ -353,7 +353,7 @@ fn answers<A: BackendAdapter + TrustedModelTransport>(adapter: &mut A) -> Answer
         .expect("out");
     adapter.wait_event(read, 0).expect("waited");
     adapter.free(device, held).expect("freed");
-    let check_24 = placement_capabilities_check(adapter, device, blob.predicates)
+    let check_24 = placement_capabilities_check(adapter, device, blob.predicate_bits())
         .expect("the check ran")
         .to_string();
     let shape = tenta_device::plugin::conformance::conformance_shape();
@@ -400,8 +400,13 @@ fn answers<A: BackendAdapter + TrustedModelTransport>(adapter: &mut A) -> Answer
         slot: 0,
         reserved: 0,
     };
-    let check_26 =
-        model_encode_check(adapter, ExecutableHandle::NULL, &seat, blob.predicates).to_string();
+    let check_26 = model_encode_check(
+        adapter,
+        ExecutableHandle::NULL,
+        &seat,
+        blob.predicate_bits(),
+    )
+    .to_string();
     // **Check 25's probes, asked of this device** (ADR-0040, group 19 on one memory): the window
     // about opaque bytes under a canonical address is refused `INVALID` (no manifest to read it
     // off), and the window for no slots, about no manifest, the tiers of a load nobody began and the
@@ -459,7 +464,7 @@ fn answers<A: BackendAdapter + TrustedModelTransport>(adapter: &mut A) -> Answer
     adapter.close_device(device).expect("closed");
     adapter.destroy(backend).expect("destroyed");
     Answers {
-        predicates: blob.predicates,
+        predicates: blob.predicate_bits(),
         scopes: blob.compliance_scopes,
         figures: (
             idle.tier_count,
@@ -523,7 +528,7 @@ fn the_plugin_answers_the_same_in_both_hosting_modes() {
         (CapabilityPredicate::PrefixTransferAsync, 44),
         (CapabilityPredicate::TensorGraphAsync, 47),
     ] {
-        let bit = 1_u64 << predicate.bit();
+        let bit = predicate.mask();
         assert_ne!(
             here.predicates & bit,
             0,
@@ -535,10 +540,10 @@ fn the_plugin_answers_the_same_in_both_hosting_modes() {
             "over the bridge, group {group} is absent"
         );
     }
-    let bridged = (1_u64 << CapabilityPredicate::PrefixTransferAsync.bit())
-        | (1_u64 << CapabilityPredicate::TensorGraphAsync.bit());
+    let bridged = CapabilityPredicate::PrefixTransferAsync.mask()
+        | CapabilityPredicate::TensorGraphAsync.mask();
     // **Group 46 does cross it** (opcode 136): bit 54 is declared in both modes and is not masked
-    let disk_directory = 1_u64 << CapabilityPredicate::DiskDirectory.bit();
+    let disk_directory = CapabilityPredicate::DiskDirectory.mask();
     assert_eq!(CapabilityPredicate::DiskDirectory.bit(), 54);
     assert_ne!(
         here.predicates & disk_directory,

@@ -881,6 +881,8 @@ struct FixtureState {
     lent_regions: BTreeMap<(u64, u64, u64), std::alloc::Layout>,
     /// The side rows each model's workspace staged last (ABI 78), by (model raw, generation).
     staged_side_rows: BTreeMap<(u64, u64), crate::plugin::repr::StepSideRows>,
+    /// The speech seats a `prefill_speech` left (ABI 87), by (workspace raw, generation, slot).
+    speech_seats: BTreeMap<(u64, u64, u32), FixtureSpeechSeat>,
     /// The chained tickets a model's side rows were staged behind (ABI 79), in order, so a test reads which call each
     /// payload landed behind.
     staged_behind: BTreeMap<(u64, u64), Vec<u64>>,
@@ -1320,6 +1322,7 @@ impl FixtureState {
             transfer_regions: BTreeMap::new(),
             lent_regions: BTreeMap::new(),
             staged_side_rows: BTreeMap::new(),
+            speech_seats: BTreeMap::new(),
             staged_behind: BTreeMap::new(),
             next_transfer_region: 0,
             transfers: BTreeMap::new(),
@@ -1714,24 +1717,25 @@ extern "C" fn get_descriptor(_device: DeviceHandle, out: *mut DeviceEntryRepr) -
 
 extern "C" fn get_capabilities(_device: DeviceHandle, out: *mut CapabilityBlobRepr) -> Status {
     ffi::guard(|| {
-        let blob = CapabilityBlobRepr {
+        let predicates = {
+            let behaviour = &state().behaviour;
+            let mut predicates = ConformanceWorld::fixed().expected_predicates;
+            if behaviour.encode_without_mean {
+                predicates &= !crate::plugin::groups::CapabilityPredicate::ModelEncodeMean.mask();
+            }
+            if behaviour.soft_cap_absent {
+                predicates &= !crate::plugin::groups::CapabilityPredicate::SampledSoftCap.mask();
+            }
+            predicates
+        };
+        let mut blob = CapabilityBlobRepr {
             struct_size: std::mem::size_of::<CapabilityBlobRepr>(),
-            predicates: {
-                let behaviour = &state().behaviour;
-                let mut predicates = ConformanceWorld::fixed().expected_predicates;
-                if behaviour.encode_without_mean {
-                    predicates &=
-                        !(1 << crate::plugin::groups::CapabilityPredicate::ModelEncodeMean.bit());
-                }
-                if behaviour.soft_cap_absent {
-                    predicates &=
-                        !(1 << crate::plugin::groups::CapabilityPredicate::SampledSoftCap.bit());
-                }
-                predicates
-            },
+            predicates: 0,
+            predicates_high: 0,
             compliance_scopes: ConformanceWorld::fixed().expected_scopes,
             reserved: 0,
         };
+        blob.set_predicate_bits(predicates);
         match ffi::write_out_within_call(GroupFunction::GetCapabilities, out, blob) {
             Ok(()) => Status::OK,
             Err(_) => Status::INVALID,
@@ -6864,6 +6868,10 @@ extern "C" fn release_seat(seat: *const SeatContextRepr) -> Status {
         state
             .cross
             .remove(&(seat.workspace.0.raw, seat.workspace.0.generation, seat.slot));
+        // a release drops both caches and the stream state (ABI 87)
+        state
+            .speech_seats
+            .remove(&(seat.workspace.0.raw, seat.workspace.0.generation, seat.slot));
         Status::OK
     })
 }
@@ -9013,6 +9021,362 @@ pub fn staged_side_rows(model: ModelHandle) -> Option<crate::plugin::repr::StepS
         .staged_side_rows
         .get(&(model.0.raw, model.0.generation))
         .cloned()
+}
+
+// ---- a seated speech model streamed a patch at a time (ABI 87, group 51) ----------------------------
+
+/// **A seat the fixture's `prefill_speech` left** (ABI 87): the prompt's digest, the next patch, the request's
+/// constants and whether it answered its stop.
+#[derive(Clone, Copy, Debug)]
+struct FixtureSpeechSeat {
+    seed: u64,
+    next_patch: u32,
+    min_patches: u32,
+    max_patches: u32,
+    stopped: bool,
+}
+
+/// **What the fixture's speech model is** (ABI 87): a tiny model whose every answer is a pure function of its inputs.
+#[must_use]
+pub fn fixture_speech_patches_info() -> crate::plugin::repr::SpeechPatchesInfoRepr {
+    crate::plugin::repr::SpeechPatchesInfoRepr {
+        struct_size: std::mem::size_of::<crate::plugin::repr::SpeechPatchesInfoRepr>(),
+        out_sample_rate: 48_000,
+        patch_samples: 24,
+        patch_frames: 2,
+        latent_width: 3,
+        reference_sample_rate: 16_000,
+        reference_patch_samples: 8,
+        max_patches: 12,
+        max_positions: 64,
+        max_steps: 4,
+        default_steps: 2,
+        default_cfg: 2.0,
+        default_min_patches: 2,
+        text_vocab: 128,
+        audio_start: 101,
+        audio_end: 102,
+        ref_start: 103,
+        ref_end: 104,
+        reserved: 0,
+        stream_state_bytes: 256,
+    }
+}
+
+/// One step of the fixture's mixing function: a 64-bit avalanche of `state` and `word`.
+fn speech_mix(state: u64, word: u64) -> u64 {
+    let mut value = state ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// **The digest of a prompt** (ABI 87): every position, latent, flow step and constant the seat was prefilled with.
+fn speech_prompt_seed(prefill: &crate::plugin::repr::SpeechPrefill) -> u64 {
+    let mut seed = 0x5eed_u64;
+    for position in &prefill.positions {
+        seed = speech_mix(
+            seed,
+            (u64::from(position.kind) << 32) | u64::from(position.value),
+        );
+    }
+    for latent in &prefill.latents {
+        seed = speech_mix(seed, u64::from(latent.to_bits()));
+    }
+    for step in &prefill.flow {
+        seed = speech_mix(
+            seed,
+            (u64::from(step.t.to_bits()) << 32) | u64::from(step.dt.to_bits()),
+        );
+        seed = speech_mix(seed, u64::from(step.guided));
+    }
+    speech_mix(seed, u64::from(prefill.cfg.to_bits()))
+}
+
+/// **A patch of the fixture's speech** (ABI 87): `patch_samples` samples and the stop head's argmax, a pure function of
+/// the seat's prompt, the patch index and the row's noise, so a row's answer is the same alone and in any batch.
+fn fixture_speech_patch(seed: u64, patch: u32, noise: &[f32], samples: usize) -> (Vec<f32>, bool) {
+    let base = speech_mix(seed, u64::from(patch));
+    let energy: f32 = noise.iter().copied().sum();
+    let audio = (0..samples)
+        .map(|index| {
+            let word = speech_mix(base, index as u64);
+            let tone = ((word >> 40) as f32) / 16_777_216.0 - 0.5;
+            let lean = noise
+                .get(index % noise.len().max(1))
+                .copied()
+                .unwrap_or(0.0);
+            0.5 * tone + 0.25 * lean + 0.01 * energy
+        })
+        .collect();
+    (audio, base & 3 == 0)
+}
+
+/// **The fixture's latents of a reference** (ABI 87): a patch's are a function of its own samples alone.
+fn fixture_reference_latents(
+    info: &crate::plugin::repr::SpeechPatchesInfoRepr,
+    samples: &[f32],
+) -> Vec<f32> {
+    let per_patch = info.reference_patch_samples as usize;
+    let mut latents = Vec::with_capacity(samples.len() / per_patch.max(1) * info.patch_floats());
+    for patch in samples.chunks(per_patch.max(1)) {
+        let sum: f32 = patch.iter().copied().sum();
+        let mean = sum / patch.len().max(1) as f32;
+        for frame in 0..info.patch_frames {
+            for channel in 0..info.latent_width {
+                latents.push(mean * (frame + 1) as f32 + channel as f32 * 0.125);
+            }
+        }
+    }
+    latents
+}
+
+/// The fixture's speech model behind a sealed, unreleased model of this fixture under the caller's envelope.
+fn speech_model(
+    model: ModelHandle,
+    context: *const ModelLoadContextRepr,
+    function: GroupFunction,
+) -> Result<crate::plugin::repr::SpeechPatchesInfoRepr, Status> {
+    voice_model(model, context, function)?;
+    Ok(fixture_speech_patches_info())
+}
+
+/// **ABI 87 `get_speech_patches`**: what the fixture's speech model is.
+extern "C" fn get_speech_patches(
+    model: ModelHandle,
+    context: *const ModelLoadContextRepr,
+    out: *mut crate::plugin::repr::SpeechPatchesInfoRepr,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::GetSpeechPatches;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        if !valid_output(out) {
+            return Status::INVALID;
+        }
+        let answer = match speech_model(model, context, function) {
+            Ok(info) => info,
+            Err(status) => return status,
+        };
+        match ffi::write_out_within_call(function, out, answer) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
+}
+
+/// **ABI 87 `encode_reference`**: a reference's latents, a patch's a function of its own samples.
+extern "C" fn encode_reference(
+    model: ModelHandle,
+    context: *const ModelLoadContextRepr,
+    samples: SliceRepr<f32>,
+    latents: MutSliceRepr<f32>,
+    out: *mut u64,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::EncodeReference;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        if !valid_output(out) {
+            return Status::INVALID;
+        }
+        let info = match speech_model(model, context, function) {
+            Ok(info) => info,
+            Err(status) => return status,
+        };
+        let Ok(patches) = info.admit_reference(samples.len, latents.len) else {
+            return Status::INVALID;
+        };
+        let Ok(samples) = ffi::read_slice(function, samples) else {
+            return Status::INVALID;
+        };
+        let written = fixture_reference_latents(&info, &samples);
+        if ffi::write_slice_within_call(function, latents, &written).is_err() {
+            return Status::INVALID;
+        }
+        match ffi::write_out_within_call(function, out, patches) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
+}
+
+/// **The seats a speech word may name** (ABI 87): the workspace under the caller's envelope, the executable bound to the
+/// pair, and its seat count.
+fn speech_workspace(
+    state: &mut FixtureState,
+    seat: &SeatContextRepr,
+    executable: ExecutableHandle,
+    function: GroupFunction,
+) -> Result<u32, Status> {
+    if let Some(status) = refuses_model(state, function, seat.model) {
+        return Err(status);
+    }
+    let seats = admitted_workspace(
+        state,
+        seat.model,
+        seat.workspace,
+        seat.security,
+        seat.device_incarnation,
+    )?;
+    let executable_key = (executable.0.raw, executable.0.generation);
+    if state.model_bindings.get(&executable_key) != Some(&(seat.model, seat.workspace)) {
+        return Err(Status::INVALID);
+    }
+    Ok(seats)
+}
+
+/// **ABI 87 `prefill_speech`**: keeps the prompt's digest and constants in the seat, at patch 0. A seat that holds a
+/// position refuses it.
+extern "C" fn prefill_speech(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    prefill: *const crate::plugin::repr::SpeechPrefillRepr,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::PrefillSpeech;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let seat = match seat_context(seat, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let info = fixture_speech_patches_info();
+        let Ok(prefill) = ffi::read_speech_prefill_within_call(prefill, &info) else {
+            return Status::INVALID;
+        };
+        let mut state = state();
+        let seats = match speech_workspace(&mut state, &seat, executable, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if let Err(status) = admitted_slot(seats, seat.slot) {
+            return status;
+        }
+        let key = (seat.workspace.0.raw, seat.workspace.0.generation, seat.slot);
+        let holds = state.speech_seats.contains_key(&key)
+            || state
+                .seats
+                .get(&key)
+                .is_some_and(|record| record.positions != 0);
+        if holds {
+            return Status::INVALID;
+        }
+        state.speech_seats.insert(
+            key,
+            FixtureSpeechSeat {
+                seed: speech_prompt_seed(&prefill),
+                next_patch: 0,
+                min_patches: prefill.min_patches,
+                max_patches: prefill.max_patches,
+                stopped: false,
+            },
+        );
+        Status::OK
+    })
+}
+
+/// **ABI 87 `step_speech_rows`**: each row's seat's next patch, every row's answer its own. The call is refused whole
+/// only for its shape; a row naming a seat with no prompt, one that stopped or a patch that is not the seat's next is
+/// that row's `INVALID`.
+extern "C" fn step_speech_rows(
+    executable: ExecutableHandle,
+    workspace: *const SeatContextRepr,
+    rows: SliceRepr<crate::plugin::repr::SpeechStepRowRepr>,
+    destinations: SliceRepr<MutSliceRepr<f32>>,
+    answers: MutSliceRepr<crate::plugin::repr::SpeechStepAnswerRepr>,
+) -> Status {
+    ffi::guard(|| {
+        use crate::plugin::repr::SpeechStepAnswerRepr;
+        let function = GroupFunction::StepSpeechRows;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let workspace = match seat_context(workspace, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let info = fixture_speech_patches_info();
+        let Ok(rows) = ffi::read_speech_rows(rows, &info) else {
+            return Status::INVALID;
+        };
+        let Ok(destinations) = ffi::read_slice(function, destinations) else {
+            return Status::INVALID;
+        };
+        let inputs: Vec<_> = rows
+            .iter()
+            .map(crate::plugin::repr::SpeechStepRow::input)
+            .collect();
+        let lengths: Vec<usize> = destinations.iter().map(|d| d.len).collect();
+        if answers.len != rows.len()
+            || crate::plugin::repr::admit_speech_rows(&info, &inputs, &lengths).is_err()
+        {
+            return Status::INVALID;
+        }
+        let mut state = state();
+        let seats = match speech_workspace(&mut state, &workspace, executable, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let refused = SpeechStepAnswerRepr {
+            samples: 0,
+            stop: 0,
+            status: Status::INVALID.0,
+        };
+        let mut written = Vec::with_capacity(rows.len());
+        for (row, destination) in rows.iter().zip(&destinations) {
+            let key = (
+                workspace.workspace.0.raw,
+                workspace.workspace.0.generation,
+                row.slot,
+            );
+            let seat = state.speech_seats.get_mut(&key);
+            let Some(seat) = seat
+                .filter(|seat| row.slot < seats && !seat.stopped && seat.next_patch == row.patch)
+            else {
+                written.push(refused);
+                continue;
+            };
+            let (audio, head) = fixture_speech_patch(
+                seat.seed,
+                row.patch,
+                &row.noise,
+                info.patch_samples as usize,
+            );
+            let stop = (head && row.patch > seat.min_patches) || row.patch + 1 == seat.max_patches;
+            if ffi::write_slice_within_call(function, *destination, &audio).is_err() {
+                return Status::INVALID;
+            }
+            seat.next_patch = row.patch + 1;
+            seat.stopped = stop;
+            written.push(SpeechStepAnswerRepr {
+                samples: audio.len() as u64,
+                stop: u32::from(stop),
+                status: Status::OK.0,
+            });
+        }
+        match ffi::write_slice_within_call(function, answers, &written) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
+}
+
+/// The fixture's speech patches group (ABI 87 group 51).
+#[must_use]
+pub fn speech_patches_table() -> crate::plugin::api::SpeechPatchesApi {
+    crate::plugin::api::SpeechPatchesApi {
+        struct_size: std::mem::size_of::<crate::plugin::api::SpeechPatchesApi>(),
+        get_speech_patches: Some(get_speech_patches),
+        encode_reference: Some(encode_reference),
+        prefill_speech: Some(prefill_speech),
+        step_speech_rows: Some(step_speech_rows),
+    }
 }
 
 /// The fixture's step side rows group (ABI 78 group 50).
@@ -14138,6 +14502,7 @@ pub fn conforming_tables() -> PluginTables {
         prompt_chunk_run: OptionalApiTable::present(prompt_chunk_run_table()),
         region_lending: OptionalApiTable::present(region_lending_table()),
         step_side_rows: OptionalApiTable::present(step_side_rows_table()),
+        speech_patches: OptionalApiTable::present(speech_patches_table()),
         speech_window: OptionalApiTable::present(speech_window_table()),
         greedy_rows: OptionalApiTable::present(greedy_rows_table()),
         speech_synthesis: OptionalApiTable::present(speech_synthesis_table()),

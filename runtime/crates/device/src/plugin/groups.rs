@@ -214,6 +214,12 @@ pub enum FunctionGroup {
     /// routed-stream model's n-gram table rows, read from the model's file through the system's file cache). Declared
     /// only by a backend that serves schedule class 5; a model whose step reads no side rows refuses the word.
     StepSideRows = 50,
+    /// **A seated speech model streamed a patch at a time (ABI 87, ADR-0013 amendment of 2026-12-17 on speech
+    /// patches).** `get_speech_patches` says what the loaded model is, `encode_reference` writes a reference's latents,
+    /// `prefill_speech` runs a seat's positions (text ids and latent patches) and `step_speech_rows` makes each named
+    /// seat's next patch of samples from the row's noise, with its stop flag. The first group whose predicate lies in the
+    /// blob's second word.
+    SpeechPatches = 51,
 }
 
 /// What makes a group present.
@@ -330,6 +336,12 @@ macro_rules! capability_predicates {
             #[must_use]
             pub const fn bit(self) -> u32 {
                 self as u32
+            }
+
+            /// The predicate's flag as a mask over the 128 bits of both blob words (ABI 87).
+            #[must_use]
+            pub const fn mask(self) -> u128 {
+                1_u128 << self.bit()
             }
         }
     };
@@ -557,6 +569,11 @@ capability_predicates! {
     /// tokens from the previous picks (`PREVIOUS_PICK`); its pass waits on the device before the first layer that reads
     /// side rows until the host stages them behind it. A worker-hosted plugin declares it absent.
     SideRowsBehind = 63 => "side-rows-behind",
+    /// A seated speech model streamed a patch at a time (ABI 87, ADR-0013 amendment of 2026-12-17 on speech patches):
+    /// group 51's four words, mandatory under it and declared only beside `model-artifact-load`,
+    /// `model-execution-state` and `seat-lifecycle`. The first predicate of `CapabilityBlobRepr::predicates_high` (its
+    /// bit 0); the worker bridge carries the group.
+    SpeechPatches = 64 => "speech-patches",
 }
 
 impl fmt::Display for CapabilityPredicate {
@@ -928,6 +945,11 @@ pub enum GroupFunction {
     StageSideRows = 660,
     // ABI 79 appends the rows staged behind a chained call in flight.
     StageSideRowsBehind = 661,
+    // The speech patches decade (ABI 87).
+    GetSpeechPatches = 670,
+    EncodeReference = 671,
+    PrefillSpeech = 672,
+    StepSpeechRows = 673,
 }
 
 impl GroupFunction {
@@ -1159,6 +1181,10 @@ impl GroupFunction {
             Self::LendRegion => "lend_region",
             Self::StageSideRows => "stage_side_rows",
             Self::StageSideRowsBehind => "stage_side_rows_behind",
+            Self::GetSpeechPatches => "get_speech_patches",
+            Self::EncodeReference => "encode_reference",
+            Self::PrefillSpeech => "prefill_speech",
+            Self::StepSpeechRows => "step_speech_rows",
         }
     }
 
@@ -1523,6 +1549,12 @@ impl GroupFunction {
             // The input of a step, as `stage_side_rows` is; refused while draining, the call it would have released
             // fails at its collect, which the drain admits (ABI 79).
             Self::StageSideRowsBehind => DrainingAdmission::NewWork,
+            // What the loaded model is: an observation, as `get_voice` is (ABI 87).
+            Self::GetSpeechPatches => DrainingAdmission::Observation,
+            // A reference's latents, a prompt and a patch are new work, as `synthesize` and a step are.
+            Self::EncodeReference | Self::PrefillSpeech | Self::StepSpeechRows => {
+                DrainingAdmission::NewWork
+            }
         }
     }
 
@@ -1655,7 +1687,7 @@ const CORE_ENTRY: GroupEntry = PLUGIN_FUNCTION_GROUPS[0];
 /// this to decide what a declaration must contain, the bridge reads it to decide what may be
 /// called, the conformance suite reads it to decide what to exercise, and the ABI contract artifact
 /// is printed from it. There is no second copy to drift.
-pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
+pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 51] = [
     GroupEntry {
         group: FunctionGroup::Core,
         name: "core",
@@ -2559,6 +2591,28 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
         functions: &[
             GroupFunction::StageSideRows,
             GroupFunction::StageSideRowsBehind,
+        ],
+    },
+    GroupEntry {
+        group: FunctionGroup::SpeechPatches,
+        name: "speech-patches",
+        scope: "get_speech_patches, encode_reference, prefill_speech, step_speech_rows: what a seated speech model is; a reference's samples encoded to latent patches; a seat's positions (text ids and latent patches) run into its caches, leaving it at patch 0; each named seat's next patch of samples made from the row's noise, with its stop flag, a row's answer bit for bit the call naming it alone (ADR-0013 amendment of 2026-12-17 on speech patches)",
+        // **Group 38's predicates and its own**: a speech model's seats are handed out and given back through group 15's
+        // seat lifecycle words.
+        presence: GroupPresence::WhenAllDeclared {
+            predicates: &[
+                CapabilityPredicate::ModelArtifactLoad,
+                CapabilityPredicate::ModelExecutionState,
+                CapabilityPredicate::SeatLifecycle,
+                CapabilityPredicate::SpeechPatches,
+            ],
+            label: "model-artifact-load, model-execution-state, seat-lifecycle and speech-patches",
+        },
+        functions: &[
+            GroupFunction::GetSpeechPatches,
+            GroupFunction::EncodeReference,
+            GroupFunction::PrefillSpeech,
+            GroupFunction::StepSpeechRows,
         ],
     },
 ];

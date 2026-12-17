@@ -165,7 +165,7 @@ fn check(
     let predicates = adapter
         .capabilities(device)
         .map_err(|refusal| format!("capabilities: {refusal:?}"))?
-        .predicates;
+        .predicate_bits();
     static PARENT: u8 = 1;
     let endpoint = SourceParentEndpoint {
         struct_size: std::mem::size_of::<SourceParentEndpoint>(),

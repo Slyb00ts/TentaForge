@@ -522,16 +522,11 @@ impl<P: CardPort> NvidiaBackend<P> {
     pub(crate) fn capabilities(
         &self,
         device: DeviceHandle,
-        predicates: u64,
+        predicates: u128,
         compliance_scopes: u32,
     ) -> NvidiaResult<CapabilityBlobRepr> {
         self.device_raw(device)?;
-        Ok(CapabilityBlobRepr {
-            struct_size: std::mem::size_of::<CapabilityBlobRepr>(),
-            predicates,
-            compliance_scopes,
-            reserved: 0,
-        })
+        Ok(CapabilityBlobRepr::new(predicates, compliance_scopes))
     }
 
     /// The PCI address of the opened card (ADR-0031).

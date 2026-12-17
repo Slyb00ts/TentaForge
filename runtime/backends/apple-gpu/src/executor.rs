@@ -847,12 +847,10 @@ impl AppleBackend {
     /// What this device declares, from its own facts.
     pub fn capabilities(&self, device: DeviceHandle) -> AppleResult<CapabilityBlobRepr> {
         let facts = self.record(device)?.facts;
-        Ok(CapabilityBlobRepr {
-            struct_size: std::mem::size_of::<CapabilityBlobRepr>(),
-            predicates: capability::declared_predicates(Some(&facts)).bits(),
-            compliance_scopes: capability::apple_scopes(Some(&facts)).flags().bits(),
-            reserved: 0,
-        })
+        Ok(CapabilityBlobRepr::new(
+            capability::declared_predicates(Some(&facts)).bits(),
+            capability::apple_scopes(Some(&facts)).flags().bits(),
+        ))
     }
 
     /// Whether the device is alive.

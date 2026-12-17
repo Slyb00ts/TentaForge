@@ -1215,21 +1215,16 @@ impl CpuBackend {
     pub fn capabilities(
         &self,
         device: DeviceHandle,
-        predicates: u64,
+        predicates: u128,
         compliance_scopes: u32,
     ) -> CpuResult<CapabilityBlobRepr> {
         self.device_raw(device)?;
-        Ok(CapabilityBlobRepr {
-            struct_size: std::mem::size_of::<CapabilityBlobRepr>(),
-            predicates,
-            // The scopes this backend confirmed, not a literal zero. The zero was this backend's
-            // own — `abi-gaps.md` G10 blamed the ABI for a field the registry filled, and the
-            // registry gained `PluginDeclaration::with_scopes` for exactly this while the plugin
-            // went on writing nothing into it. A planner that asks a device what it is compliant
-            // *for* now gets the answer `capability::cpu_scopes` computes.
-            compliance_scopes,
-            reserved: 0,
-        })
+        // The scopes this backend confirmed, not a literal zero. The zero was this backend's
+        // own — `abi-gaps.md` G10 blamed the ABI for a field the registry filled, and the
+        // registry gained `PluginDeclaration::with_scopes` for exactly this while the plugin
+        // went on writing nothing into it. A planner that asks a device what it is compliant
+        // *for* now gets the answer `capability::cpu_scopes` computes.
+        Ok(CapabilityBlobRepr::new(predicates, compliance_scopes))
     }
 
     /// Whether the device is alive, which is the one telemetry answer that may not be empty.

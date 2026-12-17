@@ -81,14 +81,15 @@ fn main() -> io::Result<()> {
     let blob = adapter
         .capabilities(opened)
         .map_err(|refusal| io::Error::other(format!("get_capabilities: {refusal:?}")))?;
-    if blob.predicates != capability::declared_predicates().bits() {
+    if blob.predicate_bits() != capability::declared_predicates().bits() {
         return Err(io::Error::other(
             "the capability blob the device answered with is not the declaration",
         ));
     }
     println!(
         "capabilities predicates={:#x} scopes={:#x}",
-        blob.predicates, blob.compliance_scopes
+        blob.predicate_bits(),
+        blob.compliance_scopes
     );
 
     let health = adapter

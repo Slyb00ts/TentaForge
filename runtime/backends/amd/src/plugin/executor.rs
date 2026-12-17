@@ -1490,17 +1490,12 @@ impl AmdBackend {
     pub fn capabilities(
         &mut self,
         device: DeviceHandle,
-        predicates: u64,
+        predicates: u128,
         scopes: u32,
     ) -> AmdPluginResult<CapabilityBlobRepr> {
         self.admit_call(GroupFunction::GetCapabilities)?;
         self.device_raw(device)?;
-        Ok(CapabilityBlobRepr {
-            struct_size: std::mem::size_of::<CapabilityBlobRepr>(),
-            predicates,
-            compliance_scopes: scopes,
-            reserved: 0,
-        })
+        Ok(CapabilityBlobRepr::new(predicates, scopes))
     }
 
     // ---- memory ------------------------------------------------------------------------------

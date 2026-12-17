@@ -607,6 +607,10 @@ pub enum ModelOperation {
     Synthesize,
     /// ABI 43 (group 40): several requests of one sealed voice in one call, complete on return.
     SynthesizeRows,
+    /// ABI 87 (group 51): what a sealed speech model is. A model word, as `GetVoice` is.
+    GetSpeechPatches,
+    /// ABI 87 (group 51): a reference's samples encoded to latent patches by a sealed speech model, complete on return.
+    EncodeReference,
 }
 
 fn function(operation: ModelOperation) -> GroupFunction {
@@ -633,6 +637,8 @@ fn function(operation: ModelOperation) -> GroupFunction {
         ModelOperation::GetVoice => GroupFunction::GetVoice,
         ModelOperation::Synthesize => GroupFunction::Synthesize,
         ModelOperation::SynthesizeRows => GroupFunction::SynthesizeRows,
+        ModelOperation::GetSpeechPatches => GroupFunction::GetSpeechPatches,
+        ModelOperation::EncodeReference => GroupFunction::EncodeReference,
     }
 }
 
@@ -676,6 +682,8 @@ call_guard!(RunGraphCall);
 call_guard!(GetVoiceCall);
 call_guard!(SynthesizeCall);
 call_guard!(SynthesizeRowsCall);
+call_guard!(GetSpeechPatchesCall);
+call_guard!(EncodeReferenceCall);
 
 pub enum ModelCall<'a> {
     GetModelLoadCapability(GetModelLoadCapabilityCall<'a>),
@@ -700,6 +708,8 @@ pub enum ModelCall<'a> {
     GetVoice(GetVoiceCall<'a>),
     Synthesize(SynthesizeCall<'a>),
     SynthesizeRows(SynthesizeRowsCall<'a>),
+    GetSpeechPatches(GetSpeechPatchesCall<'a>),
+    EncodeReference(EncodeReferenceCall<'a>),
 }
 
 impl<'a> ModelCall<'a> {
@@ -727,6 +737,8 @@ impl<'a> ModelCall<'a> {
             Self::GetVoice(_) => ModelOperation::GetVoice,
             Self::Synthesize(_) => ModelOperation::Synthesize,
             Self::SynthesizeRows(_) => ModelOperation::SynthesizeRows,
+            Self::GetSpeechPatches(_) => ModelOperation::GetSpeechPatches,
+            Self::EncodeReference(_) => ModelOperation::EncodeReference,
         }
     }
 }
@@ -926,6 +938,14 @@ impl ModelPort {
                 permit: Some(permit),
             }),
             ModelOperation::SynthesizeRows => ModelCall::SynthesizeRows(SynthesizeRowsCall {
+                session,
+                permit: Some(permit),
+            }),
+            ModelOperation::GetSpeechPatches => ModelCall::GetSpeechPatches(GetSpeechPatchesCall {
+                session,
+                permit: Some(permit),
+            }),
+            ModelOperation::EncodeReference => ModelCall::EncodeReference(EncodeReferenceCall {
                 session,
                 permit: Some(permit),
             }),
@@ -1626,7 +1646,79 @@ impl<'a> SynthesizeRowsCall<'a> {
     }
 }
 
+impl<'a> GetSpeechPatchesCall<'a> {
+    pub fn prepare<B>(
+        self,
+        source: &'a CurrentSourceOperation<'a, B>,
+        expected_security: SecurityEnvelope,
+        model: &ModelFront,
+    ) -> PluginResult<PreparedVoiceWord<'a, B>> {
+        let (session, permit) = self.take();
+        prepare_voice_word(
+            session,
+            permit,
+            source,
+            expected_security,
+            model,
+            GroupFunction::GetSpeechPatches,
+        )
+    }
+}
+
+impl<'a> EncodeReferenceCall<'a> {
+    pub fn prepare<B>(
+        self,
+        source: &'a CurrentSourceOperation<'a, B>,
+        expected_security: SecurityEnvelope,
+        model: &ModelFront,
+    ) -> PluginResult<PreparedVoiceWord<'a, B>> {
+        let (session, permit) = self.take();
+        prepare_voice_word(
+            session,
+            permit,
+            source,
+            expected_security,
+            model,
+            GroupFunction::EncodeReference,
+        )
+    }
+}
+
 impl<'a, B> PreparedVoiceWord<'a, B> {
+    /// Asks what the speech model is (ABI 87).
+    pub fn dispatch_get_speech_patches(
+        mut self,
+    ) -> PendingModelResult<'a, crate::plugin::repr::SpeechPatchesInfoRepr, B> {
+        let function = GroupFunction::GetSpeechPatches;
+        self.permit.pending();
+        let context = self.binding.take_context(function);
+        let result = match context {
+            Some(context) => self.permit.call(self.binding.source, function, |adapter| {
+                adapter.get_speech_patches(self.model, &context)
+            }),
+            None => Err(malformed(function)),
+        };
+        pending(self.permit, result, self.binding)
+    }
+
+    /// Encodes a reference's samples into `latents` (ABI 87), answering the patch count.
+    pub fn dispatch_encode_reference(
+        mut self,
+        samples: &[f32],
+        latents: &mut [f32],
+    ) -> PendingModelResult<'a, u64, B> {
+        let function = GroupFunction::EncodeReference;
+        self.permit.pending();
+        let context = self.binding.take_context(function);
+        let result = match context {
+            Some(context) => self.permit.call(self.binding.source, function, |adapter| {
+                adapter.encode_reference(self.model, &context, samples, latents)
+            }),
+            None => Err(malformed(function)),
+        };
+        pending(self.permit, result, self.binding)
+    }
+
     pub fn owner(&self) -> RetainedOwnerView {
         self.binding.view()
     }

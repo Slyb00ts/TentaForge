@@ -3106,8 +3106,8 @@ fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
         .capabilities(sampling.device)
         .expect("the capabilities");
     assert_ne!(
-        declared.predicates
-            & (1_u64 << tenta_device::plugin::groups::CapabilityPredicate::SampledSoftCap.bit()),
+        declared.predicate_bits()
+            & tenta_device::plugin::groups::CapabilityPredicate::SampledSoftCap.mask(),
         0,
         "the device declares sampled-soft-cap"
     );

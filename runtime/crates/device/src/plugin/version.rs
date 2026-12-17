@@ -737,7 +737,20 @@ use std::fmt;
 /// and its wrapper 56 -> 64, so `PluginTables` grows 2456 -> 2464 and every group after 22 moves by 8; the bridge carries
 /// the word (opcode 139); conformance check 68 `let-go-drafting-is-admitted` (68 checks), 139 opcodes; ABI 85 is refused
 /// by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 86;
+///
+/// Version 87 (ADR-0013 amendment of 2026-12-17 on speech patches, ADR-0071) makes two changes. The capability
+/// predicates grow to 128 bits: `CapabilityBlobRepr` gains `predicates_high` after `predicates` (bits 64 to 127, 24 -> 32
+/// bytes), a bit no predicate names refused in either word, and the bridge carries both words. And it appends the
+/// optional group 51 `SpeechPatches` (predicate `speech-patches`, bit 64, declared only beside `model-artifact-load`,
+/// `model-execution-state` and `seat-lifecycle`) with four words, all mandatory under it: `get_speech_patches` (id
+/// 670, a `SpeechPatchesInfoRepr` of 88 bytes), `encode_reference` (671, a reference's samples to latent patches),
+/// `prefill_speech` (672, a `SpeechPrefillRepr` of 72 bytes: positions, latents, flow, cfg, least and most patches) and
+/// `step_speech_rows` (673, at most 32 `SpeechStepRowRepr` rows of 24 bytes, each answered by a 16-byte
+/// `SpeechStepAnswerRepr`, a row's answer bit for bit the call naming it alone). The wrapper is appended after group
+/// 50's, so `PluginTables` grows 2464 -> 2512 and no earlier offset moves; the bridge carries the group (opcodes 140 to
+/// 143); conformance checks 69 `speech-patches-admitted` and 70 `speech-row-alone-equals-batch` (70 checks), 143
+/// opcodes; ABI 86 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 87;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

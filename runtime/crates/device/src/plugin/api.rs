@@ -41,6 +41,9 @@ use crate::plugin::repr::{
 };
 use crate::plugin::repr::{SeatImageAnswerRepr, SeatImageLimitsRepr, SeatImageRepr};
 use crate::plugin::repr::{
+    SpeechPatchesInfoRepr, SpeechPrefillRepr, SpeechStepAnswerRepr, SpeechStepRowRepr,
+};
+use crate::plugin::repr::{
     TensorCompositionRepr, TensorLinkRepr, TensorMemberRepr, TensorPlacementQueryRepr,
     TensorPlacementRepr, TensorRankRepr,
 };
@@ -88,12 +91,48 @@ pub struct DeviceListRepr {
 #[repr(C)]
 pub struct CapabilityBlobRepr {
     pub struct_size: usize,
-    /// One bit per predicate, bit `CapabilityPredicate::bit`. A `u64` since ABI 30 (ADR-0058),
+    /// One bit per predicate, bits 0 to 63 of `CapabilityPredicate::bit`. A `u64` since ABI 30 (ADR-0058),
     /// whose `batched-prefill` is the first predicate past bit 31.
     pub predicates: u64,
+    /// **Bits 64 to 127 (ABI 87, ADR-0013 amendment of 2026-12-17 on speech patches)**: predicate bit `64 + n` is bit
+    /// `n` of this word, `speech-patches` its bit 0. A bit no predicate names must be zero, as in `predicates`.
+    pub predicates_high: u64,
     pub compliance_scopes: u32,
     /// Must be zero (ABI 30).
     pub reserved: u32,
+}
+
+impl CapabilityBlobRepr {
+    /// A blob declaring `predicates` (both words) and `compliance_scopes`, its size written and its
+    /// reserved word zero: the one constructor every backend answers `get_capabilities` with.
+    #[must_use]
+    pub const fn new(predicates: u128, compliance_scopes: u32) -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            predicates: predicates as u64,
+            predicates_high: (predicates >> 64) as u64,
+            compliance_scopes,
+            reserved: 0,
+        }
+    }
+
+    /// **Both predicate words as one set of 128 bits** (ABI 87): `predicates` the low word, `predicates_high` the high.
+    #[must_use]
+    pub const fn predicate_bits(&self) -> u128 {
+        (self.predicates as u128) | ((self.predicates_high as u128) << 64)
+    }
+
+    /// Writes a set of 128 predicate bits into both words (ABI 87).
+    pub const fn set_predicate_bits(&mut self, bits: u128) {
+        self.predicates = bits as u64;
+        self.predicates_high = (bits >> 64) as u64;
+    }
+
+    /// Whether the blob declares `predicate`, in whichever word its bit lies.
+    #[must_use]
+    pub const fn declares(&self, predicate: crate::plugin::groups::CapabilityPredicate) -> bool {
+        self.predicate_bits() & predicate.mask() != 0
+    }
 }
 
 /// What one execute carries, per submission and never cached.
@@ -1956,6 +1995,35 @@ api_table! {
 }
 
 api_table! {
+    /// **A seated speech model streamed a patch at a time (ABI 87, ADR-0013 amendment of 2026-12-17 on speech
+    /// patches).**
+    ///
+    /// Present with `model-artifact-load, model-execution-state, seat-lifecycle and speech-patches`; all four words are
+    /// mandatory under it. Every word is complete on return: no event is minted.
+    ///
+    /// * `get_speech_patches` (seatless, the sealed model and its load context as group 34's words take them) answers
+    ///   [`SpeechPatchesInfoRepr`]; the host writes [`SpeechPatchesInfoRepr::UNWRITTEN`] first and refuses an answer
+    ///   with a field left unwritten.
+    /// * `encode_reference` (seatless) reads a reference's mono samples at `reference_sample_rate`, a whole number of
+    ///   `reference_patch_samples` and at most `max_patches` patches, writes the VAE encoder's latents
+    ///   (`patch_frames x latent_width` floats a patch, `(patch, frame, channel)` order) and answers the patch count. A
+    ///   destination shorter than the input's patches is refused before any work.
+    /// * `prefill_speech` runs a seat that holds no position over [`SpeechPrefillRepr`]'s positions and leaves it at
+    ///   patch 0 with the request's constants; a seat holding positions is `INVALID`.
+    /// * `step_speech_rows` makes, for each [`SpeechStepRowRepr`] (at most 32, each slot once; the context names the
+    ///   workspace, as group 17's `step_rows`), the seat's next patch from the row's noise into the row's destination
+    ///   and answers [`SpeechStepAnswerRepr`]. A row's refusal is the row's; the call is refused whole only for its own
+    ///   shape. A row's samples and stop flag are bit for bit what the call naming that row alone answers. A step whose
+    ///   rows failed after they began to run answers `PARTIAL`, and the host releases every seat the call named.
+    SpeechPatchesApi, "SpeechPatchesApi", FunctionGroup::SpeechPatches, {
+        get_speech_patches: extern "C" fn(ModelHandle, *const ModelLoadContextRepr, *mut SpeechPatchesInfoRepr) -> Status => GroupFunction::GetSpeechPatches,
+        encode_reference: extern "C" fn(ModelHandle, *const ModelLoadContextRepr, SliceRepr<f32>, MutSliceRepr<f32>, *mut u64) -> Status => GroupFunction::EncodeReference,
+        prefill_speech: extern "C" fn(ExecutableHandle, *const SeatContextRepr, *const SpeechPrefillRepr) -> Status => GroupFunction::PrefillSpeech,
+        step_speech_rows: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<SpeechStepRowRepr>, SliceRepr<MutSliceRepr<f32>>, MutSliceRepr<SpeechStepAnswerRepr>) -> Status => GroupFunction::StepSpeechRows,
+    }
+}
+
+api_table! {
     /// **The load's own disk directory (ABI 66, ADR-0013 amendment of 2026-11-22 on the disk directory).**
     ///
     /// Present with `model-artifact-load` and `disk-directory` together: the word names a loading handle, which group 13
@@ -2039,6 +2107,8 @@ pub struct PluginTables {
     pub region_lending: OptionalApiTable<RegionLendingApi>,
     /// ABI 78 group 50: the host's side rows of a step.
     pub step_side_rows: OptionalApiTable<StepSideRowsApi>,
+    /// ABI 87 group 51: a seated speech model streamed a patch at a time.
+    pub speech_patches: OptionalApiTable<SpeechPatchesApi>,
 }
 
 impl PluginTables {
@@ -2100,6 +2170,7 @@ impl PluginTables {
             prompt_chunk_run: OptionalApiTable::absent(PromptChunkRunApi::empty()),
             region_lending: OptionalApiTable::absent(RegionLendingApi::empty()),
             step_side_rows: OptionalApiTable::absent(StepSideRowsApi::empty()),
+            speech_patches: OptionalApiTable::absent(SpeechPatchesApi::empty()),
         }
     }
 
@@ -2156,6 +2227,7 @@ impl PluginTables {
             FunctionGroup::PromptChunkRun => self.prompt_chunk_run.is_some()?,
             FunctionGroup::RegionLending => self.region_lending.is_some()?,
             FunctionGroup::StepSideRows => self.step_side_rows.is_some()?,
+            FunctionGroup::SpeechPatches => self.speech_patches.is_some()?,
         })
     }
 
@@ -2515,6 +2587,13 @@ impl PluginTables {
                     None
                 }
             }
+            FunctionGroup::SpeechPatches => {
+                if self.speech_patches.present != 0 {
+                    self.speech_patches.table.present(function)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -2576,6 +2655,7 @@ impl PluginTables {
         self.prompt_chunk_run.admit()?;
         self.region_lending.admit()?;
         self.step_side_rows.admit()?;
+        self.speech_patches.admit()?;
         Ok(())
     }
 

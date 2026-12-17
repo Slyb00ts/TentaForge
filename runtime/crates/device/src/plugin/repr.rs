@@ -9,6 +9,10 @@ use crate::plugin::error::{PluginRefusal, PluginResult, VariantSubject};
 use crate::plugin::groups::GroupFunction;
 use tenta_core_types::{ContentHash, SecurityContextId, TenantId};
 
+#[path = "repr_speech.rs"]
+mod speech;
+pub use speech::*;
+
 /// An opaque handle.
 ///
 /// Two numbers, and both of them matter. `raw` is the plugin's own identity for the thing; it means

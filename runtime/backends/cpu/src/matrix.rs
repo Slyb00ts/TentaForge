@@ -89,7 +89,7 @@ impl CpuWorld {
     /// `get_capabilities` against it is comparing the reported value with the declaration the
     /// registry admitted, not with a second copy of it written here.
     #[must_use]
-    pub fn expected_predicates(&self) -> u64 {
+    pub fn expected_predicates(&self) -> u128 {
         capability::declared_predicates().bits()
     }
 
@@ -419,7 +419,7 @@ pub fn through_adapter(
     let expected = if adapter.hosting() == tenta_device::plugin::hosting::HostingMode::WorkerProcess
     {
         world.expected_predicates()
-            & !(1_u64 << tenta_device::plugin::groups::CapabilityPredicate::TensorGraphAsync.bit())
+            & !tenta_device::plugin::groups::CapabilityPredicate::TensorGraphAsync.mask()
     } else {
         world.expected_predicates()
     };
@@ -433,7 +433,7 @@ pub fn through_adapter(
             // chapter 11 says the backend is compliant for, and the second used to cross as a zero
             // this backend wrote itself.
             Ok(blob) => held_if(
-                blob.predicates == expected
+                blob.predicate_bits() == expected
                     && blob.compliance_scopes == expected_scopes
                     && expected_scopes != 0,
             ),

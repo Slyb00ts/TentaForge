@@ -2159,8 +2159,8 @@ fn the_unit_tier_words_refuse_what_nobody_holds() {
     );
     let declared = super::capability::declared_predicates().bits();
     let weight_streaming =
-        1u64 << tenta_device::plugin::groups::CapabilityPredicate::WeightStreaming.bit();
-    let unit_tiers = 1u64 << tenta_device::plugin::groups::CapabilityPredicate::UnitTiers.bit();
+        tenta_device::plugin::groups::CapabilityPredicate::WeightStreaming.mask();
+    let unit_tiers = tenta_device::plugin::groups::CapabilityPredicate::UnitTiers.mask();
     assert_eq!(
         declared & (weight_streaming | unit_tiers),
         weight_streaming | unit_tiers

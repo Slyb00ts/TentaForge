@@ -294,6 +294,10 @@ pub struct DeviceCapabilities {
     /// group 50, ADR-0013 amendment of 2026-12-10 on side rows behind a step in flight). Declared only beside
     /// `step_side_rows` and `chained_greedy`; a worker-hosted plugin declares it absent.
     pub side_rows_behind: bool,
+    /// **ABI 87: a seated speech model streamed a patch at a time** (group 51 `SpeechPatches`, ADR-0013 amendment of
+    /// 2026-12-17 on speech patches). Declared only beside `model_artifact_load`, `model_execution_state` and
+    /// `seat_lifecycle`, where the backend computes every word for the loaded model.
+    pub speech_patches: bool,
     /// **ABI 73: a prefix handle attaches only at its own end** (ADR-0013 amendment of 2026-12-05 on handles at their
     /// own end): the device holds a windowed lane as a ring, and a handle keeps of it the blocks its end reads. Declared
     /// only beside `cache_sharing`.
@@ -415,6 +419,7 @@ impl DeviceCapabilities {
             region_lending: false,
             step_side_rows: false,
             side_rows_behind: false,
+            speech_patches: false,
             prefix_at_own_end: false,
             sampled_rows: false,
             speculative_sampling: false,

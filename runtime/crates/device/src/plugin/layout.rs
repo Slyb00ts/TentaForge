@@ -28,10 +28,11 @@ use crate::plugin::api::{
     PlacementCapabilitiesApi, PluginTables, PrefixTransferApi, PrefixTransferAsyncApi,
     PromptChunkRunApi, QueuesEventsApi, RecurrentSnapshotsApi, RefusalReasonApi, RegionLendingApi,
     SampledRowsApi, SeatImageApi, SeatLifecycleApi, ServingSupportApi, SharedGraphWeightsApi,
-    SpeculativeVerifyApi, SpeechBatchApi, SpeechSynthesisApi, SpeechWindowApi, StateApi,
-    StateEncodingApi, StateTieringApi, StateTransitionRepr, StepSideRowsApi, TelemetryHealthApi,
-    TensorCompositionApi, TensorExchangeApi, TensorGraphApi, TensorGraphAsyncApi, TensorSpanApi,
-    TowerAttachmentApi, WeightStreamingApi, WrongAnswerDeclarationRepr,
+    SpeculativeVerifyApi, SpeechBatchApi, SpeechPatchesApi, SpeechSynthesisApi, SpeechWindowApi,
+    StateApi, StateEncodingApi, StateTieringApi, StateTransitionRepr, StepSideRowsApi,
+    TelemetryHealthApi, TensorCompositionApi, TensorExchangeApi, TensorGraphApi,
+    TensorGraphAsyncApi, TensorSpanApi, TowerAttachmentApi, WeightStreamingApi,
+    WrongAnswerDeclarationRepr,
 };
 use crate::plugin::negotiation::NegotiationOfferRepr;
 use crate::plugin::repr::DiskDirectoryRepr;
@@ -70,6 +71,10 @@ use crate::plugin::repr::{
 use crate::plugin::repr::{SeatImageAnswerRepr, SeatImageLimitsRepr, SeatImageRepr};
 use crate::plugin::repr::{
     SourceOperationContext, SourceParentEndpoint, SourceParentReply, SourceParentRequest,
+};
+use crate::plugin::repr::{
+    SpeechFlowStepRepr, SpeechPatchesInfoRepr, SpeechPositionRepr, SpeechPrefillRepr,
+    SpeechStepAnswerRepr, SpeechStepRowRepr,
 };
 use crate::plugin::repr::{StepStateRepr, SynthesisRequestRepr, VoiceInfoRepr};
 use crate::plugin::repr::{
@@ -317,6 +322,14 @@ abi_types!(
     OptionalApiTable<StepSideRowsApi>,
     StepSideRowsApi,
     StepSideRowsRepr,
+    OptionalApiTable<SpeechPatchesApi>,
+    SpeechPatchesApi,
+    SpeechPatchesInfoRepr,
+    SpeechPositionRepr,
+    SpeechFlowStepRepr,
+    SpeechPrefillRepr,
+    SpeechStepRowRepr,
+    SpeechStepAnswerRepr,
 );
 
 const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout {
@@ -328,7 +341,7 @@ const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout 
 /// A row here is the contract. Changing one is changing the ABI, which is why it takes an edit in
 /// this file and a version bump, and why the artifact reads this list rather than measuring
 /// independently.
-pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
+pub const PINNED_LAYOUT: [AbiTypeLayout; 220] = [
     pinned("Status", 4, 4),
     pinned("OpaqueHandle", 16, 8),
     pinned("SliceRepr<u64>", 16, 8),
@@ -348,7 +361,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("BackendCreateInfo", 32, 8),
     pinned("DeviceEntryRepr", 56, 8),
     pinned("DeviceListRepr", 16, 8),
-    pinned("CapabilityBlobRepr", 24, 8),
+    pinned("CapabilityBlobRepr", 32, 8),
     pinned("BindInfoRepr", 232, 8),
     pinned("ExecuteInfoRepr", 288, 8),
     pinned("ExecuteResultRepr", 128, 8),
@@ -387,7 +400,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2464, 8),
+    pinned("PluginTables", 2512, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -541,6 +554,14 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("OptionalApiTable<StepSideRowsApi>", 32, 8),
     pinned("StepSideRowsApi", 24, 8),
     pinned("StepSideRowsRepr", 48, 8),
+    pinned("OptionalApiTable<SpeechPatchesApi>", 48, 8),
+    pinned("SpeechPatchesApi", 40, 8),
+    pinned("SpeechPatchesInfoRepr", 88, 8),
+    pinned("SpeechPositionRepr", 8, 4),
+    pinned("SpeechFlowStepRepr", 16, 4),
+    pinned("SpeechPrefillRepr", 72, 8),
+    pinned("SpeechStepRowRepr", 24, 8),
+    pinned("SpeechStepAnswerRepr", 16, 8),
 ];
 
 #[cfg(test)]
@@ -854,7 +875,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2464);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2512);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -993,6 +1014,66 @@ mod tests {
         // ABI 78 appends group 50's wrapper at the old end, 2416; the structure grows by its 24 bytes to 2440, and by
         // ABI 79's word in that wrapper to 2448.
         assert_eq!(std::mem::offset_of!(PluginTables, step_side_rows), 2432);
+        // ABI 87 appends group 51's wrapper at the old end, 2464; the structure grows by its 48 bytes to 2512.
+        assert_eq!(std::mem::offset_of!(PluginTables, speech_patches), 2464);
+    }
+
+    /// Group 51's table and representations, by size, alignment and every field offset (ABI 87).
+    #[test]
+    fn speech_patches_representations_are_laid_out_as_the_contract_states() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<SpeechPatchesApi>(), 40);
+        assert_eq!(offset_of!(SpeechPatchesApi, get_speech_patches), 8);
+        assert_eq!(offset_of!(SpeechPatchesApi, encode_reference), 16);
+        assert_eq!(offset_of!(SpeechPatchesApi, prefill_speech), 24);
+        assert_eq!(offset_of!(SpeechPatchesApi, step_speech_rows), 32);
+        assert_eq!(size_of::<OptionalApiTable<SpeechPatchesApi>>(), 48);
+        assert_eq!(offset_of!(OptionalApiTable<SpeechPatchesApi>, table), 8);
+        assert_eq!(size_of::<SpeechPatchesInfoRepr>(), 88);
+        assert_eq!(align_of::<SpeechPatchesInfoRepr>(), 8);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, out_sample_rate), 8);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, patch_samples), 12);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, patch_frames), 16);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, latent_width), 20);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, reference_sample_rate), 24);
+        assert_eq!(
+            offset_of!(SpeechPatchesInfoRepr, reference_patch_samples),
+            28
+        );
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, max_patches), 32);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, max_positions), 36);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, max_steps), 40);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, default_steps), 44);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, default_cfg), 48);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, default_min_patches), 52);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, text_vocab), 56);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, audio_start), 60);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, audio_end), 64);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, ref_start), 68);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, ref_end), 72);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, reserved), 76);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, stream_state_bytes), 80);
+        assert_eq!(size_of::<SpeechPositionRepr>(), 8);
+        assert_eq!(offset_of!(SpeechPositionRepr, value), 4);
+        assert_eq!(size_of::<SpeechFlowStepRepr>(), 16);
+        assert_eq!(offset_of!(SpeechFlowStepRepr, dt), 4);
+        assert_eq!(offset_of!(SpeechFlowStepRepr, guided), 8);
+        assert_eq!(offset_of!(SpeechFlowStepRepr, reserved), 12);
+        assert_eq!(size_of::<SpeechPrefillRepr>(), 72);
+        assert_eq!(offset_of!(SpeechPrefillRepr, positions), 8);
+        assert_eq!(offset_of!(SpeechPrefillRepr, latents), 24);
+        assert_eq!(offset_of!(SpeechPrefillRepr, flow), 40);
+        assert_eq!(offset_of!(SpeechPrefillRepr, cfg), 56);
+        assert_eq!(offset_of!(SpeechPrefillRepr, min_patches), 60);
+        assert_eq!(offset_of!(SpeechPrefillRepr, max_patches), 64);
+        assert_eq!(offset_of!(SpeechPrefillRepr, reserved), 68);
+        assert_eq!(size_of::<SpeechStepRowRepr>(), 24);
+        assert_eq!(offset_of!(SpeechStepRowRepr, patch), 4);
+        assert_eq!(offset_of!(SpeechStepRowRepr, noise), 8);
+        assert_eq!(size_of::<SpeechStepAnswerRepr>(), 16);
+        assert_eq!(align_of::<SpeechStepAnswerRepr>(), 8);
+        assert_eq!(offset_of!(SpeechStepAnswerRepr, stop), 8);
+        assert_eq!(offset_of!(SpeechStepAnswerRepr, status), 12);
     }
 
     /// Group 33's representation and table, by size, alignment and every field offset (ABI 32).
@@ -1410,11 +1491,12 @@ mod tests {
         assert_eq!(offset_of!(BatchedPrefillApi, prefill_rows), 8);
         assert_eq!(size_of::<OptionalApiTable<BatchedPrefillApi>>(), 24);
         assert_eq!(offset_of!(OptionalApiTable<BatchedPrefillApi>, table), 8);
-        // The capability blob's predicate mask is a `u64` from ABI 30 on.
-        assert_eq!(size_of::<CapabilityBlobRepr>(), 24);
+        // The capability blob's predicate mask is a `u64` from ABI 30 on, two from ABI 87 on.
+        assert_eq!(size_of::<CapabilityBlobRepr>(), 32);
         assert_eq!(offset_of!(CapabilityBlobRepr, predicates), 8);
-        assert_eq!(offset_of!(CapabilityBlobRepr, compliance_scopes), 16);
-        assert_eq!(offset_of!(CapabilityBlobRepr, reserved), 20);
+        assert_eq!(offset_of!(CapabilityBlobRepr, predicates_high), 16);
+        assert_eq!(offset_of!(CapabilityBlobRepr, compliance_scopes), 24);
+        assert_eq!(offset_of!(CapabilityBlobRepr, reserved), 28);
     }
 
     /// Group 32's representations and table, by size, alignment and every field offset (ABI 31; the

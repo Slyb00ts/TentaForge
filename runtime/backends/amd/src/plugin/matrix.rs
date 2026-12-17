@@ -90,7 +90,7 @@ impl AmdWorld {
 
     /// The capability bitset this backend must report.
     #[must_use]
-    pub fn expected_predicates(&self) -> u64 {
+    pub fn expected_predicates(&self) -> u128 {
         capability::declared_predicates().bits()
     }
 
@@ -448,7 +448,7 @@ pub fn through_adapter<A: WorkerTransport>(
         "capabilities_are_exactly_the_declared_set",
         match adapter.capabilities(device) {
             Ok(blob) => held_if(
-                blob.predicates == expected
+                blob.predicate_bits() == expected
                     && blob.compliance_scopes == expected_scopes
                     && expected_scopes != 0,
             ),
