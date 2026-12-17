@@ -5030,6 +5030,33 @@ impl GreedyPickRepr {
     /// The token of a row that held no number (every element `NaN`).
     pub const NONE_TOKEN: u32 = u32::MAX;
 
+    /// **The token the record chooses, if any** (the review of `9edf74d9b`): `None` for a row with no number
+    /// ([`Self::NONE_TOKEN`]) and for a row with no candidate above negative infinity, whose record names the first word
+    /// at negative infinity ([`Self::of_row`]: `[NaN, -inf, -inf]` answers word 1, as ONNX ArgMax does) beside
+    /// `candidates == 0`, the row a suppressed word's mask leaves when it was the row's only number. Every reader that
+    /// turns a greedy record into a next input, a chained entry, a draft anchor, an accepted correction or a published
+    /// token reads it through here; the record itself is the device's answer and stays as it is.
+    #[must_use]
+    pub const fn chosen(&self) -> Option<u32> {
+        if self.token == Self::NONE_TOKEN || self.candidates == 0 {
+            None
+        } else {
+            Some(self.token)
+        }
+    }
+
+    /// **The record of a device's four words** `[token, candidates, value, reserved]`, as a backend reads them back.
+    #[must_use]
+    pub const fn of_words(words: [u32; 4]) -> Self {
+        let [token, candidates, value, reserved] = words;
+        Self {
+            token,
+            candidates,
+            value,
+            reserved,
+        }
+    }
+
     /// **The pick of `row`**: the one definition of the rule on the device side, which the fixture
     /// and the CPU backend answer with and every backend's record must equal.
     #[must_use]

@@ -163,7 +163,13 @@ mod real {
                                     at = end;
                                 }
                                 position[i] = ids.len();
-                                next_token[i] = engine.greedy(1)?[0];
+                                // the prompt's head row, read through the pick's definition: a row with no
+                                // candidate selects no token, and the harness refuses it
+                                next_token[i] = tenta_device::plugin::repr::GreedyPickRepr::of_row(
+                                    &engine.logits(last - 1)?,
+                                )
+                                .chosen()
+                                .ok_or("a row holds no number above negative infinity, so it selects no token")?;
                                 outcomes[i].tokens.push(t0.elapsed().as_secs_f64());
                                 if dump.is_some() || compare.is_some() {
                                     outcomes[i].first_logits = engine.logits(last - 1)?;
@@ -187,7 +193,15 @@ mod real {
                                     })
                                     .collect();
                                 engine.step(&rows, 1)?;
-                                let picked = engine.greedy(rows.len())?;
+                                let picked = engine
+                                    .greedy_picks(rows.len())?
+                                    .into_iter()
+                                    .map(|pick| {
+                                        tenta_device::plugin::repr::GreedyPickRepr::of_words(pick)
+                                            .chosen()
+                                            .ok_or("a row holds no number above negative infinity, so it selects no token")
+                                    })
+                                    .collect::<Result<Vec<u32>, _>>()?;
                                 let now = t0.elapsed().as_secs_f64();
                                 for (k, &i) in live.iter().enumerate() {
                                     position[i] += 1;

@@ -214,19 +214,19 @@ impl PassAnswers {
     }
 
     /// **The greedy token of answered row `row`**: its pick's, or `GreedyPickRepr::of_row`'s of its
-    /// logits; `None` for a row that held no number, or past the answers.
+    /// logits, as `GreedyPickRepr::chosen` reads it; `None` for a row that held no number or no candidate above negative
+    /// infinity (a masked word is never a draft's anchor), or past the answers.
     pub(crate) fn token(&self, row: usize) -> Option<u32> {
         let before = self.picked.iter().take(row).filter(|flag| **flag).count();
-        let token = if self.picked.get(row).copied().unwrap_or(false) {
-            self.picks.get(before)?.token
+        if self.picked.get(row).copied().unwrap_or(false) {
+            self.picks.get(before)?.chosen()
         } else {
             let at = (row - before) * self.vocabulary;
             tenta_device::plugin::repr::GreedyPickRepr::of_row(
                 self.rows.get(at..at + self.vocabulary)?,
             )
-            .token
-        };
-        (token != tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN).then_some(token)
+            .chosen()
+        }
     }
 }
 
@@ -3081,6 +3081,27 @@ mod imp {
             }
         }
 
+        /// **The host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`): the attached drafter feeds it nothing
+        /// more and drafts it nothing; a DFlash drafter lets its context go at the next pass that carries it, and the
+        /// hybrid's DSpine and MTP heads drop their parked proposals at the word and their state at that pass. The mark
+        /// stands until the seat's next request starts. Any other engine holds no drafter.
+        pub(crate) fn let_go_drafting(&mut self, seat: usize) {
+            match self {
+                Self::Dense(engine) => engine.let_go_drafting(seat),
+                Self::Hybrid(engine) => engine.let_go_drafting(seat),
+                _ => {}
+            }
+        }
+
+        /// **Whether the host's gate let `seat` go and its next request has not started** (ABI 86), for any drafter.
+        pub(crate) fn drafting_let_go(&self, seat: usize) -> bool {
+            match self {
+                Self::Dense(engine) => engine.drafter_let_go(seat),
+                Self::Hybrid(engine) => engine.drafting_let_go_of(seat),
+                _ => false,
+            }
+        }
+
         /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48, `prompt_end`): a drafter skips
         /// the rows its window will not hold by then (a hybrid engine's whole passes, either engine's follows' leading
         /// rows).
@@ -3324,6 +3345,15 @@ mod imp {
             }
         }
 
+        /// Tests: whether the MTP head holds a draft made ahead for `seat`, and the positions its cache follows.
+        #[cfg(test)]
+        pub(crate) fn mtp_seat_view(&self, seat: usize) -> Option<(bool, usize)> {
+            match self {
+                Self::Hybrid(engine) => engine.mtp_seat_view(seat),
+                _ => None,
+            }
+        }
+
         /// One MTP draft pass over `(seat, token)` requests, bypassing the ahead-of-time draft.
         #[cfg(test)]
         pub(crate) fn mtp_batch(
@@ -3439,7 +3469,10 @@ mod imp {
                     engine.mtp_draft(device.metal(), &view, seat, last_token, depth)
                 }
                 Self::Dense(engine) if engine.dflash_block() > 0 => {
-                    engine.note_draft_asked(seat);
+                    // a seat the gate let go asks nothing of the draft gate either (ABI 86)
+                    if !engine.drafter_let_go(seat) {
+                        engine.note_draft_asked(seat);
+                    }
                     engine.dflash_draft_one(device.metal(), &view, seat, last_token, depth)
                 }
                 Self::Dense(_)
@@ -4507,6 +4540,14 @@ mod imp {
         }
 
         pub(crate) fn note_prompt_end(&mut self, _seat: usize, _prompt_end: Option<usize>) {
+            match *self {}
+        }
+
+        pub(crate) fn let_go_drafting(&mut self, _seat: usize) {
+            match *self {}
+        }
+
+        pub(crate) fn drafting_let_go(&self, _seat: usize) -> bool {
             match *self {}
         }
 

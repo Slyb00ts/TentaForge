@@ -50,6 +50,13 @@ fn group_refuses(what: &str) -> EngineError {
     ))
 }
 
+/// **The answer to every drafter word**: the group runs no verification yet, so no drafter attaches to it. The plan reads
+/// the same words before it prices one ([`super::tensor_group_drafter_gap`]), so no start charges a rank for a drafter
+/// this group never attaches.
+pub(super) fn drafter_refused() -> EngineError {
+    group_refuses("a drafter")
+}
+
 impl GroupRank for NvidiaStreamEngine {
     type Passes = ();
 
@@ -270,18 +277,13 @@ impl StepEngine for TensorGroup<NvidiaStreamEngine> {
         self.snapshot_page_bytes()
     }
 
-    /// A block of the group's pool: every rank's QSA layers' key and value halves of its own key heads and slice.
     /// A block of the one pool on every rank: its own key heads' keys and values and every QSA layer's indexer lane
-    /// (whole on each rank, allocated beside its pools for every block), so the pool's bytes are the ranks' sum.
+    /// (whole on each rank, allocated beside its pools for every block,
+    /// [`NvidiaStreamEngine::pool_block_bytes_with_lanes`]), so the pool's bytes are the ranks' sum.
     fn pool_block_bytes(&self) -> Option<u64> {
         self.ranks
             .iter()
-            .map(|rank| {
-                StepEngine::pool_block_bytes(rank).map(|bytes| {
-                    bytes
-                        + rank.shape.stage_attention_layers() as u64 * rank.shape.index_lane_bytes()
-                })
-            })
+            .map(NvidiaStreamEngine::pool_block_bytes_with_lanes)
             .sum::<Option<u64>>()
     }
 
@@ -431,7 +433,7 @@ impl StepEngine for TensorGroup<NvidiaStreamEngine> {
     fn cancel_verify(&mut self, _slot: u32) {}
 
     fn attach_dflash(&mut self, _shape: &DFlashShape, _image: &[u8]) -> R<()> {
-        Err(group_refuses("a drafter"))
+        Err(drafter_refused())
     }
 
     fn detach_dflash(&mut self) {}
@@ -453,6 +455,6 @@ impl StepEngine for TensorGroup<NvidiaStreamEngine> {
         _want: usize,
         _held: &[usize],
     ) -> R<Vec<u32>> {
-        Err(group_refuses("a drafter"))
+        Err(drafter_refused())
     }
 }

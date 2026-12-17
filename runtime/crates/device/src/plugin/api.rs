@@ -1106,7 +1106,10 @@ api_table! {
     /// for it (a chained step it held back for a draft, a chain it broke for one), until the seat's next request starts
     /// at position zero. A seat whose step is in flight is let go at the backend's next pass boundary, never inside that
     /// step; the word reads no ticket and changes no row of any step. `OK` with no effect where no drafter is attached
-    /// or the seat holds no context; a `draft` naming the seat afterwards writes nothing.
+    /// or the seat holds no context; a `draft` naming the seat afterwards writes nothing. The host may send it at a
+    /// request's open, before its prompt (2026-12-17, the break-even row at the seating): a backend that keeps the seat
+    /// out until its promise is given back (AMD) captures nothing of that prompt, and one that starts it again at the
+    /// prompt's run from position zero feeds it until its idle rule, as before the word; no draft is asked of it.
     ///
     /// **Complete on return**, as group 17 is: no event is minted and no token is an authorization.
     SpeculativeVerifyApi, "SpeculativeVerifyApi", FunctionGroup::SpeculativeVerify, {

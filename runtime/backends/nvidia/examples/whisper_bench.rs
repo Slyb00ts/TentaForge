@@ -346,7 +346,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let logits = engine.logits(row)?;
                         assert_eq!(argmax(&logits), picks[row][0], "the card's pick differs");
                     }
-                    picks[row][0]
+                    tenta_device::plugin::repr::GreedyPickRepr::of_words(picks[row])
+                        .chosen()
+                        .ok_or(
+                            "a row holds no number above negative infinity, so it selects no token",
+                        )?
                 } else if let Some(all) = &bulk {
                     mix(run == 1, &all[row]);
                     argmax(&all[row])

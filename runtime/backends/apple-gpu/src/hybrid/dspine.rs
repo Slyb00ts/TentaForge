@@ -723,6 +723,15 @@ impl HybridEngine {
         }
     }
 
+    /// **The host's gate let `seat` go** (ABI 86): the DSpine head's proposals made ahead, its record of the target's
+    /// choices and its asking are dropped; its context goes at the next pass that carries it
+    /// (`HybridEngine::heads_let_go_at_pass`).
+    pub(crate) fn dspine_let_go(&mut self, seat: usize) {
+        if let Some(state) = self.dspine.as_mut() {
+            state.forget_drafts(seat);
+        }
+    }
+
     /// **Starts `seat`'s DSpine context at `position`**, as if its ring had slid past everything
     /// before it (a seat attached to a snapshot whose positions this engine's passes never ran).
     pub(crate) fn dspine_start_at(&mut self, seat: usize, position: usize) {

@@ -182,9 +182,10 @@ pub fn wide_pass_ceiling(compute_capability: Option<(u32, u32)>) -> u64 {
     wide_pass_of(compute_capability).map_or(0, |entry| entry.rows)
 }
 
-/// The bytes one rank of a tensor group of `ranks` allocates outside its weights and pool for `limits`: its widest rank's
-/// step buffers and the key-split prompt attention's workspace, and the exchange (the figures `get_tensor_placement`
-/// answers). `None` when the group cannot be cut.
+/// The bytes one rank of a tensor group of `ranks` allocates outside its weights and pool for `limits`: its widest
+/// rank's step buffers and the key-split prompt attention's workspace where the rank allocates it
+/// ([`EngineShape::split_workspace_held`]: none for a rank that holds the one-row attention), and the exchange (the
+/// figures `get_tensor_placement` answers). `None` when the group cannot be cut.
 pub(crate) fn tensor_rank_working_bytes(
     whole: &EngineShape,
     ranks: usize,
@@ -197,15 +198,15 @@ pub(crate) fn tensor_rank_working_bytes(
     let shapes = crate::tp::rank_shapes(whole, ranks).ok()?;
     let widest = shapes
         .iter()
-        .map(|rank| rank.working_bytes(limits) + rank.split_workspace_bytes(&loaded) as u64)
+        .map(|rank| rank.working_bytes(limits) + rank.split_workspace_held(&loaded) as u64)
         .max()?;
     Some(widest.saturating_add(crate::tp::exchange_bytes(whole, limits, ranks)))
 }
 
 /// The working set a hybrid engine adds at `entry.rows` over the floor's rows, from the shape alone (one seat, 2,048
 /// positions): the figure [`wide_pass_rows`] holds to the card's `1 / card_fraction`. In a tensor group of `ranks` (more
-/// than one) it is the added bytes of one rank (its share of the buffers, its attention workspace and its exchange), which
-/// is the card each rank must fit.
+/// than one) it is the added bytes of one rank (its share of the buffers, its key-split attention workspace where it
+/// allocates one, and its exchange), which is the card each rank must fit.
 fn wide_pass_added_bytes(engine: &EngineShape, entry: &WidePass, ranks: u64) -> Option<u64> {
     let at = |rows: u64| {
         let limits = engine_limits_rows(1, 2048, NVIDIA_PROMPT_PASS, rows, None).ok()?;

@@ -36,7 +36,8 @@ pub(crate) fn picks(
     call: impl Fn() -> String,
 ) {
     for (index, pick) in picks.iter().enumerate() {
-        if pick.token == GreedyPickRepr::NONE_TOKEN {
+        // a row with no number, or no candidate above negative infinity (its record names a word at negative infinity)
+        if pick.chosen().is_none() {
             let (slot, position) = entry(index);
             name(
                 word,

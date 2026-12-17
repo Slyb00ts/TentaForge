@@ -106,6 +106,17 @@ fn fail<E: std::fmt::Debug>(e: E) -> EngineError {
     EngineError(format!("{e:?}"))
 }
 
+/// **Why an in-process tensor group of a model of `shape` attaches no DFlash drafter yet**, `None` where its engine
+/// attaches one: the routed stream engine's group (a shape that names a routed stream, the group placement's own
+/// discriminant) runs no verification, an open gap, and answers every drafter word by this same text, so the host plans
+/// no drafter for it and prices none on any rank.
+#[must_use]
+pub fn tensor_group_drafter_gap(
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+) -> Option<String> {
+    (shape.stream.stream_present != 0).then(|| stream_group::drafter_refused().0)
+}
+
 /// **What a tensor group asks of its rank engine** (the hybrid [`Engine`], the [`DenseEngine`]): the name of the card it
 /// runs on, the wait for its queued work and its exchange's record, and what the group keeps of the passes it chooses for it.
 pub trait GroupRank: Send + 'static {

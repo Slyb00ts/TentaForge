@@ -1643,6 +1643,15 @@ impl Gemma4Drafter {
         if self.contexts.let_go_for_good(seat) {
             self.context_moved();
         }
+        // (left out to its request's end, so a word before its prompt keeps the prompt's run from zero from opening a
+        // context or capturing for it; taken in when its promise is given back, [`Self::take_in`])
+        self.contexts.leave_out(seat);
+    }
+
+    /// **`seat`'s promise was given back** (its request is over): a seat the host's gate let go
+    /// ([`Self::let_go_for_good`]) may draft again in its next request (`DraftContexts::take_in`).
+    pub(crate) fn take_in(&mut self, seat: usize) {
+        self.contexts.take_in(seat);
     }
 
     /// Whether `seat`'s context started within the last [`LIVE_STEPS`] steps (past the line it is kept).
@@ -2553,14 +2562,15 @@ impl Gemma4Engine {
 
     /// **Decides whether the step about to run captures for the drafter** (`seats` its runs' seats, `firsts` its runs'
     /// first positions): where a seat feeds the drafter (`DraftContexts::feeds`) or a run starts at position zero (a context
-    /// may start there), or where the seats do not name every run.
+    /// may start there, but for a seat the host's gate let go before its prompt, `DraftContexts::left_out`), or where the
+    /// seats do not name every run.
     pub(super) fn capture_for(&mut self, seats: &[usize], firsts: &[usize]) {
         if let Some(drafter) = self.dflash.as_mut() {
             drafter.captures = seats.len() != firsts.len()
-                || seats
-                    .iter()
-                    .zip(firsts)
-                    .any(|(seat, first)| *first == 0 || drafter.contexts.feeds(*seat));
+                || seats.iter().zip(firsts).any(|(seat, first)| {
+                    (*first == 0 && !drafter.contexts.left_out(*seat))
+                        || drafter.contexts.feeds(*seat)
+                });
         }
     }
 
@@ -2690,7 +2700,12 @@ impl Gemma4Engine {
                 .filter(|draw| **draw != super::RowDraw::Row)
                 .filter_map(|_| {
                     let token = match picked.get(pick)? {
-                        super::Picked::Greedy(record) => Some(record.token),
+                        // a record with no candidate is no token: the shared walk stops at it and anchors nothing
+                        super::Picked::Greedy(record) => Some(
+                            record
+                                .chosen()
+                                .unwrap_or(tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN),
+                        ),
                         super::Picked::Sampled(_) => None,
                     };
                     pick += 1;

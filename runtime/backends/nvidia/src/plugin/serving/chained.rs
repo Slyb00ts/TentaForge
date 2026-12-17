@@ -386,7 +386,7 @@ impl<E: StepEngine> ServedModel<E> {
             ));
         }
         self.engine
-            .stage_side_rows_behind(&keys, rows)
+            .stage_side_rows_behind(&keys, Some(rows))
             .map_err(engine_failed("engine-stage-side-rows-behind"))?;
         self.chained.rounds.mark_staged_behind(ticket);
         Ok(())
@@ -429,6 +429,16 @@ impl<E: StepEngine> ServedModel<E> {
         answers: &mut [GreedyPickRepr],
     ) -> NvidiaResult<u64> {
         let seats = self.chained.rounds.seats_of(key);
+        // **a round none of whose steps takes a side row** (ABI 79, the review of `9edf74d9b`: every source pick no
+        // token): no stage crosses for it, so it is landed here on token zero's rows and zeros, as a no-token row of a
+        // mixed stage is, and completes, its records answered no token by the shared book; a landing the engine refuses
+        // leaves it unstaged, failed at its collect as a round whose rows never came
+        if self.chained.rounds.behind_takes_no_row(key)
+            && let Ok(keys) = self.chained.rounds.side_rows_behind(key.1)
+            && self.engine.stage_side_rows_behind(&keys, None).is_ok()
+        {
+            self.chained.rounds.mark_staged_behind(key.1);
+        }
         let engine = &self.engine;
         let collected = self.chained.rounds.collect(
             key,
@@ -456,13 +466,13 @@ impl<E: StepEngine> ServedModel<E> {
                     let reach = usize::try_from(step.reach).unwrap_or(usize::MAX);
                     self.seats.set_held(step.seat, reach);
                     self.seats.set_occupancy(step.seat, share);
-                    // a row's greedy pick names its seat's next draft, past it (a pick that is no token names none)
-                    if (pick.token as usize) < self.vocabulary {
-                        self.engine.dflash_expect_after(
-                            step.seat,
-                            reach.saturating_sub(1),
-                            pick.token,
-                        );
+                    // a row's greedy pick names its seat's next draft, past it (a pick that is no token, or has no
+                    // candidate above negative infinity, names none)
+                    if let Some(token) = pick.chosen()
+                        && (token as usize) < self.vocabulary
+                    {
+                        self.engine
+                            .dflash_expect_after(step.seat, reach.saturating_sub(1), token);
                     }
                 }
                 // the rings drop once no chained pass is left to read a row a drop moves

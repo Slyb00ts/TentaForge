@@ -425,7 +425,8 @@ impl<E: StepEngine> ServedModel<E> {
                     .iter()
                     .skip(greedy_at)
                     .take(run.tokens.len())
-                    .map(|record| record.token)
+                    // a record with no candidate is no token: the shared walk stops at it and anchors nothing
+                    .map(|record| record.chosen().unwrap_or(GreedyPickRepr::NONE_TOKEN))
                     .collect();
                 greedy_at += run.tokens.len();
                 picks

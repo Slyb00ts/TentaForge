@@ -566,6 +566,12 @@ pub(crate) struct HybridEngine {
     source_file: [u8; 32],
     /// Prompt passes the drafter passed over (ABI 48), since the engine was cut.
     passed_over: u64,
+    /// **The seats the host's gate let go** (ABI 86, the review of `8bdb5ba7b`, High 5): the engine's mark for a DSpine
+    /// or an MTP head (the DFlash drafter keeps its own, `DflashState::let_go`), from the word until the seat's next
+    /// request starts (a run from position zero, a clear, a retire). Such a seat is drafted for by no head, directly or
+    /// ahead; its proposals made ahead were dropped at the word, and its head's context goes at the next pass that
+    /// carries it.
+    drafting_let_go: Vec<bool>,
     /// **`--diagnostics dump-features`'s recorder** (`crate::feature_dump`): `None` unless the
     /// operator switched it on, and then no DFlash drafter attaches beside it.
     dump: Option<Box<crate::feature_dump::FeatureDump>>,
@@ -1376,6 +1382,7 @@ impl HybridEngine {
                 .first()
                 .map_or([0; 32], |source| *source.source_artifact_hash.digest()),
             passed_over: 0,
+            drafting_let_go: Vec::new(),
             dump,
             picks: Some(picks),
             chain_lanes: crate::engine::ChainLanes::default(),
@@ -2300,6 +2307,7 @@ impl HybridEngine {
         self.disown(device, seat)?;
         // Its drafter ring goes back to the pool.
         self.dflash_reset(seat);
+        self.clear_let_go(seat);
         // its checkpoint goes back to the shared table, a spare (the one hysteresis rule)
         self.spare_checkpoint(seat)?;
         self.end_pending(seat)
@@ -3267,6 +3275,7 @@ impl HybridEngine {
         self.mtp_reset(seat);
         self.dflash_reset(seat);
         self.dspine_reset(seat);
+        self.clear_let_go(seat);
         cleared.and(ended)
     }
 

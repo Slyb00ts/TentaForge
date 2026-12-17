@@ -491,7 +491,9 @@ fn greedy_rules(
         );
         return Ok(false);
     }
-    let mut next = pick[0].token;
+    let mut next = pick[0]
+        .chosen()
+        .ok_or("a row holds no number above negative infinity, so it selects no token")?;
     let mut at = prompt.len() as u64;
     let mut held = 1_usize;
     for round in 0..12_u32 {
@@ -543,7 +545,9 @@ fn greedy_rules(
                 println!("greedy round {round}: the step's answer differs (flag {flag})");
                 return Ok(false);
             }
-            next = GreedyPickRepr::of_row(&reference).token;
+            next = GreedyPickRepr::of_row(&reference)
+                .chosen()
+                .ok_or("a row holds no number above negative infinity, so it selects no token")?;
             at += 1;
         } else {
             let tokens: Vec<u32> = std::iter::once(next)
@@ -590,7 +594,7 @@ fn greedy_rules(
                 return Ok(false);
             }
             let mut kept = 0;
-            while kept + 1 < tokens.len() && tokens[kept + 1] == expected[kept].token {
+            while kept + 1 < tokens.len() && Some(tokens[kept + 1]) == expected[kept].chosen() {
                 kept += 1;
             }
             let commits: Vec<CommitVerifiedRepr> = [0_u32, 1]
@@ -605,7 +609,9 @@ fn greedy_rules(
             adapter
                 .commit_verified(seat, &commits)
                 .map_err(|refusal| format!("commit_verified: {refusal:?}"))?;
-            next = expected[kept].token;
+            next = expected[kept]
+                .chosen()
+                .ok_or("a row holds no number above negative infinity, so it selects no token")?;
             at += kept as u64 + 1;
         }
         held += 1;

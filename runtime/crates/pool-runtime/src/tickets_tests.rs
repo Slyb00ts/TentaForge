@@ -1026,3 +1026,62 @@ fn side_rows_behind_a_call_are_keyed_by_the_picks_collected_for_its_seats() {
     );
     assert_eq!(completed, 1, "a staged call settles");
 }
+
+/// **A call behind whose every step read a pick that is no token takes no row** (ABI 79, the review of `9edf74d9b`): it
+/// is named so ([`ChainedRounds::behind_takes_no_row`]) once the round before is collected, the backend marks it staged
+/// with nothing to cross, and its collect answers every step the no-token record. A call one of whose steps still takes
+/// a row is not, nor a call before the round it reads is collected, nor one staged already.
+///
+/// **Mutation caught:** answering `true` for a call with one keyed step (its rows would never be staged and the pass would
+/// run on zeros where a token was owed), or for a call whose source round is still live.
+#[test]
+fn a_call_behind_picks_of_no_token_takes_no_row_and_answers_no_token() {
+    for (first, takes_none) in [
+        (
+            &[GreedyPickRepr::NONE_TOKEN, GreedyPickRepr::NONE_TOKEN][..],
+            true,
+        ),
+        (&[GreedyPickRepr::NONE_TOKEN, 22][..], false),
+    ] {
+        let mut book = first_round(first);
+        let steps = book
+            .plan(&[previous(0, 5), previous(1, 10)], seat)
+            .expect("a round behind");
+        book.start((5, 2), ChainedWord::Greedy, steps, Ok(round(&[41, 42])));
+        book.await_side_rows((5, 2));
+        assert!(
+            !book.behind_takes_no_row((5, 2)),
+            "the call before it is still live"
+        );
+        let mut two = [GreedyPickRepr::default(); 2];
+        book.collect(
+            (5, 1),
+            ChainedWord::Greedy,
+            &mut two,
+            &mut [],
+            finish,
+            |error| Refused::Device(error.to_string()),
+        )
+        .expect("the first round");
+        assert_eq!(book.behind_takes_no_row((5, 2)), takes_none, "{first:?}");
+        assert!(!book.behind_takes_no_row((5, 1)), "a ticket no longer live");
+        if !takes_none {
+            continue;
+        }
+        book.mark_staged_behind(2);
+        assert!(!book.behind_takes_no_row((5, 2)), "staged once");
+        book.collect(
+            (5, 2),
+            ChainedWord::Greedy,
+            &mut two,
+            &mut [],
+            finish,
+            |error| Refused::Device(error.to_string()),
+        )
+        .expect("the call taking no row");
+        assert!(
+            two.iter().all(|pick| pick.chosen().is_none()),
+            "every step answers no token: {two:?}"
+        );
+    }
+}

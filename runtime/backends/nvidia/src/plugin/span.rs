@@ -2621,7 +2621,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn stage_side_rows_behind(
         &mut self,
         keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
-        rows: &tenta_device::plugin::repr::StepSideRows,
+        rows: Option<&tenta_device::plugin::repr::StepSideRows>,
     ) -> Result<(), EngineError> {
         match self {
             Self::Stream(engine) => StepEngine::stage_side_rows_behind(&mut **engine, keys, rows),
@@ -4121,7 +4121,9 @@ pub(crate) fn tensor_placement_with(
     let group_tables =
         super::runtime_overhead::registration_table_bytes(compute_capability, registered, 0);
     // Each rank is answered its own working set, priced by the shared model; the key-split prompt attention's workspace
-    // is one more allocation of its pass scratch: the half-probability attention is the default of a rank.
+    // is one more allocation of its pass scratch where the rank allocates it (`EngineShape::split_workspace_held`: a
+    // rank that holds the one-row attention, every rank that loads, allocates none; the 27B's pair priced 830,668,800
+    // bytes a card it never held)
     let working = shapes
         .iter()
         .map(|rank| {
@@ -4135,9 +4137,9 @@ pub(crate) fn tensor_placement_with(
                 ),
                 false,
             );
-            parts.pass_scratch.extend(
-                Some(rank.split_workspace_bytes(&loaded) as u64).filter(|bytes| *bytes > 0),
-            );
+            parts
+                .pass_scratch
+                .extend(Some(rank.split_workspace_held(&loaded) as u64).filter(|bytes| *bytes > 0));
             parts.tables = Some(group_tables)
                 .filter(|bytes| *bytes > 0)
                 .into_iter()
@@ -5482,7 +5484,8 @@ mod tests {
     /// **Four ranks of the 27B, answered from the shape alone**: the query-head split, one key/value head each, a
     /// block a quarter of one card's, the residency rule's 6,687,228,416 bytes of weights a rank, the exchange of 256
     /// rows of 5120 f32 (four halves; the rows of a pass) and its flag block, and a working set below one card's (a rank holds a quarter
-    /// of the recurrent state). The ABI's own admission takes the answer.
+    /// of the recurrent state) with no key-split prompt workspace (a rank holds the one-row attention). The ABI's own
+    /// admission takes the answer.
     #[test]
     fn four_ranks_of_the_27b_are_answered_from_the_shape_and_admitted() {
         let shape = qwen38_27b();
@@ -5518,7 +5521,7 @@ mod tests {
             max_blocks: limits.max_blocks + 1,
             ..limits
         };
-        let rank_split = rank_shape.split_workspace_bytes(&loaded) as u64;
+        let rank_split = rank_shape.split_workspace_held(&loaded) as u64;
         let rank_parts = rank_shape.working_parts(
             &limits,
             4,
@@ -5543,11 +5546,17 @@ mod tests {
             // the inbox and the flag block, which takes a granule
             assert_eq!(placed.exchange_bytes, 16 * rows * 5120 + (2 << 20) + graphs);
             assert!(placed.working_bytes < one_card.bytes);
-            // the rank's own allocations and the split workspace's one
-            assert_eq!(placed.working_allocations, rank_allocations + 1);
-            // the key-split prompt attention's workspace is charged: 256 rows, 6 query heads of 256, 3 splits of 4,096
-            // positions over the 8,192-position window and the one block the load's table row adds, 260 floats a record
-            assert_eq!(rank_split, 4 * 256 * 6 * 3 * 260);
+            // the rank's own allocations alone: the key-split prompt attention's workspace (256 rows, 6 query heads of
+            // 256, 3 splits of 4,096 positions over the 8,192-position window and the one block the load's table row
+            // adds, 260 floats a record) is priced nowhere, since a rank of the 27B holds the one-row attention and
+            // never allocates it (the 3090 pair's ranks were priced 830,668,800 bytes a card of it they never held)
+            assert_eq!(placed.working_allocations, rank_allocations);
+            assert!(rank_shape.one_row_attention());
+            assert_eq!(
+                rank_shape.split_workspace_bytes(&loaded) as u64,
+                4 * 256 * 6 * 3 * 260
+            );
+            assert_eq!(rank_split, 0);
             // the rank's buffers and the split workspace, each allocation in whole pages (the shared model's pricing)
             let page = placement::nvidia_charge().page;
             assert!(placed.working_bytes >= rank_working + rank_split);

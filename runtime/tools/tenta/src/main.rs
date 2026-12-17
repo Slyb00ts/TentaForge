@@ -7113,11 +7113,17 @@ impl DeviceInstrument {
 
     /// **The token a row selects, as the serving core selects it**: the lowest token carrying the
     /// row's largest value (`tenta_serving::scan_row`, the definition the device pick is held to),
-    /// and a refusal for a row with no number in it.
+    /// and a refusal for a row with no number in it or no candidate above negative infinity (the core refuses that
+    /// selection, `TokenSelection::of`).
     fn picked_from(row: &[f32]) -> io::Result<u32> {
         tenta_serving::scan_row(row)
+            .filter(|peak| peak.candidates > 0)
             .map(|peak| peak.token)
-            .ok_or_else(|| io::Error::other("a row holds no number, so it selects no token"))
+            .ok_or_else(|| {
+                io::Error::other(
+                    "a row holds no number above negative infinity, so it selects no token",
+                )
+            })
     }
 
     /// **Marks the first `seats` seats as selecting only their row's argmax**, as the serving flow
@@ -7146,10 +7152,11 @@ impl DeviceInstrument {
             .decode_greedy(slot, token, position)
             .map_err(serve::refusal_as_io)?
         {
-            DecodedRow::Pick(pick) if pick.token != u32::MAX => Ok(pick.token),
-            DecodedRow::Pick(_) => Err(io::Error::other(
-                "the device's pick of a row holds no number, so it selects no token",
-            )),
+            DecodedRow::Pick(pick) => pick.chosen().ok_or_else(|| {
+                io::Error::other(
+                    "the device's pick of a row holds no number above negative infinity, so it selects no token",
+                )
+            }),
             DecodedRow::Sampled(_) => Err(io::Error::other(
                 "a greedy step was answered with a sampled pick",
             )),
@@ -11258,9 +11265,8 @@ fn span_plan(
         stage_cards_under_the_ceiling(
             host,
             &arguments.models[0].name,
-            &ordinals,
-            &devices,
-            &stages,
+            (&ordinals, &devices),
+            (&stages, &stage_working),
             (pool_blocks, per_block),
             reports.capabilities.driver_headroom,
         )?;
@@ -11357,6 +11363,8 @@ fn tensor_cards_under_the_ceiling(
 /// owner decision of 2026-11-12): one start line a card, as [`tensor_cards_under_the_ceiling`]
 /// prints a tensor group's, its weights the stage's (`stages`: each stage's kept weights and cached
 /// layers, `stage_weights`), its pool `pool_blocks` blocks of `per_block` bytes a cached layer.
+/// `working` is each stage's own working set where the backend priced its stages (ABI 56), empty
+/// where it did not.
 ///
 /// # Errors
 ///
@@ -11364,13 +11372,14 @@ fn tensor_cards_under_the_ceiling(
 fn stage_cards_under_the_ceiling(
     host: &plugin_session::PluginHost,
     name: &str,
-    ordinals: &[u64],
-    devices: &[StageDevice],
-    stages: &[(u64, u64)],
+    (ordinals, devices): (&[u64], &[StageDevice]),
+    (stages, working): (&[(u64, u64)], &[tenta_serving::plugin::WorkingSetRepr]),
     (pool_blocks, per_block): (u64, u64),
     headroom: u64,
 ) -> io::Result<()> {
-    for ((ordinal, device), (weights, cached)) in ordinals.iter().zip(devices).zip(stages) {
+    for (stage, ((ordinal, device), (weights, cached))) in
+        ordinals.iter().zip(devices).zip(stages).enumerate()
+    {
         let Some((ceiling, bytes, available, total, held)) = host.ceiling_on(*ordinal) else {
             continue;
         };
@@ -11394,6 +11403,36 @@ fn stage_cards_under_the_ceiling(
             ceiling.describe(available, total),
             ceiling.source(),
         );
+        // **the stage's parts, for its card's post-load `vram_parts` line** (the memory contract's C6), where no road
+        // noted them before (the one byte budget's does): its weights, its drafter, its share of the pool and the
+        // probe's overhead, its working set by the parts its own answer names (ABI 56: pass scratch, graphs, code,
+        // exchange) and charged as the plan charged it, else whole as pass scratch (Qwen4-35B-A3B's span on the 3090
+        // pair printed no line)
+        if memory_ceiling::memory_parts_on(*ordinal).is_none() {
+            let driver_overhead = host.process_overhead_charged(*ordinal);
+            memory_ceiling::note_memory_parts(
+                *ordinal,
+                working.get(stage).map_or_else(
+                    || memory_ceiling::MemoryParts {
+                        weights: split.weights,
+                        drafter_fixed: split.drafter,
+                        pass_scratch: split.working_set,
+                        driver_overhead,
+                        p: split.kv_pool,
+                        ..memory_ceiling::MemoryParts::default()
+                    },
+                    |answer| {
+                        memory_ceiling::MemoryParts::of(
+                            split.weights,
+                            split.drafter,
+                            (answer, split.working_set),
+                            driver_overhead,
+                            split.kv_pool,
+                        )
+                    },
+                ),
+            );
+        }
         split
             .admit(ceiling)
             .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal))?;

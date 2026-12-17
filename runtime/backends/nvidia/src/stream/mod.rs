@@ -1610,6 +1610,17 @@ impl NvidiaStreamEngine {
             crate::suppressed::SuppressedMask::load(&self._card, ids, (0, vocabulary))?;
         Ok(())
     }
+
+    /// **A block of a pool cut outside the one budget, its indexer lanes with it** (a span's stage, a group's rank):
+    /// each QSA layer's key and value halves (the engine's own `pool_block_bytes`, which the one budget prices alone
+    /// since it maps the lanes whole) and each QSA layer's indexer lane, which such a pool allocates a block of beside
+    /// its key and value pools ([`pool_allocations`]). The one figure a span's and a group's pool block sum over their
+    /// engines.
+    pub(crate) fn pool_block_bytes_with_lanes(&self) -> Option<u64> {
+        crate::plugin::StepEngine::pool_block_bytes(self).map(|bytes| {
+            bytes + self.shape.stage_attention_layers() as u64 * self.shape.index_lane_bytes()
+        })
+    }
 }
 
 impl NvidiaStreamEngine {

@@ -1956,6 +1956,11 @@ impl AppleBackend {
             if engine.verify_pending(index) {
                 return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
             }
+            // a seat the gate let go answers no proposal, its context gone or not (ABI 86, the review of `8bdb5ba7b`):
+            // never a refusal, which reads as a drafter that lost the seat
+            if engine.drafting_let_go(index) {
+                return Ok(0);
+            }
             if !engine.can_draft(index) {
                 return Err(AppleRefusal::NoEngine(
                     "the drafter does not know this seat's history",
@@ -2004,11 +2009,14 @@ impl AppleBackend {
         Ok(0)
     }
 
-    /// **ABI 86's `let_go_drafting`**: the seat admitted as every group 22 word's, then `OK` with no effect yet: the
-    /// drafters let the seat go by their idle rule (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`) until this
-    /// backend adopts the word.
+    /// **ABI 86's `let_go_drafting`**: the seat admitted as every group 22 word's, then its model's drafter lets it go
+    /// (`PlatformEngine::let_go_drafting`: a DFlash drafter, or the hybrid's DSpine or MTP head, feeds and drafts it
+    /// nothing from this call on, its context gone at the next pass that carries it, and a draft asked of it answers
+    /// no proposal); `OK` with no effect where no drafter is attached.
     pub fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> AppleResult<()> {
-        self.admit_seat(seat, GroupFunction::LetGoDrafting)?;
+        let model = self.admit_seat(seat, GroupFunction::LetGoDrafting)?;
+        let index = slot(seat.slot)?;
+        self.engine_of_mut(model)?.let_go_drafting(index);
         Ok(())
     }
 

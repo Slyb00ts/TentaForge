@@ -2821,16 +2821,24 @@ impl DenseEngine {
 
     /// The greedy token (largest logit, lowest index among equals, never a NaN) of each of the first `rows` logit
     /// rows of the last step (every row of a decode step, each seat's last of a prompt pass), chosen on the card: the
-    /// token word of [`Self::greedy_picks`].
+    /// token word of [`Self::greedy_picks`], read as `GreedyPickRepr::chosen` reads it.
     ///
     /// # Errors
-    /// As [`Self::greedy_picks`].
+    /// As [`Self::greedy_picks`], and for a row with no candidate above negative infinity (no token to feed on).
     pub fn greedy(&self, rows: usize) -> R<Vec<u32>> {
-        Ok(self
-            .greedy_picks(rows)?
+        self.greedy_picks(rows)?
             .into_iter()
-            .map(|record| record[0])
-            .collect())
+            .enumerate()
+            .map(|(row, words)| {
+                tenta_device::plugin::repr::GreedyPickRepr::of_words(words)
+                    .chosen()
+                    .ok_or_else(|| {
+                    EngineError(format!(
+                        "row {row} holds no number above negative infinity, so it selects no token"
+                    ))
+                })
+            })
+            .collect()
     }
 
     /// **The greedy pick of each of the first `rows` logit rows of the last step** (ABI 32 group 33), chosen on the

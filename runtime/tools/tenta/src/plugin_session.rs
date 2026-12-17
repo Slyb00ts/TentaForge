@@ -5168,6 +5168,16 @@ impl PluginHost {
         );
     }
 
+    /// **Why the in-process tensor group the drafter's target runs as attaches no drafter yet** (a group of `ranks`
+    /// cards, or [`Self::draft_over`]'s, of a model of `target`; [`crate::backend::group_drafter_gap`]), `None` on one
+    /// card, a span by layers, a member and a group that attaches one.
+    fn group_drafter_gap(&self, target: &ModelShapeRepr, ranks: u64) -> Option<String> {
+        if ranks.max(self.drafter_ranks.get()) < 2 {
+            return None;
+        }
+        crate::backend::group_drafter_gap(self.chosen, target)
+    }
+
     /// Whether a drafter is planned for the model called `name`.
     fn plans_a_drafter_for(&self, name: &str) -> bool {
         self.drafter_plans
@@ -6162,6 +6172,14 @@ impl PluginHost {
             record_drafter_decision(name, format!("none reason=\"{reason}\""));
             return Ok(());
         }
+        // **A tensor group whose engine attaches no drafter yet plans none** (NVIDIA's routed stream group, an open gap
+        // and no refusal): nothing is charged to any rank for it, and a written `--drafter on` starts without one, as the
+        // group's attach left it before
+        if let Some(reason) = self.group_drafter_gap(&question.1, 1) {
+            println!("tenta drafter=none reason=\"{reason}\" model={name}");
+            record_drafter_decision(name, format!("none reason=\"{reason}\""));
+            return Ok(());
+        }
         if self.plans_a_drafter_for(name) {
             return Ok(());
         }
@@ -6268,6 +6286,9 @@ impl PluginHost {
         (window, target, ranks): (u64, &tenta_serving::plugin::ModelShapeRepr, u64),
         seats: usize,
     ) -> DrafterHold {
+        if self.group_drafter_gap(target, ranks).is_some() {
+            return DrafterHold::Whole(0);
+        }
         if enabled && ranks > 1 && !self.plans_a_drafter_for(&declared.name) {
             let shares = self
                 .drafter_entry_for(draft_target_of(&declared.path).as_ref())
@@ -6331,8 +6352,12 @@ impl PluginHost {
         (window, target, ranks): (u64, &tenta_serving::plugin::ModelShapeRepr, u64),
         seats: usize,
     ) -> (u64, u64) {
-        // a model whose drafter is planned is counted by every reading already
-        if !enabled || self.plans_a_drafter_for(&declared.name) {
+        // a model whose drafter is planned is counted by every reading already, and a group that attaches none holds
+        // none
+        if !enabled
+            || self.plans_a_drafter_for(&declared.name)
+            || self.group_drafter_gap(target, ranks).is_some()
+        {
             return (0, 0);
         }
         let Some(drafted) = draft_target_of(&declared.path) else {

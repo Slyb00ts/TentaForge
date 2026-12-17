@@ -348,6 +348,283 @@ fn a_nan_row_on_one_chained_seat_ends_that_seat_alone_with(masked: bool) {
     fixture.shutdown();
 }
 
+/// **An adopted pick with no candidate is answered as it is and starts no chain behind it** (the review of `9edf74d9b`):
+/// one seat that cannot rewind, its rows masked from position 12 (ABI 85: word zero at negative infinity, nothing else a
+/// number), another seat's prompt chunk settling the chain while the step at 12 is in flight. The settled step is adopted
+/// with its record (word zero, no candidate); the seat's step at 12 is answered that record, the unchained road's bit for
+/// bit, and no chained round is enqueued behind it, since the record chooses no token (`GreedyPickRepr::chosen`).
+///
+/// **Mutation caught.** Admitting an adopted pick by its token word alone (`pick.token != NONE_TOKEN`, the rule before
+/// the review): the step at 12 is answered from the adopted pick inside a chained round, which enqueues the round after
+/// on word zero, and a chain stands in flight.
+#[test]
+fn an_adopted_pick_with_no_candidate_is_answered_and_chains_nothing() {
+    let slot = RequestSlotId::new(0);
+    let other = RequestSlotId::new(1);
+    let masked_from = 12_u64;
+    let mut runs = Vec::new();
+    for chained in [false, true] {
+        let mut behaviour = Behaviour::conforming();
+        behaviour.nan_rows_of_seat = Some((slot.get(), masked_from));
+        behaviour.nan_rows_keep_a_masked_word = true;
+        let (mut fixture, mut executor) = non_rewinding(2, behaviour, chained);
+        open_plain(&mut executor, slot);
+        executor.open_request(other, false);
+        assert_eq!(executor.reserve_seat(other, 64).expect("an answer"), None);
+        let mut token = 3_u32;
+        let mut run = Vec::new();
+        for position in 5_u64..=masked_from {
+            let pick = greedy(&mut executor, slot, token, position);
+            run.push(bits(&pick));
+            token = pick.token;
+            if position + 1 == masked_from {
+                if chained {
+                    assert_eq!(
+                        executor.chain_in_flight(),
+                        Some(masked_from),
+                        "the masked step is in flight"
+                    );
+                }
+                executor
+                    .prefill(other, &[1, 2], 0, false)
+                    .expect("another seat's prompt chunk");
+                if chained {
+                    assert_eq!(executor.chain_in_flight(), None, "the prefill settled it");
+                    assert!(executor.stands_ahead(slot), "the masked step was adopted");
+                }
+            }
+        }
+        let last = run.last().copied().expect("a pick");
+        assert_eq!(
+            last,
+            (0, 0, f32::NEG_INFINITY.to_bits()),
+            "the masked row's record: word zero, no candidate"
+        );
+        assert_eq!(
+            executor.chain_in_flight(),
+            None,
+            "a chain was enqueued behind a pick that chooses no token"
+        );
+        assert_each_position_once(slot.get());
+        executor.release_seat(slot).expect("released");
+        runs.push(run);
+        fixture.shutdown();
+    }
+    assert_eq!(
+        runs[0], runs[1],
+        "the adopted record is the unchained road's"
+    );
+}
+
+/// **A batch that names a seat a settle poisons is not dispatched past the settle** (the review of `9edf74d9b`): five
+/// seats that cannot rewind, seat 2's rows masked from position 9 (no candidate). Four seats ride the chain; once seat
+/// 2's pick has no candidate, its step behind it already ran on the device on word zero. The next batch names seat 2
+/// again beside a seat the chain never carried, so the round settles: the three others' steps are adopted and answered
+/// from their picks, the settle poisons seat 2, and the rest of the batch (seat 2 and the fresh seat) is not dispatched:
+/// seat 2's own step refuses as a poisoned seat and the fresh seat steps alone. Every other seat answers the unchained road's picks.
+///
+/// **Mutation caught.** No check of the rest after the settle (`any_poisoned(&rest)`): the rest is dispatched with seat
+/// 2 at a position it has already folded, the fixture refuses it and the batch fails.
+#[test]
+fn a_batch_retried_after_a_settle_leaves_the_seat_it_poisoned_out() {
+    let slots: Vec<RequestSlotId> = (0..5).map(RequestSlotId::new).collect();
+    let masked_seat = 2_u32;
+    let masked_from = 9_u64;
+    let fresh = slots[4];
+    let mut runs: Vec<Vec<SeatPick>> = Vec::new();
+    for chained in [false, true] {
+        let mut behaviour = Behaviour::conforming();
+        behaviour.nan_rows_of_seat = Some((masked_seat, masked_from));
+        behaviour.nan_rows_keep_a_masked_word = true;
+        let (mut fixture, mut executor) = non_rewinding(5, behaviour, chained);
+        for slot in &slots {
+            open_plain(&mut executor, *slot);
+        }
+        let mut state: Vec<(u32, u64)> = (0..5_u32).map(|seat| (seat + 1, 5)).collect();
+        let mut run = Vec::new();
+        let mut retried = false;
+        for _round in 0..8 {
+            let ended = !retried && state[masked_seat as usize].1 > masked_from;
+            let steps: Vec<BatchedStep> = slots
+                .iter()
+                .zip(&state)
+                .filter(|(slot, _)| ended || **slot != fresh)
+                .map(|(slot, (token, position))| BatchedStep {
+                    slot: *slot,
+                    token: *token,
+                    position: *position,
+                })
+                .collect();
+            if ended {
+                retried = true;
+            }
+            executor.decode_batched(&steps).expect("the batch");
+            for step in &steps {
+                if step.slot.get() == masked_seat && step.position > masked_from {
+                    if chained {
+                        let refused = executor
+                            .decode_greedy(step.slot, step.token, step.position)
+                            .expect_err(
+                                "the seat behind a pick that chooses no token stepped again",
+                            );
+                        assert!(
+                            format!("{refused:?}").contains("release it"),
+                            "refused as a poisoned seat: {refused:?}"
+                        );
+                    }
+                    executor.release_seat(step.slot).expect("released");
+                    state[masked_seat as usize].1 = u64::MAX;
+                    continue;
+                }
+                let pick = greedy(&mut executor, step.slot, step.token, step.position);
+                if step.slot.get() != masked_seat {
+                    run.push((step.slot.get(), bits(&pick)));
+                }
+                state[step.slot.get() as usize] = (pick.token, step.position + 1);
+            }
+            if state[masked_seat as usize].1 == u64::MAX {
+                break;
+            }
+        }
+        assert!(retried, "the batch was never retried, so this says nothing");
+        for slot in &slots {
+            if *slot != RequestSlotId::new(masked_seat) {
+                executor.release_seat(*slot).expect("released");
+            }
+        }
+        runs.push(run);
+        fixture.shutdown();
+    }
+    assert_eq!(
+        runs[0], runs[1],
+        "every other seat answers the unchained road's picks"
+    );
+}
+
+/// **A verify round leaves out a seat its own settle poisons and verifies the healthy runs** (the review of
+/// `8bdb5ba7b`, High 2): seat 0 rides the chain, its rows masked from position 9 (no candidate), so its chained step at
+/// 10 ran behind a pick that is no token. A verify round names it beside two prompted seats: the round's settle poisons
+/// seat 0, which is left out, the two healthy runs are verified as one round, and seat 0's own step refuses as a
+/// poisoned seat.
+///
+/// **Mutation caught.** No recheck after the settle (the round as offered): the call names seat 0, the fixture refuses
+/// the position it has already folded (a device would verify over its undefined state), and nothing is prepared.
+#[test]
+fn a_verify_round_leaves_out_a_seat_its_settle_poisoned() {
+    let masked = RequestSlotId::new(0);
+    let healthy = [RequestSlotId::new(1), RequestSlotId::new(2)];
+    let masked_from = 9_u64;
+    let mut behaviour = Behaviour::conforming();
+    behaviour.nan_rows_of_seat = Some((masked.get(), masked_from));
+    behaviour.nan_rows_keep_a_masked_word = true;
+    let (mut fixture, mut executor) = non_rewinding(3, behaviour, true);
+    for slot in healthy {
+        assert_eq!(executor.reserve_seat(slot, 16).expect("an answer"), None);
+        for (position, token) in [(0_u64, 11_u32), (1, 12)] {
+            executor
+                .decode(slot, token, position)
+                .expect("a prompt step");
+        }
+    }
+    open_plain(&mut executor, masked);
+    let mut token = 3_u32;
+    let mut last = None;
+    for position in 5_u64..=masked_from {
+        let pick = greedy(&mut executor, masked, token, position);
+        token = pick.token;
+        last = Some(pick);
+    }
+    assert_eq!(
+        last.map(|pick| pick.candidates),
+        Some(0),
+        "the masked row's pick has no candidate"
+    );
+    assert_eq!(
+        executor.chain_in_flight(),
+        Some(masked_from + 1),
+        "the step behind it ran on the device"
+    );
+    let runs = [
+        DraftRun {
+            slot: masked,
+            position: masked_from + 1,
+            tokens: vec![0],
+        },
+        DraftRun {
+            slot: healthy[0],
+            position: 2,
+            tokens: vec![21, 22, 23],
+        },
+        DraftRun {
+            slot: healthy[1],
+            position: 2,
+            tokens: vec![31, 32],
+        },
+    ];
+    assert_eq!(
+        executor.prepare_verify_batch(&runs).expect("an answer"),
+        2,
+        "the healthy runs are the round"
+    );
+    assert_eq!(executor.verify_run(&runs[1]).expect("held rows").len(), 3);
+    assert_eq!(executor.verify_run(&runs[2]).expect("held rows").len(), 2);
+    let refused = executor
+        .decode_greedy(masked, 0, masked_from + 1)
+        .expect_err("the poisoned seat stepped");
+    assert!(
+        format!("{refused:?}").contains("release it"),
+        "refused as a poisoned seat: {refused:?}"
+    );
+    for slot in [masked, healthy[0], healthy[1]] {
+        executor.release_seat(slot).expect("released");
+    }
+    fixture.shutdown();
+}
+
+/// **A poisoned seat keeps its mark through a truncation the backend refuses** (the review of `8bdb5ba7b`, High 3):
+/// seat 0's chained step at 10 ran behind a pick with no candidate (rows masked from 9), and the settle poisons it. A
+/// truncation into its positions is refused (a seat that cannot rewind), so the seat is still poisoned and its next step
+/// refuses by name; a truncation to nothing, which the backend accepts, clears the mark and the seat steps from zero.
+///
+/// **Mutation caught.** Clearing the mark before the backend's answer (the truncation's body before the review): the
+/// refused truncation leaves the seat unmarked and its step at 11 runs over a state nothing can say.
+#[test]
+fn a_poisoned_seat_keeps_its_mark_through_a_refused_truncation() {
+    let masked = RequestSlotId::new(0);
+    let masked_from = 9_u64;
+    let mut behaviour = Behaviour::conforming();
+    behaviour.nan_rows_of_seat = Some((masked.get(), masked_from));
+    behaviour.nan_rows_keep_a_masked_word = true;
+    let (mut fixture, mut executor) = non_rewinding(2, behaviour, true);
+    open_plain(&mut executor, masked);
+    let mut token = 3_u32;
+    for position in 5_u64..=masked_from {
+        token = greedy(&mut executor, masked, token, position).token;
+    }
+    assert_eq!(executor.chain_in_flight(), Some(masked_from + 1));
+    assert!(
+        executor.truncate_seat(masked, 7).is_err(),
+        "a seat that cannot rewind refuses a truncation into its positions"
+    );
+    let refused = executor
+        .decode_greedy(masked, 0, masked_from + 2)
+        .expect_err("the poisoned seat stepped after a refused truncation");
+    assert!(
+        format!("{refused:?}").contains("release it"),
+        "refused as a poisoned seat: {refused:?}"
+    );
+    executor
+        .truncate_seat(masked, 0)
+        .expect("a truncation to nothing");
+    fixture::nan_rows_of_seat(None);
+    assert_eq!(executor.reserve_seat(masked, 16).expect("an answer"), None);
+    executor
+        .decode(masked, 11, 0)
+        .expect("a seat truncated to nothing steps from zero");
+    executor.release_seat(masked).expect("released");
+    fixture.shutdown();
+}
+
 /// **A refused chained enqueue (`BUSY`) falls back to the unchained road, mid-stream and with a
 /// step adopted** (ABI 44): while the backend declines, nothing is in flight, an adopted step is
 /// still answered from its pick (never run again), and once it accepts again the chain resumes;

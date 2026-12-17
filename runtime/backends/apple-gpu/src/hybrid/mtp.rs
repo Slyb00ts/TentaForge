@@ -498,6 +498,23 @@ impl HybridEngine {
         runs: &[(usize, usize, &[u32], usize)],
         verify: bool,
     ) {
+        // a seat the gate let go is followed by no MTP head: its cache goes at this pass
+        let gone = if self.mtp.is_some() {
+            self.heads_let_go_at_pass(runs.iter().map(|run| (run.0, run.1)))
+        } else {
+            Vec::new()
+        };
+        let kept: Vec<(usize, usize, &[u32], usize)>;
+        let runs = if gone.is_empty() {
+            runs
+        } else {
+            kept = runs
+                .iter()
+                .copied()
+                .filter(|run| !gone.contains(&run.0))
+                .collect();
+            kept.as_slice()
+        };
         let Some(post) = self.post_hidden.take() else {
             return;
         };
@@ -547,6 +564,33 @@ impl HybridEngine {
         }
         if released > 0 {
             let _ = self.pool.release_record(released);
+        }
+    }
+
+    /// Tests: whether the MTP head holds a draft made ahead for `seat`, and the positions its cache follows.
+    #[cfg(test)]
+    pub(crate) fn mtp_seat_view(&self, seat: usize) -> Option<(bool, usize)> {
+        let state = self.mtp.as_ref()?;
+        Some((
+            state.prefetched.get(seat)?.is_some(),
+            state.seats.get(seat)?.len,
+        ))
+    }
+
+    /// **The host's gate let `seat` go** (ABI 86): the MTP head's proposals made ahead, its record of the target's
+    /// choices and its asking are dropped; its cache goes at the next pass that carries it
+    /// (`HybridEngine::heads_let_go_at_pass`).
+    pub(crate) fn mtp_let_go(&mut self, seat: usize) {
+        if let Some(state) = self.mtp.as_mut() {
+            if let Some(record) = state.selected.get_mut(seat) {
+                record.clear();
+            }
+            if let Some(slot) = state.prefetched.get_mut(seat) {
+                *slot = None;
+            }
+            if let Some(drafting) = state.drafting.get_mut(seat) {
+                *drafting = false;
+            }
         }
     }
 
@@ -610,6 +654,10 @@ impl HybridEngine {
 
     /// Whether the head can draft for `seat` now: it knows the seat's history to its last position.
     pub(crate) fn mtp_can_draft(&self, seat: usize) -> bool {
+        // a seat the gate let go is drafted for by no head (ABI 86)
+        if self.drafting_let_go_of(seat) {
+            return false;
+        }
         let held = self.pool.held(seat);
         self.mtp
             .as_ref()
@@ -968,6 +1016,10 @@ impl HybridEngine {
         last_token: u32,
         depth: usize,
     ) -> AppleResult<Vec<u32>> {
+        // a seat the gate let go asks nothing and is answered no proposal (ABI 86)
+        if self.drafting_let_go_of(seat) {
+            return Ok(Vec::new());
+        }
         if !self.mtp_can_draft(seat) {
             return Err(AppleRefusal::NotComputed(
                 "the MTP head does not know this seat's history".to_owned(),

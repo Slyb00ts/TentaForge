@@ -187,7 +187,7 @@ mod real {
             }
             if step < steps {
                 for (s, pick) in picks_exact.iter().enumerate() {
-                    ids[s].push(pick[0]);
+                    ids[s].push(tenta_device::plugin::repr::GreedyPickRepr::of_words(*pick).chosen().ok_or("a row holds no number above negative infinity, so it selects no token")?);
                 }
             }
         }

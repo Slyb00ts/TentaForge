@@ -1713,6 +1713,228 @@ fn a_drafted_seat_let_go_and_restarted_in_place_is_fed_again() {
     );
 }
 
+/// **A seat the host's gate let go goes at the next pass** (ABI 86's `let_go_drafting`): after its prompt the seat holds
+/// its context; the word changes nothing at once (no follow or pass in flight is waited for), and the first decode step
+/// after it lets the context go, where the idle rule waited `DRAFTER_IDLE_PASSES` fed steps. Its next request, a run
+/// from position zero, is fed again and drafts.
+///
+/// **Mutation.** Make `dflash_let_go` note nothing: the context is still held after the step and the test fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_seat_the_gate_let_go_goes_at_the_next_pass() {
+    use crate::hybrid::DflashDrive as _;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        hidden,
+    );
+    let length = PASS + 40;
+    let window = (length + 64).next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let (mut engine, weights) = load(device, image, 1, window);
+    let arena = arena(&weights);
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&drafter_image),
+            &drafter_shape,
+        )
+        .expect("the drafter attached");
+    let held = |engine: &DenseEngine| {
+        engine
+            .dflash_slot()
+            .as_ref()
+            .and_then(|state| state.held_at(0))
+    };
+    let prompt_pass_by_pass = |engine: &mut DenseEngine, tokens: &[u32]| {
+        let pieces: Vec<&[u32]> = tokens.chunks(PASS).collect();
+        for (index, piece) in pieces.iter().enumerate() {
+            let pick = if index + 1 == pieces.len() {
+                Pick::Logits
+            } else {
+                Pick::Nothing
+            };
+            prompt_from(engine, device, &arena, 0, index * PASS, piece, PASS, pick)
+                .expect("a pass of the prompt");
+        }
+    };
+    prompt_pass_by_pass(&mut engine, &prompt(97, length));
+    assert_eq!(held(&engine), Some(length), "the prompt's context");
+    engine.let_go_drafting(0);
+    assert_eq!(
+        held(&engine),
+        Some(length),
+        "the word let the context go before a pass carried the seat"
+    );
+    engine
+        .step(device, &arena, 0, &[prompt(98, 1)[0]], Pick::Logits)
+        .expect("a decode step");
+    assert_eq!(
+        held(&engine),
+        None,
+        "a seat the gate let go is still held after the next pass"
+    );
+    // its next request from position zero is fed again
+    prompt_pass_by_pass(&mut engine, &prompt(99, length));
+    assert_eq!(held(&engine), Some(length), "the next request's context");
+    let proposals = engine
+        .dflash_draft(
+            device,
+            &arena,
+            &[crate::hybrid::DflashRequest {
+                seat: 0,
+                anchor: prompt(100, 2)[1],
+            }],
+            7,
+        )
+        .expect("the seat drafts again");
+    assert!(!proposals[0].is_empty(), "the seat proposes nothing");
+}
+
+/// **A seat the gate let go is drafted no more** (ABI 86's `let_go_drafting`, the review of AMD's adoption, its High):
+/// with two seats drafting on Gemma 4 12B, a draft made ahead for the seat is dropped at the word; a pass of both seats'
+/// requests answers it no proposal and the other seat exactly what a pass of its own request answers; its own ask answers
+/// no proposal and notes no ask, so the next pass that carries it lets its context go; the other seat's next ask drafts
+/// nothing ahead for it; and its next request, a run from position zero, is drafted again.
+///
+/// **Mutation.** Drop the let-go check from `dflash_draft` (the pass of both requests drafts it) or from
+/// `dflash_draft_one` (its ask drafts it and keeps its context fed): the test fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_seat_the_gate_let_go_is_drafted_no_more() {
+    use crate::hybrid::DflashDrive as _;
+    use crate::hybrid::DflashRequest;
+    const SEATS: usize = 2;
+    const GONE: usize = 1;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        hidden,
+    );
+    let length = PASS + 40;
+    let window = (length + 64).next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let (mut engine, weights) = load(device, image, SEATS, window);
+    let arena = arena(&weights);
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&drafter_image),
+            &drafter_shape,
+        )
+        .expect("the drafter attached");
+    let state = |engine: &DenseEngine| -> (Option<usize>, bool) {
+        engine
+            .dflash_slot()
+            .as_ref()
+            .map_or((None, false), |state| {
+                (state.held_at(GONE), state.has_prefetched(GONE))
+            })
+    };
+    let prompt_of = |engine: &mut DenseEngine, seat: usize, tokens: &[u32]| {
+        let pieces: Vec<&[u32]> = tokens.chunks(PASS).collect();
+        for (index, piece) in pieces.iter().enumerate() {
+            let pick = if index + 1 == pieces.len() {
+                Pick::Logits
+            } else {
+                Pick::Nothing
+            };
+            prompt_from(
+                engine,
+                device,
+                &arena,
+                seat,
+                index * PASS,
+                piece,
+                PASS,
+                pick,
+            )
+            .expect("a pass of the prompt");
+        }
+    };
+    for seat in 0..SEATS {
+        prompt_of(&mut engine, seat, &prompt(97 + seat as u32, length));
+    }
+    let mut position = length;
+    let step_both = |engine: &mut DenseEngine, position: &mut usize, salt: u32| {
+        let steps: Vec<(usize, usize, u32)> = (0..SEATS)
+            .map(|seat| (seat, *position, prompt(salt + seat as u32, 1)[0]))
+            .collect();
+        engine
+            .step_batch(device, &arena, &steps, PASS, &[Pick::Logits; SEATS])
+            .expect("a step of both seats");
+        *position += 1;
+    };
+    // both seats draft, then the other seat's ask drafts ahead for the seat let go
+    step_both(&mut engine, &mut position, 200);
+    for seat in [GONE, 0] {
+        let anchor = prompt(300 + seat as u32, 1)[0];
+        engine
+            .dflash_draft_one(device, &arena, seat, anchor, 7)
+            .expect("a draft");
+    }
+    step_both(&mut engine, &mut position, 210);
+    let anchor = prompt(310, 1)[0];
+    engine
+        .dflash_draft_one(device, &arena, 0, anchor, 7)
+        .expect("a draft");
+    assert!(
+        state(&engine).1,
+        "no draft was made ahead for the seat, so this says nothing"
+    );
+    engine.let_go_drafting(GONE);
+    assert_eq!(
+        state(&engine),
+        (Some(position), false),
+        "the draft made ahead survived the word"
+    );
+    // a pass of both seats' requests drafts the other alone
+    let requests = [
+        DflashRequest { seat: 0, anchor },
+        DflashRequest { seat: GONE, anchor },
+    ];
+    let both = engine
+        .dflash_draft(device, &arena, &requests, 7)
+        .expect("a pass of both requests");
+    let alone = engine
+        .dflash_draft(device, &arena, &requests[..1], 7)
+        .expect("a pass of one request");
+    assert!(
+        both[1].is_empty(),
+        "the seat let go was drafted beside another"
+    );
+    assert!(!alone[0].is_empty(), "the other seat proposes nothing");
+    assert_eq!(both[0], alone[0], "the other seat's proposals moved");
+    // its own ask drafts nothing and asks nothing: the next pass lets its context go
+    let own = engine
+        .dflash_draft_one(device, &arena, GONE, anchor, 7)
+        .expect("an ask of the seat let go");
+    assert!(own.is_empty(), "the seat let go was drafted at its own ask");
+    step_both(&mut engine, &mut position, 220);
+    assert_eq!(
+        state(&engine),
+        (None, false),
+        "the seat let go kept its context past the next pass"
+    );
+    engine
+        .dflash_draft_one(device, &arena, 0, prompt(320, 1)[0], 7)
+        .expect("a draft");
+    assert!(
+        !state(&engine).1,
+        "a draft was made ahead for the seat let go"
+    );
+    // its next request from position zero is drafted again
+    prompt_of(&mut engine, GONE, &prompt(400, length));
+    let again = engine
+        .dflash_draft_one(device, &arena, GONE, prompt(401, 1)[0], 7)
+        .expect("the next request's draft");
+    assert!(!again.is_empty(), "the next request proposes nothing");
+}
+
 fn prompt_pass_cut_answers_the_uncut_bits(drafted: bool) {
     use crate::hybrid::DflashDrive as _;
     const CUT: usize = 0;

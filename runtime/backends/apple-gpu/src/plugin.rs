@@ -2634,13 +2634,16 @@ pub fn speculative_verify_table() -> SpeculativeVerifyApi {
     }
 }
 
-/// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go (`AppleBackend::let_go_drafting`).
+/// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go (`AppleBackend::let_go_drafting`). The word
+/// marks the seat and moves nothing on the device, so it takes the state as it stands (`chain_backend`): no chained round
+/// is settled for it, and it never waits on, or answers `BUSY` for, a round still waiting for its side rows (the review of
+/// `8bdb5ba7b`).
 extern "C" fn let_go_drafting(seat: *const SeatContextRepr) -> Status {
     guard(|| {
         let Ok(seat) = read(seat) else {
             return Status::INVALID;
         };
-        finish_unit(executor::backend().let_go_drafting(&seat))
+        finish_unit(executor::chain_backend().let_go_drafting(&seat))
     })
 }
 

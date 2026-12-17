@@ -117,7 +117,8 @@ pub(super) fn speculating_world(
 ) -> ConcurrentWorld {
     let mut world = ConcurrentWorld::built(steps, crate::execute::PrefixSharing::Disabled, true)
         .expect("a batching world");
-    world.runtime = world.runtime.speculating(speculating);
+    // (the gate past its opening: these worlds answer at most `ceiling` tokens, 32 for most, the opening's length)
+    world.runtime = world.runtime.speculating(speculating).with_gate_opening(0);
     let entry = ServingEntry::new(
         AuthenticationGate::new().expect("a gate"),
         crate::fixture::configuration_with_ceiling(ceiling).expect("a configuration"),
@@ -826,14 +827,15 @@ fn past_the_break_even_a_seat_that_has_not_drafted_starts_undrafted() {
 /// drafts are measured (three tokens of four accepted), then two more join, four seats past it:
 /// - where the row asks an acceptance the measured one meets (`(2, 0.5)`), the newcomers draft beside the others and
 ///   are never held;
-/// - where it asks one never met (`(2, 1.5)`), the newcomers are held while the first two draft on, and drafts are
-///   theirs again once the first two have ended (two live seats): the executor is told so.
+/// - where it asks one never met (`(2, 1.5)`), the measured pool is under the row's tie at their seating, so the
+///   newcomers are let go there (2026-12-17, `SpeculationTally::lets_go_at_seating`: opened as requests that do not
+///   speculate, nothing told to stop or resume) and never draft, while the first two draft on.
 ///
 /// Every answer is speculation off's.
 ///
 /// **Mutations.** Hold a seat whatever the measured acceptance (`pays` false past the break-even): the newcomers never
-/// draft under the first row. Hold seats that drafted: the first two stop drafting under the second row. Never release
-/// at the break-even: the newcomers never draft under the second row.
+/// draft under the first row. Hold seats that drafted: the first two stop drafting under the second row. Take the
+/// seating's rule out: the newcomers are held and draft once the first two end.
 #[test]
 fn a_seat_past_the_break_even_drafts_once_the_measured_acceptance_pays() {
     let scripts: Vec<Vec<u32>> = (0..4)
@@ -848,6 +850,23 @@ fn a_seat_past_the_break_even_drafts_once_the_measured_acceptance_pays() {
         );
         let (early, late) = run.opened.split_at(2);
         let passes = &run.run.1;
+        if !pays {
+            for slot in late {
+                assert!(
+                    !drafted_in(passes, *slot),
+                    "newcomer {slot} drafted after its seating's let-go: {passes:?}"
+                );
+            }
+            for slot in early {
+                assert!(
+                    drafted_in(passes, *slot),
+                    "seat {slot} never drafted: {passes:?}"
+                );
+            }
+            assert!(run.told.is_empty(), "{:?}", run.told);
+            assert_eq!(run.counts.map(|counts| counts.gate_let_go), Some(2));
+            continue;
+        }
         // the passes after the newcomers joined, while the first two were live
         let joined = passes
             .iter()

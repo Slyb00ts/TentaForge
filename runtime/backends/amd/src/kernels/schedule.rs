@@ -10389,6 +10389,9 @@ pub struct ScheduleEngine {
     /// seat's next anchor is when the request is greedy, read by [`Self::draft_one`] to draft the
     /// seats that will ask next in the same pass as the one that asks now (TF-P02-021).
     selected: Vec<Vec<(usize, u32)>>,
+    /// **The last selection's words as a drafter reads them** ([`Self::drafted_words`]): a verify's draft run ahead
+    /// walks these, so a row with no candidate ends the walk and anchors nothing.
+    drafted: Vec<usize>,
     /// **Drafts made ahead for seats that had not asked yet**, keyed by the position and anchor
     /// they were made for; dropped whenever the seat's context moves.
     prefetched: Vec<Option<(usize, u32, Vec<u32>)>>,
@@ -12521,6 +12524,7 @@ impl ScheduleEngine {
             shared_drafter: None,
             shipped: Vec::new(),
             selected: Vec::new(),
+            drafted: Vec::new(),
             prefetched: Vec::new(),
             drafting_let_go: Vec::new(),
             draws: Vec::new(),
@@ -13859,6 +13863,34 @@ impl ScheduleEngine {
             }
         };
         Ok((page, decode_side_rows(rows, keys, width)?))
+    }
+
+    /// **The landing of no row for the oldest chained pass** (ABI 79, the shared `ChainedRounds::behind_takes_no_row`): a
+    /// pass every step of which read a pick that was no token takes no side row, so nothing crosses for it; its rows are
+    /// the zeros [`decode_side_rows`] leaves a no-token step of a mixed stage, landed by [`Self::land_side_rows_behind`]
+    /// so the pass goes on and completes, its records answered no token by the shared book. Admitted as a stage is: a
+    /// pass that waits for its rows and has not failed.
+    ///
+    /// # Errors
+    ///
+    /// A model whose step reads no side rows, or no chained pass waiting for its rows.
+    pub(crate) fn admit_no_side_rows_behind(&self) -> io::Result<(usize, Vec<f32>)> {
+        let Some(stream) = self.stream.as_deref() else {
+            return Err(refused(
+                io::ErrorKind::Unsupported,
+                "side rows staged on a model whose step reads none",
+            ));
+        };
+        let values = stream.figures.table_heads as usize * stream.figures.table_width as usize;
+        match self.chained.front() {
+            Some(pass) if pass.failed.is_none() && pass.behind.is_some() => {
+                Ok((pass.page, vec![0.0_f32; pass.behind.unwrap_or(0) * values]))
+            }
+            _ => Err(refused(
+                io::ErrorKind::InvalidInput,
+                "no chained pass waits for its side rows",
+            )),
+        }
     }
 
     /// **Writes rows [`Self::admit_side_rows_behind`] admitted and lets their pass go on past its turn.**
@@ -16113,11 +16145,32 @@ impl ScheduleEngine {
                 wanted.as_slice(),
             )?;
             if let Some(token) = picked.first() {
-                selected = *token;
+                selected = self.chosen_word(0, *token)?;
             }
             first += width;
         }
         Ok((selected, started.elapsed()))
+    }
+
+    /// **The token a direct generation reads of stream `stream`'s selection word** (the review of `8bdb5ba7b`, High
+    /// 4): the word where the stream's own greedy record chooses it (`GreedyPickRepr::chosen`), refused otherwise: a row
+    /// of no number (the no-token word) or of none above negative infinity (the word a suppressed words' mask leaves,
+    /// named beside no candidate) selects no token to answer, append or feed on. The selection's words and records stay as
+    /// they are for every reader of the ABI.
+    fn chosen_word(&self, stream: usize, word: usize) -> io::Result<usize> {
+        let chosen = word < self.vocabulary
+            && (stream >= crate::kernels::selection::PICK_RECORDS || {
+                let record = self.working.core.selection.pick(stream)?;
+                record.reserved != 0 || record.candidates != 0
+            });
+        if chosen {
+            Ok(word)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the row holds no number above negative infinity, so it selects no token",
+            ))
+        }
     }
 
     /// Continues from `position`, one token per step, over the state the prompt left.
@@ -16144,7 +16197,7 @@ impl ScheduleEngine {
         let mut current = token;
         for step in 0..count {
             let padded = vec![current; STEP];
-            current = *self
+            let word = *self
                 .run_chunk(
                     &padded,
                     Pass::Sequence {
@@ -16159,6 +16212,8 @@ impl ScheduleEngine {
                 .ok_or_else(|| {
                     io::Error::other("a pass that was asked for a token answered none")
                 })?;
+            // a row that chooses no token is neither appended nor fed on
+            current = self.chosen_word(0, word)?;
             produced.push(current);
             if step + 1 == self.timing_warmup {
                 self.clear_timing();
@@ -19393,10 +19448,18 @@ impl ScheduleEngine {
         // **Every run's next draft runs ahead** (TF-P02-095 S17 for one seat, S20 for every seat
         // of a batched verify): each run's rows, in the pass's order, beside its tokens.
         if !leaves && !runs.is_empty() {
+            // (the drafter's words of the pass: a non-empty selection was read by this pass's `read_selection`, which
+            // wrote them; a row with no candidate is the no-token word there)
+            let drafted = std::mem::take(&mut self.drafted);
+            let walked = if drafted.len() == selected.len() {
+                &drafted
+            } else {
+                &selected
+            };
             let records: Vec<AheadRecord> = planned
                 .iter()
                 .filter_map(|(index, run)| {
-                    let rows = selected.get(run.first_row..run.first_row + run.span)?;
+                    let rows = walked.get(run.first_row..run.first_row + run.span)?;
                     let verified = runs.get(*index)?;
                     Some((
                         verified.seat.index(),
@@ -24731,6 +24794,20 @@ impl ScheduleEngine {
         // pass's padding — ends as its own no-token word instead of failing the pass for every seat. A word outside the vocabulary
         // that nothing vouches for is still refused; a kernel variant measured by breaking it answers
         // outside the vocabulary under a declared probe, which lets a run finish so `bench` can price it.
+        let sampled = self
+            .sampled_streams
+            .iter()
+            .take(crate::kernels::selection::PICK_RECORDS)
+            .enumerate()
+            .filter(|(_, params)| params.is_some())
+            .fold(0_u128, |mask, (stream, _)| mask | (1 << stream));
+        let speculative = self
+            .sampled_streams
+            .iter()
+            .take(crate::kernels::selection::PICK_RECORDS)
+            .enumerate()
+            .filter(|(_, draw)| draw.is_some_and(|draw| draw.judge(self.argmax_rows).is_some()))
+            .fold(0_u128, |mask, (stream, _)| mask | (1 << stream));
         let chosen = crate::kernels::selection::read_selected_words(
             &self.working.core.selection,
             &self.working.decode_logits,
@@ -24738,29 +24815,56 @@ impl ScheduleEngine {
                 vocabulary: self.vocabulary,
                 argmax_rows: self.argmax_rows,
                 leaves_rows: self.leaves_rows,
-                sampled: self
-                    .sampled_streams
-                    .iter()
-                    .take(crate::kernels::selection::PICK_RECORDS)
-                    .enumerate()
-                    .filter(|(_, params)| params.is_some())
-                    .fold(0_u128, |mask, (stream, _)| mask | (1 << stream)),
-                speculative: self
-                    .sampled_streams
-                    .iter()
-                    .take(crate::kernels::selection::PICK_RECORDS)
-                    .enumerate()
-                    .filter(|(_, draw)| {
-                        draw.is_some_and(|draw| draw.judge(self.argmax_rows).is_some())
-                    })
-                    .fold(0_u128, |mask, (stream, _)| mask | (1 << stream)),
+                sampled,
+                speculative,
             },
             picks.len(),
         )?;
         if self.drafter.is_some() {
-            self.note_selected(picks, &chosen);
+            let drafted = self.drafted_words(&chosen, sampled, speculative)?;
+            self.note_selected(picks, &drafted);
+            self.drafted = drafted;
         }
         Ok(chosen)
+    }
+
+    /// **The words a drafter reads of a pass's selection** (the review of `9edf74d9b`): each stream's word, but the
+    /// no-token word where the stream's own record admits and has no candidate above negative infinity (a row the
+    /// suppressed words' mask left at negative infinity names its first word beside `candidates == 0`, which
+    /// `GreedyPickRepr::chosen` reads as no token): such a row anchors no draft and ends an acceptance walk
+    /// ([`Self::ahead_request`]). A record still armed, or past [`crate::kernels::selection::PICK_RECORDS`], keeps the
+    /// word; the pass's answer is the selection's own words and records, untouched.
+    fn drafted_words(
+        &self,
+        words: &[usize],
+        sampled: u128,
+        speculative: u128,
+    ) -> io::Result<Vec<usize>> {
+        let selection = &self.working.core.selection;
+        words
+            .iter()
+            .enumerate()
+            .map(|(stream, &word)| {
+                if stream >= crate::kernels::selection::PICK_RECORDS || word >= self.vocabulary {
+                    return Ok(word);
+                }
+                let (reserved, candidates) = if speculative & (1 << stream) != 0 {
+                    let record = selection.speculative(stream)?;
+                    (record.reserved, record.candidates)
+                } else if sampled & (1 << stream) != 0 {
+                    let record = selection.sampled(stream)?;
+                    (record.reserved, record.candidates)
+                } else {
+                    let record = selection.pick(stream)?;
+                    (record.reserved, record.candidates)
+                };
+                Ok(if reserved == 0 && candidates == 0 {
+                    tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN as usize
+                } else {
+                    word
+                })
+            })
+            .collect()
     }
 
     /// Records what each selected row chose, per seat, replacing that seat's last record. A pick

@@ -552,7 +552,10 @@ pub const fn chain_refusal_of(
 
 /// **Where a verify run's seat drafts next under greedy acceptance**: the run `[anchor, proposals…]` written at `first`,
 /// `picks` its rows' greedy picks; the proposals its picks name are kept, and the next draft is at the position past them
-/// after the pick that ends them (the host's own acceptance at T=0). `None` for picks that are not one a row.
+/// after the pick that ends them (the host's own acceptance at T=0). `None` for picks that are not one a row, and where
+/// the pick that ends them is no token (`GreedyPickRepr::NONE_TOKEN`, what a caller writes for a record
+/// `GreedyPickRepr::chosen` reads as none): the walk stops at the first such pick, as the host's acceptance does, and
+/// a row with no candidate anchors no draft.
 #[must_use]
 pub fn next_draft(first: usize, tokens: &[u32], picks: &[u32]) -> Option<(usize, u32)> {
     if tokens.is_empty() || picks.len() != tokens.len() {
@@ -562,9 +565,13 @@ pub fn next_draft(first: usize, tokens: &[u32], picks: &[u32]) -> Option<(usize,
         .iter()
         .skip(1)
         .zip(picks)
-        .take_while(|(proposal, pick)| proposal == pick)
+        .take_while(|(proposal, pick)| {
+            **pick != tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN && proposal == pick
+        })
         .count();
-    Some((first + accepted + 1, *picks.get(accepted)?))
+    let anchor = *picks.get(accepted)?;
+    (anchor != tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN)
+        .then_some((first + accepted + 1, anchor))
 }
 
 /// The blocks a pool over `seats` whole windows of `window` positions could address: the pool is never cut past it.
@@ -2823,6 +2830,11 @@ mod tests {
         assert_eq!(next_draft(10, &[7, 1, 2], &[8, 2, 5]), Some((11, 8)));
         assert_eq!(next_draft(0, &[7], &[4]), Some((1, 4)));
         assert_eq!(next_draft(0, &[7, 1], &[4]), None);
+        // a pick that is no token ends the walk and anchors nothing, even where a proposal reads as it
+        let none = tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN;
+        assert_eq!(next_draft(100, &[7, 1, 2], &[1, none, 5]), None);
+        assert_eq!(next_draft(100, &[7, none, 2], &[none, 2, 5]), None);
+        assert_eq!(next_draft(100, &[7, 1, 2], &[none, 2, 5]), None);
     }
 
     /// **A served window that ends inside a block takes its drafter's contexts**: the seat's row is rounded up to whole

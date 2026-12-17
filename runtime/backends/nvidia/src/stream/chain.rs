@@ -406,8 +406,10 @@ impl NvidiaStreamEngine {
 
     /// **Lands the rows of the round waiting behind** (ABI 79, `stage_side_rows_behind`): `keys` one a row in its order
     /// (the shared book's: a row whose source pick was no token takes none, its pass reading token zero's rows and its
-    /// record answered as no token by the host's book), `rows` their n-gram rows. Each token is embedded into the round's
-    /// page beside its n-gram rows, and the word is stored. Admitted whole before any effect.
+    /// record answered as no token by the host's book), `rows` their n-gram rows, `None` for a round none of whose rows
+    /// takes one (every key `None`, `ChainedRounds::behind_takes_no_row`: no stage crosses for it, and every row reads
+    /// token zero's rows). Each token is embedded into the round's page beside its n-gram rows, and the word is stored.
+    /// Admitted whole before any effect.
     ///
     /// # Errors
     /// No round waiting, keys that are not its rows (by seat and position), side rows of another shape or missing a key,
@@ -415,11 +417,15 @@ impl NvidiaStreamEngine {
     pub(crate) fn chain_stage_behind(
         &self,
         keys: &[Option<SideRowKey>],
-        rows: &StepSideRows,
+        rows: Option<&StepSideRows>,
     ) -> R<()> {
-        if rows.heads() != self.shape.table_heads
-            || rows.row_bytes() as usize != self.side_row_bytes
-        {
+        if rows.is_none() && keys.iter().any(Option::is_some) {
+            return Err(EngineError("side rows that miss a key".into()));
+        }
+        if rows.is_some_and(|rows| {
+            rows.heads() != self.shape.table_heads
+                || rows.row_bytes() as usize != self.side_row_bytes
+        }) {
             return Err(EngineError(
                 "side rows of another shape than the n-gram table's".into(),
             ));
@@ -468,7 +474,7 @@ impl NvidiaStreamEngine {
         for key in keys {
             match key {
                 Some(key) => page.extend_from_slice(
-                    rows.row_of(*key)
+                    rows.and_then(|rows| rows.row_of(*key))
                         .ok_or_else(|| EngineError("side rows that miss a key".into()))?,
                 ),
                 None => page.extend(std::iter::repeat_n(0, step_bytes)),

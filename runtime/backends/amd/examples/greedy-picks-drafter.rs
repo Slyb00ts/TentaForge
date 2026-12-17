@@ -217,7 +217,9 @@ fn main() -> Result<()> {
         if bits(&rows[0]) != bits(&rows[1]) {
             return Err("the twins' prompts answer different rows".into());
         }
-        anchors[pair] = GreedyPickRepr::of_row(&rows[0]).token;
+        anchors[pair] = GreedyPickRepr::of_row(&rows[0])
+            .chosen()
+            .ok_or("a row holds no number above negative infinity, so it selects no token")?;
         positions[pair] = prompt.len();
     }
     let (mut held, mut picks_held, mut verifies, mut steps) = (0_usize, 0_usize, 0_usize, 0_usize);
@@ -261,7 +263,9 @@ fn main() -> Result<()> {
                 held += hold(round, "step", &reference, &rows, &picks, &flags)?;
                 picks_held += picks_wanted;
                 for pair in 0..PAIRS {
-                    anchors[pair] = GreedyPickRepr::of_row(&reference[pair]).token;
+                    anchors[pair] = GreedyPickRepr::of_row(&reference[pair]).chosen().ok_or(
+                        "a row holds no number above negative infinity, so it selects no token",
+                    )?;
                     positions[pair] += 1;
                 }
                 steps += 1;
@@ -284,7 +288,9 @@ fn main() -> Result<()> {
                     &[true],
                 )?;
                 picks_held += 1;
-                anchors[pair] = pick.token;
+                anchors[pair] = pick.chosen().ok_or(
+                    "a row holds no number above negative infinity, so it selects no token",
+                )?;
                 positions[pair] += 1;
                 // the other pairs stay where they stand
                 steps += 1;
@@ -353,7 +359,9 @@ fn main() -> Result<()> {
                     let run = &runs[pair];
                     let mut kept = 0;
                     let correction = loop {
-                        let best = GreedyPickRepr::of_row(&reference[at + kept]).token;
+                        let best = GreedyPickRepr::of_row(&reference[at + kept])
+                            .chosen()
+                            .ok_or("a row holds no number above negative infinity, so it selects no token")?;
                         if kept + 1 < run.len() && run[kept + 1] == best {
                             kept += 1;
                             continue;

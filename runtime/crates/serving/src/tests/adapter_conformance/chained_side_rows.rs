@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::execute::DecodedRow;
-use tenta_device::plugin::repr::SideRowKey;
+use tenta_device::plugin::repr::{GreedyPickRepr, SideRowKey};
 use tenta_pool_runtime::side_rows::NgramSideRows;
 use tenta_request_runtime::sample::RowPick;
 
@@ -53,7 +53,17 @@ fn side_reading(
     chained: bool,
     behind: bool,
 ) -> (ConformingFixture, AdapterModelStepExecutor) {
-    let mut behaviour = Behaviour::conforming();
+    side_reading_with(seats, chained, behind, Behaviour::conforming())
+}
+
+/// [`side_reading`] over the fixture's `behaviour`.
+fn side_reading_with(
+    seats: u32,
+    chained: bool,
+    behind: bool,
+    behaviour: Behaviour,
+) -> (ConformingFixture, AdapterModelStepExecutor) {
+    let mut behaviour = behaviour;
     behaviour.seats_never_rewind = true;
     let (fixture, mut executor, _binding, port, workspace) =
         create_model_bound_parts_seated(VOCAB, behaviour, conforming_tables(), seats, &|_| {});
@@ -196,6 +206,146 @@ fn a_side_reading_model_chains_given_its_picks_and_answers_the_unchained_picks()
         runs[0], runs[2],
         "the picks chained behind are the unchained picks"
     );
+}
+
+/// **A side-reading round of a pick with no candidate stages the keys of the seats whose picks choose a token, and a
+/// round none of whose picks does poisons its seats** (the review of `9edf74d9b`): seat 0's rows masked from position 6
+/// (ABI 85: word zero at negative infinity, nothing else a number), seat 1's plain. On the given road and behind the
+/// ticket (ABI 79), the round that answers seat 0's pick with no candidate stages exactly the production key set of the
+/// round after, the keys of the picks `GreedyPickRepr::chosen` reads as a token (seat 1's alone, never seat 0 at word
+/// zero), and seat 1 answers the unchained road's picks. Then one seat alone behind the ticket: its masked round stages
+/// no key, the round after it ran on the device on word zero and is discarded, and the seat's next step refuses as a poisoned seat.
+///
+/// **Mutation caught.** Keying the round after by the pick's token word (`pick.token` beside no candidate): seat 0's key
+/// at word zero is staged. No poison where no key is left: the lone seat's next step is refused by the device (its
+/// position already folded) instead of as a poisoned seat.
+#[test]
+fn a_side_round_with_no_candidate_stages_the_chosen_keys_and_a_round_of_none_poisons() {
+    let masked = RequestSlotId::new(0);
+    let plain = RequestSlotId::new(1);
+    let masked_from = 6_u64;
+    let behaviour = || {
+        let mut behaviour = Behaviour::conforming();
+        behaviour.nan_rows_of_seat = Some((masked.get(), masked_from));
+        behaviour.nan_rows_keep_a_masked_word = true;
+        behaviour
+    };
+    let mut runs = Vec::new();
+    for (chained, behind) in [(false, false), (true, false), (true, true)] {
+        let (fixture, mut executor) = side_reading_with(2, chained, behind, behaviour());
+        for slot in [masked, plain] {
+            executor.open_request(slot, false);
+            executor.select_row_argmax(slot, true);
+        }
+        let mut state = [Some((3_u32, 0_u64)), Some((4_u32, 0_u64))];
+        let mut run = Vec::new();
+        let mut checked = false;
+        for _round in 0..12 {
+            let steps: Vec<BatchedStep> = [masked, plain]
+                .iter()
+                .zip(&state)
+                .filter_map(|(slot, next)| {
+                    next.map(|(token, position)| BatchedStep {
+                        slot: *slot,
+                        token,
+                        position,
+                    })
+                })
+                .collect();
+            executor.decode_batched(&steps).expect("the batch");
+            // the round after as the batch left it in flight, before a word of a seat it does not carry settles it
+            let after = executor.chain_in_flight();
+            let mut staged: Vec<SideRowKey> =
+                fixture::staged_side_rows(executor.workspace_model_for_test())
+                    .map(|staged| staged.keys().to_vec())
+                    .unwrap_or_default();
+            let mut picks = Vec::new();
+            for step in &steps {
+                let pick = greedy(&mut executor, step.slot, step.token, step.position);
+                picks.push((*step, pick));
+            }
+            if chained && steps.len() == 2 && after.is_some() {
+                // the production key set of the round after: each step's next position, given its pick where the pick
+                // chooses a token
+                let mut expected: Vec<SideRowKey> = picks
+                    .iter()
+                    .filter_map(|(step, pick)| {
+                        GreedyPickRepr {
+                            token: pick.token,
+                            candidates: pick.candidates,
+                            value: pick.value.to_bits(),
+                            reserved: 0,
+                        }
+                        .chosen()
+                        .map(|token| SideRowKey {
+                            slot: step.slot.get(),
+                            token,
+                            position: step.position + 1,
+                        })
+                    })
+                    .collect();
+                expected.sort_by_key(|key| (key.slot, key.position, key.token));
+                staged.sort_by_key(|key| (key.slot, key.position, key.token));
+                staged.dedup();
+                assert_eq!(staged, expected, "the round after's keys");
+                checked |= picks.iter().any(|(_, pick)| pick.candidates == 0);
+            }
+            for (step, pick) in picks {
+                if pick.candidates == 0 {
+                    assert_eq!(step.slot, masked, "another seat's row was masked");
+                    executor.release_seat(step.slot).expect("released");
+                    state[0] = None;
+                } else {
+                    if step.slot == plain {
+                        run.push((pick.token, pick.candidates, pick.value.to_bits()));
+                    }
+                    state[step.slot.get() as usize] = Some((pick.token, step.position + 1));
+                }
+            }
+        }
+        assert!(
+            !chained || checked,
+            "no masked round's stage was checked, so this says nothing"
+        );
+        assert!(state[0].is_none(), "the masked seat never ended");
+        runs.push(run);
+        drop(executor);
+        drop(fixture);
+    }
+    assert_eq!(runs[0], runs[1], "the plain seat's chained picks");
+    assert_eq!(runs[0], runs[2], "the plain seat's picks chained behind");
+
+    // one seat alone behind the ticket: a round of no candidate leaves no key, and the seat is poisoned
+    let (fixture, mut executor) = side_reading_with(2, true, true, behaviour());
+    executor.open_request(masked, false);
+    executor.select_row_argmax(masked, true);
+    let mut token = 3_u32;
+    let mut ended = false;
+    for position in 0_u64..=masked_from {
+        let pick = greedy(&mut executor, masked, token, position);
+        if pick.candidates == 0 {
+            assert_eq!(position, masked_from, "the masked row");
+            assert_eq!(
+                executor.chain_in_flight(),
+                None,
+                "no round stands behind it"
+            );
+            let refused = executor
+                .decode_greedy(masked, 0, position + 1)
+                .expect_err("the seat behind a pick that chooses no token stepped again");
+            assert!(
+                format!("{refused:?}").contains("release it"),
+                "refused as a poisoned seat: {refused:?}"
+            );
+            ended = true;
+            break;
+        }
+        token = pick.token;
+    }
+    assert!(ended, "the masked row never came");
+    executor.release_seat(masked).expect("released");
+    drop(executor);
+    drop(fixture);
 }
 
 /// **A table that records the thread each read ran on**, its rows zeros: a read ahead runs on its own thread.

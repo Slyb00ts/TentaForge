@@ -911,14 +911,15 @@ pub(crate) trait StepEngine {
     fn release_rows_behind(&mut self) {}
 
     /// **The side rows of the chained round waiting behind** (ABI 79): `keys` one a step of the round in its order (the
-    /// shared book's, `None` for a step whose source pick was no token), `rows` the rows the host read for them.
+    /// shared book's, `None` for a step whose source pick was no token), `rows` the rows the host read for them (`None`
+    /// for a round none of whose steps takes a row, `ChainedRounds::behind_takes_no_row`).
     ///
     /// # Errors
     /// No round waiting, keys or rows that are not its, or a driver refusal.
     fn stage_side_rows_behind(
         &mut self,
         _keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
-        _rows: &tenta_device::plugin::repr::StepSideRows,
+        _rows: Option<&tenta_device::plugin::repr::StepSideRows>,
     ) -> Result<(), EngineError> {
         Err(EngineError(
             "this engine stages no side rows behind a round".into(),
@@ -4898,19 +4899,20 @@ impl<E: StepEngine> ServedModel<E> {
         )?;
         // **a greedy decode row names its seat's next draft** (the position past it after its pick): a round that drafts
         // after a plain one then drafts every such seat in the first ask's one pass, where each asked a pass of its own; a
-        // pick that is no token (a row with no number) names none
+        // pick that is no token (a row with no number, or none above negative infinity) names none
         let mut picked = answers.iter();
         for (step, flag) in steps.iter().zip(flags) {
             if *flag == 1
                 && let Some(pick) = picked.next()
-                && (pick.token as usize) < vocabulary
+                && let Some(token) = pick.chosen()
+                && (token as usize) < vocabulary
             {
                 // (the row stands one below where its seat stands now)
                 let seat = step.slot as usize;
                 self.engine.dflash_expect_after(
                     seat,
                     self.seats.held(seat).saturating_sub(1),
-                    pick.token,
+                    token,
                 );
             }
         }

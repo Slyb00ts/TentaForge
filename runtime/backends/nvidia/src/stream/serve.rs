@@ -159,7 +159,7 @@ impl StepEngine for NvidiaStreamEngine {
     fn stage_side_rows_behind(
         &mut self,
         keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
-        rows: &tenta_device::plugin::repr::StepSideRows,
+        rows: Option<&tenta_device::plugin::repr::StepSideRows>,
     ) -> Result<(), EngineError> {
         self.chain_stage_behind(keys, rows)
     }

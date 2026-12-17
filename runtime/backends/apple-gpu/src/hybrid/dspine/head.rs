@@ -71,6 +71,10 @@ impl HybridEngine {
     /// **Whether the DSpine drafter can draft for `seat` now**: the seat holds a ring, its context
     /// reaches the seat's last position and no verify of the seat waits.
     pub(crate) fn dspine_can_draft(&self, seat: usize) -> bool {
+        // a seat the gate let go is drafted for by no head, ahead or in a batch (ABI 86)
+        if self.drafting_let_go_of(seat) {
+            return false;
+        }
         self.dspine.as_ref().is_some_and(|state| {
             state.ring_index(seat).is_some()
                 && state.held.get(seat).copied().flatten() == Some(self.pool.held(seat))
@@ -105,6 +109,10 @@ impl HybridEngine {
         anchor: u32,
         want: usize,
     ) -> AppleResult<Vec<u32>> {
+        // a seat the gate let go asks nothing and is answered no proposal (ABI 86)
+        if self.drafting_let_go_of(seat) {
+            return Ok(Vec::new());
+        }
         let position = self.pool.held(seat);
         let seats = self.pool.seats();
         let (want, most) = {
@@ -191,6 +199,30 @@ impl HybridEngine {
     ) -> AppleResult<Vec<Vec<u32>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
+        }
+        // a seat the gate let go is answered no proposal and the others are drafted alone (ABI 86)
+        if requests
+            .iter()
+            .any(|(seat, _)| self.drafting_let_go_of(*seat))
+        {
+            let drafted: Vec<(usize, u32)> = requests
+                .iter()
+                .copied()
+                .filter(|(seat, _)| !self.drafting_let_go_of(*seat))
+                .collect();
+            let mut proposals = self
+                .dspine_draft(device, arena, &drafted, want)?
+                .into_iter();
+            return Ok(requests
+                .iter()
+                .map(|(seat, _)| {
+                    if self.drafting_let_go_of(*seat) {
+                        Vec::new()
+                    } else {
+                        proposals.next().unwrap_or_default()
+                    }
+                })
+                .collect());
         }
         let block = self
             .dspine

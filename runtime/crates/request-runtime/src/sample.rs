@@ -106,6 +106,17 @@ pub struct RowPick {
 impl RowPick {
     /// The token a row with no number in it carries.
     pub const NONE_TOKEN: u32 = u32::MAX;
+
+    /// **The token the pick chooses, if any**: `None` for a row with no number and for a row with no candidate above
+    /// negative infinity (its token names a word at negative infinity), as `GreedyPickRepr::chosen` answers.
+    #[must_use]
+    pub const fn chosen(&self) -> Option<u32> {
+        if self.token == Self::NONE_TOKEN || self.candidates == 0 {
+            None
+        } else {
+            Some(self.token)
+        }
+    }
 }
 
 impl StepLogits {

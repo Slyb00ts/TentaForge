@@ -2948,6 +2948,34 @@ const AMD_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
         points: &[(8, 0.49), (12, 0.57)],
     };
 
+/// **Gemma 4 12B's DFlash drafter on one R9700** (`Q4_0`): a measured row ([`tenta_serving::concurrent::DraftBreakEven`];
+/// HTTP, T = 0, speculation on against off, `evidence/TF-P02-104/amd-gemma4-12b-break-even-20261217.md`). The drafter's
+/// rounds that drafted through served 1.19 (code and essay prompts) and 1.29 (2K prompts of the repository's code) times off
+/// at 4 clients and 1.13 and 1.17 times at 8, committing 1 + 0.99 and 1 + 1.32 tokens a verify at 4 and 1 + 0.95 and
+/// 1 + 1.20 at 8, so a draft ties at a per-token acceptance of 0.40 at 4 and 0.45 at 8 on the short prompts (0.46 and 0.52
+/// on the long ones, whose measured acceptance, 0.57 and 0.55, clears them both). Past 8 the row's line stands: no 12
+/// client cell drafted through, and the gate's own prices there read a tie between 0.31 and 0.41 from a plain step of
+/// 21.0 to 23.8 ms and a verify of 28 drafted rows at 33.3 ms.
+const AMD_ONE_CARD_GEMMA4_12B_DFLASH: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(4, 0.40), (8, 0.45)],
+    };
+
+/// **Gemma 4 12B's DFlash drafter on a tensor group of two R9700s** (`Q4_0`): a measured row (the same note). At 4 clients
+/// the drafter's rounds served 1.02 (code and essay prompts, an acceptance of 0.49) and 1.16 (2K prompts, 0.55) times off,
+/// a tie near 0.50; at 8 they served 0.97 to 0.98 times off on the short prompts at an acceptance of 0.48, a tie at 0.62,
+/// and 1.06 times on the 2K prompts at 0.55.
+const AMD_PAIR_GEMMA4_12B_DFLASH: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(4, 0.50), (8, 0.62)],
+    };
+
+/// **Whether `shape` is Gemma 4 12B's** (48 layers of a 3,840-wide residual, its own `gemma4.*` keys): its drafter's rows
+/// are its own ([`AMD_ONE_CARD_GEMMA4_12B_DFLASH`], [`AMD_PAIR_GEMMA4_12B_DFLASH`]), not the 31B's.
+const fn gemma4_12b(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
+    shape.layers == 48 && shape.hidden == 3_840
+}
+
 /// **Qwen4-35B-A3B's DFlash 2 drafter on one R9700**: a measured row ([`tenta_serving::concurrent::DraftBreakEven`];
 /// HTTP, T = 0, measured 2026-12-11 on the served gate's own prices, alternated drafter-on and off servers). The gate's
 /// prices: at two seats a plain step 13.5 ms and a verify round of 13 drafted rows 27.9 ms, 2.07 plain steps, so a
@@ -2975,7 +3003,8 @@ const AMD_PAIR_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
 /// vLLM 0.34's batch-size schedule of speculative tokens): a measured row where one is measured, `None` elsewhere, where
 /// the gate decides as before. NVIDIA's row is Gemma 4 31B's DFlash drafter (a plain DFlash drafter over a target of
 /// layer kinds) on a pair of sm_86 cards ([`NVIDIA_SM86_PAIR_GEMMA4_DFLASH`]); AMD's is the same drafter on one R9700
-/// ([`AMD_ONE_CARD_GEMMA4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_GEMMA4_DFLASH`]), and Qwen4-35B-A3B's DFlash 2
+/// ([`AMD_ONE_CARD_GEMMA4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_GEMMA4_DFLASH`]), the 12B's rows of its own
+/// ([`AMD_ONE_CARD_GEMMA4_12B_DFLASH`], [`AMD_PAIR_GEMMA4_12B_DFLASH`]), and Qwen4-35B-A3B's DFlash 2
 /// drafter on one R9700 ([`AMD_ONE_CARD_QWEN4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_QWEN4_DFLASH`]).
 fn draft_break_even(
     backend: Backend,
@@ -2987,6 +3016,12 @@ fn draft_break_even(
     match (backend, compute_capability, facts.cards) {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, Some((8, 6)), 2) if gemma4_dflash => Some(NVIDIA_SM86_PAIR_GEMMA4_DFLASH),
+        (Backend::Amd, _, 1) if gemma4_dflash && gemma4_12b(facts.shape) => {
+            Some(AMD_ONE_CARD_GEMMA4_12B_DFLASH)
+        }
+        (Backend::Amd, _, 2) if gemma4_dflash && gemma4_12b(facts.shape) => {
+            Some(AMD_PAIR_GEMMA4_12B_DFLASH)
+        }
         (Backend::Amd, _, 1) if gemma4_dflash => Some(AMD_ONE_CARD_GEMMA4_DFLASH),
         (Backend::Amd, _, 2) if gemma4_dflash => Some(AMD_PAIR_GEMMA4_DFLASH),
         (Backend::Amd, _, 1)
@@ -4515,6 +4550,25 @@ pub(crate) fn drafter_key_heads_short(
     ranks: usize,
 ) -> bool {
     backend == Backend::Amd && ranks > 1 && shape.has_layer_windows() && shape.kv_heads < ranks
+}
+
+/// **Why `backend`'s in-process tensor group of a model of `shape` attaches no DFlash drafter yet**, `None` where it
+/// attaches one: NVIDIA's routed stream group builds no drafter (`tenta_backend_nvidia::tp::tensor_group_drafter_gap`,
+/// a missing feature, never a refusal), so the plan takes no drafter for it and no rank is charged a share. AMD's groups
+/// and every other backend answer `None` (AMD leaves a drafter out by its key heads instead,
+/// [`drafter_key_heads_short`]).
+pub(crate) fn group_drafter_gap(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> Option<String> {
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::tp::tensor_group_drafter_gap(shape),
+        _ => {
+            let _ = shape;
+            None
+        }
+    }
 }
 
 pub(crate) fn drafter_group_device_bytes(
@@ -7834,6 +7888,24 @@ pub(crate) mod drafter_sizing_tests {
         assert!(drafter_group_device_bytes(Backend::Nvidia, &sizing, 39, 3, at).is_none());
     }
 
+    /// **NVIDIA's routed stream group is planned no drafter, by the group's own words**: Qwen4-35B-A3B's shape answers
+    /// the words the group's `attach_dflash` answers with, the 27B's none (its hybrid group attaches the drafter), and
+    /// AMD answers none for either (its routed stream pair splits the drafter by key heads).
+    /// **Mutation caught:** the gap answered for every shape, or for none.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn an_nvidia_stream_group_is_planned_no_drafter() {
+        let gap = group_drafter_gap(Backend::Nvidia, &qwen4_35b_a3b()).expect("the group's words");
+        assert_eq!(
+            gap,
+            "a drafter is not built for the Stream engine's tensor group"
+        );
+        assert!(group_drafter_gap(Backend::Nvidia, &qwen38_27b()).is_none());
+        for shape in [qwen4_35b_a3b(), qwen38_27b()] {
+            assert!(group_drafter_gap(Backend::Amd, &shape).is_none());
+        }
+    }
+
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn the_nvidia_group_charges_every_rank_its_share_of_the_drafter() {
@@ -9578,6 +9650,21 @@ mod pass_rules_tests {
             row(&kinds, DrafterTable::DFlashBlock, 2),
             Some(AMD_PAIR_GEMMA4_DFLASH)
         );
+        // the 12B's own rows, by its shape
+        let twelve = tenta_serving::plugin::ModelShapeRepr {
+            layers: 48,
+            hidden: 3_840,
+            ..kinds
+        };
+        assert_eq!(
+            row(&twelve, DrafterTable::DFlashBlock, 1),
+            Some(AMD_ONE_CARD_GEMMA4_12B_DFLASH)
+        );
+        assert_eq!(
+            row(&twelve, DrafterTable::DFlashBlock, 2),
+            Some(AMD_PAIR_GEMMA4_12B_DFLASH)
+        );
+        assert_ne!(AMD_ONE_CARD_GEMMA4_12B_DFLASH, AMD_ONE_CARD_GEMMA4_DFLASH);
         for (shape, table, cards) in [
             (&kinds, DrafterTable::DFlashBlock, 4),
             (&kinds, DrafterTable::None, 1),

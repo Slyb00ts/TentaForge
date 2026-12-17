@@ -400,8 +400,9 @@ fn eight_clients_the_gate_drafts() {
 }
 
 /// **Sixteen clients, eight copying their document and eight whose drafts are never accepted:
-/// the copies draft their share; the others, once a draft of theirs was rejected, at most a single
-/// token while their estimate falls from the pooled rate; and every answer is speculation off's.**
+/// the copies draft their share; the others, once a draft of theirs was rejected, at most two tokens
+/// while their estimate falls from the pooled rate (the steady pool's seed, `GATE_POOL_PRIOR_TRIALS`, weighs one
+/// rejection as no verdict: a single token before it); and every answer is speculation off's.**
 ///
 /// **Mutation.** Give every seat of a drafting round the round's longest length in
 /// `round_draft_lengths`: the never-accepted seats draft as much as the copies and this fails.
@@ -431,7 +432,7 @@ fn sixteen_clients_only_the_copies_draft() {
     for pass in passes.iter().skip(2) {
         for &(at, length) in pass {
             assert!(
-                at < 8 || length <= 2,
+                at < 8 || length <= 3,
                 "a never-accepted seat drafted {} tokens: {pass:?}",
                 length - 1
             );

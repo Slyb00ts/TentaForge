@@ -4323,6 +4323,8 @@ impl Engine {
             self.flash_split = None;
             return Ok(());
         }
+        // (the one-row attention's kernel is loaded where the shape holds it, `EngineShape::one_row_attention`: the
+        // condition `EngineShape::split_workspace_held` prices the workspace below by)
         if self.prompt_flash.is_some() || self.kernels.flash_decode.is_some() {
             return Ok(());
         }
@@ -11274,6 +11276,28 @@ impl EngineShape {
             (limits.max_blocks as u32).saturating_mul(CUDA_POOL_BLOCK_POSITIONS),
             paged_flash_split::PAGED_FLASH_SPLIT_POSITIONS,
         )
+    }
+
+    /// **Whether an engine of this shape holds the one-row tensor-core attention** (the heads [`flash_decode_plan`] is
+    /// built for): its load refuses a shape without it, so every engine that serves holds it, and an engine that holds
+    /// it never turns the half-probability prompt attention on ([`Engine::set_half_prompt_attention`] returns before it
+    /// allocates anything; only the test-only `drop_one_row_attention` takes the attention away).
+    #[must_use]
+    pub const fn one_row_attention(&self) -> bool {
+        paged_flash_decode::paged_flash_decode_supports(self.head_dim, self.q_heads, self.kv_heads)
+    }
+
+    /// **The split workspace a tensor-parallel rank of this shape allocates at `limits`**:
+    /// [`Self::split_workspace_bytes`] for a rank without the one-row attention, which takes the key-split prompt
+    /// attention, and none for one that holds it ([`Self::one_row_attention`], every rank that loads). The one figure a
+    /// group's placement and its wide pass price, by the condition [`Engine::set_half_prompt_attention`] allocates by.
+    #[must_use]
+    pub fn split_workspace_held(&self, limits: &EngineLimits) -> usize {
+        if self.one_row_attention() {
+            0
+        } else {
+            self.split_workspace_bytes(limits)
+        }
     }
 
     /// Bytes of the split workspace a tensor-parallel rank allocates when the half-probability prompt attention is on (its

@@ -298,6 +298,10 @@ pub(crate) struct DflashState {
     /// [`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`] decode passes is let go
     /// ([`DflashDrive::dflash_note_pass`]), so a pass of seats every one of which is let go captures nothing.
     feed: Vec<tenta_pool_runtime::draft_contexts::FeedNote>,
+    /// **The seats the host's gate let go** (ABI 86's `let_go_drafting`, [`DflashDrive::dflash_let_go`]): none is drafted,
+    /// asked or made ahead, alone or in another seat's pass, until its next request starts (a run from position zero, a
+    /// reset).
+    let_go: Vec<bool>,
     /// The rows short passes captured for the planned follows ([`DFLASH_STASH_ROWS`] a target
     /// layer), cut at the first such pass; `None` before it and while a pass holds it.
     stash: Option<MetalBuffer>,
@@ -343,6 +347,12 @@ impl DflashState {
                 seat,
                 self.held_at(seat),
             )
+    }
+
+    /// Tests: whether a draft made ahead for `seat` is kept.
+    #[cfg(test)]
+    pub(crate) fn has_prefetched(&self, seat: usize) -> bool {
+        self.prefetched.get(seat).is_some_and(Option::is_some)
     }
 
     /// Positions of `seat`'s context the drafter holds (planned follows counted), `None` unknown.
@@ -834,6 +844,12 @@ pub(crate) trait DflashDrive: DrafterHost {
         }
         let mut lets_go = Vec::new();
         for &(seat, first, count, _) in runs {
+            // a run from zero is the seat's next request: the gate's let-go ends with the request it named
+            if first == 0
+                && let Some(gone) = state.let_go.get_mut(seat)
+            {
+                *gone = false;
+            }
             let Some(note) = state.feed.get_mut(seat) else {
                 continue;
             };
@@ -870,6 +886,43 @@ pub(crate) trait DflashDrive: DrafterHost {
                 *slot = None;
             }
         }
+    }
+
+    /// **The host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`, the shared
+    /// `tenta_pool_runtime::draft_contexts::note_let_go`): its feed note stands idle, so no pass feeds it from this call on
+    /// (a pass none of whose seats feeds captures no tap, and a chained round plans no follow of it), no draft is made
+    /// ahead for it, and the next pass that carries it lets its context go and gives its ring back
+    /// ([`Self::dflash_note_pass`]), where the idle rule waited out its count of fed passes. **The seat is drafted no more**
+    /// (the review of AMD's adoption, its High): its proposals made ahead are dropped, an ask for it answers no proposal and
+    /// notes no ask ([`Self::dflash_draft_one`]), no other seat's pass drafts ahead for it and no pass of several requests
+    /// drafts it ([`Self::dflash_draft`]), until its next request starts (a run from position zero, a reset). Nothing is
+    /// settled here, so no follow or chained round in flight is waited for. A DSpine drafter keeps its own rule.
+    fn dflash_let_go(&mut self, seat: usize) {
+        let seats = self.drafter_seats();
+        // a seat past the pool's is no seat: nothing grows for it (the review of `8bdb5ba7b`)
+        if seat >= seats {
+            return;
+        }
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            tenta_pool_runtime::draft_contexts::note_let_go(&mut state.feed, seats, seat);
+            if state.let_go.len() <= seat {
+                state.let_go.resize(seat + 1, false);
+            }
+            state.let_go[seat] = true;
+            if let Some(drafting) = state.drafting.get_mut(seat) {
+                *drafting = false;
+            }
+            if let Some(slot) = state.prefetched.get_mut(seat) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// **Whether the host's gate let `seat` go** and its next request has not started ([`Self::dflash_let_go`]).
+    fn dflash_let_go_of(&self, seat: usize) -> bool {
+        self.dflash_slot()
+            .as_ref()
+            .is_some_and(|state| state.let_go.get(seat).copied().unwrap_or(false))
     }
 
     /// **Whether a pass of `runs` (`(seat, first)`) feeds the attached DFlash drafter**: one of its seats does
@@ -1074,6 +1127,7 @@ pub(crate) trait DflashDrive: DrafterHost {
             quiet: vec![0; seats],
             pending: DflashPending::for_seats(seats),
             feed: vec![(false, false, 0); seats],
+            let_go: vec![false; seats],
             stash,
             stash_off: false,
             follow_flight: None,
@@ -1227,6 +1281,9 @@ pub(crate) trait DflashDrive: DrafterHost {
             if let Some(end) = state.prompt_ends.get_mut(seat) {
                 *end = None;
             }
+            if let Some(gone) = state.let_go.get_mut(seat) {
+                *gone = false;
+            }
         }
     }
 
@@ -1259,6 +1316,10 @@ pub(crate) trait DflashDrive: DrafterHost {
         anchor: u32,
         want: usize,
     ) -> AppleResult<Vec<u32>> {
+        // a seat the gate let go is drafted no more and asks nothing (ABI 86)
+        if self.dflash_let_go_of(seat) {
+            return Ok(Vec::new());
+        }
         // a follow that failed forgets its seats: settled before the seat's position or its proposals made ahead are read
         self.dflash_settle();
         let position = self.drafter_held(seat);
@@ -1291,7 +1352,7 @@ pub(crate) trait DflashDrive: DrafterHost {
             if requests.len() >= most {
                 break;
             }
-            if other == seat || !self.dflash_can_draft(other) {
+            if other == seat || !self.dflash_can_draft(other) || self.dflash_let_go_of(other) {
                 continue;
             }
             let held = self.drafter_held(other);
@@ -2257,6 +2318,28 @@ pub(crate) trait DflashDrive: DrafterHost {
         requests: &[DflashRequest],
         want: usize,
     ) -> AppleResult<Vec<Vec<u32>>> {
+        // a seat the gate let go is drafted in no pass (ABI 86): its requests answer no proposal, the others are drafted alone
+        if requests
+            .iter()
+            .any(|request| self.dflash_let_go_of(request.seat))
+        {
+            let kept: Vec<DflashRequest> = requests
+                .iter()
+                .copied()
+                .filter(|request| !self.dflash_let_go_of(request.seat))
+                .collect();
+            let mut drafted = self.dflash_draft(device, arena, &kept, want)?.into_iter();
+            return Ok(requests
+                .iter()
+                .map(|request| {
+                    if self.dflash_let_go_of(request.seat) {
+                        Vec::new()
+                    } else {
+                        drafted.next().unwrap_or_default()
+                    }
+                })
+                .collect());
+        }
         // A draft reads the rings: the planned follows run first, and every follow is settled before the seats' eligibility
         // and ring placement are read (a failed one forgets its seats).
         self.dflash_flush(device);
@@ -3174,6 +3257,63 @@ impl HybridEngine {
         self.passed_over
     }
 
+    /// **The host's gate let `seat`'s request go** (ABI 86): the DFlash drafter's own rule
+    /// ([`DflashDrive::dflash_let_go`]), and for a DSpine or an MTP head the engine's mark (the review of `8bdb5ba7b`,
+    /// High 5): the head's proposals made ahead are dropped now, no ask drafts for the seat and no other seat's pass drafts
+    /// ahead for it ([`Self::drafting_let_go_of`]), and the next pass that carries it lets the head's context go
+    /// ([`Self::heads_let_go_at_pass`]), until its next request starts. A seat past the pool's changes nothing.
+    pub(crate) fn let_go_drafting(&mut self, seat: usize) {
+        self.dflash_let_go(seat);
+        if seat >= self.pool.seats() || (self.dspine.is_none() && self.mtp.is_none()) {
+            return;
+        }
+        if self.drafting_let_go.len() <= seat {
+            self.drafting_let_go.resize(seat + 1, false);
+        }
+        self.drafting_let_go[seat] = true;
+        self.dspine_let_go(seat);
+        self.mtp_let_go(seat);
+    }
+
+    /// **Whether the host's gate let `seat` go and its next request has not started**, for any head that drafts: the
+    /// engine's mark (a DSpine or an MTP head) or the DFlash drafter's own.
+    pub(crate) fn drafting_let_go_of(&self, seat: usize) -> bool {
+        self.drafting_let_go.get(seat).copied().unwrap_or(false) || self.dflash_let_go_of(seat)
+    }
+
+    /// **The engine's let-go marks at a pass of `runs` (`(seat, first)`)**: a run from position zero is its seat's next
+    /// request, which clears the mark; every other marked seat's head context goes here, the pass's own boundary (its
+    /// ring back to the pool, the MTP head's cache and its charge), and the seat is answered so the caller follows the
+    /// pass's other seats alone.
+    pub(super) fn heads_let_go_at_pass(
+        &mut self,
+        runs: impl IntoIterator<Item = (usize, usize)>,
+    ) -> Vec<usize> {
+        let mut gone = Vec::new();
+        for (seat, first) in runs {
+            if !self.drafting_let_go.get(seat).copied().unwrap_or(false) {
+                continue;
+            }
+            if first == 0 {
+                self.drafting_let_go[seat] = false;
+                continue;
+            }
+            if !gone.contains(&seat) {
+                self.dspine_reset(seat);
+                self.mtp_reset(seat);
+                gone.push(seat);
+            }
+        }
+        gone
+    }
+
+    /// **Clears `seat`'s let-go mark** (its seat cleared or retired: its next request starts from nothing).
+    pub(super) fn clear_let_go(&mut self, seat: usize) {
+        if let Some(mark) = self.drafting_let_go.get_mut(seat) {
+            *mark = false;
+        }
+    }
+
     /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48).
     pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
         self.prompt_end = prompt_end.map(|end| (seat, end));
@@ -3293,6 +3433,23 @@ impl HybridEngine {
         runs: &[(usize, usize, usize, usize)],
     ) {
         self.dflash_note_pass(runs);
+        // a seat the gate let go is followed by no DSpine head: its context goes at this pass
+        let gone = if self.dspine.is_some() {
+            self.heads_let_go_at_pass(runs.iter().map(|run| (run.0, run.1)))
+        } else {
+            Vec::new()
+        };
+        let kept: Vec<(usize, usize, usize, usize)>;
+        let runs = if gone.is_empty() {
+            runs
+        } else {
+            kept = runs
+                .iter()
+                .copied()
+                .filter(|run| !gone.contains(&run.0))
+                .collect();
+            kept.as_slice()
+        };
         if let Some(at) = self.capture_stash.take() {
             if self.dspine.is_some() {
                 self.follow_dspine_stashed(device, runs, at);

@@ -488,11 +488,14 @@ impl StepEngine for NvidiaStreamSpan {
         self.snapshot_page_bytes()
     }
 
-    /// A block of the span's pool: every stage's QSA layers' key and value halves.
+    /// **A block of the span's pool**: every stage's QSA layers' key and value halves and their indexer lanes, which a
+    /// stage cut outside the one budget allocates a block of beside its pools
+    /// ([`NvidiaStreamEngine::pool_block_bytes_with_lanes`], the group's figure too): the noted pool of Qwen4-35B-A3B
+    /// on the 3090 pair was 459,120,640 bytes short of what its stages hold without them.
     fn pool_block_bytes(&self) -> Option<u64> {
         self.stages
             .iter()
-            .map(StepEngine::pool_block_bytes)
+            .map(NvidiaStreamEngine::pool_block_bytes_with_lanes)
             .sum::<Option<u64>>()
     }
 

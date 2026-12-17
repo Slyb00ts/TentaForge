@@ -548,11 +548,16 @@ pub enum ChainedPick {
 }
 
 impl ChainedPick {
-    /// The token the pick names (`NONE_TOKEN`, `u32::MAX`, for no token, in both kinds).
+    /// The token the pick chooses (`NONE_TOKEN`, `u32::MAX`, for no token, in both kinds): a greedy record with no
+    /// candidate is no token ([`GreedyPickRepr::chosen`]), so the ticket book records no token for it, as the host's
+    /// round does, and a step behind it answers no token.
     #[must_use]
     pub const fn token(&self) -> u32 {
         match self {
-            Self::Greedy(pick) => pick.token,
+            Self::Greedy(pick) => match pick.chosen() {
+                Some(token) => token,
+                None => GreedyPickRepr::NONE_TOKEN,
+            },
             Self::Sampled(pick) => pick.token,
         }
     }
@@ -998,6 +1003,21 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
                 ))
             })
             .collect()
+    }
+
+    /// **Whether the oldest chained call, `key`, waits for side rows none of its steps takes** (ABI 79): every step reads
+    /// a source pick that was no token, so [`Self::side_rows_behind`] keys each by nothing (the review of `9edf74d9b`: a
+    /// pick with no candidate is one). No stage crosses for it (a stage carries one row at least), so the backend lets its
+    /// pass go on at its collect on the rows of no token a mixed stage leaves its no-token steps (zeros), every rank of a
+    /// group alike, marks it staged ([`Self::mark_staged_behind`]) and completes it, and [`Self::collect`] answers each of
+    /// its steps the no-token record. `false` for any other call: one whose rows a step still wants and that was never
+    /// staged fails at its collect, as before.
+    #[must_use]
+    pub fn behind_takes_no_row(&self, key: TicketKey) -> bool {
+        self.flights.front().is_some_and(|front| front.key == key)
+            && self
+                .side_rows_behind(key.1)
+                .is_ok_and(|keys| !keys.is_empty() && keys.iter().all(Option::is_none))
     }
 
     /// **Marks the call of `key` as one that waits on the device for its side rows** (ABI 79), right after its

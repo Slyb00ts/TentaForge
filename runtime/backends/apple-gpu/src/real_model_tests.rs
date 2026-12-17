@@ -11130,6 +11130,120 @@ fn qwen35_mtp_head_follows_the_target_through_steps_verify_commit_and_clear() {
     );
 }
 
+/// **A seat the gate let go is drafted no more by the MTP head, and its cache goes at its next pass** (ABI 86, the
+/// review of `8bdb5ba7b`, High 5): Qwen3.5 0.8B with a synthetic MTP head and two seats. Seat 1 asks once and steps, so
+/// seat 0's draft drafts ahead for it; let go, its draft made ahead is dropped, it cannot draft and its ask answers no
+/// proposal; its next pass lets the head's cache of it go, and seat 0's drafts make nothing ahead for it; once its next
+/// request starts from zero, the head follows and drafts it again.
+///
+/// **Mutation caught.** The word reaching the DFlash drafter alone (the adoption before the review): the head's draft
+/// made ahead for seat 1 survives the word and this fails.
+#[test]
+#[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored"]
+fn qwen35_an_mtp_seat_let_go_is_drafted_no_more() {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let path = qwen35("Qwen3.5-0.8B-Q4_K_M.gguf");
+    let mut stepping = Stepping::open_seated(
+        &path,
+        Seating::Bound {
+            seats: 2,
+            pool_positions: 1024,
+        },
+    );
+    let model = stepping.seat(0).model.0.raw;
+    attach_synthetic_mtp(model, SyntheticHead::Finite);
+    let can = |seat: usize| {
+        executor::backend()
+            .with_engine(model, |engine, _, _| engine.can_draft(seat))
+            .expect("an engine")
+    };
+    let view = |seat: usize| {
+        executor::backend()
+            .with_engine(model, |engine, _, _| engine.mtp_seat_view(seat))
+            .expect("an engine")
+            .expect("an MTP head")
+    };
+    let draft = |seat: usize, token: u32, depth: usize| -> Vec<u32> {
+        executor::backend()
+            .with_engine(model, |engine, device, arena| {
+                engine.draft_tokens(device, arena, seat, token, depth)
+            })
+            .expect("an engine")
+            .expect("a draft")
+    };
+    let step = |stepping: &mut Stepping, seat: u32, first: u64, tokens: &[u32], intent: u64| {
+        let (event, token, _) = stepping
+            .seat_row(seat, first, tokens, intent)
+            .expect("a pass");
+        stepping
+            .adapter
+            .wait_event(event, u64::MAX)
+            .expect("waited");
+        token
+    };
+    // the greedy token of each row of a batched step (only a batched step notes the target's choices for the head)
+    let batch = |stepping: &mut Stepping, steps: &[(u32, u32, u64)]| -> Vec<u32> {
+        stepping
+            .batched(steps)
+            .expect("a batched step")
+            .iter()
+            .map(|row| {
+                let values: Vec<f32> = row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes))
+                    .collect();
+                tenta_device::plugin::repr::GreedyPickRepr::of_row(&values)
+                    .chosen()
+                    .expect("a finite row")
+            })
+            .collect()
+    };
+    let prompt: Vec<u32> = (0..20).map(|index| 100 + index * 7).collect();
+    let t0 = step(&mut stepping, 0, 0, &prompt, 7101);
+    let t1 = step(&mut stepping, 1, 0, &prompt[..13], 7102);
+    assert_eq!(draft(1, t1, 3).len(), 3, "seat 1 asks once");
+    let picked = batch(&mut stepping, &[(0, t0, 20), (1, t1, 13)]);
+    let (u0, u1) = (picked[0], picked[1]);
+    assert_eq!(draft(0, u0, 3).len(), 3);
+    assert!(
+        view(1).0,
+        "seat 0's draft drafted ahead for seat 1, so this says something"
+    );
+
+    executor::backend()
+        .with_engine(model, |engine, _, _| engine.let_go_drafting(1))
+        .expect("an engine");
+    assert!(
+        !view(1).0,
+        "the draft made ahead for the seat let go was dropped"
+    );
+    assert!(!can(1), "a seat let go cannot draft");
+    assert!(
+        draft(1, u1, 3).is_empty(),
+        "a seat let go is answered no proposal"
+    );
+    assert!(view(1).1 > 0, "nothing is settled at the word");
+
+    let picked = batch(&mut stepping, &[(0, u0, 21), (1, u1, 14)]);
+    assert_eq!(view(1).1, 0, "its next pass let the head's cache of it go");
+    assert_eq!(draft(0, picked[0], 3).len(), 3);
+    assert!(!view(1).0, "no draft is made ahead for a seat let go");
+
+    stepping
+        .adapter
+        .truncate_seat(&stepping.seat(1), 0)
+        .expect("truncated");
+    let x1 = step(&mut stepping, 1, 0, &prompt[..9], 7106);
+    assert!(can(1), "its next request is followed again");
+    assert_eq!(draft(1, x1, 3).len(), 3, "and drafted again");
+}
+
 /// **A drafter whose rows name no token proposes nothing and changes no committed token** (the one
 /// pick rule, `GreedyPickRepr::of_row`, on the drafter): Qwen3.5 0.8B with a synthetic MTP head, or
 /// a synthetic DFlash drafter, whose every logit is NaN (norm weights of NaN) drafts an empty

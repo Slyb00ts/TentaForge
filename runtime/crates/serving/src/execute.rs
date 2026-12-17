@@ -1151,7 +1151,7 @@ impl PreparedRows {
             let follows = taken.is_some_and(|pick| {
                 held.ahead
                     && held.step.position == position.saturating_add(1)
-                    && held.step.token == pick.token
+                    && Some(held.step.token) == pick.chosen()
             });
             if held.step.slot != slot || follows {
                 index += 1;
@@ -3300,8 +3300,10 @@ impl ChainPick {
     /// behind it, which the device ran on that word, is poisoned as one behind a row of nothing but `NaN`.
     const fn token(&self) -> u32 {
         match self {
-            Self::Greedy(pick) if pick.candidates == 0 => GreedyPickRepr::NONE_TOKEN,
-            Self::Greedy(pick) => pick.token,
+            Self::Greedy(pick) => match pick.chosen() {
+                Some(token) => token,
+                None => GreedyPickRepr::NONE_TOKEN,
+            },
             Self::Sampled(pick) => pick.token,
         }
     }
@@ -5717,7 +5719,7 @@ impl AdapterModelStepExecutor {
                 .partition(|(entry, pick)| {
                     Some(entry.slot) != prompt
                         && entry.token != GreedyPickRepr::NONE_TOKEN
-                        && pick.token != GreedyPickRepr::NONE_TOKEN
+                        && pick.chosen().is_some()
                 });
             let (kept, kept_picks): (Vec<ChainEntry>, Vec<RowPick>) = kept.into_iter().unzip();
             self.adopt_entries(&kept, &kept_picks);
@@ -5892,9 +5894,7 @@ impl AdapterModelStepExecutor {
                 }
                 Some(_) => None,
                 None => match self.prepared.adopted_for(step) {
-                    Some(pick) if pick.token != GreedyPickRepr::NONE_TOKEN => {
-                        Some(Source::Adopted(pick))
-                    }
+                    Some(pick) if pick.chosen().is_some() => Some(Source::Adopted(pick)),
                     Some(_) => None,
                     None => Some(Source::Fresh),
                 },
@@ -6270,8 +6270,17 @@ impl AdapterModelStepExecutor {
             })
             .collect();
         let staged = if keys.is_empty() {
-            // no row of the round after has a token: it answers none, and is collected and discarded now
+            // no row of the round after has a token: it answers none, and is collected and discarded now. No stage crosses
+            // for it (a stage carries one row at least): the backend lets its pass go on its no-token rows at the collect
+            // (`ChainedRounds::behind_takes_no_row`), which answers no-token records, so a tensor group is not broken by it.
+            // Its steps ran on the device behind picks that are no token (a pick with no candidate chained its word there,
+            // the review of `9edf74d9b`), and no live round records them, so every seat of the round is poisoned here, as a
+            // seat behind a live entry that is no token is when the round settles, until its release
             let _ = self.collect_chained(next, &no_draws, &next_entry);
+            self.poison_entries(
+                steps.iter().map(|step| step.slot),
+                "a chained step behind a pick that is no token",
+            );
             None
         } else {
             match self.stage_side_keys_on(&keys, Some(next)) {
@@ -6370,9 +6379,7 @@ impl AdapterModelStepExecutor {
                 }
                 Some(_) => None,
                 None => match self.prepared.adopted_for(step) {
-                    Some(pick) if pick.token != GreedyPickRepr::NONE_TOKEN => {
-                        Some(Source::Adopted(pick))
-                    }
+                    Some(pick) if pick.chosen().is_some() => Some(Source::Adopted(pick)),
                     Some(_) => None,
                     None => Some(Source::Fresh),
                 },
@@ -7335,6 +7342,11 @@ impl AdapterModelStepExecutor {
     ) -> ServingResult<(Vec<DecodedRow>, std::time::Instant)> {
         self.verify_short.set(None);
         self.flush_commits();
+        // no verify call names a poisoned seat, before its side rows are staged or anything is dispatched (the review of
+        // `8bdb5ba7b`): the seat's request is told by name
+        for run in runs {
+            self.admit_unpoisoned(run.slot)?;
+        }
         if !self.verify_offered {
             return Err(ServingRefusal::ExecutorRefused {
                 subject: "a speculative verify",
@@ -8164,6 +8176,13 @@ impl AdapterModelStepExecutor {
         Ok(())
     }
 
+    /// **Whether a seat of `steps` is poisoned** (TF-P02-128 review M1): a batch that names one is not dispatched, and
+    /// each seat's own step refuses the poisoned one by name.
+    fn any_poisoned(&self, steps: &[BatchedStep]) -> bool {
+        let poisoned = self.poisoned.borrow();
+        steps.iter().any(|step| poisoned.contains(&step.slot))
+    }
+
     /// Refuses a step on a seat a failed verify left ahead of its request.
     fn admit_unpoisoned(&self, slot: RequestSlotId) -> ServingResult<()> {
         if self.poisoned.borrow().contains(&slot) {
@@ -8194,18 +8213,25 @@ impl AdapterModelStepExecutor {
     }
 
     /// **Everything a verify left on `slot`, settled for a seat being released or truncated to
-    /// nothing**: the backend's release ends the verify itself.
+    /// nothing**: the backend's release ends the verify itself. A poison mark stays until the backend has accepted the
+    /// word that recovers the seat ([`Self::clear_poison`]).
     fn forget_verifies(&mut self, slot: RequestSlotId) {
         self.commit_owed.retain(|owed| *owed != slot);
         self.committed_ahead.retain(|(ahead, _)| *ahead != slot);
-        self.poisoned
-            .borrow_mut()
-            .retain(|poisoned| *poisoned != slot);
-        self.poison_causes.borrow_mut().remove(&slot.get());
         if let Some(index) = self.verified.iter().position(|(run, _)| run.slot == slot) {
             let (_, rows) = self.verified.swap_remove(index);
             self.give_back_decoded(rows);
         }
+    }
+
+    /// **Clears `slot`'s poison mark once the backend accepted the word that recovers the seat** (a release, a retire or
+    /// a truncation; the review of `8bdb5ba7b`, High 3): cleared before it, a refused rewind left a seat unmarked over a
+    /// state nothing can say, and its next step ran there.
+    fn clear_poison(&self, slot: RequestSlotId) {
+        self.poisoned
+            .borrow_mut()
+            .retain(|poisoned| *poisoned != slot);
+        self.poison_causes.borrow_mut().remove(&slot.get());
     }
 
     /// Hands the buffers of `rows` back to the pool; a pick holds none.
@@ -10472,6 +10498,20 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         if held {
             return Ok(0);
         }
+        // **A seat the settle above or a deferred commit poisoned is left out of the round** (the review of `8bdb5ba7b`:
+        // a chained step behind a pick that is no token poisons its seat at the settle): the commits are sent first, so
+        // every mark stands, then the healthy runs are the round and the poisoned seat's own word refuses it by name; a
+        // round of fewer than two runs is offered nothing, as before
+        self.flush_commits();
+        let healthy: Vec<DraftRun> = runs
+            .iter()
+            .filter(|run| !self.poisoned.borrow().contains(&run.slot))
+            .cloned()
+            .collect();
+        let runs = healthy.as_slice();
+        if runs.len() < 2 {
+            return Ok(0);
+        }
         // **A round wider than one verify call is cut into calls, in run order** (TF-P02-026, 128
         // clients), each at most the verify word's rows and no run across two. Every row is the
         // row an ordinary step answers whatever else shares its call (ABI 20 group 22), so the
@@ -10724,11 +10764,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 self.commit_word(slot, 1)?;
             }
             self.settle_unclaimed(slot, None)?;
-            self.poisoned
-                .borrow_mut()
-                .retain(|poisoned| *poisoned != slot);
         }
+        // a poison mark is cleared only once the backend has accepted the truncation (the review of `8bdb5ba7b`, High
+        // 3): a refused rewind leaves the seat where nothing can say, and its next step refuses by name
         if self.model_binding.is_none() {
+            self.clear_poison(slot);
             return Ok(());
         }
         let seat = self.seat_context(slot)?;
@@ -10752,6 +10792,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                         blocks: usize::try_from(recovered_blocks).unwrap_or(usize::MAX),
                     });
                 }
+                self.clear_poison(slot);
                 self.forget_slot(slot);
                 Ok(())
             }
@@ -10876,12 +10917,14 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         if self.anchor.get() == Some(slot.get()) {
             // The workspace's anchor stays acquired; the driver gives it back to the executor.
             self.anchor_lent.set(false);
+            self.clear_poison(slot);
             self.forget_slot(slot);
             return Ok(());
         }
         let seat = self.seat_context(slot)?;
         let retired = self.resources.execution().retire_seat(&seat);
         if retired.is_ok() {
+            self.clear_poison(slot);
             self.acquired.borrow_mut().remove(&slot.get());
             if let Some(Ok(side)) = self.side_rows.get_mut().as_mut() {
                 side.release(slot.get());
@@ -11038,7 +11081,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.flush_commits();
         // A seat that stands one step ahead (ABI 44, an adopted pick) and whose release is refused
         // keeps its state with nothing on this side to say where: it is poisoned below. A seat that
-        // was already poisoned is the same case: `forget_verifies` clears the mark, so it is read first.
+        // was already poisoned is the same case: its mark stays until the release is accepted.
         // So is a seat that cannot rewind holding a batch's entry: the device stands a step past what this side
         // would say.
         let ahead = self.prepared.holds_adopted(slot)
@@ -11049,6 +11092,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // The backend's release ends a waiting verify; what this side kept of it goes too.
         self.forget_verifies(slot);
         if self.model_binding.is_none() {
+            self.clear_poison(slot);
             return Ok(());
         }
         let seat = self.seat_context(slot)?;
@@ -11056,6 +11100,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // release, rather than a truncation that would leave the reservation standing.
         match self.resources.execution().release_seat(&seat) {
             Ok(()) => {
+                self.clear_poison(slot);
                 self.forget_slot(slot);
                 if let Some(Ok(side)) = self.side_rows.get_mut().as_mut() {
                     side.release(slot.get());
@@ -12588,10 +12633,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // **A poisoned seat is not stepped by a batch** (TF-P02-128 review M1): a failed mixed
         // call may have left a decoding seat where nothing can say. Nothing is prepared, and each
         // seat's own step refuses it by name.
-        if steps
-            .iter()
-            .any(|step| self.poisoned.borrow().contains(&step.slot))
-        {
+        if self.any_poisoned(steps) {
             return Ok(0);
         }
         // **A batch narrower than the floor is not dispatched**, the direct path's rule and the
@@ -12660,10 +12702,16 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             // ran, and the seats it did not carry (a seat seated since, one the device's chain refused) were each left to
             // step alone, a pass a seat, which set the decode gap's round cost and the prompt slices beside it.
             let rest = self.prepared.unanswered(steps);
-            if rest.len() < BATCHED_DECODE_FLOOR {
+            // the settle may have poisoned a seat of the rest (a chained step behind a pick that is no token, the review
+            // of `9edf74d9b`): checked again right before the dispatch, each such seat's own step refusing it by name
+            if rest.len() < BATCHED_DECODE_FLOOR || self.any_poisoned(&rest) {
                 return Ok(held);
             }
             return Ok(held + self.dispatch_batched(&rest)?);
+        }
+        // the same after a settle that held nothing
+        if self.any_poisoned(steps) {
+            return Ok(0);
         }
         self.dispatch_batched(steps)
     }
@@ -14671,6 +14719,8 @@ pub struct ExecutorBackend {
     /// row in any pass, so it takes no share of one: counted from its opening, a burst of prompts
     /// seated at once cut every decoding seat's draft to its share of a pass over all of them.
     live_pending: Option<Rc<SpeculationTally>>,
+    /// This request's count among the opened ones ([`SpeculationTally::seated`]), `None` where the runtime keeps no tally.
+    seated: Option<SeatedRequest>,
     /// **The prefix this request publishes once its prompt is written** (ADR-0052), or `None`.
     publisher: Option<PromptPublisher>,
     /// What this request published, stamped when it is over ([`PublishedHandles`]).
@@ -15116,9 +15166,24 @@ pub(crate) struct SpeculationTally {
     /// decayed by [`SEAT_YIELD_DECAY`]): what the gate scales a seat's drafts by ([`Self::yield_of`]). A seat's entry
     /// goes with its request.
     seat_yield: RefCell<std::collections::HashMap<RequestSlotId, (f64, f64)>>,
-    /// The runtime's decayed draft acceptance over every request: a seat's estimate until it has
-    /// one of its own.
-    pooled_acceptance: std::cell::Cell<(f64, f64)>,
+    /// **The runtime's decayed draft acceptance over every request's opening** (its first [`GATE_OPENING_TOKENS`]
+    /// generated tokens): the estimate of a seat in its opening until it has one of its own. No verify past an opening
+    /// feeds it.
+    pooled_opening: std::cell::Cell<(f64, f64)>,
+    /// **The runtime's decayed draft acceptance over every request past its opening**: the estimate of a seat past its
+    /// opening until it has one of its own, and the acceptance the break-even rule reads. No opening's verify feeds it,
+    /// so the opening tokens of answers, which a drafter predicts worst, never hold the seats past them undrafted.
+    pooled_steady: std::cell::Cell<(f64, f64)>,
+    /// **The live seats past their opening** ([`Self::note_position`]): a seat's own counts are its phase's, started
+    /// afresh when it crosses, and only such a seat's rounds count towards its let-go ([`Self::note_budgets`]).
+    seats_steady: RefCell<std::collections::HashSet<RequestSlotId>>,
+    /// **The opening's length a test world sets** ([`ConcurrentRuntime::with_gate_opening`]), else
+    /// [`GATE_OPENING_TOKENS`].
+    opening_tokens: std::cell::Cell<Option<u64>>,
+    /// **The requests opened and not yet over** ([`SeatedRequest`]), prompts still being written among them: the load the
+    /// break-even rule reads at a request's seating ([`Self::lets_go_at_seating`]), where [`Self::live`] counts a seat
+    /// only once its prompt is written.
+    seated: std::cell::Cell<usize>,
     /// **What the gate expected of the verify rounds it chose**: the dispatch that opens each,
     /// its seats and tokens a second, until the executor's measurement of that round is read
     /// against it. A round is closed when the next dispatch starts, so its sample arrives two
@@ -15193,6 +15258,9 @@ impl LiveSeat {
         if let Ok(mut seats) = tally.seat_verifies.try_borrow_mut() {
             seats.remove(&slot);
         }
+        if let Ok(mut seats) = tally.seats_steady.try_borrow_mut() {
+            seats.remove(&slot);
+        }
         if let Ok(mut seats) = tally.seat_yield.try_borrow_mut() {
             seats.remove(&slot);
         }
@@ -15239,6 +15307,9 @@ impl Drop for LiveSeat {
             seats.remove(&self.1);
         }
         if let Ok(mut seats) = self.0.seat_verifies.try_borrow_mut() {
+            seats.remove(&self.1);
+        }
+        if let Ok(mut seats) = self.0.seats_steady.try_borrow_mut() {
             seats.remove(&self.1);
         }
         if let Ok(mut seats) = self.0.seat_yield.try_borrow_mut() {
@@ -15426,31 +15497,125 @@ impl SpeculationTally {
         verify_width(&table, live, context, acceptance_rate(acceptance)).map(|rows| rows - 1)
     }
 
-    /// **A seat's verify walk: `accepted` of `proposed` draft tokens** — its own acceptance and
-    /// the pooled one, decayed as the request's own is.
-    fn note_acceptance(
-        &self,
-        slot: RequestSlotId,
-        counts: (f64, f64),
-        accepted: usize,
-        failed: f64,
-    ) {
+    /// **A seat's verify walk at generation `position`: `accepted` draft tokens, and `failed` one where a token was
+    /// rejected** — its own acceptance in its phase, decayed as the request's own is, and the pool of that phase
+    /// ([`GATE_OPENING_TOKENS`]): a verify in a request's opening feeds the opening pool, one past it the steady pool.
+    fn note_acceptance(&self, slot: RequestSlotId, position: u64, accepted: usize, failed: f64) {
+        let steady = self.note_position(slot, position);
         if let Ok(mut seats) = self.seat_acceptance.try_borrow_mut() {
-            seats.insert(slot, counts);
+            let (successes, failures) = seats.get(&slot).copied().unwrap_or((0.0, 0.0));
+            seats.insert(
+                slot,
+                (
+                    successes * SPECULATION_ACCEPTANCE_DECAY + accepted as f64,
+                    failures * SPECULATION_ACCEPTANCE_DECAY + failed,
+                ),
+            );
         }
         if let Ok(mut seats) = self.seat_verifies.try_borrow_mut() {
             let verifies = seats.entry(slot).or_insert(0);
             *verifies = verifies.saturating_add(1);
         }
-        let (successes, failures) = self.pooled_acceptance.get();
-        self.pooled_acceptance.set((
+        let pool = if steady {
+            &self.pooled_steady
+        } else {
+            &self.pooled_opening
+        };
+        let (successes, failures) = pool.get();
+        pool.set((
             successes * POOLED_ACCEPTANCE_DECAY + accepted as f64,
             failures * POOLED_ACCEPTANCE_DECAY + failed,
         ));
     }
 
-    /// **The rate the gate expects of `slot`'s drafts**: its own counts beside
-    /// [`GATE_PRIOR_TRIALS`] trials at the pooled rate (every token accepted before any was
+    /// **`slot` stands at generation `position`**: past its opening ([`GATE_OPENING_TOKENS`]) it is steady from now to
+    /// its request's end, and the step that crosses starts its own counts and verifies afresh, so a seat past its opening
+    /// is read on what it accepted there alone. Returns whether the seat is steady.
+    fn note_position(&self, slot: RequestSlotId, position: u64) -> bool {
+        if position < self.opening_tokens.get().unwrap_or(GATE_OPENING_TOKENS) {
+            return self.steady(slot);
+        }
+        let crossed = self
+            .seats_steady
+            .try_borrow_mut()
+            .is_ok_and(|mut seats| seats.insert(slot));
+        if crossed {
+            if let Ok(mut seats) = self.seat_acceptance.try_borrow_mut() {
+                seats.remove(&slot);
+            }
+            if let Ok(mut seats) = self.seat_verifies.try_borrow_mut() {
+                seats.remove(&slot);
+            }
+        }
+        true
+    }
+
+    /// **Whether `slot` is past its opening** ([`Self::note_position`]).
+    fn steady(&self, slot: RequestSlotId) -> bool {
+        self.seats_steady
+            .try_borrow()
+            .is_ok_and(|seats| seats.contains(&slot))
+    }
+
+    /// **The pooled acceptance of `slot`'s phase** ([`Self::pooled_opening`], [`Self::pooled_steady`] beside its seed,
+    /// [`seeded`]).
+    fn pooled_of(&self, slot: RequestSlotId) -> (f64, f64) {
+        if self.steady(slot) {
+            seeded(self.pooled_steady.get())
+        } else {
+            self.pooled_opening.get()
+        }
+    }
+
+    /// **`slot`'s acceptance as the break-even rule reads it**: its own past its opening beside the steady pool, and the
+    /// steady pool's alone for a seat still in its opening (the row's acceptances are measured past the openings).
+    fn steady_rate(&self, slot: RequestSlotId) -> f64 {
+        if self.steady(slot) {
+            self.expected_rate(slot)
+        } else {
+            blended_rate(None, seeded(self.pooled_steady.get()))
+        }
+    }
+
+    /// **Whether a request opened now is let go at its seating** (2026-12-17, the break-even row applied before the
+    /// prompt): past the row's first point at the seated load ([`Self::seated`], or the live seats where more), where the
+    /// steady pool's measured acceptance, over at least [`BREAK_EVEN_TRIALS`] decayed trials and without its seed, does not
+    /// reach the row's tie. Such a request is opened
+    /// as one that does not speculate and the device is told before its prompt (`let_go_drafting`), so its prompt is not
+    /// captured for the drafter and no step feeds it: Gemma 4 12B with its DFlash drafter on one R9700 paid 1.8 to 3.7 %
+    /// of its slowest first token for the capture and 1.5 to 4.6 % of its decode for the feed before the gate let it go,
+    /// where no draft paid. An unmeasured pool lets nothing go: the break-even hold decides there
+    /// ([`Self::hold_past_break_even`]), and its held seats are released once an acceptance pays or the load falls.
+    fn lets_go_at_seating(&self) -> Option<(usize, f64)> {
+        let row = self.break_even.get()?;
+        let load = self.seated.get().max(self.live.get());
+        let needed = row.acceptance_beside(load)?;
+        let (successes, failures) = self.pooled_steady.get();
+        (successes + failures >= BREAK_EVEN_TRIALS
+            && acceptance_rate(Some((successes, failures))) < needed)
+            .then_some((load, needed))
+    }
+
+    /// **`slot`'s own decayed trials past its opening**, zero in its opening.
+    fn steady_trials(&self, slot: RequestSlotId) -> f64 {
+        if self.steady(slot) {
+            self.own_trials(slot)
+        } else {
+            0.0
+        }
+    }
+
+    /// **`slot`'s own verifies past its opening**, zero in its opening.
+    fn steady_verifies(&self, slot: RequestSlotId) -> u32 {
+        if self.steady(slot) {
+            self.own_verifies(slot)
+        } else {
+            0
+        }
+    }
+
+    /// **The rate the gate expects of `slot`'s drafts**: its own counts in its phase beside
+    /// [`GATE_PRIOR_TRIALS`] trials at its phase's pooled rate ([`Self::pooled_of`]; every token accepted before any was
     /// measured, as an unmeasured request is assumed to do everywhere else too). Measured on the
     /// pair at sixteen clients: a request whose one first draft was rejected read as never
     /// accepted, was given no draft again, and finished in 10.2 s against 7.2 for the others.
@@ -15460,7 +15625,7 @@ impl SpeculationTally {
             .try_borrow()
             .ok()
             .and_then(|seats| seats.get(&slot).copied());
-        blended_rate(own, self.pooled_acceptance.get())
+        blended_rate(own, self.pooled_of(slot))
     }
 
     /// The drafting seats of `runs` draft nothing for the rest of this round ([`Self::plain_seats`]).
@@ -15599,7 +15764,18 @@ impl SpeculationTally {
             return let_go;
         };
         for (slot, length) in seats.iter().zip(raw) {
-            if gone.contains(slot) || !drafting.contains(slot) {
+            // (a seat in its opening is not counted: its drafts there are priced by the openings' pool)
+            if gone.contains(slot) || !drafting.contains(slot) || !self.steady(*slot) {
+                continue;
+            }
+            // (a seat read on fewer than [`BREAK_EVEN_TRIALS`] trials of its own beside a pool still mostly its seed is
+            // not counted: one rejected draft is no measure of it, [`GATE_POOL_PRIOR_TRIALS`])
+            let trials = self.steady_trials(*slot);
+            let (pooled_successes, pooled_failures) = self.pooled_steady.get();
+            if trials > 0.0
+                && trials < BREAK_EVEN_TRIALS
+                && pooled_successes + pooled_failures < GATE_POOL_MEASURED_TRIALS
+            {
                 continue;
             }
             if *length > 0 {
@@ -15725,20 +15901,20 @@ impl SpeculationTally {
         };
         let live = self.live.get().max(seats.len());
         let needed = row.acceptance_beside(live);
-        let (pooled_successes, pooled_failures) = self.pooled_acceptance.get();
+        let (pooled_successes, pooled_failures) = self.pooled_steady.get();
         let pooled_trials = pooled_successes + pooled_failures;
         let clears = |rate: f64| needed.is_none_or(|needed| rate >= needed);
         // (a seat judged on its own verifies: enough of them, and whether they pay beside the prior)
         let judged = |slot: RequestSlotId| {
-            self.own_verifies(slot) >= BREAK_EVEN_VERIFIES
-                || self.own_trials(slot) >= BREAK_EVEN_TRIALS
+            self.steady_verifies(slot) >= BREAK_EVEN_VERIFIES
+                || self.steady_trials(slot) >= BREAK_EVEN_TRIALS
         };
         // (a measured seat held undrafted: released at or below the row's first point whatever it measured, else where
         // its acceptance pays)
         let pays = |slot: RequestSlotId| {
             needed.is_none()
-                || (self.own_trials(slot) + pooled_trials >= BREAK_EVEN_TRIALS
-                    && clears(self.expected_rate(slot)))
+                || (self.steady_trials(slot) + pooled_trials >= BREAK_EVEN_TRIALS
+                    && clears(self.steady_rate(slot)))
         };
         let (Ok(mut undrafted), Ok(mut drafting), Ok(mut gone), Ok(verified)) = (
             self.seats_undrafted.try_borrow_mut(),
@@ -15765,16 +15941,19 @@ impl SpeculationTally {
             && !gone.contains(&probe)
             && seats.contains(&probe)
         {
-            let verifies = self.own_verifies(probe);
+            let verifies = self.steady_verifies(probe);
             let (seen, quiet) = self.break_even_probe_quiet.get();
+            // (a probe in its opening is not quiet: its drafts there are priced by the openings' pool, not the row's)
             let quiet = if verifies > seen {
                 0
-            } else {
+            } else if self.steady(probe) {
                 quiet.saturating_add(1)
+            } else {
+                quiet
             };
             self.break_even_probe_quiet.set((verifies, quiet));
             let spent = if judged(probe) {
-                !clears(self.expected_rate(probe))
+                !clears(self.steady_rate(probe))
             } else {
                 quiet >= BREAK_EVEN_PROBE_QUIET_ROUNDS
             };
@@ -15787,7 +15966,7 @@ impl SpeculationTally {
         // whether a live seat's own verifies pay at the live seats
         let shown_pays = verified
             .keys()
-            .any(|slot| judged(*slot) && clears(self.expected_rate(*slot)));
+            .any(|slot| judged(*slot) && clears(self.steady_rate(*slot)));
         drop(verified);
         let pool_pays = pooled_trials >= BREAK_EVEN_TRIALS
             && clears(blended_rate(None, (pooled_successes, pooled_failures)));
@@ -15800,13 +15979,13 @@ impl SpeculationTally {
             if pool_pays && self.break_even_probe.get().is_none() {
                 self.break_even_probe.set(Some(slot));
                 self.break_even_probe_quiet
-                    .set((self.own_verifies(slot), 0));
+                    .set((self.steady_verifies(slot), 0));
                 return true;
             }
             false
         };
         for &slot in seats {
-            let measured = self.own_trials(slot) > 0.0;
+            let measured = self.steady_trials(slot) > 0.0;
             if undrafted.contains(&slot) {
                 if (measured && pays(slot)) || (!measured && unmeasured_drafts(slot)) {
                     undrafted.remove(&slot);
@@ -16224,6 +16403,50 @@ const SEAT_YIELD_FADE: f64 = 0.96;
 /// **Trials at the pooled rate a seat's own acceptance is read beside** (TF-P02-130), so a few
 /// early verifies move a seat's estimate without deciding it alone.
 const GATE_PRIOR_TRIALS: f64 = 2.0;
+
+/// **The generated tokens of a request's opening** (2026-12-17, [`SpeculationTally::pooled_opening`]): a drafter predicts
+/// the first tokens of an answer worst, so the gate reads them in a pool of their own. Gemma 4 12B with its DFlash
+/// drafter on one R9700: an answer's opening rounds accepted about 0.25 a token against 0.45 (an essay) to 0.54 (code)
+/// over the whole answer, and a burst whose first seat to draft was an essay's had the one pool at 0.27, drafted
+/// nothing more and let every seat go, where a burst that drafted through served 13 to 24 % above drafter off; with
+/// no verify past the openings the pool stayed there for the bursts after it.
+pub(crate) const GATE_OPENING_TOKENS: u64 = 32;
+
+/// **The trials of the seed the steady pool carries** (2026-12-17, [`seeded`]): the pool past the openings reads its
+/// measured counts beside this many trials at every token accepted, so one verify is no verdict. The openings' pool
+/// carries none: it lets no seat go, and an opening accepts so little (about 0.25) that a seed would draft it at a loss. Gemma 4 12B on one R9700: the first seat past its
+/// opening drafted seven tokens and none was accepted, the seedless pool read 0.000 from that one trial, no seat drafted
+/// again and every seat was let go, where the cell drafted through at an acceptance of about 0.5 and served 19 % above
+/// drafter off. With four, that verify reads 0.80.
+const GATE_POOL_PRIOR_TRIALS: f64 = 4.0;
+
+/// **The measured trials past which the steady pool is read as measured by the let-go count**
+/// ([`SpeculationTally::note_budgets`]): its seed then weighs a fifth or less, so a seat of a few rejected trials beside it
+/// may be let go, and one whose content does not pay is not fed to its request's end.
+const GATE_POOL_MEASURED_TRIALS: f64 = 4.0 * GATE_POOL_PRIOR_TRIALS;
+
+/// **`pool` beside its seed** ([`GATE_POOL_PRIOR_TRIALS`] trials at every token accepted).
+fn seeded(pool: (f64, f64)) -> (f64, f64) {
+    (pool.0 + GATE_POOL_PRIOR_TRIALS, pool.1)
+}
+
+/// **A request counted among the opened ones of a speculating runtime** ([`SpeculationTally::seated`]) from its open to
+/// its end, its prompt included.
+#[derive(Debug)]
+struct SeatedRequest(Rc<SpeculationTally>);
+
+impl SeatedRequest {
+    fn new(tally: Rc<SpeculationTally>) -> Self {
+        tally.seated.set(tally.seated.get().saturating_add(1));
+        Self(tally)
+    }
+}
+
+impl Drop for SeatedRequest {
+    fn drop(&mut self) {
+        self.0.seated.set(self.0.seated.get().saturating_sub(1));
+    }
+}
 
 /// **The weight, at one, the gate's calibration is read beside** (TF-P02-130): that of one verify
 /// round, so a few outweigh it and one alone moves it half way; faded by plain rounds, the
@@ -18176,6 +18399,7 @@ impl ExecutorBackend {
             speculation: None,
             live: None,
             live_pending: None,
+            seated: None,
             publisher: None,
             published: None,
             argmax: false,
@@ -18619,6 +18843,8 @@ impl ExecutorBackend {
             let Some(speculation) = self.speculation.as_ref() else {
                 break 'draft Vec::new();
             };
+            // (the seat's phase, opening or steady, is read by the gate's next round: [`GATE_OPENING_TOKENS`])
+            speculation.tally.note_position(self.slot, position);
             // **the round steps plain for this seat** (its verify round was short of records): no draft, so no
             // verify of its own; no sample of its yield either, the shortage is the device's
             if speculation.tally.steps_plain(
@@ -19287,7 +19513,7 @@ impl ExecutorBackend {
                 reason: "answered a sampled walk with a device pick",
             });
         }
-        Ok((pick.token != RowPick::NONE_TOKEN && pick.candidates > 0).then_some(pick.token))
+        Ok(pick.chosen())
     }
 
     /// **The token the walk compares a draft token with, from the device's sampled pick of the
@@ -20174,7 +20400,7 @@ impl FlowBackend for ExecutorBackend {
             );
             speculation
                 .tally
-                .note_acceptance(slot, counts, accepted.len(), failed);
+                .note_acceptance(slot, position, accepted.len(), failed);
             speculation.verified = VerifiedRows {
                 base: position,
                 previous,
@@ -25914,6 +26140,17 @@ impl ExecutorFlowRuntime {
         self
     }
 
+    /// **A test world's opening** ([`GATE_OPENING_TOKENS`]): the scripted worlds answer at most 32 tokens, so the ones
+    /// that pin the gate past its opening set none.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_gate_opening(self, tokens: u64) -> Self {
+        if let Some(tally) = self.speculation.as_ref() {
+            tally.opening_tokens.set(Some(tokens));
+        }
+        self
+    }
+
     /// **The widest verify pass this runtime shapes** (`batch-invariance-20261023`, fix 1):
     /// [`COMPRESSED_EXCHANGE_PASS_ROWS`] for a model whose tensor group compresses its exchange, so
     /// no pass is wider than the backend compresses; [`SPECULATION_PASS_MOST_ROWS`] otherwise, what
@@ -28068,6 +28305,36 @@ impl ExecutorFlowRuntime {
             // **Nor a staged request** (decision 8 of ADR-0069's amendment of 2026-11-23): its backend verifies no
             // run on a staged seat, drafted or looked up.
             && !staged_request;
+        // (counted before the break-even rule reads the load, so the request is among the seats it is read at)
+        let seated = self
+            .speculation
+            .as_ref()
+            .map(|tally| SeatedRequest::new(Rc::clone(tally)));
+        // **The break-even row at the seating** ([`SpeculationTally::lets_go_at_seating`]): a drafter's request that no
+        // measured acceptance pays at this load is opened as one that does not speculate, its prompt never captured
+        let let_go_at_seating = if speculates && verifies && drafts {
+            self.speculation
+                .as_ref()
+                .and_then(|tally| tally.lets_go_at_seating())
+        } else {
+            None
+        };
+        if let Some((load, needed)) = let_go_at_seating
+            && let Some(tally) = self.speculation.as_ref()
+        {
+            tally
+                .gate_let_go
+                .set(tally.gate_let_go.get().saturating_add(1));
+            if gate_trace() {
+                eprintln!(
+                    "tenta gate let_go_at_seating slot={} load={load} needed={needed:.3} steady_pool={:.3}/{:.1}",
+                    plan.slot.get(),
+                    blended_rate(None, tally.pooled_steady.get()),
+                    tally.pooled_steady.get().0 + tally.pooled_steady.get().1,
+                );
+            }
+        }
+        let speculates = speculates && let_go_at_seating.is_none();
         let backend = match &self.speculation {
             Some(tally) => {
                 let request_number = plan.accepted.request().get();
@@ -28076,6 +28343,8 @@ impl ExecutorFlowRuntime {
                     mine.drafter = speculates && verifies && drafts;
                     mine.off_reason = if speculates {
                         None
+                    } else if let_go_at_seating.is_some() {
+                        Some("the drafter's break-even row lets it go at its seating")
                     } else if staged_request {
                         Some("the request is staged from the disk tier")
                     } else if no_lanes {
@@ -28108,6 +28377,7 @@ impl ExecutorFlowRuntime {
         // a plain batched step is answered with a pick, a seat that drafts is not in that batch, and the
         // verify walk reads the rows its own pass answers.
         let mut backend = backend;
+        backend.seated = seated;
         let marked = transforms.selects_row_argmax();
         backend.argmax = marked;
         // **A seat that draws on the device** (ABI 45 group 42) when the program declares that its
@@ -28130,6 +28400,10 @@ impl ExecutorFlowRuntime {
         );
         if let Ok(mut executor) = opened {
             executor.open_request(plan.slot, drafts);
+            // (before its prompt: the device captures nothing of it for the drafter)
+            if let_go_at_seating.is_some() {
+                executor.let_go_drafting(plan.slot);
+            }
             executor.select_row_argmax(plan.slot, false);
             executor.select_verify_picks(plan.slot, walk_picks);
             executor.select_sampled_picks(plan.slot, drawing);
@@ -33075,11 +33349,16 @@ impl ExecutorFlowRuntime {
                 "tenta gate seats={} live={live} limit={limit} plain_ms={:.2} verify=[{}] \
                  mean_rate={mean:.3} mean_yield={mean_yield:.3} drafted={} served_verify={verify_served:.1} \
                  calibration={calibration:.3} served_plain={plain_served:.1} drafting={drafting} \
-                 remeasure={remeasure}",
+                 remeasure={remeasure} steady={} opening_pool={:.3}/{:.1} steady_pool={:.3}/{:.1}",
                 seats.len(),
                 prices.plain * 1e3,
                 verify.join(" "),
                 lengths.iter().sum::<usize>(),
+                seats.iter().filter(|slot| tally.steady(**slot)).count(),
+                blended_rate(None, tally.pooled_opening.get()),
+                tally.pooled_opening.get().0 + tally.pooled_opening.get().1,
+                blended_rate(None, tally.pooled_steady.get()),
+                tally.pooled_steady.get().0 + tally.pooled_steady.get().1,
             );
         }
         tally.gate_refresh.set(refreshing);
@@ -33658,6 +33937,9 @@ mod adaptive_draft_tests {
             drafting.insert(seats[0]);
             drafting.insert(seats[1]);
         }
+        for slot in seats {
+            tally.note_position(slot, super::GATE_OPENING_TOKENS);
+        }
         // seat 0 is never given a draft; seat 1 is given one halfway; seat 2 does not speculate
         for round in 1..super::SEAT_LET_GO_ROUNDS {
             let one = usize::from(round == super::SEAT_LET_GO_ROUNDS / 2);
@@ -33683,6 +33965,145 @@ mod adaptive_draft_tests {
         assert_eq!(tally.counts().gate_let_go, 2, "a seat let go twice");
     }
 
+    /// **An opening's verifies feed a pool of their own, and only a seat past its opening is let go**
+    /// ([`super::GATE_OPENING_TOKENS`]): a seat whose opening drafts are all rejected reads the openings' pool and is never
+    /// let go there, however many rounds give it nothing; the steady pool is untouched by them, so once the seat crosses
+    /// its own counts start afresh beside the steady pool (still unmeasured: every token accepted), its verifies there
+    /// feed the steady pool alone, and rounds that give it nothing let it go.
+    ///
+    /// **Mutations.** Feed the steady pool from an opening: the steady pool holds the opening's failures. Count an
+    /// opening's rounds towards the let-go: the seat is let go in its opening. Keep a seat's opening counts past it: its
+    /// rate past the opening is the opening's.
+    #[test]
+    fn an_openings_verifies_feed_their_own_pool_and_let_no_seat_go() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        let seat = RequestSlotId::new(0);
+        if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
+            drafting.insert(seat);
+        }
+        for position in 0..8 {
+            tally.note_acceptance(seat, position, 0, 1.0);
+        }
+        assert_eq!(
+            tally.pooled_steady.get(),
+            (0.0, 0.0),
+            "an opening fed the steady pool"
+        );
+        assert!(tally.pooled_opening.get().1 > 7.0);
+        assert!(tally.expected_rate(seat) < 0.25, "the opening's rate");
+        for _ in 0..3 * super::SEAT_LET_GO_ROUNDS {
+            tally.note_budgets(&[seat], &[0]);
+        }
+        assert!(!tally.let_go(seat), "let go in its opening");
+        assert!(tally.note_position(seat, super::GATE_OPENING_TOKENS));
+        assert!(
+            tally.own_trials(seat).abs() < f64::EPSILON,
+            "its opening's counts kept"
+        );
+        assert!(
+            (tally.expected_rate(seat) - 1.0).abs() < 1e-12,
+            "the steady pool's prior"
+        );
+        let opening = tally.pooled_opening.get();
+        tally.note_acceptance(seat, super::GATE_OPENING_TOKENS + 1, 3, 0.0);
+        assert_eq!(tally.pooled_steady.get(), (3.0, 0.0));
+        assert_eq!(
+            tally.pooled_opening.get(),
+            opening,
+            "a steady verify fed the opening pool"
+        );
+        // (three trials of its own beside a pool still mostly its seed: no measure of it yet)
+        for _ in 0..3 * super::SEAT_LET_GO_ROUNDS {
+            tally.note_budgets(&[seat], &[0]);
+        }
+        assert!(!tally.let_go(seat), "let go on three trials");
+        tally.note_acceptance(seat, super::GATE_OPENING_TOKENS + 2, 0, 1.0);
+        tally.note_acceptance(seat, super::GATE_OPENING_TOKENS + 3, 0, 1.0);
+        for _ in 0..super::SEAT_LET_GO_ROUNDS {
+            tally.note_budgets(&[seat], &[0]);
+        }
+        assert!(tally.let_go(seat), "not let go past its opening");
+    }
+
+    /// **The steady pool's seed: one rejected verify is no verdict** ([`super::GATE_POOL_PRIOR_TRIALS`]): a pool of one
+    /// failed trial reads 0.80, not 0, and a seat of one failed trial beside it reads above the openings' bad rates; a
+    /// pool of many failures reads what it measured.
+    ///
+    /// **Mutation.** Drop the seed: the pool reads 0 after one rejection and the seat 0.
+    #[test]
+    fn the_steady_pools_seed_reads_one_rejection_as_no_verdict() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        let seat = RequestSlotId::new(0);
+        tally.note_position(seat, super::GATE_OPENING_TOKENS);
+        tally.note_acceptance(seat, super::GATE_OPENING_TOKENS, 0, 1.0);
+        assert!(
+            (super::blended_rate(None, super::seeded(tally.pooled_steady.get())) - 0.8).abs()
+                < 1e-12
+        );
+        assert!(
+            tally.expected_rate(seat) > 0.5,
+            "{}",
+            tally.expected_rate(seat)
+        );
+        tally.pooled_steady.set((10.0, 90.0));
+        assert!(super::blended_rate(None, super::seeded(tally.pooled_steady.get())) < 0.15);
+    }
+
+    /// **A request is let go at its seating where the break-even row says no measured acceptance pays**
+    /// ([`super::SpeculationTally::lets_go_at_seating`]): past the row's first point at the seated load, beside a measured
+    /// steady pool under the row's tie; at or below the first point, beside an unmeasured pool, or beside a pool that
+    /// clears the tie, it is not.
+    ///
+    /// **Mutations.** Read the live seats alone (the burst's prompts uncounted): a burst seated at once lets nothing go.
+    /// Read the seeded pool: a pool measured under the tie lets nothing go.
+    #[test]
+    fn the_break_even_row_lets_a_request_go_at_its_seating() {
+        use std::rc::Rc;
+        let tally = Rc::new(super::SpeculationTally::default());
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(4, 0.40), (8, 0.45)],
+        }));
+        let opened = |n: usize| -> Vec<super::SeatedRequest> {
+            (0..n)
+                .map(|_| super::SeatedRequest::new(Rc::clone(&tally)))
+                .collect()
+        };
+        let four = opened(4);
+        tally.pooled_steady.set((1.0, 9.0));
+        assert_eq!(tally.lets_go_at_seating(), None, "at the row's first point");
+        let more = opened(4);
+        assert_eq!(tally.seated.get(), 8);
+        assert_eq!(tally.lets_go_at_seating().map(|(load, _)| load), Some(8));
+        tally.pooled_steady.set((1.0, 1.0));
+        assert_eq!(tally.lets_go_at_seating(), None, "an unmeasured pool");
+        tally.pooled_steady.set((9.0, 1.0));
+        assert_eq!(
+            tally.lets_go_at_seating(),
+            None,
+            "a pool that clears the tie"
+        );
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(4, 1.5)],
+        }));
+        tally.pooled_steady.set((0.0, 0.0));
+        assert_eq!(
+            tally.lets_go_at_seating(),
+            None,
+            "an unmeasured pool past a tie of one"
+        );
+        tally.pooled_steady.set((9.0, 1.0));
+        assert!(
+            tally.lets_go_at_seating().is_some(),
+            "a tie no acceptance pays"
+        );
+        drop(more);
+        drop(four);
+        assert_eq!(tally.seated.get(), 0);
+        assert_eq!(tally.lets_go_at_seating(), None, "no load");
+    }
+
     /// **No round with prompts waiting counts towards letting a seat go at or below the break-even row's first point**
     /// ([`super::SpeculationTally::count_let_go`], read kindly), and above it every round counts, as before: two drafting
     /// seats given nothing for three times the let-go count while six prompts wait are still drafting, and
@@ -33699,6 +34120,9 @@ mod adaptive_draft_tests {
         let seats = [RequestSlotId::new(0), RequestSlotId::new(1)];
         if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
             drafting.extend(seats);
+        }
+        for slot in seats {
+            tally.note_position(slot, super::GATE_OPENING_TOKENS);
         }
         tally.prompts_waiting.set(6);
         for _ in 0..3 * super::SEAT_LET_GO_ROUNDS {
@@ -33717,6 +34141,9 @@ mod adaptive_draft_tests {
         let tally = super::SpeculationTally::default();
         if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
             drafting.extend(seats);
+        }
+        for slot in seats {
+            tally.note_position(slot, super::GATE_OPENING_TOKENS);
         }
         tally.prompts_waiting.set(6);
         for _ in 1..super::SEAT_LET_GO_ROUNDS {
@@ -33845,7 +34272,7 @@ mod adaptive_draft_tests {
                 .all(|seat| !seat.speculates)
         );
         // another seat's verifies: every token accepted, but two trials
-        tally.note_acceptance(RequestSlotId::new(9), (2.0, 0.0), 2, 0.0);
+        tally.note_acceptance(RequestSlotId::new(9), super::GATE_OPENING_TOKENS, 2, 0.0);
         assert!(
             tally.hold_past_break_even(&seats[..4]).released.is_empty(),
             "two trials released"
@@ -33856,20 +34283,20 @@ mod adaptive_draft_tests {
             .borrow_mut()
             .remove(&RequestSlotId::new(9));
         // 0.75 measured
-        tally.pooled_acceptance.set((3.0, 1.0));
+        tally.pooled_steady.set((3.0, 1.0));
         assert!(
             tally.hold_past_break_even(&seats[..4]).released.is_empty(),
             "0.75 released at 0.8"
         );
         assert_eq!(held(&tally), 4);
-        tally.pooled_acceptance.set((11.0, 1.0));
+        tally.pooled_steady.set((11.0, 1.0));
         let turn = tally.hold_past_break_even(&seats[..4]);
         assert_eq!(
             (turn.held.len(), turn.released, held(&tally)),
             (0, vec![seats[0]], 3)
         );
         // the probe's own verifies: eleven accepted, one rejected
-        tally.note_acceptance(seats[0], (11.0, 1.0), 11, 1.0);
+        tally.note_acceptance(seats[0], super::GATE_OPENING_TOKENS, 11, 1.0);
         let turn = tally.hold_past_break_even(&seats[..4]);
         assert_eq!(
             (turn.held.len(), turn.released, held(&tally)),
@@ -33902,7 +34329,7 @@ mod adaptive_draft_tests {
         tally.break_even.set(Some(super::DraftBreakEven {
             points: &[(2, 0.52), (8, 0.67)],
         }));
-        tally.pooled_acceptance.set((18.0, 2.0));
+        tally.pooled_steady.set((18.0, 2.0));
         let mut joined: Vec<super::LiveSeat> = (0..8)
             .map(|at| {
                 super::LiveSeat::join(std::rc::Rc::clone(&tally), RequestSlotId::new(at), true)
@@ -33925,7 +34352,7 @@ mod adaptive_draft_tests {
             super::BreakEvenTurn::default()
         );
         // the probe's own verifies: 0.2 over six trials, under the row's 0.67: the probe is let go, the others held
-        tally.note_acceptance(seats[0], (1.2, 4.8), 1, 5.0);
+        tally.note_acceptance(seats[0], super::GATE_OPENING_TOKENS, 1, 5.0);
         assert_eq!(
             tally.hold_past_break_even(&seats[..8]),
             super::BreakEvenTurn {
@@ -33973,7 +34400,7 @@ mod adaptive_draft_tests {
         tally.break_even.set(Some(super::DraftBreakEven {
             points: &[(2, 0.52), (8, 0.67)],
         }));
-        tally.pooled_acceptance.set((18.0, 2.0));
+        tally.pooled_steady.set((18.0, 2.0));
         let seats: Vec<RequestSlotId> = (0..8).map(RequestSlotId::new).collect();
         let _joined: Vec<super::LiveSeat> = seats
             .iter()
@@ -33988,7 +34415,7 @@ mod adaptive_draft_tests {
                 super::BreakEvenTurn::default()
             );
         }
-        tally.note_acceptance(seats[0], (0.0, 1.0), 1, 1.0);
+        tally.note_acceptance(seats[0], super::GATE_OPENING_TOKENS, 1, 1.0);
         // (the round that reads the verify counts nothing quiet)
         for _ in 0..super::BREAK_EVEN_PROBE_QUIET_ROUNDS {
             assert_eq!(
@@ -34030,20 +34457,20 @@ mod adaptive_draft_tests {
         tally.break_even.set(Some(super::DraftBreakEven {
             points: &[(2, 0.52), (8, 0.67)],
         }));
-        tally.pooled_acceptance.set((18.0, 2.0));
+        tally.pooled_steady.set((18.0, 2.0));
         let seats: Vec<RequestSlotId> = (0..8).map(RequestSlotId::new).collect();
         let _joined: Vec<super::LiveSeat> = seats
             .iter()
             .map(|slot| super::LiveSeat::join(std::rc::Rc::clone(&tally), *slot, true))
             .collect();
         assert_eq!(tally.hold_past_break_even(&seats).held, seats[1..].to_vec());
-        tally.note_acceptance(seats[0], (1.0, 0.0), 1, 0.0);
+        tally.note_acceptance(seats[0], super::GATE_OPENING_TOKENS, 1, 0.0);
         assert_eq!(
             tally.hold_past_break_even(&seats),
             super::BreakEvenTurn::default(),
             "one verify released the held seats"
         );
-        tally.note_acceptance(seats[0], (3.0, 0.0), 2, 0.0);
+        tally.note_acceptance(seats[0], super::GATE_OPENING_TOKENS, 2, 0.0);
         assert_eq!(
             tally.hold_past_break_even(&seats).released,
             seats[1..].to_vec(),
@@ -34065,14 +34492,14 @@ mod adaptive_draft_tests {
         tally.break_even.set(Some(super::DraftBreakEven {
             points: &[(2, 0.52), (8, 0.67)],
         }));
-        tally.pooled_acceptance.set((18.0, 2.0));
+        tally.pooled_steady.set((18.0, 2.0));
         let seats: Vec<RequestSlotId> = (0..9).map(RequestSlotId::new).collect();
         let mut joined: Vec<super::LiveSeat> = seats
             .iter()
             .map(|slot| super::LiveSeat::join(std::rc::Rc::clone(&tally), *slot, true))
             .collect();
         // (3) a live seat that drafted with low acceptance before the load rose: the pool still opens a probe
-        tally.note_acceptance(seats[8], (0.0, 1.0), 0, 1.0);
+        tally.note_acceptance(seats[8], super::GATE_OPENING_TOKENS, 0, 1.0);
         let turn = tally.hold_past_break_even(&seats[..8]);
         assert_eq!(
             (turn.held, turn.released),
@@ -34090,8 +34517,8 @@ mod adaptive_draft_tests {
         );
         assert_eq!(tally.break_even_probe.get(), Some(seats[1]));
         // (1) a turn not told is put back: the probe and the held seats as before it
-        tally.note_acceptance(seats[1], (3.0, 0.0), 3, 0.0);
-        tally.note_acceptance(seats[1], (5.0, 0.0), 2, 0.0);
+        tally.note_acceptance(seats[1], super::GATE_OPENING_TOKENS, 3, 0.0);
+        tally.note_acceptance(seats[1], super::GATE_OPENING_TOKENS, 2, 0.0);
         let before = tally.break_even_probe.get();
         let turn = tally.hold_past_break_even(&seats[..8]);
         assert_eq!(turn.released, seats[2..8].to_vec());
@@ -34100,7 +34527,7 @@ mod adaptive_draft_tests {
         assert_eq!(tally.break_even_probe.get(), before);
         // (2) at the row's first point a measured held seat drafts whatever its trials
         drop(joined.drain(..7));
-        tally.pooled_acceptance.set((0.0, 0.0));
+        tally.pooled_steady.set((0.0, 0.0));
         tally
             .seat_acceptance
             .borrow_mut()
@@ -34161,7 +34588,7 @@ mod adaptive_draft_tests {
         }
         // seat 2's first three verifies are all rejected, and nothing else is measured yet (so the pooled rate is
         // zero and its worth is zero): it is not measured enough to be cut
-        tally.note_acceptance(seats[2], (0.0, 3.0), 0, 3.0);
+        tally.note_acceptance(seats[2], super::GATE_OPENING_TOKENS, 0, 3.0);
         assert_eq!(
             tally.table_cut(&seats, None),
             0,
@@ -34170,10 +34597,10 @@ mod adaptive_draft_tests {
         // (measured from here, under a measured price: a seat that is mostly accepted pays, one never accepted does not)
         let cheap = Some((0.05, 0.3));
         // seats 0 and 1 are accepted
-        tally.note_acceptance(seats[0], (20.0, 2.0), 20, 2.0);
-        tally.note_acceptance(seats[1], (18.0, 3.0), 18, 3.0);
+        tally.note_acceptance(seats[0], super::GATE_OPENING_TOKENS, 20, 2.0);
+        tally.note_acceptance(seats[1], super::GATE_OPENING_TOKENS, 18, 3.0);
         // measured: eight verifies, none accepted
-        tally.note_acceptance(seats[2], (0.0, 8.0), 0, 5.0);
+        tally.note_acceptance(seats[2], super::GATE_OPENING_TOKENS, 0, 5.0);
         assert_eq!(tally.table_cut(&seats, cheap), 1);
         assert!(
             tally.table_plain(seats[2]),
@@ -34204,7 +34631,7 @@ mod adaptive_draft_tests {
             "the seat-rounds held plain are not counted"
         );
         // its drafts are accepted again: it keeps the table's width
-        tally.note_acceptance(seats[2], (12.0, 2.0), 12, 2.0);
+        tally.note_acceptance(seats[2], super::GATE_OPENING_TOKENS, 12, 2.0);
         assert_eq!(tally.table_cut(&seats, cheap), 0);
     }
 
@@ -34228,8 +34655,8 @@ mod adaptive_draft_tests {
                 tally.note_yield(slot, true);
             }
         }
-        tally.note_acceptance(lone, (8.0, 8.0), 8, 8.0);
-        tally.note_acceptance(sure, (90.0, 10.0), 90, 10.0);
+        tally.note_acceptance(lone, super::GATE_OPENING_TOKENS, 8, 8.0);
+        tally.note_acceptance(sure, super::GATE_OPENING_TOKENS, 90, 10.0);
         let worth = tally.yield_of(lone) * tally.expected_rate(lone);
         assert!(
             (super::TABLE_CUT_WORTH..0.6).contains(&worth),

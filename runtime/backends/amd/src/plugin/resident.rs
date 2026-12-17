@@ -1805,6 +1805,7 @@ impl LoadedModel {
         sampled: &mut [tenta_device::plugin::repr::SampledPickRepr],
     ) -> AmdPluginResult<u64> {
         let seats = self.chained.seats_of(key);
+        self.land_no_side_rows_behind(key);
         let (engine, stages) = (&mut self.engine, &mut self.stages);
         let mut card_failed = false;
         let collected = self.chained.collect(
@@ -1844,6 +1845,44 @@ impl LoadedModel {
                 Err(refusal)
             }
         }
+    }
+
+    /// **Lets a chained pass that takes no side row go on before its collect** (ABI 79, the review of `9edf74d9b`): where
+    /// every step of `key` read a pick that was no token (`ChainedRounds::behind_takes_no_row`), no stage crosses for it,
+    /// and its collect failed it as one whose rows never landed, which broke a tensor group and fenced the model. Every
+    /// rank admits the landing of no row before any lands, each lands its zeros (the first rank last, as a stage lands),
+    /// and the call is marked staged, so it completes and answers no-token records. A landing a rank refuses leaves the
+    /// call unstaged: its collect fails it, as a call whose rows never came.
+    fn land_no_side_rows_behind(&mut self, key: super::async_step::TicketKey) {
+        if !self.chained.behind_takes_no_row(key) {
+            return;
+        }
+        let ranks = if self.tensor { self.stages.len() } else { 0 };
+        let mut admitted = Vec::with_capacity(ranks + 1);
+        for engine in std::iter::once(&self.engine).chain(self.stages.iter().take(ranks)) {
+            let ResidentEngine::Mixed(engine) = engine else {
+                return;
+            };
+            match engine.admit_no_side_rows_behind() {
+                Ok(rows) => admitted.push(rows),
+                Err(_) => return,
+            }
+        }
+        let mut admitted = admitted.into_iter();
+        let first = admitted.next();
+        for (stage, rows) in self.stages.iter_mut().zip(admitted) {
+            if let ResidentEngine::Mixed(engine) = stage
+                && engine.land_side_rows_behind(rows).is_err()
+            {
+                return;
+            }
+        }
+        if let (ResidentEngine::Mixed(engine), Some(rows)) = (&mut self.engine, first)
+            && engine.land_side_rows_behind(rows).is_err()
+        {
+            return;
+        }
+        self.chained.mark_staged_behind(key.1);
     }
 
     /// **Forgets a chained `key`** (ABI 44 group 41): every pass on the card waited for first, its
@@ -2695,6 +2734,18 @@ impl LoadedModel {
         }
         let positions = usize::try_from(positions)
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position count"))?;
+        // (a seat released: one the gate let go may draft in its next request, on every card of the model)
+        if positions == 0 {
+            for stage in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+                if let ResidentEngine::Dense(engine) = stage
+                    && let Some(drafter) = engine
+                        .gemma4_program_mut()
+                        .and_then(|program| program.dflash_mut())
+                {
+                    drafter.take_in(seat.index());
+                }
+            }
+        }
         if self.spanned() {
             return self.reserve_on_every_stage(seat, positions);
         }

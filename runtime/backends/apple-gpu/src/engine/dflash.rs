@@ -95,6 +95,16 @@ impl DraftGate {
 }
 
 impl DenseEngine {
+    /// **The host's gate let `seat`'s request go** (ABI 86, [`DflashDrive::dflash_let_go`]).
+    pub(crate) fn let_go_drafting(&mut self, seat: usize) {
+        self.dflash_let_go(seat);
+    }
+
+    /// Whether the host's gate let `seat` go and its next request has not started (ABI 86).
+    pub(crate) fn drafter_let_go(&self, seat: usize) -> bool {
+        self.dflash_let_go_of(seat)
+    }
+
     /// **Where the prompt of `seat`'s next prefill call ends** (ABI 48): the drafter's follows skip the rows its ring
     /// will not hold by then ([`DflashDrive::dflash_note_prompt_end`]).
     pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
@@ -146,6 +156,10 @@ impl DenseEngine {
             return Some("a round whose drafter follows would run first takes no chained step");
         }
         reaches.iter().find_map(|&(seat, reach)| {
+            // a seat the gate let go is drafted no more, so its gate holds no chained step back from its word on (ABI 86)
+            if self.drafter_let_go(seat) {
+                return None;
+            }
             let position = reach.checked_sub(1)?;
             let held = state.held_at(seat)?;
             if held != position {

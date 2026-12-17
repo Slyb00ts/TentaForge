@@ -97,7 +97,16 @@ mod real {
                         .eq(b.iter().map(|v| v.to_bits())),
                 );
             }
-            tokens = expected.iter().map(|pick| pick[0]).collect();
+            tokens = expected
+                .iter()
+                .map(|pick| {
+                    tenta_device::plugin::repr::GreedyPickRepr::of_words(*pick)
+                        .chosen()
+                        .ok_or(
+                            "a row holds no number above negative infinity, so it selects no token",
+                        )
+                })
+                .collect::<Result<_, _>>()?;
         }
         println!(
             "{seats} seats, {steps} steps: picks equal {picks_equal} of {steps} steps, logits rows bit-equal {logits_equal} of {}",
