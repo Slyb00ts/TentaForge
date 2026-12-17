@@ -3293,9 +3293,14 @@ enum ChainPick {
 }
 
 impl ChainPick {
-    /// The token the pick names (`NONE_TOKEN` for no token, in both kinds).
+    /// The token the pick names (`NONE_TOKEN` for no token, in both kinds). **A greedy pick with no candidate is no
+    /// token** (ABI 85's mask): a row whose only number was a suppressed word reads `[NaN, ..., -inf]`, and its record
+    /// names the first word at negative infinity, the suppressed word, beside no candidate. The core refuses that pick
+    /// (`TokenSelection::of`) and the verify walk reads it as no token (`select_pick_for_walk`), so the chained step
+    /// behind it, which the device ran on that word, is poisoned as one behind a row of nothing but `NaN`.
     const fn token(&self) -> u32 {
         match self {
+            Self::Greedy(pick) if pick.candidates == 0 => GreedyPickRepr::NONE_TOKEN,
             Self::Greedy(pick) => pick.token,
             Self::Sampled(pick) => pick.token,
         }

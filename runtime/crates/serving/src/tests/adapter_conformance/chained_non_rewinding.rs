@@ -241,19 +241,31 @@ fn eight_seats_that_cannot_rewind_ride_the_chain_through_a_release_a_prefill_and
 /// answered with no token on both roads, its request ends (here: its seat released), its chained
 /// step behind the pick that is no token answers no token at the collect and the seat is poisoned
 /// until that release; every other seat goes on and answers, round for round, exactly what the
-/// unchained road answers. A single seat's chained NaN pick is poisoned likewise.
+/// unchained road answers. A single seat's chained NaN pick is poisoned likewise. **The same with a
+/// masked word in the row** (ABI 85: `[-inf, NaN, ...]`, a suppressed word's only number written out):
+/// the pick names word zero beside no candidate, which is no token, so the seat ends and the chained
+/// step behind it, run on word zero, is poisoned as well.
 ///
 /// **Mutation caught.** Settling the whole round when one pick is no token, or poisoning every seat
 /// of a round whose collect carried a row of no token (the ticket-wide refusal it replaces): the
-/// other seats' next steps refuse and the test fails.
+/// other seats' next steps refuse and the test fails. Reading a greedy pick's token without its
+/// candidates (`ChainPick::token`): the masked row's seat steps again on word zero from the round in
+/// flight and the test fails.
 #[test]
 fn a_nan_row_on_one_chained_seat_ends_that_seat_alone() {
+    for masked in [false, true] {
+        a_nan_row_on_one_chained_seat_ends_that_seat_alone_with(masked);
+    }
+}
+
+fn a_nan_row_on_one_chained_seat_ends_that_seat_alone_with(masked: bool) {
     let slots: Vec<RequestSlotId> = (0..4).map(RequestSlotId::new).collect();
     let nan_seat = 2_u32;
     let mut runs: Vec<Vec<SeatPick>> = Vec::new();
     for chained in [false, true] {
         let mut behaviour = Behaviour::conforming();
         behaviour.nan_rows_of_seat = Some((nan_seat, 9));
+        behaviour.nan_rows_keep_a_masked_word = masked;
         let (mut fixture, mut executor) = non_rewinding(4, behaviour, chained);
         for slot in &slots {
             open_plain(&mut executor, *slot);
@@ -278,9 +290,18 @@ fn a_nan_row_on_one_chained_seat_ends_that_seat_alone() {
             for step in &steps {
                 let pick = greedy(&mut executor, step.slot, step.token, step.position);
                 run.push((step.slot.get(), bits(&pick)));
-                if pick.token == GreedyPickRepr::NONE_TOKEN {
-                    // the request ends on a row of nothing but NaN, and its seat goes
+                if pick.token == GreedyPickRepr::NONE_TOKEN || pick.candidates == 0 {
+                    // the request ends on a row with no candidate, and its seat goes
                     assert_eq!(step.slot.get(), nan_seat, "another seat's row was NaN");
+                    assert_eq!(
+                        pick.token,
+                        if masked {
+                            0
+                        } else {
+                            GreedyPickRepr::NONE_TOKEN
+                        },
+                        "the pick of the row with no candidate"
+                    );
                     if chained {
                         assert!(
                             executor

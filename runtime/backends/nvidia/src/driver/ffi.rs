@@ -2086,8 +2086,8 @@ impl GrowableBuffer {
             let at = self.base + (start * self.granule) as u64;
             match self.map_run(at, count * self.granule, &prop) {
                 Ok(handle) => {
-                    for g in *start..start + count {
-                        self.mapped[g] = Some(handle);
+                    for slot in &mut self.mapped[*start..start + count] {
+                        *slot = Some(handle);
                     }
                     self.runs.insert(*start, (*count, handle));
                     done.push(*start);
@@ -2260,8 +2260,8 @@ impl GrowableBuffer {
             (self.card.driver.entries.vmm_unmap)(at, bytes);
             (self.card.driver.entries.vmm_release)(handle);
         }
-        for g in start..start + count {
-            self.mapped[g] = None;
+        for slot in &mut self.mapped[start..start + count] {
+            *slot = None;
         }
         bytes
     }

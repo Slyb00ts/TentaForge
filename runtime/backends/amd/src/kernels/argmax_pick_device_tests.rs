@@ -13,7 +13,7 @@
 
 use super::program::{Dispatch, Program};
 use super::qwen::{DispatchRunner, argmax_arguments, argmax_pick_arguments};
-use tenta_device::plugin::repr::GreedyPickRepr;
+use tenta_device::plugin::repr::{GreedyPickRepr, SuppressedTokensRepr};
 
 /// A small deterministic generator.
 struct Stir(u64);
@@ -302,9 +302,10 @@ fn picks_answer_of_row(runner: &mut DispatchRunner) {
 }
 
 /// **The drafter head's mask** (ADR-0016 amendment of 2026-12-16): `F32MaskWords` over fifteen rows of Gemma 4's
-/// vocabulary sets each listed word inside the vocabulary to negative infinity, a word past it left alone, and every
-/// other element keeps its bits; each row's pick after it is `of_row` of the row the host masks. The list is longer than
-/// a wave and ends inside one, and names each row's own maximum, so the mask moves every pick.
+/// vocabulary answers the mask's one definition (`SuppressedTokensRepr::mask_row`: each listed word inside the vocabulary
+/// negative infinity unless it holds a `NaN`, a word past it left alone), and every other element keeps its bits; each
+/// row's pick after it is `of_row` of the row the host masks. The list is longer than a wave and ends inside one, and
+/// names each row's own maximum, so the mask moves every pick.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_drafter_mask_answers_the_hosts_rows_and_picks() {
@@ -328,11 +329,7 @@ fn the_drafter_mask_answers_the_hosts_rows_and_picks() {
     }
     let mut masked = rows.clone();
     for values in &mut masked {
-        for word in &list {
-            if (*word as usize) < VOCABULARY {
-                values[*word as usize] = f32::NEG_INFINITY;
-            }
-        }
+        SuppressedTokensRepr::mask_row(&list, values);
     }
     let mut logits = runner
         .allocate_device((ROWS * VOCABULARY * 4) as u64)
@@ -430,12 +427,7 @@ fn the_drafter_mask_at_its_edges_proposes_no_masked_word() {
     rows[4][0] = f32::NAN;
     let mut masked = rows.clone();
     for values in &mut masked {
-        for word in &list {
-            let value = &mut values[*word as usize];
-            if !value.is_nan() {
-                *value = f32::NEG_INFINITY;
-            }
-        }
+        SuppressedTokensRepr::mask_row(&list, values);
     }
     let mut logits = runner
         .allocate_device((ROWS * VOCABULARY * 4) as u64)

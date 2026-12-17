@@ -11,7 +11,7 @@
 use tenta_backend_nvidia::driver::{Arg, Driver};
 use tenta_backend_nvidia::emitter::kernels::dflash as dk;
 use tenta_backend_nvidia::kernel::Target;
-use tenta_device::plugin::repr::GreedyPickRepr;
+use tenta_device::plugin::repr::{GreedyPickRepr, SuppressedTokensRepr};
 
 const WINDOW: usize = 4_096;
 const FROM: u32 = 1_000;
@@ -61,14 +61,15 @@ fn a_listed_nan_stays_and_its_row_names_no_token() {
         rows[3][(word - FROM) as usize] = 5.0;
         rows[4][(word - FROM) as usize] = 5.0;
     }
+    let in_window: Vec<u32> = list
+        .iter()
+        .copied()
+        .filter(|word| inside(*word))
+        .map(|word| word - FROM)
+        .collect();
     let mut masked = rows.clone();
     for values in &mut masked {
-        for word in list.iter().copied().filter(|word| inside(*word)) {
-            let value = &mut values[(word - FROM) as usize];
-            if !value.is_nan() {
-                *value = f32::NEG_INFINITY;
-            }
-        }
+        SuppressedTokensRepr::mask_row(&in_window, values);
     }
     let logits = card.alloc(rows.len() * WINDOW * 4).expect("the rows");
     logits.write(&floats(&rows.concat())).expect("written");

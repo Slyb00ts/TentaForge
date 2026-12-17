@@ -167,6 +167,9 @@ pub struct Behaviour {
     /// alike, so a host test can put one seat's row out of number on the unchained and the chained
     /// road at the same step.
     pub nan_rows_of_seat: Option<(u32, u64)>,
+    /// **The rows [`Self::nan_rows_of_seat`] writes keep word zero at negative infinity**: a suppressed word masked in
+    /// a row of `NaN` (ABI 85), whose pick names word zero beside no candidate.
+    pub nan_rows_keep_a_masked_word: bool,
     /// **The seats cannot rewind**, as a recurrent model's (ABI 44 host tests): a seat that has
     /// stepped takes its next step only exactly where it stands (a step at another position is
     /// refused `INVALID`, a state folding a position twice or skipping one), `truncate_seat` to a
@@ -436,6 +439,7 @@ impl Behaviour {
             chained_enqueue_is_busy: false,
             seats_never_rewind: false,
             nan_rows_of_seat: None,
+            nan_rows_keep_a_masked_word: false,
             encode_leaves_positions: false,
             verify_rows_shifts_a_row: false,
             commit_keeps_every_position: false,
@@ -6051,6 +6055,11 @@ fn fixture_step_rows(
         let mut words = fixture_step_row(step.slot, step.token, step.position, ordinal, row_words);
         if nan_from.is_some_and(|(slot, from)| slot == step.slot && step.position >= from) {
             words.fill(f32::NAN);
+            if state.behaviour.nan_rows_keep_a_masked_word
+                && let Some(word) = words.first_mut()
+            {
+                *word = f32::NEG_INFINITY;
+            }
         }
         if short {
             words.pop();
