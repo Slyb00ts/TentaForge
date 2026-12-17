@@ -597,6 +597,108 @@ const PIN_QWEN3_RERANKER_0_6B_Q5KM: Repository = Repository {
     }],
 };
 
+/// The tokenizer of `openbmb/VoxCPM2` (Apache-2.0), the original release, at the commit the hub listed on 2026-12-17: the
+/// byte-fallback BPE (`tokenizer.json`, merges and all) upstream's `LlamaTokenizerFast` reads. The GGUF releases carry no
+/// tokenizer that reproduces it (`cstr/voxcpm2-GGUF` keeps the bare token texts, `ggml-org/VoxCPM2-GGUF` an SPM table
+/// whose scores are not the merges), so they are served beside it (ADR-0071). Digests of the download of 2026-12-17
+/// (their sizes equal the hub's; `tokenizer.json` is byte for byte `mlx-community/VoxCPM2-8bit`'s).
+const PIN_VOXCPM2_TOKENIZER: Repository = Repository {
+    name: "openbmb/VoxCPM2",
+    revision: "7936080b41163874f38610f46f438e2c0757f9fd",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[
+        DirectFile {
+            path: "tokenizer.json",
+            bytes: 3676772,
+            sha256: "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20",
+        },
+        DirectFile {
+            path: "tokenizer_config.json",
+            bytes: 5059,
+            sha256: "e78a3ebb48a0b9437efd1823b6b726c823da89e49dd8bcc90c02419d9baa772b",
+        },
+        DirectFile {
+            path: "special_tokens_map.json",
+            bytes: 1632,
+            sha256: "068594063e37662c02b21acf42ebb334ef6a74fb810e68a2368f88f08351de76",
+        },
+    ],
+};
+
+/// `voxcpm2-q8_0.gguf` of `cstr/voxcpm2-GGUF` (Apache-2.0) at the commit the hub listed on 2026-12-17: VoxCPM2's LMs and
+/// LocDiT in `Q8_0`, its projections in F16 and its AudioVAE in F32, arch `voxcpm2` (ADR-0071); the hub's LFS length and
+/// SHA-256.
+const PIN_VOXCPM2_Q8_0: Repository = Repository {
+    name: "cstr/voxcpm2-GGUF",
+    revision: "fb5f9e6c592f86638e474b7076ac684e0491d854",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "voxcpm2-q8_0.gguf",
+        bytes: 2827049792,
+        sha256: "142f29c4dff1c0ad3f71d9353a03f7cbf08080bee3ab73c577c0219e4094fc4b",
+    }],
+};
+
+/// `ggml-org/VoxCPM2-GGUF` at the commit the hub listed on 2026-12-17: the `minicpm` LM in `Q8_0` and its `voxcpm2_gen`
+/// projector in BF16, llama.cpp's `llama-tts` files (ADR-0071); the hub's LFS lengths and SHA-256.
+const PIN_VOXCPM2_GGML_Q8_0: Repository = Repository {
+    name: "ggml-org/VoxCPM2-GGUF",
+    revision: "7ea3060b0878d56dc14325b24daadd18de7a943c",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[
+        DirectFile {
+            path: "VoxCPM2-Q8_0.gguf",
+            bytes: 1565764064,
+            sha256: "b09cd3afab454f23922632fd474aa0d5d667e128e8bf36e81e77ec7e71fac64b",
+        },
+        DirectFile {
+            path: "mmproj-VoxCPM2-BF16.gguf",
+            bytes: 2007741504,
+            sha256: "2d0be367461d11e12a8544487491936a8f1d61d70d5313bb25dd50a4693be2ee",
+        },
+    ],
+};
+
+/// `mlx-community/VoxCPM2-8bit` at the commit the hub listed on 2026-12-17: MLX's affine 8-bit release (group 64) and its
+/// tokenizer (ADR-0071); the safetensors' digest is the hub's LFS one, the small files' are those of the download of
+/// 2026-12-17 (their sizes equal the hub's).
+const PIN_VOXCPM2_MLX_8BIT: Repository = Repository {
+    name: "mlx-community/VoxCPM2-8bit",
+    revision: "d52725898a0675703f7f9ddc5a4d1a3cdbb99032",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[
+        DirectFile {
+            path: "model.safetensors",
+            bytes: 3221772935,
+            sha256: "c07c59aca742fe8f53384a3da4d8a3b3fd98ddc77066dd4bd35b51e08c34a72f",
+        },
+        DirectFile {
+            path: "config.json",
+            bytes: 5332,
+            sha256: "005406ee534a26bc1821055f8c38ffa46fa6c3d3362bd04af5673a44689d92b8",
+        },
+        DirectFile {
+            path: "tokenizer.json",
+            bytes: 3676772,
+            sha256: "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20",
+        },
+        DirectFile {
+            path: "tokenizer_config.json",
+            bytes: 4952,
+            sha256: "466575c55f0cf49530666c2e46ed14f26237dbd227ba7f4bb3bbec93df90edfc",
+        },
+        DirectFile {
+            path: "special_tokens_map.json",
+            bytes: 1632,
+            sha256: "068594063e37662c02b21acf42ebb334ef6a74fb810e68a2368f88f08351de76",
+        },
+    ],
+};
+
 const PIN_SUPERTONIC_3: Repository = Repository {
     name: "Supertone/supertonic-3",
     revision: "3cadd1ee6394adea1bd021217a0e650ede09a323",
@@ -1362,6 +1464,58 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the voice's .onnx (its digest is the one recorded in THIRD_PARTY_NOTICES.md and equals the hub's) and its .onnx.json (digest of the first download, 2026-11-02; the size equals the hub's)",
+        encoder_role: None,
+    },
+    ModelEntry {
+        id: "voxcpm2",
+        role: TextToSpeech,
+        family: "voxcpm2",
+        release: None,
+        source: Acquire::Bundle(PIN_VOXCPM2_Q8_0),
+        license: "Apache-2.0",
+        terms_url: "https://huggingface.co/cstr/voxcpm2-GGUF",
+        gated: false,
+        needs: &["voxcpm2-tokenizer"],
+        note: "VoxCPM2 (OpenBMB) in Q8_0 with its F32 AudioVAE (ADR-0071); its tokenizer is the original release's",
+        encoder_role: None,
+    },
+    ModelEntry {
+        id: "voxcpm2-ggml",
+        role: TextToSpeech,
+        family: "voxcpm2",
+        release: None,
+        source: Acquire::Bundle(PIN_VOXCPM2_GGML_Q8_0),
+        license: "Apache-2.0",
+        terms_url: "https://huggingface.co/ggml-org/VoxCPM2-GGUF",
+        gated: false,
+        needs: &["voxcpm2-tokenizer"],
+        note: "VoxCPM2 as llama.cpp's llama-tts reads it: the minicpm LM in Q8_0 and its voxcpm2_gen projector in BF16 (ADR-0071)",
+        encoder_role: None,
+    },
+    ModelEntry {
+        id: "voxcpm2-tokenizer",
+        role: TextToSpeech,
+        family: "voxcpm2",
+        release: None,
+        source: Acquire::Bundle(PIN_VOXCPM2_TOKENIZER),
+        license: "Apache-2.0",
+        terms_url: "https://huggingface.co/openbmb/VoxCPM2",
+        gated: false,
+        needs: &[],
+        note: "the tokenizer of the original VoxCPM2 release, which the GGUF releases are served beside (ADR-0071)",
+        encoder_role: None,
+    },
+    ModelEntry {
+        id: "voxcpm2-mlx-8bit",
+        role: TextToSpeech,
+        family: "voxcpm2",
+        release: None,
+        source: Acquire::Bundle(PIN_VOXCPM2_MLX_8BIT),
+        license: "Apache-2.0",
+        terms_url: "https://huggingface.co/mlx-community/VoxCPM2-8bit",
+        gated: false,
+        needs: &[],
+        note: "VoxCPM2 in MLX's affine 8-bit encoding, group 64, with its tokenizer (ADR-0071)",
         encoder_role: None,
     },
     ModelEntry {

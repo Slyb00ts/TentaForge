@@ -785,6 +785,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::exchange_flags::write(),
             "exchange_flags_gfx1201_v1.s",
         ),
+        "sync-probe" => (kernels::sync_probe::write(), "sync_probe_gfx1201_v1.s"),
         "copy-columns" => (
             kernels::copy_flat::write_columns(),
             "copy_columns_gfx1201_v1.s",
@@ -1448,6 +1449,7 @@ const EVERY: &[(&str, &str)] = &[
     ("copy-list", "copy_list"),
     ("copy-columns", "copy_columns"),
     ("exchange-flags", "exchange_flags"),
+    ("sync-probe", "sync_probe"),
     ("rotary-half", "rotary_half"),
     ("rotary-int4", "rotary_int4"),
     ("rotary-partial", "rotary_partial"),

@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 236] = [
+pub const COMPARED_ELSEWHERE: [&str; 237] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -407,6 +407,9 @@ pub const COMPARED_ELSEWHERE: [&str; 236] = [
     // pair's exchanges over the flags sum bit for bit as the gated road's, round after round, and a wait
     // whose peer never raises ends within its budget with the failure record the host fences the group by.
     "ExchangeFlags",
+    // `kernels::sync_probe_device_tests` (the persistent-kernel road's stage 0, a diagnostic's program): its rounds
+    // and times, printed; no served plan names it.
+    "SyncProbe",
     // `kernels::routed_experts_device_tests` (ADR-0066, the routed feed-forward): the router's
     // experts and weights bit for bit `tenta_reference::olmoe::route` on OLMoE's layer-0 router and
     // on hostile logits; the sort against a host counting sort; a row's expert outputs bit for bit

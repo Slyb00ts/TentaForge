@@ -13,6 +13,8 @@
         // write it: a conversion is a pass over the row this one already holds, and a dispatch
         // of its own for it costs an ordered packet
         s_load_dwordx2 s[24:25], s[0:1], 0x48
+        // s[30:31]: the other card's buffer of the half form (zero none), which the half is stored into too
+        s_load_dwordx2 s[30:31], s[0:1], 0x50
         // s26: the byte offset of a compressed exchange's scales (operation 8, S19)
         s_load_dword s26, s[0:1], 0x40
         s_wait_kmcnt 0x0
@@ -240,6 +242,9 @@
         v_or3_b32 v15, v15, v13, v14
         v_lshlrev_b32 v15, 1, v15
         global_store_short v15, v11, s[24:25]
+        s_cmp_eq_u64 s[30:31], 0
+        s_cbranch_scc1 .Lnohalf
+        global_store_short v15, v11, s[30:31]
 .Lnohalf:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0

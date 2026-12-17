@@ -1637,6 +1637,12 @@ fn write_format_columned(
 /// **The combine, run by the last wave to store a row group of the one-row down product** (the decode fusion
 /// series): `MoeCombine`'s arithmetic over the group's thirty-two elements, so the combine's own dispatch is gone.
 ///
+/// **Its row into a pair's peer slot as well** (the pair decode series of 2026-12-17): where the mirror at
+/// [`super::gemm_mxfp4::MIRROR_ARGUMENT`] is not zero, a row below the rows at
+/// [`super::gemm_mxfp4::MIRROR_ROWS_ARGUMENT`] is stored there too, at its row-major place, as `f32` values or, under
+/// [`super::gemm_mxfp4::MIRROR_BF16`], each rounded to BF16 as `PackBf16` rounds it, two bytes a value: the pack's
+/// dispatch is gone.
+///
 /// Kernarg (zero at `0x38`: no combine): `0x38` the first row out, `0x40` the first residual row, `0x48` the routes,
 /// `0x50` the places, `0x58` a counter a row group of each row (zero between steps, set back by the wave that
 /// combines), `0x60` the width `n`, `0x64` the tiles that store a row (its experts, a power of two). Tile `t` belongs
@@ -1651,12 +1657,22 @@ fn combine_after_down(out: &mut Source) {
     out.line("s_load_dwordx8 s[48:55], s[0:1], 0x38");
     out.line("s_load_dwordx4 s[56:59], s[0:1], 0x58");
     out.line("s_load_dwordx2 s[78:79], s[0:1], 0x0");
+    out.comment("s[80:81] the mirror (zero none), s82 its rows and the BF16 exchange's bit");
+    out.line(&format!(
+        "s_load_dwordx2 s[80:81], s[0:1], {:#x}",
+        super::gemm_mxfp4::MIRROR_ARGUMENT
+    ));
+    out.line(&format!(
+        "s_load_dword s82, s[0:1], {:#x}",
+        super::gemm_mxfp4::MIRROR_ROWS_ARGUMENT
+    ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_eq_u64 s[48:49], 0");
     out.line("s_cbranch_scc1 .Lcombined");
     out.comment("the tile's row r = tile / tiles a row: its route (64 bytes a row), places (32), rows out and in (4 n)");
     out.line("s_ff1_i32_b32 s77, s59");
     out.line("s_lshr_b32 s76, s15, s77");
+    out.line("s_mov_b32 s83, s76");
     out.line(&format!(
         "s_lshl_b32 s77, s76, {}",
         (2 * EXPERT_PAIRS_A_ROW * 4).trailing_zeros()
@@ -1729,6 +1745,35 @@ fn combine_after_down(out: &mut Source) {
     }
     out.line("v_add_f32 v4, v4, v2");
     out.line("global_store_dword v6, v4, s[48:49]");
+    out.comment("**the same row into the mirror** (a pair's peer slot), a row below the mirror's rows (the pass's real");
+    out.comment("rows): its f32 values, or under the BF16 exchange each rounded as PackBf16 rounds it, two bytes a value");
+    out.line("s_cmp_eq_u64 s[80:81], 0");
+    out.line("s_cbranch_scc1 .Lcombined");
+    out.line(&format!(
+        "s_bitcmp1_b32 s82, {}",
+        super::gemm_mxfp4::MIRROR_BF16_BIT
+    ));
+    out.line("s_cselect_b32 s84, 1, 2");
+    out.line(&format!(
+        "s_bitset0_b32 s82, {}",
+        super::gemm_mxfp4::MIRROR_BF16_BIT
+    ));
+    out.line("s_cmp_ge_u32 s83, s82");
+    out.line("s_cbranch_scc1 .Lcombined");
+    out.comment("row r's first value at r * n values, s84 bytes a value");
+    out.line("s_mul_i32 s85, s83, s58");
+    out.line("s_lshl_b32 s85, s85, s84");
+    out.line("s_add_u32 s80, s80, s85");
+    out.line("s_addc_u32 s81, s81, 0");
+    out.line("s_cmp_eq_u32 s84, 1");
+    out.line("s_cbranch_scc1 .Lmirrorbf16");
+    out.line("global_store_dword v6, v4, s[80:81]");
+    out.line("s_branch .Lcombined");
+    out.label(".Lmirrorbf16");
+    super::exchange_bf16::round(out, 4, 8);
+    out.line("v_lshrrev_b32 v8, 16, v8");
+    out.line("v_lshrrev_b32 v7, 1, v6");
+    out.line("global_store_short v7, v8, s[80:81]");
     out.label(".Lcombined");
 }
 

@@ -89,16 +89,16 @@ use super::{
     RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr,
     SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
     SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr, SpeculativePickKernelIr,
-    StampKernelIr, StreamKernelIr, TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr,
-    WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
-    attention_decode_fused_fp8_h4_program, attention_decode_fused_fp8_h8_program,
-    attention_decode_fused_fp8_h12_program, attention_decode_fused_fp8_h16_program,
-    attention_decode_fused_fp8_program, attention_decode_fused_h4_program,
-    attention_decode_fused_h8_program, attention_decode_fused_h12_program,
-    attention_decode_fused_h16_program, attention_decode_fused_program,
-    attention_decode_int4_keys_fp8_values_program, attention_decode_int4_keys_program,
-    attention_decode_mha128_h4_program, attention_decode_mha128_h8_program,
-    attention_decode_mha128_program, attention_decode_program,
+    StampKernelIr, StreamKernelIr, SyncProbeKernelIr, TrProbeKernelIr, W4a8KernelIr,
+    WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr,
+    argmax_pick_program, attention_decode_fused_fp8_h4_program,
+    attention_decode_fused_fp8_h8_program, attention_decode_fused_fp8_h12_program,
+    attention_decode_fused_fp8_h16_program, attention_decode_fused_fp8_program,
+    attention_decode_fused_h4_program, attention_decode_fused_h8_program,
+    attention_decode_fused_h12_program, attention_decode_fused_h16_program,
+    attention_decode_fused_program, attention_decode_int4_keys_fp8_values_program,
+    attention_decode_int4_keys_program, attention_decode_mha128_h4_program,
+    attention_decode_mha128_h8_program, attention_decode_mha128_program, attention_decode_program,
     attention_decode_rows_fp8_h4_program, attention_decode_rows_fp8_h8_program,
     attention_decode_rows_fp8_h12_program, attention_decode_rows_fp8_h16_program,
     attention_decode_rows_fp8_program, attention_decode_rows_h4_program,
@@ -213,8 +213,8 @@ use super::{
     silu_half_flat_mx_program, silu_half_flat_program, silu_half_mx_program, silu_half_program,
     speculative_pick_program, stamp_program, stream_attention_program, stream_norm_program,
     stream_ops_program, stream_ple_conv_program, stream_ple_gate_program,
-    stream_product_bf16_program, tr_probe_program, w4a8_combine_program, w4a8_down_program,
-    w4a8_down_wmma_program, w4a8_down_wmma16_program, w4a8_gate_up_program,
+    stream_product_bf16_program, sync_probe_program, tr_probe_program, w4a8_combine_program,
+    w4a8_down_program, w4a8_down_wmma_program, w4a8_down_wmma16_program, w4a8_gate_up_program,
     w4a8_gate_up_wmma_program, w4a8_gate_up_wmma16_program, w4a8_quantize_program,
     w4a8_silu_program, w4a8_tile_x_program, wmma_probe_f16_program, wmma_probe_fp8_program,
     wmma_probe_iu4_program, wmma_probe_program, wmma_rate_f16_program, wmma_rate_fp8_program,
@@ -949,6 +949,10 @@ pub(super) fn build_copy_columns(emitter: Emitter) -> Result<NativeModule, Emitt
 
 pub(super) fn build_exchange_flags(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, exchange_flags_spec())
+}
+
+pub(super) fn build_sync_probe(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, sync_probe_spec())
 }
 
 pub(super) fn build_moe_route(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -4558,6 +4562,18 @@ fn copy_columns_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0000,
         source_bytes: CopyColumnsKernelIr::V1.canonical_bytes(),
         program: copy_columns_program().to_vec(),
+    }
+}
+
+/// The persistent-kernel road's stage 0 probe (a diagnostic's). Highest `v7`, so the granule is zero.
+fn sync_probe_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-sync-probe-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: SyncProbeKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0000,
+        source_bytes: SyncProbeKernelIr::V1.canonical_bytes(),
+        program: sync_probe_program().to_vec(),
     }
 }
 
@@ -8315,6 +8331,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-attention-decode-rows-mha128-h8-v1" => Ok(attention_decode_rows_mha128_h8_spec()),
         "gfx1201-copy-columns-v1" => Ok(copy_columns_spec()),
         "gfx1201-exchange-flags-v1" => Ok(exchange_flags_spec()),
+        "gfx1201-sync-probe-v1" => Ok(sync_probe_spec()),
         "gfx1201-moe-route-v1" => Ok(moe_route_spec()),
         "gfx1201-moe-route-e256-shared-v1" => Ok(moe_route_e256_shared_spec()),
         "gfx1201-moe-route-partials-e256-v1" => Ok(moe_route_partials_e256_spec()),

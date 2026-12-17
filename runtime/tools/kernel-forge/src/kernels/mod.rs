@@ -74,6 +74,7 @@ pub mod sampling;
 pub mod small;
 pub mod speculative_pick;
 pub mod stream;
+pub mod sync_probe;
 pub mod top_k;
 pub mod vits;
 pub mod w4a8;

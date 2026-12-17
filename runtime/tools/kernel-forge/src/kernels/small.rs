@@ -27,6 +27,11 @@ pub const OPERAND_ROUNDED: u32 = 1;
 pub const OPERAND_STORED: u32 = 2;
 pub const OPERAND_B_SHIFT: u32 = 2;
 
+/// **Where the elementwise pass reads the other card's buffer of the half form** (the pair decode series of
+/// 2026-12-17): zero none, else the half form is stored there too, at the same place as in this card's (`0x48`), so a
+/// pair's gather needs no copy of it. [`SIGMOID_GATE_PEER_ARGUMENT`]'s place.
+pub const ELEMENTWISE_PEER_ARGUMENT: usize = 0x50;
+
 pub fn elementwise() -> String {
     let mut out = Source::new(
         "elementwise_gfx1201_v1.s",
@@ -46,6 +51,10 @@ pub fn elementwise() -> String {
     );
     out.comment("of its own for it costs an ordered packet");
     out.line("s_load_dwordx2 s[24:25], s[0:1], 0x48");
+    out.comment("s[30:31]: the other card's buffer of the half form (zero none), which the half is stored into too");
+    out.line(&format!(
+        "s_load_dwordx2 s[30:31], s[0:1], {ELEMENTWISE_PEER_ARGUMENT:#x}"
+    ));
     out.comment("s26: the byte offset of a compressed exchange's scales (operation 8, S19)");
     out.line(&format!(
         "s_load_dword s26, s[0:1], {ELEMENTWISE_EXCHANGE_ARGUMENT:#x}"
@@ -248,6 +257,9 @@ pub fn elementwise() -> String {
     out.line("v_or3_b32 v15, v15, v13, v14");
     out.line("v_lshlrev_b32 v15, 1, v15");
     out.line("global_store_short v15, v11, s[24:25]");
+    out.line("s_cmp_eq_u64 s[30:31], 0");
+    out.line("s_cbranch_scc1 .Lnohalf");
+    out.line("global_store_short v15, v11, s[30:31]");
     out.label(".Lnohalf");
     out.line("s_waitcnt vmcnt(0)");
     out.label(".Ldone");

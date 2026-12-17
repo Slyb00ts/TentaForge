@@ -1097,16 +1097,20 @@ pub(crate) fn mirror_partial(
         GEMM_MXFP4_EXCHANGE_ARGUMENT, GEMM_MXFP4_MIRROR_ARGUMENT, GEMM_MXFP4_SPLIT_ARGUMENT,
     };
     let last = plan.last_mut()?;
+    // **the routed down product's combine writes the partial** (the pair decode series of 2026-12-17): its rows go out
+    // at its combine's first row, and it stores each into the mirror as it stores its own (no pack)
+    let combined = last.program == Program::Q4GemmF16ExpertsT1;
+    let output = if combined { COMBINE_OUTPUT_ARGUMENT } else { 0 };
     // (the caller asks only on a pair exchanging one-shot)
-    let pipelined =
-        tenta_tensor_parallel::exchange::split_end(true, mirrors(last.program), false).mirrored;
+    let pipelined = combined
+        || tenta_tensor_parallel::exchange::split_end(true, mirrors(last.program), false).mirrored;
     let writes_partial = last
         .arguments
         .iter()
         .rev()
-        .find(|(at, _)| *at == 0)
+        .find(|(at, _)| *at == output)
         .is_some_and(|(_, value)| *value == partial);
-    if !pipelined || !writes_partial {
+    if !pipelined || !writes_partial || (combined && compress.is_some()) {
         return None;
     }
     // the mirror's tokens, and above them the BF16 exchange's bit (TF-P02-104)
@@ -1136,6 +1140,10 @@ pub(crate) fn mirror_partial(
     }
     Some(compressed.unwrap_or(0))
 }
+
+/// **Where the routed down product's combine writes its first row** (`Q4GemmF16ExpertsT1`, `gemm_q4::combine_after_down`):
+/// a partial it writes there is mirrored by it.
+const COMBINE_OUTPUT_ARGUMENT: usize = 0x38;
 
 /// The tokens a compressed exchange holds codes for, two tiles of the sixteen-token product: its
 /// scales start past them (TF-P02-095 S19 for one tile; S20 two, since a thirty-two-row verify

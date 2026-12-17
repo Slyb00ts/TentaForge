@@ -6117,8 +6117,8 @@ fn gathered_halves_quantize(plane: &Plane, half_width: usize, count: usize) -> b
     plane.kind == Kind::Mxfp4 && half_width.is_multiple_of(32) && (2..=64).contains(&count)
 }
 
-/// Where [`Program::SigmoidGateHalfMx`] reads the other card's gather buffer (kernel-forge's
-/// `small::SIGMOID_GATE_PEER_ARGUMENT`).
+/// Where [`Program::SigmoidGateHalfMx`] and [`Program::Elementwise`] read the other card's gather buffer (kernel-forge's
+/// `small::SIGMOID_GATE_PEER_ARGUMENT` and `small::ELEMENTWISE_PEER_ARGUMENT`).
 const SIGMOID_GATE_PEER_ARGUMENT: usize = 80;
 /// Where [`Program::SigmoidGateHalfMx`] reads the tile's group bytes and the heads a token holds
 /// (kernel-forge's `small::SIGMOID_GATE_TILE_ARGUMENT`).
@@ -6670,6 +6670,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::CopyList
         | Program::CopyColumns
         | Program::ExchangeFlags
+        | Program::SyncProbe
         | Program::F32Add
         | Program::GatedSiluQ8
         | Program::Q8Quantize
@@ -22972,25 +22973,19 @@ impl ScheduleEngine {
                             }
                         }
                         (1, true) => {
-                            // the gate runs in place, so the other card's copy of this card's
-                            // half is copied from the converted row rather than gated twice
-                            plan.push(gate(gather + flat_at, true));
-                            let quads = attended_width * 2 / COPY_QUAD_BYTES;
-                            plan.push(Dispatch {
-                                program: Program::CopyFlat,
-                                barrier: true,
-                                workgroups: quads.div_ceil(COPY_QUADS_PER_WORKGROUP) as u32,
-                                arguments: vec![
-                                    (0, peer_gather + flat_at),
-                                    (8, gather + flat_at),
-                                    (16, quads as u64),
-                                ],
-                            });
+                            // **the gate stores its half form on both cards** (the pair decode series of
+                            // 2026-12-17): the half it writes into this card's gather it writes at the same place
+                            // of the other card's (`small::ELEMENTWISE_PEER_ARGUMENT`), so the copy goes
+                            let mut gated = gate(gather + flat_at, true);
+                            gated
+                                .arguments
+                                .push((SIGMOID_GATE_PEER_ARGUMENT, peer_gather + flat_at));
+                            plan.push(gated);
                             // a member sends this card's half alone (ABI 25): the other's
                             // columns of the gather are its own
                             if let Some(step) = tensor.as_mut()
-                                && let Err(error) = step
-                                    .wrote(peer_gather + flat_at, (quads * COPY_QUAD_BYTES, 0, 1))
+                                && let Err(error) =
+                                    step.wrote(peer_gather + flat_at, (attended_width * 2, 0, 1))
                             {
                                 settle_folds(&mut self.state_positions, &folds, false);
                                 return Err(error);

@@ -413,6 +413,7 @@ mod stream_ops;
 mod stream_ple_conv;
 mod stream_ple_gate;
 mod stream_product_bf16;
+mod sync_probe;
 mod tr_probe;
 mod vits_attention;
 mod vits_conv;
@@ -655,6 +656,7 @@ pub enum Instruction {
     AttentionDecodeRowsMha128H8Program,
     CopyColumnsProgram,
     ExchangeFlagsProgram,
+    SyncProbeProgram,
     MoeRouteProgram,
     MoeRouteE256SharedProgram,
     MoeRoutePartialsE256Program,
@@ -1124,6 +1126,28 @@ pub struct CopyListKernelIr {
 pub struct CopyColumnsKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
+}
+
+/// **The persistent-kernel road's stage 0 probe** (a diagnostic's): one wave a workgroup, one lane at work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncProbeKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+impl SyncProbeKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 32,
+        kernarg_bytes: 40,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.sync.probe.v1");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
 }
 
 /// **The tensor group's in-kernel handoff** (`tenta_tensor_parallel::flags`): one wave, one lane at work.
@@ -5112,7 +5136,7 @@ impl L2RowKernelIr {
 impl ElementwiseKernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 80,
+        kernarg_bytes: 88,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -7714,6 +7738,10 @@ impl Emitter {
                 output.extend_from_slice(&exchange_flags::program());
                 return Ok(());
             }
+            Instruction::SyncProbeProgram => {
+                output.extend_from_slice(&sync_probe::program());
+                return Ok(());
+            }
             Instruction::MoeRouteProgram => {
                 output.extend_from_slice(&moe_route::program());
                 return Ok(());
@@ -9551,6 +9579,10 @@ impl Emitter {
 
     pub fn emit_exchange_flags(self) -> Result<NativeModule, EmitterError> {
         object::build_exchange_flags(self)
+    }
+
+    pub fn emit_sync_probe(self) -> Result<NativeModule, EmitterError> {
+        object::build_sync_probe(self)
     }
 
     pub fn emit_moe_route(self) -> Result<NativeModule, EmitterError> {
@@ -11565,6 +11597,10 @@ fn copy_columns_program() -> [Instruction; 1] {
 
 fn exchange_flags_program() -> [Instruction; 1] {
     [Instruction::ExchangeFlagsProgram]
+}
+
+fn sync_probe_program() -> [Instruction; 1] {
+    [Instruction::SyncProbeProgram]
 }
 
 fn moe_route_program() -> [Instruction; 1] {

@@ -3088,8 +3088,9 @@ mod tests {
         // and 64 KiB more for the `Q4_0` product's 128-token tile (2026-12-16)
         // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
         // 2026-12-16)
-        assert_eq!((card.bytes, card.allocations), (1_884_987_392, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_897_652_224, 54));
+        // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
+        assert_eq!((card.bytes, card.allocations), (1_885_052_928, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_897_717_760, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -4357,7 +4358,8 @@ mod tests {
         // tile (2026-12-16).
         // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
         // 2026-12-16)
-        assert_eq!(qwen.bytes, 993_435_648);
+        // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
+        assert_eq!(qwen.bytes, 993_501_184);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4378,7 +4380,8 @@ mod tests {
         // for a small hybrid's key-head share prompt attention, and 64 KiB more for the `Q4_0` product's 128-token tile)
         // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
         // 2026-12-16)
-        assert_eq!(one.bytes, 679_641_088);
+        // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
+        assert_eq!(one.bytes, 679_706_624);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4433,7 +4436,8 @@ mod tests {
         // prompt attentions, and 64 KiB more for a small hybrid's key-head share prompt attention, and 64 KiB more for
         // the `Q4_0` product's 128-token tile, and 128 KiB more for the drafter's mask and Gemma 4 12B's DFlash drafter
         // attentions (2026-12-16)
-        assert_eq!(bielik.bytes, 156_413_952);
+        // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
+        assert_eq!(bielik.bytes, 156_479_488);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4578,7 +4582,8 @@ mod tests {
         // drafter attention (2026-12-15), and 64 KiB more for the `Q4_0` product's 128-token tile (2026-12-16)
         // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
         // 2026-12-16)
-        assert_eq!(one_chunk, 86_691_840);
+        // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
+        assert_eq!(one_chunk, 86_757_376);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4640,7 +4645,8 @@ mod tests {
         // of Qwen4's DFlash 2 drafter attention)
         // (128 KiB more since the drafter's mask of the words it never proposes and Gemma 4 12B's DFlash drafter attentions,
         // 2026-12-16)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 591_482_880);
+        // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 591_548_416);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

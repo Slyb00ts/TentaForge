@@ -141,6 +141,8 @@ mod slot_arena_device_tests;
 mod speculative_pick_device_tests;
 #[cfg(test)]
 mod split_arena_device_tests;
+#[cfg(test)]
+mod sync_probe_device_tests;
 pub mod tiers;
 pub(crate) mod transfer;
 pub mod verify_attention;

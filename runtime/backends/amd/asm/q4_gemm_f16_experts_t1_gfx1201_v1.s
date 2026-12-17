@@ -1048,12 +1048,16 @@
         s_load_dwordx8 s[48:55], s[0:1], 0x38
         s_load_dwordx4 s[56:59], s[0:1], 0x58
         s_load_dwordx2 s[78:79], s[0:1], 0x0
+        // s[80:81] the mirror (zero none), s82 its rows and the BF16 exchange's bit
+        s_load_dwordx2 s[80:81], s[0:1], 0x70
+        s_load_dword s82, s[0:1], 0x6c
         s_wait_kmcnt 0x0
         s_cmp_eq_u64 s[48:49], 0
         s_cbranch_scc1 .Lcombined
         // the tile's row r = tile / tiles a row: its route (64 bytes a row), places (32), rows out and in (4 n)
         s_ff1_i32_b32 s77, s59
         s_lshr_b32 s76, s15, s77
+        s_mov_b32 s83, s76
         s_lshl_b32 s77, s76, 6
         s_add_u32 s52, s52, s77
         s_addc_u32 s53, s53, 0
@@ -1150,6 +1154,32 @@
         v_add_f32 v2, v2, v17
         v_add_f32 v4, v4, v2
         global_store_dword v6, v4, s[48:49]
+        // **the same row into the mirror** (a pair's peer slot), a row below the mirror's rows (the pass's real
+        // rows): its f32 values, or under the BF16 exchange each rounded as PackBf16 rounds it, two bytes a value
+        s_cmp_eq_u64 s[80:81], 0
+        s_cbranch_scc1 .Lcombined
+        s_bitcmp1_b32 s82, 31
+        s_cselect_b32 s84, 1, 2
+        s_bitset0_b32 s82, 31
+        s_cmp_ge_u32 s83, s82
+        s_cbranch_scc1 .Lcombined
+        // row r's first value at r * n values, s84 bytes a value
+        s_mul_i32 s85, s83, s58
+        s_lshl_b32 s85, s85, s84
+        s_add_u32 s80, s80, s85
+        s_addc_u32 s81, s81, 0
+        s_cmp_eq_u32 s84, 1
+        s_cbranch_scc1 .Lmirrorbf16
+        global_store_dword v6, v4, s[80:81]
+        s_branch .Lcombined
+.Lmirrorbf16:
+        v_bfe_u32 v8, v4, 16, 1
+        v_add3_u32 v8, v4, v8, 0x7fff
+        v_cmp_u_f32 vcc_lo, v4, v4
+        v_cndmask_b32_e64 v8, v8, 0x7fc00000, vcc_lo
+        v_lshrrev_b32 v8, 16, v8
+        v_lshrrev_b32 v7, 1, v6
+        global_store_short v7, v8, s[80:81]
 .Lcombined:
         s_wait_loadcnt 0x0
         s_endpgm

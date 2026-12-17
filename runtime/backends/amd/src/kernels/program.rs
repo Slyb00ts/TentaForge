@@ -167,11 +167,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// hundred and sixty-eight, and the `F16` product's 128-token tile (2026-12-16) 298 in the same, and the `Q4_0`
 /// product's 128-token tile (2026-12-16) 299 in a hundred and sixty-nine, and the mask of the words a draft never
 /// proposes (ADR-0016 amendment of 2026-12-16) 300 in the same, and Gemma 4 12B's DFlash drafter's two block attentions
-/// and a pair rank's share of them (the same amendment) 304 in a hundred and seventy-one.
+/// and a pair rank's share of them (the same amendment) 304 in a hundred and seventy-one, and the persistent-kernel
+/// road's stage 0 probe (a diagnostic's, 2026-12-17) 305 in a hundred and seventy-two.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 171 * 65_536;
+pub const CODE_BYTES: u64 = 172 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -993,6 +994,10 @@ pub enum Program {
     /// own into this card's uncached flags, bounded by the device's real-time clock, writing the sticky failure record
     /// instead of the count when the budget passes or a peer failed.
     ExchangeFlags,
+    /// **The persistent-kernel road's stage 0 probe** (the pair decode series of 2026-12-17, a diagnostic's): a
+    /// one-way flag ping-pong between two cards' uncached words, or a barrier over every resident workgroup of a grid,
+    /// each timed by the device's real-time clock across its rounds; no served plan names it.
+    SyncProbe,
     /// **The routed feed-forward's router** (OLMoE, ADR-0066): one workgroup a row, the sixty-four
     /// logits as ADR-0066's product, the top eight by the selection order (NaN below every number,
     /// equal values by ascending index) in ascending expert index, and their weights
@@ -1025,7 +1030,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 304;
+    pub const COUNT: usize = 305;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1323,6 +1328,7 @@ impl Program {
         Self::AttentionDecodeRowsMha128H8,
         Self::CopyColumns,
         Self::ExchangeFlags,
+        Self::SyncProbe,
         Self::MoeRoute,
         Self::MoeRouteE256Shared,
         Self::MoeRoutePartialsE256,
@@ -1581,6 +1587,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128H8 => "emit_attention_decode_rows_mha128_h8",
             Self::CopyColumns => "emit_copy_columns",
             Self::ExchangeFlags => "emit_exchange_flags",
+            Self::SyncProbe => "emit_sync_probe",
             Self::MoeRoute => "emit_moe_route",
             Self::MoeRouteE256Shared => "emit_moe_route_e256_shared",
             Self::MoeRoutePartialsE256 => "emit_moe_route_partials_e256",
@@ -1937,6 +1944,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128H8 => emitter.emit_attention_decode_rows_mha128_h8(),
             Self::CopyColumns => emitter.emit_copy_columns(),
             Self::ExchangeFlags => emitter.emit_exchange_flags(),
+            Self::SyncProbe => emitter.emit_sync_probe(),
             Self::MoeRoute => emitter.emit_moe_route(),
             Self::MoeRouteE256Shared => emitter.emit_moe_route_e256_shared(),
             Self::MoeRoutePartialsE256 => emitter.emit_moe_route_partials_e256(),
@@ -2301,6 +2309,7 @@ impl Program {
             }
             Self::CopyColumns => Some("copy_columns_gfx1201_v1.s"),
             Self::ExchangeFlags => Some("exchange_flags_gfx1201_v1.s"),
+            Self::SyncProbe => Some("sync_probe_gfx1201_v1.s"),
             Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
             Self::MoeRouteE256Shared => Some("moe_route_e256_shared_gfx1201_v1.s"),
             Self::MoeRoutePartialsE256 => Some("moe_route_partials_e256_gfx1201_v1.s"),
@@ -2662,6 +2671,7 @@ impl Program {
             }
             Self::CopyColumns => COPY_THREADS as u16,
             Self::ExchangeFlags => 32,
+            Self::SyncProbe => 32,
             Self::MoeRoute => MOE_ROUTE_THREADS,
             Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
             Self::MoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
@@ -2981,7 +2991,8 @@ impl Program {
             | Self::AttentionFlashH128x32H16
             | Self::AttentionFlashH128x32H8
             | Self::CopyColumns
-            | Self::ExchangeFlags => 0,
+            | Self::ExchangeFlags
+            | Self::SyncProbe => 0,
             Self::AttentionDecodeMha128H4 | Self::AttentionDecodeMha128H8 => {
                 ATTENTION_DECODE_GROUP_SEGMENT
             }

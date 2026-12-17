@@ -27,6 +27,7 @@ pub mod polish;
 pub mod supertonic;
 pub mod timescale;
 pub mod unicode;
+pub mod voxcpm2;
 pub mod wav;
 pub mod weights;
 
