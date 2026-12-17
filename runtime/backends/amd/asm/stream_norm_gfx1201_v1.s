@@ -50,20 +50,79 @@
         s_add_u32 s45, s45, s42
         s_add_u32 s45, s45, s22
         s_lshl_b32 s45, s45, 2
-        s_load_dword s46, s[38:39], s45
-        s_wait_kmcnt 0x0
-        v_mov_b32 v20, s46
+        // every slice's input a lane's (at most `GATE_MOST_SLICES`, in v72 before the loads that hold it), one
+        // wait, then added in ascending order
         s_lshl_b32 s47, s44, 2
-        s_mov_b32 s48, 1
-.Ln_write_slices:
-        s_cmp_lt_u32 s48, s43
+        v_and_b32 v73, 31, v0
+        v_cmp_gt_u32 vcc_lo, s43, v73
+        s_and_saveexec_b32 s48, vcc_lo
+        v_mul_lo_u32 v73, s47, v73
+        v_add_u32 v73, s45, v73
+        global_load_dword v72, v73, s[38:39]
+        s_mov_b32 exec_lo, s48
+        s_wait_loadcnt 0x0
+        v_readlane_b32 s46, v72, 0
+        v_mov_b32 v20, s46
+        s_cmp_gt_u32 s43, 1
         s_cbranch_scc0 .Ln_write_summed
-        s_add_u32 s45, s45, s47
-        s_load_dword s46, s[38:39], s45
-        s_wait_kmcnt 0x0
+        v_readlane_b32 s46, v72, 1
         v_add_f32 v20, s46, v20
-        s_add_u32 s48, s48, 1
-        s_branch .Ln_write_slices
+        s_cmp_gt_u32 s43, 2
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 2
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 3
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 3
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 4
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 4
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 5
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 5
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 6
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 6
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 7
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 7
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 8
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 8
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 9
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 9
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 10
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 10
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 11
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 11
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 12
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 12
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 13
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 13
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 14
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 14
+        v_add_f32 v20, s46, v20
+        s_cmp_gt_u32 s43, 15
+        s_cbranch_scc0 .Ln_write_summed
+        v_readlane_b32 s46, v72, 15
+        v_add_f32 v20, s46, v20
 .Ln_write_summed:
         v_mul_f32 v21, 0xbfb8aa3b, v20
         v_exp_f32 v21, v21

@@ -3998,6 +3998,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "STREAM_PRODUCT_SEGMENT",
         },
         HostConstant {
+            generated: kernels::stream::GATE_MOST_SLICES as u64,
+            host: "backends/amd/src/kernels/stream.rs",
+            constant: "STREAM_GATE_MOST_SLICES",
+        },
+        HostConstant {
             generated: kernels::stream::NORM_GROUP_SEGMENT as u64,
             host: "backends/amd/src/kernels/stream.rs",
             constant: "STREAM_NORM_SEGMENT",

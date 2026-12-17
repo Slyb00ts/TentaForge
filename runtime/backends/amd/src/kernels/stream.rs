@@ -245,8 +245,13 @@ impl StreamDispatch {
     ///
     /// # Errors
     ///
-    /// A stride past 32 bits.
+    /// A stride past 32 bits, or a gate over more than [`STREAM_GATE_MOST_SLICES`] slices.
     pub fn with_write(mut self, write: FusedWrite) -> io::Result<Self> {
+        if write.slices > STREAM_GATE_MOST_SLICES {
+            return Err(invalid(
+                "a stream write's gate summed over more slices than the norm holds",
+            ));
+        }
         let fields = words(&[
             (0x50, Field::Pointer(write.y.at)),
             (0x58, Field::Pointer(write.inputs.at)),
@@ -415,6 +420,9 @@ fn words(fields: &[(usize, Field)]) -> Vec<(usize, u64)> {
     }
     out
 }
+
+/// The most slices a fused write's gate inputs are summed over (`kernel-forge`'s `stream::GATE_MOST_SLICES`).
+pub const STREAM_GATE_MOST_SLICES: u32 = 16;
 
 /// An argument field.
 #[derive(Clone, Copy, Debug)]

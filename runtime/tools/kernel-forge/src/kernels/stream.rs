@@ -84,6 +84,10 @@ pub const SLICES_ARGUMENT: usize = 0x58;
 /// into the stream, then normalised.
 pub const NORM_WRITE_ARGUMENT: usize = 0x50;
 
+/// The most slices a fused write's gate inputs are summed over (`product::MOST_SLICES_SHIFT`'s sixteen): each a lane of
+/// one load, read back in ascending order.
+pub const GATE_MOST_SLICES: usize = 16;
+
 /// The canonical quiet NaN.
 const CANONICAL_NAN: &str = "0x7fc00000";
 const MINUS_INFINITY: &str = "0xff800000";
@@ -572,20 +576,25 @@ pub fn norm() -> String {
     out.line("s_add_u32 s45, s45, s42");
     out.line("s_add_u32 s45, s45, s22");
     out.line("s_lshl_b32 s45, s45, 2");
-    out.line("s_load_dword s46, s[38:39], s45");
-    out.line("s_wait_kmcnt 0x0");
-    out.line("v_mov_b32 v20, s46");
+    out.comment("every slice's input a lane's (at most `GATE_MOST_SLICES`, in v72 before the loads that hold it), one");
+    out.comment("wait, then added in ascending order");
     out.line("s_lshl_b32 s47, s44, 2");
-    out.line("s_mov_b32 s48, 1");
-    out.label(".Ln_write_slices");
-    out.line("s_cmp_lt_u32 s48, s43");
-    out.line("s_cbranch_scc0 .Ln_write_summed");
-    out.line("s_add_u32 s45, s45, s47");
-    out.line("s_load_dword s46, s[38:39], s45");
-    out.line("s_wait_kmcnt 0x0");
-    out.line("v_add_f32 v20, s46, v20");
-    out.line("s_add_u32 s48, s48, 1");
-    out.line("s_branch .Ln_write_slices");
+    out.line("v_and_b32 v73, 31, v0");
+    out.line("v_cmp_gt_u32 vcc_lo, s43, v73");
+    out.line("s_and_saveexec_b32 s48, vcc_lo");
+    out.line("v_mul_lo_u32 v73, s47, v73");
+    out.line("v_add_u32 v73, s45, v73");
+    out.line("global_load_dword v72, v73, s[38:39]");
+    out.line("s_mov_b32 exec_lo, s48");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_readlane_b32 s46, v72, 0");
+    out.line("v_mov_b32 v20, s46");
+    for slice in 1..GATE_MOST_SLICES {
+        out.line(&format!("s_cmp_gt_u32 s43, {slice}"));
+        out.line("s_cbranch_scc0 .Ln_write_summed");
+        out.line(&format!("v_readlane_b32 s46, v72, {slice}"));
+        out.line("v_add_f32 v20, s46, v20");
+    }
     out.label(".Ln_write_summed");
     sigmoid(&mut out, 29, 20, 21);
     out.line("v_add_f32 v29, v29, v29");
