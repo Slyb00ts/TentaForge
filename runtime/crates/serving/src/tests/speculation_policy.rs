@@ -115,10 +115,25 @@ pub(super) fn speculating_world(
     ceiling: u64,
     speculating: bool,
 ) -> ConcurrentWorld {
+    // (the gate past its opening: these worlds answer at most `ceiling` tokens, 32 for most, the opening's length)
+    speculating_world_opening(steps, clients, ceiling, speculating, 0)
+}
+
+/// [`speculating_world`] with an opening of `opening` generated tokens (`GATE_OPENING_TOKENS`): its verifies feed the
+/// openings' pool, the ones past it the steady pool.
+pub(super) fn speculating_world_opening(
+    steps: ScriptedSteps,
+    clients: u32,
+    ceiling: u64,
+    speculating: bool,
+    opening: u64,
+) -> ConcurrentWorld {
     let mut world = ConcurrentWorld::built(steps, crate::execute::PrefixSharing::Disabled, true)
         .expect("a batching world");
-    // (the gate past its opening: these worlds answer at most `ceiling` tokens, 32 for most, the opening's length)
-    world.runtime = world.runtime.speculating(speculating).with_gate_opening(0);
+    world.runtime = world
+        .runtime
+        .speculating(speculating)
+        .with_gate_opening(opening);
     let entry = ServingEntry::new(
         AuthenticationGate::new().expect("a gate"),
         crate::fixture::configuration_with_ceiling(ceiling).expect("a configuration"),
@@ -712,6 +727,17 @@ fn breaking_even(
     (early, accepted): (usize, u64),
     speculating: bool,
 ) -> BreakEvenRun {
+    breaking_even_opening(scripts, (points, wrong), (early, accepted), speculating, 0)
+}
+
+/// [`breaking_even`] with an opening of `opening` generated tokens ([`speculating_world_opening`]).
+fn breaking_even_opening(
+    scripts: &[Vec<u32>],
+    (points, wrong): (Option<&'static [(usize, f64)]>, usize),
+    (early, accepted): (usize, u64),
+    speculating: bool,
+    opening: u64,
+) -> BreakEvenRun {
     let clients = u32::try_from(scripts.len()).expect("clients");
     let mut steps = ScriptedSteps::new(Vec::new())
         .holding(scripts.to_vec())
@@ -724,7 +750,7 @@ fn breaking_even(
     if let Some(points) = points {
         steps = steps.breaking_even(points);
     }
-    let mut world = speculating_world(steps, clients, 32, speculating);
+    let mut world = speculating_world_opening(steps, clients, 32, speculating, opening);
     let request =
         || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
     for _ in 0..early {
@@ -923,6 +949,51 @@ fn a_seat_past_the_break_even_drafts_once_the_measured_acceptance_pays() {
             );
         }
     }
+}
+
+/// **With the opening on, the steady pool alone lets the newcomers past the break-even draft** (the review of ae7acd1cb,
+/// its Medium: the gate's worlds set no opening): two requests run alone with an opening of eight tokens until their
+/// steady rounds are measured (three tokens of four accepted), then two more join, four seats past a row of `(2, 0.5)`.
+/// The first two's verifies in their opening feed the openings' pool and the ones past it the steady pool, which pays:
+/// the newcomers draft beside the first two, nothing is let go and the executor is told nothing; every answer is
+/// speculation off's.
+///
+/// **Mutations.** Never mark a seat steady (`note_position` answering its opening): the steady pool is never measured,
+/// so the newcomers are held. Feed every verify to the openings' pool: the same.
+#[test]
+fn with_the_opening_on_the_steady_pool_lets_the_newcomers_draft() {
+    let scripts: Vec<Vec<u32>> = (0..4)
+        .map(|seat| script(seat, if seat < 2 { 32 } else { 40 }))
+        .collect();
+    let plain = breaking_even(&scripts, (None, 3), (4, 0), false);
+    let run = breaking_even_opening(&scripts, (Some(&[(2, 0.5)]), 3), (2, 30), true, 8);
+    assert_eq!(run.run.0, plain.run.0, "speculation changed an answer");
+    let (early, late) = run.opened.split_at(2);
+    let passes = &run.run.1;
+    let joined = passes
+        .iter()
+        .position(|pass| {
+            late.iter()
+                .any(|slot| pass.iter().any(|&(at, _)| at == *slot))
+        })
+        .expect("the newcomers verified");
+    let beside: Vec<_> = passes[joined..]
+        .iter()
+        .take_while(|pass| {
+            early
+                .iter()
+                .any(|slot| pass.iter().any(|&(at, _)| at == *slot))
+        })
+        .cloned()
+        .collect();
+    for slot in late {
+        assert!(
+            drafted_in(&beside, *slot),
+            "newcomer {slot} held beside a steady pool that pays: {passes:?}"
+        );
+    }
+    assert!(run.told.is_empty(), "{:?}", run.told);
+    assert_eq!(run.counts.map(|counts| counts.gate_let_go), Some(0));
 }
 
 /// **At or below the drafter's break-even the gate drafts as it always did**: four requests over a drafter that breaks

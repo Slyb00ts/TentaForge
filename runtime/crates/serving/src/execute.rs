@@ -15184,6 +15184,13 @@ pub(crate) struct SpeculationTally {
     /// break-even rule reads at a request's seating ([`Self::lets_go_at_seating`]), where [`Self::live`] counts a seat
     /// only once its prompt is written.
     seated: std::cell::Cell<usize>,
+    /// **The requests in a row the break-even row let go at their seating** ([`Self::decide_at_seating`]): the one past
+    /// [`GATE_RECOVERY_SEATINGS`] of them is opened drafting as the recovery probe.
+    seatings_let_go_run: std::cell::Cell<u32>,
+    /// **The recovery probe** ([`Self::decide_at_seating`]): a request opened drafting past the row's first point beside a
+    /// steady pool under the row's tie, read on its own verifies beside the seed alone ([`Self::pooled_of`]), so its
+    /// steady rounds refresh the pool the seating's rule reads; `None` once its request is over.
+    recovery_probe: std::cell::Cell<Option<RequestSlotId>>,
     /// **What the gate expected of the verify rounds it chose**: the dispatch that opens each,
     /// its seats and tokens a second, until the executor's measurement of that round is read
     /// against it. A round is closed when the next dispatch starts, so its sample arrives two
@@ -15558,8 +15565,12 @@ impl SpeculationTally {
     }
 
     /// **The pooled acceptance of `slot`'s phase** ([`Self::pooled_opening`], [`Self::pooled_steady`] beside its seed,
-    /// [`seeded`]).
+    /// [`seeded`]); the seed alone for the recovery probe ([`Self::decide_at_seating`]).
     fn pooled_of(&self, slot: RequestSlotId) -> (f64, f64) {
+        // (the recovery probe is read beside the seed alone: the pool it is to refresh does not price it)
+        if self.recovery_probe.get() == Some(slot) {
+            return (GATE_POOL_PRIOR_TRIALS, 0.0);
+        }
         if self.steady(slot) {
             seeded(self.pooled_steady.get())
         } else {
@@ -15594,6 +15605,68 @@ impl SpeculationTally {
         (successes + failures >= BREAK_EVEN_TRIALS
             && acceptance_rate(Some((successes, failures))) < needed)
             .then_some((load, needed))
+    }
+
+    /// **The seating's decision for the request opened at `slot`** ([`Self::lets_go_at_seating`]), **with a recovery
+    /// probe under a load the rule keeps letting go** (the review of ae7acd1cb, its High): a request let go at its seating
+    /// verifies nothing, so once the rule lets every request go the steady pool takes no trial again and stays under the
+    /// tie for good, however the traffic changes. So the request past [`GATE_RECOVERY_SEATINGS`] let go in a row, while no
+    /// recovery probe is open, is opened drafting as the recovery probe: it is the break-even probe
+    /// ([`Self::hold_past_break_even`]), so it is not held undrafted, and it is read on its own verifies beside the seed
+    /// alone ([`Self::pooled_of`]), so the stuck pool does not price it out of drafting. The pool is aged to
+    /// [`GATE_POOL_MEASURED_TRIALS`] trials at its own rate first, so what the probe accepts can lift it over the tie;
+    /// where it does, the requests after it draft again. A probe that does not pay is let go as any probe is, and the next
+    /// one opens [`GATE_RECOVERY_SEATINGS`] let-goes after its request is over. The count runs only where the rule lets
+    /// a request go: a seating it does not let go starts it again. Deterministic: no clock, no draw.
+    fn decide_at_seating(&self, slot: RequestSlotId) -> Option<(usize, f64)> {
+        let Some(verdict) = self.lets_go_at_seating() else {
+            self.seatings_let_go_run.set(0);
+            return None;
+        };
+        // (the let-goes beside an open probe are not counted: the next probe opens that many after its request)
+        if self.recovery_probe.get().is_some() {
+            self.seatings_let_go_run.set(0);
+            return Some(verdict);
+        }
+        let run = self.seatings_let_go_run.get().saturating_add(1);
+        if run <= GATE_RECOVERY_SEATINGS {
+            self.seatings_let_go_run.set(run);
+            return Some(verdict);
+        }
+        self.seatings_let_go_run.set(0);
+        let (successes, failures) = self.pooled_steady.get();
+        let trials = successes + failures;
+        if trials > GATE_POOL_MEASURED_TRIALS {
+            let kept = GATE_POOL_MEASURED_TRIALS / trials;
+            self.pooled_steady.set((successes * kept, failures * kept));
+        }
+        self.recovery_probe.set(Some(slot));
+        self.break_even_probe.set(Some(slot));
+        self.break_even_probe_quiet.set((0, 0));
+        if gate_trace() {
+            eprintln!(
+                "tenta gate recovery_probe_at_seating slot={} load={} needed={:.3} steady_pool={:.3}/{:.1}",
+                slot.get(),
+                verdict.0,
+                verdict.1,
+                blended_rate(None, self.pooled_steady.get()),
+                self.pooled_steady.get().0 + self.pooled_steady.get().1,
+            );
+        }
+        None
+    }
+
+    /// **Whether `slot` is under the trial floor of a let-go** (2026-12-17, [`GATE_POOL_PRIOR_TRIALS`]): a seat read on
+    /// more than none and fewer than [`BREAK_EVEN_TRIALS`] steady trials of its own, beside a steady pool of fewer than
+    /// [`GATE_POOL_MEASURED_TRIALS`] measured trials, is let go by no rule: one rejected draft is no measure of it. Every
+    /// let-go of a seat reads it ([`Self::note_budgets`], [`Self::let_go_alone`], a judged probe in
+    /// [`Self::hold_past_break_even`]).
+    fn under_trial_floor(&self, slot: RequestSlotId) -> bool {
+        let trials = self.steady_trials(slot);
+        let (successes, failures) = self.pooled_steady.get();
+        trials > 0.0
+            && trials < BREAK_EVEN_TRIALS
+            && successes + failures < GATE_POOL_MEASURED_TRIALS
     }
 
     /// **`slot`'s own decayed trials past its opening**, zero in its opening.
@@ -15768,18 +15841,14 @@ impl SpeculationTally {
             if gone.contains(slot) || !drafting.contains(slot) || !self.steady(*slot) {
                 continue;
             }
-            // (a seat read on fewer than [`BREAK_EVEN_TRIALS`] trials of its own beside a pool still mostly its seed is
-            // not counted: one rejected draft is no measure of it, [`GATE_POOL_PRIOR_TRIALS`])
-            let trials = self.steady_trials(*slot);
-            let (pooled_successes, pooled_failures) = self.pooled_steady.get();
-            if trials > 0.0
-                && trials < BREAK_EVEN_TRIALS
-                && pooled_successes + pooled_failures < GATE_POOL_MEASURED_TRIALS
-            {
-                continue;
-            }
+            // (a seat given a draft starts its count again first, the trial floor's seats too, so a count held under the
+            // floor never lets a seat go on rounds from before its last draft: the review of ae7acd1cb)
             if *length > 0 {
                 rounds.remove(slot);
+                continue;
+            }
+            // (a seat under the trial floor is not counted: [`Self::under_trial_floor`])
+            if self.under_trial_floor(*slot) {
                 continue;
             }
             let held = rounds.entry(*slot).or_insert(0);
@@ -15822,6 +15891,10 @@ impl SpeculationTally {
     /// executor's word that it drafts no more ([`ModelStepExecutor::stop_drafting`]) lets its plain steps ride the
     /// chained greedy step on a model whose seats cannot rewind. `true` where it was let go now.
     fn let_go_alone(&self, slot: RequestSlotId) -> bool {
+        // (no seat under the trial floor is let go: [`Self::under_trial_floor`])
+        if self.under_trial_floor(slot) {
+            return false;
+        }
         let (Ok(mut gone), Ok(mut drafting)) = (
             self.seats_let_go.try_borrow_mut(),
             self.drafting_seats.try_borrow_mut(),
@@ -15953,7 +16026,7 @@ impl SpeculationTally {
             };
             self.break_even_probe_quiet.set((verifies, quiet));
             let spent = if judged(probe) {
-                !clears(self.steady_rate(probe))
+                !clears(self.steady_rate(probe)) && !self.under_trial_floor(probe)
             } else {
                 quiet >= BREAK_EVEN_PROBE_QUIET_ROUNDS
             };
@@ -16425,6 +16498,12 @@ const GATE_POOL_PRIOR_TRIALS: f64 = 4.0;
 /// may be let go, and one whose content does not pay is not fed to its request's end.
 const GATE_POOL_MEASURED_TRIALS: f64 = 4.0 * GATE_POOL_PRIOR_TRIALS;
 
+/// **The requests in a row the break-even row lets go at their seating before one is opened drafting as the recovery
+/// probe** (the review of ae7acd1cb, [`SpeculationTally::decide_at_seating`]): under a load the rule keeps letting go,
+/// one request in nine drafts, so a pool stuck under the row's tie is measured again and drafting returns where the
+/// traffic now pays; a load whose content still does not pay feeds one seat in nine its opening and a probe's rounds.
+const GATE_RECOVERY_SEATINGS: u32 = 8;
+
 /// **`pool` beside its seed** ([`GATE_POOL_PRIOR_TRIALS`] trials at every token accepted).
 fn seeded(pool: (f64, f64)) -> (f64, f64) {
     (pool.0 + GATE_POOL_PRIOR_TRIALS, pool.1)
@@ -16432,19 +16511,28 @@ fn seeded(pool: (f64, f64)) -> (f64, f64) {
 
 /// **A request counted among the opened ones of a speculating runtime** ([`SpeculationTally::seated`]) from its open to
 /// its end, its prompt included.
+/// A recovery probe's request ([`SpeculationTally::recovery_probe`]) ends its probe with it.
 #[derive(Debug)]
-struct SeatedRequest(Rc<SpeculationTally>);
+struct SeatedRequest(Rc<SpeculationTally>, Option<RequestSlotId>);
 
 impl SeatedRequest {
+    #[cfg(test)]
     fn new(tally: Rc<SpeculationTally>) -> Self {
+        Self::at(tally, None)
+    }
+
+    fn at(tally: Rc<SpeculationTally>, slot: Option<RequestSlotId>) -> Self {
         tally.seated.set(tally.seated.get().saturating_add(1));
-        Self(tally)
+        Self(tally, slot)
     }
 }
 
 impl Drop for SeatedRequest {
     fn drop(&mut self) {
         self.0.seated.set(self.0.seated.get().saturating_sub(1));
+        if self.1.is_some() && self.0.recovery_probe.get() == self.1 {
+            self.0.recovery_probe.set(None);
+        }
     }
 }
 
@@ -28309,13 +28397,13 @@ impl ExecutorFlowRuntime {
         let seated = self
             .speculation
             .as_ref()
-            .map(|tally| SeatedRequest::new(Rc::clone(tally)));
+            .map(|tally| SeatedRequest::at(Rc::clone(tally), Some(plan.slot)));
         // **The break-even row at the seating** ([`SpeculationTally::lets_go_at_seating`]): a drafter's request that no
         // measured acceptance pays at this load is opened as one that does not speculate, its prompt never captured
         let let_go_at_seating = if speculates && verifies && drafts {
             self.speculation
                 .as_ref()
-                .and_then(|tally| tally.lets_go_at_seating())
+                .and_then(|tally| tally.decide_at_seating(plan.slot))
         } else {
             None
         };
@@ -34102,6 +34190,108 @@ mod adaptive_draft_tests {
         drop(four);
         assert_eq!(tally.seated.get(), 0);
         assert_eq!(tally.lets_go_at_seating(), None, "no load");
+    }
+
+    /// **Under a load the break-even row keeps letting go, a recovery probe refreshes the stuck pool** (the review of
+    /// ae7acd1cb, its High; [`super::SpeculationTally::decide_at_seating`]): seven seated requests past the row's first
+    /// point beside a steady pool measured at 0.30 over 100 trials, under the tie there. The first
+    /// [`super::GATE_RECOVERY_SEATINGS`] seatings are let go; the next is opened drafting as the recovery probe (and as the
+    /// break-even probe), the pool aged to [`super::GATE_POOL_MEASURED_TRIALS`] trials at its rate, the probe read beside
+    /// the seed alone; the seatings beside it are let go and counted for nothing; once its steady verifies accept, the
+    /// pool clears the tie and the next request is opened drafting; its request's end closes the probe.
+    ///
+    /// **Mutations.** No probe (`decide_at_seating` answering `lets_go_at_seating`): every seating is let go and the pool
+    /// stays at 0.30. No ageing: twelve accepting verifies leave the pool under the tie. Price the probe by the stuck pool:
+    /// its expected rate reads under one half.
+    #[test]
+    fn a_recovery_probe_refreshes_a_pool_the_seatings_rule_keeps_under_its_tie() {
+        use std::rc::Rc;
+        use tenta_executor::slot::RequestSlotId;
+        let tally = Rc::new(super::SpeculationTally::default());
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(4, 0.40), (8, 0.45)],
+        }));
+        let _seated: Vec<super::SeatedRequest> = (0..7)
+            .map(|_| super::SeatedRequest::new(Rc::clone(&tally)))
+            .collect();
+        tally.pooled_steady.set((30.0, 70.0));
+        for n in 0..super::GATE_RECOVERY_SEATINGS {
+            assert!(
+                tally.decide_at_seating(RequestSlotId::new(n)).is_some(),
+                "seating {n} is let go"
+            );
+        }
+        let probe = RequestSlotId::new(99);
+        let probe_seated = super::SeatedRequest::at(Rc::clone(&tally), Some(probe));
+        assert_eq!(tally.decide_at_seating(probe), None, "the recovery probe");
+        assert_eq!(tally.recovery_probe.get(), Some(probe));
+        assert_eq!(tally.break_even_probe.get(), Some(probe));
+        let (successes, failures) = tally.pooled_steady.get();
+        assert!((successes + failures - super::GATE_POOL_MEASURED_TRIALS).abs() < 1e-9);
+        assert!((successes / (successes + failures) - 0.30).abs() < 1e-9);
+        tally.note_position(probe, super::GATE_OPENING_TOKENS);
+        assert!(
+            tally.expected_rate(probe) > 0.99,
+            "the probe is priced by the stuck pool: {}",
+            tally.expected_rate(probe)
+        );
+        for n in 0..2 * super::GATE_RECOVERY_SEATINGS {
+            assert!(
+                tally
+                    .decide_at_seating(RequestSlotId::new(100 + n))
+                    .is_some(),
+                "a seating beside the open probe is let go"
+            );
+        }
+        for k in 0..12 {
+            tally.note_acceptance(probe, super::GATE_OPENING_TOKENS + k, 3, 0.0);
+        }
+        assert_eq!(
+            tally.lets_go_at_seating(),
+            None,
+            "the refreshed pool clears the tie"
+        );
+        assert_eq!(tally.decide_at_seating(RequestSlotId::new(200)), None);
+        drop(probe_seated);
+        assert_eq!(
+            tally.recovery_probe.get(),
+            None,
+            "its request's end closes the probe"
+        );
+    }
+
+    /// **A seat given a draft starts its let-go count again, under the trial floor too** (the review of ae7acd1cb, its
+    /// Medium; [`super::SpeculationTally::note_budgets`]): a seat counted seven plain rounds, then drafted once and read on
+    /// one rejected trial beside an unmeasured pool, is not let go on the rounds from before its draft once it passes
+    /// the floor; and no rule lets a seat under the floor go ([`super::SpeculationTally::under_trial_floor`]).
+    ///
+    /// **Mutations.** Read the floor before the draft (the order before): the seat is let go one round after it passes
+    /// the floor. Skip the floor in `let_go_alone`: the lone let-go takes a seat of one trial.
+    #[test]
+    fn a_seat_given_a_draft_starts_its_let_go_count_again_under_the_floor() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        let seat = RequestSlotId::new(3);
+        if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
+            drafting.insert(seat);
+        }
+        tally.note_position(seat, super::GATE_OPENING_TOKENS);
+        for _ in 1..super::SEAT_LET_GO_ROUNDS {
+            assert!(tally.note_budgets(&[seat], &[0]).is_empty());
+        }
+        tally.note_acceptance(seat, super::GATE_OPENING_TOKENS, 0, 1.0);
+        assert!(tally.under_trial_floor(seat));
+        assert!(tally.note_budgets(&[seat], &[2]).is_empty());
+        assert!(!tally.let_go_alone(seat), "a lone let-go under the floor");
+        tally.note_acceptance(seat, super::GATE_OPENING_TOKENS + 1, 3, 1.0);
+        assert!(!tally.under_trial_floor(seat));
+        for _ in 1..super::SEAT_LET_GO_ROUNDS {
+            assert!(
+                tally.note_budgets(&[seat], &[0]).is_empty(),
+                "let go on rounds from before its draft"
+            );
+        }
+        assert_eq!(tally.note_budgets(&[seat], &[0]), vec![seat]);
     }
 
     /// **No round with prompts waiting counts towards letting a seat go at or below the break-even row's first point**
