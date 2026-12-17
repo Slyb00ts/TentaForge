@@ -494,12 +494,32 @@ impl ScheduleEngine {
     /// (`draft_contexts::note_let_go`), so no pass feeds the hybrid drafter or the shared one its rows and none chains
     /// behind a tail that feeds them, and the shared drafter lets its context go now (`Gemma4Drafter::let_go_for_good`);
     /// the hybrid drafter forgets it at the next pass that carries it, as it forgets a seat past its idle passes.
+    ///
+    /// The seat is marked let go ([`Self::drafting_let_go`]) until it is cut to nothing, so no draft of it is made,
+    /// asked or made ahead beside another seat's while the hybrid drafter still holds its context, and a draft made
+    /// ahead for it is dropped (the review of 736e5e318).
     pub(crate) fn let_go_drafting(&mut self, seat: usize) {
         let seats = self.seats();
+        if self.drafting_let_go.len() != seats {
+            self.drafting_let_go.resize(seats, false);
+        }
+        if let Some(gone) = self.drafting_let_go.get_mut(seat) {
+            *gone = true;
+        }
+        if let Some(slot) = self.prefetched.get_mut(seat) {
+            *slot = None;
+        }
         tenta_pool_runtime::draft_contexts::note_let_go(&mut self.asked, seats, seat);
         if let Some(drafter) = self.shared_drafter.as_deref_mut() {
             drafter.let_go_for_good(seat);
         }
+    }
+
+    /// **Whether the host's gate let `seat`'s request go** ([`Self::let_go_drafting`]): it drafts nothing until it is cut
+    /// to nothing.
+    #[must_use]
+    pub(crate) fn drafting_let_go(&self, seat: usize) -> bool {
+        self.drafting_let_go.get(seat).copied().unwrap_or(false)
     }
 
     pub(crate) fn shared_drafter_release(&mut self, seat: usize) {

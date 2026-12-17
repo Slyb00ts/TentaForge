@@ -1634,7 +1634,11 @@ impl Gemma4Drafter {
     /// **The host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`, the shared
     /// `DraftContexts::let_go_for_good`): its parked lane and its context go now, so no capture appends its rows and no
     /// chained step of it is held back for a draft; a seat a copy in flight pins goes at the next pass that carries it.
+    /// The append in flight is settled first.
     pub(crate) fn let_go_for_good(&mut self, seat: usize) {
+        // the append left in flight lands first, as an attach settles it: the release never drops the bookkeeping of
+        // rows still being written (the review of 736e5e318)
+        self.settle();
         self.parked.release(seat);
         if self.contexts.let_go_for_good(seat) {
             self.context_moved();

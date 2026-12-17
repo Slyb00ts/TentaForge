@@ -11010,7 +11010,10 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
     /// worker's broken bound and loses the bridge.
     fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> PluginResult<()> {
         let function = GroupFunction::LetGoDrafting;
-        self.admit_seat(seat, function)?;
+        // the worker admits the seat's owner, as `verify_call_rows`'s: a context naming no workspace crosses and is
+        // refused there, so the word is held to its declaration over the bridge too (the review of 736e5e318)
+        self.admit_local(function)?;
+        seat.admit(function)?;
         let mut encoder = Encoder::with_opcode(Opcode::LetGoDrafting);
         seat.encode(&mut encoder);
         let _: Unit = self.call(Opcode::LetGoDrafting, encoder)?;

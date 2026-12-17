@@ -24003,6 +24003,73 @@ fn speculative_verification_holds_on_the_fixture_in_both_hosting_modes() {
     }
 }
 
+/// **A seat let go crosses to the backend and keeps its refusal, in both hosting modes** (ABI 86, the review of
+/// 736e5e318): on a sealed fixture model's seat `let_go_drafting` answers `OK` in process and through the worker (the
+/// bridge carries opcode 139 rather than refusing the seat locally); refused `INVALID` by the backend it answers that
+/// refusal and leaves the adapter serving; refused `DEVICE_LOST` it answers the same terminal refusal in both modes and
+/// fences the adapter. The modes' answers agree word for word.
+///
+/// **Mutation caught:** the bridge answering the word without crossing (the fixture's refusal never reached), or a
+/// terminal refusal rewritten on the way back.
+#[cfg(unix)]
+#[test]
+fn a_seat_let_go_crosses_and_keeps_its_refusal_in_both_modes() {
+    let _lock = fixture::behaviour_lock();
+    let drive = |adapter: &mut dyn WorkerTransport,
+                 refused: Option<Status>|
+     -> (String, Option<PluginRefusal>) {
+        let (model, workspace, context, _) = seal_a_fixture_model(adapter);
+        let (seat, _) = seat_and_prefix(model, workspace, &context, 1, 0, 0);
+        let answer = adapter.let_go_drafting(&seat);
+        match refused {
+            None => assert_eq!(answer, Ok(()), "a seat let go"),
+            Some(status) => assert!(
+                matches!(&answer, Err(refusal) if refusal.status() == status),
+                "refused {status:?}: {answer:?}"
+            ),
+        }
+        (
+            format!(
+                "{:?} fenced={}",
+                answer.as_ref().map_err(PluginRefusal::code),
+                adapter.terminally_fenced()
+            ),
+            answer.err(),
+        )
+    };
+    for refused in [None, Some(Status::INVALID), Some(Status::DEVICE_LOST)] {
+        let behaviour = Behaviour {
+            refuse_function: refused.map(|_| GroupFunction::LetGoDrafting),
+            refuse_status: refused,
+            ..Behaviour::conforming()
+        };
+        fixture::configure(behaviour);
+        let mut adapter =
+            InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted");
+        let (here, lost) = drive(&mut adapter, refused);
+        fixture::configure(behaviour);
+        let (core_stream, worker_thread) = spawn_worker(1, || {
+            InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted")
+        });
+        let mut client = BridgeClient::new(core_stream, 1);
+        let (there, _) = drive(&mut client, refused);
+        let terminal = refused == Some(Status::DEVICE_LOST);
+        if terminal {
+            drop(client);
+            worker_thread.finish(
+                ExpectedExit::Quarantined(lost.expect("a lost seat word refused")),
+                "worker answered a lost seat word",
+            );
+        } else {
+            client.shutdown().expect("worker shutdown");
+            worker_thread.finish(ExpectedExit::CleanShutdown, "worker served the let-go word");
+        }
+        fixture::configure(Behaviour::conforming());
+        assert_eq!(here, there, "the modes differ for {refused:?}");
+        assert_eq!(here.ends_with("fenced=true"), terminal, "{here}");
+    }
+}
+
 /// **A verify whose rows are not its single steps' is not held, in both hosting modes.** Every row
 /// admits on its own; only holding them against single steps sees the shift.
 #[cfg(unix)]

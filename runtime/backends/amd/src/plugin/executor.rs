@@ -5072,6 +5072,9 @@ impl AmdBackend {
     /// **ABI 86's `let_go_drafting`**: the seat admitted as every group 22 word's, then its model's drafters let it go
     /// (the resident model's `let_go_drafting`).
     pub fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> AmdPluginResult<()> {
+        // a context of another incarnation of the device names no seat of this one: refused before the model is touched
+        // (the review of 736e5e318)
+        self.fence(seat.device_incarnation)?;
         let model_raw = self.admit_seat(seat, GroupFunction::LetGoDrafting)?;
         self.resident_model(model_raw)?.let_go_drafting(seat.slot)
     }

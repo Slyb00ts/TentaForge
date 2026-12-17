@@ -365,7 +365,8 @@ pub fn note_asked(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
 }
 
 /// **Notes in `notes` that the host's gate let `seat`'s request go** (ABI 86's `let_go_drafting`, 2026-12-17): its idle
-/// passes stand at [`DRAFTER_IDLE_PASSES`] and its ask is cleared, so no pass feeds it from this call on and the next pass
+/// passes stand at [`DRAFTER_IDLE_PASSES`] and its ask and drafting flag are cleared (no other seat's draft takes it in),
+/// so no pass feeds it from this call on and the next pass
 /// that carries it lets its context go, as the idle rule did only after its count; a run from position zero (the seat's
 /// next request) starts it again. The notes are cut for `seats` seats first, as [`note_asked`] cuts them.
 pub fn note_let_go(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
@@ -373,8 +374,7 @@ pub fn note_let_go(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
         *notes = vec![(false, false, 0); seats];
     }
     if let Some(note) = notes.get_mut(seat) {
-        note.0 = false;
-        note.2 = note.2.max(DRAFTER_IDLE_PASSES);
+        *note = (false, false, note.2.max(DRAFTER_IDLE_PASSES));
     }
 }
 

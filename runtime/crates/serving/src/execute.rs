@@ -15039,6 +15039,10 @@ pub(crate) struct SpeculationTally {
     /// draft nothing more for the rest of their requests, no probe asks their drafter, and the drafter stops being fed
     /// their rows (the backend's idle rule, `tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`).
     seats_let_go: RefCell<std::collections::HashSet<RequestSlotId>>,
+    /// **Seats the gate let go whose executor could not be told yet** (its borrow was taken elsewhere, the review of
+    /// 736e5e318): told, `stop_drafting` and `let_go_drafting`, at the next gate round that can borrow it, and dropped
+    /// with the seat's request.
+    let_go_owed: RefCell<Vec<RequestSlotId>>,
     /// Seats let go since the start.
     gate_let_go: std::cell::Cell<u64>,
     /// Loads probed again ([`SpeculationCounts::gate_reprobes`]).
@@ -15201,6 +15205,9 @@ impl LiveSeat {
         if let Ok(mut seats) = tally.seats_let_go.try_borrow_mut() {
             seats.remove(&slot);
         }
+        if let Ok(mut owed) = tally.let_go_owed.try_borrow_mut() {
+            owed.retain(|owing| *owing != slot);
+        }
         if let Ok(mut seats) = tally.seats_undrafted.try_borrow_mut() {
             seats.remove(&slot);
         }
@@ -15245,6 +15252,9 @@ impl Drop for LiveSeat {
         }
         if let Ok(mut seats) = self.0.seats_let_go.try_borrow_mut() {
             seats.remove(&self.1);
+        }
+        if let Ok(mut owed) = self.0.let_go_owed.try_borrow_mut() {
+            owed.retain(|owing| *owing != self.1);
         }
         if let Ok(mut seats) = self.0.seats_undrafted.try_borrow_mut() {
             seats.remove(&self.1);
@@ -32975,18 +32985,33 @@ impl ExecutorFlowRuntime {
                     )
                 }
             });
-            if !let_go.is_empty() {
-                if gate_trace() {
-                    eprintln!(
-                        "tenta gate let_go seats={} live={live} slots={:?}",
-                        seats.len(),
-                        let_go
-                    );
-                }
-                if let Ok(mut executor) = self.executor.try_borrow_mut() {
-                    for slot in let_go {
-                        executor.stop_drafting(slot);
-                        executor.let_go_drafting(slot);
+            if !let_go.is_empty() && gate_trace() {
+                eprintln!(
+                    "tenta gate let_go seats={} live={live} slots={:?}",
+                    seats.len(),
+                    let_go
+                );
+            }
+            // the seats let go before whose executor was borrowed elsewhere are told first; a borrow taken elsewhere now
+            // keeps every seat owed for a later round, never lost
+            let mut told = tally
+                .let_go_owed
+                .try_borrow_mut()
+                .map(|mut owed| std::mem::take(&mut *owed))
+                .unwrap_or_default();
+            told.extend(let_go);
+            if !told.is_empty() {
+                match self.executor.try_borrow_mut() {
+                    Ok(mut executor) => {
+                        for slot in told {
+                            executor.stop_drafting(slot);
+                            executor.let_go_drafting(slot);
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(mut owed) = tally.let_go_owed.try_borrow_mut() {
+                            owed.extend(told);
+                        }
                     }
                 }
             }

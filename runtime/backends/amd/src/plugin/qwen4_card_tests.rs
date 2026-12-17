@@ -2290,6 +2290,99 @@ fn qwen4_shared_drafter_drafts_its_seats_own_continuation_on_a_pair() {
     shared_drafter_bits(true);
 }
 
+/// **A seat the host's gate let go drafts nothing, and a word of another incarnation lets nothing go** (ABI 86, the
+/// review of 736e5e318's two Highs). Two seats prefilled together and each drafted after its greedy token; then:
+///
+/// - `let_go_drafting` called on the table's own entry (no adapter in between) with seat 0's context at a wrong
+///   non-zero incarnation is refused, and seat 0 drafts the same proposals again: its context is intact;
+/// - through the adapter, seat 0 let go: its draft at the same position writes nothing, before any pass forgot its
+///   context, and seat 1 drafts what it drafted before; after a step of both, seat 0 still drafts nothing and seat 1's
+///   draft is its own;
+/// - seat 0 prefilled again from position zero (its next request) drafts as before.
+///
+/// **Mutation caught:** the entry admitting a stale incarnation (seat 0's draft then writes nothing after the refused
+/// word), a let-go that waits for the next pass (seat 0's first draft after it is not empty), or a mark kept past the
+/// seat's next request (its last draft empty).
+#[test]
+#[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
+fn qwen4_a_seat_let_go_drafts_nothing_and_a_stale_word_lets_nothing_go() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let dir = std::path::PathBuf::from(tenta_test_models::path(
+        "drafter-cache/radixark-qwen4-35b-a3b-dflash2",
+    ));
+    if !dir.join("model.safetensors").exists() {
+        eprintln!("SKIPPED: {} is absent", dir.display());
+        return;
+    }
+    let Some(mut loaded) = load_drafted(4_096, &DRAFT_QUESTIONS, false) else {
+        return;
+    };
+    let target = loaded.host.seat(&loaded.text, 0);
+    let (drafter, _) =
+        executor::load_shared_dflash_for_a_test(&target, &dir, SEATS, 4_096).expect("the drafter");
+    executor::backend()
+        .attach_drafter(&target, &drafter)
+        .expect("the drafter attached");
+    let prompts = loaded.prompts.clone();
+    let rows = loaded.prompts_packed(&[0, 1]);
+    let anchors: Vec<u32> = rows.iter().map(|row| argmax(row)).collect();
+    let first: Vec<Vec<u32>> = (0..2)
+        .map(|slot| loaded.draft(slot, anchors[slot]))
+        .collect();
+    assert!(first.iter().all(|draft| !draft.is_empty()), "{first:?}");
+
+    // the table's own entry: a context of another incarnation is refused and lets nothing go
+    let seat = loaded.host.seat(&loaded.text, 0);
+    let stale = tenta_device::plugin::repr::SeatContextRepr {
+        device_incarnation: seat.device_incarnation.wrapping_add(1).max(1),
+        ..seat
+    };
+    let let_go = crate::plugin::tables::speculative_verify_table()
+        .let_go_drafting
+        .expect("the word is offered");
+    assert_ne!(let_go(&stale), tenta_device::plugin::status::Status::OK);
+    assert_eq!(
+        loaded.draft(0, anchors[0]),
+        first[0],
+        "a stale word let seat 0 go"
+    );
+
+    // seat 0 let go: it drafts nothing at once, and seat 1 drafts its own
+    loaded
+        .host
+        .adapter
+        .let_go_drafting(&seat)
+        .expect("seat 0 let go");
+    assert!(
+        loaded.draft(0, anchors[0]).is_empty(),
+        "seat 0 drafted after its let-go"
+    );
+    assert_eq!(loaded.draft(1, anchors[1]), first[1]);
+    let rows = loaded.steps(&[
+        (0, anchors[0], prompts[0].len() as u64),
+        (1, anchors[1], prompts[1].len() as u64),
+    ]);
+    let next: Vec<u32> = rows.iter().map(|row| argmax(row)).collect();
+    assert!(
+        loaded.draft(0, next[0]).is_empty(),
+        "seat 0 drafted after a step"
+    );
+    assert!(
+        !loaded.draft(1, next[1]).is_empty(),
+        "seat 1 lost its drafts"
+    );
+
+    // its next request drafts again
+    let again = loaded.prompts_packed(&[0]).remove(0);
+    assert_eq!(argmax(&again), anchors[0]);
+    assert_eq!(
+        loaded.draft(0, anchors[0]),
+        first[0],
+        "seat 0's next request drafts as before"
+    );
+}
+
 #[allow(clippy::too_many_lines)]
 fn shared_drafter_bits(pair: bool) {
     let _lock = executor::plugin_lock();

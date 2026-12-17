@@ -10392,6 +10392,10 @@ pub struct ScheduleEngine {
     /// **Drafts made ahead for seats that had not asked yet**, keyed by the position and anchor
     /// they were made for; dropped whenever the seat's context moves.
     prefetched: Vec<Option<(usize, u32, Vec<u32>)>>,
+    /// **Seats the host's gate let go** (ABI 86's `let_go_drafting`): no draft of theirs is made, asked or made ahead
+    /// until the seat is cut to nothing (its next request), whatever the drafters still hold of them before their next
+    /// pass forgets it (the review of 736e5e318).
+    drafting_let_go: Vec<bool>,
     /// **The draw each seat drafts under** (ABI 46 `draft_sampled`), its `position` the offset
     /// from a device position to the generator counter of the proposal judged there; `None` drafts
     /// greedily. Set by every drafting word for its seat.
@@ -12518,6 +12522,7 @@ impl ScheduleEngine {
             shipped: Vec::new(),
             selected: Vec::new(),
             prefetched: Vec::new(),
+            drafting_let_go: Vec::new(),
             draws: Vec::new(),
             drawn: Vec::new(),
             ahead_off: false,
@@ -13042,9 +13047,13 @@ impl ScheduleEngine {
     /// pending.
     #[must_use]
     pub fn can_draft(&self, seat: usize, position: usize) -> bool {
-        self.drafter.as_deref().is_some_and(|drafter| {
-            drafter.held(seat) == Some(position) && drafter.has_ring(seat) && drafter.fits(position)
-        }) && self.pending.get(seat).is_some_and(Option::is_none)
+        !self.drafting_let_go(seat)
+            && self.drafter.as_deref().is_some_and(|drafter| {
+                drafter.held(seat) == Some(position)
+                    && drafter.has_ring(seat)
+                    && drafter.fits(position)
+            })
+            && self.pending.get(seat).is_some_and(Option::is_none)
             && self.state_positions.get(seat) == Some(&position)
     }
 
@@ -14328,10 +14337,11 @@ impl ScheduleEngine {
         self.settle_ahead();
         for request in requests {
             let draftable = if ahead {
-                self.drafter.as_deref().is_some_and(|drafter| {
-                    drafter.held(request.seat) == Some(request.position)
-                        && drafter.has_ring(request.seat)
-                })
+                !self.drafting_let_go(request.seat)
+                    && self.drafter.as_deref().is_some_and(|drafter| {
+                        drafter.held(request.seat) == Some(request.position)
+                            && drafter.has_ring(request.seat)
+                    })
             } else {
                 self.can_draft(request.seat, request.position)
             };
@@ -14790,6 +14800,12 @@ impl ScheduleEngine {
             && let Some(asked) = self.asked.get_mut(region)
         {
             *asked = (false, false, 0);
+        }
+        // (a seat cut to nothing starts its next request: the gate's let-go was its last request's)
+        if positions == 0
+            && let Some(gone) = self.drafting_let_go.get_mut(region)
+        {
+            *gone = false;
         }
         if names_store {
             self.report_kv_store(kv_budget::KvStoreAt::Release, region);

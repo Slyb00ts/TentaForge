@@ -28,13 +28,17 @@ fn floats(values: &[f32]) -> Vec<u8> {
 /// NaN alone; negative infinity but at listed words; NaN but at listed words. The list names words below, inside and
 /// past the window. Every row is the host's mask bit for bit (a listed word that is not a NaN negative infinity, a NaN
 /// kept, as on the Apple GPU and the CPU, so a sampled pick refuses a row holding one on every road), and each row's
-/// greedy pick is the host's `of_row`: the first row a word the list leaves alone, the rows of nothing but NaN no token.
+/// greedy pick is the host's `of_row`: the first row a word the list leaves alone, the row of nothing but NaN no token,
+/// and the row of NaN but at listed words, now negative infinity there, the first such word (window word 0) beside no
+/// candidate and a value of negative infinity, as the definition answers `[NaN, -inf, -inf]`. The host reads a pick with
+/// no candidate as no token (`TokenSelection::of`, the verify walk, a chained round's `ChainPick::token`), so a listed
+/// word is never served.
 ///
-/// **Mutation.** Drop the kernel's NaN test (store unconditionally): the second row loses its NaN and the NaN rows answer
-/// a listed word at negative infinity in place of no token.
+/// **Mutation.** Drop the kernel's NaN test (store unconditionally): the second row loses its NaN and the row of nothing
+/// but NaN answers a listed word at negative infinity in place of no token.
 #[test]
 #[ignore = "opens card 0"]
-fn a_listed_nan_stays_and_its_row_names_no_token() {
+fn a_listed_nan_stays_and_a_masked_row_has_no_candidate() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = Target::of_capability(card.info().compute_capability).expect("a target");
     let kernel = dk::dflash_mask_words_f32(target).expect("the kernel is emitted");
@@ -117,11 +121,15 @@ fn a_listed_nan_stays_and_its_row_names_no_token() {
     let first = GreedyPickRepr::of_row(&masked[0]).token;
     assert!(!list.contains(&(first + FROM)), "a listed word picked");
     assert!(masked[1][0].is_nan(), "the listed NaN stays");
-    for row in [2, 4] {
-        assert_eq!(
-            GreedyPickRepr::of_row(&masked[row]).token,
-            GreedyPickRepr::NONE_TOKEN,
-            "row {row}"
-        );
-    }
+    assert_eq!(
+        GreedyPickRepr::of_row(&masked[2]).token,
+        GreedyPickRepr::NONE_TOKEN,
+        "the row of nothing but NaN names no token"
+    );
+    let listed_only = GreedyPickRepr::of_row(&masked[4]);
+    assert_eq!(
+        (listed_only.token, listed_only.candidates, listed_only.value),
+        (0, 0, f32::NEG_INFINITY.to_bits()),
+        "the row of NaN but at listed words: the first masked word, no candidate"
+    );
 }

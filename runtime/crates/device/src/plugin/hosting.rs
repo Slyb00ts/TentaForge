@@ -8749,8 +8749,14 @@ impl TrustedModelTransport for InProcessAdapter {
     fn let_go_drafting(&mut self, seat: &SeatContextRepr) -> PluginResult<()> {
         let function = GroupFunction::LetGoDrafting;
         // a seat word without the live-ticket rule: the word changes no row of a step in flight, whose seat the
-        // backend lets go at its next pass boundary (ABI 86)
-        self.require_cleanup(function)?;
+        // backend lets go at its next pass boundary (ABI 86); admitted while draining, but a fenced adapter has no seat
+        // to let go and answers as the bridge's lost worker does
+        self.require(function)?;
+        if self.post_callback_fenced {
+            return Err(PluginRefusal::WorkerLost {
+                incarnation: self.generation,
+            });
+        }
         seat.admit(function)?;
         self.admit_seat_owner(
             seat.model,

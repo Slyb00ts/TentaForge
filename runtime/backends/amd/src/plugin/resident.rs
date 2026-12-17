@@ -7270,6 +7270,10 @@ impl LoadedModel {
         crate::kernels::round_clock::mark("draft.enter", 0);
         // a greedy draft: the seat drafts under no draw from now on (ABI 46)
         let seat = self.seat_of(slot)?.index();
+        // a seat the host's gate let go drafts nothing until its next request (ABI 86)
+        if self.drafting_let_go(seat) {
+            return Ok(0);
+        }
         for stage in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             if let ResidentEngine::Mixed(engine) = stage {
                 engine.set_draw(seat, None);
@@ -7302,6 +7306,14 @@ impl LoadedModel {
         Ok(())
     }
 
+    /// **Whether the host's gate let `seat`'s request go** on a card whose engine keeps the mark (the mixed engine's,
+    /// `ScheduleEngine::drafting_let_go`): its drafts write nothing. Gemma 4's drafter holds no context of such a seat.
+    fn drafting_let_go(&self, seat: usize) -> bool {
+        std::iter::once(&self.engine).chain(self.stages.iter()).any(
+            |stage| matches!(stage, ResidentEngine::Mixed(engine) if engine.drafting_let_go(seat)),
+        )
+    }
+
     /// **Stops (or resumes) the drafts run ahead of verify passes on every card** (ABI 46): a pass
     /// whose tokens the host chooses from its rows leaves selection words that are not its commits.
     pub(crate) fn set_ahead_off(&mut self, off: bool) {
@@ -7326,6 +7338,9 @@ impl LoadedModel {
     ) -> AmdPluginResult<usize> {
         crate::kernels::round_clock::mark("draft.enter", 0);
         let seat = self.seat_of(slot)?.index();
+        if self.drafting_let_go(seat) {
+            return Ok(0);
+        }
         // **Gemma 4's drafter proposes its greedy tokens**, each answered as the point mass on it: the host's
         // rejection sampling then accepts a proposal with the target's probability of it
         if let ResidentEngine::Dense(engine) = self.last_stage()
