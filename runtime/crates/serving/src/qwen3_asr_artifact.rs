@@ -79,6 +79,8 @@ pub struct Qwen3AsrArtifact {
     pub metadata: ResidentMetadata,
     pub metadata_bytes: Vec<u8>,
     pub manifest: ExecutionManifest,
+    /// The tokens the file's picks never answer (ABI 85), its own `tokenizer.ggml.suppress_tokens`.
+    pub suppressed: Vec<u32>,
 }
 
 /// The registered `qwen3-asr` profile.
@@ -260,11 +262,14 @@ pub fn qwen3_asr_artifact<F: Read + Seek>(
         },
     )
     .map_err(|error| refusal(error.to_string()))?;
+    let suppressed =
+        crate::whisper_artifact::document_suppressed(document, metadata.shape.vocabulary)?;
     Ok(Qwen3AsrArtifact {
         admitted,
         metadata,
         metadata_bytes,
         manifest,
+        suppressed,
     })
 }
 
@@ -304,6 +309,7 @@ impl Qwen3AsrArtifact {
             &self.admitted,
             &self.metadata,
             qwen3_asr_profile()?,
+            &self.suppressed,
         )
     }
 

@@ -277,6 +277,8 @@ pub struct Gemma4Resident {
     pub admitted: AdmittedSourceDescriptor,
     pub metadata: ResidentMetadata,
     pub metadata_bytes: Vec<u8>,
+    /// The tokens the file's picks never answer (ABI 85), its own `tokenizer.ggml.suppress_tokens`.
+    pub suppressed: Vec<u32>,
 }
 
 /// **The resident metadata of a read Gemma 4 text document** under `binding` (the `decode-v1` schema;
@@ -311,10 +313,13 @@ pub fn gemma4_resident(
             expected_binding_schema: binding,
         })
         .map_err(|error| refusal(error.to_string()))?;
+    let suppressed =
+        crate::whisper_artifact::document_suppressed(document, metadata.shape.vocabulary)?;
     Ok(Gemma4Resident {
         admitted,
         metadata,
         metadata_bytes,
+        suppressed,
     })
 }
 
@@ -331,6 +336,7 @@ impl Gemma4Resident {
             &self.admitted,
             &self.metadata,
             gemma4_profile()?,
+            &self.suppressed,
         )
     }
 }

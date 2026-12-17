@@ -440,7 +440,14 @@ impl WhisperArtifact {
     ///
     /// A refusal when a hash or the profile reference cannot be represented.
     pub fn load_snapshot(&self) -> ServingResult<tenta_device::plugin::repr::ModelSnapshotRepr> {
-        resident_load_snapshot(SUBJECT, &self.admitted, &self.metadata, whisper_profile()?)
+        // a Whisper file names no suppressed words: its picks are the speech decoder's own
+        resident_load_snapshot(
+            SUBJECT,
+            &self.admitted,
+            &self.metadata,
+            whisper_profile()?,
+            &[],
+        )
     }
 }
 
@@ -545,6 +552,49 @@ pub(crate) fn resident_chunks(
     Ok(())
 }
 
+/// **The block a load's shape carries of the tokens its picks never answer** (ABI 85, ADR-0013 amendment of 2026-12-17):
+/// `ids` as recognition read them, refused by name past the block's sixteen. Every snapshot a load begins with is built
+/// through it, so no consumer of a snapshot loads without the file's list.
+///
+/// # Errors
+///
+/// A list longer than the block holds.
+pub fn suppressed_block(
+    ids: &[u32],
+) -> ServingResult<tenta_device::plugin::repr::SuppressedTokensRepr> {
+    tenta_device::plugin::repr::SuppressedTokensRepr::of(ids).ok_or_else(|| {
+        ServingRefusal::ModelAdmissionRefused {
+            subject: "suppressed tokens",
+            reason: format!(
+                "the file's tokenizer.ggml.suppress_tokens names {} tokens; a load carries at most {}",
+                ids.len(),
+                tenta_device::plugin::repr::SuppressedTokensRepr::MOST
+            ),
+        }
+    })
+}
+
+/// **The tokens a GGUF document's picks never answer**: its own `tokenizer.ggml.suppress_tokens` as recognition reads
+/// it (`tenta_model_formats::suppressed_tokens`, below `vocabulary`), refused by name where the key is not a list of
+/// 32-bit integers or names more than a load carries.
+///
+/// # Errors
+///
+/// A key of another type, or a list past [`suppressed_block`]'s.
+pub(crate) fn document_suppressed(
+    document: &tenta_model_formats::GgufDocument,
+    vocabulary: usize,
+) -> ServingResult<Vec<u32>> {
+    let ids = tenta_model_formats::suppressed_tokens(document, vocabulary).map_err(|error| {
+        ServingRefusal::ModelAdmissionRefused {
+            subject: "suppressed tokens",
+            reason: error.to_string(),
+        }
+    })?;
+    suppressed_block(&ids)?;
+    Ok(ids)
+}
+
 /// **The snapshot a load of a resident artifact begins with**: the admitted source, the
 /// registered `profile`, the shape the metadata carries, and the artifact's own snapshot hash. The
 /// three pins are the artifact's identity under their own domains. Shared by the Whisper and the
@@ -554,6 +604,7 @@ pub(crate) fn resident_load_snapshot(
     admitted: &AdmittedSourceDescriptor,
     metadata: &ResidentMetadata,
     profile: &ResidentProfile,
+    suppressed: &[u32],
 ) -> ServingResult<tenta_device::plugin::repr::ModelSnapshotRepr> {
     use tenta_device::plugin::repr::{
         ContentHashRepr, ModelShapeRepr, ModelSnapshotRepr, ProfileRefRepr,
@@ -591,7 +642,7 @@ pub(crate) fn resident_load_snapshot(
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
         kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
-        suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
+        suppressed: suppressed_block(suppressed)?,
     };
     Ok(ModelSnapshotRepr {
         struct_size: std::mem::size_of::<ModelSnapshotRepr>(),

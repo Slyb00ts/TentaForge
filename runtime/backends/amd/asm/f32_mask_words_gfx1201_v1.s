@@ -1,6 +1,6 @@
 // =============================================================================
 // File: f32_mask_words_gfx1201_v1.s
-// Description: Project-owned gfx1201 drafter head mask: one wave a row of f32 logits, each word of a list inside the row's vocabulary set to negative infinity, so the row's greedy pick never takes a word a draft never proposes.
+// Description: Project-owned gfx1201 drafter head mask: one wave a row of f32 logits, each word of a list inside the row's vocabulary set to negative infinity unless it holds a NaN, so the row's greedy pick never takes a word a draft never proposes.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj f32_mask_words_gfx1201_v1.s
 // =============================================================================
 
@@ -27,6 +27,11 @@
         s_and_saveexec_b32 s13, vcc_lo
         v_add_u32 v4, s10, v3
         v_lshlrev_b32 v4, 2, v4
+        // a NaN stays a NaN: the row's pick then names no token, as on every road
+        global_load_dword v6, v4, s[4:5]
+        s_wait_loadcnt 0x0
+        v_cmp_o_f32_e32 vcc_lo, v6, v6
+        s_and_b32 exec_lo, exec_lo, vcc_lo
         global_store_dword v4, v5, s[4:5]
         s_mov_b32 exec_lo, s13
         v_add_u32 v1, 32, v1

@@ -2144,17 +2144,6 @@ impl PreparedModelConstruction {
                     }
                 }
             }
-            // the tokens the model's picks never answer (ABI 85), the file's own list, on every family's snapshot
-            if let Some(repr) = self.snapshot_repr.as_mut() {
-                match suppressed_of(model) {
-                    Ok(block) => repr.shape.suppressed = block,
-                    Err(refusal) => {
-                        self.snapshot_repr_refusal = Some(refusal);
-                        self.refuse(SourceSlotCause::SnapshotRepresentation);
-                        return false;
-                    }
-                }
-            }
             let vocabulary = match model.vocabulary_size() {
                 Ok(vocabulary) => vocabulary,
                 Err(refusal) => {
@@ -9867,25 +9856,6 @@ impl Drop for Retirement {
 }
 
 /// The admitted snapshot as `begin_model_load` takes it.
-/// **The tokens `model`'s picks never answer, as the load's shape carries them** (ABI 85, ADR-0013 amendment of
-/// 2026-12-17): the file's `tokenizer.ggml.suppress_tokens` as recognition read it. A file naming more than the block
-/// holds is refused by name before any load begins.
-fn suppressed_of(
-    model: &tenta_serving::AdmittedModel,
-) -> io::Result<tenta_serving::plugin::SuppressedTokensRepr> {
-    let ids = &model.recognised().suppressed;
-    tenta_serving::plugin::SuppressedTokensRepr::of(ids).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "the file's tokenizer.ggml.suppress_tokens names {} tokens; a load carries at most {}",
-                ids.len(),
-                tenta_serving::plugin::SuppressedTokensRepr::MOST
-            ),
-        )
-    })
-}
-
 fn snapshot_repr(snapshot: &AdmittedModelSnapshot) -> io::Result<ModelSnapshotRepr> {
     let hash = |hash: &tenta_serving::ContentHash| {
         ContentHashRepr::of(hash).map_err(|refusal| refused("a snapshot hash", &refusal))
@@ -9930,7 +9900,7 @@ fn snapshot_repr(snapshot: &AdmittedModelSnapshot) -> io::Result<ModelSnapshotRe
             moe: tenta_serving::plugin::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: tenta_serving::plugin::StreamShapeRepr::of(shape.stream.as_ref()),
             kv_layout: tenta_serving::plugin::KvLayoutRepr::of(shape.kv_layout.as_ref()),
-            suppressed: tenta_serving::plugin::SuppressedTokensRepr::NONE,
+            suppressed: snapshot.suppressed(),
         },
         pinned_model_hash: hash(snapshot.model_pin())?,
         pinned_processors_hash: hash(snapshot.processors_pin())?,

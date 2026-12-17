@@ -1086,14 +1086,17 @@ pub fn suppressed_tokens(
     document: &dyn GgufMetadata,
     vocabulary: usize,
 ) -> Result<Vec<u32>, RecognitionError> {
+    // the key's presence is its entry's, so a scalar under the key is refused rather than read as absent
+    if document.metadata(SUPPRESS_TOKENS_KEY).is_none() {
+        return Ok(Vec::new());
+    }
     let mut ids: Vec<u32> = match document.array(SUPPRESS_TOKENS_KEY) {
-        None => return Ok(Vec::new()),
         Some(MetadataArray::Int32(ids)) => ids
             .iter()
             .filter_map(|id| u32::try_from(*id).ok())
             .collect(),
         Some(MetadataArray::Uint32(ids)) => ids.clone(),
-        Some(_) => {
+        _ => {
             return Err(key_error(
                 SUPPRESS_TOKENS_KEY,
                 "is not an array of 32-bit integers",

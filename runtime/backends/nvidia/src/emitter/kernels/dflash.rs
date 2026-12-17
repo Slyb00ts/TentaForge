@@ -941,7 +941,8 @@ pub fn copy_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// Builds `dflash_mask_words_f32`: **the words a draft never proposes written out of a head window's logits**
 /// (ADR-0016 amendment of 2026-12-16): row `r` of `rows` (the grid's `x`), `[rows][window]` `f32` logits holding words
 /// `from .. from + window`, each of the `count` words of `words` inside the window set to negative infinity, so the
-/// window's greedy pick never takes it. Launch: block `(32, 1, 1)`, grid `(rows, 1, 1)`.
+/// window's greedy pick never takes it; a word that holds a `NaN` keeps it, so the row names no token as on every road
+/// (the review of b2ccfeac1, its High 2). Launch: block `(32, 1, 1)`, grid `(rows, 1, 1)`.
 ///
 /// # Errors
 /// Only a builder error.
@@ -967,8 +968,12 @@ pub fn dflash_mask_words_f32(target: Target) -> Result<PtxKernel, EmitError> {
         k.reg(RegClass::B32),
     );
     let (a, b) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
-    let (past, outside) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
-    let minus = k.reg(RegClass::F32);
+    let (past, outside, nan) = (
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+    );
+    let (minus, held) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
     k.line(format!("mov.u32 {i}, %tid.x;"));
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
     k.line(format!("mov.b32 {minus}, 0fFF800000;"));
@@ -983,7 +988,9 @@ pub fn dflash_mask_words_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{outside} bra NEXT;"));
     k.line(format!("mad.lo.u32 {at}, {row}, {window}, {at};"));
     k.line(format!("mad.wide.u32 {b}, {at}, 4, {logits};"));
-    k.line(format!("st.global.f32 [{b}], {minus};"));
+    k.line(format!("ld.global.f32 {held}, [{b}];"));
+    k.line(format!("setp.nan.f32 {nan}, {held}, {held};"));
+    k.line(format!("@!{nan} st.global.f32 [{b}], {minus};"));
     k.label("NEXT")?;
     k.line(format!("add.u32 {i}, {i}, 32;"));
     k.line("bra WORDS;");

@@ -263,6 +263,7 @@ fn small_image() -> SmallImage {
         admitted,
         metadata,
         metadata_bytes,
+        suppressed: Vec::new(),
     };
     let snapshot = resident.load_snapshot().expect("the snapshot");
     SmallImage {

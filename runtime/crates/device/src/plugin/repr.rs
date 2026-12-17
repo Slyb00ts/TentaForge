@@ -533,6 +533,19 @@ impl SuppressedTokensRepr {
         self.ids.get(..self.count as usize).unwrap_or(&[])
     }
 
+    /// **The one definition of the mask** (the review of b2ccfeac1, its High 2): each named element of `row` that is not
+    /// a NaN set to negative infinity, a NaN kept (so a sampled pick refuses the row and a row of nothing but NaN names no
+    /// token, as without the mask), an id past the row ignored. Every device's mask answers these bits.
+    pub fn mask_row(ids: &[u32], row: &mut [f32]) {
+        for id in ids {
+            if let Some(value) = usize::try_from(*id).ok().and_then(|at| row.get_mut(at))
+                && !value.is_nan()
+            {
+                *value = f32::NEG_INFINITY;
+            }
+        }
+    }
+
     /// Whether the block is well formed for a vocabulary of `vocabulary` rows.
     #[must_use]
     pub fn admit(&self, vocabulary: u64) -> bool {

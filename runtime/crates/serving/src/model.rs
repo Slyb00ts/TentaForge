@@ -279,20 +279,16 @@ impl AdmittedModel {
     }
 
     /// **Where the file's end tokens disagree with its family's** (ADR-0070, decision 1.5 and its amendment of
-    /// 2026-12-17), named (admission refuses it): the file's end-of-sequence token inside its vocabulary, each of
+    /// 2026-12-17), named (admission refuses it): the file's end-of-sequence token a marker of its vocabulary, each of
     /// `ModelFamily::turn_stop_spellings` found in the file's vocabulary, and an end-of-turn or end-of-message id the
     /// file declares (`tokenizer.ggml.eot_token_id`, `tokenizer.ggml.eom_token_id`) against the end tokens where the
     /// family names any. `None` where they agree, or the family expects nothing.
     fn end_tokens_disagreement(&self) -> Option<String> {
         use tenta_model_formats::MetadataValue;
-        let spelling = |id: u32| {
-            self.tokenizer().ok().and_then(|tokenizer| {
-                tokenizer
-                    .vocabulary()
-                    .token_spelling(id)
-                    .ok()
-                    .map(<[u8]>::to_vec)
-            })
+        let kind = |id: u32| {
+            self.tokenizer()
+                .ok()
+                .and_then(|tokenizer| tokenizer.vocabulary().kind(id).ok())
         };
         let find = |spelled: &str| self.token_for(spelled);
         let declared = |key: &str| match self.source().metadata(key) {
@@ -303,7 +299,7 @@ impl AdmittedModel {
         end_tokens_disagreement(
             family.turn_stop_spellings(),
             self.eos_token,
-            &spelling,
+            &kind,
             &find,
             &declared,
         )
@@ -1004,6 +1000,7 @@ impl AdmittedModel {
         let source = self.source_artifact_hash()?;
         let source_length = self.source_artifact_length();
         let hash = hash_snapshot(&source, source_length, &profile, &shape, &shape_hash, &pins)?;
+        let suppressed = crate::whisper_artifact::suppressed_block(&self.recognised().suppressed)?;
         Ok(AdmittedModelSnapshot {
             source,
             source_length,
@@ -1014,6 +1011,7 @@ impl AdmittedModel {
             processors_pin: pins.processors().clone(),
             configuration_pin: pins.configuration().clone(),
             hash,
+            suppressed,
         })
     }
 
@@ -1103,9 +1101,18 @@ pub struct AdmittedModelSnapshot {
     processors_pin: ContentHash,
     configuration_pin: ContentHash,
     hash: ContentHash,
+    /// The tokens the file's picks never answer (ABI 85), as the load's shape carries them.
+    suppressed: tenta_device::plugin::repr::SuppressedTokensRepr,
 }
 
 impl AdmittedModelSnapshot {
+    /// **The tokens the model's picks never answer** (ABI 85, ADR-0013 amendment of 2026-12-17): the file's own
+    /// `tokenizer.ggml.suppress_tokens`, the block the load's shape carries.
+    #[must_use]
+    pub const fn suppressed(&self) -> tenta_device::plugin::repr::SuppressedTokensRepr {
+        self.suppressed
+    }
+
     #[must_use]
     pub const fn hash(&self) -> &ContentHash {
         &self.hash
@@ -2111,21 +2118,34 @@ fn version_of(domain: &str, content: [u8; 32]) -> ServingResult<ContentHash> {
 }
 
 /// **The end tokens' agreement, from what the profile expects and what the file says** (a function of its
-/// inputs, so a disagreement is testable without a file): the file's end-of-sequence token `eos` inside its
-/// vocabulary where the family names end tokens (whatever it spells: the file's own, as llama.cpp takes it), each of
-/// `turn_stops` found by the file's spelling of it, and the file's declared end-of-turn and end-of-message ids
-/// against the profile's end tokens where it names any.
+/// inputs, so a disagreement is testable without a file): where the family names end tokens, the file's
+/// end-of-sequence token `eos` a marker of its vocabulary (`kind` answers a control or user-defined token: whichever
+/// marker it is, the file's own, as llama.cpp takes it, but never a word of text, a byte or an unused slot, which
+/// would end every answer at its first use), each of `turn_stops` found by the file's spelling of it, and the file's
+/// declared end-of-turn and end-of-message ids against the profile's end tokens where it names any.
 fn end_tokens_disagreement(
     turn_stops: &[&str],
     eos: u32,
-    spelling: &dyn Fn(u32) -> Option<Vec<u8>>,
+    kind: &dyn Fn(u32) -> Option<tenta_tokenizer::TokenKind>,
     find: &dyn Fn(&str) -> Option<u32>,
     declared: &dyn Fn(&str) -> Option<u32>,
 ) -> Option<String> {
-    if !turn_stops.is_empty() && spelling(eos).is_none() {
-        return Some(format!(
-            "the file's end-of-sequence token {eos} lies outside its vocabulary"
-        ));
+    use tenta_tokenizer::TokenKind;
+    if !turn_stops.is_empty() {
+        match kind(eos) {
+            Some(TokenKind::Control | TokenKind::UserDefined) => {}
+            Some(other) => {
+                return Some(format!(
+                    "the file's end-of-sequence token {eos} is a {other:?} token, no marker: it would end every \
+                     answer where the text uses it"
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "the file's end-of-sequence token {eos} lies outside its vocabulary"
+                ));
+            }
+        }
     }
     let mut stops = Vec::with_capacity(turn_stops.len());
     for &expected in turn_stops {
@@ -2449,6 +2469,58 @@ pub(crate) mod tests {
         let mut bytes = Vec::new();
         tenta_model_formats::write_gguf(&mut bytes, &metadata, &[], |_, _| Ok(())).unwrap();
         admitted_fixture(label, bytes, tenta_core_types::ModelFamily::GemmaEmbedding2)
+    }
+
+    /// **A tiny Gemma 4 text vocabulary declaring `eos` its end-of-sequence token**: Google's markers (`<pad>`, `<eos>`,
+    /// `<bos>`, `<unk>`, `<mask>`, `<|turn>` and `<turn|>` (6) control, `<|tool_response>` (7) user-defined), the 256
+    /// bytes, then `a`, `▁` and `▁a` (264 to 266) as text.
+    #[cfg(unix)]
+    pub(crate) fn tiny_gemma4_model(label: &str, eos: u32) -> (std::path::PathBuf, AdmittedModel) {
+        use tenta_model_formats::WrittenValue::{
+            Bool, Int32Array, String as Text, StringArray, Uint32,
+        };
+        let mut tokens: Vec<String> = [
+            "<pad>",
+            "<eos>",
+            "<bos>",
+            "<unk>",
+            "<mask>",
+            "<|turn>",
+            "<turn|>",
+            "<|tool_response>",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut kinds = vec![3, 3, 3, 3, 3, 3, 3, 4];
+        for byte in 0..=255 {
+            tokens.push(format!("<0x{byte:02X}>"));
+            kinds.push(6);
+        }
+        tokens.extend(["a", "▁", "▁a"].into_iter().map(str::to_owned));
+        kinds.extend([1, 1, 1]);
+        let metadata = vec![
+            ("tokenizer.ggml.model".into(), Text("gemma4".into())),
+            ("tokenizer.ggml.tokens".into(), StringArray(tokens)),
+            ("tokenizer.ggml.token_type".into(), Int32Array(kinds)),
+            (
+                "tokenizer.ggml.merges".into(),
+                StringArray(vec!["▁ a".into()]),
+            ),
+            ("tokenizer.ggml.bos_token_id".into(), Uint32(2)),
+            ("tokenizer.ggml.eos_token_id".into(), Uint32(eos)),
+            ("tokenizer.ggml.unknown_token_id".into(), Uint32(3)),
+            ("tokenizer.ggml.padding_token_id".into(), Uint32(0)),
+            ("tokenizer.ggml.add_bos_token".into(), Bool(true)),
+            ("tokenizer.ggml.add_space_prefix".into(), Bool(false)),
+            (
+                "tokenizer.chat_template".into(),
+                Text("{{bos_token}}".into()),
+            ),
+        ];
+        let mut bytes = Vec::new();
+        tenta_model_formats::write_gguf(&mut bytes, &metadata, &[], |_, _| Ok(())).unwrap();
+        admitted_fixture(label, bytes, tenta_core_types::ModelFamily::Gemma4Text)
     }
 
     /// **A GGUF file's own header never declares a release's cache** (the release door's key, ADR-0050 amendment of
@@ -3390,21 +3462,24 @@ pub(crate) mod tests {
 
     /// **A file's end tokens are held to its family's, by spelling** (ADR-0070, decision 1.5 and its amendment of
     /// 2026-12-17): Gemma 4's family (`<eos>`, `<turn|>`, `<|tool_response>`) against a vocabulary that spells them,
-    /// one that lacks a stop, an end-of-sequence token outside the vocabulary, and a declared end-of-turn id that is
-    /// none of the end tokens; a file whose end-of-sequence token is `<turn|>` (a Q4_K_M conversion of the 12B) is
-    /// taken, as is a vocabulary that numbers the stops otherwise (a fine-tune's added tokens), and a family that
-    /// expects nothing takes any file.
+    /// one that lacks a stop, an end-of-sequence token outside the vocabulary or one that is a word of text (`▁the`)
+    /// or a byte, and a declared end-of-turn id that is none of the end tokens; a file whose end-of-sequence token is
+    /// `<turn|>` (a Q4_K_M conversion of the 12B) or another marker is taken, as is a vocabulary that numbers the
+    /// stops otherwise (a fine-tune's added tokens), and a family that expects nothing takes any file.
     ///
     /// Mutation caught: drop the turn stops' lookup, and the second row answers `None`; restore the old rule that the
-    /// end-of-sequence token is spelled `<eos>`, and the `<turn|>` file is refused.
+    /// end-of-sequence token is spelled `<eos>`, and the `<turn|>` file is refused; take any token in range, and
+    /// `▁the` is admitted.
     #[test]
     fn a_files_end_tokens_are_held_to_its_family() {
         let stops = tenta_core_types::ModelFamily::Gemma4Text.turn_stop_spellings();
+        use tenta_tokenizer::TokenKind;
+        // Google's kinds: `<eos>` and `<turn|>` control, `<|tool_response>` user-defined, `▁the` (506) text, a byte
         let vocabulary = |id: u32| match id {
-            1 => Some(b"<eos>".to_vec()),
-            106 => Some(b"<turn|>".to_vec()),
-            50 => Some(b"<|tool_response>".to_vec()),
-            id if id < 262_144 => Some(b"x".to_vec()),
+            1 | 106 => Some(TokenKind::Control),
+            50 => Some(TokenKind::UserDefined),
+            238 => Some(TokenKind::Byte),
+            id if id < 262_144 => Some(TokenKind::Normal),
             _ => None,
         };
         let find = |spelled: &str| match spelled {
@@ -3435,6 +3510,16 @@ pub(crate) mod tests {
         assert!(
             refusal.contains("end-of-sequence token 300000"),
             "{refusal}"
+        );
+        // an ordinary word in range (`▁the`) or a byte declared the end-of-sequence token is refused
+        for word in [506, 238] {
+            let refusal =
+                end_tokens_disagreement(stops, word, &vocabulary, &find, &none).expect("refused");
+            assert!(refusal.contains("no marker"), "{refusal}");
+        }
+        assert_eq!(
+            end_tokens_disagreement(stops, 50, &vocabulary, &find, &none),
+            None
         );
         let eot = |key: &str| (key == "tokenizer.ggml.eot_token_id").then_some(107);
         let refusal = end_tokens_disagreement(stops, 1, &vocabulary, &find, &eot).expect("refused");
@@ -3494,6 +3579,29 @@ pub(crate) mod tests {
             stop_tokens_beside(1, &unsloth, &|_| false, &[], &find),
             Vec::<u32>::new()
         );
+    }
+
+    /// **A Gemma 4 file declaring `<turn|>` its end-of-sequence token is admitted and ends a run on all three
+    /// markers** (ADR-0070 amendment of 2026-12-17), from its file to the stop set generation reads (the end-of-sequence
+    /// token and `declared_stop_tokens`, the request flow's two checks): `<turn|>` the end-of-sequence token, `<eos>`
+    /// and `<|tool_response>` the stops, none of them in the words a draft never proposes, the other control words in
+    /// it; the same vocabulary declaring a word of text is refused by name.
+    ///
+    /// Mutation caught: take `<eos>` out of the family's stops, and the run never ends on it; leave the stops in the
+    /// never-proposed list, and a draft cannot end a run.
+    #[cfg(unix)]
+    #[test]
+    fn a_gemma4_file_ending_on_turn_ends_on_every_marker() {
+        let (path, model) = tiny_gemma4_model("eos-turn", 6);
+        assert_eq!(model.end_tokens_disagreement(), None);
+        assert_eq!(model.end_of_sequence_token(), 6);
+        assert_eq!(model.declared_stop_tokens(), [1, 7]);
+        assert_eq!(model.draft_never_proposed(), [0, 2, 3, 4, 5]);
+        std::fs::remove_file(path).expect("remove the fixture path");
+        let (path, model) = tiny_gemma4_model("eos-text", 266);
+        let refusal = model.end_tokens_disagreement().expect("refused");
+        assert!(refusal.contains("token 266 is a Normal token"), "{refusal}");
+        std::fs::remove_file(path).expect("remove the fixture path");
     }
 
     /// **Gemma 4 E2B's QAT file is admitted** — its identity, every tensor's name and encoding, its tokenizer. The

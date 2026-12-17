@@ -936,4 +936,11 @@ fn a_files_suppressed_words_are_its_own_keys() {
         WrittenValue::Float32Array(vec![7.0]),
     );
     assert!(recognised(&metadata, &tensors).is_err());
+    // a scalar under the key is refused by name, never read as absent (the review of b2ccfeac1)
+    set(&mut metadata, SUPPRESS_TOKENS_KEY, WrittenValue::Int32(7));
+    let refused = recognised(&metadata, &tensors).expect_err("a scalar key");
+    assert!(
+        format!("{refused:?}").contains(SUPPRESS_TOKENS_KEY),
+        "{refused:?}"
+    );
 }

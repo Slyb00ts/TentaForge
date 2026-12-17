@@ -4070,13 +4070,7 @@ pub(crate) fn tensor_placement_with(
             "a tensor group of {ranks} ranks: this engine runs at most {NVIDIA_TENSOR_MAX_RANKS}, one key/value head a rank"
         ));
     }
-    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
-        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
-    {
-        return Err(
-            "the engine's cache holds f16 keys beside f16 values and no other pair".to_owned(),
-        );
-    }
+    let e4m3 = group_cache_codes(query)?;
     if query.chunk_tokens > placement::NVIDIA_LONGEST_PROMPT_PASS {
         return Err(format!(
             "a prompt pass of {} rows: the engine's pass is at most {}",
@@ -4085,6 +4079,9 @@ pub(crate) fn tensor_placement_with(
         ));
     }
     let whole: EngineShape = placement::engine_shape(shape).map_err(|e| e.to_string())?;
+    if e4m3 && !crate::engine::kv_e4m3_width_served(whole.head_dim) {
+        return Err(E4M3_WIDTH_REFUSED.to_owned());
+    }
     let shapes = crate::tp::rank_shapes(&whole, ranks).map_err(|e| e.0)?;
     let weights = crate::tp::rank_weights_on_card(&whole, ranks).map_err(|e| e.0)?;
     // the rows the load of the whole model takes on the loading device's card (`plan_workspace`), from the same function
@@ -4163,7 +4160,7 @@ pub(crate) fn tensor_placement_with(
                 cached_key_heads: rank_shape.kv_heads,
                 key_groups: 1,
                 slices: 1,
-                cache_bytes_per_block: rank_shape.kv_block_bytes_per_layer(),
+                cache_bytes_per_block: crate::engine::pool_block_bytes_of(rank_shape, e4m3),
                 weight_bytes,
                 exchange_bytes: exchange,
                 working_allocations: working.allocations,
@@ -4174,13 +4171,30 @@ pub(crate) fn tensor_placement_with(
         .collect())
 }
 
+/// **The cache a group's ranks cut** (the plan's, ADR-0050 amendment of 2026-12-16): `true` for E4M3 keys beside E4M3
+/// values (each rank's pool its own key heads' codes under the whole model's static scales, `seal_engine`), `false` for
+/// f16 beside f16; any other pair is the reason the group is not run.
+fn group_cache_codes(query: &TensorPlacementQueryRepr) -> Result<bool, String> {
+    match (query.key_encoding, query.value_encoding) {
+        (KvBlockBytesRepr::ENCODING_FP16, KvBlockBytesRepr::ENCODING_FP16) => Ok(false),
+        (KvBlockBytesRepr::ENCODING_FP8_E4M3, KvBlockBytesRepr::ENCODING_FP8_E4M3) => Ok(true),
+        _ => Err(
+            "a tensor group's cache holds f16 keys beside f16 values, or E4M3 beside E4M3, and no other pair"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Why a group of a head width the E4M3 cache is not built for is not run under it.
+const E4M3_WIDTH_REFUSED: &str = "the E4M3 cache is built for heads that are a multiple of 64 up to 256, and every width the flash attention serves where it is the attention";
+
 /// **What every rank of a dense model's group of `query.ranks` holds** (`get_tensor_placement` of a dense shape), by the
 /// residency rule over the model's `manifest` (the figures the group's seal holds its ranks to): each rank's key-head
 /// share and the query heads that read it, its pool block over its own key heads, its weights as its card holds them
 /// ([`crate::tp::DenseCut::rank_weights_on_card`] on a card that shares the host's memory or not, `integrated`), its
 /// exchange's areas and its own shape's working set at the query's seats, positions and pass. The `Err` is the reason
-/// the group is not run: a size other than 2 or 4, a cache other than f16, a pass past the engine's, or an attention the
-/// rule keeps whole (named), which crosses `UNSUPPORTED`. Beside them each rank's working set carries the rounding of
+/// the group is not run: a size other than 2 or 4, a cache other than an f16 or an E4M3 pair ([`group_cache_codes`]), a
+/// pass past the engine's, or an attention the rule keeps whole (named), which crosses `UNSUPPORTED`. Beside them each rank's working set carries the rounding of
 /// the one allocation its pools are cut from ([`crate::dense::POOL_ARENA_ROUNDING`]).
 pub(crate) fn dense_tensor_placement(
     shape: &ModelShapeRepr,
@@ -4195,14 +4209,7 @@ pub(crate) fn dense_tensor_placement(
             "a tensor group of {ranks} ranks: the dense engine's group runs over 2 or 4 cards"
         ));
     }
-    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
-        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
-    {
-        return Err(
-            "the dense engine's tensor group holds f16 keys beside f16 values and no other pair"
-                .to_owned(),
-        );
-    }
+    let e4m3 = group_cache_codes(query)?;
     if query.chunk_tokens > placement::NVIDIA_LONGEST_PROMPT_PASS {
         return Err(format!(
             "a prompt pass of {} rows: the engine's pass is at most {}",
@@ -4211,6 +4218,9 @@ pub(crate) fn dense_tensor_placement(
         ));
     }
     let whole = placement::engine_shape(shape).map_err(|e| e.to_string())?;
+    if e4m3 && !crate::engine::kv_e4m3_width_served(whole.head_dim) {
+        return Err(E4M3_WIDTH_REFUSED.to_owned());
+    }
     let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(
         manifest,
         &crate::tp::dense_facts(&whole.dense()),
@@ -4268,7 +4278,10 @@ pub(crate) fn dense_tensor_placement(
                 cached_key_heads: own.kv_heads,
                 key_groups: 1,
                 slices: 1,
-                cache_bytes_per_block: EngineShape::of_dense(&own).kv_block_bytes_per_layer(),
+                cache_bytes_per_block: crate::engine::pool_block_bytes_of(
+                    &EngineShape::of_dense(&own),
+                    e4m3,
+                ),
                 weight_bytes,
                 exchange_bytes: exchange,
                 working_allocations: working.allocations,
@@ -5592,8 +5605,10 @@ mod tests {
         assert!(graphs(32) < graphs(64));
     }
 
-    /// Three ranks (no whole pieces of the canonical eight), more than four (one key/value head a rank), another cache
-    /// pair and a pass past the engine's are refused, each with its reason.
+    /// Three ranks (no whole pieces of the canonical eight), more than four (one key/value head a rank), a cache pair
+    /// other than f16's or E4M3's and a pass past the engine's are refused, each with its reason. **An E4M3 pair is
+    /// placed** (the group's E4M3 pool, ADR-0050 amendment of 2026-12-16), each rank's block its codes' bytes
+    /// (`engine::pool_block_bytes_of`), less than the f16 block's.
     #[test]
     fn a_group_the_engine_does_not_run_is_refused_by_name() {
         let shape = qwen38_27b();
@@ -5608,8 +5623,20 @@ mod tests {
                 .contains("at most 4")
         );
         let fp8 = TensorPlacementQueryRepr::new(4, (3, 3), 4, 8192, 256);
+        let codes = tensor_placement(&shape, &fp8, None, None).unwrap();
+        let half = tensor_placement(&shape, &query(4), None, None).unwrap();
+        for (code, half) in codes.iter().zip(&half) {
+            let rank = crate::tp::rank_shapes(&placement::engine_shape(&shape).unwrap(), 4)
+                .unwrap()[code.rank as usize];
+            assert_eq!(
+                code.cache_bytes_per_block,
+                crate::engine::pool_block_bytes_of(&rank, true)
+            );
+            assert!(code.cache_bytes_per_block < half.cache_bytes_per_block);
+        }
+        let mixed = TensorPlacementQueryRepr::new(4, (1, 3), 4, 8192, 256);
         assert!(
-            tensor_placement(&shape, &fp8, None, None)
+            tensor_placement(&shape, &mixed, None, None)
                 .unwrap_err()
                 .contains("f16")
         );

@@ -535,3 +535,42 @@ fn the_qwen4_35b_a3b_release_produces_its_version_three_plan() {
         }
     }
 }
+
+/// **A file's suppressed words reach the load's snapshot** (ABI 85; the review of b2ccfeac1, its High 3): the resident
+/// metadata built from the document carries the file's own `tokenizer.ggml.suppress_tokens`, so every consumer of the
+/// load snapshot (not only the session that once repaired it) loads with the list; a file without the key carries none,
+/// one naming more than sixteen is refused by name, and a scalar under the key is refused, never read as absent.
+#[test]
+fn a_files_suppressed_words_reach_its_load_snapshot() {
+    use tenta_model_formats::{SUPPRESS_TOKENS_KEY, WrittenValue};
+    let binding = binding();
+    let (mut metadata, tensors) = family(false, true);
+    let bare = qwen4exp_resident(&document(&metadata, &tensors), &binding)
+        .expect("resident")
+        .load_snapshot()
+        .expect("the load snapshot");
+    assert_eq!(bare.shape.suppressed.count, 0);
+    metadata.push((
+        SUPPRESS_TOKENS_KEY.to_owned(),
+        WrittenValue::Int32Array(vec![9, -1, 3, 9]),
+    ));
+    let resident = qwen4exp_resident(&document(&metadata, &tensors), &binding).expect("resident");
+    let load = resident.load_snapshot().expect("the load snapshot");
+    assert_eq!(load.shape.suppressed.ids(), [3, 9]);
+    assert!(load.shape.admit().is_ok());
+    metadata.pop();
+    metadata.push((
+        SUPPRESS_TOKENS_KEY.to_owned(),
+        WrittenValue::Int32Array((0..17).collect()),
+    ));
+    let text = qwen4exp_resident(&document(&metadata, &tensors), &binding)
+        .expect_err("past sixteen")
+        .to_string();
+    assert!(text.contains("suppress_tokens"), "{text}");
+    metadata.pop();
+    metadata.push((SUPPRESS_TOKENS_KEY.to_owned(), WrittenValue::Int32(3)));
+    let text = qwen4exp_resident(&document(&metadata, &tensors), &binding)
+        .expect_err("a scalar key")
+        .to_string();
+    assert!(text.contains(SUPPRESS_TOKENS_KEY), "{text}");
+}

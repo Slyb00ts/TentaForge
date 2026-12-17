@@ -376,8 +376,10 @@ pub enum ConformanceCheck {
     /// **Check 67 (ABI 85): a shape's suppressed words are admitted by their rule.** The host's admission of a model
     /// shape refuses, before anything crosses, a suppressed-words block that names more than sixteen words, carries a
     /// reserved word, sets a word past its count, names its words out of ascending order or twice, or names one past
-    /// the vocabulary, and admits the well-formed list; and `get_kv_block_bytes` asked for a hostile block is refused
-    /// without an answer and without a fence, in both hosting modes. That refusal is the adapter's, as check 62's is.
+    /// the vocabulary, and admits the well-formed list; the mask's one definition (`SuppressedTokensRepr::mask_row`)
+    /// keeps a NaN and passes a listed peak; `get_kv_block_bytes` asked for a hostile block is refused without an answer
+    /// and without a fence, and asked for a well-formed list answers what the bare shape does, in both hosting modes.
+    /// That refusal is the adapter's, as check 62's is.
     ShapeSuppressedTokensAreAdmitted,
 }
 
@@ -7892,7 +7894,24 @@ pub fn shape_suppressed_tokens_host_rules_hold() -> bool {
             shape.suppressed.ids[1] = u32::try_from(shape.vocabulary).unwrap_or(u32::MAX)
         }),
     ];
+    // the mask's one definition (the review of b2ccfeac1, its High 2): a listed NaN stays, so `[NaN, 5]` with word 0
+    // listed is still refused by a sampled pick and a row of nothing but NaN names no token; a listed number is negative
+    // infinity, so a greedy pick passes a listed peak
+    let masked = |mut row: Vec<f32>| {
+        SuppressedTokensRepr::mask_row(&[0, 2], &mut row);
+        row
+    };
+    let mixed = masked(vec![f32::NAN, 5.0]);
+    let all_nan = masked(vec![f32::NAN; 3]);
+    let peaked = masked(vec![1.0, 2.0, 9.0]);
+    let mask_holds = matches!(mixed.as_slice(), [nan, five] if nan.is_nan() && *five == 5.0)
+        && all_nan.iter().all(|value| value.is_nan())
+        && crate::plugin::repr::GreedyPickRepr::of_row(&all_nan).token
+            == crate::plugin::repr::GreedyPickRepr::NONE_TOKEN
+        && peaked == [f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY]
+        && crate::plugin::repr::GreedyPickRepr::of_row(&peaked).token == 1;
     hostile.iter().all(|held| *held)
+        && mask_holds
         && listed.admit().is_ok()
         && listed.suppressed.ids() == [1, last]
         && conformance_shape().admit().is_ok()
@@ -10048,14 +10067,20 @@ fn run_held<B>(
             ids: [0; crate::plugin::repr::SuppressedTokensRepr::MOST],
         };
         hostile.suppressed.ids[0] = u32::try_from(hostile.vocabulary).unwrap_or(u32::MAX);
-        let answer = adapter.kv_block_bytes(
-            device,
-            &hostile,
-            crate::plugin::repr::KvBlockBytesRepr::ENCODING_FP16,
-            crate::plugin::repr::KvBlockBytesRepr::ENCODING_FP16,
-        );
+        let fp16 = crate::plugin::repr::KvBlockBytesRepr::ENCODING_FP16;
+        let answer = adapter.kv_block_bytes(device, &hostile, fp16, fp16);
+        // a well-formed list crosses (in process and over the bridge) and sizes the block the bare shape does: an
+        // adapter or a bridge that drops, garbles or refuses a list a file names answers otherwise
+        let mut listed = conformance_shape();
+        let last = u32::try_from(listed.vocabulary - 1).unwrap_or(0);
+        listed.suppressed = crate::plugin::repr::SuppressedTokensRepr::of(&[0, 1, last])
+            .unwrap_or(listed.suppressed);
+        let bare = adapter.kv_block_bytes(device, &conformance_shape(), fp16, fp16);
+        let carried = adapter.kv_block_bytes(device, &listed, fp16, fp16);
+        let list_crosses =
+            listed.suppressed.count == 3 && carried.as_ref().ok() == bare.as_ref().ok();
         shape_layer_kinds_follow_their_rule(
-            shape_suppressed_tokens_host_rules_hold(),
+            shape_suppressed_tokens_host_rules_hold() && list_crosses,
             answer.is_ok(),
             adapter.terminally_fenced(),
         )

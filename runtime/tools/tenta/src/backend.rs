@@ -9864,6 +9864,7 @@ mod pass_rules_tests {
             },
             moe: tenta_serving::plugin::MoeShapeRepr::NONE,
             stream: tenta_serving::plugin::StreamShapeRepr::NONE,
+            suppressed: tenta_serving::plugin::SuppressedTokensRepr::NONE,
         };
         let figures = |capability: (u32, u32), pass_rows: usize| DeviceFigures {
             pass_rows,

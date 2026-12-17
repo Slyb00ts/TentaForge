@@ -743,8 +743,8 @@ const GENERATION_CONFIG: &str = "generation_config.json";
 /// **The words a release's picks never answer** (ABI 85, ADR-0013 amendment of 2026-12-17): `generation_config.json`'s
 /// `suppress_tokens`, written under [`crate::recognise::SUPPRESS_TOKENS_KEY`] as `llama.cpp`'s converter writes the
 /// key, and the file answered as a source of the content identity where it names any. A release without the file, or
-/// whose file names no such list, suppresses nothing and keeps its identity; a list that is not of token ids is refused
-/// by name.
+/// whose file names no such list, suppresses nothing and keeps its identity; a list that is not of integers is refused by
+/// name, and an integer below zero or past 32 bits is dropped, as recognition drops it from a file's key.
 fn release_suppressed_tokens(
     directory: &Path,
     metadata: &mut Metadata,
@@ -760,18 +760,21 @@ fn release_suppressed_tokens(
             .as_array()
             .ok_or_else(|| refused("generation_config.json's `suppress_tokens` is not an array"))?,
     };
-    let ids = listed
-        .iter()
-        .map(|id| {
-            id.as_unsigned()
-                .ok()
-                .flatten()
-                .and_then(|id| i32::try_from(id).ok())
-                .ok_or_else(|| {
-                    refused("generation_config.json's `suppress_tokens` holds a word that is no token id")
-                })
-        })
-        .collect::<Result<Vec<i32>, ReleaseError>>()?;
+    // an id is any integer, signed as a release may write it (`[-1, 7]`); one below zero or past 32 bits is no token and
+    // is dropped, and the rest ascend once, as recognition reads a file's key (`recognise::suppressed_tokens`)
+    let mut ids = Vec::with_capacity(listed.len());
+    for id in listed {
+        let word = signed_integer(id).ok_or_else(|| {
+            refused("generation_config.json's `suppress_tokens` holds a word that is no integer")
+        })?;
+        if let Ok(word) = i32::try_from(word)
+            && word >= 0
+        {
+            ids.push(word);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
     if ids.is_empty() {
         return Ok(None);
     }
@@ -781,6 +784,28 @@ fn release_suppressed_tokens(
         MetadataArray::Int32(ids),
     );
     Ok(Some((GENERATION_CONFIG, bytes)))
+}
+
+/// A JSON integer, signed or not (`-1`, `7`), its magnitude saturated past 64 bits (such a number is no token either);
+/// `None` for anything else (a fraction, an exponent, text).
+fn signed_integer(value: &JsonValue) -> Option<i128> {
+    let JsonValue::Number(number) = value else {
+        return None;
+    };
+    let lexeme = number.lexeme();
+    let (negative, digits) = lexeme
+        .strip_prefix('-')
+        .map_or((false, lexeme), |digits| (true, digits));
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    let magnitude = digits
+        .parse::<u64>()
+        .map_or(i128::from(u64::MAX) + 1, i128::from);
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 fn json_of(bytes: &[u8], file: &'static str) -> Result<JsonValue, ReleaseError> {
@@ -2200,9 +2225,24 @@ mod gemma4_door_tests {
             arrays,
             vec![(
                 crate::recognise::SUPPRESS_TOKENS_KEY.to_owned(),
-                MetadataArray::Int32(vec![258_883, 258_882])
+                MetadataArray::Int32(vec![258_882, 258_883])
             )]
         );
+        // signed ids (the review of b2ccfeac1, its High 4): one below zero or past 32 bits dropped, the rest ascending once
+        let (source, arrays) = read(Some(
+            r#"{"suppress_tokens": [-1, 7, 3, 7, 4294967296, -9223372036854775808]}"#,
+        ));
+        assert!(source.expect("a list").is_some());
+        assert_eq!(
+            arrays,
+            vec![(
+                crate::recognise::SUPPRESS_TOKENS_KEY.to_owned(),
+                MetadataArray::Int32(vec![3, 7])
+            )]
+        );
+        let (source, arrays) = read(Some(r#"{"suppress_tokens": [-1]}"#));
+        assert!(source.expect("nothing left").is_none() && arrays.is_empty());
+        assert!(read(Some(r#"{"suppress_tokens": [1.5]}"#)).0.is_err());
         assert!(
             read(Some(r#"{"suppress_tokens": ["<image|>"]}"#))
                 .0

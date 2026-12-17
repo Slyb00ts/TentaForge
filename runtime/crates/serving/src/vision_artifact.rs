@@ -368,6 +368,8 @@ impl VisionArtifact {
             &self.admitted,
             &self.metadata,
             vision_profile_version(self.manifest.profile.version)?,
+            // a tower answers no pick
+            &[],
         )
     }
 

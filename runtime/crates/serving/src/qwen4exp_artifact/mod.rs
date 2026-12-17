@@ -281,6 +281,8 @@ pub struct Qwen4ExpResident {
     pub admitted: AdmittedSourceDescriptor,
     pub metadata: ResidentMetadata,
     pub metadata_bytes: Vec<u8>,
+    /// The tokens the file's picks never answer (ABI 85), its own `tokenizer.ggml.suppress_tokens`.
+    pub suppressed: Vec<u32>,
 }
 
 /// **The resident metadata of a read `qwen4exp` document** under `binding` (the `decode-routed-stream` schema;
@@ -316,10 +318,13 @@ pub fn qwen4exp_resident(
             expected_binding_schema: binding,
         })
         .map_err(|error| refusal(error.to_string()))?;
+    let suppressed =
+        crate::whisper_artifact::document_suppressed(document, metadata.shape.vocabulary)?;
     Ok(Qwen4ExpResident {
         admitted,
         metadata,
         metadata_bytes,
+        suppressed,
     })
 }
 
@@ -336,6 +341,7 @@ impl Qwen4ExpResident {
             &self.admitted,
             &self.metadata,
             qwen4exp_profile()?,
+            &self.suppressed,
         )
     }
 }

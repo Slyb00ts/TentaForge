@@ -397,14 +397,17 @@ fn the_drafter_mask_answers_the_hosts_rows_and_picks() {
 
 /// **The mask at its edges, and the picks it leaves** (the review of 2e765b554, its High 3 and a Medium): the longest
 /// list a shape carries (4,096 words) naming word zero and the last word; a row whose peaks are those two, a row of
-/// `NaN` alone, a row whose only numbers are listed words (the rest negative infinity), and a row whose only numbers are
-/// listed words beside `NaN`. Every masked row is the host's bit for bit, every record `of_row` of it, and only the
-/// first row is a proposal (`dflash::proposals_of`): a masked word is never proposed.
+/// `NaN` alone, a row whose only numbers are listed words (the rest negative infinity), a row whose only numbers are
+/// listed words beside `NaN`, and a row of numbers whose listed word zero holds a `NaN` (the review of b2ccfeac1, its
+/// High 2: a listed `NaN` stays a `NaN`, as on the Apple GPU and the CPU, so a sampled pick refuses the row on every
+/// road and a row of nothing but `NaN` names no token). Every masked row is the host's bit for bit and every record
+/// `of_row` of it; the first row proposes a word the list leaves alone, the last its first number (word 1, a `NaN` never
+/// wins a greedy scan), and the rows between propose nothing: a masked word is never proposed.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_drafter_mask_at_its_edges_proposes_no_masked_word() {
     const VOCABULARY: usize = 262_144;
-    const ROWS: usize = 4;
+    const ROWS: usize = 5;
     let mut runner = DispatchRunner::open().expect("a card");
     let mut list: Vec<u32> = vec![0, VOCABULARY as u32 - 1];
     list.extend((0..4_094_u32).map(|word| 3 + word * 61));
@@ -423,10 +426,15 @@ fn the_drafter_mask_at_its_edges_proposes_no_masked_word() {
         rows[2][*word as usize] = 5.0;
         rows[3][*word as usize] = 5.0;
     }
+    rows[4].fill(5.0);
+    rows[4][0] = f32::NAN;
     let mut masked = rows.clone();
     for values in &mut masked {
         for word in &list {
-            values[*word as usize] = f32::NEG_INFINITY;
+            let value = &mut values[*word as usize];
+            if !value.is_nan() {
+                *value = f32::NEG_INFINITY;
+            }
         }
     }
     let mut logits = runner
@@ -498,9 +506,10 @@ fn the_drafter_mask_at_its_edges_proposes_no_masked_word() {
     assert_eq!(kept[0].len(), 1);
     assert!(!list.contains(&kept[0][0]), "a masked word proposed");
     assert!(
-        kept[1..].iter().all(Vec::is_empty),
+        kept[1..4].iter().all(Vec::is_empty),
         "a row with no proposal proposed: {kept:?}"
     );
+    assert_eq!(kept[4], vec![1], "the row beside a listed NaN");
 }
 
 /// **Many rows at once, as a step dispatches them**: one dispatch a row into consecutive records,

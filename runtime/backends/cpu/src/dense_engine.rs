@@ -255,17 +255,10 @@ impl DenseSeat {
     }
 }
 
-/// **The suppressed words out of `row`** (ABI 85, `decisions/ADR-0013-amendment-2026-12-17-suppressed-tokens.md`): each
-/// named element set to negative infinity, a NaN kept (so a row with no number still picks no token), an id past the row
-/// ignored.
+/// **The suppressed words out of `row`** (ABI 85, `decisions/ADR-0013-amendment-2026-12-17-suppressed-tokens.md`): the
+/// shared definition (`SuppressedTokensRepr::mask_row`), a NaN kept.
 pub(crate) fn suppress_words(row: &mut [f32], ids: &[u32]) {
-    for id in ids {
-        if let Some(value) = row.get_mut(*id as usize)
-            && !value.is_nan()
-        {
-            *value = f32::NEG_INFINITY;
-        }
-    }
+    tenta_device::plugin::repr::SuppressedTokensRepr::mask_row(ids, row);
 }
 
 impl DenseProgram {

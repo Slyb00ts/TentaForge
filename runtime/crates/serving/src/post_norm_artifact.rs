@@ -170,6 +170,8 @@ pub struct PostNormResident {
     pub admitted: AdmittedSourceDescriptor,
     pub metadata: ResidentMetadata,
     pub metadata_bytes: Vec<u8>,
+    /// The tokens the file's picks never answer (ABI 85), its own `tokenizer.ggml.suppress_tokens`.
+    pub suppressed: Vec<u32>,
 }
 
 /// **The resident metadata of a read post-norm document** under `binding` (the `decode-v1` schema every encoder load
@@ -204,10 +206,13 @@ pub fn post_norm_resident(
             expected_binding_schema: binding,
         })
         .map_err(|error| refusal(error.to_string()))?;
+    let suppressed =
+        crate::whisper_artifact::document_suppressed(document, metadata.shape.vocabulary)?;
     Ok(PostNormResident {
         admitted,
         metadata,
         metadata_bytes,
+        suppressed,
     })
 }
 
@@ -224,6 +229,7 @@ impl PostNormResident {
             &self.admitted,
             &self.metadata,
             post_norm_profile()?,
+            &self.suppressed,
         )
     }
 }
