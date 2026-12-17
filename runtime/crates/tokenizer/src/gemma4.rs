@@ -1,14 +1,15 @@
 // =============================================================================
 // File: gemma4.rs
 // Description: The gemma4 encoder: U+2581 spaces, llama.cpp's newline cut, rank merges, <0xNN> bytes.
-// Example: gemma4::encode(&vocabulary, b"Ala ma kota", 0, &mut tokens)
+// Example: gemma4::encode(&vocabulary, b"Ala ma kota", 0, false, &mut tokens)
 // =============================================================================
 
 //! `gemma4` — EmbeddingGemma 2's and Gemma 4's `tokenizer.ggml.model` (TF-P02-089) — is byte-pair
 //! encoding over SentencePiece spellings. The text between two markers goes through four steps, in
 //! this order:
 //!
-//! 1. every ASCII space becomes U+2581, and no prefix space is added;
+//! 1. every ASCII space becomes U+2581, and a prefix U+2581 is added only where the file declares
+//!    `tokenizer.ggml.add_space_prefix` (VoxCPM2's `Prepend` normalizer; Gemma 4 adds none);
 //! 2. the text is cut into runs of newlines and runs of anything else, exactly as llama.cpp's
 //!    Gemma 4 pre-tokenizer cuts it: the expression `[^\n]+|[\n]+` (`src/llama-vocab.cpp`, the
 //!    `LLAMA_VOCAB_PRE_TYPE_GEMMA4` case of `llm_tokenizer_bpe`'s constructor, llama.cpp
@@ -43,7 +44,8 @@ use crate::bpe::RankMerge;
 use crate::error::TokenizerError;
 use crate::vocabulary::Vocabulary;
 
-/// Encodes one text fragment — the bytes between two markers — appending its tokens.
+/// Encodes one text fragment — the bytes between two markers — appending its tokens, a U+2581
+/// before them where `space_prefix` says the file's pipeline prepends one.
 ///
 /// `offset` is where the fragment starts in the caller's text, so that a refusal names a byte of
 /// the text the caller passed rather than of the fragment.
@@ -51,6 +53,7 @@ pub(crate) fn encode(
     vocabulary: &Vocabulary,
     fragment: &[u8],
     offset: usize,
+    space_prefix: bool,
     output: &mut Vec<u32>,
 ) -> Result<(), TokenizerError> {
     // The model's tokenizer takes text, not bytes, so a byte sequence that is not UTF-8 has no
@@ -60,7 +63,10 @@ pub(crate) fn encode(
         offset: offset + error.valid_up_to(),
     })?;
     // `spm::escape_spaces` on text: every ASCII space becomes U+2581.
-    let escaped = text.replace(' ', "\u{2581}");
+    let mut escaped = text.replace(' ', "\u{2581}");
+    if space_prefix {
+        escaped.insert(0, '\u{2581}');
+    }
 
     let mut merge = RankMerge::new();
     for run in newline_runs(&escaped) {

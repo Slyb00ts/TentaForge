@@ -871,10 +871,13 @@ impl Tokenizer {
                     }
                     false
                 }
-                // The model's own pipeline adds no prefix space (EmbeddingGemma 2's file says
-                // `false`, and its `tokenizer.json` has no prepend step). A file that asks for one
-                // asks for a pipeline nobody has compared this crate against.
-                TokenizerAlgorithm::Gemma4 | TokenizerAlgorithm::Unigram => {
+                // A rank-merged SentencePiece vocabulary takes the prefix its file declares:
+                // Gemma 4's says `false` (its `tokenizer.json` has no prepend step), VoxCPM2's
+                // `true` (its normalizer's `Prepend` of U+2581, ADR-0071); absent is `false`.
+                TokenizerAlgorithm::Gemma4 => raw.declared_add_space_prefix.unwrap_or(false),
+                // The Unigram pipeline adds no prefix space. A file that asks for one asks for a
+                // pipeline nobody has compared this crate against.
+                TokenizerAlgorithm::Unigram => {
                     if raw.declared_add_space_prefix == Some(true) {
                         return Err(TokenizerAlgorithm::unsupported(
                             contract,
@@ -1180,15 +1183,25 @@ impl Tokenizer {
                 }
             }
             TokenizerAlgorithm::Gemma4 => {
+                // A declared prefix space goes before every fragment that opens the text or
+                // follows a marker, as `tokenizers` prepends it to every segment it normalizes.
+                let mut after_marker = true;
                 for fragment in fragments {
                     match fragment {
-                        Fragment::Marker(token) => output.push(token),
-                        Fragment::Text { start, length } => gemma4::encode(
-                            &self.vocabulary,
-                            &text[start..start + length],
-                            start,
-                            &mut output,
-                        )?,
+                        Fragment::Marker(token) => {
+                            output.push(token);
+                            after_marker = true;
+                        }
+                        Fragment::Text { start, length } => {
+                            gemma4::encode(
+                                &self.vocabulary,
+                                &text[start..start + length],
+                                start,
+                                self.add_space_prefix && after_marker,
+                                &mut output,
+                            )?;
+                            after_marker = false;
+                        }
                     }
                 }
             }

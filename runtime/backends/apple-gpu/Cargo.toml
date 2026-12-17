@@ -50,6 +50,9 @@ tenta-vision-tower = { path = "../../crates/vision-tower" }
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.
 tenta-test-models = { path = "../../crates/test-models" }
+# VoxCPM2's release reader, resident arena and CPU oracle, which the engine's device tests are held to; a
+# development dependency, so no backend reaches a model format (validator E139).
+tenta-voxcpm2 = { path = "../../crates/voxcpm2" }
 tenta-reference = { path = "../../crates/reference" }
 # `tenta-soft-cap` v2, the definition the card's soft-cap is held to bit for bit.
 tenta-numerics = { path = "../../crates/numerics" }

@@ -1129,18 +1129,21 @@ fn gemma4_metadata(
     }
 }
 
-/// **Gemma 4's tokenizer from `tokenizer.json`**, under the keys and by the rule `llama.cpp`'s converter writes them
-/// (`Gemma4Model.set_vocab` over `LlamaHfVocab`): every token by id with the score -1000; a `<0xNN>` token a byte, a
-/// special added token control, the chat parser's visible tokens user-defined, every other normal; the merges as
-/// `left right`; the special ids by `tokenizer_config.json`'s spellings; no space prefix; a beginning token added.
+/// **A rank-merged SentencePiece tokenizer from `tokenizer.json`** (Gemma 4's, VoxCPM2's), under the keys and by the
+/// rule `llama.cpp`'s converter writes them (`Gemma4Model.set_vocab` over `LlamaHfVocab`): every token by id with the
+/// score -1000; a `<0xNN>` token a byte, a special added token control, the `visible` tokens user-defined, every other
+/// normal; the merges as `left right`; the special ids by `tokenizer_config.json`'s spellings; a space prefix where the
+/// file's normalizer prepends U+2581 (VoxCPM2's `Prepend`, none in Gemma 4's); a beginning token added.
 fn gemma4_tokenizer(
     tokenizer: &[u8],
     tokenizer_config: &[u8],
     chat_template: Option<String>,
+    visible: &[&str],
     metadata: &mut Metadata,
 ) -> Result<(), ReleaseError> {
     let document = json_of(tokenizer, "tokenizer.json")?;
     let members = object(&document, "tokenizer.json")?;
+    let space_prefix = member(members, "normalizer").is_some_and(prepends_a_metaspace);
     let model = member(members, "model")
         .and_then(JsonValue::as_object)
         .ok_or_else(|| refused("tokenizer.json declares no `model`"))?;
@@ -1165,18 +1168,36 @@ fn gemma4_tokenizer(
             return Err(refused(format!("tokenizer.json spells id {id} twice")));
         }
     }
-    let tokens = tokens
+    let mut tokens = tokens
         .into_iter()
         .enumerate()
         .map(|(id, token)| {
             token.ok_or_else(|| refused(format!("tokenizer.json spells no id {id}")))
         })
         .collect::<Result<Vec<&str>, ReleaseError>>()?;
-    let mut special = std::collections::BTreeSet::new();
-    for token in member(members, "added_tokens")
+    let added = member(members, "added_tokens")
         .and_then(JsonValue::as_array)
-        .ok_or_else(|| refused("tokenizer.json declares no `added_tokens`"))?
-    {
+        .ok_or_else(|| refused("tokenizer.json declares no `added_tokens`"))?;
+    // an added token past the vocabulary (VoxCPM2's eight markers) takes the next id, in id order
+    let mut past: Vec<(u64, &str)> = Vec::new();
+    for token in added {
+        let token = object(token, "an added token")?;
+        let id = unsigned_of(token, "id")?.ok_or_else(|| refused("an added token has no id"))?;
+        if id >= tokens.len() as u64 {
+            past.push((id, text_of(token, "content").unwrap_or_default()));
+        }
+    }
+    past.sort_unstable();
+    for (id, content) in past {
+        if id != tokens.len() as u64 {
+            return Err(refused(format!(
+                "tokenizer.json's added token {content:?} (id {id}) leaves a gap past its vocabulary"
+            )));
+        }
+        tokens.push(content);
+    }
+    let mut special = std::collections::BTreeSet::new();
+    for token in added {
         let token = object(token, "an added token")?;
         let id = unsigned_of(token, "id")?.ok_or_else(|| refused("an added token has no id"))?;
         let content = text_of(token, "content").unwrap_or_default();
@@ -1195,7 +1216,7 @@ fn gemma4_tokenizer(
         .enumerate()
         .map(|(id, token)| {
             let bytes = token.as_bytes();
-            if GEMMA4_VISIBLE_TOKENS.contains(token) {
+            if visible.contains(token) {
                 TOKEN_USER_DEFINED
             } else if bytes.len() == 6
                 && bytes.starts_with(b"<0x")
@@ -1291,9 +1312,54 @@ fn gemma4_tokenizer(
     if let Some(template) = chat_template {
         metadata.text("tokenizer.chat_template", &template);
     }
-    metadata.flag("tokenizer.ggml.add_space_prefix", false);
+    metadata.flag("tokenizer.ggml.add_space_prefix", space_prefix);
     metadata.flag("tokenizer.ggml.add_bos_token", true);
     Ok(())
+}
+
+/// Whether a `tokenizer.json` normalizer prepends U+2581: a `Prepend` step of it, alone or in its `Sequence`.
+fn prepends_a_metaspace(normalizer: &JsonValue) -> bool {
+    let Some(members) = normalizer.as_object() else {
+        return false;
+    };
+    match text_of(members, "type") {
+        Some("Prepend") => text_of(members, "prepend") == Some("\u{2581}"),
+        Some("Sequence") => member(members, "normalizers")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|steps| steps.iter().any(prepends_a_metaspace)),
+        _ => false,
+    }
+}
+
+/// **A rank-merged SentencePiece `tokenizer.json` alone** (VoxCPM2's, ADR-0071), as the document a model's tokenizer is
+/// built from: the keys [`read_release`] writes for Gemma 4's, its space prefix the file's own normalizer's, no
+/// user-defined tokens, no tensor; the digest is SHA-256 over the two files.
+///
+/// # Errors
+///
+/// A file that is not a BPE `tokenizer.json`, and a special spelling of `tokenizer_config.json` it does not hold.
+pub fn read_rank_merged_tokenizer(
+    tokenizer: &[u8],
+    tokenizer_config: &[u8],
+) -> Result<GgufDocument, ReleaseError> {
+    let mut metadata = Metadata::default();
+    gemma4_tokenizer(tokenizer, tokenizer_config, None, &[], &mut metadata)?;
+    let mut content = Sha256::new();
+    for (name, bytes) in [
+        ("tokenizer.json", tokenizer),
+        ("tokenizer_config.json", tokenizer_config),
+    ] {
+        content.update(name.as_bytes());
+        content.update(Sha256::digest(bytes));
+    }
+    Ok(GgufDocument::of_release(
+        0,
+        content.finalize().into(),
+        Vec::new(),
+        metadata.entries,
+        metadata.arrays,
+        Vec::new(),
+    ))
 }
 
 /// **A four-bit release's tensor (after its prefix) as a code or a scale tensor**: `(stem, true)` for a scale tensor
@@ -1580,6 +1646,7 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
         &tokenizer_bytes,
         &tokenizer_config_bytes,
         chat_template,
+        &GEMMA4_VISIBLE_TOKENS,
         &mut metadata,
     )?;
     let generation = release_suppressed_tokens(directory, &mut metadata)?;

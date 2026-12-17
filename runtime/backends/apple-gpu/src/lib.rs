@@ -289,6 +289,13 @@ pub use vits::PiperVoice;
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
+#[allow(dead_code)] // its plugin words land with ABI 87
+mod voxcpm2;
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
 mod whisper;
 
 #[cfg(all(
@@ -329,6 +336,13 @@ mod vision_tests;
     target_arch = "aarch64"
 ))]
 mod post_norm_tests;
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+mod voxcpm2_tests;
 #[cfg(all(
     test,
     feature = "apple-gpu",

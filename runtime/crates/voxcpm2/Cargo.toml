@@ -1,0 +1,32 @@
+[package]
+name = "tenta-voxcpm2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# VoxCPM2's host side that reads files (ADR-0071): the release's shape and weights, its tokenizer,
+# reference audio and the CPU oracle every backend's kernels are held to. No backend depends on this
+# crate: the arithmetic a backend shares (the flow, the prompt layout, the VAE's stream state) is
+# `tenta-tts`'s, which reaches no model format.
+[dependencies]
+# The flow, the layout and the stream state the oracle walks, and the one refusal type.
+tenta-tts = { path = "../tts" }
+# The GGUF reader the weights and the shape come from, and the release's tokenizer reader.
+tenta-model-formats = { path = "../model-formats" }
+# Q8_0's block layout and half-precision decoding.
+tenta-quant = { path = "../quant" }
+# The tokenizer upstream's tokenizer.json builds.
+tenta-tokenizer = { path = "../tokenizer" }
+# A reference recording decoded and resampled to 16 kHz mono.
+tenta-audio = { path = "../audio" }
+# The shared ADR-0016 transcode the resident arena's Q8 steps are written by, and its record's hashes.
+tenta-execution-artifact = { path = "../execution-artifact" }
+tenta-core-types = { path = "../core-types" }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../test-models" }

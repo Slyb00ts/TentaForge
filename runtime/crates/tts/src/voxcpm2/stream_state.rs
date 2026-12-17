@@ -5,10 +5,10 @@
 // =============================================================================
 
 /// The kernel width of every residual unit's dilated convolution and of the decoder's first and last convolutions.
-const KERNEL: usize = 7;
+pub const KERNEL: usize = 7;
 
 /// The dilations of a decoder block's three residual units.
-const DILATIONS: [usize; 3] = [1, 3, 9];
+pub const DILATIONS: [usize; 3] = [1, 3, 9];
 
 /// **The decoder's shape**, as the release declares it (`audio_vae_config`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +54,8 @@ pub enum ContextOf {
 }
 
 /// **One convolution's left context**: `frames` input frames of `channels` channels, the last ones the convolution saw,
-/// kept channel-major (`channel x frames + frame`), oldest frame first, zeros before the first chunk.
+/// kept frame-major as the decoder's activations are (`frame x channels + channel`), oldest frame first, zeros before the
+/// first chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Context {
     pub of: ContextOf,

@@ -1463,6 +1463,59 @@ impl<'c> BatchSet<'c, '_> {
         slots(self.buffers, reads, writes)
     }
 
+    /// [`Self::slots`] over lists whose lengths the caller knows only at run time: `reads` shared (a slot may repeat)
+    /// and `writes` exclusively, answered in the lists' orders.
+    #[allow(clippy::type_complexity)]
+    pub fn slots_listed(
+        self,
+        reads: &[usize],
+        writes: &[usize],
+    ) -> Result<(Vec<&'c MetalBuffer>, Vec<&'c mut MetalBuffer>), MetalError> {
+        let length = self.buffers.len();
+        let refuse = |reason: String| MetalError::InvalidShape {
+            kernel: "slots",
+            reason,
+        };
+        for (position, write) in writes.iter().enumerate() {
+            if *write >= length || reads.contains(write) || writes[..position].contains(write) {
+                return Err(refuse(format!(
+                    "slot {write} of a {length}-buffer set is outside it, read or written twice"
+                )));
+            }
+        }
+        if let Some(read) = reads.iter().find(|read| **read >= length) {
+            return Err(refuse(format!(
+                "slot {read} is outside a {length}-buffer set"
+            )));
+        }
+        let mut shared: Vec<Option<&'c MetalBuffer>> = vec![None; reads.len()];
+        let mut exclusive: Vec<Option<&'c mut MetalBuffer>> = writes.iter().map(|_| None).collect();
+        for (index, buffer) in self.buffers.iter_mut().enumerate() {
+            if let Some(position) = writes.iter().position(|write| *write == index) {
+                if let Some(slot) = exclusive.get_mut(position) {
+                    *slot = Some(buffer);
+                }
+            } else if reads.contains(&index) {
+                let buffer: &'c MetalBuffer = buffer;
+                for (slot, read) in shared.iter_mut().zip(reads) {
+                    if *read == index {
+                        *slot = Some(buffer);
+                    }
+                }
+            }
+        }
+        let missing = || refuse("a slot was not found".to_owned());
+        let shared = shared
+            .into_iter()
+            .map(|slot| slot.ok_or_else(missing))
+            .collect::<Result<Vec<_>, _>>()?;
+        let exclusive = exclusive
+            .into_iter()
+            .map(|slot| slot.ok_or_else(missing))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((shared, exclusive))
+    }
+
     /// [`Self::slots`], and `places` exclusively besides (a [`MetalBinding::Places`] table's buffers, in order),
     /// refusing a place that is also read, written or named twice.
     #[allow(clippy::type_complexity)]

@@ -10,4 +10,5 @@ path = "src/lib.rs"
 
 # Nothing else: the Piper file's weights, its config, the host-side steps between the network's
 # stages (durations to frame indices), the noise source and the WAV writer are pure functions of
-# bytes and numbers. The network itself runs on a backend.
+# bytes and numbers. The network itself runs on a backend. Every backend depends on this crate, so
+# it reaches no model format: VoxCPM2's readers and its CPU oracle are `tenta-voxcpm2`'s.

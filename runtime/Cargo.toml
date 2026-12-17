@@ -38,6 +38,7 @@ members = [
     "crates/audio",
     "crates/whisper",
     "crates/tts",
+    "crates/voxcpm2",
     "crates/rng",
     "crates/numerics",
     "crates/tensor-processors",

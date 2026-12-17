@@ -1290,8 +1290,9 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-tensor-processors` — 34
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57
-- `tenta-tts` — 7
+- `tenta-tts` — 3 (7 on 2026-12-17 with VoxCPM2's first shared half; 4 once its readers and oracle moved to `tenta-voxcpm2`; 3 once the Apple GPU's engine named the prompt layout, the flow and stream state types staying until the plugin words name them)
 - `tenta-vision-tower` — 1
+- `tenta-voxcpm2` — 18 (VoxCPM2's host readers and CPU oracle, TF-P02-082, 2026-12-17, and its resident arena's three types, which only the Apple GPU's device tests name until the serving road's producer does)
 - `tenta-w4a8` — 7
 - `tenta-whisper` — 2
 

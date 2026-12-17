@@ -589,6 +589,7 @@ dependencies = [
  "tenta-tokenizer",
  "tenta-tts",
  "tenta-vision-tower",
+ "tenta-voxcpm2",
 ]
 
 [[package]]
@@ -1239,6 +1240,20 @@ dependencies = [
  "tenta-model-formats",
  "tenta-quant",
  "tenta-tensor-processors",
+]
+
+[[package]]
+name = "tenta-voxcpm2"
+version = "0.4.0"
+dependencies = [
+ "tenta-audio",
+ "tenta-core-types",
+ "tenta-execution-artifact",
+ "tenta-model-formats",
+ "tenta-quant",
+ "tenta-test-models",
+ "tenta-tokenizer",
+ "tenta-tts",
 ]
 
 [[package]]

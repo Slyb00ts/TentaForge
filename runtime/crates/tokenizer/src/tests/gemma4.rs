@@ -356,15 +356,15 @@ fn gemma4_disagreements_with_the_profile_or_the_file_are_refused() {
             pre_tokenizer: "gemma4".to_owned(),
         })
     );
-    // A prefix space the model's pipeline does not add.
+    // A declared prefix space is VoxCPM2's `Prepend` (ADR-0071): one U+2581 before the text.
     let prefixed = vocabulary().space_prefix(Some(true)).build();
+    let tokenizer = prefixed.tokenizer().expect("a prefixed gemma4 vocabulary");
     assert_eq!(
-        prefixed.refusal(),
-        Some(&TokenizerError::UnsupportedAlgorithm {
-            model: "gemma4".to_owned(),
-            pre_tokenizer: String::new(),
-        })
+        ids(tokenizer, b"a"),
+        vec![SPACE_A],
+        "the prefix merges with the text"
     );
+    assert_eq!(ids(tokenizer, b"ab"), vec![SPACE, AB]);
     // An absent prefix key is the pipeline's own answer, not a refusal.
     let unsaid = vocabulary().space_prefix(None).build();
     assert!(unsaid.tokenizer().is_some());

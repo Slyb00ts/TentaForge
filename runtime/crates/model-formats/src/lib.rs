@@ -85,8 +85,8 @@ pub use recognise::{
 };
 pub use release::{
     FileStretch, GEMMA_GLOBAL_NAMES, GEMMA_LAYER_NAMES, RELEASE_KV_CACHE_FP8, RELEASE_KV_CACHE_KEY,
-    ReleaseError, ReleaseFiles, ggml_nvfp4_blocks, is_release_directory, read_release,
-    read_release_header, read_release_tokenizer,
+    ReleaseError, ReleaseFiles, ggml_nvfp4_blocks, is_release_directory,
+    read_rank_merged_tokenizer, read_release, read_release_header, read_release_tokenizer,
 };
 pub use safetensors::read_safetensors_directory;
 pub use safetensors::{
