@@ -7141,6 +7141,49 @@ fn head_preparation(
     ]
 }
 
+/// **The sparse attention's indexer groups, run beside the head preparation's** (2026-12-17, TF-P02-140): the
+/// indexer's dispatches ([`sparse_index::index_dispatches`]: the prep of the queries and closing keys, the ring's, then
+/// where a row selects the scores and the masks) are a chain of groups, each waiting for the ones before it, that reads
+/// the index products and writes the indexer's buffers and the key blocks' last row alone. The head preparation (the
+/// norms, the rotaries, the append) is a chain that reads the attention's products and writes their staging and the
+/// key and value rows. Neither reads what the other writes, so the indexer's group `i` runs as the head preparation's
+/// group `i`'s second half: its leading barrier goes, and the head group's own barrier, which waits for every dispatch
+/// before it, keeps both chains in order. Qwen4-35B-A3B's sparse layer at one decode row went from five to seven
+/// dependent groups before its attention to three or four; no dispatch, argument or summation changes, so every bit
+/// is the separate chains'.
+#[derive(Default)]
+struct BesideIndex(std::collections::VecDeque<Vec<Dispatch>>);
+
+impl BesideIndex {
+    /// `plan`'s groups: a group starts at a dispatch that keeps its barrier.
+    fn of(plan: Vec<Dispatch>) -> Self {
+        let mut groups: std::collections::VecDeque<Vec<Dispatch>> =
+            std::collections::VecDeque::new();
+        for dispatch in plan {
+            match groups.back_mut() {
+                Some(group) if !dispatch.barrier => group.push(dispatch),
+                _ => groups.push_back(vec![dispatch]),
+            }
+        }
+        Self(groups)
+    }
+
+    /// The next group, behind the dispatches `plan` ends with and without a barrier of its own.
+    fn join(&mut self, plan: &mut Vec<Dispatch>) {
+        if let Some(mut group) = self.0.pop_front() {
+            if let Some(first) = group.first_mut() {
+                first.barrier = plan.is_empty();
+            }
+            plan.extend(group);
+        }
+    }
+
+    /// Every group left, each keeping its barrier.
+    fn rest(&mut self, plan: &mut Vec<Dispatch>) {
+        plan.extend(self.0.drain(..).flatten());
+    }
+}
+
 /// **Whether a sequence pass prepares its heads in one program a head row** ([`Program::HeadNormRotary`],
 /// TF-P02-079 speed slice): a plain query — not gated, so its heads stand one after another in the
 /// projection — heads of a hundred and twenty-eight, and the whole head turned. The program's
@@ -21921,6 +21964,18 @@ impl ScheduleEngine {
                 // **The sparse attention's indexer** (ADR-0068 §9): its index queries and raw keys from the same
                 // input, then the turned queries, the closed blocks' keys in the key blocks' last row, and every
                 // row's mask where a row selects
+                // **The indexer's groups run beside the head preparation's** ([`BesideIndex`]): where this layer's heads
+                // are prepared by their four dispatches and appended on their own (a gated head over the half cache, one
+                // card's or a pair's unsliced share, no packed input), the indexer's dependent groups join the norms',
+                // the rotaries' and the append's
+                let mut beside_index = BesideIndex::default();
+                let index_beside_heads = self.form.head_norms
+                    && self.attention.gated()
+                    && !self.attention.routed()
+                    && fp8.is_none()
+                    && packed.is_none()
+                    && pass.runs().is_none()
+                    && split_attention.is_none_or(|(_, heads)| !heads.sliced());
                 if let (Some(index_pass), Some(parts), Some(stream_shape)) = (
                     index_pass.as_ref(),
                     streamed.and_then(|parts| parts.index),
@@ -21951,7 +22006,7 @@ impl ScheduleEngine {
                         product.barrier = false;
                         plan.push(product);
                     }
-                    plan.extend(sparse_index::index_dispatches(
+                    let mut index_plan = sparse_index::index_dispatches(
                         at,
                         layout,
                         index_pass,
@@ -21969,18 +22024,23 @@ impl ScheduleEngine {
                                 as u32,
                             block_keys_at: (KV_BLOCK_POSITIONS * cache_row * 2) as u32,
                         },
-                    ));
+                    );
                     // **a verify pass saves its shadow runs' raw keys for the commit** (the ring of a run kept in part)
                     if let (Some(verify), Some((saved, stream_saved))) = (
                         verify.filter(|verify| verify.saved_rows > 0),
                         self.stream_saved(),
                     ) {
-                        plan.push(copy_dispatch(
+                        index_plan.push(copy_dispatch(
                             saved + stream_saved.key(attention_index, verify.saved_base) as u64,
                             at.keys,
                             verify.saved_rows * stream_saved.key_row,
                             true,
                         ));
+                    }
+                    if index_beside_heads {
+                        beside_index = BesideIndex::of(index_plan);
+                    } else {
+                        plan.extend(index_plan);
                     }
                 }
                 // the readers' masks, every row's (ADR-0068 §9): none where no row selects, every block then read
@@ -22234,6 +22294,8 @@ impl ScheduleEngine {
                         plan.push(query_norm);
                         plan.push(key_norm);
                     }
+                    // (the indexer's first group beside the norms)
+                    beside_index.join(&mut plan);
                     if let (Some(_), Some(_)) = (packed_turns, masks) {
                         if reached_card {
                             settle_folds(&mut self.state_positions, &folds, false);
@@ -22242,6 +22304,10 @@ impl ScheduleEngine {
                             io::ErrorKind::Unsupported,
                             "an image's packed inputs past the sparse attention's dense rows",
                         ));
+                    }
+                    // (a packed input's stages take none of the indexer's groups: admitted above, `packed` is none there)
+                    if packed_turns.is_some() {
+                        beside_index.rest(&mut plan);
                     }
                     if let Some((segments, turns)) = packed_turns {
                         // **Each packed input turns, appends and attends on its own**, from position
@@ -22295,6 +22361,8 @@ impl ScheduleEngine {
                             plan.push(turned_query);
                             plan.push(turned_key);
                         }
+                        // (the indexer's second group beside the rotaries)
+                        beside_index.join(&mut plan);
                         // One pass narrows the chunk into the cache. The attention behind it reads the
                         // cache, so this is ordered; nothing else reads what it writes.
                         let mut appended = Dispatch {
@@ -22342,6 +22410,9 @@ impl ScheduleEngine {
                         } else {
                             plan.push(appended);
                         }
+                        // (its third beside the append, and every later one behind it, before any reader)
+                        beside_index.join(&mut plan);
+                        beside_index.rest(&mut plan);
                         // **A prompt reads its history once per tile, not once per token.** One
                         // workgroup to a token made a chunk of `n` tokens read the whole cache `n`
                         // times, which was `25.4 s` of a `36.8 s` prompt at sixteen thousand. A single
@@ -29576,6 +29647,57 @@ pub(crate) mod tests {
     /// **Mutation.** Skip the query norm for one geometry, read the plain query at the gated
     /// stride, turn by a literal base, or turn a head's width instead of its rotary width: a row
     /// fails.
+    /// **The indexer's groups join the head preparation's in order** ([`super::BesideIndex`]): its first three groups
+    /// lose their leading barrier behind the norms, the rotaries and the append, a dispatch already beside its group's
+    /// head keeps its place, and the groups past the third keep their barriers behind the append.
+    ///
+    /// **Mutations.** Keep the joined group's barrier: the norms' group is two. Join the whole plan at once: the ring's
+    /// prep runs beside the queries' it reads behind.
+    #[test]
+    fn the_indexers_groups_join_the_head_preparations_in_order() {
+        use crate::kernels::program::{Dispatch, Program};
+        let dispatch = |workgroups: u32, barrier: bool| Dispatch {
+            program: Program::RmsRow,
+            barrier,
+            workgroups,
+            arguments: Vec::new(),
+        };
+        let mut beside = super::BesideIndex::of(vec![
+            dispatch(1, true),
+            dispatch(2, true),
+            dispatch(3, true),
+            dispatch(4, false),
+            dispatch(5, true),
+        ]);
+        let mut plan = vec![dispatch(10, true), dispatch(11, false)];
+        beside.join(&mut plan);
+        plan.push(dispatch(20, true));
+        beside.join(&mut plan);
+        plan.push(dispatch(30, true));
+        beside.join(&mut plan);
+        beside.rest(&mut plan);
+        let shape: Vec<(u32, bool)> = plan.iter().map(|d| (d.workgroups, d.barrier)).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (10, true),
+                (11, false),
+                (1, false),
+                (20, true),
+                (2, false),
+                (30, true),
+                (3, false),
+                (4, false),
+                (5, true),
+            ]
+        );
+        let mut empty = super::BesideIndex::default();
+        let mut plan = Vec::new();
+        empty.join(&mut plan);
+        empty.rest(&mut plan);
+        assert!(plan.is_empty());
+    }
+
     #[test]
     fn the_head_preparation_reads_the_shape_for_both_geometries() {
         use crate::kernels::schedule::{AttentionGeometry, HeadAddresses, head_preparation};
