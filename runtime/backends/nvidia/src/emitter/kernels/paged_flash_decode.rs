@@ -1884,6 +1884,17 @@ fn decode_split_built(
             k.line(format!("add.rn.f32 {l}, {l}, {other};"));
         }
     }
+    // the values' fold, once a record ([`super::paged_flash::ScaleFold`]): half accumulators are folded as halves
+    // whatever columns store them, so `f32` columns over half accumulators (built only for the test that holds the two
+    // records to one answer) carry the half columns' bits
+    if let Some(fold) = fold {
+        let folded = if o16.is_empty() {
+            record
+        } else {
+            RecordColumns::Half
+        };
+        super::paged_flash_split::emit_record_fold(&mut k, folded, (&o, &o16), fold.folds[1]);
+    }
     // half accumulators stored in `f32` columns are widened here; half columns keep them as they stand
     if record == RecordColumns::F32 {
         for (c, h) in o.iter().zip(&o16) {
@@ -1893,10 +1904,6 @@ fn decode_split_built(
                 emit_half_widen(&mut k, *h, *c);
             }
         }
-    }
-    // the values' fold, once a record ([`super::paged_flash::ScaleFold`])
-    if let Some(fold) = fold {
-        super::paged_flash_split::emit_record_fold(&mut k, record, (&o, &o16), fold.folds[1]);
     }
     // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
     let column = record.bytes();

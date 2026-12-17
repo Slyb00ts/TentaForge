@@ -1567,7 +1567,7 @@ mod tests {
         let built_in = styles[DEFAULT_VOICE].clone();
         assert_ne!(built_in, styles["F1"]);
         // the built-in voice has its own pace; a bundle's style is spoken at the model's
-        assert_eq!((built_in.pace, styles["F1"].pace), (1.5, 1.0));
+        assert_eq!((built_in.pace, styles["F1"].pace), (1.2, 1.0));
         assert_eq!(
             default_voice(None, &styles).expect("the default"),
             DEFAULT_VOICE

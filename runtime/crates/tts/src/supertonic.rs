@@ -162,12 +162,13 @@ impl VoiceStyle {
 pub const DEFAULT_VOICE: &str = "jarvis";
 
 /// **The styles built into the engine**, by name, as the text of their file, and with the pace each is spoken at: a bundle's own styles are
-/// read beside them. One today, the owner's Jarvis style (`data/supertonic/jarvis.json`, its two tensors and nothing else), spoken at one and
-/// a half times the model's pace (owner, 2026-11-28, after hearing it at the model's).
+/// read beside them. One today, the owner's Jarvis style (`data/supertonic/jarvis.json`, its two tensors and nothing else), spoken at 1.2
+/// times the model's pace (owner, 2026-11-28, 1.5 after hearing it at the model's; lowered to 1.2 on 2026-12-17, after long Polish answers
+/// came out rushed and clipped at 1.5).
 pub const BUILT_IN_STYLES: [(&str, &str, f32); 1] = [(
     DEFAULT_VOICE,
     include_str!("../data/supertonic/jarvis.json"),
-    1.5,
+    1.2,
 )];
 
 impl VoiceStyle {
@@ -1528,7 +1529,7 @@ mod tests {
         assert_eq!(digest(&style.ttl), 0x0bed_032b_fdcc_0143);
         assert_eq!(digest(&style.dp), 0x4ba7_7fd3_6e6b_e062);
         // the owner's pace for it; a style read from a file is spoken at the model's; every row's pace is one the shortening is tested at
-        assert_eq!(style.pace, 1.5);
+        assert_eq!(style.pace, 1.2);
         assert!(
             BUILT_IN_STYLES
                 .iter()

@@ -50,6 +50,50 @@ const FLASH_BLOCK_POSITIONS: u32 = 16;
 /// cold path, 24 to 44).
 const PV_STASHED_FRAGMENTS: [usize; 2] = [8, 4];
 
+/// **Whether the scaled pool's prompt tile widens its codes in registers** beside the products, by target (heads whose
+/// rows are whole 64 columns, no window, no selection; [`paged_flash_prompt_split_e4m3`]): where it does not, the codes
+/// are staged and widened once a tile into the half tiles by the threads that copied them. Both roads are the half tiles'
+/// products in their order, so a row's bits are one. The register road widens a code in every warp that reads it, which
+/// pays only where one instruction widens two codes: sm_121a (`cvt.rn.f16x2.e4m3x2`) takes it. sm_86 and sm_89 (one text,
+/// the portable widening `emit_portable_code_halves`) keep the staged road: measured by `ptxas -v` and the SASS of one
+/// inner tile at heads of 256 (2026-12-17), half accumulators 1,480 instructions staged against 3,580 in registers (spills
+/// 32/40 against 16/16 bytes, none in either inner tile), `f32` accumulators 1,692 against 3,644 (spills 448/476 against
+/// 40/40 bytes, 30 and 29 local loads and stores in the staged inner tile against 2 and 2), and about half the
+/// instructions at heads of 64 and 128 too; the 3090 had measured the 27B's prompt over codes 4.8 % slower at 8K and 18.9
+/// % at 128K on the register road.
+const fn codes_widened_in_registers(target: Target) -> bool {
+    matches!(target, Target::Sm121a)
+}
+
+/// **The Q fragments a lane of the prompt tile reads from shared memory** at each tile's scores, right before their
+/// products, rather than holding them across the tile (heads of 256 without a window, a selection or the ring; the f16
+/// pool's tile and the E4M3 pool's codes widened in registers): the registers its `f32` output accumulators and the
+/// scores leave too few of. The same fragments in the same products, so no bit moves. A row of the table by target
+/// (sm_121a, the others), pool and accumulation, measured by `ptxas -v` and the hot inner tile's local loads and stores
+/// (2026-12-17): `f32` accumulators over the f16 pool 4 on sm_121a (spills 60/80 bytes to 16/16, none in the inner tile)
+/// and 8 elsewhere (sm_86 104/168 to 32/36, none in the inner tile; its 48 KiB of shared memory still leave two blocks an
+/// SM), over codes widened in registers 3 on sm_121a under either accumulation (none in the half inner tile); the f16
+/// pool's half tile spills nothing without them. The staged codes' road ([`codes_widened_in_registers`], sm_86 and sm_89)
+/// reads none: its two half tiles and staging take 48 KiB, and a fragment more would leave one block an SM.
+const fn q_shared_fragments(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+    scaled: bool,
+) -> u32 {
+    // (sm_121a, the others) a row
+    let [sm121a, other] = match (head_dim, accumulate, scaled) {
+        (256, AttentionAccumulate::F32, false) => [4, 8],
+        (256, AttentionAccumulate::F32 | AttentionAccumulate::F16, true) => [3, 0],
+        _ => [0, 0],
+    };
+    if matches!(target, Target::Sm121a) {
+        sm121a
+    } else {
+        other
+    }
+}
+
 /// Floats (4-byte words) of the workspace one record of heads of `head_dim` takes under `accumulate`: the maximum, the
 /// sum and two spare words, then the output's columns as [`RecordColumns::of`] the accumulation stores them.
 #[must_use]
@@ -1180,15 +1224,17 @@ pub fn paged_flash_prompt_split_windowed_f16(
 /// bytes read under the layer's static `k_scale` and `v_scale`, the launch's last words, folded as every reader of the
 /// pool folds them, [`super::paged_flash::ScaleFold`]).
 ///
-/// **At heads whose rows are whole 64 columns (64, 128, 192, 256) its codes are widened in registers**: a tile's key and
+/// **At heads whose rows are whole 64 columns (64, 128, 192, 256), on a target whose row says so
+/// ([`codes_widened_in_registers`]: sm_121a), its codes are widened in registers**: a tile's key and
 /// value codes are copied a tile ahead into one of two stages (rows of `head_dim + 16` bytes, a static array: 20 KiB at
 /// heads of 64, 36 KiB at 128, 26 KiB at 192, 34 KiB at 256, where the half tiles and one staging took 24, 48, 36 and 48
 /// KiB), and each warp builds its matrix fragments from them right before its products, `value(code) * 2^e` as
 /// [`super::paged_flash::CodePiece::scaled`] widens them: a key fragment's two adjacent codes, a value fragment's codes
 /// of a row and the row after it paired (the output's columns permuted inside a 64-column group, each column summing the
 /// same products in the same key order, its record the same). No half tile is written and a tile has one block-wide
-/// meeting; the products, their order and a row's bits are those of the half tiles. Other widths widen a staged tile
-/// into half tiles at the tile's start.
+/// meeting; the products, their order and a row's bits are those of the half tiles. Other widths and targets widen a
+/// staged tile into half tiles at the tile's start. At heads of 256 the register road reads some of a lane's Q fragments
+/// from shared memory past the stages at each tile's scores ([`q_shared_fragments`]: 6 KiB on sm_121a).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -1405,10 +1451,27 @@ fn paged_flash_split_built(
     // columns, no window, no selection): a tile's codes stay where their copies land, two stages of a key tile's and a
     // value tile's codes (rows of `d + 16` bytes, unswizzled), and each warp widens its matrix fragments from them right
     // before their products ([`RegisterCodes`]); no half tile is written, and a tile has one block-wide meeting
-    let in_registers = scaled && !selected && !windowed && !ring && d.is_multiple_of(64);
+    let in_registers = scaled
+        && !selected
+        && !windowed
+        && !ring
+        && d.is_multiple_of(64)
+        && codes_widened_in_registers(target);
     let code_pitch = d + 16;
     let code_plane = key_tile * code_pitch;
     let code_stage = 2 * code_plane;
+    // the Q fragments read from shared memory (a lane's 16 bytes each, a fragment's lanes together), past the tiles
+    let q_shared = if !ring && !selected && !windowed && (!codes || in_registers) {
+        q_shared_fragments(target, d, accumulate, scaled)
+    } else {
+        0
+    };
+    let q_shared_at = if in_registers {
+        2 * code_stage
+    } else {
+        2 * tile_bytes
+    };
+    let q_shared_bytes = q_shared * threads * 16;
     let parts = d * 2 / 16; // pieces a key: 16 bytes of halves, eight elements
     let per_thread = key_tile * parts / threads;
     let mut k = KernelBuilder::new(
@@ -1454,8 +1517,10 @@ fn paged_flash_split_built(
     };
     if in_registers {
         // the two stages of codes, a static array (the launch's dynamic bytes are zero: [`split_ring_bytes`])
-        debug_assert!(2 * code_stage <= 48 * 1024 && split_ring_bytes(d, element_bytes) == 0);
-        k.shared(2 * code_stage, 0);
+        debug_assert!(
+            2 * code_stage + q_shared_bytes <= 48 * 1024 && split_ring_bytes(d, element_bytes) == 0
+        );
+        k.shared(2 * code_stage + q_shared_bytes, 0);
     } else if ring {
         debug_assert_eq!(
             4 * tile_bytes + SPLIT_EXCHANGE_BYTES + if codes { tile_bytes } else { 0 },
@@ -1488,7 +1553,8 @@ fn paged_flash_split_built(
             }
         }
     } else {
-        k.shared(2 * tile_bytes, 0);
+        debug_assert!(2 * tile_bytes + q_shared_bytes <= 48 * 1024);
+        k.shared(2 * tile_bytes + q_shared_bytes, 0);
     }
     for name in ["q", "k_pool", "v_pool", "table", "lens", "partial"] {
         k.param(name, ArgKind::Ptr)?;
@@ -1931,6 +1997,37 @@ fn paged_flash_split_built(
     let (sbase, vbase) = (r(&mut k), r(&mut k));
     k.line(format!("mov.u32 {sbase}, smem;"));
     k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
+    // the lane's slot of the Q fragments read from shared memory: written once, each read back by its own lane
+    let q_lane = (q_shared > 0).then(|| {
+        let at = r(&mut k);
+        k.line(format!("mad.lo.u32 {at}, {tid}, 16, {sbase};"));
+        k.line(format!("add.u32 {at}, {at}, {q_shared_at};"));
+        for (i, f) in afr.iter().take(q_shared as usize).enumerate() {
+            k.line(format!(
+                "st.shared.v4.b32 [{at}+{}], {{{},{},{},{}}};",
+                i as u32 * threads * 16,
+                f[0],
+                f[1],
+                f[2],
+                f[3]
+            ));
+        }
+        at
+    });
+    // a step's Q fragment, read from shared memory where it is kept there
+    let q_fragment = |k: &mut KernelBuilder, ks: u32| {
+        if let Some(at) = q_lane.filter(|_| ks < q_shared) {
+            let f = afr[ks as usize];
+            k.line(format!(
+                "ld.shared.v4.b32 {{{},{},{},{}}}, [{at}+{}];",
+                f[0],
+                f[1],
+                f[2],
+                f[3],
+                ks * threads * 16
+            ));
+        }
+    };
     let scale2 = fr(&mut k);
     k.line(format!("mul.rn.f32 {scale2}, {scale}, 0f3FB8AA3B;"));
     // the scaled pool's folded scales ([`super::paged_flash::ScaleFold`]): the keys' in the score scale
@@ -2080,6 +2177,7 @@ fn paged_flash_split_built(
         }
         let kaddr = k.reg(RegClass::B32);
         for ks in 0..qsteps {
+            q_fragment(k, ks);
             if swizzled {
                 k.line(format!("xor.b32 {kaddr}, {kxor}, {};", 2 * ks));
                 k.line(format!("mad.lo.u32 {kaddr}, {kaddr}, 16, {kbase};"));
@@ -2159,6 +2257,7 @@ fn paged_flash_split_built(
                 regs.keys_at, regs.read, regs.key_lane
             ));
             for ks in 0..qsteps {
+                q_fragment(k, ks);
                 for nt in 0..key_tile / 8 {
                     for (h, b) in bfr.iter().take(2).enumerate() {
                         let off = nt * 8 * code_pitch + 16 * ks + 8 * h as u32;
@@ -3035,7 +3134,7 @@ fn paged_flash_split_built(
     // first row's), so a tile every row sees whole ends within the first row's length and starts at or past the last
     // row's first visible position
     // (on a slice form both counted in the card's rows, as the rows' own lengths and first visible positions are)
-    let (inner_len, inner) = (r(&mut k), p(&mut k));
+    let (inner_len, inner, inner_end) = (r(&mut k), p(&mut k), r(&mut k));
     k.line(format!("mad.wide.u32 {la}, {base_row}, 4, {lens};"));
     k.line(format!("ld.global.u32 {inner_len}, [{la}];"));
     if let Some(slice) = slice {
@@ -3081,6 +3180,18 @@ fn paged_flash_split_built(
     k.label("TILES")?;
     k.line(format!("setp.ge.u32 {more}, {ts}, {end};"));
     k.line(format!("@{more} bra FINISH;"));
+    // the inner walk's one bound: a tile `ts` is inner while `ts < end` and `ts + key_tile <= inner_len`, that is `ts <
+    // min(end, inner_len - (key_tile - 1))` (none where the first row is shorter than a tile), so the inner loop holds
+    // one register for its bound rather than the split's end and the first row's length
+    k.line(format!(
+        "max.u32 {inner_end}, {inner_len}, {};",
+        key_tile - 1
+    ));
+    k.line(format!(
+        "sub.u32 {inner_end}, {inner_end}, {};",
+        key_tile - 1
+    ));
+    k.line(format!("min.u32 {inner_end}, {inner_end}, {end};"));
     k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
     k.line(format!("setp.le.u32 {inner}, {tmp}, {inner_len};"));
     if let Some(inner_low) = inner_low {
@@ -3317,15 +3428,20 @@ fn paged_flash_split_built(
             }
         }
         // ---- the mask: a key at or past the row's length scores -inf (the keys left before the length, per row) ----
+        // An inner tile (every row of the block sees it whole: it ends within the first row's length and starts at or past
+        // the last row's first visible position, and a lane's rows lie between them) masks no key, so its copy of the walk
+        // emits no mask and holds no row's length or first visible position: those stay out of its loop's registers
         {
             let (key, bad, rem0, rem1) = (r(&mut k), p(&mut k), r(&mut k), r(&mut k));
-            k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
-            for (rem, len) in [(rem0, len0), (rem1, len1)] {
-                k.line(format!("sub.s32 {rem}, {len}, {key};"));
-                k.line(format!("max.s32 {rem}, {rem}, 0;"));
+            if guarded {
+                k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
+                for (rem, len) in [(rem0, len0), (rem1, len1)] {
+                    k.line(format!("sub.s32 {rem}, {len}, {key};"));
+                    k.line(format!("max.s32 {rem}, {rem}, 0;"));
+                }
             }
             // under a window, the keys before each row's first visible position (negative where there are none)
-            let before = lows.map(|(low0, low1, _)| {
+            let before = lows.filter(|_| guarded).map(|(low0, low1, _)| {
                 let (before0, before1) = (r(&mut k), r(&mut k));
                 k.line(format!("sub.s32 {before0}, {low0}, {key};"));
                 k.line(format!("sub.s32 {before1}, {low1}, {key};"));
@@ -3338,6 +3454,9 @@ fn paged_flash_split_built(
                     if windowed || wide_head || !half {
                         k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
                         k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
+                    }
+                    if !guarded {
+                        continue;
                     }
                     let offset = nt as u32 * 8 + (i as u32 & 1);
                     k.line(format!(
@@ -3671,10 +3790,12 @@ fn paged_flash_split_built(
                 }
                 // the cold path's registers: Q fragments it does not read wait in the thread's local memory until it ends, so
                 // the plain tile's register budget is the kernel's (ptxas holds the tile under its 255 registers, no spill)
-                let stashed = afr.len().min(PV_STASHED_FRAGMENTS[usize::from(!half)]);
+                // (those read from shared memory at the scores are not held here)
+                let held = &afr[q_shared as usize..];
+                let stashed = held.len().min(PV_STASHED_FRAGMENTS[usize::from(!half)]);
                 k.line(format!(".local .align 16 .b8 pv_stash[{}];", stashed * 16));
                 let stash = |k: &mut KernelBuilder, load: bool| {
-                    for (i, f) in afr.iter().take(stashed).enumerate() {
+                    for (i, f) in held.iter().take(stashed).enumerate() {
                         let regs = format!("{{{},{},{},{}}}", f[0], f[1], f[2], f[3]);
                         if load {
                             k.line(format!("ld.local.v4.b32 {regs}, [pv_stash+{}];", i * 16));
@@ -3882,11 +4003,7 @@ fn paged_flash_split_built(
         } else {
             // the next tile is inner where it starts before the split's end and ends within the block's first row (it
             // starts past the last row's first visible position, as this one did)
-            k.line(format!("setp.lt.u32 {inner}, {ts}, {end};"));
-            k.line(format!("add.u32 {tmp}, {ts}, {key_tile};"));
-            k.line(format!(
-                "setp.le.and.u32 {inner}, {tmp}, {inner_len}, {inner};"
-            ));
+            k.line(format!("setp.lt.u32 {inner}, {ts}, {inner_end};"));
             k.line(format!("@{inner} bra TILES_INNER;"));
             k.line("bra TILES;");
         }
@@ -3908,6 +4025,17 @@ fn paged_flash_split_built(
             k.line(format!("add.rn.f32 {l}, {l}, {other};"));
         }
     }
+    // the values' fold, once a record ([`super::paged_flash::ScaleFold`]): half accumulators are folded as halves
+    // whatever columns store them, so `f32` columns over half accumulators (built only for the test that holds the two
+    // records to one answer) carry the half columns' bits
+    if let Some(fold) = fold {
+        let folded = if o16.is_empty() {
+            record
+        } else {
+            RecordColumns::Half
+        };
+        emit_record_fold(&mut k, folded, (&o, &o16), fold.folds[1]);
+    }
     // half accumulators stored in `f32` columns are widened here; half columns keep them as they stand
     if record == RecordColumns::F32 {
         for (c, h) in o.iter().zip(&o16) {
@@ -3917,10 +4045,6 @@ fn paged_flash_split_built(
                 emit_half_widen(&mut k, *h, *c);
             }
         }
-    }
-    // the values' fold, once a record ([`super::paged_flash::ScaleFold`])
-    if let Some(fold) = fold {
-        emit_record_fold(&mut k, record, (&o, &o16), fold.folds[1]);
     }
     // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
     // (heads of 512: the even warp of a pair alone stores m and l, each warp its half of the columns)
@@ -6094,15 +6218,22 @@ mod tests {
     /// another; the sm_121a order digests unchanged) moved them, and the scaled pool's codes widened in registers beside
     /// the products at heads of 64, 128, 192 and 256 (2026-12-17: two stages of codes, no half tile, one meeting a tile;
     /// only those widths' `paged_flash_split_e4m3` texts moved, every other build's byte for byte, the sm_121a order
-    /// digests unchanged) moved them last.
+    /// digests unchanged) moved them, and the prompt tile's registers freed (2026-12-17: an inner tile's copy of the walk
+    /// emits no length or window mask, which masks no key there, and bounds its loop by one register,
+    /// `min(end, inner_len - (key_tile - 1))`, in every prompt tile build; at heads of 256 some Q fragments a lane reads
+    /// from shared memory at each tile's scores, [`q_shared_fragments`]; the same products in the same order, the sm_121a
+    /// order digests unchanged) moved them, and the values' fold of half accumulators applied as halves before their
+    /// widening moved them, and the scaled pool's road made a row by target (2026-12-17, [`codes_widened_in_registers`]:
+    /// sm_86 and sm_89 widen staged codes into the half tiles again, fewer instructions there; only their
+    /// `paged_flash_split_e4m3` texts at heads of 64, 128, 192 and 256 moved, the sm_121a text unchanged) moved them last.
     #[test]
     fn the_split_attention_kernels_without_a_selection_are_the_same_text() {
         assert_eq!(
             [Target::Sm86, Target::Sm89, Target::Sm121a].map(split_attention_text_digest),
             [
-                "590e832aafe22a91852d76bb25ba00f6f4f1d48dfdac35998d3ddb325d8c917a",
-                "590e832aafe22a91852d76bb25ba00f6f4f1d48dfdac35998d3ddb325d8c917a",
-                "9c5a41473bcc5413228c0b1885c203f0def120cee9c2ed2d1de104ff26404a63",
+                "86b61439eb627bbab92bcb254522c0fc3cef1f3d1cd532a32c367f637a3b6f61",
+                "86b61439eb627bbab92bcb254522c0fc3cef1f3d1cd532a32c367f637a3b6f61",
+                "0274abb96c1bd684c558c5224ef6f3558049ac6c8acd6fd2b12a7b61ae8c662c",
             ]
             .map(str::to_owned)
         );
@@ -8349,10 +8480,12 @@ mod flash_order {
                         split,
                     };
                     let most = layout.splits_a_block.unwrap_or(prompt_walk(t, head_dim));
+                    // a pool of codes, plain or scaled, is a byte an element: its launch takes the codes build's dynamic
+                    // memory (heads of 144 stage their codes past 48 KiB)
                     let launch =
                         paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, span, most)
                             .unwrap()
-                            .over_elements(head_dim, if codes { 1 } else { 2 });
+                            .over_elements(head_dim, if codes || e4m3 { 1 } else { 2 });
                     // the run's launches of tiles (first tile, tiles, first row, rows): the run, or a tile apiece
                     let (parts, group) = if layout.walk == Walk::Apart {
                         let parts = (first_tile..first_tile + count)
@@ -8394,7 +8527,7 @@ mod flash_order {
                                         m, per_seat, q_heads, head_dim, *span, most,
                                     )
                                     .unwrap()
-                                    .over_elements(head_dim, if codes { 1 } else { 2 })
+                                    .over_elements(head_dim, if codes || e4m3 { 1 } else { 2 })
                                 } else {
                                     launch
                                 };
