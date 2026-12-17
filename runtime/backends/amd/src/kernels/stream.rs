@@ -530,7 +530,7 @@ pub fn norm(
             (0x3c, Field::Word(magic(groups_word))),
             (
                 0x40,
-                Field::Pointer(quarter.map_or(0, |quarter| quarter.rows)),
+                Field::Pointer(quarter.and_then(|quarter| quarter.rows).unwrap_or(0)),
             ),
             (
                 0x48,
@@ -550,7 +550,8 @@ pub fn norm(
 /// (`kernel-forge`'s `stream::NORM_TILE_HALF_ARGUMENT`, `0x80`).
 #[derive(Clone, Copy, Debug)]
 pub struct Quartered {
-    pub rows: u64,
+    /// The `f32` quarter rows, `None` where only their half form is read.
+    pub rows: Option<u64>,
     pub half: Option<u64>,
     pub tile: bool,
 }

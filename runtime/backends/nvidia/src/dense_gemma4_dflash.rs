@@ -638,6 +638,11 @@ pub(crate) struct Gemma4Drafter {
     /// clears one): a seat that has not and rides a chained step lets its context go at once
     /// ([`Self::chained_step_lets_go`], the shared `draft_contexts::chained_step_lets_go`).
     asked_once: std::collections::HashSet<usize>,
+    /// **The seats the host's gate let go** (ABI 86's `let_go_drafting`, the review of 736e5e318): no draft of theirs is
+    /// asked, made beside another seat's ask or made ahead, and a draft kept for one answers nothing
+    /// ([`plan_leaving_out`]), whatever the shared bookkeeping still holds of a seat a copy in flight pins, until the seat's
+    /// next request's first promise takes it in ([`Self::take_in_let_go`]).
+    let_go: std::collections::HashSet<usize>,
     _small: Option<crate::driver::GrowableBuffer>,
     _accounts: Vec<tenta_cache::device_ledger::Account>,
 }
@@ -886,6 +891,7 @@ impl Gemma4Drafter {
             packing: None,
             verifying: HashMap::new(),
             asked_once: std::collections::HashSet::new(),
+            let_go: std::collections::HashSet::new(),
             _small: small,
             _accounts: held::class_accounts(
                 card,
@@ -1301,6 +1307,31 @@ impl Gemma4Drafter {
                 self.release(seat);
             }
         }
+    }
+
+    /// **The host's gate let `seat`'s request go for good** (ABI 86's `let_go_drafting`, the shared
+    /// [`DraftContexts::let_go_for_good`], as AMD's `Gemma4Drafter::let_go_for_good`): its feed note stands idle, so no
+    /// pass appends its rows and no chained step of it is held back for a draft, and its context goes now with its waiting
+    /// appends, where it waited out the shared idle passes; a seat a copy in flight pins goes at the next pass that carries
+    /// it ([`DraftContexts::note_pass`], whose seats' waiting appends [`Self::follow`] drops).
+    ///
+    /// The seat is marked let go until its next request ([`Self::take_in_let_go`]): no draft of it is asked or made, beside
+    /// another seat's ask or ahead of its own, and its next draft named by its last verify is forgotten.
+    pub(crate) fn let_go_for_good(&mut self, seat: usize) {
+        self.let_go.insert(seat);
+        self.verifying.remove(&seat);
+        self.asked_once.remove(&seat);
+        self.contexts.expect(seat, None);
+        if self.contexts.let_go_for_good(seat) {
+            self.drop_waiting(seat);
+        }
+    }
+
+    /// **`seat`'s next request starts** (its first promise): a seat the host's gate let go may be drafted again. Its
+    /// context, gone with the let-go or at the pass after it, starts again from position zero or at an attached prefix,
+    /// either of which drops whatever the shared bookkeeping kept of the last request.
+    pub(crate) fn take_in_let_go(&mut self, seat: usize) {
+        self.let_go.remove(&seat);
     }
 
     /// **A seat let go**: its context and its pending run gone, and its waiting appends with it ([`Self::drop_waiting`]).
@@ -2488,9 +2519,10 @@ impl Gemma4Drafter {
             contexts,
             table,
             mirror,
+            let_go,
             ..
         } = self;
-        contexts.plan_draft(requests, want, &mut |at, bytes| {
+        plan_leaving_out(contexts, let_go, requests, want, &mut |at, bytes| {
             write_row((table, mirror), None, at, bytes)
         })
     }
@@ -3533,11 +3565,111 @@ fn draft_pass_requests(max_rows: usize) -> usize {
     DRAFT_REQUESTS.min(max_rows / DRAFT_BLOCK).max(1)
 }
 
+/// **A draft's plan with the seats the host's gate let go left out** (ABI 86's `let_go_drafting`, the review of 736e5e318):
+/// a let-go seat's ask is answered empty and never reaches the shared plan (`DraftContexts::plan_draft`), so it is not
+/// noted asking, fed again or answered from a draft kept for it, and no let-go seat is drafted beside another seat's ask or
+/// ahead of its own (its context may still stand where a copy in flight pins it). Every other ask is the shared plan's,
+/// answered in `requests`' order.
+pub(crate) fn plan_leaving_out(
+    contexts: &mut DraftContexts,
+    let_go: &std::collections::HashSet<usize>,
+    requests: &[(usize, usize, u32)],
+    want: usize,
+    write: &mut draft_contexts::RowWrite<'_>,
+) -> draft_contexts::DraftPlan {
+    if let_go.is_empty() {
+        return contexts.plan_draft(requests, want, write);
+    }
+    let asked: Vec<(usize, usize, u32)> = requests
+        .iter()
+        .copied()
+        .filter(|(seat, ..)| !let_go.contains(seat))
+        .collect();
+    let plan = contexts.plan_draft(&asked, want, write);
+    let mut answered = plan.answers.into_iter();
+    let answers = requests
+        .iter()
+        .map(|(seat, ..)| {
+            if let_go.contains(seat) {
+                Vec::new()
+            } else {
+                answered.next().unwrap_or_default()
+            }
+        })
+        .collect();
+    let mut drafting = plan.drafting;
+    drafting.retain(|(seat, ..)| !let_go.contains(seat));
+    draft_contexts::DraftPlan { answers, drafting }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::driver::Driver;
     use crate::emitter::kernels::q8_gemm;
+
+    /// **A seat the host's gate let go is drafted on no road until its next request** (ABI 86's `let_go_drafting`, the
+    /// review of 736e5e318, [`plan_leaving_out`]): seat 1, whose last verify named its next draft and for which a draft was
+    /// run ahead and kept, is let go while a copy in flight pins its context, so the shared plan alone could still draft
+    /// it. Its own ask is answered empty (not from the kept draft) and drafts nothing; seat 0's ask drafts seat 0 alone,
+    /// not seat 1 beside it or ahead; taken in at its next request and run from position zero, seat 1 drafts again and the
+    /// last request's kept draft answers nothing.
+    ///
+    /// **Mutation caught:** a plan that hands the let-go seat's ask to the shared plan (answered `[9, 9, 9]`, drafted), one
+    /// that keeps it among the drafted seats (drafted ahead beside seat 0), or a take-in that keeps the mark.
+    #[test]
+    fn a_seat_let_go_is_drafted_on_no_road_until_its_next_request() {
+        let mut contexts = DraftContexts::new(3, 4096, 1024).expect("the bookkeeping");
+        let mut write = |_: usize, _: &[u8]| -> std::io::Result<()> { Ok(()) };
+        for seat in 0..3 {
+            let runs = contexts.plan_append(&[(seat, 0, 23, 0)], &mut write);
+            contexts.appended(&runs);
+        }
+        // seat 1's next draft named by its last verify, and a draft run ahead for it and kept
+        contexts.expect(1, Some((23, 7)));
+        let mut answers = vec![Vec::new()];
+        contexts.drafted(
+            &[(0, 23, 5)],
+            &[(1, 23, 7)],
+            vec![vec![9, 9, 9]],
+            &mut answers,
+        );
+        // let go under a copy in flight: the shared bookkeeping keeps its context
+        contexts.pin_seat(1, true);
+        assert!(!contexts.let_go_for_good(1), "a pinned context stays");
+        assert_eq!(contexts.held(1), Some(23));
+        let mut let_go = std::collections::HashSet::from([1]);
+        let own = plan_leaving_out(&mut contexts, &let_go, &[(1, 23, 7)], 3, &mut write);
+        assert_eq!(
+            own.answers,
+            vec![Vec::<u32>::new()],
+            "its own ask answers nothing"
+        );
+        assert!(own.drafting.is_empty(), "its own ask drafts nothing");
+        let other = plan_leaving_out(&mut contexts, &let_go, &[(0, 23, 5)], 3, &mut write);
+        assert!(
+            other.drafting.iter().all(|(seat, ..)| *seat != 1),
+            "another seat's ask drafts it neither beside nor ahead: {:?}",
+            other.drafting
+        );
+        assert_eq!(
+            other.drafting.first().map(|run| run.0),
+            Some(0),
+            "seat 0 drafts its own"
+        );
+        // its next request: taken in at its first promise, run from position zero
+        contexts.pin_seat(1, false);
+        let_go.remove(&1);
+        let runs = contexts.plan_append(&[(1, 0, 17, 0)], &mut write);
+        contexts.appended(&runs);
+        let next = plan_leaving_out(&mut contexts, &let_go, &[(1, 17, 4)], 3, &mut write);
+        assert_eq!(
+            next.answers,
+            vec![Vec::<u32>::new()],
+            "the last request's kept draft answers nothing"
+        );
+        assert_eq!(next.drafting, vec![(1, 17, 4)], "its next request drafts");
+    }
 
     /// **A degenerate draft row proposes nothing** ([`proposed_word`], Astra on AMD's mask, 2026-12-17): the row masked as
     /// `dflash_mask_words_f32` masks it (negative infinity at each listed word unless it holds a `NaN`), picked a window at

@@ -2609,6 +2609,11 @@ pub(crate) struct FlashDecode {
     pub(crate) combine_quantized: Option<Function>,
     /// The key-split tile kernel of a prompt pass (the half-precision cache), whose rows take the decode attention's bits.
     pub(crate) prompt_tiles: Option<Function>,
+    /// **The scaled pool's tile that keeps its planes' powers in the halves** where [`Self::prompt_tiles`] takes them
+    /// into the scales ([`paged_flash_split::CodePowers`], [`pass_attention::code_tiles_powers_in_halves`]): launched
+    /// for a layer whose scales [`paged_flash_split::CodePowers::of_layer`] keeps in the halves; `None` where the
+    /// builds are one.
+    pub(crate) prompt_tiles_powers_in_halves: Option<Function>,
     /// **The stacked decode kernel** (`paged_flash_decode_split_stacked_f16`, a windowed f16 pool under `f32`
     /// accumulators): a block takes a stack of a seat's run's rows, each row the bits of [`Self::decode`] alone; launched
     /// where a pass names its rows' run words (`PassAttention::runs`).
@@ -3616,6 +3621,7 @@ impl Engine {
                                         t,
                                         shape.head_dim,
                                         plan.accumulate,
+                                        paged_flash_split::CodePowers::Scales,
                                     )
                                 } else {
                                     paged_flash_split::paged_flash_prompt_split_f16(
@@ -3626,6 +3632,15 @@ impl Engine {
                                 })?,
                                 &mut keep,
                             )?),
+                            prompt_tiles_powers_in_halves: if kv_e4m3 {
+                                pass_attention::code_tiles_powers_in_halves(
+                                    card,
+                                    (shape.head_dim, plan),
+                                    &mut keep,
+                                )?
+                            } else {
+                                None
+                            },
                             stacked: None,
                             multiprocessors: card.info().multiprocessors,
                             plan,

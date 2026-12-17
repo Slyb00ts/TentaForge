@@ -131,10 +131,35 @@ pub(crate) fn selected_flash_decode(
         } else {
             paged_flash_split::paged_flash_prompt_split_selected_f16(t, head_dim, a, tile)
         })?),
+        prompt_tiles_powers_in_halves: None,
         stacked: None,
         multiprocessors: card.info().multiprocessors,
         plan,
     })
+}
+
+/// **The scaled pool's prompt tile that keeps its planes' powers in the halves** for heads of `head_dim` under `plan`
+/// ([`super::FlashDecode::prompt_tiles_powers_in_halves`]), where its build differs from the one whose powers ride the
+/// scales ([`paged_flash_split::code_powers_ride_the_scales`]); `None` elsewhere.
+///
+/// # Errors
+/// A kernel the emitter refuses for the width, or one the card does not load.
+pub(crate) fn code_tiles_powers_in_halves(
+    card: &std::sync::Arc<crate::driver::Card>,
+    (head_dim, plan): (u32, super::FlashDecodePlan),
+    keep: &mut Vec<std::sync::Arc<crate::driver::LoadedModule>>,
+) -> R<Option<Function>> {
+    let (t, a) = (plan.target, plan.accumulate);
+    if !paged_flash_split::code_powers_ride_the_scales(t, head_dim, a) {
+        return Ok(None);
+    }
+    let kernel = paged_flash_split::paged_flash_prompt_split_e4m3(
+        t,
+        head_dim,
+        a,
+        paged_flash_split::CodePowers::Halves,
+    );
+    Ok(Some(super::load_kernel(card, super::e(kernel)?, keep)?))
 }
 
 /// **The output product's quantised rows a combine writes** in place of the attention's `f32` rows, the kind
@@ -856,6 +881,16 @@ impl PassAttention<'_> {
             let fused = fused_by(quantized);
             self.decode_rows(k_pool, v_pool, (lo, hi), ring, fused)?;
             return Ok(fused);
+        };
+        // a layer of codes whose scales the planes' powers cannot ride takes the tile that keeps them in the halves
+        let tiles = match (self.cache_scales, fd.prompt_tiles_powers_in_halves.as_ref()) {
+            (Some((k_scale, _)), Some(in_halves))
+                if paged_flash_split::CodePowers::of_layer(self.scale, k_scale)
+                    == paged_flash_split::CodePowers::Halves =>
+            {
+                in_halves
+            }
+            _ => tiles,
         };
         // a pass of tiles writes the activation blocks alone (the K-quant combine has no tile road)
         let blocks = match self.quantized {

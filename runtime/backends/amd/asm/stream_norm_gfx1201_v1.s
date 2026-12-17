@@ -1980,12 +1980,14 @@
         v_mul_f32 v5, v40, v8
         v_mul_f32 v5, v5, v56
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored0
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered0
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered0:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored0
@@ -2041,12 +2043,14 @@
         v_mul_f32 v5, v41, v8
         v_mul_f32 v5, v5, v57
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored1
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered1
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered1:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored1
@@ -2102,12 +2106,14 @@
         v_mul_f32 v5, v42, v8
         v_mul_f32 v5, v5, v58
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored2
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered2
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered2:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored2
@@ -2163,12 +2169,14 @@
         v_mul_f32 v5, v43, v8
         v_mul_f32 v5, v5, v59
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored3
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered3
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered3:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored3
@@ -2224,12 +2232,14 @@
         v_mul_f32 v5, v44, v8
         v_mul_f32 v5, v5, v60
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored4
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered4
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered4:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored4
@@ -2285,12 +2295,14 @@
         v_mul_f32 v5, v45, v8
         v_mul_f32 v5, v5, v61
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored5
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered5
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered5:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored5
@@ -2346,12 +2358,14 @@
         v_mul_f32 v5, v46, v8
         v_mul_f32 v5, v5, v62
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored6
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered6
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered6:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored6
@@ -2407,12 +2421,14 @@
         v_mul_f32 v5, v47, v8
         v_mul_f32 v5, v5, v63
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored7
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered7
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered7:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored7
@@ -2468,12 +2484,14 @@
         v_mul_f32 v5, v48, v8
         v_mul_f32 v5, v5, v64
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored8
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered8
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered8:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored8
@@ -2529,12 +2547,14 @@
         v_mul_f32 v5, v49, v8
         v_mul_f32 v5, v5, v65
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored9
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered9
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered9:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored9
@@ -2590,12 +2610,14 @@
         v_mul_f32 v5, v50, v8
         v_mul_f32 v5, v5, v66
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored10
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered10
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered10:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored10
@@ -2651,12 +2673,14 @@
         v_mul_f32 v5, v51, v8
         v_mul_f32 v5, v5, v67
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored11
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered11
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered11:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored11
@@ -2712,12 +2736,14 @@
         v_mul_f32 v5, v52, v8
         v_mul_f32 v5, v5, v68
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored12
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered12
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered12:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored12
@@ -2773,12 +2799,14 @@
         v_mul_f32 v5, v53, v8
         v_mul_f32 v5, v5, v69
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored13
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered13
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered13:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored13
@@ -2834,12 +2862,14 @@
         v_mul_f32 v5, v54, v8
         v_mul_f32 v5, v5, v70
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored14
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered14
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered14:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored14
@@ -2895,12 +2925,14 @@
         v_mul_f32 v5, v55, v8
         v_mul_f32 v5, v5, v71
         global_store_dword v22, v5, s[4:5]
-        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
-        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
-        s_cmp_eq_u64 s[32:33], 0
-        s_cbranch_scc1 .Ln_stored15
+        // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
+        // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        // where it is named, from the same quarter: a read whose products take the half form alone names no rows
         v_mul_f32 v23, 0.25, v5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_unquartered15
         global_store_dword v22, v23, s[32:33]
+.Ln_unquartered15:
         v_lshrrev_b32 v28, 2, v22
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Ln_stored15

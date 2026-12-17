@@ -3501,9 +3501,10 @@ pub(crate) fn speculative_verify_table() -> SpeculativeVerifyApi {
     }
 }
 
-/// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go. The seat is admitted as every group 22 word's
-/// and the word answers `OK` with no effect yet: the drafter lets the seat go by its idle rule
-/// (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`) until this backend adopts the word.
+/// **ABI 86 `let_go_drafting`**: the host's gate let the seat's request go for good. The seat is admitted as every group
+/// 22 word's, then the model's drafters let it go now (`ServedModel::let_go_drafting`): Gemma 4's (one card, every rank
+/// of the dense group, the Stream engine's shared drafter) through the shared `DraftContexts::let_go_for_good`, the
+/// hybrid's (one card, every rank of its group) by giving its ring back. `OK` with no effect where no drafter is attached.
 extern "C" fn let_go_drafting(seat: *const SeatContextRepr) -> Status {
     crate::plugin::reason::word(|| {
         let Ok(seat) = read(seat) else {
@@ -3512,7 +3513,7 @@ extern "C" fn let_go_drafting(seat: *const SeatContextRepr) -> Status {
         finish_unit(with_seat(
             &seat,
             GroupFunction::LetGoDrafting,
-            |_, _| Ok(()),
+            |served, _| served.let_go_drafting(seat.slot),
         ))
     })
 }

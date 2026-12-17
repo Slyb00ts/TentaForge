@@ -80,8 +80,8 @@ pub(crate) struct StreamLayout {
     pub(crate) stream: u64,
     /// The stream normalised against the norm's weight (`f32`, `width` a row): the mean's branches.
     pub(crate) normed: u64,
-    /// The stream normalised against a quarter of the weight (`f32`, `width` a row), the products' operand before its
-    /// half form; then the `up` product's output.
+    /// The `up` product's output (`f32`, `width` a row). The read's norm writes no quarter rows here: the products read
+    /// only their half form (2026-12-17), and only a card test names them.
     pub(crate) quarter: u64,
     /// The products' half-precision operand (`width` halves a row).
     pub(crate) half: u64,
@@ -783,10 +783,11 @@ fn read_folding(
         group: l.hidden,
     };
     let mut plan = Vec::with_capacity(9);
-    // **One norm writes the normed rows, their quarter and the quarter's half form** (the read was two norms, the
-    // second over the gains times a quarter, and a conversion): `(x · r) · w · 0.25` is the second norm's
-    // `(x · r) · (w / 4)` bit for bit, a power of two's product being exact. One row's half form is the single-token
-    // products' flat order, several rows' the products' tile (`PrefillHalf`'s layout, its conversion gone)
+    // **One norm writes the normed rows and the half form of their quarter** (the read was two norms, the second over
+    // the gains times a quarter, and a conversion): `(x · r) · w · 0.25` is the second norm's `(x · r) · (w / 4)` bit for
+    // bit, a power of two's product being exact. One row's half form is the single-token products' flat order, several
+    // rows' the products' tile (`PrefillHalf`'s layout, its conversion gone). The quarter's `f32` rows are not stored:
+    // the `up` product overwrote them before anything read them (2026-12-17, a quarter of the norm's bytes)
     let flat = count == 1;
     plan.push(
         norm(
@@ -801,7 +802,7 @@ fn read_folding(
             l.branches,
             epsilon,
             Some(Quartered {
-                rows: scratch.at(l.quarter),
+                rows: None,
                 half: Some(scratch.at(l.half)),
                 tile: !flat,
             }),
@@ -865,7 +866,7 @@ fn read_folding(
             .map_err(refused)?,
         );
     }
-    // the `up` product's output lands over the quarter rows, which nothing reads past the half form above
+    // the `up` product's output lands in the quarter rows' buffer, which the norm above no longer writes
     let mut up = (at.up)(scratch.at(l.low_half), scratch.at(l.quarter));
     // a key of the `up` product is a row group of one branch, met by the four branches' workgroups of it
     let folds_mix = folds

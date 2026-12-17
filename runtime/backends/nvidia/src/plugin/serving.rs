@@ -1338,6 +1338,14 @@ pub(crate) trait StepEngine {
     fn dflash_start_at(&mut self, slot: usize, position: usize);
     /// Ends seat `slot`'s drafting sequence: its ring goes back to the drafter's pool.
     fn dflash_release(&mut self, _slot: usize) {}
+    /// **The host's gate let seat `slot`'s request go for good** (ABI 86's `let_go_drafting`): from now on the drafter
+    /// feeds the seat nothing and lets its context (or ring) go now, where it waited out the shared idle passes
+    /// (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`); a run from position zero (the seat's next request)
+    /// starts it again. Nothing for an engine without a drafter.
+    fn dflash_let_go(&mut self, _slot: usize) {}
+    /// **Seat `slot`'s next request starts** (its first promise, where a left-out seat is taken in): a seat the host's gate
+    /// let go ([`StepEngine::dflash_let_go`]) may be drafted again. Nothing for an engine without a drafter.
+    fn dflash_take_in(&mut self, _slot: usize) {}
     /// Notes the seats between requests (no promise) for the drafter (see [`Engine::dflash_note_idle`]).
     fn dflash_note_idle(&mut self, _idle: &[usize]) {}
     /// Whether seat `slot` holds a drafter ring now (see [`Engine::dflash_ring_held`]); none for an engine without one.
@@ -2007,6 +2015,14 @@ impl StepEngine for Engine {
 
     fn dflash_release(&mut self, slot: usize) {
         Self::dflash_release(self, slot);
+    }
+
+    fn dflash_let_go(&mut self, slot: usize) {
+        Self::dflash_let_go(self, slot);
+    }
+
+    fn dflash_take_in(&mut self, slot: usize) {
+        Self::dflash_take_in(self, slot);
     }
 
     fn dflash_note_idle(&mut self, idle: &[usize]) {
@@ -3166,9 +3182,11 @@ impl<E: StepEngine> ServedModel<E> {
             .get(seat)
             .copied()
             .unwrap_or(0);
-        // (a request's first promise may draft again, whatever the seat's last request did)
+        // (a request's first promise may draft again, whatever the seat's last request did: left out, or let go by the
+        // host's gate, ABI 86)
         if before == 0 && positions > 0 {
             self.engine.drafter_leave_out(seat, false);
+            self.engine.dflash_take_in(seat);
             self.engine.state_draft(seat, true);
         }
         let short = self.reserve_in_extents(seat, positions)?;
@@ -4594,6 +4612,13 @@ impl<E: StepEngine> ServedModel<E> {
             self.shares.renumber(&moves);
             self.seat_image.renumber(&moves);
         }
+    }
+
+    /// **ABI 86's `let_go_drafting`**: the host's gate let seat `slot`'s request go for good, so the model's drafters (every
+    /// rank's of a group) let it go now ([`StepEngine::dflash_let_go`]). Nothing where no drafter is attached.
+    pub(crate) fn let_go_drafting(&mut self, slot: u32) -> NvidiaResult<()> {
+        self.engine.dflash_let_go(index(slot)?);
+        Ok(())
     }
 
     pub(crate) fn release_seat(&mut self, slot: u32) -> NvidiaResult<()> {

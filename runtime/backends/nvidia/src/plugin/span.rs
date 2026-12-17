@@ -3325,6 +3325,36 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn dflash_let_go(&mut self, slot: usize) {
+        match self {
+            Self::Card(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
+            Self::Dense(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
+            Self::Stream(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
+            Self::StreamSpan(engine) => StepEngine::dflash_let_go(&mut **engine, slot),
+            Self::StreamGroup(engine) => StepEngine::dflash_let_go(&mut engine.engine, slot),
+            Self::Group(group) => group.engine.dflash_let_go(slot),
+            Self::DenseGroup(group) => group
+                .engine
+                .every_drafter(|rank| StepEngine::dflash_let_go(rank, slot)),
+            _ => {}
+        }
+    }
+
+    fn dflash_take_in(&mut self, slot: usize) {
+        match self {
+            Self::Card(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
+            Self::Dense(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
+            Self::Stream(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
+            Self::StreamSpan(engine) => StepEngine::dflash_take_in(&mut **engine, slot),
+            Self::StreamGroup(engine) => StepEngine::dflash_take_in(&mut engine.engine, slot),
+            Self::Group(group) => group.engine.dflash_take_in(slot),
+            Self::DenseGroup(group) => group
+                .engine
+                .every_drafter(|rank| StepEngine::dflash_take_in(rank, slot)),
+            _ => {}
+        }
+    }
+
     fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
         match self {
             Self::Dense(engine) => StepEngine::dflash_chain_refusal(&**engine, slot, position),
@@ -4101,7 +4131,9 @@ pub(crate) fn tensor_placement_with(
     .map_err(|e| e.to_string())?;
     let limits = placement::with_state_pool(limits, &whole, card_total);
     let exchange = crate::tp::exchange_bytes(&whole, &limits, ranks);
-    // the load's table row holds one block more than the window needs (`plan_workspace`), which the splits count
+    // the load's table row holds one block more than the window needs (`plan_workspace`): a rank allocates its buffers
+    // at it (the 27B's two rotary tables and its block table at 131,072 positions and 1,024 rows each cross a 2 MiB
+    // granule past the window's figure, 6 MiB a rank), so the rank's own figures are priced at it
     let loaded = EngineLimits {
         max_blocks: limits.max_blocks + 1,
         ..limits
@@ -4113,7 +4145,7 @@ pub(crate) fn tensor_placement_with(
     let registered: Vec<u64> = shapes
         .iter()
         .flat_map(|rank| {
-            rank.host_pinned_pieces(&limits, 1)
+            rank.host_pinned_pieces(&loaded, 1)
                 .into_iter()
                 .chain(Some(kept).filter(|bytes| *bytes > 0))
         })
@@ -4128,7 +4160,7 @@ pub(crate) fn tensor_placement_with(
         .iter()
         .map(|rank| {
             let mut parts = rank.working_parts(
-                &limits,
+                &loaded,
                 4,
                 (
                     tenta_cache::one_budget::PoolMode::Seats,
@@ -5516,14 +5548,15 @@ mod tests {
         let rank_shape = crate::tp::rank_shapes(&placement::engine_shape(&shape).unwrap(), 4)
             .unwrap()
             .remove(0);
-        let rank_working = rank_shape.working_bytes(&limits);
+        // a rank's own figures at the load's limits (its table row one block past the window)
         let loaded = EngineLimits {
             max_blocks: limits.max_blocks + 1,
             ..limits
         };
+        let rank_working = rank_shape.working_bytes(&loaded);
         let rank_split = rank_shape.split_workspace_held(&loaded) as u64;
         let rank_parts = rank_shape.working_parts(
-            &limits,
+            &loaded,
             4,
             (
                 tenta_cache::one_budget::PoolMode::Seats,
@@ -5569,6 +5602,35 @@ mod tests {
         let pair = tensor_placement(&shape, &query(2), None, None).unwrap();
         tenta_device::plugin::repr::admit_tensor_placement(&query(2), 4, &pair).unwrap();
         assert!(pair.iter().all(|rank| rank.weight_bytes == 10_560_001_024));
+    }
+
+    /// **A rank's buffers are priced at the load's table row** (one block past the window, `plan_workspace`): a rank of
+    /// the 27B pair at 131,072 positions and 1,024 rows, whose two rotary tables and block table each cross a 2 MiB
+    /// granule past the window's figure, is priced 6 MiB more than at the window's, and the group's working figure is
+    /// its widest rank's at the load's limits beside the exchange (no split workspace: a rank of the 27B holds the
+    /// one-row attention).
+    /// **Mutation caught:** the ranks' buffers priced at the window's limits (the reviewed tree's figure).
+    #[test]
+    fn a_ranks_buffers_are_priced_at_the_loads_table_row() {
+        let engine = placement::engine_shape(&qwen38_27b()).unwrap();
+        let limits = placement::engine_limits_rows(1, 131_072, 1024, 1024, None).unwrap();
+        let loaded = EngineLimits {
+            max_blocks: limits.max_blocks + 1,
+            ..limits
+        };
+        let ranks = crate::tp::rank_shapes(&engine, 2).unwrap();
+        let widest = |at: &EngineLimits| {
+            ranks
+                .iter()
+                .map(|rank| rank.working_bytes(at))
+                .max()
+                .unwrap()
+        };
+        assert_eq!(widest(&loaded) - widest(&limits), 6 << 20);
+        assert_eq!(
+            placement::tensor_rank_working_bytes(&engine, 2, &limits),
+            Some(widest(&loaded) + crate::tp::exchange_bytes(&engine, &limits, 2))
+        );
     }
 
     /// **A rank's exchange charges the graphs it records, not the most it could**: a rank records every decode count up to

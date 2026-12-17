@@ -425,7 +425,9 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
             device(&mut runner, &floats(&y)),
             device(&mut runner, &floats(&mix)),
         );
-        let run = |runner: &mut DispatchRunner, fused: bool| {
+        // `quartered`: the norm names its `f32` quarter rows; `halves`: it writes the half form at every count (the
+        // tile past one row), as a stream read's norm does
+        let run = |runner: &mut DispatchRunner, fused: bool, quartered: bool, halves: bool| {
             let rows = device(runner, &floats(&stream));
             let normed = runner
                 .allocate_device((count * width * 4) as u64)
@@ -488,9 +490,9 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
                 BRANCHES,
                 1e-6,
                 Some(Quartered {
-                    rows: quarter.va(),
-                    half: (count == 1).then(|| half.va()),
-                    tile: false,
+                    rows: quartered.then(|| quarter.va()),
+                    half: (count == 1 || halves).then(|| half.va()),
+                    tile: halves && count > 1,
                 }),
             )
             .expect("the norm");
@@ -513,13 +515,30 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
             runner.submit(&plan).expect("the read runs");
             let mut answer = rows.read_f32(0, count * width).expect("read");
             answer.extend(normed.read_f32(0, count * width).expect("read"));
-            answer.extend(quarter.read_f32(0, count * width).expect("read"));
+            if quartered {
+                answer.extend(quarter.read_f32(0, count * width).expect("read"));
+            }
             let mut halves = vec![0_u8; count * width * 2];
             half.read(0, &mut halves).expect("read");
             (answer, halves)
         };
-        let (fused, fused_half) = run(&mut runner, true);
-        let (plain, plain_half) = run(&mut runner, false);
+        let (fused, fused_half) = run(&mut runner, true, true, false);
+        let (plain, plain_half) = run(&mut runner, false, true, false);
+        // **a norm that names no quarter rows writes the stream, the normed rows and the half form it writes naming
+        // them** (a stream read's norm, whose products read the half form alone: 2026-12-17)
+        let (named, named_half) = run(&mut runner, true, true, true);
+        let (unnamed, unnamed_half) = run(&mut runner, true, false, true);
+        assert!(
+            named[..2 * count * width]
+                .iter()
+                .zip(&unnamed)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{count} rows over {slices} slices, y in {y_slices}: naming no quarter rows moved the stream or the norm"
+        );
+        assert_eq!(
+            named_half, unnamed_half,
+            "{count} rows over {slices} slices, y in {y_slices}: naming no quarter rows moved the half form"
+        );
         let differing = fused
             .iter()
             .zip(&plain)
@@ -1197,7 +1216,7 @@ fn qwen4_a_pairs_sum_folded_into_the_read_answers_the_cleared_rows_sum() {
                 BRANCHES,
                 1e-6,
                 Some(Quartered {
-                    rows: quarter.va(),
+                    rows: Some(quarter.va()),
                     half: None,
                     tile: false,
                 }),

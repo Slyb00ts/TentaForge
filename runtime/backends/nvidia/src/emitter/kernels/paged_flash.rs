@@ -453,6 +453,16 @@ impl ScaleFold {
         }
         Ok(Self { powers, folds })
     }
+
+    /// **The host's split of a positive normal scale `s`** as [`Self::load`] splits it on the card: `(2^e, s / 2^e)`,
+    /// `e` the exponent of `s` held to -14 ..= 7, both exact.
+    pub(super) fn split(scale: f32) -> (f32, f32) {
+        let biased = ((scale.to_bits() >> 23) & 0xff).clamp(113, 134);
+        (
+            f32::from_bits(biased << 23),
+            f32::from_bits((254 - biased) << 23) * scale,
+        )
+    }
 }
 
 pub(super) fn emit_piece_split(k: &mut KernelBuilder, key: Reg, part: Reg, piece: Reg, parts: u32) {
@@ -1258,6 +1268,13 @@ mod tests {
                         target,
                         d,
                         AttentionAccumulate::F32,
+                        crate::emitter::kernels::paged_flash_split::CodePowers::Scales,
+                    ),
+                    crate::emitter::kernels::paged_flash_split::paged_flash_prompt_split_e4m3(
+                        target,
+                        d,
+                        AttentionAccumulate::F32,
+                        crate::emitter::kernels::paged_flash_split::CodePowers::Halves,
                     ),
                     crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_f16(
                         target,

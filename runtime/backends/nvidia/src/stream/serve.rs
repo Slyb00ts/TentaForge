@@ -655,6 +655,18 @@ impl StepEngine for NvidiaStreamEngine {
         }
     }
 
+    fn dflash_let_go(&mut self, slot: usize) {
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter.let_go_for_good(slot);
+        }
+    }
+
+    fn dflash_take_in(&mut self, slot: usize) {
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter.take_in_let_go(slot);
+        }
+    }
+
     fn dflash_expect(&mut self, slot: usize, first: usize, tokens: &[u32], greedy: Option<&[u32]>) {
         if let Some(drafter) = self.shared_drafter_mut() {
             drafter

@@ -510,6 +510,18 @@ impl StepEngine for DenseEngine {
         }
     }
 
+    fn dflash_let_go(&mut self, slot: usize) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.let_go_for_good(slot);
+        }
+    }
+
+    fn dflash_take_in(&mut self, slot: usize) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.take_in_let_go(slot);
+        }
+    }
+
     fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
         self.gemma4_drafter()
             .and_then(|drafter| drafter.contexts().chain_refusal(slot, position, 0))

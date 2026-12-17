@@ -17,7 +17,7 @@ use tenta_backend_nvidia::{
             paged_flash_decode_split_windowed_f16,
         },
         paged_flash_split::{
-            paged_flash_combine_f32, paged_flash_combine_windowed_f32,
+            CodePowers, paged_flash_combine_f32, paged_flash_combine_windowed_f32,
             paged_flash_prompt_split_e4m3, paged_flash_prompt_split_f16,
             paged_flash_prompt_split_windowed_f16, paged_flash_prompt_split_windowed_fp8,
         },
@@ -47,7 +47,7 @@ fn main() {
             paged_flash_decode_split_f16(target, d, accumulate),
             paged_flash_decode_split_e4m3(target, d, accumulate),
             paged_flash_prompt_split_f16(target, d, accumulate),
-            paged_flash_prompt_split_e4m3(target, d, accumulate),
+            paged_flash_prompt_split_e4m3(target, d, accumulate, CodePowers::Scales),
         ] {
             feed(kernel.expect("builds").image.text().as_bytes());
         }
@@ -75,7 +75,10 @@ fn main() {
             kernels.push(paged_flash_combine_f32(target, d, accumulate));
             kernels.push(paged_flash_combine_windowed_f32(target, d, accumulate));
             if d != 512 {
-                kernels.push(paged_flash_prompt_split_e4m3(target, d, accumulate));
+                // both roads of the planes' powers (one file where they are one build)
+                for powers in [CodePowers::Scales, CodePowers::Halves] {
+                    kernels.push(paged_flash_prompt_split_e4m3(target, d, accumulate, powers));
+                }
                 kernels.push(paged_flash_decode_split_e4m3(target, d, accumulate));
             }
         }

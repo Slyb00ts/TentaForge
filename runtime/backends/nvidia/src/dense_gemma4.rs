@@ -5224,6 +5224,7 @@ impl Gemma4Kernels {
                     None
                 },
                 prompt_tiles: Some(load_kernel(card, e(tiles)?, &mut keep)?),
+                prompt_tiles_powers_in_halves: None,
                 // a verify run's rows a stack a block where the accumulation is `f32` (the stacked kernel's only build)
                 stacked: if windowed
                     && !sliced

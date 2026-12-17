@@ -65,6 +65,59 @@ const fn codes_widened_in_registers(target: Target) -> bool {
     matches!(target, Target::Sm121a)
 }
 
+/// **Where the scaled pool's prompt tile takes its planes' powers** (the `2^e` of each of a layer's scales,
+/// [`super::paged_flash::ScaleFold`]). Every reader multiplies them into the widened half pairs; the tile whose codes
+/// are widened in registers under `f32` accumulators ([`code_powers_ride_the_scales`]) may instead take the keys' into
+/// the score scale (`k_scale` itself) and the values' into the record (`v_scale`), a product a fragment fewer, with the
+/// same bits only where the score scale's product with `k_scale` is exact ([`Self::of_layer`]). A layer's scales
+/// choose, on the host, never a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodePowers {
+    /// `2^e` multiplies every widened half pair.
+    Halves,
+    /// The keys' `2^e` rides the score scale and the values' the record.
+    Scales,
+}
+
+impl CodePowers {
+    /// **The road a layer takes** under the scores' scale `scale` (the launch's `scale`) and its keys' `k_scale` (a
+    /// positive normal number, `engine::layer_cache_scales`): [`Self::Scales`] where the score multiplier that road
+    /// forms, `scale2 * k_scale` (`scale2 = scale * log2 e`, each product rounded in `f32` as the kernel rounds it), is
+    /// finite and exactly `2^e` times `scale2 * fold`, the multiplier of the halves' road (`2^e` and `fold` the keys'
+    /// split): then each score is one rounding of the same real number on both roads. Else [`Self::Halves`]: where
+    /// `scale2 * k_scale` falls among `f32`'s subnormals (a `k_scale` near the least normal: at 2^-126 and heads of 256
+    /// the scores' road had rounded a record's maximum a unit past the decode attention's) or past its largest. The values need no choice: `v_scale` is its `2^e` times its fold exactly for every positive
+    /// normal scale, so a record times `v_scale` and the record of the halves' road (`2^e` times it) times the fold are
+    /// one rounding of one product.
+    #[must_use]
+    pub fn of_layer(scale: f32, k_scale: f32) -> Self {
+        let scale2 = scale * f32::from_bits(0x3FB8_AA3B);
+        let (power, fold) = super::paged_flash::ScaleFold::split(k_scale);
+        let ridden = scale2 * k_scale;
+        if ridden.is_finite() && f64::from(ridden) == f64::from(scale2 * fold) * f64::from(power) {
+            Self::Scales
+        } else {
+            Self::Halves
+        }
+    }
+}
+
+/// **Whether [`paged_flash_prompt_split_e4m3`] builds two roads of its planes' powers** ([`CodePowers`]) at heads of
+/// `head_dim` under `accumulate` on `target`: the codes widened in registers ([`codes_widened_in_registers`], heads of
+/// whole 64 columns below 512) under `f32` accumulators (a half sum's range is not a power's, so half accumulators keep
+/// `2^e` in the halves). Every other build is one, whichever road it is asked.
+#[must_use]
+pub const fn code_powers_ride_the_scales(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> bool {
+    codes_widened_in_registers(target)
+        && head_dim.is_multiple_of(64)
+        && head_dim != PAGED_FLASH_WIDE_HEAD
+        && matches!(accumulate, AttentionAccumulate::F32)
+}
+
 /// **The Q fragments a lane of the prompt tile reads from shared memory** at each tile's scores, right before their
 /// products, rather than holding them across the tile (heads of 256 without a window, a selection or the ring; the f16
 /// pool's tile and the E4M3 pool's codes widened in registers): the registers its `f32` output accumulators and the
@@ -1220,22 +1273,24 @@ pub fn paged_flash_prompt_split_windowed_f16(
     )
 }
 
-/// Builds `paged_flash_split_e4m3_d{head_dim}`: [`paged_flash_prompt_split_f16`] over an E4M3 pool (a pool row is `head_dim` code
+/// Builds `paged_flash_split_e4m3_d{head_dim}` (`_ph` the road of `powers` [`CodePowers::Halves`] where the two differ,
+/// [`code_powers_ride_the_scales`]): [`paged_flash_prompt_split_f16`] over an E4M3 pool (a pool row is `head_dim` code
 /// bytes read under the layer's static `k_scale` and `v_scale`, the launch's last words, folded as every reader of the
 /// pool folds them, [`super::paged_flash::ScaleFold`]).
 ///
 /// **At heads whose rows are whole 64 columns (64, 128, 192, 256), on a target whose row says so
-/// ([`codes_widened_in_registers`]: sm_121a), its codes are widened in registers**: a tile's key and
-/// value codes are copied a tile ahead into one of two stages (rows of `head_dim + 16` bytes, a static array: 20 KiB at
-/// heads of 64, 36 KiB at 128, 26 KiB at 192, 34 KiB at 256, where the half tiles and one staging took 24, 48, 36 and 48
-/// KiB), and each warp builds its matrix fragments from them right before its products, `value(code) * 2^e` as
+/// ([`codes_widened_in_registers`]: sm_121a), its codes are widened in registers**: a tile's key and value codes are
+/// copied a tile ahead into one of two stages (rows of `head_dim + 16` bytes, a static array: 20 KiB at heads of 64, 36
+/// KiB at 128, 26 KiB at 192, 34 KiB at 256, where the half tiles and one staging took 24, 48, 36 and 48 KiB), and each
+/// warp builds its matrix fragments from them right before its products, `value(code) * 2^e` as
 /// [`super::paged_flash::CodePiece::scaled`] widens them (under `f32` accumulators `2^e` rides the score scale and the
-/// record instead): a key fragment's four codes one word (a step of keys permuted in place at the tile's meeting), a
-/// value fragment's codes of a row and the row after it paired (the output's columns permuted inside a 64-column group,
-/// each column summing the same products in the same key order, its record the same). No half tile is written and a
-/// tile has one block-wide meeting; the products, their order and a row's bits are those of the half tiles. Other widths
-/// and targets widen a staged tile into half tiles at the tile's start. At heads of 256 the register road reads some of a
-/// lane's Q fragments from shared memory past the stages at each tile's scores ([`q_shared_fragments`]: 6 KiB on sm_121a).
+/// record instead where `powers` says so, [`CodePowers`]): a key fragment's four codes one word (a step of keys
+/// permuted in place at the tile's meeting), a value fragment's codes of a row and the row after it paired (the
+/// output's columns permuted inside a 64-column group, each column summing the same products in the same key order, its
+/// record the same). No half tile is written and a tile has one block-wide meeting; the products, their order and a
+/// row's bits are those of the half tiles. Other widths and targets widen a staged tile into half tiles at the tile's
+/// start. At heads of 256 the register road reads some of a lane's Q fragments from shared memory past the stages at
+/// each tile's scores ([`q_shared_fragments`]: 6 KiB on sm_121a).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -1243,13 +1298,14 @@ pub fn paged_flash_prompt_split_e4m3(
     target: Target,
     head_dim: u32,
     accumulate: AttentionAccumulate,
+    powers: CodePowers,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_split(
+    paged_flash_split_built(
         target,
         head_dim,
-        true,
+        (Some(powers), false),
         accumulate,
-        false,
+        (false, false),
         RecordColumns::of(accumulate),
         None,
     )
@@ -1342,7 +1398,7 @@ fn paged_flash_split(
     paged_flash_split_built(
         target,
         head_dim,
-        (e4m3, false),
+        (e4m3.then_some(CodePowers::Scales), false),
         accumulate,
         (windowed, false),
         record,
@@ -1365,7 +1421,7 @@ pub fn paged_flash_prompt_split_windowed_fp8(
     paged_flash_split_built(
         target,
         head_dim,
-        (false, true),
+        (None, true),
         accumulate,
         (true, false),
         RecordColumns::of(accumulate),
@@ -1373,17 +1429,20 @@ pub fn paged_flash_prompt_split_windowed_fp8(
     )
 }
 
-/// [`paged_flash_split`], and (`codes`) its reads of the plain E4M3 pool ([`paged_flash_prompt_split_windowed_fp8`]).
+/// [`paged_flash_split`], and (`codes`) its reads of the plain E4M3 pool ([`paged_flash_prompt_split_windowed_fp8`]);
+/// `e4m3` the scaled pool's road of its planes' powers ([`CodePowers`]), `None` no scaled pool.
 #[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
 fn paged_flash_split_built(
     target: Target,
     head_dim: u32,
-    (e4m3, codes): (bool, bool),
+    (e4m3, codes): (Option<CodePowers>, bool),
     accumulate: AttentionAccumulate,
     (windowed, sliced): (bool, bool),
     record: RecordColumns,
     selected: Option<PromptTile>,
 ) -> Result<PtxKernel, EmitError> {
+    let powers = e4m3;
+    let e4m3 = powers.is_some();
     if codes && (e4m3 || !windowed || selected.is_some()) {
         return Err(EmitError::BadOperand(
             "the plain E4M3 pool is read under a window, without a selection",
@@ -1458,6 +1517,18 @@ fn paged_flash_split_built(
         && !ring
         && d.is_multiple_of(64)
         && codes_widened_in_registers(target);
+    // **the register road's powers ride the `f32` scales** where the build is asked so ([`CodePowers`]): a fragment's
+    // halves are the codes' values, not times `2^e`, and the keys' `2^e` multiplies the score scale and the values' the
+    // record's, so each scale is the layer's own (`fold * 2^e`, exactly `s`). Bit for bit the products of `2^e` times
+    // the halves: a half times a half is exact in the tensor cores' `f32` sums, which align each sum to its largest
+    // term (so a power of two on one operand moves every sum by that power and rounds it alike: no term reaches `f32`'s
+    // subnormals, the least `2^-24 * 2^-9`), and a score or an output times `fold` then `2^e` is the one rounding of it
+    // times `s` while the score multiplier `scale2 * k_scale` is exact, which the host holds a layer to
+    // ([`CodePowers::of_layer`]). Half accumulators keep `2^e` in the halves (a half sum's range is not a power's).
+    let two_roads = in_registers && code_powers_ride_the_scales(target, d, accumulate);
+    let powers_in_scales = two_roads && powers == Some(CodePowers::Scales);
+    // (the build that keeps them in the halves where the two differ, named apart)
+    let powers_in_halves = two_roads && powers == Some(CodePowers::Halves);
     let code_pitch = d + 16;
     let code_plane = key_tile * code_pitch;
     let code_stage = 2 * code_plane;
@@ -1494,6 +1565,8 @@ fn paged_flash_split_built(
                 "_sel_fold"
             } else if selected {
                 "_sel"
+            } else if powers_in_halves {
+                "_ph"
             } else {
                 ""
             }
@@ -2037,14 +2110,7 @@ fn paged_flash_split_built(
     } else {
         None
     };
-    // **the register road's powers ride the `f32` scales** (codes widened in registers by `cvt.rn.f16x2.e4m3x2`, `f32`
-    // accumulators): a fragment's halves are the codes' values, not times `2^e`, and the keys' `2^e` multiplies the score
-    // scale and the values' the record's, so each scale is the layer's own (`fold * 2^e`, exactly `s`). Bit for bit the
-    // products of `2^e` times the halves: a half times a half is exact in the tensor cores' `f32` sums, which align each
-    // sum to its largest term (so a power of two on one operand moves every sum by that power and rounds it alike: no
-    // term reaches `f32`'s subnormals, the least `2^-24 * 2^-9`), and a score or an output times `fold` then `2^e` is the
-    // one rounding of it times `s`. Half accumulators keep `2^e` in the halves (a half sum's range is not a power's).
-    let powers_in_scales = in_registers && !half && target == Target::Sm121a;
+    // the register road's powers riding the `f32` scales (`powers_in_scales`): the keys' scale is `k_scale` itself
     if let Some(fold) = fold {
         if powers_in_scales {
             let k_scale = k.ld_param("k_scale")?;
@@ -4977,7 +5043,7 @@ pub fn paged_flash_prompt_split_windowed_sliced_f16(
     paged_flash_split_built(
         target,
         head_dim,
-        (false, false),
+        (None, false),
         accumulate,
         (true, true),
         RecordColumns::of(accumulate),
@@ -4998,7 +5064,7 @@ pub fn paged_flash_prompt_split_windowed_sliced_fp8(
     paged_flash_split_built(
         target,
         head_dim,
-        (false, true),
+        (None, true),
         accumulate,
         (true, true),
         RecordColumns::of(accumulate),
@@ -5710,10 +5776,24 @@ mod tests {
             assert_eq!(combine.descriptor.bounds.exact_block, Some([d, 1, 1]));
         }
         assert!(paged_flash_prompt_split_f16(Target::Sm86, 72, AttentionAccumulate::F32).is_err());
-        assert!(paged_flash_prompt_split_e4m3(Target::Sm86, 72, AttentionAccumulate::F32).is_err());
+        assert!(
+            paged_flash_prompt_split_e4m3(
+                Target::Sm86,
+                72,
+                AttentionAccumulate::F32,
+                CodePowers::Scales
+            )
+            .is_err()
+        );
+        let e4m3 =
+            |t, d, a, powers| paged_flash_prompt_split_e4m3(t, d, a, powers).expect("builds");
         for d in [64, 128, 256] {
-            let portable = paged_flash_prompt_split_e4m3(Target::Sm86, d, AttentionAccumulate::F32)
-                .expect("builds");
+            let portable = e4m3(
+                Target::Sm86,
+                d,
+                AttentionAccumulate::F32,
+                CodePowers::Scales,
+            );
             assert!(
                 portable
                     .image
@@ -5721,11 +5801,88 @@ mod tests {
                     .contains(&format!("paged_flash_split_e4m3_d{d}"))
             );
             assert!(!portable.image.text().contains("e4m3x2"));
-            let native = paged_flash_prompt_split_e4m3(Target::Sm121a, d, AttentionAccumulate::F32)
-                .expect("builds");
+            let native = e4m3(
+                Target::Sm121a,
+                d,
+                AttentionAccumulate::F32,
+                CodePowers::Scales,
+            );
             assert!(native.image.text().contains("cvt.rn.f16x2.e4m3x2"));
+            // two roads of the planes' powers where they ride the `f32` scales, the halves' named apart; one build
+            // elsewhere
+            let halves = e4m3(
+                Target::Sm121a,
+                d,
+                AttentionAccumulate::F32,
+                CodePowers::Halves,
+            );
+            assert!(
+                halves
+                    .image
+                    .text()
+                    .contains(&format!("paged_flash_split_e4m3_d{d}_ph"))
+            );
+            assert_ne!(halves.image.text(), native.image.text());
+            for (t, a) in [
+                (Target::Sm86, AttentionAccumulate::F32),
+                (Target::Sm121a, AttentionAccumulate::F16),
+            ] {
+                assert_eq!(
+                    e4m3(t, d, a, CodePowers::Halves).image.text(),
+                    e4m3(t, d, a, CodePowers::Scales).image.text()
+                );
+            }
         }
         assert!(paged_flash_combine_f32(Target::Sm86, 72, AttentionAccumulate::F32).is_err());
+    }
+
+    /// **A layer's scales choose where the planes' powers go** ([`CodePowers::of_layer`]): every keys' scale a served
+    /// layer carries (vLLM's default 1, the declared ones) and the largest rides the score scale at heads of 64 to 256;
+    /// the least positive normal (its product with the score scale subnormal) and, under unscaled scores, the largest
+    /// (a product past `f32`'s largest) keep them in the halves; and wherever they ride, the multiplier is `2^e` times
+    /// the halves' road's one, exactly, over every exponent an admitted scale takes.
+    #[test]
+    fn a_layers_scales_choose_where_the_planes_powers_go() {
+        for d in [64u32, 128, 256] {
+            let scale = 1.0 / (d as f32).sqrt();
+            for k_scale in [0.006, 0.37, 0.5, 1.0, 1.3, 2.0, 448.0, f32::MAX] {
+                assert_eq!(
+                    CodePowers::of_layer(scale, k_scale),
+                    CodePowers::Scales,
+                    "{d} {k_scale:e}"
+                );
+            }
+            assert_eq!(
+                CodePowers::of_layer(scale, f32::MIN_POSITIVE),
+                CodePowers::Halves,
+                "{d}"
+            );
+        }
+        assert_eq!(CodePowers::of_layer(1.0, 1.0), CodePowers::Scales);
+        assert_eq!(CodePowers::of_layer(1.0, f32::MAX), CodePowers::Halves);
+        // the multiplier the kernel forms on each road (`scale2` times `k_scale`, or times the fold and `2^e` in the
+        // halves)
+        let scale2 = 0.0625 * f32::from_bits(0x3FB8_AA3B);
+        let (mut scales, mut halves) = (0, 0);
+        for biased in 1u32..255 {
+            for mantissa in [0u32, 1, 0x2a_aaab, 0x7f_ffff] {
+                let k_scale = f32::from_bits(biased << 23 | mantissa);
+                let (power, fold) = super::super::paged_flash::ScaleFold::split(k_scale);
+                assert_eq!(f64::from(power) * f64::from(fold), f64::from(k_scale));
+                if CodePowers::of_layer(0.0625, k_scale) == CodePowers::Scales {
+                    let ridden = scale2 * k_scale;
+                    assert!(ridden.is_finite(), "{k_scale:e}");
+                    assert_eq!(
+                        f64::from(ridden),
+                        f64::from(scale2 * fold) * f64::from(power)
+                    );
+                    scales += 1;
+                } else {
+                    halves += 1;
+                }
+            }
+        }
+        assert!(scales > 0 && halves > 0, "{scales} {halves}");
     }
 
     /// Heads of 512 build the decode, prompt tile and combine without a window and with one (a prompt block of eight
@@ -5764,7 +5921,7 @@ mod tests {
                     assert!(text.contains(exchange));
                     assert!(text.contains("0f7FFFFFFF"));
                 }
-                assert!(paged_flash_prompt_split_e4m3(t, d, a).is_err());
+                assert!(paged_flash_prompt_split_e4m3(t, d, a, CodePowers::Scales).is_err());
                 assert!(paged_flash_decode_split_e4m3(t, d, a).is_err());
                 let combine = paged_flash_combine_f32(t, d, a).expect("builds");
                 assert_eq!(combine.descriptor.bounds.exact_block, Some([d, 1, 1]));
@@ -6178,6 +6335,18 @@ mod tests {
                     );
                 }
             }
+            // the scaled pool's tile that keeps its planes' powers in the halves, where it is a build of its own
+            if code_powers_ride_the_scales(target, d, AttentionAccumulate::F32) {
+                add(
+                    "prompt e4m3 powers in halves",
+                    paged_flash_prompt_split_e4m3(
+                        target,
+                        d,
+                        AttentionAccumulate::F32,
+                        CodePowers::Halves,
+                    ),
+                );
+            }
             add("unsplit", paged_flash::paged_flash_prompt_f16(target, d));
             add(
                 "unsplit e4m3",
@@ -6309,36 +6478,40 @@ mod tests {
     }
 
     /// **The selection-mask builds left the text of every split attention kernel without a selection as it was**: the
-    /// digests are those of the staged pass's windowed tiles (`records_from` and a staged part's bases, measured by the card tests and served texts of
-    /// `evidence/TF-P02-104/nvidia-gemma4-staged-pass-20261209.md`), every unwindowed build's text as before the selection, so every model's attention runs the
-    /// kernels its card tests and goldens were measured on. A change to one of those kernels changes a digest and is
-    /// measured before the digests move: the per-row value product of a tile holding a value that is not finite beside a
-    /// row that leaves it out (2026-12-15, `a_nan_value_a_row_leaves_out_reaches_no_row_that_leaves_it_out`; a tile of
-    /// finite values runs the one product it ran, the goldens unchanged) moved them, and its test moved into the tile with
-    /// its registers off the plain tile's and the ring's next scores in each road (the same day, the goldens unchanged)
-    /// moved them, and a thread's copies read from its first piece's slot and offset (the same day, the same bytes into
-    /// the same places) moved them, and the tile walk in two copies, the guard only on the tiles some row of the block
-    /// leaves a position of (the same day, the same tiles in the same order) moved them, and the E4M3 pool's builds reading
-    /// codes under the layer's static scales (2026-12-16, ADR-0050 amendment of that day; every half pool's build's text
-    /// unchanged byte for byte) moved them, and the scaled pool's tiles copied a tile ahead as codes and widened at the
-    /// tile's start, the plain pool's road (the same day; the E4M3 outputs' bits unchanged, every half pool's build's text
-    /// its register names alone, its machine code the same) moved them, and the scaled pool's scales folded out of the
-    /// tile (decision A of 2026-12-17: a code staged as its value times the scale's power of two, the rest in the score
-    /// scale and the record columns; every half pool's build's text unchanged byte for byte) moved them, and a pool row's
-    /// byte offset widened in its product (2026-12-17: a store slot whose row's bytes pass 32 bits had wrapped onto
-    /// another; the sm_121a order digests unchanged) moved them, and the scaled pool's codes widened in registers beside
-    /// the products at heads of 64, 128, 192 and 256 (2026-12-17: two stages of codes, no half tile, one meeting a tile;
-    /// only those widths' `paged_flash_split_e4m3` texts moved, every other build's byte for byte, the sm_121a order
-    /// digests unchanged) moved them, and the prompt tile's registers freed (2026-12-17: an inner tile's copy of the walk
-    /// emits no length or window mask, which masks no key there, and bounds its loop by one register,
-    /// `min(end, inner_len - (key_tile - 1))`, in every prompt tile build; at heads of 256 some Q fragments a lane reads
-    /// from shared memory at each tile's scores, [`q_shared_fragments`]; the same products in the same order, the sm_121a
-    /// order digests unchanged) moved them, and the values' fold of half accumulators applied as halves before their
-    /// widening moved them, and the scaled pool's road made a row by target (2026-12-17, [`codes_widened_in_registers`]:
-    /// sm_86 and sm_89 widen staged codes into the half tiles again, fewer instructions there; only their
-    /// `paged_flash_split_e4m3` texts at heads of 64, 128, 192 and 256 moved, the sm_121a text unchanged) moved them, and
-    /// sm_121a's key codes read as one word a fragment, its planes' powers riding the `f32` scales (2026-12-17: only
-    /// sm_121a's `paged_flash_split_e4m3` texts moved, the sm_121a order digests unchanged) moved them last.
+    /// digests are those of the staged pass's windowed tiles (`records_from` and a staged part's bases, measured by the
+    /// card tests and served texts of `evidence/TF-P02-104/nvidia-gemma4-staged-pass-20261209.md`), every unwindowed
+    /// build's text as before the selection, so every model's attention runs the kernels its card tests and goldens
+    /// were measured on. A change to one of those kernels changes a digest and is measured before the digests move: the
+    /// per-row value product of a tile holding a value that is not finite beside a row that leaves it out (2026-12-15,
+    /// `a_nan_value_a_row_leaves_out_reaches_no_row_that_leaves_it_out`; a tile of finite values runs the one product
+    /// it ran, the goldens unchanged) moved them, and its test moved into the tile with its registers off the plain
+    /// tile's and the ring's next scores in each road (the same day, the goldens unchanged) moved them, and a thread's
+    /// copies read from its first piece's slot and offset (the same day, the same bytes into the same places) moved
+    /// them, and the tile walk in two copies, the guard only on the tiles some row of the block leaves a position of
+    /// (the same day, the same tiles in the same order) moved them, and the E4M3 pool's builds reading codes under the
+    /// layer's static scales (2026-12-16, ADR-0050 amendment of that day; every half pool's build's text unchanged byte
+    /// for byte) moved them, and the scaled pool's tiles copied a tile ahead as codes and widened at the tile's start,
+    /// the plain pool's road (the same day; the E4M3 outputs' bits unchanged, every half pool's build's text its
+    /// register names alone, its machine code the same) moved them, and the scaled pool's scales folded out of the tile
+    /// (decision A of 2026-12-17: a code staged as its value times the scale's power of two, the rest in the score
+    /// scale and the record columns; every half pool's build's text unchanged byte for byte) moved them, and a pool
+    /// row's byte offset widened in its product (2026-12-17: a store slot whose row's bytes pass 32 bits had wrapped
+    /// onto another; the sm_121a order digests unchanged) moved them, and the scaled pool's codes widened in registers
+    /// beside the products at heads of 64, 128, 192 and 256 (2026-12-17: two stages of codes, no half tile, one meeting
+    /// a tile; only those widths' `paged_flash_split_e4m3` texts moved, every other build's byte for byte, the sm_121a
+    /// order digests unchanged) moved them, and the prompt tile's registers freed (2026-12-17: an inner tile's copy of
+    /// the walk emits no length or window mask, which masks no key there, and bounds its loop by one register,
+    /// `min(end, inner_len - (key_tile - 1))`, in every prompt tile build; at heads of 256 some Q fragments a lane
+    /// reads from shared memory at each tile's scores, [`q_shared_fragments`]; the same products in the same order, the
+    /// sm_121a order digests unchanged) moved them, and the values' fold of half accumulators applied as halves before
+    /// their widening moved them, and the scaled pool's road made a row by target (2026-12-17,
+    /// [`codes_widened_in_registers`]: sm_86 and sm_89 widen staged codes into the half tiles again, fewer instructions
+    /// there; only their `paged_flash_split_e4m3` texts at heads of 64, 128, 192 and 256 moved, the sm_121a text
+    /// unchanged) moved them, and sm_121a's key codes read as one word a fragment, its planes' powers riding the `f32`
+    /// scales (2026-12-17: only sm_121a's `paged_flash_split_e4m3` texts moved, the sm_121a order digests unchanged)
+    /// moved them, and the tile that keeps those powers in the halves built beside it, for a layer whose keys' scale
+    /// times the score scale is no normal `f32` (2026-12-17, [`CodePowers`]: sm_121a's digest alone moved, by the added
+    /// `_ph` texts; every other text byte for byte) moved them last.
     #[test]
     fn the_split_attention_kernels_without_a_selection_are_the_same_text() {
         assert_eq!(
@@ -6346,7 +6519,7 @@ mod tests {
             [
                 "86b61439eb627bbab92bcb254522c0fc3cef1f3d1cd532a32c367f637a3b6f61",
                 "86b61439eb627bbab92bcb254522c0fc3cef1f3d1cd532a32c367f637a3b6f61",
-                "05816fc99d97d34257ed8f94357941cc3434b00d127ce8996bcf617b5a616f30",
+                "9436919e4f7d2f0dab831bb020ce185e61d57187f66ede623c242b1c0ea8471e",
             ]
             .map(str::to_owned)
         );
@@ -7264,7 +7437,12 @@ mod flash_order {
         let (decode, tiles) = if e4m3 {
             (
                 load(paged_flash_decode_split_e4m3(t, head_dim, plan.accumulate)),
-                load(paged_flash_prompt_split_e4m3(t, head_dim, plan.accumulate)),
+                load(paged_flash_prompt_split_e4m3(
+                    t,
+                    head_dim,
+                    plan.accumulate,
+                    CodePowers::of_layer(1.0 / (head_dim as f32).sqrt(), 0.006),
+                )),
             )
         } else {
             (
@@ -10705,6 +10883,8 @@ mod flash_order {
             let mut fx = Self::with_at(Some(target), accumulate, &[37, 2_900, 9_000], 128);
             let mut rng = Rng(0x2545_f491_4f6c_dd1d);
             let mut draw = |n: usize, spread: f32, scale: f32| -> (Vec<u8>, Vec<u16>) {
+                // held to the codes' range, so a tiny scale still draws every code
+                let spread = spread.min(crate::emitter::kernels::kv_e4m3::KV_E4M3_MAX * scale);
                 let codes: Vec<u8> = (0..n)
                     .map(|_| e4m3_encode_bits(rng.unit() * spread / scale))
                     .collect();
@@ -10808,6 +10988,154 @@ mod flash_order {
         ) -> SelectedRun {
             assert!(self.codes.is_some(), "a fixture over codes");
             self.run_with(kernels, tiles, select, (Store::Pool, true, 0))
+        }
+
+        /// **The records of the pass's first tile run over the fixture's pools of codes, and the decode attention's of
+        /// the same rows** (the run as [`prompt_runs`] cuts it, every head in one launch of `tiles`; `decode` over the
+        /// run's rows in one launch under the run's splits, so both lay a record out at `[row][head][split]`): the
+        /// words of each record a row reaches (`split * z < len`), its maximum, its sum and its output's columns (the
+        /// two spare words left out), the tile's and the decode attention's.
+        fn first_run_records(&self, decode: &Function, tiles: &Function) -> [Vec<u32>; 2] {
+            let (k_pool, v_pool, (k_scale, v_scale)) = self
+                .codes
+                .as_ref()
+                .map(|(k, v, scales)| (k, v, *scales))
+                .expect("a fixture over codes");
+            let (q_heads, kv_heads, head_dim, per_seat) =
+                (self.q_heads, self.kv_heads, self.head_dim, self.per_seat);
+            let (a, max_blocks) = (self.plan.accumulate, self.max_blocks);
+            let m = self.lens.len() as u32;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let (first_tile, count, first_row, rows, splits, split) = prompt_runs(
+                self.t,
+                per_seat,
+                &self.firsts,
+                kv_heads,
+                (head_dim, a),
+                (0, None, None),
+                self.work_floats,
+            )
+            .into_iter()
+            .find_map(|run| match run {
+                PromptAttentionRun::Tiles {
+                    first_tile,
+                    tiles,
+                    first_row,
+                    rows,
+                    splits,
+                    split,
+                    ..
+                } => Some((first_tile, tiles, first_row, rows, splits, split)),
+                PromptAttentionRun::Rows { .. } => None,
+            })
+            .expect("a tile run");
+            let floats = record_floats(head_dim, RecordColumns::of(a)) as usize;
+            let bytes = rows as usize * q_heads as usize * splits as usize * floats * 4;
+            let work = self.card.alloc(bytes).expect("the records");
+            let tail = || [Arg::U32(k_scale.to_bits()), Arg::U32(v_scale.to_bits())];
+            let read = || -> Vec<u32> {
+                self.card.synchronize().unwrap();
+                let mut raw = vec![0u8; bytes];
+                work.read(&mut raw).unwrap();
+                #[allow(clippy::chunks_exact_to_as_chunks)]
+                // as_chunks is newer than the workspace's rustc
+                let words: Vec<u32> = raw
+                    .chunks_exact(4)
+                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect();
+                words
+                    .chunks_exact(floats)
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        let (row, z) = (at / (q_heads * splits) as usize, at % splits as usize);
+                        z as u32 * split < self.lens[first_row as usize + row]
+                    })
+                    .flat_map(|(_, record)| record[..2].iter().chain(&record[4..]).copied())
+                    .collect()
+            };
+            work.fill(0xff).unwrap();
+            let span = PromptSplitSpan {
+                first: 0,
+                count: splits,
+                splits,
+                split,
+            };
+            let fc = paged_flash_split_launch_config(
+                m,
+                per_seat,
+                q_heads,
+                head_dim,
+                span,
+                prompt_walk(self.t, head_dim),
+            )
+            .unwrap()
+            .over_elements_selected(head_dim, 1, false)
+            .spread(q_heads, count, self.card.info().multiprocessors);
+            let mut args = vec![
+                Arg::Ptr(&self.q),
+                Arg::Ptr(k_pool),
+                Arg::Ptr(v_pool),
+                Arg::Ptr(&self.table),
+                Arg::Ptr(&self.len_d),
+                Arg::Ptr(&work),
+                Arg::U32(q_heads),
+                Arg::U32(kv_heads),
+                Arg::U32(max_blocks as u32),
+                Arg::U32(per_seat),
+                Arg::U32(splits),
+                Arg::U32(split),
+                Arg::U32(0u32.wrapping_sub(first_row)),
+                Arg::U32(scale.to_bits()),
+                Arg::U32(first_tile),
+                Arg::U32(0),
+                Arg::U32(q_heads),
+                Arg::U32(0),
+                Arg::U32(fc.walk),
+                Arg::U32(fc.walkers),
+            ];
+            args.extend(tail());
+            tiles
+                .launch(
+                    fc.config.grid,
+                    fc.config.block,
+                    fc.config.dynamic_shared_bytes,
+                    &args,
+                    None,
+                )
+                .unwrap();
+            let tile = read();
+            work.fill(0xff).unwrap();
+            let (r, n) = (first_row as usize, rows as usize);
+            let width = (q_heads * head_dim) as usize;
+            let v_q = self.q.view(r * width * 4, n * width * 4).unwrap();
+            let v_table = self
+                .table
+                .view(r * max_blocks * 4, n * max_blocks * 4)
+                .unwrap();
+            let v_len = self.len_d.view(r * 4, n * 4).unwrap();
+            let mut args = vec![
+                Arg::View(&v_q),
+                Arg::Ptr(k_pool),
+                Arg::Ptr(v_pool),
+                Arg::View(&v_table),
+                Arg::View(&v_len),
+                Arg::Ptr(&work),
+                Arg::U32(q_heads),
+                Arg::U32(kv_heads),
+                Arg::U32(max_blocks as u32),
+                Arg::U32(1),
+                Arg::U32(splits),
+                Arg::U32(split),
+                Arg::U32(0),
+                Arg::U32(scale.to_bits()),
+                Arg::U64(0),
+                Arg::U64(0),
+                Arg::U32(u32::MAX),
+            ];
+            args.extend(tail());
+            let dc = paged_flash_decode_launch_config(rows, kv_heads, splits).unwrap();
+            decode.launch(dc.grid, dc.block, 0, &args, None).unwrap();
+            [tile, read()]
         }
 
         /// [`Self::run_with`]'s last word: `over_codes` the fixture's pools of codes, and `slot_from` the first store slot
@@ -11426,7 +11754,12 @@ mod flash_order {
             let half_tile = load(paged_flash_prompt_split_f16(fx.t, fx.head_dim, a));
             let combine = load(paged_flash_combine_f32(fx.t, fx.head_dim, a));
             let code_decode = load(paged_flash_decode_split_e4m3(fx.t, fx.head_dim, a));
-            let code_tile = load(paged_flash_prompt_split_e4m3(fx.t, fx.head_dim, a));
+            let code_tile = load(paged_flash_prompt_split_e4m3(
+                fx.t,
+                fx.head_dim,
+                a,
+                CodePowers::Scales,
+            ));
             let want = fx.run(
                 (&half_decode, &combine),
                 &[(&half_tile, PromptTile::Rows)],
@@ -11491,6 +11824,78 @@ mod flash_order {
             eprintln!(
                 "{what}: the tile answers the half kernels' bits; a planted NaN reaches {poisoned} rows, {finite} finite"
             );
+        }
+    }
+
+    /// **The scaled pool's tile without a selection answers the decode rows' bits under every admitted scale**
+    /// (ignored: a card; [`paged_flash_prompt_split_e4m3`] built as the layer's scales choose,
+    /// [`CodePowers::of_layer`]): over codes under scales of no power of two (0.37 and 1.3) and under the least
+    /// positive normal for both (2^-126, where the keys' scale times the score scale is no normal `f32`, so the tile
+    /// keeps its planes' powers in the halves), three seats inside and past the budget at heads of 256 on the card's
+    /// own target, in single and in half precision, the records of the pass's first tile run are the decode attention's
+    /// of its rows under its splits, word for word, and each prompt-tile row and each row alone answers the decode
+    /// batch's bits. The tile whose powers rode the scales at 2^-126 rounded the first record's maximum to 0x05952b80
+    /// where the decode attention's is 0x05952b7c (its outputs the same: every score there is so small that its power
+    /// is exactly one).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_e4m3_tile_answers_the_decode_rows_under_every_admitted_scale() {
+        use crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_e4m3;
+        let target = {
+            let card = Driver::load().expect("driver").open(0).expect("card 0");
+            crate::engine::target_of(&card).expect("a served card")
+        };
+        let least = f32::MIN_POSITIVE;
+        for scales in [(0.37, 1.3), (least, least)] {
+            for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                let fx = Selected::over_codes(target, Some(accumulate), scales);
+                let a = fx.plan.accumulate;
+                // the launch's score scale (the fixture's), and the road the layer's keys' scale takes under it
+                let powers = CodePowers::of_layer(1.0 / (fx.head_dim as f32).sqrt(), scales.0);
+                let what = format!(
+                    "{:?} {a:?} E4M3 under {:e} and {:e} ({powers:?})",
+                    fx.t, scales.0, scales.1
+                );
+                let mut keep = Vec::new();
+                let mut load = |k: Result<PtxKernel, EmitError>| {
+                    load_kernel(&fx.card, k.expect("builds"), &mut keep).expect("loads")
+                };
+                let decode = load(paged_flash_decode_split_e4m3(fx.t, fx.head_dim, a));
+                let combine = load(paged_flash_combine_f32(fx.t, fx.head_dim, a));
+                let tile = load(paged_flash_prompt_split_e4m3(fx.t, fx.head_dim, a, powers));
+                let [tile_records, decode_records] = fx.first_run_records(&decode, &tile);
+                assert_eq!(tile_records.len(), decode_records.len());
+                assert!(
+                    !tile_records.is_empty() && tile_records.iter().all(|&word| word != u32::MAX),
+                    "{what}: every record a row reaches is written"
+                );
+                if let Some(at) =
+                    (0..tile_records.len()).find(|&at| tile_records[at] != decode_records[at])
+                {
+                    panic!(
+                        "{what}: the tile's records differ from the decode's at word {at}: {:#010x} against {:#010x}",
+                        tile_records[at], decode_records[at]
+                    );
+                }
+                let run =
+                    fx.run_over_codes((&decode, &combine), &[(&tile, PromptTile::Rows)], None);
+                assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
+                assert!(
+                    run.batch.iter().all(|x| x.is_finite()),
+                    "{what}: finite codes answer finite rows"
+                );
+                same_bits(
+                    &run.solo,
+                    &run.batch,
+                    &format!("{what}: the decode rows alone"),
+                );
+                same_bits(
+                    run.tile(),
+                    &run.batch,
+                    &format!("{what}: a prompt-tile row against the decode row"),
+                );
+                eprintln!("{what}: the tile answers the decode batch's bits");
+            }
         }
     }
 

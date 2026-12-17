@@ -562,6 +562,10 @@ pub(super) struct DraftState {
     /// Whether a seat has asked for a draft lately, and the drafts made since it last asked.
     drafting: Vec<bool>,
     quiet: Vec<usize>,
+    /// **Seats the host's gate let go** (ABI 86's `let_go_drafting`, the review of 736e5e318): none is drafted on its own
+    /// ask, taken into another seat's pass or drafted ahead, and none takes a ring by an ask, until its next request's
+    /// first promise takes it in ([`Engine::dflash_take_in`]).
+    let_go: Vec<bool>,
     /// The drafter's weights (its image) and its fixed buffers as accounts of the card's ledger (ADR-0069 step 2a):
     /// the rings are not among them. Given back with the drafter.
     _class_accounts: Vec<tenta_cache::device_ledger::Account>,
@@ -1280,6 +1284,7 @@ impl Engine {
             prefetched: vec![None; seats],
             drafting: vec![false; seats],
             quiet: vec![0; seats],
+            let_go: vec![false; seats],
             _small: None,
             _class_accounts: Vec::new(),
         });
@@ -1415,6 +1420,10 @@ impl Engine {
         want: usize,
     ) -> R<Option<RawDraft>> {
         let seat = slot as usize;
+        // a seat the host's gate let go drafts nothing and takes no ring (ABI 86)
+        if self.dflash_let_go_marked(seat) {
+            return Ok(None);
+        }
         {
             let state = self.dflash.as_mut().ok_or("no drafter")?;
             if !state.acquire_ring(seat, true) {
@@ -1692,6 +1701,48 @@ impl Engine {
         if let Some(state) = self.dflash.as_mut() {
             state.release_ring(slot);
         }
+    }
+
+    /// **The host's gate let seat `slot`'s request go for good** (ABI 86's `let_go_drafting`): its ring goes back to the
+    /// pool now ([`Self::dflash_release`]'s give, a released ring a mapped spare under the one byte budget) and the seat
+    /// holds no context, so no pass follows it (a run past position zero of a seat that holds none is passed over) and
+    /// none appends its rows, where it was followed to its release. A run from position zero, its next request, takes a
+    /// ring again. A pass already queued wrote its rows ahead of any later pass on the stream, so the ring's next holder
+    /// writes over them.
+    ///
+    /// The seat is marked let go until its next request ([`Self::dflash_take_in`]): its draft made ahead and its drafting
+    /// mark went with the ring ([`DraftState::release_ring`]), and no ask drafts it or takes it a ring, nor any other
+    /// seat's pass ([`Self::dflash_can_draft`]).
+    pub fn dflash_let_go(&mut self, slot: usize) {
+        if let Some(state) = self.dflash.as_mut() {
+            state.release_ring(slot);
+            if let Some(held) = state.held.get_mut(slot) {
+                *held = None;
+            }
+            if let Some(gone) = state.let_go.get_mut(slot) {
+                *gone = true;
+            }
+        }
+    }
+
+    /// **Seat `slot`'s next request starts** (its first promise): a seat the host's gate let go may draft again, from the
+    /// ring its next run from position zero takes.
+    pub fn dflash_take_in(&mut self, slot: usize) {
+        if let Some(gone) = self
+            .dflash
+            .as_mut()
+            .and_then(|state| state.let_go.get_mut(slot))
+        {
+            *gone = false;
+        }
+    }
+
+    /// Whether the host's gate let `slot` go and its next request has not started ([`Self::dflash_let_go`]).
+    fn dflash_let_go_marked(&self, slot: usize) -> bool {
+        self.dflash
+            .as_ref()
+            .and_then(|state| state.let_go.get(slot).copied())
+            .unwrap_or(false)
     }
 
     /// The pool of `count` rings, cut short where the card's free memory cannot hold another beside a reserve; no ring is
@@ -2139,6 +2190,10 @@ impl Engine {
     ) -> R<Vec<u32>> {
         let seat = slot as usize;
         let position = held.get(seat).copied().ok_or("slot")?;
+        // a seat the host's gate let go drafts nothing and takes no ring (ABI 86)
+        if self.dflash_let_go_marked(seat) {
+            return Ok(Vec::new());
+        }
         {
             let state = self.dflash.as_mut().ok_or("no drafter")?;
             if !state.acquire_ring(seat, true) {
@@ -2227,7 +2282,8 @@ impl Engine {
     #[must_use]
     pub fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
         self.dflash.as_ref().is_some_and(|state| {
-            state.held.get(slot).copied().flatten() == Some(positions)
+            !state.let_go.get(slot).copied().unwrap_or(false)
+                && state.held.get(slot).copied().flatten() == Some(positions)
                 && (state.ring_of(slot).is_some() || state.rings.borrow().free_by_count())
         })
     }
@@ -2420,6 +2476,38 @@ impl Engine {
     /// No drafter, a request whose seat the drafter does not know (see [`Self::dflash_can_draft`]), more requests than
     /// [`DFLASH_MAX_REQUESTS`], a window that cannot hold the block, or a driver refusal.
     pub fn dflash_draft(&mut self, requests: &[DraftSeat], want: usize) -> R<Vec<Vec<u32>>> {
+        // a seat the host's gate let go is answered nothing and drafted in no pass (ABI 86)
+        let gone: Vec<bool> = requests
+            .iter()
+            .map(|request| self.dflash_let_go_marked(request.slot as usize))
+            .collect();
+        if gone.contains(&true) {
+            let asked: Vec<DraftSeat> = requests
+                .iter()
+                .zip(&gone)
+                .filter(|(_, gone)| !**gone)
+                .map(|(request, _)| DraftSeat {
+                    slot: request.slot,
+                    anchor: request.anchor,
+                })
+                .collect();
+            let mut drafted = if asked.is_empty() {
+                Vec::new()
+            } else {
+                self.dflash_draft(&asked, want)?
+            }
+            .into_iter();
+            return Ok(gone
+                .iter()
+                .map(|gone| {
+                    if *gone {
+                        Vec::new()
+                    } else {
+                        drafted.next().unwrap_or_default()
+                    }
+                })
+                .collect());
+        }
         let result = self
             .draft_stage(requests, want, false)
             .and_then(|drafted| match drafted {
@@ -3642,6 +3730,200 @@ pub(crate) fn walk_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A seat the host's gate let go is drafted on no road until its next request** (ABI 86's `let_go_drafting`, the
+    /// review of 736e5e318, [`Engine::dflash_let_go`]): seat 0, drafting with a draft made ahead for it, is let go; its
+    /// ring goes back and its draft made ahead and drafting mark with it, it cannot draft, its own ask (one seat's, a group
+    /// rank's raw ask, a pass that names it) drafts nothing and takes no ring, seat 1's ask drafts its own and makes none
+    /// ahead for it, and a step of it is followed by nothing; taken in at its next request and run from position zero, it
+    /// drafts again.
+    ///
+    /// **Mutation caught:** a let-go that leaves `dflash_can_draft` true or lets an ask take a ring (seat 0 drafts), or a
+    /// take-in that keeps the mark (its next request drafts nothing).
+    #[test]
+    #[ignore = "a GPU process: opens card 0 of CUDA_VISIBLE_DEVICES and reads the Qwen 3.8 27B file and its DFlash 2 drafter"]
+    fn a_seat_let_go_is_drafted_on_no_road_until_its_next_request() {
+        use crate::driver::Driver;
+        use crate::engine::{EngineLimits, GgufSource, StepRow};
+        let path = tenta_test_models::path("bench/qwen38-27b-mxfp4-w4a4.gguf");
+        let image = {
+            let dir = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+                .join(".cache/tentaforge/drafters/incoai-qwen3.8-27b-dflash2-fp8");
+            let config = std::fs::read(dir.join("config.json")).expect("the drafter's config");
+            let weights =
+                std::fs::read(dir.join("model.safetensors")).expect("the drafter's weights");
+            tenta_serving::dflash::DFlashImage::convert_dflash2(&config, &weights, 16)
+                .expect("the drafter converts")
+        };
+        let card = Driver::load()
+            .expect("libcuda loads")
+            .open(0)
+            .expect("card 0");
+        let argmax = |row: &[f32]| -> u32 {
+            let mut best = 0;
+            for (index, value) in row.iter().enumerate() {
+                if *value > row[best] {
+                    best = index;
+                }
+            }
+            best as u32
+        };
+        let blocks = 40_usize;
+        let limits = EngineLimits {
+            seats: 2,
+            pool_blocks: 2 * blocks,
+            max_blocks: blocks,
+            max_rows: 256,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut file = crate::loader::GgufFile::open(path).expect("the model file");
+        let shape = Engine::shape_of(&file).expect("a hybrid shape");
+        let mut engine = Engine::from_source_in_kv_budget(
+            &card,
+            &shape,
+            &mut GgufSource(&mut file),
+            limits,
+            None,
+            crate::emitter::kernels::recurrence::StateFormat::F32,
+            false,
+            false,
+        )
+        .expect("the engine");
+        for slot in 0..2 {
+            let row: Vec<u32> = (0..blocks as u32)
+                .map(|b| slot as u32 * blocks as u32 + b)
+                .collect();
+            engine.set_table_row(slot, &row).expect("a table row");
+        }
+        engine
+            .attach_dflash(&image.shape, &image.bytes)
+            .expect("the drafter attaches");
+        // a prompt of 300 tokens for `seat` from position zero: where it stands and its next anchor
+        let feed = |engine: &mut Engine, seat: u32| -> (usize, u32) {
+            let prompt: Vec<u32> = (0..300_u32)
+                .map(|n| 1000 + (n * 131 + 17 + seat * 7) % 4000)
+                .collect();
+            let (mut position, mut last) = (0, 0);
+            for chunk in prompt.chunks(256) {
+                let rows: Vec<StepRow> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, token)| StepRow {
+                        slot: seat,
+                        token: *token,
+                        position: (position + i) as u32,
+                    })
+                    .collect();
+                engine.step(&rows, rows.len()).expect("a prompt chunk");
+                position += chunk.len();
+                last = chunk.len() - 1;
+            }
+            (
+                position,
+                argmax(&engine.logits(last).expect("the prompt's row")),
+            )
+        };
+        let (p0, a0) = feed(&mut engine, 0);
+        let (p1, a1) = feed(&mut engine, 1);
+        let held = [p0, p1];
+        assert!(engine.dflash_can_draft(0, p0), "seat 0 is followed");
+        assert!(
+            !engine
+                .dflash_draft_one(0, a0, 7, &held)
+                .expect("seat 0's draft")
+                .is_empty(),
+            "seat 0 drafts before its let-go"
+        );
+        // a draft made ahead for seat 0, as another seat's ask makes one, and its drafting mark
+        {
+            let state = engine.dflash.as_mut().expect("a drafter");
+            state.prefetched[0] = Some((p0, a0, vec![1; 7]));
+            state.drafting[0] = true;
+        }
+        engine.dflash_let_go(0);
+        {
+            let state = engine.dflash.as_ref().expect("a drafter");
+            assert!(
+                state.prefetched[0].is_none(),
+                "its draft made ahead is gone"
+            );
+            assert!(
+                !state.drafting[0],
+                "no other seat's pass takes it in by its mark"
+            );
+        }
+        assert!(!engine.dflash_ring_held(0), "its ring went back");
+        assert!(!engine.dflash_can_draft(0, p0), "it cannot draft");
+        assert!(
+            engine
+                .dflash_draft_one(0, a0, 7, &held)
+                .expect("its ask")
+                .is_empty(),
+            "its own ask drafts nothing"
+        );
+        assert!(
+            engine
+                .dflash_draft_raw(0, a0, 7)
+                .expect("its raw ask")
+                .is_none(),
+            "nor a group rank's raw ask"
+        );
+        assert!(
+            engine
+                .dflash_draft(
+                    &[DraftSeat {
+                        slot: 0,
+                        anchor: a0
+                    }],
+                    7
+                )
+                .expect("a pass")
+                .remove(0)
+                .is_empty(),
+            "nor a pass that names it"
+        );
+        assert!(!engine.dflash_ring_held(0), "no ask took it a ring");
+        assert!(
+            !engine
+                .dflash_draft_one(1, a1, 7, &held)
+                .expect("seat 1's draft")
+                .is_empty(),
+            "seat 1 drafts its own"
+        );
+        assert!(
+            engine.dflash.as_ref().expect("a drafter").prefetched[0].is_none(),
+            "seat 1's pass drafted nothing ahead for seat 0"
+        );
+        // a step of seat 0 is followed by nothing
+        engine
+            .step(
+                &[StepRow {
+                    slot: 0,
+                    token: a0,
+                    position: p0 as u32,
+                }],
+                1,
+            )
+            .expect("seat 0's step");
+        assert!(!engine.dflash_can_draft(0, p0 + 1));
+        assert!(!engine.dflash_ring_held(0), "its step took no ring");
+        // its next request: taken in at its first promise, then a run from position zero
+        engine.dflash_take_in(0);
+        let (q0, b0) = feed(&mut engine, 0);
+        assert!(
+            engine.dflash_can_draft(0, q0),
+            "its next request is followed"
+        );
+        assert!(
+            !engine
+                .dflash_draft_one(0, b0, 7, &[q0, p1])
+                .expect("its next draft")
+                .is_empty(),
+            "and drafts"
+        );
+    }
 
     /// **A ring's room is the rings' bytes beside the account's hold and the slack, and nothing where no ring needs bytes**
     /// (`ring_room_asked`, what [`Engine::dflash_ring_room_wanted`] answers the host's room road): a take that reuses a

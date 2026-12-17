@@ -1786,6 +1786,24 @@ impl TensorGroup<Engine> {
         }
     }
 
+    /// [`Engine::dflash_let_go`] on every rank (ABI 86's `let_go_drafting`), so the ranks stand alike: none holds the
+    /// seat's ring or context.
+    pub fn dflash_let_go(&mut self, slot: usize) {
+        if let Some(seen) = self.passes.seen.get_mut(slot) {
+            *seen = 0;
+        }
+        for rank in &mut self.ranks {
+            rank.dflash_let_go(slot);
+        }
+    }
+
+    /// [`Engine::dflash_take_in`] on every rank (the seat's next request starts).
+    pub fn dflash_take_in(&mut self, slot: usize) {
+        for rank in &mut self.ranks {
+            rank.dflash_take_in(slot);
+        }
+    }
+
     /// **One draft of up to `want` proposals for `slot` after `anchor`**: every rank runs its share of the drafter's
     /// pass at once (the output and down products added over the ranks by the group's exchange, so every rank holds the
     /// same proposal rows), applies its block of the target's head to them and answers the sixteen largest of each row

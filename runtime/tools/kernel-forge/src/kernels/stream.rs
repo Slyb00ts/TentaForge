@@ -743,14 +743,18 @@ pub fn norm() -> String {
         out.line(&format!("v_mul_f32 v5, v{}, v8", held(i)));
         out.line(&format!("v_mul_f32 v5, v5, v{}", side(i)));
         out.line("global_store_dword v22, v5, s[4:5]");
-        out.comment("the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token");
+        out.comment("the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in");
         out.comment(
-            "products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)",
+            "the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)",
         );
-        out.line("s_cmp_eq_u64 s[32:33], 0");
-        out.line(&format!("s_cbranch_scc1 .Ln_stored{i}"));
+        out.comment(
+            "where it is named, from the same quarter: a read whose products take the half form alone names no rows",
+        );
         out.line("v_mul_f32 v23, 0.25, v5");
+        out.line("s_cmp_eq_u64 s[32:33], 0");
+        out.line(&format!("s_cbranch_scc1 .Ln_unquartered{i}"));
         out.line("global_store_dword v22, v23, s[32:33]");
+        out.label(&format!(".Ln_unquartered{i}"));
         out.line("v_lshrrev_b32 v28, 2, v22");
         out.line("s_cmp_eq_u64 s[34:35], 0");
         out.line(&format!("s_cbranch_scc1 .Ln_stored{i}"));

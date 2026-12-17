@@ -184,8 +184,9 @@ pub fn wide_pass_ceiling(compute_capability: Option<(u32, u32)>) -> u64 {
 
 /// The bytes one rank of a tensor group of `ranks` allocates outside its weights and pool for `limits`: its widest
 /// rank's step buffers and the key-split prompt attention's workspace where the rank allocates it
-/// ([`EngineShape::split_workspace_held`]: none for a rank that holds the one-row attention), and the exchange (the
-/// figures `get_tensor_placement` answers). `None` when the group cannot be cut.
+/// ([`EngineShape::split_workspace_held`]: none for a rank that holds the one-row attention), both at the load's limits
+/// (its table row one block past the window), and the exchange (the figures `get_tensor_placement` answers). `None`
+/// when the group cannot be cut.
 pub(crate) fn tensor_rank_working_bytes(
     whole: &EngineShape,
     ranks: usize,
@@ -198,7 +199,7 @@ pub(crate) fn tensor_rank_working_bytes(
     let shapes = crate::tp::rank_shapes(whole, ranks).ok()?;
     let widest = shapes
         .iter()
-        .map(|rank| rank.working_bytes(limits) + rank.split_workspace_held(&loaded) as u64)
+        .map(|rank| rank.working_bytes(&loaded) + rank.split_workspace_held(&loaded) as u64)
         .max()?;
     Some(widest.saturating_add(crate::tp::exchange_bytes(whole, limits, ranks)))
 }
