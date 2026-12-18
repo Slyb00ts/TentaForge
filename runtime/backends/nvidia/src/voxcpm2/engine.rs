@@ -189,6 +189,8 @@ pub(crate) struct VoxEngine {
     time_rows: DeviceBuffer,
     patches: HashMap<(usize, usize), PatchCall>,
     walks: HashMap<usize, WalkCall>,
+    /// **A round's walk still on the stream** ([`Self::run_walk`]): the next word lands it first ([`Self::land_walk`]).
+    walk_in_flight: bool,
     /// The nodes the recorded graphs hold, at most [`GRAPH_NODES`], and the replays' clock.
     graph_nodes: usize,
     tick: u64,
@@ -277,6 +279,7 @@ impl VoxEngine {
             time_rows,
             patches: HashMap::new(),
             walks: HashMap::new(),
+            walk_in_flight: false,
             graph_nodes: 0,
             tick: 0,
             #[cfg(test)]
@@ -354,6 +357,8 @@ impl VoxEngine {
     /// A seat or row past the limits, a block past the pool, or [`crate::engine::POOL_FULL`].
     pub fn set_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
         self.check_seat(slot)?;
+        // a walk in flight reads the table
+        self.land_walk()?;
         if row.len() > self.max_blocks {
             return Err(invalid(format!(
                 "a row of {} entries past the {} a seat holds",
@@ -381,6 +386,7 @@ impl VoxEngine {
     /// A seat past the engine's, or the card's refusal.
     pub fn release(&mut self, slot: usize) -> R<()> {
         self.check_seat(slot)?;
+        self.land_walk()?;
         self.stream.synchronize().map_err(fail)?;
         self.requests[slot] = None;
         self.records().table.give_back(slot);
@@ -582,6 +588,7 @@ impl VoxEngine {
         if prompts.is_empty() {
             return Err(invalid("a prompt pass of no seat"));
         }
+        self.land_walk()?;
         let d = &self.model.shape;
         let (patch, window) = (d.patch_values(), d.max_length);
         let mut pages = Vec::with_capacity(prompts.len());
@@ -744,6 +751,8 @@ impl VoxEngine {
                 "a call of no row, of more than 32, or naming a seat twice",
             ));
         }
+        // the last round's walk wrote the rows this round's LMs read and reads the buffers this round writes
+        self.land_walk()?;
         let (latent, frames) = (self.model.shape.latent_width, self.model.shape.patch_frames);
         let samples = self.model.shape.patch_samples();
         let mut answers: Vec<Option<R<VoxPatch>>> = (0..rows.len()).map(|_| None).collect();
@@ -879,8 +888,9 @@ impl VoxEngine {
         ran
     }
 
-    /// **The walk of `seats` back into the LMs**, landed before the call answers (a failure of it is the call's, as the
-    /// patch's is); each seat's held positions moved on only then.
+    /// **The walk of `seats` back into the LMs**, left on the stream behind the call's answer (the next round waits for
+    /// it there anyway, and a client's first audio does not): each seat's held positions moved on, and the next word
+    /// lands it first ([`Self::land_walk`]), so a walk that failed fails that word whole.
     fn run_walk(&mut self, seats: &[usize]) -> R<()> {
         let slots: Vec<u32> = seats
             .iter()
@@ -935,11 +945,26 @@ impl VoxEngine {
         };
         self.walks.insert(seats.len(), call);
         ran?;
-        self.stream.synchronize().map_err(fail)?;
+        self.walk_in_flight = true;
         for &seat in seats {
             if let Some(request) = self.requests[seat].as_mut() {
                 request.held += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// **The last round's walk landed** before a word that writes what it reads or reads what it writes: the stream
+    /// synchronised once. A walk that failed on the card fails this word whole, so no seat steps on from positions its
+    /// walk never wrote, and the round that launched it answered only its own patches' samples, which had landed.
+    fn land_walk(&mut self) -> R<()> {
+        if self.walk_in_flight {
+            self.stream.synchronize().map_err(|error| {
+                invalid(format!(
+                    "the last round's walk failed on the card: {error:?}"
+                ))
+            })?;
+            self.walk_in_flight = false;
         }
         Ok(())
     }
