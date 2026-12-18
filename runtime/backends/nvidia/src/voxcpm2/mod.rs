@@ -2388,6 +2388,11 @@ impl VoxModel {
         } else {
             tile.launch_config(k, n, m)
         };
+        if let Some(index) = q8_gemm_f16::wrapping_index(k, n, m) {
+            return Err(invalid(format!(
+                "a step product of {m} tokens against {n} rows of {k}: its {index} passes 32 bits"
+            )));
+        }
         let function = self.kernels.step_kernel(q4k, tile, write.epilogue())?;
         let mut args = vec![Arg::U64(at), Arg::U64(x), Arg::U64(out)];
         if let StepWrite::RopeStore(rope) = write {

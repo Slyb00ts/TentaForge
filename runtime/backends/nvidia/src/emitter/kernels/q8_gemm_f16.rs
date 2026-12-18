@@ -2376,18 +2376,40 @@ pub fn f16_small_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
         .flatten()
 }
 
+/// **The 32-bit index of a product of `m` tokens against `n` rows of `k` elements that would wrap**, named, or `None`: the
+/// kernels of this file form in 32 bits an output's `token n + row` (at most `m n - 1`; the fused epilogues' indices are
+/// no larger), a row's or a token's first block `row (k / 32)` (scales, biases, block sums, a tile-major tile's codes) and
+/// a step group's stride, `k / 256` steps of [`STEP_GROUP_ROWS`] rows of at most [`STEP_BYTES`]. Every launch of this
+/// file refuses a shape it names ([`launch_config`]): past one, an output's index wraps onto token 0's.
+#[must_use]
+pub fn wrapping_index(k: u32, n: u32, m: u32) -> Option<&'static str> {
+    let (k, n, m) = (u64::from(k), u64::from(n), u64::from(m));
+    let most = u64::from(u32::MAX);
+    if (m * n).saturating_sub(1) > most {
+        Some("output index token n + row")
+    } else if n.max(m).saturating_sub(1) * (k / 32) > most {
+        Some("first block row (k / 32)")
+    } else if k / 256 * u64::from(STEP_GROUP_ROWS * STEP_BYTES) > most {
+        Some("step group stride")
+    } else {
+        None
+    }
+}
+
 fn launch_config(shape: Geometry, k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
-    // a stage holds `q8_blocks` (Q8) or `affine_blocks` blocks of 32 elements of `k`: `k` is a whole number of stages of either
+    // a stage holds `q8_blocks` (Q8) or `affine_blocks` blocks of 32 elements of `k`: `k` is a whole number of stages of
+    // either, and no index the kernel forms passes 32 bits
     (k > 0
         && k.is_multiple_of(32 * shape.q8_blocks.max(shape.affine_blocks))
         && n > 0
         && n.is_multiple_of(16)
-        && m > 0)
-        .then(|| LaunchConfig {
-            grid: [m.div_ceil(shape.tokens), n.div_ceil(shape.rows()), 1],
-            block: [shape.threads(), 1, 1],
-            dynamic_shared_bytes: 0,
-        })
+        && m > 0
+        && wrapping_index(k, n, m).is_none())
+    .then(|| LaunchConfig {
+        grid: [m.div_ceil(shape.tokens), n.div_ceil(shape.rows()), 1],
+        block: [shape.threads(), 1, 1],
+        dynamic_shared_bytes: 0,
+    })
 }
 
 /// The CPU definition of one output: `weights` the `s8` codes of a row (`k` of them), `scales` its block scales,
@@ -2526,6 +2548,62 @@ mod tests {
 #[cfg(test)]
 mod dynamic_shared_tests {
     use super::*;
+
+    /// **No launch admits a shape whose 32-bit indices wrap** (`wrapping_index`): the review's `k` 256, `n` 65,536 and
+    /// `m` 65,537 (token 65,536's outputs on token 0's) refused by every tile in both forms, and the largest that fits,
+    /// `m n = 2^32`, admitted by every tile that takes its tokens; each index named at its own edge.
+    #[test]
+    fn a_shape_past_the_32_bit_indices_is_refused() {
+        assert_eq!(
+            wrapping_index(256, 65_536, 65_537),
+            Some("output index token n + row")
+        );
+        assert_eq!(wrapping_index(256, 65_536, 65_536), None);
+        for tile in StepTile::ALL {
+            assert!(
+                tile.launch_config(256, 65_536, 65_537).is_none(),
+                "{tile:?}"
+            );
+            assert!(
+                tile.q4k_launch_config(256, 65_536, 65_537).is_none(),
+                "{tile:?}"
+            );
+            if matches!(tile, StepTile::Tiny | StepTile::Small) {
+                // at most 32 and 320 tokens: the most rows that fit at their limit, and 16 more
+                let m = if tile == StepTile::Tiny {
+                    F16_TINY_LIMIT
+                } else {
+                    F16_SMALL_LIMIT
+                };
+                let n = (u32::MAX / m + 1) / 16 * 16;
+                assert!(tile.launch_config(256, n, m).is_some(), "{tile:?}");
+                assert!(tile.launch_config(256, n + 16, m).is_none(), "{tile:?}");
+                continue;
+            }
+            assert!(
+                tile.launch_config(256, 65_536, 65_536).is_some(),
+                "{tile:?}"
+            );
+            assert!(
+                tile.q4k_launch_config(256, 65_536, 65_536).is_some(),
+                "{tile:?}"
+            );
+        }
+        // a row's first block: `(n - 1) (k / 32)` at 2^32 - 1, then past it
+        let k = 32 * 65_537;
+        assert_eq!(wrapping_index(k, 65_536, 1), None);
+        assert_eq!(
+            wrapping_index(k, 65_552, 1),
+            Some("first block row (k / 32)")
+        );
+        // a step group's stride: 32 rows of 272 bytes a step
+        let steps = u32::MAX / (STEP_GROUP_ROWS * STEP_BYTES);
+        assert_eq!(wrapping_index(256 * steps, 16, 1), None);
+        assert_eq!(
+            wrapping_index(256 * (steps + 1), 16, 1),
+            Some("step group stride")
+        );
+    }
 
     /// **A step tile's launch names the dynamic shared memory its kernel declares**, in each form and with each epilogue
     /// (`step_dynamic_bytes`): none where the stages fit a static array, all of them where they do not (the long pairs
