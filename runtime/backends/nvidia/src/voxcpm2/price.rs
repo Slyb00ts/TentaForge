@@ -60,16 +60,22 @@ impl GraphBudget {
     }
 }
 
-/// **The GB10's graph budget** (sm_121a; sm_89 has not been measured and keeps it): 52,004 nodes, as the GB10 counted
-/// the default build before the step products' fused epilogues (a patch graph 1,163 nodes where the round's DiT rows take
-/// no short tail beside the wide tile and 1,271 at 12 to 14 seats, the qkv's tail, `wide_before_a_tail`, and a walk graph
-/// 452 at any seat count: 29 x 1,163 + 3 x 1,271 + 32 x 452), each node at 2,688 B: a served start on the GB10 held
-/// 139,124,736 B for the 52,018 nodes its build kept (2,674.5 B a node; the `vram_parts` line's holding past every other
-/// part), rounded up to 16 B (a lone first graph takes more a node, 3,865 B: the graphs' first pieces of the card).
+/// **The GB10's graph budget** (sm_121a; sm_89 has not been measured and keeps it): 42,020 nodes, as the GB10 counts the
+/// default build of either release since the step products' fused epilogues (e4731b3b1; a `Q4_K` plane fuses as a Q8
+/// one), a patch graph 947 nodes where the round's DiT rows take no short tail beside the wide tile and 1,055 at 12 to 14
+/// seats, and a walk graph 356 at any seat count (29 x 947 + 3 x 1,055 + 32 x 356), each node at 912 B and each graph at
+/// 1,362,176 B. Measured on the GB10 on 2026-12-18 (`the_graphs_card_bytes_at_*`, diagnostic, each build alone in its
+/// process, twice to the byte): the card's reading over the model's load and the engine's build, less the ledger's count of
+/// the build's buffers, was 125,501,440 B for the Q8 release's 64 graphs of 42,020 nodes, and 129,105,920 B for a measuring
+/// build of the `Q4_K` release whose passes under 128 rows ran apart, 64 graphs of 46,004 nodes: 3,604,480 B for 3,984
+/// nodes, 904.7 B a node, and the rest 1,366,952 B a graph; the Q8 release's 2 graphs of 1,303 nodes at one seat took
+/// 3,670,016 B, within a 2 MiB piece of the row. A node is priced at 912 B (rounded up to 16) and a graph at what holds the
+/// Q8 build. A build's graphs freed and recorded again in one process reuse the driver's memory, so only a lone build reads
+/// its graphs' price.
 const GB10_GRAPHS: GraphBudget = GraphBudget {
-    nodes: 52_004,
-    node_bytes: 2_688,
-    graph_bytes: 0,
+    nodes: 42_020,
+    node_bytes: 912,
+    graph_bytes: 1_362_176,
 };
 
 /// **The 3090's graph budget** (sm_86): the default build's 41,696 nodes on the 3090 since the step products' fused
@@ -88,7 +94,7 @@ const SM86_GRAPHS: GraphBudget = GraphBudget {
 };
 
 /// **The graph budget of a target's build** ([`GraphBudget`]): the 3090's for sm_86 and a card of no known target (the
-/// dearer row), the GB10's for sm_121a and sm_89.
+/// dearer row), the GB10's for sm_121a and sm_89. Both releases record the same graphs (a `Q4_K` plane fuses as a Q8 one).
 pub(crate) const fn graph_budget(target: Option<Target>) -> GraphBudget {
     match target {
         Some(Target::Sm86) | None => SM86_GRAPHS,

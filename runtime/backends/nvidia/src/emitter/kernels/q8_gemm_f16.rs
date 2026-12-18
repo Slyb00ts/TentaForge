@@ -409,20 +409,19 @@ pub fn q8_step_gemm_f16_wide(target: Target) -> Result<PtxKernel, EmitError> {
 /// (`1024 + q`, or `1024 + 16 q` scaled by `1/16` and less 64), exact. The block's sum of activations is an `mma` of a
 /// fragment of ones against the block's token fragments, in the tile, so no launch computes it and every tile reads it in
 /// the same order: `out = sum over blocks, ascending, of fma(bias, sum, fma(dot, scale, running))`. Every step tile of the
-/// Q8 step product ([`StepTile`]) has its `Q4_K` form (named the tile's Q8 kernel with `q4k` for `q8`), the same bits
-/// at any row count; no fused epilogue reads a `Q4_K` plane yet. Parameters as [`q8_step_gemm_f16`]'s; `K` a multiple of
-/// 256, `N` of 16. Launch [`StepTile::q4k_launch_config`].
+/// Q8 step product ([`StepTile`]) has its `Q4_K` form (named the tile's Q8 kernel with `q4k` for `q8`) under every
+/// epilogue ([`StepEpilogue`], its suffix after the name), the same bits at any row count. Parameters as
+/// [`q8_step_gemm_f16_fused`]'s; `K` a multiple of 256, `N` of 16. Launch [`StepTile::q4k_launch_config`].
 ///
 /// # Errors
 /// Only a builder error.
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
-pub(crate) fn q4k_step_gemm_f16(target: Target, tile: StepTile) -> Result<PtxKernel, EmitError> {
-    build(
-        target,
-        Weights::Q4kSteps,
-        tile.geometry(),
-        StepEpilogue::Store,
-    )
+pub(crate) fn q4k_step_gemm_f16(
+    target: Target,
+    tile: StepTile,
+    epilogue: StepEpilogue,
+) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Q4kSteps, tile.geometry(), epilogue)
 }
 
 /// **Whether a step product of `m` tokens against `n` rows runs [`q8_step_gemm_f16_wide`]** on a card of
@@ -968,8 +967,8 @@ fn build(
     let steps_layout = matches!(weights, Weights::Steps | Weights::Q4kSteps);
     let shape = if q4 { shape.for_q4() } else { shape };
     let fused = epilogue != StepEpilogue::Store;
-    // a fused epilogue reads a Q8 step plane ([`q8_step_gemm_f16_fused`])
-    debug_assert!(!fused || (steps_layout && !q4));
+    // a fused epilogue reads a step plane, Q8 or `Q4_K` ([`q8_step_gemm_f16_fused`], [`q4k_step_gemm_f16`])
+    debug_assert!(!fused || steps_layout);
     let StageLayout {
         bps,
         b_row_bytes,

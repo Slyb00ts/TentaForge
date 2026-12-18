@@ -238,10 +238,13 @@ pub(crate) fn computes(code: u32) -> bool {
 /// widened at the upload, and its MLX affine matrices (Gemma 4's program alone reads these three); a Quark release's
 /// MXFP4 matrices (95) and `BF16` table (71), and a ModelOpt release's NVFP4 matrices (5) and `BF16` attention (71), are
 /// the decoders' own resident layouts. VoxCPM2's profile keeps its small `Q8_0` (9) and `Q4_0` (108) planes, read on the
-/// host at the load.
+/// host at the load, and computes no MLX affine plane (185), which its v3 profile lists for the Apple GPU.
 #[must_use]
 pub(crate) fn computes_in(name: &str, code: u32) -> bool {
-    computes(code)
+    // VoxCPM2's products read no affine plane: the encoders' MLX affine kernels are not its
+    (computes(code)
+        && !(name == NVIDIA_VOXCPM2_PROFILE
+            && code == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT))
         || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
         || (name == NVIDIA_STREAM_PROFILE && code == tenta_execution_artifact::STREAM_GGUF_Q8_0)
@@ -469,6 +472,20 @@ pub(crate) fn admit_manifest(
             schedule_class_of(profile)
         )));
     }
+    // a plane no kernel reads is refused by tensor and code before the shape is read
+    if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
+        !computes_in(profile.name, tensor.encoding)
+            // code 1 is the vision plane, and under Gemma 4's profile a release's `BF16` vector
+            || (tensor.encoding == tenta_execution_artifact::VISION_PLANE_ENCODING
+                && profile.name != NVIDIA_VISION_PROFILE
+                && profile.name != NVIDIA_GEMMA4_PROFILE
+                && profile.name != NVIDIA_STREAM_PROFILE)
+    }) {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "tensor {} names destination encoding {}, which no kernel of this backend reads",
+            tensor.name, tensor.encoding
+        )));
+    }
     let voice = profile.name == NVIDIA_VOICE_PROFILE;
     if voice && snapshot.shape.recurrence_present != 0 {
         return Err(NvidiaRefusal::NotComputed(
@@ -489,19 +506,6 @@ pub(crate) fn admit_manifest(
         return Err(NvidiaRefusal::NotComputed(format!(
             "profile {} and the load's shape disagree on whether the model has a recurrence",
             profile.name
-        )));
-    }
-    if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
-        !computes_in(profile.name, tensor.encoding)
-            // code 1 is the vision plane, and under Gemma 4's profile a release's `BF16` vector
-            || (tensor.encoding == tenta_execution_artifact::VISION_PLANE_ENCODING
-                && profile.name != NVIDIA_VISION_PROFILE
-                && profile.name != NVIDIA_GEMMA4_PROFILE
-                && profile.name != NVIDIA_STREAM_PROFILE)
-    }) {
-        return Err(NvidiaRefusal::NotComputed(format!(
-            "tensor {} names destination encoding {}, which no kernel of this backend reads",
-            tensor.name, tensor.encoding
         )));
     }
     // a voice is F32 constants alone: its weights span is empty and may be absent

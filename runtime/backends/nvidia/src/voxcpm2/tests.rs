@@ -1302,15 +1302,9 @@ fn q4k_weight(steps: &[u8], k: usize, row: usize, col: usize) -> f32 {
 
 /// A step tile's kernel of the Q8 form, or of the `Q4_K` form where `q4k`, its sums stored.
 fn tile_of(kernels: &Kernels, q4k: bool, tile: StepTile) -> &Function {
-    if q4k {
-        let at = StepTile::ALL
-            .iter()
-            .position(|&t| t == tile)
-            .expect("a tile");
-        &kernels.q4k.as_ref().expect("the Q4_K tiles").tiles[at]
-    } else {
-        kernels.step_function(tile, StepEpilogue::Store)
-    }
+    kernels
+        .step_kernel(q4k, tile, StepEpilogue::Store)
+        .expect("a step tile")
 }
 
 /// A step tile's launch in the Q8 form, or in the `Q4_K` form where `q4k`.
@@ -1493,7 +1487,7 @@ fn the_step_tiles_answer_the_same_bits() {
 fn the_fused_epilogues_answer_the_product_and_its_kernel() {
     const ROWS: usize = 704;
     let (card, target) = open_card();
-    let kernels = Kernels::load(&card, target, false, VoxPlaneForm::Q8Step).expect("kernels");
+    let kernels = Kernels::load(&card, target, true, VoxPlaneForm::Q8Step).expect("kernels");
     let stream = card
         .create_stream(StreamKind::blocking())
         .expect("a stream");
@@ -1506,13 +1500,17 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
             .expect("the read");
         out
     };
-    let weights_of = |k: usize, n: usize| {
-        let steps: Vec<u8> = (0..n * k / 256 * 272)
-            .map(|i| match i % 272 {
-                s if s < 16 => [0x00, 0x1c][s % 2],
-                _ => (i * 7 % 251) as u8,
-            })
-            .collect();
+    let weights_of = |q4k: bool, k: usize, n: usize| {
+        let steps: Vec<u8> = if q4k {
+            q4k_steps(n, k)
+        } else {
+            (0..n * k / 256 * 272)
+                .map(|i| match i % 272 {
+                    s if s < 16 => [0x00, 0x1c][s % 2],
+                    _ => (i * 7 % 251) as u8,
+                })
+                .collect()
+        };
         upload(&card, &steps).expect("weights")
     };
     let x_of = |k: usize| {
@@ -1522,15 +1520,16 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
         upload(&card, &x).expect("x")
     };
     let rows_counts = [1usize, 7, 22, 44, 88, 130, 176, 257, 385, 704];
-    let narrow = |weights: &DeviceBuffer,
+    let narrow = |q4k: bool,
+                  weights: &DeviceBuffer,
                   x: &DeviceBuffer,
                   out: &DeviceBuffer,
                   k: usize,
                   n: usize,
                   rows: usize| {
         launch(
-            &kernels.step,
-            q8_gemm_f16::f16_launch_config(k as u32, n as u32, rows as u32),
+            tile_of(&kernels, q4k, StepTile::Narrow),
+            launch_of(q4k, StepTile::Narrow, k as u32, n as u32, rows as u32),
             &[
                 Arg::Ptr(weights),
                 Arg::Ptr(x),
@@ -1544,16 +1543,19 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
         .expect("the product");
     };
     // the gate and up planes: the LMs' and the DiT's
-    for (k, ffn) in [(2048usize, 6144usize), (1024, 4096)] {
+    for (q4k, (k, ffn)) in [false, true]
+        .into_iter()
+        .flat_map(|q4k| [(2048usize, 6144usize), (1024, 4096)].map(|plane| (q4k, plane)))
+    {
         let n = 2 * ffn;
-        let (weights, x) = (weights_of(k, n), x_of(k));
+        let (weights, x) = (weights_of(q4k, k, n), x_of(k));
         let sums = card.alloc(ROWS * n * 4).expect("sums");
         let (gated, fused) = (
             card.alloc(ROWS * ffn * 2).expect("gated"),
             card.alloc(ROWS * ffn * 2).expect("fused"),
         );
         for rows in rows_counts {
-            narrow(&weights, &x, &sums, k, n, rows);
+            narrow(q4k, &weights, &x, &sums, k, n, rows);
             gated.fill(0).expect("zero");
             launch(
                 &kernels.silu_gate,
@@ -1570,12 +1572,14 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
             stream.synchronize().expect("sync");
             let expected = bytes_of(&gated, rows * ffn * 2);
             for tile in StepTile::ALL {
-                let Some(config) = tile.launch_config(k as u32, n as u32, rows as u32) else {
+                let Some(config) = launch_of(q4k, tile, k as u32, n as u32, rows as u32) else {
                     continue;
                 };
                 fused.fill(0xff).expect("poison");
                 launch(
-                    kernels.step_function(tile, StepEpilogue::SiluGate),
+                    kernels
+                        .step_kernel(q4k, tile, StepEpilogue::SiluGate)
+                        .expect("a kernel"),
                     Some(config),
                     &[
                         Arg::Ptr(&weights),
@@ -1591,11 +1595,13 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
                 stream.synchronize().expect("sync");
                 assert!(
                     bytes_of(&fused, rows * ffn * 2) == expected,
-                    "silu {tile:?} k {k} ffn {ffn} m {rows}"
+                    "silu q4k {q4k} {tile:?} k {k} ffn {ffn} m {rows}"
                 );
             }
         }
-        eprintln!("k {k} ffn {ffn}: every tile's gate epilogue answers vox_silu_gate's bits");
+        eprintln!(
+            "q4k {q4k} k {k} ffn {ffn}: every tile's gate epilogue answers vox_silu_gate's bits"
+        );
     }
     // the [q | k | v] planes: sixteen query heads and two key and value heads of 128
     let (q_heads, kv_heads) = (16usize, 2usize);
@@ -1614,8 +1620,11 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
         .collect();
     let places = upload(&card, &places).expect("places");
     let cache_bytes = blocks * kv_heads * 16 * 128 * 2;
-    for k in [2048usize, 1024] {
-        let (weights, x) = (weights_of(k, n), x_of(k));
+    for (q4k, k) in [false, true]
+        .into_iter()
+        .flat_map(|q4k| [2048usize, 1024].map(|k| (q4k, k)))
+    {
+        let (weights, x) = (weights_of(q4k, k, n), x_of(k));
         let (expected_qkv, fused_qkv) = (
             card.alloc(ROWS * n * 4).expect("qkv"),
             card.alloc(ROWS * n * 4).expect("qkv"),
@@ -1639,7 +1648,7 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
                 for cache in &caches {
                     cache.fill(0).expect("zero");
                 }
-                narrow(&weights, &x, &expected_qkv, k, n, rows);
+                narrow(q4k, &weights, &x, &expected_qkv, k, n, rows);
                 launch(
                     &kernels.rope_store,
                     vk::rope_store_launch(rows as u32, q_heads as u32, kv_heads as u32),
@@ -1670,14 +1679,16 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
                     (0, 0)
                 };
                 for tile in StepTile::ALL {
-                    let Some(config) = tile.launch_config(k as u32, n as u32, rows as u32) else {
+                    let Some(config) = launch_of(q4k, tile, k as u32, n as u32, rows as u32) else {
                         continue;
                     };
                     fused_qkv.fill(0xff).expect("poison");
                     caches[2].fill(0).expect("zero");
                     caches[3].fill(0).expect("zero");
                     launch(
-                        kernels.step_function(tile, StepEpilogue::RopeStore),
+                        kernels
+                            .step_kernel(q4k, tile, StepEpilogue::RopeStore)
+                            .expect("a kernel"),
                         Some(config),
                         &[
                             Arg::Ptr(&weights),
@@ -1703,12 +1714,335 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
                         bytes_of(&caches[2], cache_bytes),
                         bytes_of(&caches[3], cache_bytes),
                     );
-                    assert!(answer == expected, "rope {mode} {tile:?} k {k} m {rows}");
+                    assert!(
+                        answer == expected,
+                        "rope q4k {q4k} {mode} {tile:?} k {k} m {rows}"
+                    );
                 }
             }
         }
-        eprintln!("k {k} n {n}: every tile's rope epilogue answers vox_rope_store's bits");
+        eprintln!(
+            "q4k {q4k} k {k} n {n}: every tile's rope epilogue answers vox_rope_store's bits"
+        );
     }
+}
+
+/// **The fused gate epilogue answers the product and its kernel on the `Q4_K` release's own planes** (diagnostic): each
+/// stack's first gate and up plane, the narrow tile's sums through `vox_silu_gate` against every fused tile, at a round's
+/// and a prompt's row counts; the mismatched values are said by stack, tile and rows.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 Q4_K release from the test models' directory"]
+fn the_fused_gate_answers_the_product_on_the_q4k_releases_planes() {
+    let bench = bench_of(Q4K_RELEASE);
+    let model = &bench.model;
+    let (kernels, card, stream) = (&model.kernels, model.card(), &bench.stream);
+    let read = |buffer: &DeviceBuffer, bytes: usize| -> Vec<u8> {
+        let mut out = vec![0u8; bytes];
+        buffer
+            .view(0, bytes)
+            .expect("a view")
+            .read(&mut out)
+            .expect("the read");
+        out
+    };
+    let mut failures = Vec::new();
+    for (name, stack) in [
+        ("base", &model.base),
+        ("residual", &model.residual),
+        ("encoder", &model.encoder),
+        ("dit", &model.dit),
+    ] {
+        let Some(Product::Step {
+            at,
+            n,
+            k,
+            q4k: true,
+            ..
+        }) = stack.layers.first().map(|layer| &layer.gate_up)
+        else {
+            eprintln!("{name}: no Q4_K gate and up plane");
+            continue;
+        };
+        let (at, n, k) = (*at, *n, *k);
+        let ffn = n / 2;
+        const ROWS: usize = 352;
+        let x: Vec<u8> = (0..ROWS * k)
+            .flat_map(|i| f16_bits(noise(i, 9)).to_le_bytes())
+            .collect();
+        let x = upload(card, &x).expect("x");
+        let sums = card.alloc(ROWS * n * 4).expect("sums");
+        let (gated, fused) = (
+            card.alloc(ROWS * ffn * 2).expect("gated"),
+            card.alloc(ROWS * ffn * 2).expect("fused"),
+        );
+        for rows in [1usize, 22, 44, 88, 176, 352] {
+            let (k32, n32, m32) = (k as u32, n as u32, rows as u32);
+            launch(
+                tile_of(kernels, true, StepTile::Narrow),
+                launch_of(true, StepTile::Narrow, k32, n32, m32),
+                &[
+                    Arg::U64(at),
+                    Arg::Ptr(&x),
+                    Arg::Ptr(&sums),
+                    Arg::U32(k32),
+                    Arg::U32(n32),
+                    Arg::U32(m32),
+                ],
+                stream,
+            )
+            .expect("the product");
+            gated.fill(0).expect("zero");
+            launch(
+                &kernels.silu_gate,
+                vk::flat_launch((rows * ffn) as u32),
+                &[
+                    Arg::Ptr(&sums),
+                    Arg::Ptr(&gated),
+                    Arg::U32(ffn as u32),
+                    Arg::U32(m32),
+                ],
+                stream,
+            )
+            .expect("silu");
+            stream.synchronize().expect("sync");
+            let expected = read(&gated, rows * ffn * 2);
+            for tile in StepTile::ALL {
+                let Some(config) = launch_of(true, tile, k32, n32, m32) else {
+                    continue;
+                };
+                fused.fill(0xff).expect("poison");
+                launch(
+                    kernels
+                        .step_kernel(true, tile, StepEpilogue::SiluGate)
+                        .expect("a kernel"),
+                    Some(config),
+                    &[
+                        Arg::U64(at),
+                        Arg::Ptr(&x),
+                        Arg::Ptr(&fused),
+                        Arg::U32(k32),
+                        Arg::U32(n32),
+                        Arg::U32(m32),
+                    ],
+                    stream,
+                )
+                .expect("the fused product");
+                stream.synchronize().expect("sync");
+                let got = read(&fused, rows * ffn * 2);
+                let differ = got
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(expected.as_chunks::<2>().0.iter())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                if differ > 0 {
+                    let first = got
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(expected.as_chunks::<2>().0.iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    failures.push(format!(
+                        "{name} n {n} k {k} {tile:?} m {rows}: {differ} values differ, the first at row {} column {}",
+                        first / ffn,
+                        first % ffn
+                    ));
+                }
+            }
+        }
+        eprintln!("{name} n {n} k {k}: compared");
+    }
+    for failure in &failures {
+        eprintln!("{failure}");
+    }
+    assert!(failures.is_empty(), "{} mismatches", failures.len());
+}
+
+/// **The fused rotation and stores answer the product and `vox_rope_store` on the `Q4_K` release's own planes**
+/// (diagnostic): each stack's first `[q | k | v]` plane, its heads, the model's rotation table, a cache's places, a
+/// segment's pass and a pass without a table; the mismatched values are said by stack, mode, tile and rows.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 Q4_K release from the test models' directory"]
+fn the_fused_rope_answers_the_product_on_the_q4k_releases_planes() {
+    const ROWS: usize = 352;
+    let bench = bench_of(Q4K_RELEASE);
+    let model = &bench.model;
+    let (kernels, card, stream) = (&model.kernels, model.card(), &bench.stream);
+    let read = |buffer: &DeviceBuffer, bytes: usize| -> Vec<u8> {
+        let mut out = vec![0u8; bytes];
+        buffer
+            .view(0, bytes)
+            .expect("a view")
+            .read(&mut out)
+            .expect("the read");
+        out
+    };
+    let positions: Vec<u8> = (0..ROWS)
+        .flat_map(|r| (((r * 37) % 256) as u32).to_le_bytes())
+        .collect();
+    let positions = upload(card, &positions).expect("positions");
+    let blocks = ROWS.div_ceil(16);
+    let places: Vec<u8> = (0..ROWS)
+        .flat_map(|r| (((blocks - 1 - r / 16) * 16 + r % 16) as u32).to_le_bytes())
+        .collect();
+    let places = upload(card, &places).expect("places");
+    let mut failures = Vec::new();
+    for (name, stack) in [
+        ("base", &model.base),
+        ("residual", &model.residual),
+        ("encoder", &model.encoder),
+        ("dit", &model.dit),
+    ] {
+        let Some(Product::Step {
+            at,
+            n,
+            k,
+            q4k: true,
+            ..
+        }) = stack.layers.first().map(|layer| &layer.qkv)
+        else {
+            eprintln!("{name}: no Q4_K qkv plane");
+            continue;
+        };
+        let (at, n, k) = (*at, *n, *k);
+        let (q_heads, kv_heads) = (stack.shape.heads, stack.shape.kv_heads);
+        let cache_bytes = blocks * kv_heads * 16 * 128 * 2;
+        let x: Vec<u8> = (0..ROWS * k)
+            .flat_map(|i| f16_bits(noise(i, 9)).to_le_bytes())
+            .collect();
+        let x = upload(card, &x).expect("x");
+        let (expected_qkv, fused_qkv) = (
+            card.alloc(ROWS * n * 4).expect("qkv"),
+            card.alloc(ROWS * n * 4).expect("qkv"),
+        );
+        let caches: Vec<DeviceBuffer> = (0..4)
+            .map(|_| card.alloc(cache_bytes).expect("a cache"))
+            .collect();
+        for rows in [1usize, 22, 44, 88, 176, 352] {
+            let (k32, n32, m32) = (k as u32, n as u32, rows as u32);
+            for (mode, rope, cached) in [
+                ("cache", true, true),
+                ("segments", true, false),
+                ("no table", false, false),
+            ] {
+                let rope = if rope { model.rope.address() } else { 0 };
+                let (keys, values) = if cached {
+                    (caches[0].address(), caches[1].address())
+                } else {
+                    (0, 0)
+                };
+                let places = if cached { places.address() } else { 0 };
+                for cache in &caches {
+                    cache.fill(0).expect("zero");
+                }
+                launch(
+                    tile_of(kernels, true, StepTile::Narrow),
+                    launch_of(true, StepTile::Narrow, k32, n32, m32),
+                    &[
+                        Arg::U64(at),
+                        Arg::Ptr(&x),
+                        Arg::Ptr(&expected_qkv),
+                        Arg::U32(k32),
+                        Arg::U32(n32),
+                        Arg::U32(m32),
+                    ],
+                    stream,
+                )
+                .expect("the product");
+                launch(
+                    &kernels.rope_store,
+                    vk::rope_store_launch(m32, q_heads as u32, kv_heads as u32),
+                    &[
+                        Arg::Ptr(&expected_qkv),
+                        Arg::U64(rope),
+                        Arg::Ptr(&positions),
+                        Arg::U64(places),
+                        Arg::U64(keys),
+                        Arg::U64(values),
+                        Arg::U32(q_heads as u32),
+                        Arg::U32(kv_heads as u32),
+                        Arg::U32(n32),
+                        Arg::U32(m32),
+                    ],
+                    stream,
+                )
+                .expect("the rotation");
+                stream.synchronize().expect("sync");
+                let expected = (
+                    read(&expected_qkv, rows * n * 4),
+                    read(&caches[0], cache_bytes),
+                    read(&caches[1], cache_bytes),
+                );
+                let (fused_keys, fused_values) = if cached {
+                    (caches[2].address(), caches[3].address())
+                } else {
+                    (0, 0)
+                };
+                for tile in StepTile::ALL {
+                    let Some(config) = launch_of(true, tile, k32, n32, m32) else {
+                        continue;
+                    };
+                    fused_qkv.fill(0xff).expect("poison");
+                    caches[2].fill(0).expect("zero");
+                    caches[3].fill(0).expect("zero");
+                    launch(
+                        kernels
+                            .step_kernel(true, tile, StepEpilogue::RopeStore)
+                            .expect("a kernel"),
+                        Some(config),
+                        &[
+                            Arg::U64(at),
+                            Arg::Ptr(&x),
+                            Arg::Ptr(&fused_qkv),
+                            Arg::U64(rope),
+                            Arg::U64(positions.address()),
+                            Arg::U64(places),
+                            Arg::U64(fused_keys),
+                            Arg::U64(fused_values),
+                            Arg::U32(k32),
+                            Arg::U32(n32),
+                            Arg::U32(m32),
+                            Arg::U32(q_heads as u32),
+                            Arg::U32(kv_heads as u32),
+                        ],
+                        stream,
+                    )
+                    .expect("the fused product");
+                    stream.synchronize().expect("sync");
+                    let got = read(&fused_qkv, rows * n * 4);
+                    let differ = got
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(expected.0.as_chunks::<4>().0.iter())
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    let first = got
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(expected.0.as_chunks::<4>().0.iter())
+                        .position(|(a, b)| a != b);
+                    let caches_differ = read(&caches[2], cache_bytes) != expected.1
+                        || read(&caches[3], cache_bytes) != expected.2;
+                    if differ > 0 || caches_differ {
+                        failures.push(format!(
+                            "{name} n {n} k {k} heads {q_heads}/{kv_heads} {mode} {tile:?} m {rows}: {differ} values \
+                             differ (the first {:?}), caches differ {caches_differ}",
+                            first.map(|f| (f / n, f % n))
+                        ));
+                    }
+                }
+            }
+        }
+        eprintln!("{name} n {n} k {k} heads {q_heads}/{kv_heads}: compared");
+    }
+    for failure in &failures {
+        eprintln!("{failure}");
+    }
+    assert!(failures.is_empty(), "{} mismatches", failures.len());
 }
 
 /// **A round timed** (diagnostic): the walk of 1 to 16 seats back into the LMs, their patch and its samples, launched one by one
@@ -1716,7 +2050,18 @@ fn the_fused_epilogues_answer_the_product_and_its_kernel() {
 #[test]
 #[ignore = "a card test (diagnostic timing)"]
 fn a_round_timed() {
-    let bench = bench();
+    round_timed(RELEASE);
+}
+
+/// **A round of the `Q4_K` release timed** (diagnostic), as [`a_round_timed`].
+#[test]
+#[ignore = "a card test (diagnostic timing)"]
+fn a_round_timed_on_the_q4k_release() {
+    round_timed(Q4K_RELEASE);
+}
+
+fn round_timed(release: &str) {
+    let bench = bench_of(release);
     let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
     let station = prompt_ids(&bench.oracle, &case.ids());
     let steps = flow::schedule(flow::DEFAULT_STEPS);
@@ -2516,6 +2861,50 @@ fn a_patch_named_again_across_a_pass_cut_counts_in_its_pass() {
     );
 }
 
+/// **What a build's recorded graphs take of the card** (diagnostic; the GB10's rows of [`super::graph_budget`]): the model
+/// and an engine of `seats` seats, the build recording the default schedule's graphs for every round of 1 to its seats
+/// (two graphs a seat), alone in its process; the card's reading over the load and the build less the ledger's count of the
+/// build's buffers is the graphs' part, said against their nodes and their count.
+fn graphs_card_bytes(release: &str, seats: usize) {
+    let path = tenta_test_models::cached(release);
+    let (artifact, _) = tenta_serving::voxcpm2_artifact::artifact_from_path(Path::new(&path))
+        .expect("the artifact");
+    let (card, target) = open_card();
+    let price =
+        VoxPrice::of(&artifact.metadata, Some(target), card.info().integrated).expect("the price");
+    let mut file = GgufTensors::open(Path::new(&path)).expect("the release");
+    let arena = ResidentArena::of_gguf(&mut file).expect("the arena");
+    let before = card.audit_before();
+    let model = VoxModel::load(&card, target, &artifact.metadata, &arena.bytes).expect("the model");
+    let engine = VoxEngine::new(model, seats, (32 * 129, 129), true).expect("the engine");
+    let taken = before.map(|before| card.audit_fall(before));
+    let counted = price.weights + price.steps;
+    eprintln!(
+        "{release} seats {seats}: graphs {} nodes {} card_took {taken:?} counted_without_graphs {counted} graphs_part {:?}",
+        engine.graphs(),
+        engine.graph_nodes(),
+        taken.map(|taken| i128::from(taken) - i128::from(counted)),
+    );
+}
+
+#[test]
+#[ignore = "a card test (diagnostic): reads the VoxCPM2 Q8_0 release from the test models' directory"]
+fn the_graphs_card_bytes_at_one_seat() {
+    graphs_card_bytes(RELEASE, 1);
+}
+
+#[test]
+#[ignore = "a card test (diagnostic): reads the VoxCPM2 Q8_0 release from the test models' directory"]
+fn the_graphs_card_bytes_at_32_seats() {
+    graphs_card_bytes(RELEASE, 32);
+}
+
+#[test]
+#[ignore = "a card test (diagnostic): reads the VoxCPM2 Q4_K release from the test models' directory"]
+fn the_graphs_card_bytes_at_32_seats_on_the_q4k_release() {
+    graphs_card_bytes(Q4K_RELEASE, 32);
+}
+
 /// **The recorded graphs hold their budget across a replacement** (the review of 963bbe2b8, its High 2): an engine of 32
 /// seats records the default schedule's 64 graphs at its build, every one kept, their nodes the target's budget's
 /// ([`super::graph_budget`], counted on the card) and their count [`super::GRAPHS`]; 16 seats under it replay them, then 16 seats under a 32-step
@@ -2524,9 +2913,20 @@ fn a_patch_named_again_across_a_pass_cut_counts_in_its_pass() {
 #[test]
 #[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn the_graphs_hold_their_budget_across_a_replacement() {
+    graphs_hold_their_budget(RELEASE);
+}
+
+/// **The `Q4_K` release's graphs hold the same budget**: its default build records no more than the Q8 release's nodes.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn the_graphs_hold_their_budget_across_a_replacement_on_the_q4k_release() {
+    graphs_hold_their_budget(Q4K_RELEASE);
+}
+
+fn graphs_hold_their_budget(release: &str) {
     const SEATS: usize = 32;
     const BLOCKS: usize = 16;
-    let bench = bench();
+    let bench = bench_of(release);
     let (case, latent, frames, patch) = (
         &bench.case,
         bench.model.shape.latent_width,
@@ -2553,10 +2953,13 @@ fn the_graphs_hold_their_budget_across_a_replacement() {
         (SEATS, SEATS),
         "every default graph kept"
     );
-    assert_eq!(
-        (engine.graph_nodes(), engine.graphs()),
-        (budget, super::GRAPHS),
-        "the budget is the default graphs' nodes as the card counts them"
+    // the budget is the Q8 release's default graphs' nodes as the card counts them; the `Q4_K` release's are no more (on
+    // the GB10 its 12 to 14 seats' patch graphs take no short tail beside the wide tile: 41,696 nodes)
+    let nodes = engine.graph_nodes();
+    assert_eq!(engine.graphs(), super::GRAPHS, "the default graphs' count");
+    assert!(
+        nodes <= budget && (release != RELEASE || nodes == budget),
+        "the build's {nodes} nodes against the budget's {budget}"
     );
     for q in 0..SEATS {
         let row: Vec<u32> = (0..BLOCKS).map(|b| (q * BLOCKS + b) as u32).collect();
@@ -2617,7 +3020,7 @@ fn the_graphs_hold_their_budget_across_a_replacement() {
         engine.most_graph_nodes()
     );
     assert_eq!(
-        kept, budget,
+        kept, nodes,
         "the default rounds replayed the build's graphs"
     );
     assert!(

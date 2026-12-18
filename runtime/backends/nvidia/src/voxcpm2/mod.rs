@@ -685,10 +685,13 @@ struct Kernels {
 }
 
 /// **The `Q4_K` step tiles** ([`q8_gemm_f16::q4k_step_gemm_f16`]) of a release whose step planes are `Q4_K`, in
-/// [`StepTile::ALL`]'s order, and the target's rows that pick one ([`q4k_tiny_rows`], [`q4k_pairs_rows`]). Every tile
-/// answers the Q8 form's order of a row's blocks, so the same bits at any row count.
+/// [`StepTile::ALL`]'s order: the plain ones, those with the fused gate's activation and those with the fused rotation and
+/// cache stores; and the target's rows that pick one ([`q4k_tiny_rows`], [`q4k_pairs_rows`]). Every tile answers the Q8
+/// form's order of a row's blocks, so the same bits at any row count.
 struct Q4kTiles {
     tiles: Vec<Function>,
+    silu_gate: Vec<Function>,
+    rope_store: Vec<Function>,
     tiny: TinyRows,
     pairs: PairsRows,
 }
@@ -777,7 +780,39 @@ impl Kernels {
                         .map(|&tile| {
                             load_kernel(
                                 card,
-                                e(q8_gemm_f16::q4k_step_gemm_f16(target, tile))?,
+                                e(q8_gemm_f16::q4k_step_gemm_f16(
+                                    target,
+                                    tile,
+                                    StepEpilogue::Store,
+                                ))?,
+                                &mut keep,
+                            )
+                        })
+                        .collect::<R<Vec<_>>>()?,
+                    silu_gate: StepTile::ALL
+                        .iter()
+                        .map(|&tile| {
+                            load_kernel(
+                                card,
+                                e(q8_gemm_f16::q4k_step_gemm_f16(
+                                    target,
+                                    tile,
+                                    StepEpilogue::SiluGate,
+                                ))?,
+                                &mut keep,
+                            )
+                        })
+                        .collect::<R<Vec<_>>>()?,
+                    rope_store: StepTile::ALL
+                        .iter()
+                        .map(|&tile| {
+                            load_kernel(
+                                card,
+                                e(q8_gemm_f16::q4k_step_gemm_f16(
+                                    target,
+                                    tile,
+                                    StepEpilogue::RopeStore,
+                                ))?,
                                 &mut keep,
                             )
                         })
@@ -869,7 +904,23 @@ impl Kernels {
             .ok_or_else(|| invalid("a Q4_K step product with no Q4_K tiles loaded"))
     }
 
-    /// The kernel of step tile `tile` with `epilogue`.
+    /// **The kernel of step tile `tile` with `epilogue`** over a `Q4_K` step plane where `q4k`, else a Q8 one.
+    fn step_kernel(&self, q4k: bool, tile: StepTile, epilogue: StepEpilogue) -> R<&Function> {
+        if !q4k {
+            return Ok(self.step_function(tile, epilogue));
+        }
+        let tiles = self.q4k_tiles()?;
+        let set = match epilogue {
+            StepEpilogue::Store => &tiles.tiles,
+            StepEpilogue::SiluGate => &tiles.silu_gate,
+            StepEpilogue::RopeStore => &tiles.rope_store,
+        };
+        let at = StepTile::ALL.iter().position(|&t| t == tile).unwrap_or(0);
+        set.get(at)
+            .ok_or_else(|| invalid("a step tile with no Q4_K kernel"))
+    }
+
+    /// The kernel of step tile `tile` with `epilogue` over a Q8 step plane.
     fn step_function(&self, tile: StepTile, epilogue: StepEpilogue) -> &Function {
         let at = StepTile::ALL.iter().position(|&t| t == tile).unwrap_or(0);
         match epilogue {
@@ -932,18 +983,17 @@ fn word(value: usize) -> R<u32> {
     u32::try_from(value).map_err(|_| invalid(format!("{value} does not fit a kernel word")))
 }
 
-/// **The step plane a fused epilogue reads**: `product`'s where it is a step plane of exactly `n` rows, a multiple of
-/// `unit` (a head of a `[q | k | v]` plane, or twice a group of a gate and up plane: the up rows start a group), with no
-/// bias left to add; `None` runs the product and its element-wise kernel apart (a half plane, and a `Q4_K` step plane,
-/// whose tiles have no fused epilogue yet).
-fn fused_step(product: &Product, n: usize, unit: usize) -> Option<u64> {
+/// **The step plane a fused epilogue reads**: `product`'s place and form where it is a step plane, Q8 or `Q4_K`, of
+/// exactly `n` rows, a multiple of `unit` (a head of a `[q | k | v]` plane, or twice a group of a gate and up plane: the up
+/// rows start a group), with no bias left to add; `None` runs the product and its element-wise kernel apart (a half plane).
+/// On the GB10 a `Q4_K` plane's fused tiles are level or ahead at every row count: one round of the release (recorded
+/// graphs, diagnostic) at 1, 2, 4, 8 and 16 seats took 18.77, 20.55, 29.49, 40.48 and 70.97 ms apart and 18.50, 19.85,
+/// 28.94, 38.29 and 66.56 fused.
+fn fused_step(product: &Product, n: usize, unit: usize) -> Option<(u64, bool)> {
     match product {
         Product::Step {
-            at,
-            n: rows,
-            q4k: false,
-            ..
-        } if *rows == n && n.is_multiple_of(unit) && product.bias_left() == 0 => Some(*at),
+            at, n: rows, q4k, ..
+        } if *rows == n && n.is_multiple_of(unit) && product.bias_left() == 0 => Some((*at, *q4k)),
         _ => None,
     }
 }
@@ -2215,21 +2265,12 @@ impl VoxModel {
             );
         }
         let tile = self.kernels.step_tile(rows, n, k, m);
-        let (config, function) = if q4k {
-            if write.epilogue() != StepEpilogue::Store {
-                return Err(invalid("no fused epilogue reads a Q4_K step plane"));
-            }
-            let at = StepTile::ALL.iter().position(|&t| t == tile).unwrap_or(0);
-            (
-                tile.q4k_launch_config(k, n, m),
-                &self.kernels.q4k_tiles()?.tiles[at],
-            )
+        let config = if q4k {
+            tile.q4k_launch_config(k, n, m)
         } else {
-            (
-                tile.launch_config(k, n, m),
-                self.kernels.step_function(tile, write.epilogue()),
-            )
+            tile.launch_config(k, n, m)
         };
+        let function = self.kernels.step_kernel(q4k, tile, write.epilogue())?;
         let mut args = vec![Arg::U64(at), Arg::U64(x), Arg::U64(out)];
         if let StepWrite::RopeStore(rope) = write {
             args.extend([
@@ -2475,7 +2516,7 @@ impl VoxModel {
                 Mixing::Segments { positions, .. } => (d.rope, *positions, 0, 0, 0),
             };
             let rope = if rope { self.rope.address() } else { 0 };
-            if let Some(at) = fused_step(&layer.qkv, qkv_width, vk::HEAD_WIDTH as usize) {
+            if let Some((at, q4k)) = fused_step(&layer.qkv, qkv_width, vk::HEAD_WIDTH as usize) {
                 // the product's epilogue rotates and stores (`vox_rope_store`'s instructions, its bits)
                 let write = StepWrite::RopeStore(RopeWrite {
                     rope,
@@ -2489,7 +2530,7 @@ impl VoxModel {
                 let (k, n) = (word(layer.qkv.k())?, word(qkv_width)?);
                 self.step_product(
                     stream,
-                    (at, k, n, false),
+                    (at, k, n, q4k),
                     half,
                     word(m)?,
                     scratch.qkv.address(),
@@ -2595,14 +2636,14 @@ impl VoxModel {
                 width,
                 d.eps,
             )?;
-            let down_in = if let Some(at) = fused_step(&layer.gate_up, 2 * d.ffn, 64) {
+            let down_in = if let Some((at, q4k)) = fused_step(&layer.gate_up, 2 * d.ffn, 64) {
                 // the product's epilogue writes silu(gate) up as the down product's half operand (`vox_silu_gate`'s
                 // bits), beside the operand it reads
                 let (k, n) = (word(layer.gate_up.k())?, word(2 * d.ffn)?);
                 let gated = scratch.gate_up.address();
                 self.step_product(
                     stream,
-                    (at, k, n, false),
+                    (at, k, n, q4k),
                     half,
                     word(m)?,
                     gated,
