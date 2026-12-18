@@ -1317,7 +1317,7 @@ fn launch_of(q4k: bool, tile: StepTile, k: u32, n: u32, m: u32) -> Option<Launch
 }
 
 /// **Each weight form's step tiles answer the same bits** (the Q8 step product's and its `Q4_K` form's `tiny`, `small`,
-/// narrow, `wide`, `pairs`, `pairs half` and `pairs half short` tiles) on VoxCPM2's shapes, so a row's answer is its own
+/// narrow, `wide`, `pairs`, `pairs half`, `pairs half short` and `pairs long` tiles) on VoxCPM2's shapes, so a row's answer is its own
 /// whatever rows its launch holds and whichever tile its row count picks; the `Q4_K` form's answers are its weights'
 /// (`q4k_weight`) against the half activations, within `2^-12` of the sum of the terms' magnitudes.
 #[test]
@@ -1441,6 +1441,11 @@ fn the_step_tiles_answer_the_same_bits() {
                         tile_of(&kernels, q4k, StepTile::Wide),
                         launch_of(q4k, StepTile::Wide, k32, n32, rows as u32),
                     ),
+                    (
+                        "pairs long",
+                        tile_of(&kernels, q4k, StepTile::PairsLong),
+                        launch_of(q4k, StepTile::PairsLong, k32, n32, rows as u32),
+                    ),
                 ] {
                     let answer = run(function, config, rows);
                     assert!(
@@ -1473,7 +1478,7 @@ fn the_step_tiles_answer_the_same_bits() {
                     "{form} narrow k {k} n {n} m {rows}"
                 );
             }
-            eprintln!("{form} k {k} n {n}: the seven tiles agree bit for bit at every row count");
+            eprintln!("{form} k {k} n {n}: the eight tiles agree bit for bit at every row count");
         }
     }
 }
@@ -2380,6 +2385,11 @@ fn step_tiles_timed(release: &str) {
                         ),
                     ),
                     (
+                        "long",
+                        tile_of(kernels, q4k, StepTile::PairsLong),
+                        launch_of(q4k, StepTile::PairsLong, kk as u32, n as u32, m as u32),
+                    ),
+                    (
                         "half",
                         tile_of(kernels, q4k, StepTile::PairsHalf),
                         q8_gemm_f16::f16_step_pairs_half_launch_config(
@@ -3203,6 +3213,22 @@ fn the_pairs_rows_pick_each_targets_tiles() {
     assert_eq!(pairs_step(sm86, 1024, 4096, 513), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(sm86, 8192, 1024, 704), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(sm86, 8192, 1024, 705), None);
+    // the long pairs tile on sm_86's 82 SMs where the pairs tile takes more than 4/3 of its waves, on planes of at most
+    // 8,192 rows of at most 2,048 columns; never on the GB10, nor on sm_86's `Q4_K` planes
+    let long = |n, k, m| super::pairs_long(sm86, n, k, m, 82);
+    assert!(long(8192, 1024, 88) && long(8192, 1024, 176) && long(8192, 1024, 385));
+    assert!(!long(8192, 1024, 128) && !long(8192, 1024, 257) && !long(8192, 1024, 704));
+    assert!(long(2560, 2048, 257) && long(2560, 1024, 352) && !long(2560, 2048, 385));
+    assert!(long(2048, 2048, 352) && !long(1024, 4096, 704) && long(1024, 1024, 704));
+    assert!(!long(12_288, 2048, 352) && !long(2048, 6144, 385));
+    assert!(!super::pairs_long(gb10, 8192, 1024, 176, 48));
+    assert!(!super::pairs_long(
+        super::q4k_pairs_rows(Target::Sm86),
+        8192,
+        1024,
+        176,
+        82
+    ));
     // the short half tile: on sm_86 to 128 tokens on 2,560 rows and to 256 on 1,024; never on the GB10
     assert_eq!(pairs_step(sm86, 2560, 1024, 88), Some(PairsTile::HalfShort));
     assert_eq!(

@@ -123,6 +123,11 @@ impl Geometry {
         tokens: STEP_PAIRS_SHORT_TOKENS,
         ..Self::STEPS_PAIRS_HALF
     };
+    /// The long pairs step tile ([`StepTile::PairsLong`]): the pairs tile on [`STEP_PAIRS_LONG_TOKENS`] tokens.
+    const STEPS_PAIRS_LONG: Self = Self {
+        tokens: STEP_PAIRS_LONG_TOKENS,
+        ..Self::STEPS_PAIRS
+    };
     const SMALL: Self = Self {
         warps: F16_SMALL_WARPS,
         tokens: F16_SMALL_TOKENS,
@@ -326,6 +331,7 @@ const _: () = {
         Geometry::STEPS_PAIRS,
         Geometry::STEPS_PAIRS_HALF,
         Geometry::STEPS_PAIRS_HALF_SHORT,
+        Geometry::STEPS_PAIRS_LONG,
     ];
     while at < both.len() {
         let shape = both[at];
@@ -407,6 +413,28 @@ pub fn q8_step_gemm_f16_pairs_half_short(target: Target) -> Result<PtxKernel, Em
 #[must_use]
 pub fn f16_step_pairs_half_short_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
     launch_config(Geometry::STEPS_PAIRS_HALF_SHORT, k, n, m)
+}
+
+/// **Tokens a block of the long pairs tile covers** ([`StepTile::PairsLong`]): a plane's row of blocks at 88 tokens where
+/// the pairs tile's 64 would take a wave more of the card's multiprocessors. A block's time is its weights' copy and
+/// dequantisation more than its `mma`, whatever its live tokens (the 3090, VoxCPM2's DiT gate|up at 129 tokens: the pairs
+/// tile 70.7 us, 75.1 with a fragment past `m` skipped), so fewer and longer blocks win a wave: the DiT gate|up at 176
+/// tokens (eight seats) 64.8 us against the pairs tile's 74.4, 128 blocks against 192 on 82 SMs. 88 tokens is the most a
+/// Q8 stage of four holds in a static array (48 KB); the `Q4_K` form names its stages as dynamic shared memory
+/// ([`StepTile::q4k_launch_config`]).
+pub const STEP_PAIRS_LONG_TOKENS: u32 = 88;
+
+/// **The dynamic shared memory a step tile's stages need** of `weights` on `shape` (its `Q4_K` form's, [`Geometry::for_q4`],
+/// for a `Q4_K` plane): all of them past the 48 KB a static array may take (the kernel then declares them dynamic,
+/// [`build`]), else none. Held to every tile's declaration by `step_dynamic_bytes_are_the_kernels`.
+const fn step_dynamic_bytes(weights: Weights, shape: Geometry) -> u32 {
+    let shape = if matches!(weights, Weights::Q4kSteps) {
+        shape.for_q4()
+    } else {
+        shape
+    };
+    let bytes = shape.stages * StageLayout::of(weights, shape).bytes;
+    if bytes > 48 * 1024 { bytes } else { 0 }
 }
 
 /// Tokens a block of [`q8_step_gemm_f16_wide`] covers.
@@ -688,7 +716,7 @@ impl StepEpilogue {
     }
 }
 
-/// **The step tiles** ([`q8_step_gemm_f16`] and its six other blocks): one order, the same bits whatever a launch holds.
+/// **The step tiles** ([`q8_step_gemm_f16`] and its seven other blocks): one order, the same bits whatever a launch holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 pub(crate) enum StepTile {
@@ -699,12 +727,13 @@ pub(crate) enum StepTile {
     PairsHalf,
     PairsHalfShort,
     Wide,
+    PairsLong,
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 impl StepTile {
     /// Every tile.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Narrow,
         Self::Small,
         Self::Tiny,
@@ -712,6 +741,7 @@ impl StepTile {
         Self::PairsHalf,
         Self::PairsHalfShort,
         Self::Wide,
+        Self::PairsLong,
     ];
 
     const fn geometry(self) -> Geometry {
@@ -723,6 +753,7 @@ impl StepTile {
             Self::PairsHalf => Geometry::STEPS_PAIRS_HALF,
             Self::PairsHalfShort => Geometry::STEPS_PAIRS_HALF_SHORT,
             Self::Wide => Geometry::STEPS_WIDE,
+            Self::PairsLong => Geometry::STEPS_PAIRS_LONG,
         }
     }
 
@@ -734,16 +765,26 @@ impl StepTile {
             Self::Small => f16_small_launch_config(k, n, m),
             Self::Wide => f16_step_wide_launch_config(k, n, m),
             Self::Narrow => f16_launch_config(k, n, m),
-            tile => launch_config(tile.geometry(), k, n, m),
+            tile => launch_config(tile.geometry(), k, n, m).map(|c| LaunchConfig {
+                dynamic_shared_bytes: step_dynamic_bytes(Weights::Steps, tile.geometry()),
+                ..c
+            }),
         }
     }
 
     /// The `Q4_K` form's launch ([`q4k_step_gemm_f16`]): the Q8 form's, but the wide tile's two stages of one run are a
-    /// static array (48 KB), so it names no dynamic shared memory.
+    /// static array (48 KB), so it names no dynamic shared memory, and a pairs tile names what its own stages need (the
+    /// long pairs tile's three, 58,368 B).
     #[must_use]
     pub(crate) fn q4k_launch_config(self, k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
         match self {
             Self::Wide => launch_config(Geometry::STEPS_WIDE, k, n, m),
+            Self::Pairs | Self::PairsHalf | Self::PairsHalfShort | Self::PairsLong => {
+                launch_config(self.geometry(), k, n, m).map(|c| LaunchConfig {
+                    dynamic_shared_bytes: step_dynamic_bytes(Weights::Q4kSteps, self.geometry()),
+                    ..c
+                })
+            }
             tile => tile.launch_config(k, n, m),
         }
     }
@@ -1040,6 +1081,11 @@ fn build(
         (Weights::TileMajor, false) => "q8_gemm_f16_tiled".to_owned(),
         (Weights::Affine, true) => "affine_gemm_f16_small".to_owned(),
         (Weights::TileMajor, true) => "q8_gemm_f16_small".to_owned(),
+        (Weights::Steps | Weights::Q4kSteps, _)
+            if shape.frags == 2 && shape.warps == 4 && shape.tokens == STEP_PAIRS_LONG_TOKENS =>
+        {
+            step_name("pairs_long")
+        }
         (Weights::Steps | Weights::Q4kSteps, _)
             if shape.frags == 2 && shape.warps == 2 && shape.tokens == STEP_PAIRS_SHORT_TOKENS =>
         {
@@ -1708,16 +1754,15 @@ fn build(
     // weight row's last 16 of 48, an activation row's 16 past its blocks), so every warp reads the same bits it summed
     // itself before, at a load and a barrier a stage in place of an `mma` pair a token tile and block. Only where a warp
     // is spared more than four pairs a stage: the short half tile (two warps, four token tiles, four pairs spared) ran 2
-    // to 5 % slower shared below 44 tokens on the GB10, the barrier costing more than the pairs (diagnostic, 2026-12-18)
+    // to 5 % slower shared below 44 tokens on the GB10, the barrier costing more than the pairs (diagnostic, 2026-12-18).
+    // Only where the units share out evenly: the long pairs tile's eleven token tiles do not over four warps, so each of
+    // its warps sums its own, the same bits
     let tiles_u = tile_tokens / 8;
     let spared = bps * tiles_u - bps * tiles_u / shape.warps;
-    let shared_sums = (q4 && shape.warps > 1 && spared > 4).then(|| {
+    let shares_out = (bps * tiles_u).is_multiple_of(shape.warps)
+        && (tiles_u.is_multiple_of(shape.warps) || shape.warps.is_multiple_of(tiles_u));
+    let shared_sums = (q4 && shape.warps > 1 && spared > 4 && shares_out).then(|| {
         let warps = shape.warps;
-        assert!(
-            (bps * tiles_u).is_multiple_of(warps)
-                && (tiles_u.is_multiple_of(warps) || warps.is_multiple_of(tiles_u)),
-            "a stage's sums share out over its warps"
-        );
         let (stride, base) = if shape.paired {
             (PAIRED_ROW_BYTES, 32)
         } else {
@@ -2474,6 +2519,49 @@ mod tests {
         assert_eq!(
             affine_f16_reference(&codes, &[2.0], &[1.0], &x),
             2.0 * 496.0 + 32.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod dynamic_shared_tests {
+    use super::*;
+
+    /// **A step tile's launch names the dynamic shared memory its kernel declares**, in each form and with each epilogue
+    /// (`step_dynamic_bytes`): none where the stages fit a static array, all of them where they do not (the long pairs
+    /// tile's `Q4_K` form, 58,368 B).
+    #[test]
+    fn step_dynamic_bytes_are_the_kernels() {
+        for target in Target::ALL {
+            for tile in StepTile::ALL {
+                for epilogue in [
+                    StepEpilogue::Store,
+                    StepEpilogue::SiluGate,
+                    StepEpilogue::RopeStore,
+                ] {
+                    let q8 = q8_step_gemm_f16_fused(target, tile, epilogue).expect("the Q8 tile");
+                    let q4k = q4k_step_gemm_f16(target, tile, epilogue).expect("the Q4_K tile");
+                    for (kernel, config) in [
+                        (&q8, tile.launch_config(1024, 8192, 176)),
+                        (&q4k, tile.q4k_launch_config(1024, 8192, 176)),
+                    ] {
+                        // the tiny and small tiles take no 176-token launch
+                        let Some(config) = config else {
+                            continue;
+                        };
+                        assert_eq!(
+                            config.dynamic_shared_bytes,
+                            kernel.descriptor.bounds.max_dynamic_shared_bytes,
+                            "{target:?} {tile:?} {epilogue:?} {}",
+                            kernel.descriptor.name
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            step_dynamic_bytes(Weights::Q4kSteps, Geometry::STEPS_PAIRS_LONG),
+            58_368
         );
     }
 }

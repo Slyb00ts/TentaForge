@@ -127,6 +127,9 @@ const fn small_step(n: u32, m: u32) -> bool {
 /// the bounds are a function of a product's own shape and token count, never of who asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PairsRows {
+    /// The most rows and columns of a plane the long pairs tile runs where it saves a wave ([`pairs_long`]), zero none.
+    long_rows: u32,
+    long_k: u32,
     short_to: u32,
     short_narrow_to: u32,
     large_to: u32,
@@ -188,6 +191,8 @@ pub(crate) struct PairsRows {
 const fn pairs_rows(target: Target) -> PairsRows {
     match target {
         Target::Sm86 => PairsRows {
+            long_rows: 8192,
+            long_k: 2048,
             short_to: 128,
             short_narrow_to: 256,
             large_to: 512,
@@ -198,6 +203,8 @@ const fn pairs_rows(target: Target) -> PairsRows {
             half_narrow_to: 512,
         },
         Target::Sm89 | Target::Sm121a => PairsRows {
+            long_rows: 0,
+            long_k: 0,
             short_to: 0,
             short_narrow_to: 0,
             large_to: 128,
@@ -242,8 +249,17 @@ const fn q4k_tiny_rows(target: Target) -> TinyRows {
 /// sm_89 keeps the GB10's row; the 3090 keeps the Q8 row until it times its own.
 const fn q4k_pairs_rows(target: Target) -> PairsRows {
     match target {
-        Target::Sm86 => pairs_rows(target),
+        // the long pairs tile's `Q4_K` form holds 58,368 B of dynamic shared memory, one block an SM: off until the 3090
+        // times its `Q4_K` rows (the DiT's o at 352 tokens 77.5 us against the pairs tile's 65.5, its gate|up 198.8 against
+        // 174.5)
+        Target::Sm86 => PairsRows {
+            long_rows: 0,
+            long_k: 0,
+            ..pairs_rows(target)
+        },
         Target::Sm89 | Target::Sm121a => PairsRows {
+            long_rows: 0,
+            long_k: 0,
             short_to: 128,
             short_narrow_to: 256,
             large_to: 704,
@@ -286,6 +302,37 @@ const fn pairs_step(rows: PairsRows, n: u32, k: u32, m: u32) -> Option<PairsTile
     } else {
         None
     }
+}
+
+/// **Whether a product the pairs tile would run takes the long pairs tile** ([`StepTile::PairsLong`], 88 tokens a block
+/// where the pairs tile takes 64) on a card of `multiprocessors`: on a plane of at most the target's `long_rows` rows of
+/// at most `long_k` columns, where the pairs tile's blocks take more than 4/3 of the long tile's waves of the card. A
+/// block's time is its plane rows' copy and dequantisation more than its tokens' `mma`, so a product's time follows its
+/// busiest multiprocessor's blocks, and a long block costs 1.2 to 1.4 pairs blocks on such a plane (the 3090,
+/// `the_step_tiles_timed_on_the_release`, L2 cold, 82 SMs, two runs):
+/// - the DiT's gate|up of 8,192 rows at 88, 129, 176, 385 and 512 tokens 38.4-38.5, 63.4-63.8, 64.5-65.5, 131.4-138.1
+///   and 162.4-166.8 us against 45.2-45.4, 69.7-70.1, 73.2-73.3, 153.9-163.7 and 170.4-180.5; at 257, 352 and 704, where
+///   the waves are 4/3 or level, the pairs tile keeps it (92.6-93.3, 121.1-122.9 and 211.1-212.5 against 96.3-96.7,
+///   133.0-143.1 and 237.4-243.1);
+/// - the qkv of 2,560 rows at 257 and 352 (the LMs' 68.8-69.0 and 73.9-75.5 against the pairs tile's 77.7-79.6 and
+///   79.0-79.8, the DiT's 34.7-37.3 and 37.4-37.6 against 40.9-41.6 and 44.7-45.5) and the DiT's at 704 (64.7-65.8
+///   against 81.1-81.7); the LMs' o of 2,048 rows at 352 and 385 (71.5 and 72.5 against 75.8 and 82.7); the DiT's o and
+///   down of 1,024 rows at 704 (69.3 and 127.4-129.8 against 77.7 and 146.7-148.4).
+///
+/// Past those bounds a long block costs more than the wave it saves: the LMs' gate|up of 12,288 rows at 88 and 257
+/// 141.7-167.1 and 278.0-281.8 against 128.9-131.1 and 252.6-260.0, their down of 6,144 columns at 352 and 385
+/// 208.6-208.7 and 223.7-230.3 against 204.9-205.1 and 216.3-216.4 (the DiT's down of 4,096 columns at 704, 127.4-129.8
+/// against 146.7-148.4, is left out with them: 32 seats' rounds alone reach it). Every tile answers the same bits
+/// (`the_step_tiles_answer_the_same_bits`), so the choice is speed alone, a function of the product's own shape and
+/// token count.
+const fn pairs_long(rows: PairsRows, n: u32, k: u32, m: u32, multiprocessors: u32) -> bool {
+    if n > rows.long_rows || k > rows.long_k || multiprocessors == 0 {
+        return false;
+    }
+    let row = n.div_ceil(q8_gemm_f16::F16_TILE_ROWS);
+    let pairs = (row * m.div_ceil(q8_gemm_f16::STEP_PAIRS_TOKENS)).div_ceil(multiprocessors);
+    let long = (row * m.div_ceil(q8_gemm_f16::STEP_PAIRS_LONG_TOKENS)).div_ceil(multiprocessors);
+    3 * pairs > 4 * long
 }
 
 /// **The tokens a step product runs wide before a short tail** ([`q8_gemm_f16::q8_step_gemm_f16_wide`], one block an
@@ -643,6 +690,7 @@ struct Kernels {
     step_pairs: Function,
     step_pairs_half: Function,
     step_pairs_half_short: Function,
+    step_pairs_long: Function,
     /// The step tiles with the fused gate's activation and with the fused rotation and cache stores
     /// ([`q8_gemm_f16::StepEpilogue`]), in [`q8_gemm_f16::StepTile::ALL`]'s order.
     step_silu_gate: Vec<Function>,
@@ -733,6 +781,15 @@ impl Kernels {
             step_wide: load_kernel(
                 card,
                 e(q8_gemm_f16::q8_step_gemm_f16_wide(target))?,
+                &mut keep,
+            )?,
+            step_pairs_long: load_kernel(
+                card,
+                e(q8_gemm_f16::q8_step_gemm_f16_fused(
+                    target,
+                    StepTile::PairsLong,
+                    StepEpilogue::Store,
+                ))?,
                 &mut keep,
             )?,
             step_silu_gate: StepTile::ALL
@@ -877,6 +934,9 @@ impl Kernels {
             StepTile::Small
         } else if let Some(tile) = pairs_step(pairs, n, k, m) {
             match tile {
+                PairsTile::Pairs if pairs_long(pairs, n, k, m, self.multiprocessors) => {
+                    StepTile::PairsLong
+                }
                 PairsTile::Pairs => StepTile::Pairs,
                 PairsTile::Half => StepTile::PairsHalf,
                 PairsTile::HalfShort => StepTile::PairsHalfShort,
@@ -934,6 +994,7 @@ impl Kernels {
                 StepTile::PairsHalf => &self.step_pairs_half,
                 StepTile::PairsHalfShort => &self.step_pairs_half_short,
                 StepTile::Wide => &self.step_wide,
+                StepTile::PairsLong => &self.step_pairs_long,
             },
         }
     }
