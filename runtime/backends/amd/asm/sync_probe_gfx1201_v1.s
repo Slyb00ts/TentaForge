@@ -26,11 +26,18 @@
         global_store_b32 v0, v2, s[6:7] scope:SCOPE_SYS
         s_wait_storecnt 0x0
 .Lwait:
+        s_mov_b32 s26, 0
+.Lpoll:
         global_load_b32 v3, v0, s[4:5] scope:SCOPE_SYS
         s_wait_loadcnt 0x0
         v_readfirstlane_b32 s21, v3
-        s_cmp_lt_u32 s21, s20
-        s_cbranch_scc1 .Lwait
+        s_cmp_ge_u32 s21, s20
+        s_cbranch_scc1 .Lmet
+        s_add_u32 s26, s26, 1
+        s_cmp_lt_u32 s26, 0x1000000
+        s_cbranch_scc1 .Lpoll
+        s_branch .Lstranded
+.Lmet:
         s_bitcmp1_b32 s9, 0
         s_cbranch_scc0 .Lraised
         v_mov_b32 v2, s20
@@ -52,12 +59,18 @@
         global_wb scope:SCOPE_DEV
         s_wait_storecnt 0x0
         global_atomic_add_u32 v0, v1, s[4:5] scope:SCOPE_DEV
+        s_mov_b32 s26, 0
 .Lspin:
         global_load_b32 v3, v0, s[4:5] scope:SCOPE_DEV
         s_wait_loadcnt 0x0
         v_readfirstlane_b32 s21, v3
-        s_cmp_lt_u32 s21, s24
+        s_cmp_ge_u32 s21, s24
+        s_cbranch_scc1 .Lspun
+        s_add_u32 s26, s26, 1
+        s_cmp_lt_u32 s26, 0x1000000
         s_cbranch_scc1 .Lspin
+        s_branch .Lstranded
+.Lspun:
         global_inv scope:SCOPE_DEV
         s_cmp_eq_u32 s20, 64
         s_cbranch_scc0 .Lcounted
@@ -68,6 +81,11 @@
         s_add_u32 s20, s20, 1
         s_cmp_le_u32 s20, s8
         s_cbranch_scc1 .Larrive
+        s_branch .Lend
+        // a wait that gave up: the clock's first word is the stranded mark
+.Lstranded:
+        s_mov_b32 s22, 0xffffffff
+        s_mov_b32 s23, 0xffffffff
 .Lend:
         // the first workgroup writes the clock after the warm rounds and after the last
         s_cmp_eq_u32 s13, 0

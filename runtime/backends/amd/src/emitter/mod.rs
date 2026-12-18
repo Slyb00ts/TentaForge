@@ -1182,7 +1182,7 @@ impl PhaseKernelIr {
     pub const PHASES: Self = Self {
         tag: *b"tf.phases.drv.v1",
         workgroup_size: 512,
-        kernarg_bytes: 16,
+        kernarg_bytes: 192,
     };
     pub const PHASE_Q8_GEMM_F16_T1: Self = Self {
         tag: *b"tf.phase.q8t1.v1",

@@ -1122,6 +1122,16 @@ pub struct DispatchRunner {
     lane: Option<usize>,
     /// **The phase tables of this runner's arena** (TF-P02-140 stage 1): the tail past the plans' blocks.
     phase_store: super::phases::PhaseStore,
+    /// **The persistent program's grid on this card** ([`super::phases::resident_grid`]), `None` where its target has
+    /// no row: the runner then never folds.
+    persistent_grid: Option<u32>,
+    /// Whether this runner owns its card's persistent road ([`super::phases::claim`]), asked once.
+    persistent_owned: Option<bool>,
+    /// This runner's name in the card's claim, and the card's KFD id.
+    runner_id: u64,
+    gpu_id: u32,
+    /// Whether a persistent dispatch was ever placed, so the record is read only then.
+    folded_any: bool,
 }
 
 /// **The argument lanes a chained greedy step alternates between** (ABI 44 group 41): one a pass
@@ -1149,6 +1159,9 @@ impl Drop for DispatchRunner {
     /// reference it.
     fn drop(&mut self) {
         let _ = self.finish_pending();
+        if self.persistent_owned == Some(true) {
+            super::phases::release(self.gpu_id, self.runner_id);
+        }
         super::round_clock::flush();
     }
 }
@@ -1248,6 +1261,8 @@ fn write_changed_blocks(
 /// The argument arena of one runner: a block for each dispatch one submission may carry.
 pub const KERNARG_ARENA_BYTES: u64 =
     (MAX_DISPATCHES * KERNARG_BLOCK + super::phases::PHASE_TABLE_BYTES) as u64;
+/// Every runner's name in a card's persistent claim ([`super::phases::claim`]).
+static NEXT_RUNNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// **Where a runner's phase tables start in its arena** (TF-P02-140 stage 1, [`super::phases::PhaseStore`]): past
 /// every plan's argument blocks.
 const PHASE_TABLES_AT: usize = MAX_DISPATCHES * KERNARG_BLOCK;
@@ -1444,7 +1459,7 @@ impl DispatchRunner {
                 // as `submit_wait`: a stop may have come with a stray write into the blocks
                 runner.written.clear();
             }
-            waited
+            waited.and_then(|()| runner.phases_record())
         });
         self.chained_outcome[lane] = Some((
             index,
@@ -1498,6 +1513,19 @@ impl DispatchRunner {
         let kernarg_kind = Self::kernarg_kind();
         let mut kernargs = MemoryBuffer::allocate(&context, KERNARG_ARENA_BYTES, kernarg_kind)?;
         kernargs.zero()?;
+        // the persistent program's grid, from the card's own topology and its target's row
+        let (persistent_grid, gpu_id) = {
+            let profile = context.profile();
+            (
+                super::phases::resident_grid(
+                    profile.gfx_target_version,
+                    profile.simd_count,
+                    profile.simd_per_cu,
+                    profile.max_waves_per_simd,
+                ),
+                profile.gpu_id,
+            )
+        };
         let kernarg_va = kernargs.va();
         let queue = NativeQueue::create(&context)?;
         let signal = queue.create_signal()?;
@@ -1540,6 +1568,11 @@ impl DispatchRunner {
             chained_outcome: [None, None],
             lane: None,
             phase_store: super::phases::PhaseStore::default(),
+            persistent_grid,
+            persistent_owned: None,
+            runner_id: NEXT_RUNNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            gpu_id,
+            folded_any: false,
         })
     }
 
@@ -2137,7 +2170,8 @@ impl DispatchRunner {
         self.queue
             .wait_completion(&self.signal, submitted, timeout)?;
         self.clock_done();
-        self.harvest_stamps()
+        self.harvest_stamps()?;
+        self.phases_record()
     }
 
     /// **Leaves a plan enqueued with `completion` running past this call** (TF-P02-095 S17): the
@@ -2226,12 +2260,22 @@ impl DispatchRunner {
 
     /// **A plan's routed blocks folded into persistent dispatches** (TF-P02-140 stage 1, [`super::phases::fold`]),
     /// their tables placed in this runner's store and the next submission's turns moved with their dispatches;
-    /// `None` where the plan holds none or a new table finds no room in the store (the plan then
-    /// runs its launches, the same bits).
+    /// `None` where the plan holds none, the card's target has no resident grid, another runner of this process holds
+    /// the card's persistent road, or a new table finds no room in the store (the plan then runs its launches, the
+    /// same bits; a tensor group's handoff then runs launched over the same flags, so the ranks agree whatever each
+    /// folds).
     fn fold_phases(&mut self, plan: &[Dispatch]) -> io::Result<Option<Vec<Dispatch>>> {
-        let Some((mut folded, landed)) = super::phases::fold(plan) else {
+        let Some(grid) = self.persistent_grid() else {
             return Ok(None);
         };
+        let Some((mut folded, landed)) = super::phases::fold(plan, grid) else {
+            return Ok(None);
+        };
+        if !self.owns_persistent() {
+            return Ok(None);
+        }
+        // a barrier that failed fenced the card: no plan runs behind it
+        self.phases_record()?;
         for dispatch in &mut folded {
             if dispatch.program != Program::Phases {
                 continue;
@@ -2252,6 +2296,7 @@ impl DispatchRunner {
                 return Ok(None);
             };
             *dispatch = placed;
+            self.folded_any = true;
             #[cfg(test)]
             super::phases::FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2267,6 +2312,50 @@ impl DispatchRunner {
             last = Some(turn.after);
         }
         Ok(Some(folded))
+    }
+
+    /// **The grid this runner folds into**: its card's resident grid ([`super::phases::resident_grid`]), `None`
+    /// where the card's target has no row.
+    fn persistent_grid(&self) -> Option<u32> {
+        let grid = self.persistent_grid?;
+        #[cfg(test)]
+        if let Some(grid) = super::phases::grid_override() {
+            return Some(grid);
+        }
+        Some(grid)
+    }
+
+    /// **Whether this runner holds its card's persistent road** ([`super::phases::claim`]), asked at the first plan
+    /// that folds and kept: one runner a card runs persistent dispatches, so two never wait on each other's groups.
+    fn owns_persistent(&mut self) -> bool {
+        let (card, runner) = (self.gpu_id, self.runner_id);
+        *self
+            .persistent_owned
+            .get_or_insert_with(|| super::phases::claim(card, runner))
+    }
+
+    /// **The persistent program's record, read after a pass**: a barrier that did not meet within its bound wrote its
+    /// code there, which is never cleared, so every later word of this runner is refused and the card fenced by name.
+    fn phases_record(&mut self) -> io::Result<()> {
+        if !self.folded_any {
+            return Ok(());
+        }
+        let (code, phase, calls) = super::phases::RECORD_WORDS;
+        let line = [
+            self.kernargs.read_u32_volatile(PHASE_TABLES_AT + code)?,
+            self.kernargs.read_u32_volatile(PHASE_TABLES_AT + phase)?,
+        ];
+        #[cfg(test)]
+        self.phase_store
+            .count_calls(self.kernargs.read_u32_volatile(PHASE_TABLES_AT + calls)?);
+        #[cfg(not(test))]
+        let _ = calls;
+        match super::phases::record_failure(line) {
+            None => Ok(()),
+            Some(phase) => Err(io::Error::other(format!(
+                "the persistent program's barrier before phase {phase} did not meet within its bound: the card is fenced"
+            ))),
+        }
     }
 
     /// **Settles the plan [`Self::enqueue_behind`] left on the queue** before a plan of `blocks`
@@ -2398,7 +2487,9 @@ impl DispatchRunner {
     /// [`Self::submit_wait`], with nothing between them.
     pub fn submit(&mut self, plan: &[Dispatch]) -> io::Result<Duration> {
         let submitted = self.submit_begin(plan)?;
-        self.submit_wait(&submitted, plan)
+        let took = self.submit_wait(&submitted, plan)?;
+        self.phases_record()?;
+        Ok(took)
     }
 
     /// **[`Self::submit`]'s first half, left in flight** (ADR-0064, group 35): the plan is published

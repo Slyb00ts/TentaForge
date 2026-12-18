@@ -1059,12 +1059,15 @@ const PHASE_STEPS: usize = 48;
 /// stage 1, `kernels::phases`): seat 0's prompt is prefilled, then stepped [`PHASE_STEPS`] greedy tokens alone (the
 /// one-row plan, whose routed blocks the runner folds), every row's bits kept: once with every run launched
 /// (`phases::LAUNCHES_ONLY`), once folded, on the same tokens. Every row must agree, the folded run must have folded,
-/// and its tables must be written in its first step and reused after (a step's tables repeat). The two runs' step
-/// times are printed (a diagnostic, not a gate figure).
+/// and its tables must be written in its first step and reused after (a step's tables repeat). On a pair the card must
+/// run the folded handoff once a handoff, on one wave (the driver's count of its one-wave phases, read from the runner's
+/// record, equals the host's count of the handoffs it cut). A third run folds into half the card's grid and must answer
+/// the same bits (no body's order depends on the grid). The runs' step times are printed (a diagnostic, not a gate
+/// figure).
 ///
 /// **Mutation caught:** a body called over another launch's workgroups or argument block, a phase run before the one it
 /// waits for (a missing grid barrier), a scalar line read stale across a barrier, a narrow body's local memory shared
-/// between two pairs of waves, a body under the other denormal mode.
+/// between two pairs of waves, a body under the other denormal mode, a one-wave body run by both waves of its pair.
 fn phases_bits(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
@@ -1102,7 +1105,11 @@ fn phases_bits(pair: bool) {
         || crate::kernels::phases::HANDED_OFF.load(std::sync::atomic::Ordering::Relaxed);
     let launched_handoffs = handed_off();
     let folded_before = crate::kernels::phases::FOLDED.load(std::sync::atomic::Ordering::Relaxed);
+    let one_wave =
+        || crate::kernels::phases::DEVICE_ONE_WAVE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+    let one_wave_before = one_wave();
     let (folded, _, folded_ms, tables_after_first) = run(&mut loaded, Some(&tokens));
+    let one_wave_calls = one_wave() - one_wave_before;
     let folds =
         crate::kernels::phases::FOLDED.load(std::sync::atomic::Ordering::Relaxed) - folded_before;
     let handoffs = handed_off() - launched_handoffs;
@@ -1110,7 +1117,7 @@ fn phases_bits(pair: bool) {
     let differing = launched.iter().zip(&folded).filter(|(a, b)| a != b).count();
     println!(
         "qwen4 phases pair={pair} rows={} differing={differing} folds={folds} in_kernel_handoffs={handoffs} \
-         tables={tables} \
+         device_one_wave_calls={one_wave_calls} tables={tables} \
          tables_after_first_step={tables_after_first} step_ms launched={launched_ms:.3} folded={folded_ms:.3} \
          tokens={:?}",
         launched.len(),
@@ -1127,8 +1134,28 @@ fn phases_bits(pair: bool) {
         pair,
         "a pair's routed exchanges hand off in the kernel, one card's none"
     );
+    assert_eq!(
+        one_wave_calls, handoffs,
+        "the card ran a folded handoff other than once a handoff"
+    );
     assert_eq!(tables, tables_after_first, "a step's tables are reused");
     assert_eq!(differing, 0, "a folded row differs from its launched row");
+    // half the card's grid: the same bits
+    crate::kernels::phases::GRID_OVERRIDE.store(32, std::sync::atomic::Ordering::Relaxed);
+    let folds_before = crate::kernels::phases::FOLDED.load(std::sync::atomic::Ordering::Relaxed);
+    let (halved, _, halved_ms, _) = run(&mut loaded, Some(&tokens));
+    crate::kernels::phases::GRID_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+    let halved_folds =
+        crate::kernels::phases::FOLDED.load(std::sync::atomic::Ordering::Relaxed) - folds_before;
+    let halved_differing = launched.iter().zip(&halved).filter(|(a, b)| a != b).count();
+    println!(
+        "qwen4 phases pair={pair} grid=32 differing={halved_differing} folds={halved_folds} step_ms={halved_ms:.3}"
+    );
+    assert!(halved_folds > 0, "the half grid's routed blocks folded");
+    assert_eq!(
+        halved_differing, 0,
+        "a row folded into half the grid differs"
+    );
     drop(loaded);
     executor::reset();
 }

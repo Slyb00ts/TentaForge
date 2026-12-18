@@ -24,6 +24,8 @@ const TICKS_A_MICROSECOND: f64 = 100.0;
 const WARM_ROUNDS: u32 = 64;
 /// The mode word's barrier bit.
 const BARRIER: u64 = 1 << 8;
+/// The clock words of a probe whose wait gave up (`kernel-forge`'s `sync_probe::STRANDED`, both words).
+const STRANDED: u64 = u64::MAX;
 
 /// The probe's dispatch: `own` the word its waits read, `peer` the peer's, `rounds`, `mode`, `clock` the host words of
 /// its times, over `workgroups` workgroups.
@@ -46,6 +48,11 @@ fn probe(own: u64, peer: u64, rounds: u32, mode: u64, clock: u64, workgroups: u3
 fn round_us(clock: &MemoryBuffer, offset: usize, rounds: u32) -> io::Result<f64> {
     let start = clock.read_u64_volatile(offset)?;
     let end = clock.read_u64_volatile(offset + 8)?;
+    if start == STRANDED {
+        return Err(io::Error::other(
+            "a probe's wait gave up: its peer or a workgroup never arrived",
+        ));
+    }
     assert!(
         end > start && start > 0,
         "the probe ran its rounds ({start}, {end})"
@@ -106,8 +113,14 @@ fn a_one_way_flag_between_the_cards() -> io::Result<()> {
             DispatchRunner::open_on(b)?.submit(&[plan_one])?;
             Ok(())
         });
-        DispatchRunner::open_on(a)?.submit(&[plan_zero])?;
-        ones.join().expect("rank 1's thread")?;
+        // rank 1's thread is joined whatever rank 0 answered (a rank that never ran leaves the other's waits to give
+        // up, `sync_probe::WAIT_POLLS`), and both answers are read after
+        let zeros = DispatchRunner::open_on(a).and_then(|mut runner| runner.submit(&[plan_zero]));
+        let ones = ones
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("rank 1's thread panicked")));
+        zeros?;
+        ones?;
         let round = round_us(&clocks[0], 0, ROUNDS)?;
         println!(
             "sync-probe flag round_us={round:.3} one_way_us={:.3}",

@@ -2,8 +2,9 @@
 //! phase table, each phase a launched program's own body called in place, a grid barrier where the launched plan had a
 //! dependent dispatch.
 //!
-//! - **The driver** (`phases_gfx1201_v1.s`) is a grid of [`GRID`] workgroups of [`WIDE_THREADS`] threads, every one
-//!   resident at once (192 registers a lane: two a WGP on the R9700's 32 WGPs). Its argument block names the table
+//! - **The driver** (`phases_gfx1201_v1.s`) is a grid of workgroups of [`WIDE_THREADS`] threads, every one resident at
+//!   once: the runner sizes it, a power of two, from the card's topology and the driver's occupancy (192 registers a
+//!   lane: one workgroup a CU, 64 on the R9700). Its argument block names the table
 //!   (`+0x00`), the phase count (`+0x08`) and the grid (`+0x0c`). The table holds the barrier's counter at `+0`, the
 //!   phase entries from [`TABLE_ENTRIES`] ([`ENTRY_BYTES`] each: the body's code address, its workgroup count, its
 //!   flags) and then each phase's argument block ([`BLOCK_BYTES`] each), the block the launched program would read.
@@ -21,14 +22,19 @@
 //!   vector and scalar caches invalidated. The round is read from the counter's own answer (`(old & !(G - 1)) + G`,
 //!   wrapping), so the counter is never reset.
 //!
+//! - **The barrier never waits without end**: past [`BARRIER_POLLS`] polls, or once the runner's record holds a
+//!   failure, it writes [`BARRIER_TIMED_OUT`] into the record (named by the arguments' [`RECORD_WORD`]) and goes on, so
+//!   a grid some of whose workgroups never became resident ends and the host fences the card by the record. The
+//!   host folds only where its target's row proves the whole grid resident and one queue of the card owns the road.
+//! - **A one-wave body** (`ExchangeFlags`) is called by a pair's first wave alone ([`FLAG_ONE_WAVE`]), and each call
+//!   is counted in the record.
+//!
 //! The driver keeps `s[90:105]` and `v184..v187` (the thread id in `v184`, its argument block's address in
 //! `v185:v186`); no body may name them (asserted when a body is written).
 
 use crate::asm::Source;
 use crate::kernels::{exchange_flags, gemm_q4, gemm_q8, moe};
 
-/// The driver's workgroups: every one resident at once.
-pub const GRID: u32 = 64;
 /// A wide body's threads, the driver's workgroup.
 pub const WIDE_THREADS: u32 = 512;
 /// A narrow body's threads: a pair of waves.
@@ -57,6 +63,23 @@ pub const FLAG_BASE_SHIFT: u32 = 16;
 pub const FLAG_OWN_BLOCK: u32 = 4;
 /// Where the offset of a phase's block in the driver's own arguments lies in the flags, in eight-byte words.
 pub const OWN_BLOCK_SHIFT: u32 = 8;
+/// Flag: the body is one wave (a launched program of 32 threads): only the first wave of a pair calls it, and every
+/// call is counted in the runner's record ([`RECORD_CALLS`]).
+pub const FLAG_ONE_WAVE: u32 = 8;
+/// Where the driver's own arguments name the runner's record, a line of the card's memory the host reads after a pass:
+/// the code of a failed barrier ([`RECORD_CODE`]), its phase ([`RECORD_PHASE`]) and the one-wave calls made.
+pub const RECORD_WORD: u32 = 0x10;
+pub const RECORD_CODE: u32 = 0;
+pub const RECORD_PHASE: u32 = 4;
+pub const RECORD_CALLS: u32 = 8;
+/// The record's code of a barrier whose round did not come within [`BARRIER_POLLS`]: a workgroup that never became
+/// resident, or a failure recorded elsewhere. The host fences the card by it; it is never cleared.
+pub const BARRIER_TIMED_OUT: u32 = 1;
+/// The polls of the counter a barrier makes before it records its failure and goes on (seconds of polls; a round
+/// comes within a few).
+pub const BARRIER_POLLS: u32 = 1 << 24;
+/// A waiting barrier reads the record every this many polls, so a failure recorded elsewhere ends its wait.
+const RECORD_EVERY: u32 = 64;
 /// The vector registers the driver keeps its argument block's address in (the same in every lane).
 const OWN_ARGUMENTS_VGPR: u32 = DRIVER_VGPR + 1;
 /// The first scalar and vector register the driver keeps.
@@ -140,6 +163,11 @@ impl Body {
     pub const fn wide(self) -> bool {
         matches!(self, Self::Route)
     }
+
+    /// Whether the body is one wave (its launch is 32 threads): a pair's second wave never calls it.
+    pub const fn one_wave(self) -> bool {
+        matches!(self, Self::ExchangeFlags)
+    }
 }
 
 /// The highest register of `kind` (`s` or `v`) the text names, single or in a range.
@@ -205,6 +233,9 @@ pub fn called(body: Body) -> String {
             body.launched_file()
         ),
     );
+    if body.one_wave() {
+        out.comment("one wave: the driver calls it from a pair's first wave alone (FLAG_ONE_WAVE)");
+    }
     out.comment("the launched form's denormal mode (its compute_pgm_rsrc1)");
     out.line(&format!("s_denorm_mode {:#x}", body.denorm_mode()));
     let mut spills = 0;
@@ -237,7 +268,7 @@ pub fn driver() -> String {
         "Project-owned gfx1201 persistent program: one grid of resident workgroups walks a phase table, each phase a launched program's body called in place over that program's workgroups, a grid barrier where the launched plan waited.",
     );
     out.comment(&format!(
-        "launched as {GRID} workgroups of {WIDE_THREADS} threads, every one resident at once"
+        "launched as the card's resident grid of {WIDE_THREADS}-thread workgroups (a power of two), every one resident at once"
     ));
     out.comment("s[90:91] the table, s104 the phases, s98 the grid, s94 this workgroup, s95 its pair of waves");
     out.line("s_load_b64 s[90:91], s[0:1], 0x0");
@@ -294,6 +325,10 @@ pub fn driver() -> String {
     out.label(".Lsweep");
     out.line("s_cmp_ge_u32 s92, s99");
     out.line("s_cbranch_scc1 .Lswept");
+    out.comment(
+        "every lane, whatever mask the last body returned with (a body may end with one lane on)",
+    );
+    out.line("s_mov_b32 exec_lo, -1");
     out.comment("the phase's argument block: table + entries + phases * entry + phase * block");
     out.line(&format!("s_mul_i32 s2, s96, {BLOCK_BYTES}"));
     out.line(&format!("s_mul_i32 s3, s104, {ENTRY_BYTES}"));
@@ -328,6 +363,16 @@ pub fn driver() -> String {
         "v_and_b32 v0, {}, v{DRIVER_VGPR}",
         NARROW_THREADS - 1
     ));
+    out.comment("a one-wave body: the pair's second wave skips the call");
+    out.line(&format!(
+        "s_bitcmp1_b32 s97, {}",
+        FLAG_ONE_WAVE.trailing_zeros()
+    ));
+    out.line("s_cbranch_scc0 .Lcall");
+    out.line("s_mov_b32 exec_lo, -1");
+    out.line(&format!("v_readfirstlane_b32 s2, v{DRIVER_VGPR}"));
+    out.line("s_bitcmp1_b32 s2, 5");
+    out.line("s_cbranch_scc1 .Litem");
     out.line("s_branch .Lcall");
     out.label(".Lwhole");
     out.line(&format!("v_mov_b32 v0, v{DRIVER_VGPR}"));
@@ -335,6 +380,26 @@ pub fn driver() -> String {
     out.line("s_mov_b32 exec_lo, -1");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_swappc_b64 s[102:103], s[86:87]");
+    out.comment("a one-wave call counted in the record");
+    out.line(&format!(
+        "s_bitcmp1_b32 s97, {}",
+        FLAG_ONE_WAVE.trailing_zeros()
+    ));
+    out.line("s_cbranch_scc0 .Litem");
+    out.line("s_mov_b32 exec_lo, 1");
+    out.line(&format!("v_readfirstlane_b32 s0, v{OWN_ARGUMENTS_VGPR}"));
+    out.line(&format!(
+        "v_readfirstlane_b32 s1, v{}",
+        OWN_ARGUMENTS_VGPR + 1
+    ));
+    out.line(&format!("s_load_b64 s[2:3], s[0:1], {RECORD_WORD:#x}"));
+    out.line("v_mov_b32 v1, 0");
+    out.line("v_mov_b32 v2, 1");
+    out.line("s_wait_kmcnt 0x0");
+    out.line(&format!(
+        "global_atomic_add_u32 v1, v2, s[2:3] offset:{RECORD_CALLS} scope:SCOPE_DEV"
+    ));
+    out.label(".Litem");
     out.line("s_add_u32 s92, s92, s105");
     out.line("s_branch .Lsweep");
     out.label(".Lswept");
@@ -377,6 +442,9 @@ fn barrier(out: &mut Source) {
     out.line("s_sub_u32 s3, s98, 1");
     out.line("s_and_not1_b32 s2, s2, s3");
     out.line("s_add_u32 s2, s2, s98");
+    out.comment("the wait is bounded: every few polls the record, a failure there ending it; past the bound the");
+    out.comment("barrier records its own failure (the phase, then the code) and goes on");
+    out.line("s_mov_b32 s4, 0");
     out.label(".Lspin");
     out.line(&format!(
         "global_load_b32 v{seen}, v{zero}, s[90:91] scope:SCOPE_DEV"
@@ -385,7 +453,38 @@ fn barrier(out: &mut Source) {
     out.line(&format!("v_readfirstlane_b32 s3, v{seen}"));
     out.line("s_sub_u32 s3, s3, s2");
     out.line("s_cmp_lt_i32 s3, 0");
+    out.line("s_cbranch_scc0 .Lround");
+    out.line("s_add_u32 s4, s4, 1");
+    out.line(&format!("s_and_b32 s5, s4, {}", RECORD_EVERY - 1));
+    out.line("s_cmp_lg_u32 s5, 0");
     out.line("s_cbranch_scc1 .Lspin");
+    out.line(&format!("v_readfirstlane_b32 s6, v{OWN_ARGUMENTS_VGPR}"));
+    out.line(&format!(
+        "v_readfirstlane_b32 s7, v{}",
+        OWN_ARGUMENTS_VGPR + 1
+    ));
+    out.line(&format!("s_load_b64 s[6:7], s[6:7], {RECORD_WORD:#x}"));
+    out.line("s_wait_kmcnt 0x0");
+    out.line(&format!(
+        "global_load_b32 v{seen}, v{zero}, s[6:7] offset:{RECORD_CODE} scope:SCOPE_SYS"
+    ));
+    out.line("s_wait_loadcnt 0x0");
+    out.line(&format!("v_readfirstlane_b32 s5, v{seen}"));
+    out.line("s_cmp_lg_u32 s5, 0");
+    out.line("s_cbranch_scc1 .Lround");
+    out.line(&format!("s_cmp_lt_u32 s4, {BARRIER_POLLS:#x}"));
+    out.line("s_cbranch_scc1 .Lspin");
+    out.line(&format!("v_mov_b32 v{seen}, s96"));
+    out.line(&format!(
+        "global_store_b32 v{zero}, v{seen}, s[6:7] offset:{RECORD_PHASE} scope:SCOPE_SYS"
+    ));
+    out.line("s_wait_storecnt 0x0");
+    out.line(&format!("v_mov_b32 v{seen}, {BARRIER_TIMED_OUT}"));
+    out.line(&format!(
+        "global_store_b32 v{zero}, v{seen}, s[6:7] offset:{RECORD_CODE} scope:SCOPE_SYS"
+    ));
+    out.line("s_wait_storecnt 0x0");
+    out.label(".Lround");
     out.line("s_mov_b32 exec_lo, -1");
     out.label(".Larrived");
     out.line("s_barrier_signal -1");

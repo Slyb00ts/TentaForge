@@ -5,7 +5,7 @@
 // =============================================================================
 
         .text
-        // launched as 64 workgroups of 512 threads, every one resident at once
+        // launched as the card's resident grid of 512-thread workgroups (a power of two), every one resident at once
         // s[90:91] the table, s104 the phases, s98 the grid, s94 this workgroup, s95 its pair of waves
         s_load_b64 s[90:91], s[0:1], 0x0
         s_load_b32 s104, s[0:1], 0x8
@@ -53,13 +53,38 @@
         s_sub_u32 s3, s98, 1
         s_and_not1_b32 s2, s2, s3
         s_add_u32 s2, s2, s98
+        // the wait is bounded: every few polls the record, a failure there ending it; past the bound the
+        // barrier records its own failure (the phase, then the code) and goes on
+        s_mov_b32 s4, 0
 .Lspin:
         global_load_b32 v3, v1, s[90:91] scope:SCOPE_DEV
         s_wait_loadcnt 0x0
         v_readfirstlane_b32 s3, v3
         s_sub_u32 s3, s3, s2
         s_cmp_lt_i32 s3, 0
+        s_cbranch_scc0 .Lround
+        s_add_u32 s4, s4, 1
+        s_and_b32 s5, s4, 63
+        s_cmp_lg_u32 s5, 0
         s_cbranch_scc1 .Lspin
+        v_readfirstlane_b32 s6, v185
+        v_readfirstlane_b32 s7, v186
+        s_load_b64 s[6:7], s[6:7], 0x10
+        s_wait_kmcnt 0x0
+        global_load_b32 v3, v1, s[6:7] offset:0 scope:SCOPE_SYS
+        s_wait_loadcnt 0x0
+        v_readfirstlane_b32 s5, v3
+        s_cmp_lg_u32 s5, 0
+        s_cbranch_scc1 .Lround
+        s_cmp_lt_u32 s4, 0x1000000
+        s_cbranch_scc1 .Lspin
+        v_mov_b32 v3, s96
+        global_store_b32 v1, v3, s[6:7] offset:4 scope:SCOPE_SYS
+        s_wait_storecnt 0x0
+        v_mov_b32 v3, 1
+        global_store_b32 v1, v3, s[6:7] offset:0 scope:SCOPE_SYS
+        s_wait_storecnt 0x0
+.Lround:
         s_mov_b32 exec_lo, -1
 .Larrived:
         s_barrier_signal -1
@@ -90,6 +115,8 @@
 .Lsweep:
         s_cmp_ge_u32 s92, s99
         s_cbranch_scc1 .Lswept
+        // every lane, whatever mask the last body returned with (a body may end with one lane on)
+        s_mov_b32 exec_lo, -1
         // the phase's argument block: table + entries + phases * entry + phase * block
         s_mul_i32 s2, s96, 192
         s_mul_i32 s3, s104, 16
@@ -112,6 +139,13 @@
         s_bitcmp1_b32 s97, 0
         s_cbranch_scc1 .Lwhole
         v_and_b32 v0, 63, v184
+        // a one-wave body: the pair's second wave skips the call
+        s_bitcmp1_b32 s97, 3
+        s_cbranch_scc0 .Lcall
+        s_mov_b32 exec_lo, -1
+        v_readfirstlane_b32 s2, v184
+        s_bitcmp1_b32 s2, 5
+        s_cbranch_scc1 .Litem
         s_branch .Lcall
 .Lwhole:
         v_mov_b32 v0, v184
@@ -119,6 +153,18 @@
         s_mov_b32 exec_lo, -1
         s_wait_kmcnt 0x0
         s_swappc_b64 s[102:103], s[86:87]
+        // a one-wave call counted in the record
+        s_bitcmp1_b32 s97, 3
+        s_cbranch_scc0 .Litem
+        s_mov_b32 exec_lo, 1
+        v_readfirstlane_b32 s0, v185
+        v_readfirstlane_b32 s1, v186
+        s_load_b64 s[2:3], s[0:1], 0x10
+        v_mov_b32 v1, 0
+        v_mov_b32 v2, 1
+        s_wait_kmcnt 0x0
+        global_atomic_add_u32 v1, v2, s[2:3] offset:8 scope:SCOPE_DEV
+.Litem:
         s_add_u32 s92, s92, s105
         s_branch .Lsweep
 .Lswept:

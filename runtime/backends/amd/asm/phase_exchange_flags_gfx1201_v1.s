@@ -5,6 +5,7 @@
 // =============================================================================
 
         .text
+        // one wave: the driver calls it from a pair's first wave alone (FLAG_ONE_WAVE)
         // the launched form's denormal mode (its compute_pgm_rsrc1)
         s_denorm_mode 0xc
         // s[4:5] this card's block, s6 the count, s8 the mode, s9 the budget
