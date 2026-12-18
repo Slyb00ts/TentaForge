@@ -67,6 +67,11 @@ pub(crate) struct VoxPatch {
     pub stop: bool,
 }
 
+/// Each recorded graph's nodes ([`VoxEngine::recorded_nodes`]): the patch graphs by (schedule slot, seats), the walk
+/// graphs by seats.
+#[cfg(test)]
+type RecordedNodes = (Vec<((usize, usize), usize)>, Vec<(usize, usize)>);
+
 /// A group's recorded patch: the slots it reads, and its graph once recorded.
 struct PatchCall {
     slots: Slots,
@@ -196,6 +201,9 @@ pub(crate) struct VoxEngine {
     /// The nodes the recorded graphs hold, at most [`GRAPH_NODES`], and the replays' clock.
     graph_nodes: usize,
     tick: u64,
+    /// The most nodes the graphs held at once, each just past an instantiation.
+    #[cfg(test)]
+    most_graph_nodes: usize,
     /// The bytes the round's step buffers (scratch, the VAE's scratch, the time rows) take on the card, an account of
     /// its ledger; declared last, so every buffer that lies in the reservation drops first.
     #[cfg(test)]
@@ -284,6 +292,8 @@ impl VoxEngine {
             graph_nodes: 0,
             tick: 0,
             #[cfg(test)]
+            most_graph_nodes: 0,
+            #[cfg(test)]
             steps_held,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
@@ -296,6 +306,30 @@ impl VoxEngine {
     #[cfg(test)]
     pub(crate) fn graph_nodes(&self) -> usize {
         self.graph_nodes
+    }
+
+    /// The most nodes the recorded graphs held at once since the build began.
+    #[cfg(test)]
+    pub(crate) const fn most_graph_nodes(&self) -> usize {
+        self.most_graph_nodes
+    }
+
+    /// Each recorded graph's nodes: the patch graphs by (schedule slot, seats), then the walk graphs by seats.
+    #[cfg(test)]
+    pub(crate) fn recorded_nodes(&self) -> RecordedNodes {
+        let mut patches: Vec<_> = self
+            .patches
+            .iter()
+            .filter_map(|(key, call)| call.graph.as_ref().map(|graph| (*key, graph.nodes())))
+            .collect();
+        let mut walks: Vec<_> = self
+            .walks
+            .iter()
+            .filter_map(|(key, call)| call.graph.as_ref().map(|graph| (*key, graph.nodes())))
+            .collect();
+        patches.sort_unstable();
+        walks.sort_unstable();
+        (patches, walks)
     }
 
     /// **The default schedule's graphs recorded at the build**: a patch graph at the default flow steps and a walk graph
@@ -327,10 +361,13 @@ impl VoxEngine {
                 &self.vae,
                 &self.states,
             );
-            let recorded = VoxModel::record(stream, || {
+            let recorded = VoxModel::capture(stream, || {
                 model.patch(stream, (scratch, vae), states, &patch.slots, rows)
             })?;
-            patch.graph = self.keep_graph(recorded);
+            patch.graph = self.keep_graph(recorded)?;
+            // each stamped by the replay clock, so the least recently used is one graph, never an order of the hash map
+            self.tick += 1;
+            patch.used = self.tick;
             self.patches.insert((schedule, count), patch);
             let mut walk = WalkCall {
                 slots: self.model.slots(&self.states, &pages)?,
@@ -345,10 +382,12 @@ impl VoxEngine {
                 &self.states,
                 &self.pool,
             );
-            let recorded = VoxModel::record(stream, || {
+            let recorded = VoxModel::capture(stream, || {
                 model.walk(stream, scratch, states, &walk.slots, &walk.rows, pool)
             })?;
-            walk.graph = self.keep_graph(recorded);
+            walk.graph = self.keep_graph(recorded)?;
+            self.tick += 1;
+            walk.used = self.tick;
             self.walks.insert(count, walk);
         }
         Ok(())
@@ -714,16 +753,19 @@ impl VoxEngine {
         let mut passes: Vec<&[(usize, usize)]> = Vec::new();
         let (mut from, mut patches) = (0, Vec::<(usize, u32)>::new());
         for (at, &(prompt, position)) in flat.iter().enumerate() {
-            let patch = match prompts[prompt].positions[position] {
-                Position::Audio(own) if !patches.contains(&(prompt, own)) => Some((prompt, own)),
-                _ => None,
+            let audio = match prompts[prompt].positions[position] {
+                Position::Audio(own) => Some((prompt, own)),
+                Position::Text(_) => None,
             };
-            if at - from == width || (patch.is_some() && patches.len() == most_patches) {
+            // a patch is new to the pass it lands in: membership is asked after a cut clears the pass (a patch named
+            // again across a cut is the new pass's own, as its execution counts it)
+            let new = |patches: &[(usize, u32)]| audio.filter(|patch| !patches.contains(patch));
+            if at - from == width || (new(&patches).is_some() && patches.len() == most_patches) {
                 passes.push(&flat[from..at]);
                 from = at;
                 patches.clear();
             }
-            if let Some(patch) = patch {
+            if let Some(patch) = new(&patches) {
                 patches.push(patch);
             }
         }
@@ -955,14 +997,14 @@ impl VoxEngine {
             &self.states,
         );
         let recorded = if call.graph.is_none() {
-            VoxModel::record(stream, || {
+            VoxModel::capture(stream, || {
                 model.patch(stream, (scratch, vae), states, &call.slots, rows)
             })?
         } else {
             None
         };
         if recorded.is_some() {
-            call.graph = self.keep_graph(recorded);
+            call.graph = self.keep_graph(recorded)?;
         }
         let (model, stream, scratch, vae, states) = (
             &self.model,
@@ -1018,14 +1060,14 @@ impl VoxEngine {
             &self.pool,
         );
         let recorded = if call.graph.is_none() {
-            VoxModel::record(stream, || {
+            VoxModel::capture(stream, || {
                 model.walk(stream, scratch, states, &call.slots, &call.rows, pool)
             })?
         } else {
             None
         };
         if recorded.is_some() {
-            call.graph = self.keep_graph(recorded);
+            call.graph = self.keep_graph(recorded)?;
         }
         let (model, stream, scratch, states, pool) = (
             &self.model,
@@ -1052,11 +1094,16 @@ impl VoxEngine {
     /// are dropped until it fits [`GRAPH_NODES`] (their calls launch again, and record again at their next use); a graph
     /// larger than the whole budget is dropped, and its call launches. The call being run is out of the caches meanwhile,
     /// so it never drops its own.
-    fn keep_graph(&mut self, recorded: Option<RecordedGraph>) -> Option<RecordedGraph> {
-        let graph = recorded?;
-        let nodes = graph.nodes();
+    fn keep_graph(
+        &mut self,
+        captured: Option<crate::driver::ffi::GraphTemplate>,
+    ) -> R<Option<RecordedGraph>> {
+        let Some(template) = captured else {
+            return Ok(None);
+        };
+        let nodes = template.nodes();
         if nodes > GRAPH_NODES {
-            return None;
+            return Ok(None);
         }
         while self.graph_nodes + nodes > GRAPH_NODES {
             let patch = self
@@ -1084,10 +1131,20 @@ impl VoxEngine {
                 (None, None) => None,
             };
             // nothing left to drop: the new graph is the one that does not fit
-            self.graph_nodes -= dropped?.nodes();
+            let Some(dropped) = dropped else {
+                return Ok(None);
+            };
+            self.graph_nodes -= dropped.nodes();
         }
+        // **instantiated only once the room is made** (the review of 963bbe2b8, its High 2): the card never holds a
+        // replacement beside the graphs it evicts
+        let graph = RecordedGraph::instantiate(template)?;
         self.graph_nodes += nodes;
-        Some(graph)
+        #[cfg(test)]
+        {
+            self.most_graph_nodes = self.most_graph_nodes.max(self.graph_nodes);
+        }
+        Ok(Some(graph))
     }
 
     /// **A reference recording** to its latent frames (`encode_reference`).

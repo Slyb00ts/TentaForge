@@ -8451,6 +8451,27 @@ pub fn speech_prefill_packed_equals_alone(
         Ok(alone) => alone,
         Err(refusal) => return CheckOutcome::Violated(refusal.code()),
     };
+    // a row whose latents hold a NaN is refused, the call whole and by name, before any effect (the review of the GB10
+    // VoxCPM2 prompt series, its High 3): the seats it named are prefilled packed just below, which a seat left holding
+    // a request would refuse
+    let clean = ConformanceSpeechPrompt::of_slot(info, 0);
+    let mut poisoned = ConformanceSpeechPrompt::of_slot(info, 1);
+    if let Some(latent) = poisoned.0.latents.last_mut() {
+        *latent = f32::NAN;
+    }
+    match adapter.prefill_speech(
+        executable,
+        &SeatContextRepr {
+            slot: 0,
+            ..*workspace
+        },
+        &[clean.row(0), poisoned.row(1)],
+    ) {
+        Err(PluginRefusal::NonFiniteSpeechLatents) => {}
+        Err(PluginRefusal::PluginRefused { status, .. })
+            if status == crate::plugin::status::Status::INVALID => {}
+        _ => return CheckOutcome::Unrefused,
+    }
     for slots in [vec![1_u32, 0], vec![0, 1, 2, 3, 4]] {
         match speech_seats_stepped(adapter, executable, workspace, info, &slots, true) {
             Ok(patches) if speech_patches_equal_alone(&alone, &slots, &patches) => {}

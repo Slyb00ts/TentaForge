@@ -102,6 +102,11 @@ pub enum PluginRefusal {
     MalformedBuffer {
         function: GroupFunction,
     },
+    /// **A speech prompt whose latents hold a number that is not finite** (`prefill_speech`, ABI 88; the review of the
+    /// GB10's VoxCPM2 prompt series, its High 3): refused on both sides before any effect, since a NaN at one position
+    /// would reach an earlier one's keys and values where a pass's masked product meets it, and a seat's state would
+    /// then depend on where its pass was cut.
+    NonFiniteSpeechLatents,
 
     /// Negotiation was handed a dynamic instance identity. Instances are request data validated
     /// against a pattern; a plugin that negotiates one is negotiating with itself.
@@ -631,9 +636,9 @@ impl PluginRefusal {
             Self::PluginRefused { .. } | Self::DeviceFenced { .. } => RefusalCode::PLUGIN_REFUSED,
             Self::UnknownStatus { .. } => RefusalCode::UNKNOWN_STATUS,
             Self::MissingOutput { .. } => RefusalCode::MISSING_OUTPUT,
-            Self::SchemaNameTooLong { .. } | Self::MalformedBuffer { .. } => {
-                RefusalCode::MALFORMED_BUFFER
-            }
+            Self::SchemaNameTooLong { .. }
+            | Self::MalformedBuffer { .. }
+            | Self::NonFiniteSpeechLatents => RefusalCode::MALFORMED_BUFFER,
             Self::DynamicInstanceIdInNegotiation => RefusalCode::DYNAMIC_INSTANCE_ID,
             Self::ProfileIdentityMismatch { .. } => RefusalCode::PROFILE_IDENTITY_MISMATCH,
             Self::ProfileNotAllowlisted => RefusalCode::PROFILE_NOT_ALLOWLISTED,
@@ -707,6 +712,7 @@ impl PluginRefusal {
             | Self::MissingOutput { .. }
             | Self::SchemaNameTooLong { .. }
             | Self::MalformedBuffer { .. }
+            | Self::NonFiniteSpeechLatents
             | Self::DynamicInstanceIdInNegotiation
             | Self::ProfileIdentityMismatch { .. }
             | Self::ProfileNotAllowlisted
@@ -812,6 +818,9 @@ impl fmt::Display for PluginRefusal {
             Self::MalformedBuffer { function } => {
                 write!(formatter, "{function} was handed a buffer it cannot read")
             }
+            Self::NonFiniteSpeechLatents => formatter.write_str(
+                "prefill_speech was handed a prompt whose latents hold a number that is not finite (NaN or infinity)",
+            ),
             Self::WrongAnswerNamesTooLong { required, limit } => write!(
                 formatter,
                 "the wrong-answer declaration needs {required} bytes of probe names and this ABI \

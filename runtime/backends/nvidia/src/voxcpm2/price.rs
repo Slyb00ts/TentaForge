@@ -21,15 +21,19 @@ use tenta_voxcpm2::shape::VoxShape;
 pub(crate) const PROMPT_CHUNK: usize = 704;
 
 /// **The nodes the engine's recorded graphs hold at once** (patch and walk graphs together, the least recently replayed
-/// dropped past it): a patch graph at the default 10 flow steps for every round of 1 to 32 seats and a walk graph for
-/// each, as the GB10 counted them (`the_graphs_card_memory`: 1,187 nodes a patch graph at 10 steps and 3,739 at 32,
-/// 27 + 116 a step, at any seat count; 452 a walk graph), 32 x (1,187 + 452) = 52,448: what the build records.
-pub(crate) const GRAPH_NODES: usize = 52_448;
-/// **The card bytes a recorded graph's node is priced at**: a served start on the GB10 that recorded the default
-/// schedule's 32 patch graphs and 32 walk graphs at its build held 139,124,736 B for their 52,448 nodes (2,652.6 B a node;
-/// the `vram_parts` line's holding past every other part), rounded up to 16 B. (A lone first graph takes more a node,
-/// 3,865 B: the graphs' first pieces of the card.)
-pub(crate) const GRAPH_NODE_BYTES: u64 = 2_656;
+/// dropped before a new one is instantiated): the default schedule's graphs the build records, a patch graph at the
+/// default 10 flow steps for every round of 1 to 32 seats and a walk graph for each, as the GB10 counts them
+/// (`the_graphs_hold_their_budget_across_a_replacement` holds the build's count to this figure): a patch graph is 1,187
+/// nodes where the round's DiT rows take no short tail beside the wide tile, 1,295 at 18 to 20 and 30 to 32 seats and
+/// 1,403 at 12 to 14 and 24 to 26 seats (the tail's own launches, `wide_before_a_tail`), and a walk graph 452 at any
+/// seat count: 20 x 1,187 + 6 x 1,295 + 6 x 1,403 + 32 x 452 = 54,392. The largest graph any schedule records (a patch
+/// graph of 32 steps, 3,739 nodes and its tail's) fits it many times over, so a schedule past the default replaces the
+/// default graphs it needs room from, one by one.
+pub(crate) const GRAPH_NODES: usize = 54_392;
+/// **The card bytes a recorded graph's node is priced at**: a served start on the GB10 held 139,124,736 B for the 52,018
+/// nodes its build kept (2,674.5 B a node; the `vram_parts` line's holding past every other part), rounded up to 16 B.
+/// (A lone first graph takes more a node, 3,865 B: the graphs' first pieces of the card.)
+pub(crate) const GRAPH_NODE_BYTES: u64 = 2_688;
 /// What the graphs' price is rounded up to: graphs recorded on fresh memory took whole 2 MiB pieces of it.
 const GRAPH_CHUNK_BYTES: u64 = 2 << 20;
 

@@ -1228,6 +1228,16 @@ pub(crate) struct RecordedGraph {
 pub(crate) const STOP_LOGITS: usize = 32;
 
 impl RecordedGraph {
+    /// **A captured graph instantiated on its card**, where it takes its card memory.
+    ///
+    /// # Errors
+    /// The card's refusal.
+    pub(crate) fn instantiate(template: crate::driver::ffi::GraphTemplate) -> R<Self> {
+        Ok(Self {
+            graph: template.instantiate().map_err(fail)?,
+        })
+    }
+
     /// The nodes the capture recorded: what the graph's card memory grows with.
     pub(crate) const fn nodes(&self) -> usize {
         self.graph.nodes()
@@ -3251,18 +3261,28 @@ impl VoxModel {
     ///
     /// # Errors
     /// The card's refusal.
-    pub(crate) fn record(
+    pub(crate) fn capture(
         stream: &Stream,
         work: impl FnOnce() -> R<()>,
-    ) -> R<Option<RecordedGraph>> {
+    ) -> R<Option<crate::driver::ffi::GraphTemplate>> {
         let Some(capture) = stream.begin_capture().map_err(fail)? else {
             return Ok(None);
         };
         let launched = work();
         let template = capture.end();
         launched?;
-        let graph = template.map_err(fail)?.instantiate().map_err(fail)?;
-        Ok(Some(RecordedGraph { graph }))
+        template.map(Some).map_err(fail)
+    }
+
+    /// [`Self::capture`]'s graph instantiated at once (the tests' road; the engine instantiates within its budget).
+    #[cfg(test)]
+    pub(crate) fn record(
+        stream: &Stream,
+        work: impl FnOnce() -> R<()>,
+    ) -> R<Option<RecordedGraph>> {
+        Self::capture(stream, work)?
+            .map(RecordedGraph::instantiate)
+            .transpose()
     }
 
     /// Decoder records and scratch for rounds of at most `seats` seats, every context zero.

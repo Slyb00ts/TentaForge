@@ -338,13 +338,16 @@ impl SpeechPrefill {
 /// **A prompt held to the model, whole** (ABI 87), on both sides before any effect: the representation's rule
 /// ([`SpeechPrefillRepr::admit`]), then every position (a text id inside the vocabulary, an audio position naming a
 /// patch of the latents, no other kind) and every flow step (finite `t` and `dt`, `guided` zero or one, a zero reserved
-/// word).
+/// word); a latent that is not finite is refused by name ([`PluginRefusal::NonFiniteSpeechLatents`]).
 pub fn admit_speech_prefill(
     info: &SpeechPatchesInfoRepr,
     prefill: &SpeechPrefillInput<'_>,
 ) -> PluginResult<()> {
     let function = GroupFunction::PrefillSpeech;
     prefill.repr().admit(info)?;
+    if !prefill.latents.iter().all(|latent| latent.is_finite()) {
+        return Err(PluginRefusal::NonFiniteSpeechLatents);
+    }
     let patches = prefill.latent_patches(info);
     let positions = prefill
         .positions
@@ -667,5 +670,72 @@ mod tests {
             status: 0,
         };
         assert!(past.admit(&info, 4).is_err());
+    }
+
+    /// **A latent that is not finite is refused by name, before any effect**, alone and as a row of a packed call; the
+    /// same prompt with finite latents is admitted (the review of the GB10 VoxCPM2 prompt series, its High 3).
+    #[test]
+    fn a_prompt_whose_latents_are_not_finite_is_refused_by_name() {
+        let info = SpeechPatchesInfoRepr {
+            out_sample_rate: 48_000,
+            patch_samples: 4,
+            patch_frames: 1,
+            latent_width: 2,
+            reference_sample_rate: 16_000,
+            reference_patch_samples: 4,
+            max_patches: 64,
+            max_positions: 256,
+            max_prompt_positions: 128,
+            max_steps: 10,
+            default_steps: 2,
+            default_cfg: 2.0,
+            default_min_patches: 1,
+            text_vocab: 100,
+            audio_start: 101,
+            audio_end: 102,
+            ref_start: 103,
+            ref_end: 104,
+            ..SpeechPatchesInfoRepr::UNWRITTEN
+        };
+        let positions = [
+            SpeechPositionRepr {
+                kind: SPEECH_POSITION_AUDIO,
+                value: 0,
+            },
+            SpeechPositionRepr {
+                kind: SPEECH_POSITION_TEXT,
+                value: 7,
+            },
+        ];
+        let flow = [SpeechFlowStepRepr {
+            t: 1.0,
+            dt: 0.5,
+            guided: 1,
+            reserved: 0,
+        }];
+        let prompt = |latents: &[f32]| -> PluginResult<()> {
+            let input = SpeechPrefillInput {
+                positions: &positions,
+                latents,
+                flow: &flow,
+                cfg: 2.0,
+                min_patches: 1,
+                max_patches: 8,
+            };
+            admit_speech_prefill(&info, &input)?;
+            admit_speech_prefill_rows(
+                &info,
+                &[SpeechPrefillRowInput {
+                    slot: 0,
+                    prompt: input,
+                }],
+            )
+        };
+        assert!(prompt(&[0.5, -0.25]).is_ok());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let refusal = prompt(&[0.5, bad]).expect_err("a latent that is not finite");
+            assert!(matches!(refusal, PluginRefusal::NonFiniteSpeechLatents));
+            assert!(refusal.to_string().contains("not finite"), "{refusal}");
+        }
     }
 }

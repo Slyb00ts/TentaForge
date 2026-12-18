@@ -380,6 +380,11 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
                 reason: format!("{patches} patches were encoded as {encoded}"),
             });
         }
+        // a prompt call refuses latents that are not finite whole (ABI 88's admission): such a request is refused alone
+        // here, never beside the prompts it would be packed with
+        if !latents.iter().all(|latent| latent.is_finite()) {
+            return Err(refused(PluginRefusal::NonFiniteSpeechLatents));
+        }
         Ok(latents)
     }
 
@@ -425,6 +430,37 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
         }
         tenta_tts::wav::append_pcm16(samples, &mut body);
         self.answer(prepared, body, None)
+    }
+
+    /// **Takes what arrived** into the queue's tail, at most a round's rows so arrivals never starve the rows in hand;
+    /// blocks only when nothing is in hand (`idle` and an empty queue), and an intake that ends while blocked closes it.
+    fn take_arrivals(
+        &mut self,
+        intake: &mut dyn FnMut(bool) -> Option<(OwnedVoiceRequest, usize)>,
+        streams: bool,
+        queue: &mut VecDeque<Waiting>,
+        idle: bool,
+        open: &mut bool,
+        finish: &mut dyn FnMut(usize, ServingResult<VoiceAnswer>),
+    ) {
+        let mut taken = 0;
+        while *open && taken < SPEECH_STEP_MAX_ROWS {
+            taken += 1;
+            let block = idle && queue.is_empty();
+            let Some((request, tag)) = intake(block) else {
+                if block {
+                    *open = false;
+                }
+                break;
+            };
+            match self.prepare(&request.borrowed()) {
+                Ok(mut prepared) => {
+                    prepared.stream = request.stream && streams;
+                    queue.push_back(Waiting { tag, prepared });
+                }
+                Err(refusal) => finish(tag, Err(refusal)),
+            }
+        }
     }
 
     /// **Seats the heads of the queue in one packed call**: every head, in arrival order, that takes a seat id and
@@ -775,27 +811,16 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
         // after a seat was given back for want of room, nothing is seated until a row moves again (else the request
         // seated anew takes back the room the others wait for)
         let mut held = false;
+        let streams = part.is_some();
         loop {
-            // take what arrived, at most a round's rows a pass so arrivals never starve the rows in hand; block only
-            // when nothing is in hand
-            let mut taken = 0;
-            while open && taken < SPEECH_STEP_MAX_ROWS {
-                taken += 1;
-                let block = live.is_empty() && queue.is_empty();
-                let Some((request, tag)) = intake(block) else {
-                    if block {
-                        open = false;
-                    }
-                    break;
-                };
-                match self.prepare(&request.borrowed()) {
-                    Ok(mut prepared) => {
-                        prepared.stream = request.stream && part.is_some();
-                        queue.push_back(Waiting { tag, prepared });
-                    }
-                    Err(refusal) => finish(tag, Err(refusal)),
-                }
-            }
+            self.take_arrivals(
+                intake,
+                streams,
+                &mut queue,
+                live.is_empty(),
+                &mut open,
+                finish,
+            );
             if live.is_empty() && queue.is_empty() {
                 if open {
                     continue;
@@ -803,7 +828,19 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
                 return Ok(());
             }
             held &= !live.is_empty();
-            let waits = !held && self.seat_waiting(&mut queue, &mut live, finish)?;
+            let seated = live.len();
+            let mut waits = !held && self.seat_waiting(&mut queue, &mut live, finish)?;
+            // **the prompts that arrived while a prompt pass ran ride one more prompt call before the round**, and only
+            // one: a burst of clients that lands over a pass is seated before the round instead of waiting out a lone
+            // round of the first ones, and a live stream's round waits at most two prompt calls. A lone client, with
+            // nobody arriving, takes no second call
+            if !waits && live.len() > seated {
+                let before = queue.len();
+                self.take_arrivals(intake, streams, &mut queue, false, &mut open, finish);
+                if queue.len() > before {
+                    waits = self.seat_waiting(&mut queue, &mut live, finish)?;
+                }
+            }
             if live.is_empty() {
                 if waits {
                     // the pool cannot hold the head even alone
@@ -875,6 +912,10 @@ mod tests {
         prompts_room: usize,
         /// Every row of a call of more than one row answers `BUSY` (the seats acquired beside the head hold its room).
         busy_in_company: bool,
+        /// Every word in order: a prompt call's row count, or `0` for a round.
+        words: Vec<usize>,
+        /// The prompt calls made so far, read by an intake that lets requests arrive during a pass.
+        passes: std::rc::Rc<std::cell::Cell<usize>>,
     }
 
     impl Fake {
@@ -916,6 +957,8 @@ mod tests {
                 calls: Vec::new(),
                 prompts_room: usize::MAX,
                 busy_in_company: false,
+                words: Vec::new(),
+                passes: std::rc::Rc::default(),
             }
         }
     }
@@ -935,6 +978,8 @@ mod tests {
             rows: &[SpeechPrefillRowInput<'_>],
         ) -> Result<Vec<SpeechPrefillAnswerRepr>, PluginRefusal> {
             self.calls.push(rows.iter().map(|row| row.slot).collect());
+            self.words.push(rows.len());
+            self.passes.set(self.passes.get() + 1);
             Ok(rows
                 .iter()
                 .enumerate()
@@ -956,6 +1001,7 @@ mod tests {
             destinations: &mut [&mut [f32]],
         ) -> Result<Vec<SpeechStepAnswerRepr>, PluginRefusal> {
             self.steps += 1;
+            self.words.push(0);
             assert!(self.steps < 200, "the rows were stepped without end");
             Ok(rows
                 .iter()
@@ -1198,5 +1244,53 @@ mod tests {
             3,
             "{rows:?}"
         );
+    }
+
+    /// **The prompts that arrive during a prompt pass ride one more call before the round, and never a second**: one
+    /// request seats alone; two arrive during its pass and ride a second call before the first round; one arrives during
+    /// that second pass and waits for the round (no third call before it).
+    ///
+    /// **Mutation caught.** No extra call (a round between the first two calls), or extra calls while arrivals continue
+    /// (a third call before the first round).
+    #[test]
+    fn prompts_arriving_during_a_pass_ride_one_more_call_before_the_round() {
+        let fake = Fake::new(u32::MAX, 4);
+        let passes = std::rc::Rc::clone(&fake.passes);
+        let mut speech = model(fake);
+        let mut next = 0_usize;
+        // request 0 at once, 1 and 2 once the first pass ran, 3 once the second did
+        let mut intake = move |_block: bool| {
+            let ready = match passes.get() {
+                0 => 1,
+                1 => 3,
+                _ => 4,
+            };
+            (next < ready).then(|| {
+                next += 1;
+                (ask(false), next - 1)
+            })
+        };
+        let mut answers = Vec::new();
+        speech
+            .synthesize_stream(&mut intake, &mut |tag, answer| {
+                answers.push((tag, answer.is_ok()));
+            })
+            .expect("the loop ends");
+        answers.sort_unstable();
+        assert_eq!(answers, (0..4).map(|tag| (tag, true)).collect::<Vec<_>>());
+        let words = &speech.speaker_mut().words;
+        assert_eq!(words.get(..5), Some(&[1, 2, 0, 1, 0][..]), "{words:?}");
+    }
+
+    /// **A lone client, nobody arriving, takes one prompt call**, then its rounds.
+    #[test]
+    fn a_lone_client_takes_no_second_prompt_call() {
+        let mut speech = model(Fake::new(u32::MAX, 3));
+        speech
+            .synthesize_stream(&mut one(ask(false)), &mut |_, answer| {
+                assert!(answer.is_ok());
+            })
+            .expect("the loop ends");
+        assert_eq!(speech.speaker_mut().words, vec![1, 0, 0, 0]);
     }
 }

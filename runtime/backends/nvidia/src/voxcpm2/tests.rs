@@ -1784,6 +1784,233 @@ fn the_price_holds_the_engines_card_bytes() {
     drop(engine);
 }
 
+/// **A patch named again across a pass's cut counts in the pass it lands in** (the review of 963bbe2b8, its High 1; check 71
+/// on the card): a text seat of 703 positions, then a seat whose audio positions name patches 0, 0, 1, ..., 140, so the
+/// pass's 704-row cut falls between the two names of patch 0 and the second pass holds 141 patches unless the cut makes
+/// room for them. Packed in one call the two are each seat's own prompt alone, bit for bit over two patches, with
+/// finite latents at the pass boundary.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn a_patch_named_again_across_a_pass_cut_counts_in_its_pass() {
+    const SEATS: usize = 2;
+    const BLOCKS: usize = 64;
+    const PATCHES: u32 = 141;
+    let run = |packed: bool| -> Vec<Vec<VoxPatch>> {
+        let bench = bench();
+        let (case, latent, frames, patch) = (
+            &bench.case,
+            bench.model.shape.latent_width,
+            bench.model.shape.patch_frames,
+            bench.model.shape.patch_values(),
+        );
+        let ids = case.ids();
+        let text: Vec<Position> = (0..PROMPT_CHUNK - 1)
+            .map(|at| Position::Text(ids[at % ids.len()]))
+            .collect();
+        let mut voiced: Vec<Position> = vec![Position::Audio(0)];
+        voiced.extend((0..PATCHES).map(Position::Audio));
+        voiced.extend(ids.iter().map(|&id| Position::Text(id)));
+        let latents: Vec<f32> = (0..PATCHES as usize * patch)
+            .map(|at| ((at as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let mut engine =
+            VoxEngine::new(bench.model, SEATS, (SEATS * BLOCKS, BLOCKS), true).expect("the engine");
+        for q in 0..SEATS {
+            let row: Vec<u32> = (0..BLOCKS).map(|b| (q * BLOCKS + b) as u32).collect();
+            engine.set_table_row(q, &row).expect("a row");
+            engine.acquire_state(q).expect("a record");
+        }
+        let steps = flow::schedule(flow::DEFAULT_STEPS);
+        let prompts = [
+            VoxPrompt {
+                slot: 0,
+                positions: &text,
+                latents: &[],
+                steps: &steps,
+                cfg: flow::DEFAULT_CFG,
+                patches: (2, 40),
+            },
+            VoxPrompt {
+                slot: 1,
+                positions: &voiced,
+                latents: &latents,
+                steps: &steps,
+                cfg: flow::DEFAULT_CFG,
+                patches: (2, 40),
+            },
+        ];
+        if packed {
+            engine.prefill(&prompts).expect("the packed prompts");
+        } else {
+            for prompt in &prompts {
+                engine
+                    .prefill(std::slice::from_ref(prompt))
+                    .expect("a prompt alone");
+            }
+        }
+        (0..SEATS)
+            .map(|q| {
+                (0..2_u32)
+                    .map(|p| {
+                        let mut noise = vec![0.0f32; latent * frames];
+                        flow::patch_noise(case.seed + 17 * q as u64, p, &mut noise);
+                        engine
+                            .step(&[VoxRow {
+                                slot: q,
+                                patch: p,
+                                noise: &noise,
+                            }])
+                            .expect("the call")
+                            .remove(0)
+                            .expect("the patch")
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let alone = run(false);
+    let packed = run(true);
+    for (q, (a, b)) in alone.iter().zip(&packed).enumerate() {
+        for (p, (a, b)) in a.iter().zip(b).enumerate() {
+            assert_eq!(a.stop, b.stop, "seat {q} p{p}'s stop");
+            assert!(
+                a.samples.iter().all(|x| x.is_finite())
+                    && a.samples
+                        .iter()
+                        .zip(&b.samples)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "seat {q} p{p}: packed against alone"
+            );
+        }
+    }
+    eprintln!(
+        "a patch named again across the cut: both seats' two patches bit for bit their prompts' alone"
+    );
+}
+
+/// **The recorded graphs hold their budget across a replacement** (the review of 963bbe2b8, its High 2): an engine of 32
+/// seats records the default schedule's 64 graphs at its build, every one kept, their nodes the budget's
+/// ([`super::price::GRAPH_NODES`], counted on the card); 16 seats under it replay them, then 16 seats under a 32-step
+/// schedule record a patch graph of 16 seats in their place. The nodes held never pass the budget, and the card holds no
+/// more after the replacement than before it: a graph is instantiated only once the graphs it replaces are gone.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn the_graphs_hold_their_budget_across_a_replacement() {
+    const SEATS: usize = 32;
+    const BLOCKS: usize = 16;
+    let bench = bench();
+    let (case, latent, frames, patch) = (
+        &bench.case,
+        bench.model.shape.latent_width,
+        bench.model.shape.patch_frames,
+        bench.model.shape.patch_values(),
+    );
+    let card = Arc::clone(bench.model.card());
+    let station = SpeechPrompt::build(&case.ids(), &Voice::None, bench.oracle.shape.special, patch);
+    let before = card.audit_before();
+    let mut engine =
+        VoxEngine::new(bench.model, SEATS, (SEATS * BLOCKS, BLOCKS), true).expect("the engine");
+    let built = before.map(|before| card.audit_fall(before));
+    let (patches, walks) = engine.recorded_nodes();
+    eprintln!("the build's patch graphs (schedule, seats, nodes): {patches:?}");
+    eprintln!("the build's walk graphs (seats, nodes): {walks:?}");
+    eprintln!(
+        "the build's graphs: {} nodes of the budget's {}",
+        engine.graph_nodes(),
+        super::price::GRAPH_NODES
+    );
+    assert_eq!(
+        (patches.len(), walks.len()),
+        (SEATS, SEATS),
+        "every default graph kept"
+    );
+    assert_eq!(
+        engine.graph_nodes(),
+        super::price::GRAPH_NODES,
+        "the budget is the default graphs' nodes as the card counts them"
+    );
+    for q in 0..SEATS {
+        let row: Vec<u32> = (0..BLOCKS).map(|b| (q * BLOCKS + b) as u32).collect();
+        engine.set_table_row(q, &row).expect("a row");
+        engine.acquire_state(q).expect("a record");
+    }
+    // half the seats under the default schedule, half under 32 steps: the first half's rounds replay the build's graphs
+    // and map whatever a round maps, the second's record a 32-step patch graph of 16 seats in their place
+    let (default_steps, long_steps) = (flow::schedule(flow::DEFAULT_STEPS), flow::schedule(32));
+    let prompts: Vec<VoxPrompt<'_>> = (0..SEATS)
+        .map(|slot| VoxPrompt {
+            slot,
+            positions: &station.positions,
+            latents: &[],
+            steps: if slot < SEATS / 2 {
+                &default_steps
+            } else {
+                &long_steps
+            },
+            cfg: flow::DEFAULT_CFG,
+            patches: (3, 40),
+        })
+        .collect();
+    engine.prefill(&prompts).expect("the prompts");
+    let noises: Vec<Vec<f32>> = (0..SEATS)
+        .map(|q| {
+            let mut noise = vec![0.0f32; latent * frames];
+            flow::patch_noise(case.seed + q as u64, 0, &mut noise);
+            noise
+        })
+        .collect();
+    let round = |engine: &mut VoxEngine, seats: std::ops::Range<usize>, patch: u32| {
+        let rows: Vec<VoxRow<'_>> = seats
+            .map(|slot| VoxRow {
+                slot,
+                patch,
+                noise: &noises[slot],
+            })
+            .collect();
+        for answer in engine.step(&rows).expect("the round") {
+            answer.expect("a patch");
+        }
+    };
+    for patch in 0..2_u32 {
+        round(&mut engine, 0..SEATS / 2, patch);
+    }
+    let replayed = before.map(|before| card.audit_fall(before));
+    let kept = engine.graph_nodes();
+    for patch in 0..2_u32 {
+        round(&mut engine, SEATS / 2..SEATS, patch);
+    }
+    let after = before.map(|before| card.audit_fall(before));
+    let (patches, walks) = engine.recorded_nodes();
+    eprintln!(
+        "after the 32-step rounds: {} nodes (most at once {}), patch graphs {patches:?}, walk graphs {walks:?}; the card \
+         took {built:?} at the build, {replayed:?} after the default rounds and {after:?} after the replacement",
+        engine.graph_nodes(),
+        engine.most_graph_nodes()
+    );
+    assert_eq!(
+        kept,
+        super::price::GRAPH_NODES,
+        "the default rounds replayed the build's graphs"
+    );
+    assert!(
+        patches
+            .iter()
+            .any(|((_, seats), nodes)| *seats == SEATS / 2 && *nodes > 1_403)
+            && patches.len() < SEATS,
+        "the 32-step graph replaced default ones"
+    );
+    assert!(engine.most_graph_nodes() <= super::price::GRAPH_NODES);
+    if let (Some(replayed), Some(after)) = (replayed, after)
+        && card.info().integrated
+        && replayed > 0
+    {
+        assert!(
+            after <= replayed + crate::engine::held::READING_OVER_COUNT,
+            "the card took {after} after the replacement, {replayed} before it"
+        );
+    }
+}
+
 /// **A prompt timed** (diagnostic): one seat's text prompt of 32 to 640 positions through the served engine's prompt
 /// pass, then its first patch, each the wall time of its call (the pass synchronises).
 #[test]

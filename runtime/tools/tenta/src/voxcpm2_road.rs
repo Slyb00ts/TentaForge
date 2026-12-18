@@ -98,18 +98,29 @@ fn pool_under_the_ceiling(
                 ),
             )
         })?;
-    if let Some(working) = working.as_ref() {
-        crate::memory_ceiling::note_memory_parts(
-            card,
-            crate::memory_ceiling::MemoryParts::of(
+    // **every backend's parts are noted**, so the `vram_parts` line prints after the load on every road: a backend that
+    // answers no working set is noted by its weights alone, and its gap is the working set it has not priced
+    let overhead = host.process_overhead_charged(card);
+    crate::memory_ceiling::note_memory_parts(
+        card,
+        working.as_ref().map_or_else(
+            || crate::memory_ceiling::MemoryParts {
                 weights,
-                0,
-                (working, charged),
-                host.process_overhead_charged(card),
-                bytes,
-            ),
-        );
-    }
+                driver_overhead: overhead,
+                p: bytes,
+                ..crate::memory_ceiling::MemoryParts::default()
+            },
+            |working| {
+                crate::memory_ceiling::MemoryParts::of(
+                    weights,
+                    0,
+                    (working, charged),
+                    overhead,
+                    bytes,
+                )
+            },
+        ),
+    );
     println!(
         "tenta voxcpm2 pool kind={} bytes={bytes} room={room} weights={weights} working_set={charged} \
          working_set_answered={}",
@@ -213,14 +224,12 @@ pub(crate) fn execute_voxcpm2(
         // **the pool the sealed load maps on its card** (the text road's reading, group 15's placement report): bytes of
         // `P`, taken off the post-load figure so the `vram_parts` line reads the fixed parts alone (the Apple GPU's pool
         // maps its first blocks at the load)
-        crate::memory_ceiling::note_pool_held(
-            host.loading_card(),
-            session.capacity()?.1.cache_bytes,
-        );
+        let pool_mapped = session.capacity()?.1.cache_bytes;
+        crate::memory_ceiling::note_pool_held(host.loading_card(), pool_mapped);
         let info = session.speech_patches_info()?;
         println!(
             "tenta voxcpm2 model={} path={} backend={}{} read_ms={read_ms} load_ms={} seats={seats} out_rate={} \
-             patch_samples={} max_patches={} state_bytes={} tokenizer={}",
+             patch_samples={} max_patches={} state_bytes={} pool_mapped={pool_mapped} tokenizer={}",
             declared.name,
             declared.path.display(),
             arguments.backend.as_str(),

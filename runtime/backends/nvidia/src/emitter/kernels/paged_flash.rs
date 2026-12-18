@@ -938,6 +938,14 @@ fn paged_flash_prompt(
     k.line(format!("sub.u32 {tmp}, {tmp}, 1;"));
     k.line(format!("mad.wide.u32 {la}, {tmp}, 4, {lens};"));
     k.line(format!("ld.global.u32 {kmax}, [{la}];"));
+    // the tiles' shortest row is the block's first: every key before its length is every row's, and a key from it on
+    // is masked for some row (the keys whose values meet a masked probability)
+    let shortest = tiled.then(|| {
+        let shortest = r(&mut k);
+        k.line(format!("mad.wide.u32 {la}, {base_row}, 4, {lens};"));
+        k.line(format!("ld.global.u32 {shortest}, [{la}];"));
+        shortest
+    });
 
     // Q fragments: the f32 rows rounded to half
     let afr: Vec<[Reg; 4]> = (0..ksteps)
@@ -1258,6 +1266,48 @@ fn paged_flash_prompt(
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
     }
+    // ---- the tiles' masked values by select, never by a product (the review of 963bbe2b8, its High 3): a value at a key
+    // some row of the block masks is written zero where it is not finite, so a zero probability never meets a NaN or an
+    // infinity; whether the tile held one is the block's, and the rows that see such a key take it below ----
+    let unclean = match shortest {
+        Some(shortest) => {
+            let (region, bad, found, any) = (p(&mut k), p(&mut k), p(&mut k), p(&mut k));
+            let words = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+            let (exponent, at) = (r(&mut k), r(&mut k));
+            k.line(format!("setp.ne.u32 {found}, 0, 0;"));
+            for j in 0..per_thread {
+                k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
+                emit_piece_split(&mut k, key, part, piece, parts);
+                k.line(format!("add.u32 {pos}, {ts}, {key};"));
+                k.line(format!("setp.ge.u32 {region}, {pos}, {shortest};"));
+                k.line(format!("mad.lo.u32 {at}, {key}, {pitch}, {vbase};"));
+                k.line(format!("mad.lo.u32 {at}, {part}, 16, {at};"));
+                k.line(format!(
+                    "@{region} ld.shared.v4.b32 {{{},{},{},{}}}, [{at}];",
+                    words[0], words[1], words[2], words[3]
+                ));
+                for word in &words {
+                    for (field, keep) in [(0x7C00_u32, 0xFFFF_0000_u32), (0x7C00_0000, 0x0000_FFFF)]
+                    {
+                        k.line(format!("and.b32 {exponent}, {word}, {field};"));
+                        k.line(format!(
+                            "setp.eq.and.u32 {bad}, {exponent}, {field}, {region};"
+                        ));
+                        k.line(format!("@{bad} and.b32 {word}, {word}, {keep};"));
+                        k.line(format!("or.pred {found}, {found}, {bad};"));
+                    }
+                }
+                k.line(format!(
+                    "@{region} st.shared.v4.b32 [{at}], {{{},{},{},{}}};",
+                    words[0], words[1], words[2], words[3]
+                ));
+            }
+            // every thread's writes in, and whether any thread found one
+            k.line(format!("bar.red.or.pred {any}, 0, {found};"));
+            Some(any)
+        }
+        None => None,
+    };
     // ---- O += P V ----
     {
         let (m, rr, vaddr, base) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
@@ -1290,6 +1340,66 @@ fn paged_flash_prompt(
                 )?;
             }
         }
+    }
+    if let (Some(any), Some(shortest)) = (unclean, shortest) {
+        // ---- a cleared value a row sees: the row's element is NaN, whatever its probability, as a product would
+        // make it; a masked key's value reaches no row ----
+        let (at, end, element) = (r(&mut k), r(&mut k), r(&mut k));
+        let (done, sees0, sees1, lo, hi, both) = (
+            p(&mut k),
+            p(&mut k),
+            p(&mut k),
+            p(&mut k),
+            p(&mut k),
+            p(&mut k),
+        );
+        let source = rd(&mut k);
+        k.line(format!("@!{any} bra UNCLEAN_DONE;"));
+        k.line(format!("max.u32 {at}, {ts}, {shortest};"));
+        k.line(format!("add.u32 {end}, {ts}, {key_tile};"));
+        k.line(format!("min.u32 {end}, {end}, {kmax};"));
+        k.label("UNCLEAN_KEY")?;
+        k.line(format!("setp.ge.u32 {done}, {at}, {end};"));
+        k.line(format!("@{done} bra UNCLEAN_DONE;"));
+        k.line(format!("setp.lt.u32 {sees0}, {at}, {len0};"));
+        k.line(format!("setp.lt.u32 {sees1}, {at}, {len1};"));
+        // the key's value row through the block table, this lane's two columns of each eight
+        k.line(format!("shr.u32 {tmp2}, {at}, 4;"));
+        k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
+        k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
+        k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+        k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+        k.line(format!(
+            "and.b32 {tmp2}, {at}, {};",
+            FLASH_BLOCK_POSITIONS - 1
+        ));
+        k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+        k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
+        k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
+        k.line(format!("add.u64 {source}, {wide}, {vp};"));
+        for (nd, c) in o.iter().enumerate() {
+            k.line(format!(
+                "ld.global.nc.b32 {element}, [{source}+{}];",
+                nd as u32 * 16
+            ));
+            k.line(format!("and.b32 {tmp}, {element}, 0x7C00;"));
+            k.line(format!("setp.eq.u32 {lo}, {tmp}, 0x7C00;"));
+            k.line(format!("and.b32 {tmp}, {element}, 0x7C000000;"));
+            k.line(format!("setp.eq.u32 {hi}, {tmp}, 0x7C000000;"));
+            for (column, sees, reg) in [
+                (lo, sees0, c[0]),
+                (hi, sees0, c[1]),
+                (lo, sees1, c[2]),
+                (hi, sees1, c[3]),
+            ] {
+                k.line(format!("and.pred {both}, {column}, {sees};"));
+                k.line(format!("@{both} mov.b32 {reg}, 0f7FFFFFFF;"));
+            }
+        }
+        k.line(format!("add.u32 {at}, {at}, 1;"));
+        k.line("bra UNCLEAN_KEY;");
+        k.label("UNCLEAN_DONE")?;
     }
     k.line("bar.sync 0;");
     k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
@@ -1332,14 +1442,21 @@ fn paged_flash_prompt(
             ));
         }
         let pair = tiled.then(|| r(&mut k));
+        let finite = tiled.then(|| p(&mut k));
         for (nd, c) in o.iter().enumerate() {
             k.line(format!("mul.rn.f32 {}, {}, {inv0};", c[0], c[0]));
             k.line(format!("mul.rn.f32 {}, {}, {inv0};", c[1], c[1]));
             k.line(format!("mul.rn.f32 {}, {}, {inv1};", c[2], c[2]));
             k.line(format!("mul.rn.f32 {}, {}, {inv1};", c[3], c[3]));
             for (ok, a, lo, hi) in [(ok0, a0, c[0], c[1]), (ok1, a1, c[2], c[3])] {
-                if let Some(pair) = pair {
+                if let (Some(pair), Some(finite)) = (pair, finite) {
                     let off = nd as u32 * 16;
+                    // an element that met a number that is not finite stores one NaN, whichever road made it (an
+                    // infinity of a product, or the NaN above), so a seat's state does not depend on its pass's cut
+                    for reg in [lo, hi] {
+                        k.line(format!("testp.finite.f32 {finite}, {reg};"));
+                        k.line(format!("@!{finite} mov.b32 {reg}, 0f7FFFFFFF;"));
+                    }
                     k.line(format!("cvt.rn.f16x2.f32 {pair}, {hi}, {lo};"));
                     k.line(format!("@{ok} st.global.b32 [{a}+{off}], {pair};"));
                 } else {
