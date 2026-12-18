@@ -18,8 +18,9 @@ use crate::driver::GrowableBuffer;
 use crate::engine::pages::{PageMemory, PageTake, RecurrentPagePool};
 use std::sync::Mutex;
 use tenta_device::plugin::repr::{SPEECH_STEP_MAX_ROWS, SpeechPatchesInfoRepr};
+use tenta_tts::voxcpm2::MOST_PROMPT;
 use tenta_tts::voxcpm2::flow::{self, EulerStep};
-use tenta_tts::voxcpm2::{MOST_PATCHES, MOST_PROMPT};
+use tenta_voxcpm2::served::frame_major;
 
 /// One seat's request.
 #[derive(Clone, Copy, Debug)]
@@ -306,46 +307,16 @@ impl VoxEngine {
     }
 
     /// **What the model is** (`get_speech_patches`): its rates, its patch, its bounds, its flow's defaults, its markers
-    /// and the bytes of a seat's stream state record, as its metadata's block states them.
+    /// and the bytes of a seat's stream state record, as the shared shape answers them; one prompt call takes at most
+    /// [`MOST_PROMPT`] positions.
     ///
     /// # Errors
     /// A figure past its word, or an answer out of the group's bounds.
     pub fn info(&self) -> R<SpeechPatchesInfoRepr> {
-        let d = &self.model.dims;
-        let block = &d.block;
-        let narrow =
-            |value: usize| u32::try_from(value).map_err(|_| invalid("a fact past its word"));
-        // the seat's window is the release's; one prompt call takes at most the prompt scratch's positions
-        let positions = d.rope_positions;
-        let prompt_positions = positions.min(MOST_PROMPT);
-        let patches = u32::try_from(positions.saturating_sub(1))
-            .unwrap_or(u32::MAX)
-            .min(MOST_PATCHES);
-        let info = SpeechPatchesInfoRepr {
-            struct_size: std::mem::size_of::<SpeechPatchesInfoRepr>(),
-            out_sample_rate: block.out_rate,
-            patch_samples: narrow(d.patch_frames * d.vae.samples_per_frame())?,
-            patch_frames: narrow(d.patch_frames)?,
-            latent_width: narrow(d.latent)?,
-            reference_sample_rate: block.reference_rate,
-            reference_patch_samples: narrow(d.reference_patch_samples())?,
-            max_patches: patches,
-            max_positions: narrow(positions)?,
-            max_steps: flow::MAX_STEPS,
-            default_steps: flow::DEFAULT_STEPS,
-            default_cfg: f32::from_bits(block.inference_cfg_bits),
-            default_min_patches: flow::DEFAULT_MIN_PATCHES,
-            text_vocab: narrow(d.vocab)?,
-            audio_start: block.audio_start,
-            audio_end: block.audio_end,
-            ref_start: block.ref_start,
-            ref_end: block.ref_end,
-            max_prompt_positions: narrow(prompt_positions)?,
-            stream_state_bytes: self.record_bytes(),
-        };
-        info.admit()
-            .map_err(|_| invalid("the model's speech facts are out of the group's bounds"))?;
-        Ok(info)
+        self.model
+            .shape
+            .speech_info(MOST_PROMPT, self.record_bytes())
+            .map_err(refused)
     }
 
     /// **Where seat `slot`'s request stands** (`None` with none, or stopped): its prompt's positions, the patches it
@@ -586,7 +557,7 @@ impl VoxEngine {
             keep
         });
         self.graph_nodes -= freed;
-        let slot = self.model.dims.time_slot_bytes();
+        let slot = self.model.shape.time_slot_bytes();
         let rows = self.time_rows.alias(at * slot, slot).map_err(fail)?;
         let rows = self
             .model
@@ -611,8 +582,8 @@ impl VoxEngine {
         if prompts.is_empty() {
             return Err(invalid("a prompt pass of no seat"));
         }
-        let d = &self.model.dims;
-        let (patch, window) = (d.patch_values(), d.rope_positions);
+        let d = &self.model.shape;
+        let (patch, window) = (d.patch_values(), d.max_length);
         let mut pages = Vec::with_capacity(prompts.len());
         for (at, prompt) in prompts.iter().enumerate() {
             self.check_seat(prompt.slot)?;
@@ -751,7 +722,7 @@ impl VoxEngine {
                 row.slot, request.next, row.patch
             )));
         }
-        if row.noise.len() != self.model.dims.patch_values() {
+        if row.noise.len() != self.model.shape.patch_values() {
             return Err(invalid("noise of another length than a patch"));
         }
         self.place(row.slot, request.held)?;
@@ -773,8 +744,8 @@ impl VoxEngine {
                 "a call of no row, of more than 32, or naming a seat twice",
             ));
         }
-        let (latent, frames) = (self.model.dims.latent, self.model.dims.patch_frames);
-        let samples = frames * self.model.dims.vae.samples_per_frame();
+        let (latent, frames) = (self.model.shape.latent_width, self.model.shape.patch_frames);
+        let samples = self.model.shape.patch_samples();
         let mut answers: Vec<Option<R<VoxPatch>>> = (0..rows.len()).map(|_| None).collect();
         let mut groups: Vec<(usize, Vec<(usize, SeatRequest)>)> = Vec::new();
         for (at, row) in rows.iter().enumerate() {
@@ -798,8 +769,10 @@ impl VoxEngine {
                 .collect::<R<_>>()?;
             let mut noise = Vec::with_capacity(count * latent * frames);
             for (at, _) in members {
-                let own = rows[*at].noise;
-                noise.extend((0..latent * frames).map(|e| own[(e % latent) * frames + e / latent]));
+                noise.extend(
+                    frame_major(rows[*at].noise, latent, frames)
+                        .ok_or_else(|| invalid("noise of another length than a patch"))?,
+                );
             }
             self.scratch
                 .noise

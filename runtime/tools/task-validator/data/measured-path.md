@@ -392,6 +392,21 @@ reach is argued and not the crate.
     tokenizes, samples or executes.
     conduit tenta-backend-nvidia -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
     on the same road as that line and calls none of it.
+    conduit tenta-backend-nvidia -> tenta-voxcpm2 = VoxCPM2's shared served load (`tenta_voxcpm2::served`,
+    ADR-0071): the shape, the planes by name, the host's folds and the wire's request every backend's group 51
+    reads, one definition instead of a copy a backend, as on the `tenta-backend-apple-gpu` line. `tenta-serving`
+    reaches it for the model's front end; the backend calls only the load.
+    conduit tenta-backend-nvidia -> tenta-audio = reached only through `tenta-voxcpm2`, whose reference reader it
+    is; the backend calls none of it.
+    conduit tenta-backend-nvidia -> tenta-tokenizer = reached only through `tenta-voxcpm2`, whose text front end
+    it is; the backend calls none of it.
+    conduit tenta-backend-nvidia -> tenta-model-formats = reached only through `tenta-voxcpm2` and its
+    `tenta-tokenizer`, whose GGUF reader they read the release with; the backend's own code names none of it (the
+    sealed image's planes are read from the arena, never from a file). `tenta-serving` reaches the reader for the
+    same files. No step of `ARCH-REQUEST-FLOW`.
+    conduit tenta-backend-nvidia -> tenta-cpu-simd = reached only through `tenta-voxcpm2`'s `tenta-audio`, whose
+    mel spectrogram dispatches its transform by the host's instruction set (`Isa`, `SimdKernel`); the backend calls
+    none of it. `tenta-serving` reaches the same crate on its own lines. No step of `ARCH-REQUEST-FLOW`.
     conduit tenta-backend-apple-gpu -> tenta-ngram = reached only through `tenta-execution-artifact` and
     `tenta-model-formats`, which admit a kind-14 table's buffers with the n-gram hash (ADR-0068 amendment
     of 2026-12-08); the backend draws no row through this road. A leaf crate of no dependency.

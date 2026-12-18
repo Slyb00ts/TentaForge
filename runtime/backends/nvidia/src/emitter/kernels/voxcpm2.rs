@@ -1,24 +1,24 @@
 // =============================================================================
 // File: voxcpm2.rs
 // Description: VoxCPM2's own kernels on NVIDIA (ADR-0071), beside the shared resident products that run its 256-wide
-//              matrices: the `f32` row product of what no shared product takes (the 64-column `Q8_0` in-projections, the
-//              VAE's `f32` pointwise planes), the norm with its residual, the rotation and the half key and value store,
+//              matrices: the `f32` row product of what no shared product takes (the 64-column in-projections the shared
+//              load dequantises, the VAE's `f32` pointwise planes), the norm with its residual, the rotation and the half
+//              key and value store,
 //              the attention of a row over its seat's cached positions and inside a segment (LocDiT's 11 rows, LocEnc's
 //              5), the SiLU gate, bias and activation (SiLU, FSQ), the gather of a resident Q8 step table, the DiT's rows,
 //              row regrouping and moves by index, CFG-Zero* with the Euler step, and the streaming VAE decoder's own steps
 //              (Snake, the per-channel causal convolutions over a seat's kept context, a dense convolution's input rows, the transposed convolution's rows,
 //              the last convolution with tanh). Every output is a function of its own row and the weights: no order
 //              depends on the rows beside it, their count or the launch.
-// Example: vox_rows(Target::Sm121a, WeightForm::Q8)?
+// Example: vox_rows(Target::Sm121a)?
 // =============================================================================
 
 //! **The row product** `y[t][n] = Σ_k x[t][k] w[n][k] (+ bias[n]) (+ residual[t][n])`. A warp answers 8 weight rows
 //! for 8 tokens; its lane `l` takes the elements `128 s + 4 l .. 128 s + 4 l + 3` of every step `s` (so a warp's loads
 //! of a step are 512 contiguous bytes of an activation row and 128 of a weight row), each a `fma.rn` into the lane's
 //! sum in ascending element order; the 32 lanes' sums are then folded by the butterfly `shfl.sync.bfly` (offsets 16, 8,
-//! 4, 2, 1). A `Q8_0` weight is its code times its block's half scale, exact in `f32` (8 bits times 11), as the oracle
-//! reads it. The bias is added to the sum, then the residual to that. The order is
-//! the same for every token tile and every launch, so a row's bits are its own.
+//! 4, 2, 1). The bias is added to the sum, then the residual to that. The order is the same for every token tile and
+//! every launch, so a row's bits are its own.
 //!
 //! **The cache.** A layer's keys (and its values) are blocks of 16 positions, `[block][key head][16][head width]` in
 //! `f16`; a row reads its seat's blocks through `table[first + position / 16]`.
@@ -46,33 +46,6 @@ pub const ATTEND_WARPS: u32 = 4;
 /// A warp's record in shared memory: its 128 outputs, its max and its sum, padded to 16 bytes.
 const RECORD_BYTES: u32 = (HEAD_WIDTH + 4) * 4;
 
-/// How a weight matrix lies on the card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WeightForm {
-    /// `Q8_0`: the codes `s8` row-major `[n][k]`, the scales `f32` `[n][k / 32]`.
-    Q8,
-    /// `f32` row-major `[n][k]`.
-    F32,
-}
-
-impl WeightForm {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Q8 => "vox_rows_q8",
-            Self::F32 => "vox_rows_f32",
-        }
-    }
-
-    /// The bytes of one weight element.
-    #[must_use]
-    pub const fn element_bytes(self) -> u32 {
-        match self {
-            Self::Q8 => 1,
-            Self::F32 => 4,
-        }
-    }
-}
-
 fn regs(k: &mut KernelBuilder, class: RegClass, n: usize) -> Vec<Reg> {
     (0..n).map(|_| k.reg(class)).collect()
 }
@@ -85,27 +58,26 @@ fn emit_global_index(k: &mut KernelBuilder, gid: Reg) {
     k.line(format!("mad.lo.u32 {gid}, {gid}, 256, {tid};"));
 }
 
-/// Builds the row product for `form`. Parameters: `x`, `w`, `scales` (`Q8` only; else ignored), `bias` (0: none),
+/// Builds the row product over `f32` weights `w` (row-major `[n][k]`). Parameters: `x`, `w`, `bias` (0: none),
 /// `residual` (0: none; may be `out`), `out`, then `k` (a multiple of 32), `n`, `m`, `x_stride` and `out_stride` (floats
 /// between rows of `x`, and of `out` and `residual`). Launch: [`rows_launch`].
 ///
 /// # Errors
 /// Only a builder error.
-pub fn vox_rows(target: Target, form: WeightForm) -> Result<PtxKernel, EmitError> {
+pub fn vox_rows(target: Target) -> Result<PtxKernel, EmitError> {
     const R: usize = ROWS_PER_WARP as usize;
     const T: usize = TOKENS_PER_WARP as usize;
-    let mut k = KernelBuilder::new(target, form.name())?;
+    let mut k = KernelBuilder::new(target, "vox_rows")?;
     k.exact_block([32 * PRODUCT_WARPS, 1, 1])?;
-    for name in ["x", "w", "scales", "bias", "residual", "out"] {
+    for name in ["x", "w", "bias", "residual", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
     for name in ["k", "n", "m", "x_stride", "out_stride"] {
         k.param(name, ArgKind::U32)?;
     }
-    let (x, w, scales, bias, residual, out) = (
+    let (x, w, bias, residual, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
-        k.ld_param("scales")?,
         k.ld_param("bias")?,
         k.ld_param("residual")?,
         k.ld_param("out")?,
@@ -142,33 +114,14 @@ pub fn vox_rows(target: Target, form: WeightForm) -> Result<PtxKernel, EmitError
     k.line(format!("mul.lo.u32 {tok0}, {tok0}, {T};"));
     // Row and token addresses, clamped to the last row and token (their sums are never stored).
     let wrow = regs(&mut k, RegClass::B64, R);
-    let srow = regs(
-        &mut k,
-        RegClass::B64,
-        if form == WeightForm::Q8 { R } else { 0 },
-    );
     let xrow = regs(&mut k, RegClass::B64, T);
     let row_bytes = k.reg(RegClass::B32);
-    k.line(format!(
-        "mul.lo.u32 {row_bytes}, {kk}, {};",
-        form.element_bytes()
-    ));
-    let blocks4 = k.reg(RegClass::B32);
-    k.line(format!("shr.u32 {blocks4}, {kk}, 3;")); // k / 32 scales of 4 bytes
+    k.line(format!("shl.b32 {row_bytes}, {kk}, 2;"));
     k.line(format!("sub.u32 {last}, {n}, 1;"));
-    for r in 0..R {
+    for (r, row) in wrow.iter().enumerate() {
         k.line(format!("add.u32 {tmp}, {row0}, {r};"));
         k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
-        k.line(format!(
-            "mad.wide.u32 {}, {tmp}, {row_bytes}, {w};",
-            wrow[r]
-        ));
-        if form == WeightForm::Q8 {
-            k.line(format!(
-                "mad.wide.u32 {}, {tmp}, {blocks4}, {scales};",
-                srow[r]
-            ));
-        }
+        k.line(format!("mad.wide.u32 {row}, {tmp}, {row_bytes}, {w};"));
     }
     let x_bytes = k.reg(RegClass::B32);
     k.line(format!("shl.b32 {x_bytes}, {x_stride}, 2;"));
@@ -185,8 +138,6 @@ pub fn vox_rows(target: Target, form: WeightForm) -> Result<PtxKernel, EmitError
     let xs = regs(&mut k, RegClass::F32, 4 * T);
     let ws = regs(&mut k, RegClass::F32, 4 * R);
     let (addr, off) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
-    let words = regs(&mut k, RegClass::B32, 2);
-    let scale = k.reg(RegClass::F32);
     k.line(format!("shl.b32 {e}, {lane}, 2;"));
     k.label("step")?;
     k.line(format!("setp.ge.u32 {more}, {e}, {kk};"));
@@ -203,48 +154,16 @@ pub fn vox_rows(target: Target, form: WeightForm) -> Result<PtxKernel, EmitError
             xs[4 * t + 3]
         ));
     }
-    // weights: w[r][e .. e + 4] as f32
-    match form {
-        WeightForm::Q8 => {
-            let block = k.reg(RegClass::B32);
-            let magic = k.reg(RegClass::B32);
-            k.line(format!("mov.b32 {magic}, 0x4B000000;"));
-            k.line(format!("shr.u32 {block}, {e}, 5;"));
-            let boff = k.reg(RegClass::B64);
-            k.line(format!("mul.wide.u32 {boff}, {block}, 4;"));
-            k.line(format!("cvt.u64.u32 {off}, {e};"));
-            for r in 0..R {
-                k.line(format!("add.u64 {addr}, {}, {off};", wrow[r]));
-                k.line(format!("ld.global.nc.u32 {}, [{addr}];", words[0]));
-                k.line(format!("add.u64 {addr}, {}, {boff};", srow[r]));
-                k.line(format!("ld.global.nc.f32 {scale}, [{addr}];"));
-                k.line(format!("xor.b32 {}, {}, 0x80808080;", words[0], words[0]));
-                for c in 0..4 {
-                    // [code + 128, 0, 0, 0x4B] is 2^23 + code + 128; less 2^23 + 128 is the code, exactly
-                    let sel = 0x7540 | c;
-                    let wv = ws[4 * r + c];
-                    k.line(format!(
-                        "prmt.b32 {}, {}, {magic}, 0x{sel:04X};",
-                        words[1], words[0]
-                    ));
-                    k.line(format!("mov.b32 {wv}, {};", words[1]));
-                    k.line(format!("sub.rn.f32 {wv}, {wv}, 0f4B000080;"));
-                    k.line(format!("mul.rn.f32 {wv}, {wv}, {scale};"));
-                }
-            }
-        }
-        WeightForm::F32 => {
-            for r in 0..R {
-                k.line(format!("add.u64 {addr}, {}, {off};", wrow[r]));
-                k.line(format!(
-                    "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{addr}];",
-                    ws[4 * r],
-                    ws[4 * r + 1],
-                    ws[4 * r + 2],
-                    ws[4 * r + 3]
-                ));
-            }
-        }
+    // weights: w[r][e .. e + 4]
+    for (r, row) in wrow.iter().enumerate() {
+        k.line(format!("add.u64 {addr}, {row}, {off};"));
+        k.line(format!(
+            "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{addr}];",
+            ws[4 * r],
+            ws[4 * r + 1],
+            ws[4 * r + 2],
+            ws[4 * r + 3]
+        ));
     }
     for r in 0..R {
         for t in 0..T {
@@ -2307,9 +2226,7 @@ mod tests {
     #[test]
     fn every_kernel_builds_for_every_target() {
         for target in [Target::Sm86, Target::Sm121a] {
-            for form in [WeightForm::Q8, WeightForm::F32] {
-                vox_rows(target, form).unwrap();
-            }
+            vox_rows(target).unwrap();
             vox_rope_store(target).unwrap();
             vox_cache_attend(target).unwrap();
             vox_silu_gate(target).unwrap();
@@ -2351,7 +2268,7 @@ mod tests {
     #[ignore = "prints the kernels' text"]
     fn print_every_kernel() {
         let target = Target::Sm121a;
-        let mut all = vec![
+        let all = vec![
             vox_rope_store(target).unwrap(),
             vox_cache_attend(target).unwrap(),
             vox_silu_gate(target).unwrap(),
@@ -2370,10 +2287,8 @@ mod tests {
             vox_put(target).unwrap(),
             vox_up_rows(target).unwrap(),
             vox_last(target).unwrap(),
+            vox_rows(target).unwrap(),
         ];
-        for form in [WeightForm::Q8, WeightForm::F32] {
-            all.push(vox_rows(target, form).unwrap());
-        }
         for kernel in all {
             println!("=== {}\n{}", kernel.descriptor.name, kernel.image.text());
         }

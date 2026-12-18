@@ -11,10 +11,9 @@ use crate::engine::{EngineError, SpeculativeRun, StepRow};
 use crate::plugin::SpeechSeat;
 use crate::plugin::StepEngine;
 use crate::plugin::error::NvidiaResult;
-use tenta_device::plugin::repr::{SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPrefill};
+use tenta_device::plugin::repr::{SpeechPatchesInfoRepr, SpeechPrefill};
 use tenta_execution_artifact::DFlashShape;
-use tenta_tts::voxcpm2::flow::EulerStep;
-use tenta_tts::voxcpm2::layout::Position;
+use tenta_voxcpm2::served::VoxRequest;
 
 /// The refusal of a word VoxCPM2's engine has no part for.
 fn refuses(what: &str) -> EngineError {
@@ -145,44 +144,23 @@ impl StepEngine for VoxEngine {
             })
     }
 
-    /// The wire's prompts (each its positions, latents and flow) mapped onto one [`VoxEngine::prefill`].
+    /// The wire's prompts (each its positions, latents and flow, the shared [`VoxRequest::of_wire`]) mapped onto one
+    /// [`VoxEngine::prefill`].
     fn prefill_speech(&mut self, rows: &[(usize, &SpeechPrefill)]) -> Result<(), EngineError> {
-        let wire: Vec<(Vec<Position>, Vec<EulerStep>)> = rows
+        let requests: Vec<VoxRequest> = rows
             .iter()
-            .map(|(_, prefill)| {
-                let positions = prefill
-                    .positions
-                    .iter()
-                    .map(|position| {
-                        if position.kind == SPEECH_POSITION_TEXT {
-                            Position::Text(position.value)
-                        } else {
-                            Position::Audio(position.value)
-                        }
-                    })
-                    .collect();
-                let steps = prefill
-                    .flow
-                    .iter()
-                    .map(|step| EulerStep {
-                        t: step.t,
-                        dt: step.dt,
-                        guided: step.guided != 0,
-                    })
-                    .collect();
-                (positions, steps)
-            })
+            .map(|(_, prefill)| VoxRequest::of_wire(prefill))
             .collect();
         let prompts: Vec<VoxPrompt<'_>> = rows
             .iter()
-            .zip(&wire)
-            .map(|(&(slot, prefill), (positions, steps))| VoxPrompt {
+            .zip(&requests)
+            .map(|(&(slot, _), request)| VoxPrompt {
                 slot,
-                positions,
-                latents: &prefill.latents,
-                steps,
-                cfg: prefill.cfg,
-                patches: (prefill.min_patches, prefill.max_patches),
+                positions: &request.prompt.positions,
+                latents: &request.prompt.latents,
+                steps: &request.walk,
+                cfg: request.cfg,
+                patches: (request.min_patches, request.max_patches),
             })
             .collect();
         self.prefill(&prompts)

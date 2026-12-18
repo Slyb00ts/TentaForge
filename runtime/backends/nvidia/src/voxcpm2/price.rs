@@ -7,12 +7,12 @@
 // Example: let price = VoxPrice::of(&metadata, integrated)?;
 // =============================================================================
 
-use super::{ArenaPlane, R, VoxDims, invalid};
+use super::{R, VoxSizes, admitted};
 use crate::emitter::kernels::f16_gemm;
-use crate::emitter::kernels::voxcpm2 as vk;
 use crate::engine::held::held_bytes;
-use tenta_execution_artifact::{ResidentMetadata, VoxPlaneForm, vox_planes};
+use tenta_execution_artifact::{ResidentMetadata, VoxPlaneForm};
 use tenta_tts::voxcpm2::stream_state::decoder_contexts;
+use tenta_voxcpm2::shape::VoxShape;
 
 /// The rows of a prompt pass.
 pub(crate) const PROMPT_CHUNK: usize = 128;
@@ -50,41 +50,38 @@ impl VoxPrice {
     /// The price of the model `metadata` names on a card that shares the host's memory (`integrated`) or not.
     ///
     /// # Errors
-    /// Metadata without the VoxCPM2 block, or a figure past this host.
+    /// Metadata without the VoxCPM2 block or of a shape the engine does not run, or a figure past this host.
     pub(crate) fn of(metadata: &ResidentMetadata, integrated: bool) -> R<Self> {
-        let block = metadata
-            .vox
-            .as_ref()
-            .ok_or_else(|| invalid("metadata without the VoxCPM2 block"))?;
-        let dims = VoxDims::of_block(block, &[])?;
-        let span = ArenaPlane::card_span(&ArenaPlane::of_sources(&metadata.sources)?) as u64;
-        let rope = (dims.rope_positions * vk::HEAD_WIDTH as usize * 4) as u64;
-        let laid_again = vox_planes(metadata)
-            .flat_map(|plane| {
+        let (shape, planes, span) = admitted(metadata)?;
+        let buckets = shape.sr_boundaries.len() as u64 + 1;
+        let rope = (shape.max_length * shape.base_lm.head_dim * 4) as u64;
+        let laid_again = planes
+            .iter()
+            .flat_map(|(name, plane)| {
                 laid_again_buffers(
-                    plane.name,
+                    name,
                     plane.form,
-                    plane.rows,
-                    plane.cols,
-                    dims.sr_buckets as u64,
+                    plane.rows as u64,
+                    plane.cols as u64,
+                    buckets,
                 )
             })
             .chain([rope]);
         let round = tenta_device::plugin::repr::SPEECH_STEP_MAX_ROWS;
-        let reference = dims
+        let reference = shape
             .reference_layout()
             .floats()
             .iter()
             .map(|floats| (floats.max(&1) * 4) as u64)
             .collect::<Vec<_>>();
-        let step = dims
-            .scratch_buffers(PROMPT_CHUNK, round)
+        let step = scratch_buffers(&shape, PROMPT_CHUNK, round)
             .into_iter()
-            .chain(dims.vae_scratch_buffers(round))
-            .chain([dims.time_rows_bytes()])
+            .chain(vae_scratch_buffers(&shape, round))
+            .chain([shape.time_rows_bytes()])
             .map(|bytes| bytes as u64);
         Ok(Self {
-            weights: held_bytes([span], integrated) + held_bytes(laid_again, integrated),
+            weights: held_bytes([span.bytes() as u64], integrated)
+                + held_bytes(laid_again, integrated),
             steps: held_bytes(reference, integrated) + held_bytes(step, integrated),
             graphs: graph_budget_bytes(),
         })
@@ -97,9 +94,10 @@ pub(crate) const fn graph_budget_bytes() -> u64 {
 }
 
 /// **The card buffers a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0`
-/// plane as its codes and its `f32` scales (two uploads), an `f32` plane once more (its weight-norm gain folded away, a
-/// sample-rate condition's table cut to its bucket, the class row as it is); a Q8 step plane, read in the card's span,
-/// and the planes the host alone reads (a weight norm's gains, the rotation's factors) none.
+/// plane (a 64-wide in-projection) as the `f32` rows the shared load dequantises it to, an `f32` plane once more (its
+/// weight-norm gain folded away, a sample-rate condition's table cut to its bucket, the class row as it is); a Q8 step
+/// plane, read in the card's span, and the planes the host alone reads (a weight norm's gains, the rotation's factors)
+/// none.
 fn laid_again_buffers(
     name: &str,
     form: VoxPlaneForm,
@@ -112,7 +110,7 @@ fn laid_again_buffers(
         VoxPlaneForm::F16 => {
             vec![f16_gemm::f16_tile_major_bytes(rows as usize, cols as usize) as u64]
         }
-        VoxPlaneForm::Q8_0 => vec![rows * cols, rows * cols.div_ceil(32) * 4],
+        VoxPlaneForm::Q8_0 => vec![rows * cols * 4],
         VoxPlaneForm::F32 => {
             let bytes = rows * cols * 4;
             if name.ends_with(".weight_g") || name.contains("rope_") {
@@ -126,88 +124,96 @@ fn laid_again_buffers(
     }
 }
 
-impl VoxDims {
-    fn qkv_width(&self) -> usize {
-        [&self.base, &self.residual, &self.dit, &self.encoder]
-            .iter()
-            .map(|stack| (stack.heads + 2 * stack.kv_heads) * vk::HEAD_WIDTH as usize)
-            .max()
-            .unwrap_or(0)
-    }
+/// The widest q, k and v rows of any stack.
+fn qkv_width(shape: &VoxShape) -> usize {
+    [
+        &shape.base_lm,
+        &shape.residual_lm,
+        &shape.dit,
+        &shape.encoder,
+    ]
+    .iter()
+    .map(|stack| stack.q_width() + 2 * stack.kv_width())
+    .max()
+    .unwrap_or(0)
+}
 
-    /// **The buffers of [`super::VoxModel::scratch`]** for passes of `rows` rows and rounds of `seats` seats, in bytes,
-    /// buffer by buffer as it allocates them.
-    pub(crate) fn scratch_buffers(&self, rows: usize, seats: usize) -> Vec<usize> {
-        let rows = rows.max(2 * seats * self.dit_segment()).max(1);
-        let seats = seats.max(1);
-        let width = self.base.width.max(self.residual.width).max(self.dit.width);
-        let ffn = self
-            .base
-            .ffn
-            .max(self.residual.ffn)
-            .max(self.dit.ffn)
-            .max(self.encoder.ffn);
-        let (lm, local, patch, frames) = (
-            self.base.width,
-            self.dit.width,
-            self.patch_values(),
-            self.patch_frames,
-        );
-        [
-            (rows * width, 4),
-            (rows * ffn.max(width).max(2 * lm), 2),
-            (rows * self.qkv_width(), 4),
-            (rows * 2 * ffn, 4),
-            (rows * width, 4),
-            (rows * width, 4),
-            (rows * width, 2),
-            (rows * 2 * lm, 2),
-            (rows * width, 4),
-            (rows, 4),
-            (rows, 4),
-            (seats * lm, 4),
-            (seats * lm, 4),
-            (seats * lm, 2),
-            (seats * lm, 2),
-            (seats * local, 4),
-            (seats * local, 4),
-            (seats * patch, 4),
-            (seats * frames * local, 4),
-            (seats * patch, 4),
-            (seats * patch, 4),
-            (seats * frames * local, 4),
-            (2 * seats * patch, 4),
-            (seats, 4),
-            (seats * 32, 4),
-            (seats * lm, 4),
-        ]
-        .iter()
-        .map(|(count, bytes)| (*count).max(1) * bytes)
-        .collect()
-    }
+/// **The buffers of [`super::VoxModel::scratch`]** for passes of `rows` rows and rounds of `seats` seats, in bytes,
+/// buffer by buffer as it allocates them.
+pub(crate) fn scratch_buffers(shape: &VoxShape, rows: usize, seats: usize) -> Vec<usize> {
+    let rows = rows.max(2 * seats * shape.dit_segment()).max(1);
+    let seats = seats.max(1);
+    let width = shape
+        .base_lm
+        .width
+        .max(shape.residual_lm.width)
+        .max(shape.dit.width);
+    let ffn = shape
+        .base_lm
+        .ffn
+        .max(shape.residual_lm.ffn)
+        .max(shape.dit.ffn)
+        .max(shape.encoder.ffn);
+    let (lm, local, patch, frames) = (
+        shape.base_lm.width,
+        shape.dit.width,
+        shape.patch_values(),
+        shape.patch_frames,
+    );
+    [
+        (rows * width, 4),
+        (rows * ffn.max(width).max(2 * lm), 2),
+        (rows * qkv_width(shape), 4),
+        (rows * 2 * ffn, 4),
+        (rows * width, 4),
+        (rows * width, 4),
+        (rows * width, 2),
+        (rows * 2 * lm, 2),
+        (rows * width, 4),
+        (rows, 4),
+        (rows, 4),
+        (seats * lm, 4),
+        (seats * lm, 4),
+        (seats * lm, 2),
+        (seats * lm, 2),
+        (seats * local, 4),
+        (seats * local, 4),
+        (seats * patch, 4),
+        (seats * frames * local, 4),
+        (seats * patch, 4),
+        (seats * patch, 4),
+        (seats * frames * local, 4),
+        (2 * seats * patch, 4),
+        (seats, 4),
+        (seats * 32, 4),
+        (seats * lm, 4),
+    ]
+    .iter()
+    .map(|(count, bytes)| (*count).max(1) * bytes)
+    .collect()
+}
 
-    /// **The buffers of [`super::VoxModel::vae_scratch`]** for rounds of `seats` seats, in bytes.
-    pub(crate) fn vae_scratch_buffers(&self, seats: usize) -> Vec<usize> {
-        let seats = seats.max(1);
-        let (most, rows) = super::Vae::stage_floats(&self.vae, self.patch_frames);
-        let contexts = decoder_contexts(&self.vae);
-        let record: usize = contexts.iter().map(|context| context.floats()).sum();
-        let tmp = contexts
-            .iter()
-            .map(|context| context.floats())
-            .max()
-            .unwrap_or(1);
-        [
-            seats * record,
-            seats * most,
-            seats * most,
-            seats * most,
-            seats * rows,
-            seats * tmp,
-            seats * self.patch_frames * self.vae.samples_per_frame(),
-        ]
+/// **The buffers of [`super::VoxModel::vae_scratch`]** for rounds of `seats` seats, in bytes.
+pub(crate) fn vae_scratch_buffers(shape: &VoxShape, seats: usize) -> Vec<usize> {
+    let seats = seats.max(1);
+    let (most, rows) = super::Vae::stage_floats(&shape.vae, shape.patch_frames);
+    let contexts = decoder_contexts(&shape.vae);
+    let record: usize = contexts.iter().map(|context| context.floats()).sum();
+    let tmp = contexts
         .iter()
-        .map(|floats| floats.max(&1) * 4)
-        .collect()
-    }
+        .map(|context| context.floats())
+        .max()
+        .unwrap_or(1);
+    [
+        seats * record,
+        seats * most,
+        seats * most,
+        seats * most,
+        seats * rows,
+        seats * tmp,
+        seats * shape.patch_frames * shape.vae.samples_per_frame(),
+    ]
+    .iter()
+    .map(|floats| floats.max(&1) * 4)
+    .collect()
 }
