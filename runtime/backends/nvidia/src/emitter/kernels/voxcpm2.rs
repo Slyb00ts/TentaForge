@@ -2321,21 +2321,28 @@ pub fn vox_depthwise(target: Target) -> Result<PtxKernel, EmitError> {
 
 /// Builds `vox_keep`: each seat's next context, the last `ctx_frames` frames of `[context | x]`, into `tmp`
 /// (`[seat][ctx_frames][channels]`; [`vox_put`] then writes it over the context, since the frames it keeps may be the
-/// context's own). Parameters `x`, `ctx`, `tmp`, `channels`, `frames`, `ctx_frames`, `seats`, `record`. Block
-/// `(256, 1, 1)`, grid `(ceil(seats · ctx_frames · channels / 256))`.
+/// context's own). A frame taken from `x` is Snake by `alpha` first (0: as it lies), so the context of a unit that
+/// [`vox_unit`] ran is the Snake of its input, as [`vox_act`] wrote it. Parameters `x`, `ctx`, `tmp`, `alpha`,
+/// `channels`, `frames`, `ctx_frames`, `seats`, `record`. Block `(256, 1, 1)`, grid
+/// `(ceil(seats · ctx_frames · channels / 256))`.
 ///
 /// # Errors
 /// Only a builder error.
 pub fn vox_keep(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "vox_keep")?;
     k.exact_block([256, 1, 1])?;
-    for name in ["x", "ctx", "tmp"] {
+    for name in ["x", "ctx", "tmp", "alpha"] {
         k.param(name, ArgKind::Ptr)?;
     }
     for name in ["channels", "frames", "ctx_frames", "seats", "record"] {
         k.param(name, ArgKind::U32)?;
     }
-    let (x, ctx, tmp) = (k.ld_param("x")?, k.ld_param("ctx")?, k.ld_param("tmp")?);
+    let (x, ctx, tmp, alpha) = (
+        k.ld_param("x")?,
+        k.ld_param("ctx")?,
+        k.ld_param("tmp")?,
+        k.ld_param("alpha")?,
+    );
     let (channels, frames, ctx_frames, seats, record) = (
         k.ld_param("channels")?,
         k.ld_param("frames")?,
@@ -2359,6 +2366,15 @@ pub fn vox_keep(target: Target) -> Result<PtxKernel, EmitError> {
         c,
         "kept",
     );
+    // a frame of `x`, Snake by `alpha` where one is named
+    let raw = k.reg(RegClass::Pred);
+    k.line(format!("setp.lt.u32 {raw}, {e}, {ctx_frames};"));
+    k.line(format!("@{raw} bra kept_store;"));
+    k.line(format!("setp.eq.u64 {raw}, {alpha}, 0;"));
+    k.line(format!("@{raw} bra kept_store;"));
+    let al = emit_channel(&mut k, alpha, c);
+    emit_snake(&mut k, v, al);
+    k.label("kept_store")?;
     let addr = k.reg(RegClass::B64);
     k.line(format!("mad.wide.u32 {addr}, {gid}, 4, {tmp};"));
     k.line(format!("st.global.f32 [{addr}], {v};"));
@@ -2407,6 +2423,411 @@ pub fn vox_put(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {at}, {seat}, {record}, {i};"));
     k.line(format!("mad.wide.u32 {addr}, {at}, 4, {ctx};"));
     k.line(format!("st.global.f32 [{addr}], {v};"));
+    k.line("ret;");
+    k.finish()
+}
+
+/// The deepest dilation [`vox_unit`] takes (VoxCPM2's decoder units dilate by 1, 3 and 9).
+pub const UNIT_MOST_DILATION: u32 = 9;
+/// The channel counts [`vox_unit`] is built for: the decoder's units below [`TILED_FROM_K`].
+pub const UNIT_CHANNELS: [u32; 4] = [32, 64, 128, 256];
+/// Threads of a [`vox_unit`] block.
+const UNIT_THREADS: u32 = 256;
+/// The outputs a [`vox_unit`] block answers: its tile's frames by its channels.
+const UNIT_OUTPUTS: u32 = 4096;
+
+/// The frames a block of [`vox_unit`] of `channels` channels answers.
+#[must_use]
+pub const fn unit_tile_frames(channels: u32) -> u32 {
+    UNIT_OUTPUTS / channels
+}
+
+/// The fewest blocks of [`vox_unit`] a multiprocessor is given before its tile shrinks: a one-seat round's 60 blocks of
+/// the whole tile left the GB10's 48 multiprocessors half idle and the client 1 % slower than the four launches.
+pub const UNIT_LEAST_BLOCKS_AN_SM: u32 = 4;
+
+/// The channels of [`vox_unit`]'s input a block stages in shared memory at once.
+const UNIT_CHUNK: u32 = 64;
+
+/// The shared floats of a [`vox_unit`] block: the depthwise outputs `[tile frames][channels]`, then the Snake of its
+/// input over the tile and the `6 · dilation` frames of causal context in front of it, [`UNIT_CHUNK`] channels at a time,
+/// `[tile frames + span][chunk]`: at most 47 KB, so two blocks share a multiprocessor at every dilation (the whole
+/// width at once, 51 to 88 KB from dilation 3, held one, and its 256 channels ran 1.7 times slower there).
+const fn unit_shared_floats(channels: u32, frames: u32, span: u32) -> u32 {
+    let chunk = if channels < UNIT_CHUNK {
+        channels
+    } else {
+        UNIT_CHUNK
+    };
+    frames * channels + (frames + span) * chunk
+}
+
+/// The launch of [`vox_unit`] of `channels` channels over `seats` seats of `frames` frames at `dilation` on a card of
+/// `multiprocessors`, and its tile: [`unit_tile_frames`] frames, halved down to 8 while the grid would give a
+/// multiprocessor fewer than [`UNIT_LEAST_BLOCKS_AN_SM`] blocks. The tile moves no bit (a block's outputs are each
+/// their own); [`unit_launch_tiled`] launches any tile.
+#[must_use]
+pub fn unit_launch(
+    channels: u32,
+    frames: u32,
+    dilation: u32,
+    seats: u32,
+    multiprocessors: u32,
+) -> Option<(LaunchConfig, u32)> {
+    let mut tile = unit_tile_frames(channels);
+    while tile > TOKENS_PER_WARP
+        && frames.div_ceil(tile).saturating_mul(seats)
+            < UNIT_LEAST_BLOCKS_AN_SM.saturating_mul(multiprocessors)
+    {
+        tile /= 2;
+    }
+    unit_launch_tiled(channels, frames, dilation, seats, tile).map(|config| (config, tile))
+}
+
+/// The launch of [`vox_unit`] over tiles of `tile` frames: a block a seat's tile, the shared memory the tile and the
+/// dilation's span need. `None` for a channel count it is not built for, a dilation past [`UNIT_MOST_DILATION`], a tile
+/// that is not a power of two from 8 to [`unit_tile_frames`], or nothing to answer.
+#[must_use]
+pub fn unit_launch_tiled(
+    channels: u32,
+    frames: u32,
+    dilation: u32,
+    seats: u32,
+    tile: u32,
+) -> Option<LaunchConfig> {
+    (UNIT_CHANNELS.contains(&channels)
+        && (1..=UNIT_MOST_DILATION).contains(&dilation)
+        && tile.is_power_of_two()
+        && (TOKENS_PER_WARP..=unit_tile_frames(channels)).contains(&tile)
+        && frames > 0
+        && seats > 0)
+        .then(|| LaunchConfig {
+            grid: [frames.div_ceil(tile), seats, 1],
+            block: [UNIT_THREADS, 1, 1],
+            dynamic_shared_bytes: unit_shared_floats(channels, tile, 6 * dilation) * 4,
+        })
+}
+
+/// Builds `vox_unit_<channels>`: one decoder residual unit of every seat in one launch, each output the bits of the
+/// four launches it stands for ([`vox_act`] with no scale, [`vox_depthwise`] with its Snake, [`vox_keep`] and
+/// [`vox_rows`] with the residual):
+///
+/// - `a = snake(x, alpha_in)` over the block's tile and the `6 · dilation` frames in front of it, read from the seat's
+///   context where they lie before the window (the context holds `a` itself), into shared memory;
+/// - `b[t][c] = snake(bias[c] + Σ_tap w[c][tap] a[t + tap · dilation][c], alpha_mid)`, taps ascending, `mul.rn` then
+///   `add.rn`, as [`vox_depthwise`];
+/// - `out[t][n] = x[t][n] + (Σ b[t] · mix[n] + mix_bias[n])` by [`vox_rows`]' own warp, `b` read from shared memory:
+///   8 rows by 8 tokens a warp, lane `l`'s chain of `fma.rn` over the elements `128 s + 4 l .. + 3` from `+0`, the same
+///   reduce-scatter ([`emit_reduce_store`]), the bias added, then the residual. (A thread an output, its 32 chains in
+///   turn, read a 16-byte `b` and weight piece for every four products: shared-memory bound, slower than the four
+///   launches.)
+///
+/// `out` must not be `x`: a block reads frames of `x` in front of its tile that another block writes. The context is
+/// read and left as it was; [`vox_keep`] with `alpha_in` then moves it on. Parameters `x`, `ctx`, `out`, `dw` (`[c][7]`),
+/// `dw_bias`, `alpha_in`, `alpha_mid`, `mix` (`[n][c]`), `mix_bias` (0: none), `frames`, `dilation`, `record`, `tile`
+/// (the frames a block answers, [`unit_launch`]'s). Launch: [`unit_launch`].
+///
+/// # Errors
+/// Only a builder error.
+///
+/// # Panics
+/// A channel count not in [`UNIT_CHANNELS`].
+#[allow(clippy::too_many_lines)]
+pub fn vox_unit(target: Target, channels: u32) -> Result<PtxKernel, EmitError> {
+    assert!(
+        UNIT_CHANNELS.contains(&channels),
+        "a unit of {channels} channels"
+    );
+    let c_all = channels;
+    let most_tile = unit_tile_frames(c_all);
+    let b_row = c_all;
+    let chunk = c_all.min(UNIT_CHUNK);
+    let ch_bits = chunk.trailing_zeros();
+    let mut k = KernelBuilder::new(target, &format!("vox_unit_{c_all}"))?;
+    k.exact_block([UNIT_THREADS, 1, 1])?;
+    // two blocks a multiprocessor where the dilation's shared memory lets them: at most 128 registers a thread
+    k.min_ctas(2);
+    k.shared(
+        0,
+        unit_shared_floats(c_all, most_tile, 6 * UNIT_MOST_DILATION) * 4,
+    );
+    for name in [
+        "x",
+        "ctx",
+        "out",
+        "dw",
+        "dw_bias",
+        "alpha_in",
+        "alpha_mid",
+        "mix",
+        "mix_bias",
+    ] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["frames", "dilation", "record", "tile"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let tile = k.ld_param("tile")?;
+    let (x, ctx, out, dw, dw_bias) = (
+        k.ld_param("x")?,
+        k.ld_param("ctx")?,
+        k.ld_param("out")?,
+        k.ld_param("dw")?,
+        k.ld_param("dw_bias")?,
+    );
+    let (alpha_in, alpha_mid, mix, mix_bias) = (
+        k.ld_param("alpha_in")?,
+        k.ld_param("alpha_mid")?,
+        k.ld_param("mix")?,
+        k.ld_param("mix_bias")?,
+    );
+    let (frames, dilation, record) = (
+        k.ld_param("frames")?,
+        k.ld_param("dilation")?,
+        k.ld_param("record")?,
+    );
+    let b32 = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let (tid, seat, t0, span, valid, rows, total, idx) = (
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+    );
+    let (r, c, e, at, sa, sb, tmp) = (
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+    );
+    let p = k.reg(RegClass::Pred);
+    let (addr, v) = (k.reg(RegClass::B64), k.reg(RegClass::F32));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("mov.u32 {t0}, %ctaid.x;"));
+    k.line(format!("mul.lo.u32 {t0}, {t0}, {tile};"));
+    k.line(format!("mov.u32 {seat}, %ctaid.y;"));
+    k.line(format!("mul.lo.u32 {span}, {dilation}, 6;"));
+    // the tile's frames that lie inside the window, and the rows of `a` they read
+    k.line(format!("sub.u32 {valid}, {frames}, {t0};"));
+    k.line(format!("min.u32 {valid}, {valid}, {tile};"));
+    k.line(format!("add.u32 {rows}, {valid}, {span};"));
+    k.line(format!("mov.u32 {sb}, smem;"));
+    k.line(format!("mad.lo.u32 {sa}, {tile}, {}, {sb};", b_row * 4));
+
+    // the chunks of channels in turn: `a` of the chunk's channels, row `r` the seat's extended frame `t0 + r` of
+    // `[context | x]` (the context's as it lies, `x`'s by Snake), then `b` of those channels
+    let (c0, cc) = (b32(&mut k), b32(&mut k));
+    k.line(format!("mov.u32 {c0}, 0;"));
+    k.label("chunk_next")?;
+    k.line(format!("shl.b32 {total}, {rows}, {ch_bits};"));
+    k.line(format!("mov.u32 {idx}, {tid};"));
+    k.label("snake_next")?;
+    k.line(format!("setp.ge.u32 {p}, {idx}, {total};"));
+    k.line(format!("@{p} bra snake_done;"));
+    k.line(format!("shr.u32 {r}, {idx}, {ch_bits};"));
+    k.line(format!("and.b32 {c}, {idx}, {};", chunk - 1));
+    k.line(format!("add.u32 {c}, {c}, {c0};"));
+    k.line(format!("add.u32 {e}, {t0}, {r};"));
+    k.line(format!("setp.lt.u32 {p}, {e}, {span};"));
+    k.line(format!("@!{p} bra snake_x;"));
+    k.line(format!("mad.lo.u32 {at}, {e}, {c_all}, {c};"));
+    k.line(format!("mad.lo.u32 {at}, {seat}, {record}, {at};"));
+    k.line(format!("mad.wide.u32 {addr}, {at}, 4, {ctx};"));
+    k.line(format!("ld.global.f32 {v}, [{addr}];"));
+    k.line("bra snake_put;");
+    k.label("snake_x")?;
+    k.line(format!("sub.u32 {at}, {e}, {span};"));
+    k.line(format!("mad.lo.u32 {at}, {seat}, {frames}, {at};"));
+    k.line(format!("mad.lo.u32 {at}, {at}, {c_all}, {c};"));
+    k.line(format!("mad.wide.u32 {addr}, {at}, 4, {x};"));
+    k.line(format!("ld.global.f32 {v}, [{addr}];"));
+    let al = emit_channel(&mut k, alpha_in, c);
+    emit_snake(&mut k, v, al);
+    k.label("snake_put")?;
+    k.line(format!("mad.lo.u32 {at}, {idx}, 4, {sa};"));
+    k.line(format!("st.shared.f32 [{at}], {v};"));
+    k.line(format!("add.u32 {idx}, {idx}, {UNIT_THREADS};"));
+    k.line("bra snake_next;");
+    k.label("snake_done")?;
+    k.line("bar.sync 0;");
+
+    // `b`: the depthwise convolution of the tile's frames, then its Snake
+    let (sum, w, prod) = (
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+    );
+    k.line(format!("shl.b32 {total}, {valid}, {ch_bits};"));
+    k.line(format!("mov.u32 {idx}, {tid};"));
+    k.label("conv_next")?;
+    k.line(format!("setp.ge.u32 {p}, {idx}, {total};"));
+    k.line(format!("@{p} bra conv_done;"));
+    k.line(format!("shr.u32 {r}, {idx}, {ch_bits};"));
+    k.line(format!("and.b32 {cc}, {idx}, {};", chunk - 1));
+    k.line(format!("add.u32 {c}, {cc}, {c0};"));
+    k.line(format!("mov.f32 {sum}, 0f00000000;"));
+    for tap in 0..7u32 {
+        k.line(format!("mad.lo.u32 {e}, {dilation}, {tap}, {r};"));
+        k.line(format!("mad.lo.u32 {at}, {e}, {chunk}, {cc};"));
+        k.line(format!("mad.lo.u32 {at}, {at}, 4, {sa};"));
+        k.line(format!("ld.shared.f32 {v}, [{at}];"));
+        k.line(format!("mad.lo.u32 {tmp}, {c}, 7, {tap};"));
+        k.line(format!("mad.wide.u32 {addr}, {tmp}, 4, {dw};"));
+        k.line(format!("ld.global.nc.f32 {w}, [{addr}];"));
+        k.line(format!("mul.rn.f32 {prod}, {w}, {v};"));
+        k.line(format!("add.rn.f32 {sum}, {sum}, {prod};"));
+    }
+    let bias = emit_channel(&mut k, dw_bias, c);
+    k.line(format!("add.rn.f32 {sum}, {sum}, {bias};"));
+    let al = emit_channel(&mut k, alpha_mid, c);
+    emit_snake(&mut k, sum, al);
+    k.line(format!("mad.lo.u32 {at}, {r}, {b_row}, {c};"));
+    k.line(format!("mad.lo.u32 {at}, {at}, 4, {sb};"));
+    k.line(format!("st.shared.f32 [{at}], {sum};"));
+    k.line(format!("add.u32 {idx}, {idx}, {UNIT_THREADS};"));
+    k.line("bra conv_next;");
+    k.label("conv_done")?;
+    // the chunk's `a` is read whole before the next chunk's overwrites it, and `b` whole before the mix
+    k.line("bar.sync 0;");
+    k.line(format!("add.u32 {c0}, {c0}, {chunk};"));
+    k.line(format!("setp.lt.u32 {p}, {c0}, {c_all};"));
+    k.line(format!("@{p} bra chunk_next;"));
+
+    // the mix by [`vox_rows`]' warp: warp `w` answers the 8-row by 8-token tiles `w + 8 i` of the block's outputs (the
+    // row groups fastest), its lanes over the elements (lane `l` the elements `128 s + 4 l .. + 3`, `fma.rn` ascending
+    // from `+0`), `b` read from shared memory, and the same reduce-scatter folds the lanes and adds the bias, then the
+    // residual `x`
+    const R: usize = ROWS_PER_WARP as usize;
+    const T: usize = TOKENS_PER_WARP as usize;
+    let row_groups = c_all / ROWS_PER_WARP;
+    let warps = UNIT_THREADS / 32;
+    let (lane, warp, j, row0, tok0, local0, first, end, width, last, off) = (
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+    );
+    let (skip, idle) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
+    // the seat's tile in `out` and `x`: tokens `first ..` (`end` its bound), rows `width` floats apart
+    k.line(format!("mad.lo.u32 {first}, {seat}, {frames}, {t0};"));
+    k.line(format!("add.u32 {end}, {first}, {valid};"));
+    k.line(format!("mov.u32 {width}, {c_all};"));
+    k.line(format!("sub.u32 {last}, {valid}, 1;"));
+    k.line(format!("shl.b32 {off}, {lane}, 4;"));
+    let xrow = regs(&mut k, RegClass::B32, T);
+    let wrow = regs(&mut k, RegClass::B64, R);
+    let acc = regs(&mut k, RegClass::F32, R * T);
+    let xs = regs(&mut k, RegClass::F32, 4);
+    let ws = regs(&mut k, RegClass::F32, 4 * R);
+    let lane_e = b32(&mut k);
+    k.line(format!("shl.b32 {lane_e}, {lane}, 2;"));
+    // the block's 8-row by 8-token tiles
+    let tiles = b32(&mut k);
+    k.line(format!(
+        "shr.u32 {tiles}, {tile}, {};",
+        TOKENS_PER_WARP.trailing_zeros()
+    ));
+    k.line(format!("mul.lo.u32 {tiles}, {tiles}, {row_groups};"));
+    k.line(format!("mov.u32 {j}, {warp};"));
+    k.label("mix_tile")?;
+    k.line(format!("setp.ge.u32 {skip}, {j}, {tiles};"));
+    k.line(format!("@{skip} bra mix_end;"));
+    k.line(format!("and.b32 {row0}, {j}, {};", row_groups - 1));
+    k.line(format!("mul.lo.u32 {row0}, {row0}, {R};"));
+    k.line(format!(
+        "shr.u32 {local0}, {j}, {};",
+        row_groups.trailing_zeros()
+    ));
+    k.line(format!("mul.lo.u32 {local0}, {local0}, {T};"));
+    // a tile past the window's frames answers nothing (the whole warp skips it)
+    k.line(format!("setp.ge.u32 {skip}, {local0}, {valid};"));
+    k.line(format!("@{skip} bra mix_after;"));
+    k.line(format!("add.u32 {tok0}, {first}, {local0};"));
+    // token rows of `b`, clamped to the window's last (their sums are never stored)
+    for (t, row) in xrow.iter().enumerate() {
+        k.line(format!("add.u32 {tmp}, {local0}, {t};"));
+        k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
+        k.line(format!("mad.lo.u32 {row}, {tmp}, {}, {sb};", b_row * 4));
+        k.line(format!("add.u32 {row}, {row}, {off};"));
+    }
+    for (r, row) in wrow.iter().enumerate() {
+        k.line(format!("add.u32 {tmp}, {row0}, {r};"));
+        k.line(format!("mul.wide.u32 {row}, {tmp}, {};", c_all * 4));
+        k.line(format!("add.u64 {row}, {row}, {mix};"));
+        k.line(format!("cvt.u64.u32 {addr}, {off};"));
+        k.line(format!("add.u64 {row}, {row}, {addr};"));
+    }
+    for a in &acc {
+        k.line(format!("mov.b32 {a}, 0f00000000;"));
+    }
+    for s in 0..c_all.div_ceil(128) {
+        // a lane past the width adds nothing, as in [`vox_rows`]
+        k.line(format!(
+            "setp.ge.u32 {idle}, {lane_e}, {};",
+            c_all - 128 * s
+        ));
+        k.line(format!("@{idle} bra mix_step_{s};"));
+        // the step's weight pieces once, then a token's piece at a time (each accumulator's chain is the same order: a
+        // lane's elements ascending; only the order between accumulators moves, so 4 registers hold the tokens' pieces)
+        for (r, row) in wrow.iter().enumerate() {
+            k.line(format!(
+                "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{row}+{}];",
+                ws[4 * r],
+                ws[4 * r + 1],
+                ws[4 * r + 2],
+                ws[4 * r + 3],
+                512 * s
+            ));
+        }
+        for (t, row) in xrow.iter().enumerate() {
+            k.line(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{row}+{}];",
+                xs[0],
+                xs[1],
+                xs[2],
+                xs[3],
+                512 * s
+            ));
+            for r in 0..R {
+                let a = acc[r * T + t];
+                for q in 0..4 {
+                    k.line(format!(
+                        "fma.rn.f32 {a}, {}, {}, {a};",
+                        xs[q],
+                        ws[4 * r + q]
+                    ));
+                }
+            }
+        }
+        k.label(&format!("mix_step_{s}"))?;
+    }
+    emit_reduce_store(
+        &mut k,
+        &acc,
+        T,
+        (lane, row0, tok0),
+        (width, end, width),
+        (mix_bias, x, out),
+    )?;
+    k.label("mix_after")?;
+    k.line(format!("add.u32 {j}, {j}, {warps};"));
+    k.line("bra mix_tile;");
+    k.label("mix_end")?;
     k.line("ret;");
     k.finish()
 }
@@ -2578,6 +2999,9 @@ mod tests {
             vox_put(target).unwrap();
             vox_up_rows(target).unwrap();
             vox_last(target).unwrap();
+            for channels in UNIT_CHANNELS {
+                vox_unit(target, channels).unwrap();
+            }
         }
     }
 
@@ -2622,6 +3046,7 @@ mod tests {
             vox_last(target).unwrap(),
             vox_rows(target).unwrap(),
             vox_rows_tiled(target).unwrap(),
+            vox_unit(target, 256).unwrap(),
         ];
         for kernel in all {
             println!("=== {}\n{}", kernel.descriptor.name, kernel.image.text());

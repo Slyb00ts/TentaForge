@@ -562,6 +562,8 @@ struct Kernels {
     put: Function,
     up_rows: Function,
     last: Function,
+    /// The decoder's fused residual units ([`vk::vox_unit`]), one a channel count of [`vk::UNIT_CHANNELS`].
+    units: Vec<(usize, Function)>,
     _modules: Vec<Arc<LoadedModule>>,
 }
 
@@ -633,8 +635,25 @@ impl Kernels {
             put: load_kernel(card, e(vk::vox_put(target))?, &mut keep)?,
             up_rows: load_kernel(card, e(vk::vox_up_rows(target))?, &mut keep)?,
             last: load_kernel(card, e(vk::vox_last(target))?, &mut keep)?,
+            units: vk::UNIT_CHANNELS
+                .iter()
+                .map(|&channels| {
+                    Ok((
+                        channels as usize,
+                        load_kernel(card, e(vk::vox_unit(target, channels))?, &mut keep)?,
+                    ))
+                })
+                .collect::<R<Vec<_>>>()?,
             _modules: keep,
         })
+    }
+
+    /// The fused residual unit of `channels` channels, where one is built.
+    fn unit(&self, channels: usize) -> Option<&Function> {
+        self.units
+            .iter()
+            .find(|(c, _)| *c == channels)
+            .map(|(_, function)| function)
     }
 }
 
@@ -3313,13 +3332,14 @@ impl VoxModel {
         })
     }
 
-    /// The next context of every seat (the last `ctx_frames` frames of `[context | x]`) written over the old one.
+    /// The next context of every seat (the last `ctx_frames` frames of `[context | x]`, a frame of `x` Snake by `alpha`
+    /// where it is not 0) written over the old one.
     #[allow(clippy::too_many_arguments)]
     fn keep_context(
         &self,
         stream: &Stream,
         vae: &VaeScratch,
-        x: u64,
+        (x, alpha): (u64, u64),
         context: usize,
         channels: usize,
         frames: usize,
@@ -3336,6 +3356,7 @@ impl VoxModel {
                 Arg::U64(x),
                 Arg::U64(ctx),
                 Arg::Ptr(&vae.tmp),
+                Arg::U64(alpha),
                 Arg::U32(word(channels)?),
                 Arg::U32(word(frames)?),
                 Arg::U32(word(ctx_frames)?),
@@ -3380,11 +3401,68 @@ impl VoxModel {
         self.keep_context(
             stream,
             vae,
-            x,
+            (x, 0),
             context,
             channels,
             frames,
             (KERNEL - 1) * dilation,
+            seats,
+        )
+    }
+
+    /// **A decoder residual unit of every seat in one launch** ([`vk::vox_unit`], the bits of Snake, the depthwise
+    /// convolution, the context's keep and the mix with its residual): `x` into `out` (never `x`), then the unit's
+    /// context moved on to the Snake of the frames it keeps.
+    #[allow(clippy::too_many_arguments)]
+    fn fused_unit(
+        &self,
+        stream: &Stream,
+        vae: &VaeScratch,
+        function: &Function,
+        unit: &VaeUnit,
+        (x, out): (u64, u64),
+        (channels, frames, seats): (usize, usize, usize),
+    ) -> R<()> {
+        let Product::Rows { values, .. } = &unit.mix else {
+            return Err(invalid("a unit's mix that is not a row product"));
+        };
+        let ctx = vae.records.address() + (unit.context * 4) as u64;
+        let (config, tile) = vk::unit_launch(
+            word(channels)?,
+            word(frames)?,
+            word(unit.dilation)?,
+            word(seats)?,
+            self.kernels.multiprocessors,
+        )
+        .ok_or_else(|| invalid("a unit the fused kernel does not take"))?;
+        launch(
+            function,
+            Some(config),
+            &[
+                Arg::U64(x),
+                Arg::U64(ctx),
+                Arg::U64(out),
+                Arg::Ptr(&unit.conv),
+                Arg::Ptr(&unit.conv_bias),
+                Arg::Ptr(&unit.alpha_in),
+                Arg::Ptr(&unit.alpha_mid),
+                Arg::Ptr(values),
+                Arg::U64(unit.mix.bias()),
+                Arg::U32(word(frames)?),
+                Arg::U32(word(unit.dilation)?),
+                Arg::U32(word(self.vae.record)?),
+                Arg::U32(tile),
+            ],
+            stream,
+        )?;
+        self.keep_context(
+            stream,
+            vae,
+            (x, unit.alpha_in.address()),
+            unit.context,
+            channels,
+            frames,
+            (KERNEL - 1) * unit.dilation,
             seats,
         )
     }
@@ -3653,6 +3731,7 @@ impl VoxModel {
                 Arg::U64(x),
                 Arg::U64(ctx),
                 Arg::U64(tmp),
+                Arg::U64(0),
                 Arg::U32(word(channels)?),
                 Arg::U32(word(frames)?),
                 Arg::U32(word(span)?),
@@ -3748,11 +3827,13 @@ impl VoxModel {
             x,
             shape.decoder_dim,
         )?;
+        // where the stage's activations lie: `x`, or `b` after an odd count of fused units
+        let mut now = x;
         for block in &d.blocks {
             let (inputs, outputs) = (block.inputs, block.outputs);
             self.snake(
                 stream,
-                x,
+                now,
                 a,
                 (block.scale.address(), block.shift.address()),
                 &block.alpha,
@@ -3773,7 +3854,7 @@ impl VoxModel {
                 ],
                 stream,
             )?;
-            self.keep_context(stream, vae, a, block.context, inputs, frames, 1, seats)?;
+            self.keep_context(stream, vae, (a, 0), block.context, inputs, frames, 1, seats)?;
             self.product(
                 stream,
                 &block.up,
@@ -3785,8 +3866,22 @@ impl VoxModel {
                 block.stride * outputs,
             )?;
             frames *= block.stride;
+            now = x;
             let n = seats * frames * outputs;
             for unit in &block.units {
+                if let Some(fused) = self.kernels.unit(outputs) {
+                    let next = if now == x { b } else { x };
+                    self.fused_unit(
+                        stream,
+                        vae,
+                        fused,
+                        unit,
+                        (now, next),
+                        (outputs, frames, seats),
+                    )?;
+                    now = next;
+                    continue;
+                }
                 self.snake(stream, x, a, (0, 0), &unit.alpha_in, outputs, n)?;
                 self.depthwise(
                     stream,
@@ -3814,7 +3909,7 @@ impl VoxModel {
             .map_or(shape.decoder_dim, |block| block.outputs);
         self.snake(
             stream,
-            x,
+            now,
             a,
             (0, 0),
             &d.last_alpha,
@@ -3840,7 +3935,7 @@ impl VoxModel {
         self.keep_context(
             stream,
             vae,
-            a,
+            (a, 0),
             d.last_context,
             channels,
             frames,

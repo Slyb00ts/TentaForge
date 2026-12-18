@@ -1004,6 +1004,226 @@ fn the_row_product_answers_its_definition() {
     }
 }
 
+/// **The fused residual unit answers the four launches' bits** ([`vk::vox_unit`] against [`vk::vox_act`],
+/// [`vk::vox_depthwise`], [`vk::vox_keep`] with [`vk::vox_put`], and [`vk::vox_rows`] with its residual): every built
+/// width at every dilation and every tile [`vk::unit_launch`] may pick, windows shorter than the context, past a tile's
+/// edge and as long as one patch's stage, two windows in a row so the second reads the context the first left; the
+/// output and the context bit for bit.
+#[test]
+#[ignore = "needs an NVIDIA card"]
+fn the_fused_unit_answers_the_four_launches() {
+    let (card, target) = open_card();
+    let kernels = Kernels::load(&card, target).expect("kernels");
+    let stream = card
+        .create_stream(StreamKind::blocking())
+        .expect("a stream");
+    let mut cases = 0;
+    for channels in vk::UNIT_CHANNELS {
+        let c = channels as usize;
+        let tile = vk::unit_tile_frames(channels) as usize;
+        // one patch's frames at this width: 4 frames through the strides before it
+        let stage = 4 * 8 * 6 * 5 * (256 / c);
+        for dilation in [1usize, 3, 9] {
+            let span = 6 * dilation;
+            let tiles: Vec<u32> = (3..8)
+                .map(|s| 1u32 << s)
+                .filter(|&t| t <= tile as u32)
+                .collect();
+            let shapes = [(1usize, 3usize), (span - 1, 2), (tile + 3, 3), (stage, 3)];
+            for ((frames, seats), block_tile) in shapes
+                .into_iter()
+                .flat_map(|shape| tiles.iter().map(move |&t| (shape, t)))
+            {
+                let record = span * c + 5;
+                let fill =
+                    |salt: u64, n: usize| -> Vec<f32> { (0..n).map(|i| noise(i, salt)).collect() };
+                let alpha_in: Vec<f32> = (0..c).map(|i| 0.5 + noise(i, 11).abs()).collect();
+                let alpha_mid: Vec<f32> = (0..c).map(|i| 0.5 + noise(i, 12).abs()).collect();
+                let (dw, dw_bias) = (fill(13, 7 * c), fill(14, c));
+                let (mix, mix_bias): (Vec<f32>, Vec<f32>) = (
+                    fill(15, c * c).iter().map(|v| v * 0.1).collect(),
+                    fill(16, c),
+                );
+                let up = |v: &[f32]| upload(&card, &floats_bytes(v)).expect("upload");
+                let (alpha_in, alpha_mid, dw, dw_bias, mix, mix_bias) = (
+                    up(&alpha_in),
+                    up(&alpha_mid),
+                    up(&dw),
+                    up(&dw_bias),
+                    up(&mix),
+                    up(&mix_bias),
+                );
+                let n = seats * frames * c;
+                let context = fill(17, seats * record);
+                // the four launches: `x` in place, its own context
+                let (x, a, b) = (
+                    card.alloc(n * 4).expect("x"),
+                    card.alloc(n * 4).expect("a"),
+                    card.alloc(n * 4).expect("b"),
+                );
+                let ctx = up(&context);
+                let tmp = card.alloc(seats * span * c * 4).expect("tmp");
+                // the fused unit: `x` into `y`, `y` into `x` the next window, its own context
+                let (fx, fy) = (card.alloc(n * 4).expect("x"), card.alloc(n * 4).expect("y"));
+                let fctx = up(&context);
+                let unit = kernels.unit(c).expect("a unit of this width");
+                let keep = |x: u64, ctx: &DeviceBuffer, alpha: u64| {
+                    launch(
+                        &kernels.keep,
+                        vk::flat_launch((seats * span * c) as u32),
+                        &[
+                            Arg::U64(x),
+                            Arg::Ptr(ctx),
+                            Arg::Ptr(&tmp),
+                            Arg::U64(alpha),
+                            Arg::U32(c as u32),
+                            Arg::U32(frames as u32),
+                            Arg::U32(span as u32),
+                            Arg::U32(seats as u32),
+                            Arg::U32(record as u32),
+                        ],
+                        &stream,
+                    )
+                    .expect("keep");
+                    launch(
+                        &kernels.put,
+                        vk::flat_launch((seats * span * c) as u32),
+                        &[
+                            Arg::Ptr(&tmp),
+                            Arg::Ptr(ctx),
+                            Arg::U32((span * c) as u32),
+                            Arg::U32(seats as u32),
+                            Arg::U32(record as u32),
+                        ],
+                        &stream,
+                    )
+                    .expect("put");
+                };
+                let mut fused_in = fx.address();
+                for window in 0..2u64 {
+                    let input = fill(18 + window, n);
+                    write_at(&x, 0, &input);
+                    write_at(if fused_in == fx.address() { &fx } else { &fy }, 0, &input);
+                    launch(
+                        &kernels.act,
+                        vk::flat_launch(n as u32),
+                        &[
+                            Arg::Ptr(&x),
+                            Arg::Ptr(&a),
+                            Arg::U64(0),
+                            Arg::U64(0),
+                            Arg::Ptr(&alpha_in),
+                            Arg::U32(c as u32),
+                            Arg::U32(n as u32),
+                        ],
+                        &stream,
+                    )
+                    .expect("act");
+                    launch(
+                        &kernels.depthwise,
+                        vk::flat_launch(n as u32),
+                        &[
+                            Arg::Ptr(&a),
+                            Arg::Ptr(&ctx),
+                            Arg::Ptr(&b),
+                            Arg::Ptr(&dw),
+                            Arg::Ptr(&dw_bias),
+                            Arg::Ptr(&alpha_mid),
+                            Arg::U32(c as u32),
+                            Arg::U32(frames as u32),
+                            Arg::U32(span as u32),
+                            Arg::U32(dilation as u32),
+                            Arg::U32(seats as u32),
+                            Arg::U32(record as u32),
+                        ],
+                        &stream,
+                    )
+                    .expect("depthwise");
+                    keep(a.address(), &ctx, 0);
+                    let m = (seats * frames) as u32;
+                    launch(
+                        &kernels.rows,
+                        vk::rows_launch(channels, channels, m),
+                        &[
+                            Arg::Ptr(&b),
+                            Arg::Ptr(&mix),
+                            Arg::Ptr(&mix_bias),
+                            Arg::Ptr(&x),
+                            Arg::Ptr(&x),
+                            Arg::U32(channels),
+                            Arg::U32(channels),
+                            Arg::U32(m),
+                            Arg::U32(channels),
+                            Arg::U32(channels),
+                            Arg::U32(u32::from(vk::rows_first(channels, channels, m))),
+                        ],
+                        &stream,
+                    )
+                    .expect("rows");
+                    let fused_out = if fused_in == fx.address() {
+                        fy.address()
+                    } else {
+                        fx.address()
+                    };
+                    launch(
+                        unit,
+                        vk::unit_launch_tiled(
+                            channels,
+                            frames as u32,
+                            dilation as u32,
+                            seats as u32,
+                            block_tile,
+                        ),
+                        &[
+                            Arg::U64(fused_in),
+                            Arg::Ptr(&fctx),
+                            Arg::U64(fused_out),
+                            Arg::Ptr(&dw),
+                            Arg::Ptr(&dw_bias),
+                            Arg::Ptr(&alpha_in),
+                            Arg::Ptr(&alpha_mid),
+                            Arg::Ptr(&mix),
+                            Arg::Ptr(&mix_bias),
+                            Arg::U32(frames as u32),
+                            Arg::U32(dilation as u32),
+                            Arg::U32(record as u32),
+                            Arg::U32(block_tile),
+                        ],
+                        &stream,
+                    )
+                    .expect("unit");
+                    keep(fused_in, &fctx, alpha_in.address());
+                    stream.synchronize().expect("sync");
+                    let want = read_at(&x, 0, n);
+                    let got = read_at(if fused_out == fx.address() { &fx } else { &fy }, 0, n);
+                    let bad = want
+                        .iter()
+                        .zip(&got)
+                        .filter(|(w, g)| w.to_bits() != g.to_bits())
+                        .count();
+                    assert_eq!(
+                        bad, 0,
+                        "{c} channels, dilation {dilation}, {frames} frames, {seats} seats, tile {block_tile}, window {window}: output"
+                    );
+                    let (want, got) = (
+                        read_at(&ctx, 0, seats * record),
+                        read_at(&fctx, 0, seats * record),
+                    );
+                    assert!(
+                        want.iter()
+                            .zip(&got)
+                            .all(|(w, g)| w.to_bits() == g.to_bits()),
+                        "{c} channels, dilation {dilation}, {frames} frames, {seats} seats, tile {block_tile}, window {window}: context"
+                    );
+                    fused_in = fused_out;
+                    cases += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{cases} windows: the fused unit is the four launches bit for bit");
+}
+
 /// **The shared step product's four tiles answer the same bits** (`q8_step_gemm_f16_tiny`, `q8_step_gemm_f16_small`,
 /// `q8_step_gemm_f16`, `q8_step_gemm_f16_wide`) on VoxCPM2's shapes, so a row's answer is its own whatever rows its launch holds and
 /// whichever tile its row count picks.
