@@ -31,7 +31,7 @@ struct Bounds {
 #[ignore = "reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn oracle_follows_upstream_on_the_station_sentence() {
     follows_upstream(
-        "voxcpm2/voxcpm2-q8_0.gguf",
+        Path::new(tenta_test_models::cached("voxcpm2/voxcpm2-q8_0.gguf")),
         &Bounds {
             prompt: 2e-2,
             decoded: 1e-4,
@@ -52,7 +52,7 @@ fn oracle_follows_upstream_on_the_station_sentence() {
 #[ignore = "reads the voxcpm2 Q4_K release and upstream's dump from the test models' directory"]
 fn oracle_follows_upstream_on_the_station_sentence_over_the_q4k_release() {
     follows_upstream(
-        "voxcpm2/voxcpm2-q4_k.gguf",
+        Path::new(tenta_test_models::cached("voxcpm2/voxcpm2-q4_k.gguf")),
         &Bounds {
             prompt: 1.5e-1,
             decoded: 1e-4,
@@ -65,8 +65,33 @@ fn oracle_follows_upstream_on_the_station_sentence_over_the_q4k_release() {
     );
 }
 
-fn follows_upstream(release: &str, bounds: &Bounds) {
-    let oracle = Oracle::load(Path::new(tenta_test_models::cached(release))).expect("the release");
+/// **The oracle over the MLX int4 release follows upstream's `f32` run within the release's rounding**
+/// (ADR-0071 amendment of 2026-12-18): its weights are the release's affine codes dequantised by MLX's definition, so
+/// every figure is the release's own loss (our served road's error against this oracle is measured apart). Measured on
+/// 2026-12-18 at prompt 1.24e-1 and 7.95e-2, upstream's patches decoded 5.3e-6 and encoded 1.57e-1, patch 0's passes
+/// at most 2.30e-1, mu 9.8e-2, its patch 2.30e-1 and 27 patches against upstream's 31, the order of the `Q4_K` release's;
+/// the bounds are about 1.5 times those figures and six patches
+/// (`evidence/TF-P02-082/apple-voxcpm2-mlx-int4-20261218.md`).
+#[test]
+#[ignore = "reads the voxcpm2 MLX int4 release and upstream's dump from the test models' directory"]
+fn oracle_follows_upstream_on_the_station_sentence_over_the_mlx_int4_release() {
+    follows_upstream(
+        Path::new(tenta_test_models::path("voxcpm2/mlx-int4")),
+        &Bounds {
+            prompt: 2e-1,
+            decoded: 1e-4,
+            encoded: 2.5e-1,
+            passes: 3.5e-1,
+            mu: 1.5e-1,
+            patch: 3.5e-1,
+            patches: 6,
+        },
+    );
+}
+
+fn follows_upstream(path: &Path, bounds: &Bounds) {
+    let release = path.display();
+    let oracle = Oracle::load(path).expect("the release");
     let case = ReferenceCase::read(Path::new(tenta_test_models::path(
         "voxcpm2/reference/cpu-float32/text.pl03-station.s1234.json",
     )))
