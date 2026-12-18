@@ -683,13 +683,14 @@ fn packed_bits(pair: bool) {
     executor::reset();
 }
 
-/// Positions each seat's prompt of [`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`] takes: two joined passes and a
-/// tail of 552 (its rows past 2,051 select their blocks), two joined passes whole, a joined pass and a tail of 76, two
-/// joined passes and a tail of 52, a joined pass of three words and a tail of 32, and less than one 256-row word.
+/// Positions each seat's prompt of [`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`] takes: a joined pass and a
+/// tail of 552 (its rows past 2,051 select their blocks), a joined pass whole, four words and a tail of 76 joined, a
+/// joined pass and a tail of 52, three words and a tail of 32 joined, and less than one 256-row word (2,048-row passes
+/// since 2026-12-19, each read cut in chunks of 512 rows, and the passes of 1,100 and 800 rows in a short last chunk).
 const PASS_PROMPTS: [usize; 6] = [2_600, 2_048, 1_100, 2_100, 800, 200];
 
-/// **A Qwen4 row's bits do not depend on the prompt pass**: a lone prompt's group 48 run joins its 256-row words four a
-/// pass (`ScheduleEngine::joined_prompt_words`, 1,024 rows), and every row answers what its words' own `prefill_rows`
+/// **A Qwen4 row's bits do not depend on the prompt pass**: a lone prompt's group 48 run joins its 256-row words eight
+/// a pass (`ScheduleEngine::joined_prompt_words`, 2,048 rows), and every row answers what its words' own `prefill_rows`
 /// calls answer. Six seats' prompts of 200 to 2,600 tokens are each prefilled one 256-token chunk a call and stepped
 /// [`STEPS`] greedy tokens, every row kept; then each seat is cut back, its prompt prefilled in one `prefill_chunk_run`
 /// word of the same chunks, and the same steps run. Every prompt row and every decode row after it is the chunk-a-call
@@ -698,7 +699,7 @@ const PASS_PROMPTS: [usize; 6] = [2_600, 2_048, 1_100, 2_100, 800, 200];
 /// The runs' times are printed beside the calls'.
 ///
 /// **Mutation caught:** the sparse attention hiding a key by `-inf` rather than the finite start of a row's maximum
-/// (the 2,100-token prompt's last row is NaN one chunk a call, and a 1,024-row pass's rows differ from it).
+/// (the 2,100-token prompt's last row is NaN one chunk a call, and a joined pass's rows differ from it).
 #[test]
 #[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
 fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
@@ -706,7 +707,7 @@ fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass() {
 }
 
 /// **[`qwen4_rows_bits_do_not_depend_on_the_prompt_pass`] on an in-process tensor pair**: every rank joins the same
-/// words into one 1,024-row pass and the ranks meet at its exchanges; every row is the pair's one-chunk-a-call run's.
+/// words into one 2,048-row pass and the ranks meet at its exchanges; every row is the pair's one-chunk-a-call run's.
 #[test]
 #[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; both cards under their locks"]
 fn qwen4_rows_bits_do_not_depend_on_the_prompt_pass_on_a_pair() {

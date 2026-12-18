@@ -356,7 +356,7 @@ pub(crate) const ACCESS_TABLES: &[(&str, Roles)] = &[
         "stream_norm_gfx1201_v1.s",
         Roles {
             reads: 0x000c57f083fc,
-            writes: 0x0000000f8f8f,
+            writes: 0x00c0000f8f8f,
             scalar_reads: 0x000000000000,
             atomics: 0x000000000000,
             indexed: 0x000c413c8cf0,
@@ -366,7 +366,7 @@ pub(crate) const ACCESS_TABLES: &[(&str, Roles)] = &[
     (
         "stream_ops_gfx1201_v1.s",
         Roles {
-            reads: 0x0000008ffaff,
+            reads: 0x00000c8ffaff,
             writes: 0x000000b3ba0f,
             scalar_reads: 0x000000825030,
             atomics: 0x000000000000,

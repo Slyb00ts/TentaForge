@@ -22,6 +22,8 @@
         s_load_dword s56, s[0:1], 0x80
         // s[60:61] a pair's received partial of `y` (zero: none), s62 the forms, s63 the real rows
         s_load_dwordx4 s[60:63], s[0:1], 0x88
+        // s[64:65] where each group's scale is stored, or zero
+        s_load_dwordx2 s[64:65], s[0:1], 0x98
         s_wait_kmcnt 0x0
         s_mov_b32 s20, ttmp9
         s_mul_hi_u32 s21, s20, s19
@@ -2028,6 +2030,18 @@
         s_nop 1
         v_rcp_f32 v8, v8
         s_nop 1
+        // the group's scale, by the first lane, where scales are named
+        s_cmp_eq_u64 s[64:65], 0
+        s_cbranch_scc1 .Ln_unscaled
+        v_cmp_eq_u32 vcc_lo, 0, v0
+        s_and_saveexec_b32 s66, vcc_lo
+        s_mul_i32 s67, s21, s11
+        s_add_u32 s67, s67, s22
+        s_lshl_b32 s67, s67, 2
+        v_mov_b32 v22, s67
+        global_store_dword v22, v8, s[64:65]
+        s_mov_b32 exec_lo, s66
+.Ln_unscaled:
         s_wait_loadcnt 0x0
         s_cmp_le_u32 s26, 0
         s_cbranch_scc1 .Ln_scale_end
@@ -2038,7 +2052,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v40, v8
         v_mul_f32 v5, v5, v56
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed0
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed0:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2101,7 +2119,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v41, v8
         v_mul_f32 v5, v5, v57
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed1
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed1:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2164,7 +2186,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v42, v8
         v_mul_f32 v5, v5, v58
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed2
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed2:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2227,7 +2253,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v43, v8
         v_mul_f32 v5, v5, v59
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed3
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed3:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2290,7 +2320,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v44, v8
         v_mul_f32 v5, v5, v60
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed4
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed4:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2353,7 +2387,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v45, v8
         v_mul_f32 v5, v5, v61
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed5
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed5:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2416,7 +2454,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v46, v8
         v_mul_f32 v5, v5, v62
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed6
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed6:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2479,7 +2521,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v47, v8
         v_mul_f32 v5, v5, v63
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed7
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed7:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2542,7 +2588,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v48, v8
         v_mul_f32 v5, v5, v64
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed8
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed8:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2605,7 +2655,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v49, v8
         v_mul_f32 v5, v5, v65
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed9
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed9:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2668,7 +2722,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v50, v8
         v_mul_f32 v5, v5, v66
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed10
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed10:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2731,7 +2789,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v51, v8
         v_mul_f32 v5, v5, v67
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed11
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed11:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2794,7 +2856,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v52, v8
         v_mul_f32 v5, v5, v68
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed12
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed12:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2857,7 +2923,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v53, v8
         v_mul_f32 v5, v5, v69
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed13
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed13:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2920,7 +2990,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v54, v8
         v_mul_f32 v5, v5, v70
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed14
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed14:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows
@@ -2983,7 +3057,11 @@
         v_lshlrev_b32 v22, 2, v22
         v_mul_f32 v5, v55, v8
         v_mul_f32 v5, v5, v71
+        // the rows where `out` is named (a norm that stores its scales may name none)
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ln_unnormed15
         global_store_dword v22, v5, s[4:5]
+.Ln_unnormed15:
         // the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in
         // the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
         // where it is named, from the same quarter: a read whose products take the half form alone names no rows

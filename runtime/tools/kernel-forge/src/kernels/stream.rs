@@ -66,6 +66,15 @@ pub const OP_GATE_ADD: u32 = 11;
 /// order: its half form where `0x50` names it (one row's in `half_flat`'s order, or several rows' in the products' tile
 /// under [`TILE_HALF_ARGUMENT`]), else `out`'s `f32` rows, which the pass converts into the tile its products read.
 pub const OP_SILU_MUL: u32 = 12;
+/// **The read's mean over the stream itself**, [`OP_MIX`]'s bits where the norm before it stored each group's scale in
+/// place of its rows (a prompt's read, ADR-0068): `out = (Σ_b sigmoid(a_b) · c_b) · 1/4` with `c_b = (x_b · r_b) · w_b`
+/// recomputed in the norm's operations and order, `x` the stream at `c`, `r` the row's four scales at `b` (stride the
+/// groups a row), `w` the norm's gains at [`OPS_GAINS_ARGUMENT`], `p0` elements between two branches' gains (zero: one
+/// group of gains). The norm's rows are neither stored nor read back: 32 MB written and read a read of 1,024 rows
+/// become 16 bytes a row.
+pub const OP_MIX_STREAM: u32 = 13;
+/// **Where [`OP_MIX_STREAM`] reads the norm's gains** (`0x68`).
+pub const OPS_GAINS_ARGUMENT: usize = 0x68;
 /// The copy, `out = a`: a pass's rows staged between host pages and the card's memory in whole
 /// coalesced rows (the n-gram rows read once, a partial written once).
 pub const OP_COPY: u32 = 10;
@@ -442,6 +451,11 @@ pub const NORM_TILE_HALF_ARGUMENT: usize = 0x80;
 /// rows the exchange carried (a row past them keeps its own partial alone: a padding row no seat reads).
 pub const NORM_FOLD_ARGUMENT: usize = 0x88;
 
+/// **Where a norm stores each group's scale** (`0x98`, zero: none): `1 / sqrt(mean(x²) + eps)` of row `r` and group `g`
+/// at element `r · groups + g`, the very value its rows are scaled by, so [`OP_MIX_STREAM`] recomputes a row from the
+/// stream bit for bit. A norm that stores scales may name no `out` (zero), whose rows are then not stored.
+pub const NORM_SCALES_ARGUMENT: usize = 0x98;
+
 /// **The half form of one element in the products' sixteen-token tile**, `PrefillHalf`'s layout bit for bit: `v{value}`
 /// of row `s{row}` at column `v{column}` of rows `s{width}` wide, into `s[{base}:{base}+1]`. Token group `g = row / 16`
 /// takes `32 · width` bytes; inside it, a contraction step of 128 columns 4096 bytes, its eight runs of sixteen columns
@@ -552,6 +566,10 @@ pub fn norm() -> String {
     );
     out.line(&format!(
         "s_load_dwordx4 s[60:63], s[0:1], {NORM_FOLD_ARGUMENT:#x}"
+    ));
+    out.comment("s[64:65] where each group's scale is stored, or zero");
+    out.line(&format!(
+        "s_load_dwordx2 s[64:65], s[0:1], {NORM_SCALES_ARGUMENT:#x}"
     ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s20, ttmp9");
@@ -745,13 +763,29 @@ pub fn norm() -> String {
     out.line("s_nop 1");
     out.line("v_rcp_f32 v8, v8");
     out.line("s_nop 1");
+    out.comment("the group's scale, by the first lane, where scales are named");
+    out.line("s_cmp_eq_u64 s[64:65], 0");
+    out.line("s_cbranch_scc1 .Ln_unscaled");
+    out.line("v_cmp_eq_u32 vcc_lo, 0, v0");
+    out.line("s_and_saveexec_b32 s66, vcc_lo");
+    out.line("s_mul_i32 s67, s21, s11");
+    out.line("s_add_u32 s67, s67, s22");
+    out.line("s_lshl_b32 s67, s67, 2");
+    out.line("v_mov_b32 v22, s67");
+    out.line("global_store_dword v22, v8, s[64:65]");
+    out.line("s_mov_b32 exec_lo, s66");
+    out.label(".Ln_unscaled");
     out.line("s_wait_loadcnt 0x0");
     each(&mut out, ".Ln_scale", &|out, i| {
         out.line("v_add_u32 v22, s24, v3");
         out.line("v_lshlrev_b32 v22, 2, v22");
         out.line(&format!("v_mul_f32 v5, v{}, v8", held(i)));
         out.line(&format!("v_mul_f32 v5, v5, v{}", side(i)));
+        out.comment("the rows where `out` is named (a norm that stores its scales may name none)");
+        out.line("s_cmp_eq_u64 s[4:5], 0");
+        out.line(&format!("s_cbranch_scc1 .Ln_unnormed{i}"));
         out.line("global_store_dword v22, v5, s[4:5]");
+        out.label(&format!(".Ln_unnormed{i}"));
         out.comment("the quarter rows, out * 0.25 exactly, at out's place where they are named; then their half form in");
         out.comment(
             "the single-token products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)",
@@ -801,6 +835,8 @@ fn round_bf16(out: &mut Source, result: u32, value: u32) {
 /// - [`OP_SILU`]: `out = silu(a)`;
 /// - [`OP_MIX`]: the gated-residual read's mean, `out = (Σ_b sigmoid(a_b) · c_b) · 1/4` over the
 ///   four branches (`width` apart) of the gate `a` and the normed stream `c`;
+/// - [`OP_MIX_STREAM`]: the same mean with `c_b = (x_b · r_b) · w_b` recomputed from the stream `c`, the norm's scales
+///   `b` and its gains at [`OPS_GAINS_ARGUMENT`];
 /// - [`OP_WRITE`]: the gated-residual write, `R_b = R_b + 2 sigmoid(v_b) · y` with `y` from `a`,
 ///   the four `v` of the row at `b + p0`, `R` the output's row, branches `width` apart;
 /// - [`OP_WRITE_EXCHANGE`]: the same with `y = bf16(a) + bf16(c)`, the pair's two partials;
@@ -846,6 +882,10 @@ pub fn ops() -> String {
     out.line(&format!(
         "s_load_dword s50, s[0:1], {TILE_HALF_ARGUMENT:#x}"
     ));
+    out.comment("s[60:61] the norm's gains the mix over the stream reads, or zero");
+    out.line(&format!(
+        "s_load_dwordx2 s[60:61], s[0:1], {OPS_GAINS_ARGUMENT:#x}"
+    ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s26, ttmp9");
     split(&mut out, ".Lo_split", 26, 27, 28, 15, 16);
@@ -861,6 +901,7 @@ pub fn ops() -> String {
     for (op, label) in [
         (OP_SILU, ".Lo_silu"),
         (OP_MIX, ".Lo_mix"),
+        (OP_MIX_STREAM, ".Lo_mix_stream"),
         (OP_WRITE, ".Lo_write"),
         (OP_WRITE_EXCHANGE, ".Lo_write"),
         (OP_WRITE_EXCHANGE_F32, ".Lo_write"),
@@ -928,6 +969,48 @@ pub fn ops() -> String {
     out.line("v_lshlrev_b32 v9, 2, v2");
     out.line("global_store_dword v9, v7, s[4:5]");
     store_ops_half(&mut out, 7, ".Lo_mix_half");
+    out.line("s_branch .Lo_end");
+
+    // **The mix over the stream** ([`OP_MIX_STREAM`]): every branch's gate input, stream value and gain loaded before
+    // one wait, the row's four scales as scalars, then `c_b = (x_b · r_b) · w_b` in the norm's operations and order
+    // and the sum in `OP_MIX`'s
+    out.label(".Lo_mix_stream");
+    out.line("s_lshl_b32 s40, s33, 2");
+    out.line("s_load_dwordx4 s[56:59], s[8:9], s40");
+    for branch in 0..4u32 {
+        out.line(&format!("s_mul_i32 s36, s13, {branch}"));
+        out.line("v_add_u32 v2, s31, v1");
+        out.line("v_add_u32 v2, s36, v2");
+        out.line("v_lshlrev_b32 v2, 2, v2");
+        out.line(&format!("global_load_dword v{}, v2, s[6:7]", 10 + branch));
+        out.line("v_add_u32 v2, s35, v1");
+        out.line("v_add_u32 v2, s36, v2");
+        out.line("v_lshlrev_b32 v2, 2, v2");
+        out.line(&format!("global_load_dword v{}, v2, s[10:11]", 14 + branch));
+        out.line(&format!("s_mul_i32 s37, s21, {branch}"));
+        out.line("v_add_u32 v2, s37, v1");
+        out.line("v_lshlrev_b32 v2, 2, v2");
+        out.line(&format!("global_load_dword v{}, v2, s[60:61]", 18 + branch));
+    }
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_wait_loadcnt 0x0");
+    for branch in 0..4u32 {
+        out.line(&format!("v_mov_b32 v8, s{}", 56 + branch));
+        out.line(&format!("v_mul_f32 v4, v{}, v8", 14 + branch));
+        out.line(&format!("v_mul_f32 v4, v4, v{}", 18 + branch));
+        sigmoid(&mut out, 5, 10 + branch, 6);
+        if branch == 0 {
+            out.line("v_mul_f32 v7, v5, v4");
+        } else {
+            out.line("v_mul_f32 v5, v5, v4");
+            out.line("v_add_f32 v7, v7, v5");
+        }
+    }
+    out.line("v_mul_f32 v7, 0x3e800000, v7");
+    out.line("v_add_u32 v2, s34, v1");
+    out.line("v_lshlrev_b32 v9, 2, v2");
+    out.line("global_store_dword v9, v7, s[4:5]");
+    store_ops_half(&mut out, 7, ".Lo_mix_stream_half");
     out.line("s_branch .Lo_end");
 
     out.label(".Lo_write");

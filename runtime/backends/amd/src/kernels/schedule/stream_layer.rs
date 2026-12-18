@@ -28,8 +28,8 @@ use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, allocation_bytes};
 use crate::kernels::stream::{
     FusedWrite, NormStrides, Operand, Quartered, STREAM_OP_BROADCAST, STREAM_OP_MIX,
-    STREAM_OP_SIGMOID_GATE, STREAM_OP_SILU, STREAM_OP_SILU_MUL, STREAM_OP_WRITE, norm, ops,
-    ple_conv, ple_gate,
+    STREAM_OP_MIX_STREAM, STREAM_OP_SIGMOID_GATE, STREAM_OP_SILU, STREAM_OP_SILU_MUL,
+    STREAM_OP_WRITE, norm, ops, ple_conv, ple_gate,
 };
 use crate::memory::MemoryBuffer;
 
@@ -659,10 +659,10 @@ pub(super) struct ReadAt<'a> {
     /// The output planes the `down`-and-inject product writes, one a slice of its contraction (one: not cut), each
     /// [`StreamLayout::mix_slice`] elements past the one before.
     pub(super) slices: usize,
-    /// `(activation, output) -> dispatches` of the `down`-and-inject product.
-    pub(super) down: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
+    /// `(activation, output, rows) -> dispatches` of the `down`-and-inject product.
+    pub(super) down: &'a dyn Fn(u64, u64, usize) -> Vec<Dispatch>,
     /// The same of the `up` product.
-    pub(super) up: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
+    pub(super) up: &'a dyn Fn(u64, u64, usize) -> Vec<Dispatch>,
 }
 
 fn refused(error: io::Error) -> io::Error {
@@ -701,7 +701,61 @@ pub(super) fn read(
     x_half: Option<u64>,
     before: Option<PendingWrite>,
 ) -> io::Result<Vec<Dispatch>> {
-    read_folding(scratch, at, count, epsilon, x, x_half, before, true)
+    // **Several rows' read runs in chunks of [`READ_CHUNK_ROWS`]** (2026-12-19): each of its five steps is row-local, so
+    // a chunk's are the read's bits for its rows, and a chunk's stream, half tiles, gate rows and mix (about 30 MB at 512
+    // rows) stay in the card's 64 MB Infinity Cache from the norm that writes them to the mix that reads them, where a
+    // read of 1,024 rows (about 60 MB) went to memory between its steps. A pending write is cut with it, where its
+    // inputs are as wide as the read's own (a chunk's `down` product then writes over no row a later chunk's norm reads).
+    let cuts =
+        count > READ_CHUNK_ROWS && before.is_none_or(|write| write.mix_columns == at.mix_columns);
+    if !cuts {
+        return read_folding(scratch, at, count, epsilon, x, x_half, before, true, 0);
+    }
+    let l = scratch.layout;
+    let mut plan = Vec::new();
+    let mut first = 0;
+    while first < count {
+        let rows = READ_CHUNK_ROWS.min(count - first);
+        let before = before.map(|write| write.rows(first, rows, l.hidden));
+        plan.extend(read_folding(
+            scratch,
+            at,
+            rows,
+            epsilon,
+            x + (first * l.hidden * 4) as u64,
+            x_half.map(|half| half + (first * l.hidden * 2) as u64),
+            before,
+            true,
+            first,
+        )?);
+        first += rows;
+    }
+    Ok(plan)
+}
+
+/// **The rows a chunk of a read runs at once** ([`read`]): a multiple of the products' sixteen-row tile.
+pub(super) const READ_CHUNK_ROWS: usize = 512;
+const _: () = assert!(READ_CHUNK_ROWS.is_multiple_of(16));
+
+impl PendingWrite {
+    /// **The write of rows `first..first + rows`**: `y`'s rows from `first` in each of its planes, a pair's received
+    /// partial's from `first` in its form (two bytes a value where bit 1 of the forms says BF16) and its real rows less
+    /// the ones before.
+    fn rows(self, first: usize, rows: usize, hidden: usize) -> Self {
+        Self {
+            count: rows,
+            y: self.y + (first * hidden * 4) as u64,
+            received: self.received.map(|(at, forms, real)| {
+                let bytes = if forms & 2 != 0 { 2 } else { 4 };
+                (
+                    at + (first * hidden * bytes) as u64,
+                    forms,
+                    (real as usize).saturating_sub(first).min(rows) as u32,
+                )
+            }),
+            ..self
+        }
+    }
 }
 
 /// **Whether a product can run a fold at its end** ([`fold`]): one dispatch of a one-row `Q8_0` or BF16 product.
@@ -751,6 +805,7 @@ fn read_folding(
     x_half: Option<u64>,
     before: Option<PendingWrite>,
     folds: bool,
+    first: usize,
 ) -> io::Result<Vec<Dispatch>> {
     let l = scratch.layout;
     if let Some(write) = before
@@ -764,7 +819,7 @@ fn read_folding(
             ),
         ));
     }
-    if count > l.rows
+    if first + count > l.rows
         || at.mix_columns > l.mix_columns
         || at.read >= l.reads
         || !(1..=l.slices).contains(&at.slices)
@@ -782,6 +837,19 @@ fn read_folding(
         row: l.width,
         group: l.hidden,
     };
+    // **the rows from `first` of every row-wide buffer** ([`read`]'s chunks): `f32` rows `bytes` a row, and the products'
+    // half tiles, whose sixteen-row groups stand row for row (`first` a multiple of sixteen)
+    let row = |buffer: u64, bytes: usize| scratch.at(buffer) + (first * bytes) as u64;
+    let (stream, half, quarter) = (
+        row(l.stream, l.width * 4),
+        row(l.half, l.width * 2),
+        row(l.quarter, l.width * 4),
+    );
+    let (mix, low, low_half) = (
+        row(l.mix, at.mix_columns * 4),
+        row(l.low, l.rank * 4),
+        row(l.low_half, l.rank * 2),
+    );
     let mut plan = Vec::with_capacity(9);
     // **One norm writes the normed rows and the half form of their quarter** (the read was two norms, the second over
     // the gains times a quarter, and a conversion): `(x · r) · w · 0.25` is the second norm's `(x · r) · (w / 4)` bit for
@@ -789,10 +857,19 @@ fn read_folding(
     // rows' the products' tile (`PrefillHalf`'s layout, its conversion gone). The quarter's `f32` rows are not stored:
     // the `up` product overwrote them before anything read them (2026-12-17, a quarter of the norm's bytes)
     let flat = count == 1;
+    // **Several rows' read stores no normed rows** (a prompt's, 2026-12-19): the norm stores each row's four scales at
+    // the normed buffer's start in their place, and the mix recomputes `(x · r) · w` from the stream bit for bit
+    // (`STREAM_OP_MIX_STREAM`): 32 MB a read of 1,024 rows neither written nor read back. One row keeps its rows, which
+    // its folded `up` product reads.
+    let scales = (!flat).then(|| row(l.normed, l.branches * 4));
     plan.push(
         norm(
-            scratch.at(l.normed),
-            scratch.at(l.stream),
+            if scales.is_some() {
+                0
+            } else {
+                scratch.at(l.normed)
+            },
+            stream,
             at.norm,
             l.hidden,
             l.branches,
@@ -803,14 +880,18 @@ fn read_folding(
             epsilon,
             Some(Quartered {
                 rows: None,
-                half: Some(scratch.at(l.half)),
+                half: Some(half),
                 tile: !flat,
             }),
         )
+        .map(|dispatch| match scales {
+            Some(at) => dispatch.with_scales(at),
+            None => dispatch,
+        })
         .and_then(|dispatch| match before {
             Some(write) => dispatch.with_write(FusedWrite {
                 y: Operand::new(write.y, l.hidden),
-                inputs: Operand::new(scratch.at(l.mix), write.mix_columns),
+                inputs: Operand::new(row(l.mix, write.mix_columns * 4), write.mix_columns),
                 first: l.rank as u32,
                 slices: write.slices as u32,
                 slice_stride: l.mix_slice as u32,
@@ -825,15 +906,15 @@ fn read_folding(
     );
     let counters = scratch.at(l.fold) + (at.read * l.fold_words * 4) as u64;
     let up_counters = counters + (l.rank.div_ceil(FOLD_GROUP_ROWS) * 4) as u64;
-    let mut down = (at.down)(scratch.at(l.half), scratch.at(l.mix));
+    let mut down = (at.down)(half, mix, count);
     // a key of the `down` product is its row group, met by every slice's workgroup of it
     let folds_silu = folds && flat && foldable(&down);
     if folds_silu {
         fold(
             &mut down[0],
             counters,
-            scratch.at(l.low),
-            Some(scratch.at(l.low_half)),
+            low,
+            Some(low_half),
             0,
             crate::kernels::product::STREAM_FOLD_SILU,
             at.slices,
@@ -848,8 +929,8 @@ fn read_folding(
                 STREAM_OP_SILU,
                 l.rank,
                 count,
-                Operand::new(scratch.at(l.low), l.rank),
-                Operand::new(scratch.at(l.mix), at.mix_columns),
+                Operand::new(low, l.rank),
+                Operand::new(mix, at.mix_columns),
                 Operand::default(),
                 Operand::default(),
                 [0; 3],
@@ -857,9 +938,9 @@ fn read_folding(
             .map(|dispatch| {
                 let dispatch = dispatch.with_slices(at.slices as u32, l.mix_slice as u32);
                 if flat {
-                    dispatch.with_flat_half(scratch.at(l.low_half))
+                    dispatch.with_flat_half(low_half)
                 } else {
-                    dispatch.with_tile_half(scratch.at(l.low_half))
+                    dispatch.with_tile_half(low_half)
                 }
             })
             .and_then(|dispatch| dispatch.mixed())
@@ -867,7 +948,7 @@ fn read_folding(
         );
     }
     // the `up` product's output lands in the quarter rows' buffer, which the norm above no longer writes
-    let mut up = (at.up)(scratch.at(l.low_half), scratch.at(l.quarter));
+    let mut up = (at.up)(low_half, quarter, count);
     // a key of the `up` product is a row group of one branch, met by the four branches' workgroups of it
     let folds_mix = folds
         && flat
@@ -896,16 +977,30 @@ fn read_folding(
         return Ok(plan);
     }
     plan.push(
-        ops(
-            STREAM_OP_MIX,
-            l.hidden,
-            count,
-            Operand::new(x, l.hidden),
-            Operand::new(scratch.at(l.quarter), l.width),
-            Operand::default(),
-            Operand::new(scratch.at(l.normed), l.width),
-            [0; 3],
-        )
+        match scales {
+            Some(scales) => ops(
+                STREAM_OP_MIX_STREAM,
+                l.hidden,
+                count,
+                Operand::new(x, l.hidden),
+                Operand::new(quarter, l.width),
+                Operand::new(scales, l.branches),
+                Operand::new(stream, l.width),
+                // the norm's gains are one group a branch (its `weight_groups`)
+                [l.hidden as u32, 0, 0],
+            )
+            .map(|dispatch| dispatch.with_gains(at.norm)),
+            None => ops(
+                STREAM_OP_MIX,
+                l.hidden,
+                count,
+                Operand::new(x, l.hidden),
+                Operand::new(quarter, l.width),
+                Operand::default(),
+                Operand::new(scratch.at(l.normed), l.width),
+                [0; 3],
+            ),
+        }
         .map(|dispatch| match x_half {
             Some(half) if flat => dispatch.with_flat_half(half),
             Some(half) => dispatch.with_tile_half(half),

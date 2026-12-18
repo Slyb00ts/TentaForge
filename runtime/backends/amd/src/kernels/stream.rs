@@ -86,6 +86,11 @@ pub const STREAM_OP_GATE_ADD: u32 = 11;
 /// `out = silu(Σ a) · Σ c`, the slices of both cut contractions summed in ascending order: the `f32` rows, or a single
 /// row's half form where [`StreamDispatch::with_flat_half`] names it (kernel-forge `OP_SILU_MUL`).
 pub const STREAM_OP_SILU_MUL: u32 = 12;
+/// **The read's mean over the stream itself** (kernel-forge `OP_MIX_STREAM`): [`STREAM_OP_MIX`]'s bits, the normed rows
+/// recomputed as `(x · r) · w` from the stream (`c`), the scales a norm stored ([`StreamDispatch::with_scales`], `b`,
+/// stride the groups a row) and the norm's gains ([`StreamDispatch::with_gains`]), `p0` the elements between two
+/// branches' gains.
+pub const STREAM_OP_MIX_STREAM: u32 = 13;
 
 /// Bytes a dispatch's argument block is given in the arena.
 const KERNARG_SLOT: usize = 256;
@@ -279,6 +284,23 @@ impl StreamDispatch {
         // in offset order (the norm's tile word at `0x80` stands before the fold's words)
         self.arguments.sort_by_key(|&(offset, _)| offset);
         Ok(self)
+    }
+
+    /// **A norm that stores each group's scale at `at`** (`kernel-forge`'s `stream::NORM_SCALES_ARGUMENT`, `0x98`),
+    /// element `row · groups + group`: the value its rows are scaled by, which [`STREAM_OP_MIX_STREAM`] reads back.
+    #[must_use]
+    pub fn with_scales(mut self, at: u64) -> Self {
+        self.arguments.extend(words(&[(0x98, Field::Pointer(at))]));
+        self.arguments.sort_by_key(|&(offset, _)| offset);
+        self
+    }
+
+    /// **The norm's gains [`STREAM_OP_MIX_STREAM`] reads** (`kernel-forge`'s `stream::OPS_GAINS_ARGUMENT`, `0x68`).
+    #[must_use]
+    pub fn with_gains(mut self, at: u64) -> Self {
+        self.arguments.extend(words(&[(0x68, Field::Pointer(at))]));
+        self.arguments.sort_by_key(|&(offset, _)| offset);
+        self
     }
 
     /// **SiLU or the write summing a cut contraction's `slices` output planes** (`0x58`, `stride` elements apart): SiLU

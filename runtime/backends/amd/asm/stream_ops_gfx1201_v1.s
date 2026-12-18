@@ -18,6 +18,8 @@
         s_load_dwordx2 s[46:47], s[0:1], 0x58
         // s50: the half form is the products' tile (several rows) rather than one row's flat half
         s_load_dword s50, s[0:1], 0x60
+        // s[60:61] the norm's gains the mix over the stream reads, or zero
+        s_load_dwordx2 s[60:61], s[0:1], 0x68
         s_wait_kmcnt 0x0
         s_mov_b32 s26, ttmp9
         s_mul_hi_u32 s27, s26, s16
@@ -41,6 +43,8 @@
         s_cbranch_scc1 .Lo_silu
         s_cmp_eq_u32 s12, 1
         s_cbranch_scc1 .Lo_mix
+        s_cmp_eq_u32 s12, 13
+        s_cbranch_scc1 .Lo_mix_stream
         s_cmp_eq_u32 s12, 2
         s_cbranch_scc1 .Lo_write
         s_cmp_eq_u32 s12, 3
@@ -249,6 +253,151 @@
         global_store_short v27, v24, s[44:45]
 .Lo_mix_half_flat_done:
 .Lo_mix_half:
+        s_branch .Lo_end
+.Lo_mix_stream:
+        s_lshl_b32 s40, s33, 2
+        s_load_dwordx4 s[56:59], s[8:9], s40
+        s_mul_i32 s36, s13, 0
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v10, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v14, v2, s[10:11]
+        s_mul_i32 s37, s21, 0
+        v_add_u32 v2, s37, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v18, v2, s[60:61]
+        s_mul_i32 s36, s13, 1
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v11, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v15, v2, s[10:11]
+        s_mul_i32 s37, s21, 1
+        v_add_u32 v2, s37, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v19, v2, s[60:61]
+        s_mul_i32 s36, s13, 2
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v12, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v16, v2, s[10:11]
+        s_mul_i32 s37, s21, 2
+        v_add_u32 v2, s37, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v20, v2, s[60:61]
+        s_mul_i32 s36, s13, 3
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v13, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v17, v2, s[10:11]
+        s_mul_i32 s37, s21, 3
+        v_add_u32 v2, s37, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v21, v2, s[60:61]
+        s_wait_kmcnt 0x0
+        s_wait_loadcnt 0x0
+        v_mov_b32 v8, s56
+        v_mul_f32 v4, v14, v8
+        v_mul_f32 v4, v4, v18
+        v_mul_f32 v6, 0xbfb8aa3b, v10
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v7, v5, v4
+        v_mov_b32 v8, s57
+        v_mul_f32 v4, v15, v8
+        v_mul_f32 v4, v4, v19
+        v_mul_f32 v6, 0xbfb8aa3b, v11
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        v_mov_b32 v8, s58
+        v_mul_f32 v4, v16, v8
+        v_mul_f32 v4, v4, v20
+        v_mul_f32 v6, 0xbfb8aa3b, v12
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        v_mov_b32 v8, s59
+        v_mul_f32 v4, v17, v8
+        v_mul_f32 v4, v4, v21
+        v_mul_f32 v6, 0xbfb8aa3b, v13
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        v_mul_f32 v7, 0x3e800000, v7
+        v_add_u32 v2, s34, v1
+        v_lshlrev_b32 v9, 2, v2
+        global_store_dword v9, v7, s[4:5]
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_mix_stream_half
+        s_cmp_eq_u32 s50, 0
+        s_cbranch_scc1 .Lo_mix_stream_half_flat
+        s_lshr_b32 s52, s27, 4
+        s_mul_i32 s52, s52, s13
+        s_lshl_b32 s52, s52, 5
+        s_and_b32 s53, s27, 15
+        s_lshl_b32 s53, s53, 4
+        s_add_u32 s52, s52, s53
+        v_cvt_f16_f32 v24, v7
+        v_lshrrev_b32 v25, 7, v1
+        v_lshlrev_b32 v25, 12, v25
+        v_bfe_u32 v26, v1, 4, 3
+        v_lshl_add_u32 v25, v26, 9, v25
+        v_bfe_u32 v26, v1, 3, 1
+        v_lshl_add_u32 v25, v26, 8, v25
+        v_and_b32 v26, 1, v1
+        v_lshlrev_b32 v26, 1, v26
+        v_bfe_u32 v27, v1, 1, 1
+        v_and_b32 v28, 4, v1
+        v_or_b32 v26, v26, v27
+        v_or_b32 v26, v26, v28
+        v_lshl_add_u32 v25, v26, 1, v25
+        v_add_u32 v25, s52, v25
+        global_store_short v25, v24, s[44:45]
+        s_branch .Lo_mix_stream_half
+.Lo_mix_stream_half_flat:
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_mix_stream_half_flat_done
+        v_cvt_f16_f32 v24, v7
+        v_and_b32 v25, 1, v2
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v2, 1, 1
+        v_and_b32 v27, -4, v2
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[44:45]
+.Lo_mix_stream_half_flat_done:
+.Lo_mix_stream_half:
         s_branch .Lo_end
 .Lo_write:
         v_add_u32 v2, s31, v1

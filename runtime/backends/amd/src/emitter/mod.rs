@@ -3181,8 +3181,8 @@ pub struct StreamKernelIr {
 
 impl StreamKernelIr {
     pub const PRODUCT_BF16: Self = Self::new(*b"tf.stream.prod.1", 64);
-    pub const NORM: Self = Self::new(*b"tf.stream.norm.1", 152);
-    pub const OPS: Self = Self::new(*b"tf.stream.ops.v1", 104);
+    pub const NORM: Self = Self::new(*b"tf.stream.norm.1", 160);
+    pub const OPS: Self = Self::new(*b"tf.stream.ops.v1", 112);
     pub const PLE_GATE: Self = Self::new(*b"tf.stream.pleg.1", 48);
     pub const PLE_CONV: Self = Self::new(*b"tf.stream.plec.1", 64);
     pub const ATTENTION: Self = Self::new(*b"tf.stream.attn.1", 64);

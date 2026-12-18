@@ -2905,12 +2905,13 @@ const NVIDIA_SPAN_PASSES_A_STAGE: usize = 4;
 const NVIDIA_SPAN_PASS_ROWS: usize = 2_048;
 
 /// **AMD's run word for a routed-stream model** (Qwen4-35B-A3B, schedule class 5): the mixed engine runs a lone
-/// prompt's chunk run in joined passes of four 256-row words (`kernels::schedule::JOINED_PROMPT_PASS`, on one card and on
-/// every rank of an in-process tensor group), so a run of three words pays a pass of four and a run of five two passes.
+/// prompt's chunk run in joined passes of eight 256-row words (`kernels::schedule::JOINED_PROMPT_PASS`, on one card and on
+/// every rank of an in-process tensor group; four until 2026-12-19), so a run of three words pays a pass of three and a
+/// run of nine two passes.
 /// Cut by the 500 ms hold, a 32K prompt on the pair ran in runs of 8, 3, 4 and 5 words, its odd runs 160 ms for 768 rows
 /// where 1,024 rows take 162, and its first token moved by ~0.1 s with the number of odd runs the hold happened to cut
 /// (the drafter's 0.5 % slower chunks cut more of them).
-const AMD_ROUTED_STREAM_RUN_WORD: usize = 1_024;
+const AMD_ROUTED_STREAM_RUN_WORD: usize = 2_048;
 
 /// **Gemma 4 31B's DFlash drafter on a tensor group of two sm_86 cards**: a measured row
 /// ([`tenta_serving::concurrent::DraftBreakEven`]; RTX 3090 pair, HTTP, speculation on against off, T = 0,
@@ -8937,7 +8938,8 @@ mod pass_rules_tests {
     }
 
     /// **AMD's lone prompt runs come in whole joined passes for a routed-stream model** (2026-12-15): the mixed engine
-    /// joins four 256-row words into one 1,024-row pass, so a run the hold cut at three words paid a pass of four. AMD's
+    /// joins eight 256-row words into one 2,048-row pass (four into 1,024 until 2026-12-19), so a run the hold cut at
+    /// three words paid a pass of four. AMD's
     /// row states the joined pass for Qwen4-35B-A3B's shape, whatever word was offered; a hybrid shape and the CPU state
     /// none, as before.
     ///
@@ -8947,11 +8949,11 @@ mod pass_rules_tests {
         let hybrid = qwen38_27b();
         let stream = qwen4_35b_a3b();
         for offered in [0, 512, 4_096] {
-            assert_eq!(run_word(Backend::Amd, offered, &stream), 1_024, "{offered}");
+            assert_eq!(run_word(Backend::Amd, offered, &stream), 2_048, "{offered}");
             assert_eq!(run_word(Backend::Amd, offered, &hybrid), 0, "{offered}");
             assert_eq!(run_word(Backend::Cpu, offered, &stream), 0, "{offered}");
         }
-        assert_eq!(AMD_ROUTED_STREAM_RUN_WORD, 4 * 256);
+        assert_eq!(AMD_ROUTED_STREAM_RUN_WORD, 8 * 256);
     }
 
     /// **An NVIDIA span by layers runs four wide passes a stage in one chunk run** (2026-12-16): the wavefront's fill and

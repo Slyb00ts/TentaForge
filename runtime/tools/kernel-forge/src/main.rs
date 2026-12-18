@@ -4170,6 +4170,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "STREAM_OP_MIX",
         },
         HostConstant {
+            generated: u64::from(kernels::stream::OP_MIX_STREAM),
+            host: "backends/amd/src/kernels/stream.rs",
+            constant: "STREAM_OP_MIX_STREAM",
+        },
+        HostConstant {
             generated: u64::from(kernels::stream::OP_WRITE),
             host: "backends/amd/src/kernels/stream.rs",
             constant: "STREAM_OP_WRITE",

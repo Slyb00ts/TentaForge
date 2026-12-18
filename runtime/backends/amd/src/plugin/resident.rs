@@ -7646,7 +7646,7 @@ impl LoadedModel {
 
     /// [`Self::prefill_chunk_run`]'s chunks, whole words and the chunk after them joined, up to the widest word, where
     /// every card runs them as one wave: Gemma 4's pairs on the dense engine, and on the mixed engine's routed stream
-    /// (Qwen4-35B-A3B on one card or every rank of an in-process group) up to four 256-row words a pass
+    /// (Qwen4-35B-A3B on one card or every rank of an in-process group) up to eight 256-row words a pass
     /// (`ScheduleEngine::joined_prompt_words`).
     fn prefill_chunk_run_joined(
         &mut self,

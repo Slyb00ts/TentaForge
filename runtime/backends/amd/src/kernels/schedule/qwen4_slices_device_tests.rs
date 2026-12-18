@@ -1356,3 +1356,132 @@ fn qwen4_every_q8_0_product_mirrors_its_real_rows() {
     }
     assert_eq!(total, 0, "every byte of every output and every mirror");
 }
+
+/// **A prompt's read mixes over the stream itself as it mixed over the normed rows** (2026-12-19): the norm storing each
+/// row's four scales and no rows, then `STREAM_OP_MIX_STREAM` recomputing `(x · r) · w` from the stream, against the
+/// norm storing its rows and `STREAM_OP_MIX` reading them back; `x` and its half form in the products' tile word for
+/// word, over rows of zeros, a NaN, squares past the largest `f32`, subnormals and gains of `-0`, at 2, 17 and 1,024
+/// rows.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_prompt_reads_mix_over_the_stream_answers_the_normed_rows_bits() {
+    use crate::kernels::stream::{NormStrides, STREAM_OP_MIX, STREAM_OP_MIX_STREAM, norm};
+    const MOST_ROWS: usize = 1_024;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let width = BRANCHES * HIDDEN;
+    let allocate = |runner: &DispatchRunner, bytes: usize| {
+        runner
+            .allocate_device(bytes.max(256) as u64)
+            .expect("a buffer")
+    };
+    let mut stream: Vec<f32> = (0..MOST_ROWS * width)
+        .map(|index| unit(53, index) * 3.0)
+        .collect();
+    stream[..width].fill(0.0);
+    stream[width + 77] = f32::NAN;
+    for value in &mut stream[2 * width..3 * width] {
+        *value *= 1.0e30;
+    }
+    for value in &mut stream[3 * width..4 * width] {
+        *value *= 1.0e-39;
+    }
+    let mut gains: Vec<f32> = (0..width).map(|index| 1.0 + unit(59, index)).collect();
+    gains[5] = -0.0;
+    gains[HIDDEN + 9] = -0.0;
+    let gates: Vec<f32> = (0..MOST_ROWS * width)
+        .map(|index| unit(61, index) * 4.0)
+        .collect();
+    let stream = device(&mut runner, &floats(&stream));
+    let gains = device(&mut runner, &floats(&gains));
+    let gates = device(&mut runner, &floats(&gates));
+    let normed = allocate(&runner, MOST_ROWS * width * 4);
+    let strides = NormStrides {
+        row: width,
+        group: HIDDEN,
+    };
+    let tile_bytes = MOST_ROWS.div_ceil(16) * 16 * HIDDEN * 2;
+    let halves = |buffer: &MemoryBuffer| {
+        let mut bytes = vec![0_u8; tile_bytes];
+        buffer.read(0, &mut bytes).expect("the halves read");
+        bytes
+    };
+    for count in [2_usize, 17, MOST_ROWS] {
+        let mut run = |scales: bool| {
+            let (x, x_half) = (
+                allocate(&runner, MOST_ROWS * HIDDEN * 4),
+                allocate(&runner, tile_bytes),
+            );
+            let norm = norm(
+                if scales { 0 } else { normed.va() },
+                stream.va(),
+                gains.va(),
+                HIDDEN,
+                BRANCHES,
+                count,
+                strides,
+                strides,
+                BRANCHES,
+                1.0e-6,
+                None,
+            )
+            .map(|dispatch| {
+                if scales {
+                    dispatch.with_scales(normed.va())
+                } else {
+                    dispatch
+                }
+            })
+            .and_then(|dispatch| dispatch.mixed())
+            .expect("the norm");
+            let mix = if scales {
+                ops(
+                    STREAM_OP_MIX_STREAM,
+                    HIDDEN,
+                    count,
+                    Operand::new(x.va(), HIDDEN),
+                    Operand::new(gates.va(), width),
+                    Operand::new(normed.va(), BRANCHES),
+                    Operand::new(stream.va(), width),
+                    [HIDDEN as u32, 0, 0],
+                )
+                .map(|dispatch| dispatch.with_gains(gains.va()))
+            } else {
+                ops(
+                    STREAM_OP_MIX,
+                    HIDDEN,
+                    count,
+                    Operand::new(x.va(), HIDDEN),
+                    Operand::new(gates.va(), width),
+                    Operand::default(),
+                    Operand::new(normed.va(), width),
+                    [0; 3],
+                )
+            }
+            .map(|dispatch| dispatch.with_tile_half(x_half.va()))
+            .and_then(|dispatch| dispatch.mixed())
+            .expect("the mix");
+            runner.submit(&[norm, mix]).expect("the read");
+            (
+                x.read_f32(0, count * HIDDEN).expect("read"),
+                halves(&x_half),
+            )
+        };
+        let (x_a, half_a) = run(false);
+        let (x_b, half_b) = run(true);
+        let differing = x_a
+            .iter()
+            .zip(&x_b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{count} rows: the mix over the stream is not the normed rows' mix"
+        );
+        assert!(
+            half_a == half_b,
+            "{count} rows: the mix over the stream's half form is not the normed rows'"
+        );
+        assert!(x_a[HIDDEN..2 * HIDDEN].iter().any(|value| value.is_nan()));
+        println!("qwen4-mix-over-the-stream rows={count} differing=0 half_equal=true");
+    }
+}

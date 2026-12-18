@@ -2447,11 +2447,13 @@ const WIDE_MASK_ARGUMENT: usize = 0x80;
 /// (`evidence/TF-P02-140/amd-qwen4-qsa-head-rows-20261211.md`).
 pub(crate) const QSA_HEAD_ROWS_FROM: usize = 4_096;
 
-/// **The rows a lone Qwen4 prompt's joined words run as one pass** ([`ScheduleEngine::joined_prompt_words`]): four
+/// **The rows a lone Qwen4 prompt's joined words run as one pass** ([`ScheduleEngine::joined_prompt_words`]): eight
 /// 256-row words. At a 256-row pass the routed experts' product took 29.4 of a pass's 69.4 ms at 3K positions, about
 /// eight rows an expert, each pass reading every expert it routes to again; four words a pass read them a quarter as
-/// often (`evidence/TF-P02-140/amd-qwen4-joined-prompt-pass-20261211.md`).
-pub(crate) const JOINED_PROMPT_PASS: usize = 1_024;
+/// often (`evidence/TF-P02-140/amd-qwen4-joined-prompt-pass-20261211.md`). Eight since 2026-12-19: a pass of 2,048 rows
+/// was level while the stream's reads spilled the Infinity Cache, and pays once they run in chunks of
+/// `stream_layer::READ_CHUNK_ROWS` (`evidence/TF-P02-140/amd-qwen4-prompt-levers-20261219.md`).
+pub(crate) const JOINED_PROMPT_PASS: usize = 2_048;
 
 /// What a masked prompt attention of one chunk reads, for [`qsa_prompt_attention`].
 #[derive(Clone, Copy, Debug)]
@@ -6903,9 +6905,18 @@ fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispat
     if !(opens && steps) {
         return shared.into_iter().chain(routed).collect();
     }
+    // **A prompt pass's partials run alone** (`MoeRoutePartialsE256Rows`, 2026-12-19): its workgroups fill every unit
+    // with eight waves of 184 registers each, and beside the shared expert's products they could not all stand at once
+    // (1,024 rows: 391 us a layer for the pair, against about 140 alone and 44 for the products). The shared expert's
+    // steps then run one router step later: its gate and up beside the route, its activation beside the sort, its down
+    // product beside the gather, its gate beside the experts' first product.
+    let alone = routed[0].program == Program::MoeRoutePartialsE256Rows;
     let mut routed = routed.into_iter();
     let mut shared = shared.into_iter();
     let mut plan = Vec::with_capacity(shared.len() + routed.len());
+    if alone {
+        plan.extend(routed.next());
+    }
     // the gate and up products, the router's partials beside them; the activation, the route beside it (its
     // conversion after it, alone); the down product, the sort beside it (where the pass has one); the shared gate,
     // the routed block's first step past the route and the sort beside it
@@ -13731,13 +13742,13 @@ impl ScheduleEngine {
         // the `down`-and-inject contraction cut in slices by the plane's shape alone, every pass the same
         let shift = crate::kernels::product::contraction_slices(&down_plane);
         let slice_bytes = (scratch.layout.mix_slice * 4) as u32;
-        let down = move |activation: u64, output: u64| {
-            let mut product = gemm(&down_plane, output, activation, down_base, count);
+        let down = move |activation: u64, output: u64, rows: usize| {
+            let mut product = gemm(&down_plane, output, activation, down_base, rows);
             crate::kernels::product::slice_contraction(&mut product, shift, slice_bytes);
             vec![product]
         };
-        let up = move |activation: u64, output: u64| {
-            vec![gemm(&up_plane, output, activation, up_base, count)]
+        let up = move |activation: u64, output: u64, rows: usize| {
+            vec![gemm(&up_plane, output, activation, up_base, rows)]
         };
         stream_layer::read(
             scratch,
