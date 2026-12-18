@@ -261,40 +261,76 @@ pub fn vox_rows(target: Target, form: WeightForm) -> Result<PtxKernel, EmitError
     k.line(format!("add.u32 {e}, {e}, 128;"));
     k.line("bra step;");
     k.label("reduce")?;
+    // **A reduce-scatter over the lanes**: at the level of lane bit `b` (offset `1 << b`, 16 first) every accumulator of
+    // one half of the outputs is sent and every one of the other half kept, `kept + peer`; the halves split on the output
+    // bit lane bit `b` names (bits 0 to 2 the row, bits 3 and 4 the token's low two). Each output's value is the same
+    // tree of the same pairs as the butterfly that summed every accumulator on every lane (lane `l` with lane `l ^ 16`,
+    // then `l ^ 8`, ...: an add's operands commute), at a fifth of its shuffles; lane `l` ends holding row `l & 7` of
+    // tokens `l >> 3` and `(l >> 3) + 4`.
+    const {
+        assert!(
+            R == 8 && T == 8,
+            "the reduce-scatter is written for 8 rows by 8 tokens"
+        )
+    };
     let (bits, other) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
-    let peer = k.reg(RegClass::F32);
-    for a in &acc {
-        for offset in [16, 8, 4, 2, 1] {
-            k.line(format!("mov.b32 {bits}, {a};"));
+    let (peer, send) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+    let side = k.reg(RegClass::Pred);
+    // the output bit each lane bit splits on: lane bits 0..2 the row's bits, 3 and 4 the token's bits 0 and 1
+    let bit_of = |lane_bit: u32, j: usize| -> usize {
+        let (r, t) = (j / T, j % T);
+        match lane_bit {
+            0..=2 => (r >> lane_bit) & 1,
+            _ => (t >> (lane_bit - 3)) & 1,
+        }
+    };
+    // the accumulators still live, each with the output index it holds on a lane whose split bits are all zero
+    let mut live: Vec<(usize, Reg)> = acc.iter().copied().enumerate().collect();
+    for lane_bit in [4_u32, 3, 2, 1, 0] {
+        let offset = 1_u32 << lane_bit;
+        k.line(format!("and.b32 {tmp}, {lane}, {offset};"));
+        k.line(format!("setp.ne.u32 {side}, {tmp}, 0;"));
+        let mut kept = Vec::with_capacity(live.len() / 2);
+        let flip = match lane_bit {
+            0..=2 => T << lane_bit,
+            _ => 1 << (lane_bit - 3),
+        };
+        for &(j, low) in &live {
+            if bit_of(lane_bit, j) != 0 {
+                continue;
+            }
+            let high = live
+                .iter()
+                .find(|(other_j, _)| *other_j == j + flip)
+                .map(|(_, reg)| *reg)
+                .expect("the output beside it");
+            // a lane on the upper side keeps the upper output and sends the lower; the lower side the other way
+            k.line(format!("selp.f32 {send}, {low}, {high}, {side};"));
+            k.line(format!("selp.f32 {low}, {high}, {low}, {side};"));
+            k.line(format!("mov.b32 {bits}, {send};"));
             k.line(format!(
                 "shfl.sync.bfly.b32 {other}, {bits}, {offset}, 0x1f, 0xffffffff;"
             ));
             k.line(format!("mov.b32 {peer}, {other};"));
-            k.line(format!("add.rn.f32 {a}, {a}, {peer};"));
+            k.line(format!("add.rn.f32 {low}, {low}, {peer};"));
+            kept.push((j, low));
         }
+        live = kept;
     }
-    // lane `r * 8 + t` stores row `row0 + r` and row `row0 + r + 4`, token `tok0 + t`
-    let half_rows = (R * T / 32) as u32;
-    let lanes_rows = (R as u32) / half_rows;
+    debug_assert_eq!(live.len(), 2);
     let value = k.reg(RegClass::F32);
     let (row, tok) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
     let addend = k.reg(RegClass::F32);
     let place = k.reg(RegClass::B32);
-    for part in 0..half_rows {
-        for (j, a) in acc.iter().enumerate() {
-            let (r, t) = (j / T, j % T);
-            if (r as u32) / lanes_rows != part {
-                continue;
-            }
-            let lane_of = (r as u32 % lanes_rows) * T as u32 + t as u32;
-            k.line(format!("setp.eq.u32 {p}, {lane}, {lane_of};"));
-            k.line(format!("@{p} mov.b32 {value}, {a};"));
-        }
-        k.line(format!("shr.u32 {row}, {lane}, 3;"));
-        k.line(format!("add.u32 {row}, {row}, {row0};"));
-        k.line(format!("add.u32 {row}, {row}, {};", part * lanes_rows));
-        k.line(format!("and.b32 {tok}, {lane}, 7;"));
+    k.line(format!("and.b32 {row}, {lane}, 7;"));
+    k.line(format!("add.u32 {row}, {row}, {row0};"));
+    for (part, &(_, held)) in live.iter().enumerate() {
+        k.line(format!("mov.b32 {value}, {held};"));
+        k.line(format!("shr.u32 {tok}, {lane}, 3;"));
         k.line(format!("add.u32 {tok}, {tok}, {tok0};"));
+        if part == 1 {
+            k.line(format!("add.u32 {tok}, {tok}, 4;"));
+        }
         k.line(format!("setp.ge.u32 {p}, {row}, {n};"));
         k.line(format!("@{p} bra stored_{part};"));
         k.line(format!("setp.ge.u32 {p}, {tok}, {m};"));
