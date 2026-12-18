@@ -196,6 +196,7 @@ pub mod server;
 pub mod side_rows;
 pub mod slots;
 pub mod speech_model;
+pub mod speech_replicas;
 pub mod speech_route;
 pub mod stages;
 pub mod stats;
@@ -386,6 +387,7 @@ pub fn sha256_of(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
+pub use speech_replicas::SpeechReplicas;
 pub use speech_route::{
     DEFAULT_SPEECH_UPLOAD_BYTES, OwnedSpeechRequest, OwnedVoiceRequest, SPEECH_ROUTE, SpeechAnswer,
     SpeechAsk, SpeechModel, SpeechRequest, TRANSCRIPTIONS_ROUTE, TRANSLATIONS_ROUTE, VoiceAnswer,

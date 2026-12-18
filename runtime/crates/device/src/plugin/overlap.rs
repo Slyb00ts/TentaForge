@@ -37,7 +37,10 @@ use crate::plugin::repr::{
     PrefillChunkRepr, SampledPickRepr, SamplingParamsRepr, SeatContextRepr, SliceRepr,
     VerifyRunInput, VerifyRunRepr,
 };
-use crate::plugin::repr::{DraftProposalRepr, SpeculativePickRepr};
+use crate::plugin::repr::{
+    DraftProposalRepr, SpeculativePickRepr, SpeechPatchesInfoRepr, SpeechStepAnswerRepr,
+    SpeechStepInput, SpeechStepRowRepr,
+};
 use crate::plugin::status::Status;
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -298,6 +301,15 @@ pub enum StepWord<'a, 'b> {
         rows: &'a mut [&'b mut [f32]],
         presence: &'a mut [u8],
     },
+    /// `step_speech_rows` (ABI 87, group 51): a speech model's round, each row's answer written into `answers`, one a
+    /// row. It crosses so the replicas of a speech model step their cards at once (ADR-0071).
+    StepSpeechRows {
+        executable: ExecutableHandle,
+        seat: &'a SeatContextRepr,
+        rows: &'a [SpeechStepInput<'a>],
+        destinations: &'a mut [&'b mut [f32]],
+        answers: &'a mut [SpeechStepAnswerRepr],
+    },
 }
 
 impl StepWord<'_, '_> {
@@ -318,6 +330,7 @@ impl StepWord<'_, '_> {
             Self::VerifySpeculative { .. } => GroupFunction::VerifySpeculative,
             Self::DraftSampled { .. } => GroupFunction::DraftSampled,
             Self::CollectStep { .. } => GroupFunction::CollectStep,
+            Self::StepSpeechRows { .. } => GroupFunction::StepSpeechRows,
         }
     }
 
@@ -454,6 +467,22 @@ impl StepWord<'_, '_> {
                 rows,
                 presence,
             } => adapter.collect_step(executable, ticket, rows, presence),
+            Self::StepSpeechRows {
+                executable,
+                seat,
+                rows,
+                destinations,
+                answers,
+            } => {
+                let answered = adapter.step_speech_rows(executable, seat, rows, destinations)?;
+                if answered.len() != answers.len() {
+                    return Err(PluginRefusal::MalformedBuffer {
+                        function: GroupFunction::StepSpeechRows,
+                    });
+                }
+                answers.copy_from_slice(&answered);
+                Ok(answers.len() as u64)
+            }
         }
     }
 }
@@ -510,6 +539,15 @@ pub(crate) type DraftSampledCall = extern "C" fn(
     *mut u64,
 ) -> Status;
 
+/// The C function of `step_speech_rows` (ABI 87), as group 51's table spells it: no out parameter, an answer a row.
+pub(crate) type StepSpeechRowsCall = extern "C" fn(
+    ExecutableHandle,
+    *const SeatContextRepr,
+    SliceRepr<SpeechStepRowRepr>,
+    SliceRepr<MutSliceRepr<f32>>,
+    MutSliceRepr<SpeechStepAnswerRepr>,
+) -> Status;
+
 /// **The record buffers a crossing word lends its C call**, each for the call alone.
 #[derive(Default)]
 pub(crate) struct Lent<'x> {
@@ -520,6 +558,8 @@ pub(crate) struct Lent<'x> {
     proposals: Option<&'x mut [DraftProposalRepr]>,
     /// A chunk run's out parameter (ABI 72), written by the backend on a refusal too.
     completed: Option<&'x mut u64>,
+    /// A speech round's answers (ABI 87), one a row.
+    speech: Option<&'x mut [SpeechStepAnswerRepr]>,
 }
 
 /// The C function of a word that crosses, with the argument storage it reads.
@@ -686,6 +726,13 @@ pub(crate) enum PreparedCall {
         ticket: u64,
         destinations: Vec<MutSliceRepr<f32>>,
     },
+    StepSpeechRows {
+        call: StepSpeechRowsCall,
+        executable: ExecutableHandle,
+        seat: *const SeatContextRepr,
+        rows: Vec<SpeechStepRowRepr>,
+        destinations: Vec<MutSliceRepr<f32>>,
+    },
 }
 
 impl PreparedCall {
@@ -704,6 +751,7 @@ impl PreparedCall {
             Self::VerifySpeculative { .. } => GroupFunction::VerifySpeculative,
             Self::DraftSampled { .. } => GroupFunction::DraftSampled,
             Self::CollectStep { .. } => GroupFunction::CollectStep,
+            Self::StepSpeechRows { .. } => GroupFunction::StepSpeechRows,
         }
     }
 
@@ -729,6 +777,9 @@ impl PreparedCall {
         // **a chunk run writes its count into storage the check holds**, read after a refusal as after an answer: the
         // ordinary out slot below is dropped on a refusal
         let completed: Option<*mut u64> = lent.completed.map(std::ptr::from_mut);
+        let speech = lent
+            .speech
+            .map_or_else(MutSliceRepr::empty, MutSliceRepr::of);
         crate::plugin::ffi::call_out_unwitnessed(self.function(), 0_u64, |out| match self {
             Self::StepRows {
                 call,
@@ -919,6 +970,20 @@ impl PreparedCall {
                 presence,
                 out,
             ),
+            // the word has no out parameter: its answer is a record a row, and the count is the check's
+            Self::StepSpeechRows {
+                call,
+                executable,
+                seat,
+                rows,
+                destinations,
+            } => call(
+                *executable,
+                *seat,
+                SliceRepr::of(rows),
+                SliceRepr::of(destinations),
+                speech,
+            ),
         })
     }
 }
@@ -989,6 +1054,14 @@ pub(crate) enum AnswerCheck<'a> {
     Drafted {
         params: SamplingParamsRepr,
         proposals: &'a mut [DraftProposalRepr],
+    },
+    /// Every row of a speech round answered by its rule (`step_speech_rows`, ABI 87), against its destination's length;
+    /// the records are lent to the C call and read here once it returned.
+    SpeechRows {
+        /// The model's facts, boxed: a crossing is moved whole, and they are its largest part.
+        info: Box<SpeechPatchesInfoRepr>,
+        lengths: Vec<usize>,
+        answers: &'a mut [SpeechStepAnswerRepr],
     },
     /// `step_rows`' rule for the collect of an enqueued step ticket (ABI 36): the ticket is
     /// retired by the settle, as the ordinary `collect_step` retires it.
@@ -1119,6 +1192,10 @@ impl<'a> StepCrossing<'a> {
                     },
                     AnswerCheck::ChunkRun { completed, .. } => Lent {
                         completed: Some(&mut **completed),
+                        ..Lent::default()
+                    },
+                    AnswerCheck::SpeechRows { answers, .. } => Lent {
+                        speech: Some(&mut **answers),
                         ..Lent::default()
                     },
                     AnswerCheck::Counted(_) | AnswerCheck::AtMost(_) => Lent::default(),
@@ -1281,6 +1358,24 @@ impl AnswerCheck<'_> {
             Self::Drafted { params, proposals } => {
                 crate::plugin::repr::admit_draft_sampled_answer(answer, params, proposals, u32::MAX)
                     .map(|()| answer)
+            }
+            // a row left unanswered, or answered with samples it cannot have written, has left audio the host cannot
+            // trust
+            Self::SpeechRows {
+                info,
+                lengths,
+                answers,
+            } => {
+                if answers.len() == lengths.len()
+                    && answers
+                        .iter()
+                        .zip(lengths)
+                        .all(|(row, length)| row.admit(info, *length).is_ok())
+                {
+                    Ok(answers.len() as u64)
+                } else {
+                    Err(PluginRefusal::MalformedBuffer { function })
+                }
             }
         }
     }

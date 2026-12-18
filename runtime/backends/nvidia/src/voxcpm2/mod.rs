@@ -53,14 +53,49 @@ fn invalid(reason: impl Into<String>) -> EngineError {
     EngineError(format!("voxcpm2: {}", reason.into()))
 }
 
-/// **Whether a step product of `n` rows of `k` over `m` tokens runs the tiny tile**: to 16 tokens always, and to
-/// [`q8_gemm_f16::F16_TINY_LIMIT`] where its plane holds at least [`TINY_PAST_16_VALUES`] weights. Its many one-warp
-/// blocks read such a plane faster than the small tile; a smaller plane's few blocks do not. Measured on the GB10 over the
-/// release's layers, L2 cold, at 22 tokens (the DiT's rows of one seat): the DiT's gate|up 53.3 against 57.6 us and its
-/// down 27.1 against 28.9, an LM's gate|up 151.2 against 198.2 and its down 77.7 against 93.9; the DiT's qkv (2.6M
-/// weights) 29.4 against 20.9 and its o (2.1M) 16.5 against 12.8. All four tiles answer the same bits.
-const fn tiny_step(n: u32, k: u32, m: u32) -> bool {
-    m <= 16 || (m <= q8_gemm_f16::F16_TINY_LIMIT && n as u64 * k as u64 >= TINY_PAST_16_VALUES)
+/// **Where a target runs the tiny step tile** ([`tiny_step`]): from `from` tokens to `to` on every plane, and to
+/// `large_to` on a plane of at least [`TINY_PAST_16_VALUES`] weights. All four tiles answer the same bits
+/// (`the_step_tiles_answer_the_same_bits`), so a row is speed alone; the bounds are a function of a product's own token
+/// count, never of who asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TinyRows {
+    from: u32,
+    to: u32,
+    large_to: u32,
+}
+
+/// **The tiny tile's rows by target** (`the_step_tiles_timed_on_the_release`, the release's layers, L2 cold).
+///
+/// The GB10 (sm_121a): to 16 tokens always, and to [`q8_gemm_f16::F16_TINY_LIMIT`] on a large plane. At 22 tokens (the
+/// DiT's rows of one seat) the DiT's gate|up 53.3 against 57.6 us and its down 27.1 against 28.9, an LM's gate|up 151.2
+/// against 198.2 and its down 77.7 against 93.9; the DiT's qkv (2.6M weights) 29.4 against 20.9 and its o (2.1M) 16.5
+/// against 12.8. sm_89 is not measured and keeps the GB10's row.
+///
+/// The 3090 (sm_86, 2026-12-18): 3 to 8 tokens on every plane. Its one-warp blocks win where a product's tokens fill
+/// one block of eight (an LM's four planes at 8 tokens 88.5 against 151.9 us, at 4 174.1 against 193.0); the small tile
+/// wins at one token (233.9 against 260.1), at 12 to 32 on every plane but the DiT's o and down (an LM's four at 16 100.6
+/// against 131.1, at 32 126.8 against 226.2) and at 22 on the DiT's gate|up and down (65.7 against 69.7).
+const fn tiny_rows(target: Target) -> TinyRows {
+    match target {
+        Target::Sm86 => TinyRows {
+            from: 3,
+            to: 8,
+            large_to: 8,
+        },
+        Target::Sm89 | Target::Sm121a => TinyRows {
+            from: 1,
+            to: 16,
+            large_to: q8_gemm_f16::F16_TINY_LIMIT,
+        },
+    }
+}
+
+/// **Whether a step product of `n` rows of `k` over `m` tokens runs the tiny tile** on a target whose row is `rows`
+/// ([`tiny_rows`]): its many one-warp blocks read a few tokens' plane faster than the small tile where the row says so.
+const fn tiny_step(rows: TinyRows, n: u32, k: u32, m: u32) -> bool {
+    m >= rows.from
+        && m <= q8_gemm_f16::F16_TINY_LIMIT
+        && (m <= rows.to || (m <= rows.large_to && n as u64 * k as u64 >= TINY_PAST_16_VALUES))
 }
 
 /// The weights from which a plane runs the tiny tile past 16 tokens ([`tiny_step`]): 1,024 x 4,096.
@@ -483,6 +518,8 @@ struct Kernels {
     half: Function,
     half_matvec: [Function; 3],
     multiprocessors: u32,
+    /// The target's row of [`tiny_rows`].
+    tiny: TinyRows,
     rope_store: Function,
     cache_attend: Function,
     segment_attend: Function,
@@ -544,6 +581,7 @@ impl Kernels {
                 load_kernel(card, e(f16_gemm::f16_matvec_tiled(target, 4))?, &mut keep)?,
             ],
             multiprocessors: card.info().multiprocessors,
+            tiny: tiny_rows(target),
             rope_store: load_kernel(card, e(vk::vox_rope_store(target))?, &mut keep)?,
             cache_attend: load_kernel(card, e(vk::vox_cache_attend(target))?, &mut keep)?,
             segment_attend: load_kernel(card, e(vk::vox_segment_attend(target))?, &mut keep)?,
@@ -1852,7 +1890,7 @@ impl VoxModel {
                 if residual.is_some() || out_stride != product.n() {
                     return Err(invalid("a step product writes dense rows of its own"));
                 }
-                let (function, config) = if tiny_step(n, k, m32)
+                let (function, config) = if tiny_step(self.kernels.tiny, n, k, m32)
                     && let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k, n, m32)
                 {
                     (&self.kernels.step_tiny, Some(config))

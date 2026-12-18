@@ -3490,9 +3490,26 @@ impl ExecutionFront {
             GroupFunction::StepSpeechRows,
         )?;
         executable.check(GroupFunction::StepSpeechRows)?;
-        self.session.call(GroupFunction::StepSpeechRows, |adapter| {
-            adapter.step_speech_rows(executable.handle, workspace, rows, destinations)
-        })
+        // the round crosses (TF-P02-117): a replica's card computes while another's host turn runs (ADR-0071)
+        let mut answers = Vec::new();
+        answers
+            .try_reserve_exact(rows.len())
+            .map_err(|_| PluginRefusal::MalformedBuffer {
+                function: GroupFunction::StepSpeechRows,
+            })?;
+        answers.resize(
+            rows.len(),
+            crate::plugin::repr::SpeechStepAnswerRepr::UNWRITTEN,
+        );
+        self.session
+            .call_crossing(crate::plugin::overlap::StepWord::StepSpeechRows {
+                executable: executable.handle,
+                seat: workspace,
+                rows,
+                destinations,
+                answers: &mut answers,
+            })?;
+        Ok(answers)
     }
 
     /// **Pairs a vision tower model with a text model (ABI 38, `tower-attachment`)**, slot for

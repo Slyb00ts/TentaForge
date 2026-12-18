@@ -1820,7 +1820,7 @@ fn card_working_parts(
         if manifest.profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE
             && let Some(metadata) = &beside.metadata
         {
-            let price = crate::voxcpm2::VoxPrice::of(metadata)
+            let price = crate::voxcpm2::VoxPrice::of(metadata, integrated)
                 .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
             parts.device_weights = price.weights;
             parts.pass_scratch = vec![price.steps];

@@ -589,7 +589,7 @@ fn emit_warp_sum(k: &mut KernelBuilder, v: Reg) {
 /// Builds `vox_cache_attend`: the attention of each of `m` query rows (`q` `[row][q_heads][128]`, `q_stride` floats a
 /// row) over its seat's cached positions `0 .. lens[row]` (`firsts[row]`: the row's first entry of `table`), into `out`
 /// (`[row][q_heads][128]`, dense, `f16`: the output product's operand). A block is a (row, query head); its warp `w` walks the positions `p ≡ w (mod 4)` in
-/// ascending order with an online softmax (`exp` [`emit_exp`]'s), each lane holding 4 of the head's elements, a score
+/// ascending order (a cache block's four at a time: one table entry, their keys and values loaded together) with an online softmax (`exp` [`emit_exp`]'s), each lane holding 4 of the head's elements, a score
 /// the butterfly sum of the lanes' products times `scale`; the four warps' records are combined in ascending warp
 /// order. Block `(128, 1, 1)`, grid `(m, q_heads, 1)`.
 ///
@@ -680,16 +680,22 @@ pub fn vox_cache_attend(target: Target) -> Result<PtxKernel, EmitError> {
     let o: Vec<Reg> = (0..4).map(|_| f(&mut k)).collect();
     let kv: Vec<Reg> = (0..4).map(|_| f(&mut k)).collect();
     let hs: Vec<Reg> = (0..4).map(|_| k.reg(RegClass::B16)).collect();
-    let (w0, w1) = (r(&mut k), r(&mut k));
     k.line(format!("mov.b32 {mx}, 0fFF800000;"));
     k.line(format!("mov.b32 {sum}, 0f00000000;"));
     for v in &o {
         k.line(format!("mov.b32 {v}, 0f00000000;"));
     }
-    k.line(format!("mov.u32 {pos}, {warp};"));
     // the lane's element offset inside a head, in halves
     let lane_off = r(&mut k);
     k.line(format!("shl.b32 {lane_off}, {lane}, 2;"));
+    // a warp walks its positions a cache block at a time: the block's one table entry, then its four positions' keys and
+    // values loaded together (a position past `len` loads nothing), then the four in ascending order, each the one
+    // position's arithmetic as before, so the bits are a position at a time's (2026-12-18: one position a turn waited a
+    // table entry, then a key, then a value, about 1 us a position on the 3090)
+    let per_block = CACHE_BLOCK / ATTEND_WARPS;
+    let kw: Vec<[Reg; 2]> = (0..per_block).map(|_| [r(&mut k), r(&mut k)]).collect();
+    let vw: Vec<[Reg; 2]> = (0..per_block).map(|_| [r(&mut k), r(&mut k)]).collect();
+    k.line(format!("mov.u32 {pos}, {warp};"));
     k.label("walk")?;
     k.line(format!("setp.ge.u32 {p}, {pos}, {len};"));
     k.line(format!("@{p} bra walked;"));
@@ -708,38 +714,60 @@ pub fn vox_cache_attend(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mul.wide.u32 {addr}, {block}, 2;"));
     k.line(format!("add.u64 {kaddr}, {addr}, {keys};"));
     k.line(format!("add.u64 {vaddr}, {addr}, {values};"));
-    k.line(format!("ld.global.v2.u32 {{{w0}, {w1}}}, [{kaddr}];"));
-    k.line(format!("mov.b32 {{{}, {}}}, {w0};", hs[0], hs[1]));
-    k.line(format!("mov.b32 {{{}, {}}}, {w1};", hs[2], hs[3]));
-    for c in 0..4 {
-        k.line(format!("cvt.f32.f16 {}, {};", kv[c], hs[c]));
-    }
-    k.line(format!("mul.rn.f32 {score}, {}, {};", qv[0], kv[0]));
-    for c in 1..4 {
+    let step = u64::from(ATTEND_WARPS * HEAD_WIDTH * 2);
+    for j in 0..per_block as usize {
         k.line(format!(
-            "fma.rn.f32 {score}, {}, {}, {score};",
-            qv[c], kv[c]
+            "add.u32 {tmp}, {pos}, {};",
+            j as u32 * ATTEND_WARPS
+        ));
+        k.line(format!("setp.lt.u32 {p}, {tmp}, {len};"));
+        k.line(format!(
+            "@{p} ld.global.v2.u32 {{{}, {}}}, [{kaddr}+{}];",
+            kw[j][0],
+            kw[j][1],
+            j as u64 * step
+        ));
+        k.line(format!(
+            "@{p} ld.global.v2.u32 {{{}, {}}}, [{vaddr}+{}];",
+            vw[j][0],
+            vw[j][1],
+            j as u64 * step
         ));
     }
-    emit_warp_sum(&mut k, score);
-    k.line(format!("mul.rn.f32 {score}, {score}, {scale};"));
-    // online softmax: m' = max(m, s); corr = exp(m - m'); w = exp(s - m')
-    k.line(format!("max.f32 {kf}, {mx}, {score};"));
-    k.line(format!("sub.rn.f32 {corr}, {mx}, {kf};"));
-    let ce = emit_exp(&mut k, corr);
-    k.line(format!("sub.rn.f32 {wgt}, {score}, {kf};"));
-    let we = emit_exp(&mut k, wgt);
-    k.line(format!("mov.b32 {mx}, {kf};"));
-    k.line(format!("fma.rn.f32 {sum}, {sum}, {ce}, {we};"));
-    k.line(format!("ld.global.v2.u32 {{{w0}, {w1}}}, [{vaddr}];"));
-    k.line(format!("mov.b32 {{{}, {}}}, {w0};", hs[0], hs[1]));
-    k.line(format!("mov.b32 {{{}, {}}}, {w1};", hs[2], hs[3]));
-    for c in 0..4 {
-        k.line(format!("cvt.f32.f16 {}, {};", kv[c], hs[c]));
-        k.line(format!("mul.rn.f32 {}, {}, {ce};", o[c], o[c]));
-        k.line(format!("fma.rn.f32 {}, {we}, {}, {};", o[c], kv[c], o[c]));
+    for j in 0..per_block as usize {
+        k.line(format!("setp.ge.u32 {p}, {pos}, {len};"));
+        k.line(format!("@{p} bra walked;"));
+        k.line(format!("mov.b32 {{{}, {}}}, {};", hs[0], hs[1], kw[j][0]));
+        k.line(format!("mov.b32 {{{}, {}}}, {};", hs[2], hs[3], kw[j][1]));
+        for c in 0..4 {
+            k.line(format!("cvt.f32.f16 {}, {};", kv[c], hs[c]));
+        }
+        k.line(format!("mul.rn.f32 {score}, {}, {};", qv[0], kv[0]));
+        for c in 1..4 {
+            k.line(format!(
+                "fma.rn.f32 {score}, {}, {}, {score};",
+                qv[c], kv[c]
+            ));
+        }
+        emit_warp_sum(&mut k, score);
+        k.line(format!("mul.rn.f32 {score}, {score}, {scale};"));
+        // online softmax: m' = max(m, s); corr = exp(m - m'); w = exp(s - m')
+        k.line(format!("max.f32 {kf}, {mx}, {score};"));
+        k.line(format!("sub.rn.f32 {corr}, {mx}, {kf};"));
+        let ce = emit_exp(&mut k, corr);
+        k.line(format!("sub.rn.f32 {wgt}, {score}, {kf};"));
+        let we = emit_exp(&mut k, wgt);
+        k.line(format!("mov.b32 {mx}, {kf};"));
+        k.line(format!("fma.rn.f32 {sum}, {sum}, {ce}, {we};"));
+        k.line(format!("mov.b32 {{{}, {}}}, {};", hs[0], hs[1], vw[j][0]));
+        k.line(format!("mov.b32 {{{}, {}}}, {};", hs[2], hs[3], vw[j][1]));
+        for c in 0..4 {
+            k.line(format!("cvt.f32.f16 {}, {};", kv[c], hs[c]));
+            k.line(format!("mul.rn.f32 {}, {}, {ce};", o[c], o[c]));
+            k.line(format!("fma.rn.f32 {}, {we}, {}, {};", o[c], kv[c], o[c]));
+        }
+        k.line(format!("add.u32 {pos}, {pos}, {ATTEND_WARPS};"));
     }
-    k.line(format!("add.u32 {pos}, {pos}, {ATTEND_WARPS};"));
     k.line("bra walk;");
     k.label("walked")?;
     // the warp's record into shared memory: [warp][out 128, max, sum, 2 unused]

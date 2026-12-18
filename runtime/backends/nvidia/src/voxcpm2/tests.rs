@@ -1383,7 +1383,7 @@ fn the_step_tiles_timed_on_the_release() {
                 pick(&stack.layers[0], part).k(),
             );
             let bytes = (n * kk) as f64 * 272.0 / 256.0;
-            for m in [1usize, 8, 16, 22, 32, 44, 88, 176, 352, 512, 704] {
+            for m in [1usize, 2, 3, 4, 5, 6, 8, 12, 16, 22, 32, 44, 88, 176, 352, 512, 704] {
                 let x = model.card().alloc(m * kk * 2).expect("x");
                 x.fill(0x3c).expect("x");
                 let out = model.card().alloc(m * n * 4).expect("out");
@@ -1736,8 +1736,8 @@ fn the_price_holds_the_engines_card_bytes() {
     let path = tenta_test_models::cached(RELEASE);
     let (artifact, _) = tenta_serving::voxcpm2_artifact::artifact_from_path(Path::new(&path))
         .expect("the artifact");
-    let price = VoxPrice::of(&artifact.metadata).expect("the price");
     let (card, target) = open_card();
+    let price = VoxPrice::of(&artifact.metadata, card.info().integrated).expect("the price");
     let mut file = GgufTensors::open(Path::new(&path)).expect("the release");
     let arena = ResidentArena::of_gguf(&mut file).expect("the arena");
     let planes = ArenaPlane::of_sources(&artifact.metadata.sources).expect("the planes");

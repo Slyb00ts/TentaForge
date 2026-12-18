@@ -20450,6 +20450,21 @@ fn execute(
              speech model takes none",
         ));
     }
+    // **Only VoxCPM2 serves replicas of a speech model** (ADR-0071): a Whisper model, a Piper or a Supertonic voice
+    // runs on the one device the host loads on, so `--devices` beside one of them is refused by name, not read by nothing
+    if !arguments.devices.is_empty()
+        && arguments.models.iter().any(|declared| {
+            piper_road::is_piper_voice(&declared.path)
+                || whisper_road::is_whisper_model(&declared.path)
+                || supertonic_road::is_supertonic_bundle(&declared.path)
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--devices serves a replica a card of a VoxCPM2 model only; a Whisper model, a Piper or a Supertonic \
+             voice runs on the one device the host loads on",
+        ));
+    }
     // **A Supertonic-3 voice is a directory of four ONNX graphs, and takes the speech road through
     // the tensor graph group** (TF-P02-082), ahead of the Piper and the graph ones.
     if arguments

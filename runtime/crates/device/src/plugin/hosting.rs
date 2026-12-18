@@ -8993,51 +8993,20 @@ impl TrustedModelTransport for InProcessAdapter {
         rows: &[crate::plugin::repr::SpeechStepInput<'_>],
         destinations: &mut [&mut [f32]],
     ) -> PluginResult<Vec<crate::plugin::repr::SpeechStepAnswerRepr>> {
-        use crate::plugin::repr::{MutSliceRepr, SliceRepr, SpeechStepAnswerRepr};
-        let function = GroupFunction::StepSpeechRows;
-        self.admit_seat_call(workspace, function, false)?;
-        let info = self.speech_patches_of(workspace, function)?;
-        let lengths: Vec<usize> = destinations.iter().map(|d| d.len()).collect();
-        crate::plugin::repr::admit_speech_rows(&info, rows, &lengths)?;
-        // the context names the workspace; each row's seat is held to every live ticket
-        self.refuse_live_slots(
-            workspace.workspace,
-            rows.iter().map(|row| row.slot),
-            function,
-        )?;
-        let step = self
-            .speech_patches_table()?
-            .step_speech_rows
-            .ok_or(PluginRefusal::MissingOutput { function })?;
-        // Every pointer in the representations borrows `rows` and `destinations`, which outlive the call.
-        let reprs: Vec<crate::plugin::repr::SpeechStepRowRepr> =
-            rows.iter().map(|row| row.repr()).collect();
-        let mut dests: Vec<MutSliceRepr<f32>> = Vec::new();
-        try_reserve_exact_vec(&mut dests, destinations.len(), function)?;
-        for destination in destinations.iter_mut() {
-            dests.push(MutSliceRepr::of(destination));
-        }
-        let mut answers = vec![SpeechStepAnswerRepr::UNWRITTEN; rows.len()];
-        let answers_slice = MutSliceRepr::of(&mut answers);
-        match ffi::call(function, || {
-            step(
-                executable,
-                workspace,
-                SliceRepr::of(&reprs),
-                SliceRepr::of(&dests),
-                answers_slice,
-            )
-        }) {
-            Ok(()) => {}
-            Err(error) => return Err(self.fenced_if_uncertain(error)),
-        }
-        // A row left unanswered, or answered with samples it cannot have written, has left audio the host cannot trust.
-        for (answer, length) in answers.iter().zip(&lengths) {
-            if answer.admit(&info, *length).is_err() {
-                self.fence_post_callback();
-                return Err(PluginRefusal::MalformedBuffer { function });
-            }
-        }
+        let mut answers = Vec::new();
+        try_reserve_exact_vec(&mut answers, rows.len(), GroupFunction::StepSpeechRows)?;
+        answers.resize(
+            rows.len(),
+            crate::plugin::repr::SpeechStepAnswerRepr::UNWRITTEN,
+        );
+        let crossing = self.prepare_step(crate::plugin::overlap::StepWord::StepSpeechRows {
+            executable,
+            seat: workspace,
+            rows,
+            destinations,
+            answers: &mut answers,
+        })?;
+        self.settle_crossed(crossing.cross())?;
         Ok(answers)
     }
 
@@ -11834,6 +11803,48 @@ impl InProcessAdapter {
                         speculative,
                         drafts,
                         vocabulary,
+                    },
+                    lost,
+                ))
+            }
+            StepWord::StepSpeechRows {
+                executable,
+                seat,
+                rows,
+                destinations,
+                answers,
+            } => {
+                self.admit_seat_call(seat, function, false)?;
+                let info = self.speech_patches_of(seat, function)?;
+                let lengths: Vec<usize> = destinations.iter().map(|d| d.len()).collect();
+                crate::plugin::repr::admit_speech_rows(&info, rows, &lengths)?;
+                // the context names the workspace; each row's seat is held to every live ticket
+                self.refuse_live_slots(seat.workspace, rows.iter().map(|row| row.slot), function)?;
+                if answers.len() != rows.len() {
+                    return Err(PluginRefusal::MalformedBuffer { function });
+                }
+                let lost = self.loss_scope(seat);
+                let call = self
+                    .speech_patches_table()?
+                    .step_speech_rows
+                    .ok_or(PluginRefusal::MissingOutput { function })?;
+                // every pointer in the representations borrows `rows` and `destinations`, which outlive the crossing
+                let reprs: Vec<crate::plugin::repr::SpeechStepRowRepr> =
+                    rows.iter().map(|row| row.repr()).collect();
+                let destinations = destinations_of(destinations, function)?;
+                answers.fill(crate::plugin::repr::SpeechStepAnswerRepr::UNWRITTEN);
+                Ok(StepCrossing::prepared(
+                    PreparedCall::StepSpeechRows {
+                        call,
+                        executable,
+                        seat,
+                        rows: reprs,
+                        destinations,
+                    },
+                    AnswerCheck::SpeechRows {
+                        info: Box::new(info),
+                        lengths,
+                        answers,
                     },
                     lost,
                 ))

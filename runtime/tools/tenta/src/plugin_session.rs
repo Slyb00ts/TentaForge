@@ -7427,25 +7427,25 @@ impl PluginHost {
         Ok(session)
     }
 
-    /// **Loads a VoxCPM2 file as a resident speech model on `seats` seat ids of its own row** (ADR-0071, TF-P02-082):
-    /// the artifact's chunks written through the same begin, write and seal words every model takes, under the profile
-    /// `voxcpm2`, its seats' keys, values and stream state records of one pool under `pool` (`POOL_ONE_BUDGET` and `P`
-    /// where the plan names the one-budget accounting). The row is the command's only one.
-    pub(crate) fn load_voxcpm2(
-        &self,
-        artifact: &tenta_serving::voxcpm2_artifact::VoxArtifact,
-        file: &[u8],
-        seats: u32,
-        pool: (u32, u64),
-    ) -> io::Result<PluginSession> {
-        let slot: SourceBody = Rc::new(OriginalPreparedSourceSlot::prepare(
-            0,
-            tenta_serving::moe_artifact::RoutedEngine::Declared,
-            tenta_serving::products::ProductTable::of_backend(
-                tenta_serving::graph::AMD_REALIZATION_ID,
-                tenta_serving::producer::WeightBridges::NONE,
-            ),
-        ));
+    /// **Publishes a VoxCPM2 command's source rows** (ADR-0071, TF-P02-082): one row on the host's loading card where
+    /// `cards` is empty, else one a card, row `i` opened on `cards[i]` (the replicas of `serve --devices`, each loaded by
+    /// [`Self::load_voxcpm2`]). The rows are published together, as a replica group's are: the startup construction is
+    /// the command's one.
+    pub(crate) fn publish_voxcpm2_rows(&self, cards: &[u64]) -> io::Result<Vec<SourceBody>> {
+        let rows = cards.len().max(1);
+        let slots: Vec<SourceBody> = (0..rows)
+            .map(|_| {
+                Rc::new(OriginalPreparedSourceSlot::prepare(
+                    0,
+                    tenta_serving::moe_artifact::RoutedEngine::Declared,
+                    tenta_serving::products::ProductTable::of_backend(
+                        tenta_serving::graph::AMD_REALIZATION_ID,
+                        tenta_serving::producer::WeightBridges::NONE,
+                    ),
+                ))
+            })
+            .collect();
+        let elsewhere: Vec<(usize, u64)> = cards.iter().copied().enumerate().collect();
         let startup = self
             .startup
             .borrow_mut()
@@ -7455,18 +7455,33 @@ impl PluginHost {
             &self.execution,
             &self.port,
             self.ordinal.get(),
-            &[],
+            &elsewhere,
             startup,
-            std::slice::from_ref(&slot),
+            &slots,
         )
         .map_err(|refusal| refusal.error)?;
         *self.sources.borrow_mut() = Some(published);
+        Ok(slots)
+    }
+
+    /// **Loads a VoxCPM2 file as a resident speech model on `seats` seat ids of the row `slot`** (ADR-0071,
+    /// TF-P02-082; a row of [`Self::publish_voxcpm2_rows`]): the artifact's chunks written through the same begin, write
+    /// and seal words every model takes, under the profile `voxcpm2`, its seats' keys, values and stream state records of
+    /// one pool under `pool` (`POOL_ONE_BUDGET` and `P` where the plan names the one-budget accounting).
+    pub(crate) fn load_voxcpm2(
+        &self,
+        slot: &SourceBody,
+        artifact: &tenta_serving::voxcpm2_artifact::VoxArtifact,
+        file: &[u8],
+        seats: u32,
+        pool: (u32, u64),
+    ) -> io::Result<PluginSession> {
         let opened = self
             .sources
             .borrow_mut()
             .as_mut()
             .ok_or_else(|| io::Error::other("the VoxCPM2 source parent is not published"))?
-            .take(&slot)?;
+            .take(slot)?;
         let manifest = artifact
             .manifest
             .encode()
