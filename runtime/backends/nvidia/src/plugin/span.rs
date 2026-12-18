@@ -1047,8 +1047,12 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE {
         // **the load's peak is held to its own price** before anything is allocated: the metadata that prices it
         // ([`crate::voxcpm2::VoxPrice`]) arrives with the constants, so the workspace's plan could not ask it
-        let price = crate::voxcpm2::VoxPrice::of(&sealed.metadata, card.info().integrated)
-            .map_err(not_computed)?;
+        let price = crate::voxcpm2::VoxPrice::of(
+            &sealed.metadata,
+            crate::engine::target_of(card).ok(),
+            card.info().integrated,
+        )
+        .map_err(not_computed)?;
         let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
         let room = report.device_free.saturating_sub(report.driver_headroom);
         let beside = price.weights + price.steps + price.graphs;

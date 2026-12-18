@@ -67,6 +67,7 @@ pub mod stream_routed;
 pub mod top_candidates;
 pub mod vision_kernels;
 pub mod vits_kernels;
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+// the engine that runs it is Linux and Windows only
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) mod voxcpm2;
 pub mod whisper_kernels;

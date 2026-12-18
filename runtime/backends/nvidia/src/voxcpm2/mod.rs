@@ -50,7 +50,7 @@ mod step;
 #[cfg(test)]
 use engine::VoxPatch;
 pub(crate) use engine::{VoxEngine, VoxPrompt, VoxRow};
-pub(crate) use price::{GRAPH_NODES, PROMPT_CHUNK, VoxPrice, graph_budget_bytes};
+pub(crate) use price::{GRAPHS, GraphBudget, PROMPT_CHUNK, VoxPrice, graph_budget};
 pub(crate) use tenta_voxcpm2::served::REFERENCE_WINDOW_PATCHES;
 
 #[cfg(test)]
@@ -594,6 +594,8 @@ struct Kernels {
     tiny: TinyRows,
     /// The target's row of [`pairs_rows`].
     pairs: PairsRows,
+    /// The target's graph budget ([`graph_budget`]).
+    graphs: GraphBudget,
     rope_store: Function,
     cache_attend: Function,
     /// A prompt pass's attention on the matrix unit ([`paged_flash::paged_flash_prompt_tiles_f16`]).
@@ -694,6 +696,7 @@ impl Kernels {
             multiprocessors: card.info().multiprocessors,
             tiny: tiny_rows(target),
             pairs: pairs_rows(target),
+            graphs: graph_budget(Some(target)),
             rope_store: load_kernel(card, e(vk::vox_rope_store(target))?, &mut keep)?,
             cache_attend: load_kernel(card, e(vk::vox_cache_attend(target))?, &mut keep)?,
             prompt_attend: load_kernel(
@@ -4190,5 +4193,10 @@ impl VoxModel {
 
     pub fn card(&self) -> &Arc<Card> {
         &self.card
+    }
+
+    /// The graph budget of the target the model's kernels were built for.
+    pub(crate) const fn graph_budget(&self) -> GraphBudget {
+        self.kernels.graphs
     }
 }

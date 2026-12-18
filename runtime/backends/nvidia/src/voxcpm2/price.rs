@@ -4,10 +4,10 @@
 //              one budget, the working-set words): the card's span of step planes and the products laid out again from the other planes, the
 //              step buffers of a prompt pass and a round, and the recorded graphs' budget, each buffer at what the card's
 //              allocation granule makes of it. The seal's count is held to it on the card.
-// Example: let price = VoxPrice::of(&metadata, integrated)?;
+// Example: let price = VoxPrice::of(&metadata, Some(target), integrated)?;
 // =============================================================================
 
-use super::{R, VoxSizes, admitted};
+use super::{R, Target, VoxSizes, admitted};
 use crate::emitter::kernels::f16_gemm;
 use crate::engine::held::held_bytes;
 use tenta_execution_artifact::{ResidentMetadata, VoxPlaneForm};
@@ -20,22 +20,81 @@ use tenta_voxcpm2::shape::VoxShape;
 /// 167.3), and every tile, the norms and the attention answer a row's bits whatever the pass holds.
 pub(crate) const PROMPT_CHUNK: usize = 704;
 
-/// **The nodes the engine's recorded graphs hold at once** (patch and walk graphs together, the least recently replayed
-/// dropped before a new one is instantiated): the default schedule's graphs the build records, a patch graph at the
-/// default 10 flow steps for every round of 1 to 32 seats and a walk graph for each, as the GB10 counts them
-/// (`the_graphs_hold_their_budget_across_a_replacement` holds the build's count to this figure): a patch graph is 1,163
-/// nodes where the round's DiT rows take no short tail beside the wide tile and 1,271 at 12 to 14 seats (the qkv's tail,
-/// `wide_before_a_tail`), and a walk graph 452 at any seat count: 29 x 1,163 + 3 x 1,271 + 32 x 452 = 52,004 (the
-/// decoder's twelve narrow units fused, `vox_unit`: three launches a unit where five were). The largest graph any schedule records (a patch graph of 32
-/// steps, 3,715 nodes and its tail's) fits it many times over, so a schedule past the default replaces the
-/// default graphs it needs room from, one by one.
-pub(crate) const GRAPH_NODES: usize = 52_004;
-/// **The card bytes a recorded graph's node is priced at**: a served start on the GB10 held 139,124,736 B for the 52,018
-/// nodes its build kept (2,674.5 B a node; the `vram_parts` line's holding past every other part), rounded up to 16 B.
-/// (A lone first graph takes more a node, 3,865 B: the graphs' first pieces of the card.)
-pub(crate) const GRAPH_NODE_BYTES: u64 = 2_688;
+/// **The most graphs the engine's recorded graphs number at once**: the default build's, a patch graph at the default
+/// flow steps and a walk graph for every round of 1 to `SPEECH_STEP_MAX_ROWS` seats. A card that takes a graph's memory
+/// whole whatever its nodes (sm_86, [`graph_budget`]) is held to the count as well as to the nodes, so a schedule whose
+/// graphs are smaller than the default's records no more graphs than the build did.
+pub(crate) const GRAPHS: usize = 2 * tenta_device::plugin::repr::SPEECH_STEP_MAX_ROWS;
 /// What the graphs' price is rounded up to: graphs recorded on fresh memory took whole 2 MiB pieces of it.
 const GRAPH_CHUNK_BYTES: u64 = 2 << 20;
+
+/// **A target's graph budget**: the nodes the engine's recorded graphs hold at once (patch and walk graphs together, the
+/// least recently replayed dropped before a new one is instantiated, at most [`GRAPHS`] of them) and the card bytes it
+/// takes for them, a node's and a graph's. The nodes are the default build's on the target (a patch graph at the default
+/// 10 flow steps for every round of 1 to 32 seats and a walk graph for each,
+/// `the_graphs_hold_their_budget_across_a_replacement` holds the build's count to it); the largest graph any schedule
+/// records (a patch graph of 32 steps, 3,715 nodes and its tail's on the GB10) fits it many times over, so a schedule past
+/// the default replaces the default graphs it needs room from, one by one. The default build holds both the nodes and
+/// the graphs the budget allows, so what it takes of the card bounds every mix of graphs within both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphBudget {
+    /// The nodes the recorded graphs hold at once.
+    pub nodes: usize,
+    /// The card bytes a node is priced at.
+    pub node_bytes: u64,
+    /// The card bytes a graph is priced at, past its nodes'.
+    pub graph_bytes: u64,
+}
+
+impl GraphBudget {
+    /// The card bytes `graphs` graphs of `nodes` nodes in all are priced at, in whole 2 MiB pieces.
+    pub(crate) const fn bytes_of(self, nodes: usize, graphs: usize) -> u64 {
+        (nodes as u64 * self.node_bytes + graphs as u64 * self.graph_bytes)
+            .div_ceil(GRAPH_CHUNK_BYTES)
+            * GRAPH_CHUNK_BYTES
+    }
+
+    /// The card bytes the whole budget is priced and charged at: its nodes in [`GRAPHS`] graphs.
+    pub(crate) const fn bytes(self) -> u64 {
+        self.bytes_of(self.nodes, GRAPHS)
+    }
+}
+
+/// **The GB10's graph budget** (sm_121a; sm_89 has not been measured and keeps it): 52,004 nodes, as the GB10 counted
+/// the default build before the step products' fused epilogues (a patch graph 1,163 nodes where the round's DiT rows take
+/// no short tail beside the wide tile and 1,271 at 12 to 14 seats, the qkv's tail, `wide_before_a_tail`, and a walk graph
+/// 452 at any seat count: 29 x 1,163 + 3 x 1,271 + 32 x 452), each node at 2,688 B: a served start on the GB10 held
+/// 139,124,736 B for the 52,018 nodes its build kept (2,674.5 B a node; the `vram_parts` line's holding past every other
+/// part), rounded up to 16 B (a lone first graph takes more a node, 3,865 B: the graphs' first pieces of the card).
+const GB10_GRAPHS: GraphBudget = GraphBudget {
+    nodes: 52_004,
+    node_bytes: 2_688,
+    graph_bytes: 0,
+};
+
+/// **The 3090's graph budget** (sm_86): the default build's 41,696 nodes on the 3090 since the step products' fused
+/// epilogues (e4731b3b1), each graph at 6,619,136 B whatever its nodes. Measured on the 3090 on 2026-12-18 by the card's
+/// free memory over the model's load and the engine's build at 1, 2, 4, 8, 16 and 32 seats, less the ledger's count of
+/// the build's buffers: the card took 16.8, 29.4, 54.5, 107.0, 211.8 and 423.6 MB past the count for 2, 4, 8, 16, 32 and
+/// 64 graphs, 6.56 to 6.62 MB a graph and 3.7 MB more for the first graphs' pieces of the card; the build before the
+/// fusion, 51,680 nodes in the same 64 graphs, took 2 MiB more than its 41,696 nodes do, so a node is priced nothing past
+/// its graph's (about 200 B a node, inside the build's figure). A graph is priced at the whole build's fall past the
+/// count, 423,624,704 B over its 64 graphs. The modules the build loads took nothing of the card, loaded lazily or eagerly
+/// (`code`, `runtime_overhead`'s zero for sm_86).
+const SM86_GRAPHS: GraphBudget = GraphBudget {
+    nodes: 41_696,
+    node_bytes: 0,
+    graph_bytes: 6_619_136,
+};
+
+/// **The graph budget of a target's build** ([`GraphBudget`]): the 3090's for sm_86 and a card of no known target (the
+/// dearer row), the GB10's for sm_121a and sm_89.
+pub(crate) const fn graph_budget(target: Option<Target>) -> GraphBudget {
+    match target {
+        Some(Target::Sm86) | None => SM86_GRAPHS,
+        Some(Target::Sm89 | Target::Sm121a) => GB10_GRAPHS,
+    }
+}
 
 /// **The card bytes of a VoxCPM2 engine beside P**: its weights (the step planes' span and the products laid out again
 /// from the other planes) and
@@ -51,16 +110,21 @@ const GRAPH_CHUNK_BYTES: u64 = 2 << 20;
 pub(crate) struct VoxPrice {
     pub weights: u64,
     pub steps: u64,
-    /// The recorded graphs' budget ([`GRAPH_NODES`] at [`GRAPH_NODE_BYTES`]), charged at the build whatever is recorded.
+    /// The recorded graphs' budget ([`graph_budget`]'s row of the target), charged at the build whatever is recorded.
     pub graphs: u64,
 }
 
 impl VoxPrice {
-    /// The price of the model `metadata` names on a card that shares the host's memory (`integrated`) or not.
+    /// The price of the model `metadata` names on a card of `target` (none: the dearest graph row) that shares the host's
+    /// memory (`integrated`) or not.
     ///
     /// # Errors
     /// Metadata without the VoxCPM2 block or of a shape the engine does not run, or a figure past this host.
-    pub(crate) fn of(metadata: &ResidentMetadata, integrated: bool) -> R<Self> {
+    pub(crate) fn of(
+        metadata: &ResidentMetadata,
+        target: Option<Target>,
+        integrated: bool,
+    ) -> R<Self> {
         let (shape, planes, span) = admitted(metadata)?;
         let buckets = shape.sr_boundaries.len() as u64 + 1;
         let rope = (shape.max_length * shape.base_lm.head_dim * 4) as u64;
@@ -92,19 +156,9 @@ impl VoxPrice {
             weights: held_bytes([span.bytes() as u64], integrated)
                 + held_bytes(laid_again, integrated),
             steps: held_bytes(reference, integrated) + held_bytes(step, integrated),
-            graphs: graph_budget_bytes(),
+            graphs: graph_budget(target).bytes(),
         })
     }
-}
-
-/// The card bytes the engine's graph budget is priced and charged at.
-pub(crate) const fn graph_budget_bytes() -> u64 {
-    graph_bytes(GRAPH_NODES)
-}
-
-/// The card bytes graphs of `nodes` nodes are priced at ([`GRAPH_NODE_BYTES`] a node, whole 2 MiB pieces).
-pub(crate) const fn graph_bytes(nodes: usize) -> u64 {
-    (nodes as u64 * GRAPH_NODE_BYTES).div_ceil(GRAPH_CHUNK_BYTES) * GRAPH_CHUNK_BYTES
 }
 
 /// **The card buffers a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0`

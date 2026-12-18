@@ -2201,27 +2201,32 @@ fn a_packed_prompt_is_each_seats_own() {
     );
 }
 
-/// **The price holds what the engine takes of the card** (ADR-0069's one budget): the model and its engine built from
-/// the release, as the working-set words price them from its metadata alone, measured by the process's card memory
-/// over the build (a unified card's reading; a discrete card's fall is said, never asserted).
+/// **The price holds what the engine takes of the card** (ADR-0069's one budget): the model and its engine of 32 seats
+/// built from the release (the build records the whole graph budget), as the working-set words price them from its
+/// metadata alone, measured by the process's card memory over the build: a unified card's reading held to the count, a
+/// discrete card's fall held under it (the kernels' modules, which the price names nothing for, inside it).
 #[test]
-#[ignore = "the GB10 and the VoxCPM2 Q8_0 release"]
+#[ignore = "a card test: reads the VoxCPM2 Q8_0 release from the test models' directory"]
 fn the_price_holds_the_engines_card_bytes() {
+    const SEATS: usize = 32;
     let path = tenta_test_models::cached(RELEASE);
     let (artifact, _) = tenta_serving::voxcpm2_artifact::artifact_from_path(Path::new(&path))
         .expect("the artifact");
     let (card, target) = open_card();
-    let price = VoxPrice::of(&artifact.metadata, card.info().integrated).expect("the price");
+    let price =
+        VoxPrice::of(&artifact.metadata, Some(target), card.info().integrated).expect("the price");
     let mut file = GgufTensors::open(Path::new(&path)).expect("the release");
     let arena = ResidentArena::of_gguf(&mut file).expect("the arena");
     let (_, _, span) = admitted(&artifact.metadata).expect("the planes");
     let before = card.audit_before();
     let model = VoxModel::load(&card, target, &artifact.metadata, &arena.bytes).expect("the model");
-    let engine = VoxEngine::new(model, 8, (8 * 129, 129), true).expect("the engine");
+    let budget = model.graph_budget();
+    let engine = VoxEngine::new(model, SEATS, (SEATS * 129, 129), true).expect("the engine");
     eprintln!(
-        "priced: weights {} steps {} (the card's span {} of the image's {})",
+        "priced: weights {} steps {} graphs {} (the card's span {} of the image's {})",
         price.weights,
         price.steps,
+        price.graphs,
         span.bytes(),
         tenta_execution_artifact::vox_weight_length(&artifact.metadata).expect("the span")
     );
@@ -2231,11 +2236,18 @@ fn the_price_holds_the_engines_card_bytes() {
         card.ledger().backed()
     );
     // the build records the default schedule's graphs for every round of 1 to its seats: those graphs are counted
-    crate::engine::held::check_count_against_the_card(
-        &card,
-        before,
-        price.weights + price.steps + super::price::graph_bytes(engine.graph_nodes()),
-    );
+    let counted =
+        price.weights + price.steps + budget.bytes_of(engine.graph_nodes(), engine.graphs());
+    let taken = before.map(|before| card.audit_fall(before));
+    crate::engine::held::check_count_against_the_card(&card, before, counted);
+    if let Some(taken) = taken
+        && !card.info().integrated
+    {
+        assert!(
+            taken <= price.weights + price.steps + price.graphs,
+            "a discrete card took {taken} bytes over the build, past its price"
+        );
+    }
     assert!(
         engine.held_bytes() <= price.weights + price.steps,
         "the ledger holds no more than the price"
@@ -2348,8 +2360,8 @@ fn a_patch_named_again_across_a_pass_cut_counts_in_its_pass() {
 }
 
 /// **The recorded graphs hold their budget across a replacement** (the review of 963bbe2b8, its High 2): an engine of 32
-/// seats records the default schedule's 64 graphs at its build, every one kept, their nodes the budget's
-/// ([`super::price::GRAPH_NODES`], counted on the card); 16 seats under it replay them, then 16 seats under a 32-step
+/// seats records the default schedule's 64 graphs at its build, every one kept, their nodes the target's budget's
+/// ([`super::graph_budget`], counted on the card) and their count [`super::GRAPHS`]; 16 seats under it replay them, then 16 seats under a 32-step
 /// schedule record a patch graph of 16 seats in their place. The nodes held never pass the budget, and the card holds no
 /// more after the replacement than before it: a graph is instantiated only once the graphs it replaces are gone.
 #[test]
@@ -2365,6 +2377,7 @@ fn the_graphs_hold_their_budget_across_a_replacement() {
         bench.model.shape.patch_values(),
     );
     let card = Arc::clone(bench.model.card());
+    let budget = bench.model.graph_budget().nodes;
     let station = SpeechPrompt::build(&case.ids(), &Voice::None, bench.oracle.shape.special, patch);
     let before = card.audit_before();
     let mut engine =
@@ -2376,7 +2389,7 @@ fn the_graphs_hold_their_budget_across_a_replacement() {
     eprintln!(
         "the build's graphs: {} nodes of the budget's {}",
         engine.graph_nodes(),
-        super::price::GRAPH_NODES
+        budget
     );
     assert_eq!(
         (patches.len(), walks.len()),
@@ -2384,8 +2397,8 @@ fn the_graphs_hold_their_budget_across_a_replacement() {
         "every default graph kept"
     );
     assert_eq!(
-        engine.graph_nodes(),
-        super::price::GRAPH_NODES,
+        (engine.graph_nodes(), engine.graphs()),
+        (budget, super::GRAPHS),
         "the budget is the default graphs' nodes as the card counts them"
     );
     for q in 0..SEATS {
@@ -2447,8 +2460,7 @@ fn the_graphs_hold_their_budget_across_a_replacement() {
         engine.most_graph_nodes()
     );
     assert_eq!(
-        kept,
-        super::price::GRAPH_NODES,
+        kept, budget,
         "the default rounds replayed the build's graphs"
     );
     assert!(
@@ -2458,7 +2470,7 @@ fn the_graphs_hold_their_budget_across_a_replacement() {
             && patches.len() < SEATS,
         "the 32-step graph replaced default ones"
     );
-    assert!(engine.most_graph_nodes() <= super::price::GRAPH_NODES);
+    assert!(engine.most_graph_nodes() <= budget && engine.graphs() <= super::GRAPHS);
     if let (Some(replayed), Some(after)) = (replayed, after)
         && card.info().integrated
         && replayed > 0

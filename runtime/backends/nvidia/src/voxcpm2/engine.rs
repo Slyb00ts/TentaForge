@@ -79,7 +79,7 @@ type RecordedNodes = (Vec<((usize, usize), usize)>, Vec<(usize, usize)>);
 struct PatchCall {
     slots: Slots,
     graph: Option<RecordedGraph>,
-    /// The engine's tick at its last replay (the least recent graph is dropped first past [`GRAPH_NODES`]).
+    /// The engine's tick at its last replay (the least recent graph is dropped first past the graph budget).
     used: u64,
 }
 
@@ -201,7 +201,7 @@ pub(crate) struct VoxEngine {
     time_rows: DeviceBuffer,
     patches: HashMap<(usize, usize), PatchCall>,
     walks: HashMap<usize, WalkCall>,
-    /// The nodes the recorded graphs hold, at most [`GRAPH_NODES`], and the replays' clock.
+    /// The nodes the recorded graphs hold, at most the graph budget's ([`VoxModel::graph_budget`]), and the replays' clock.
     graph_nodes: usize,
     tick: u64,
     /// The most nodes the graphs held at once, each just past an instantiation.
@@ -245,8 +245,11 @@ impl VoxEngine {
         let time_rows = model.time_rows()?;
         let (steps_held, small_steps) = count.close();
         // the graphs' budget is charged at the build beside the round's step buffers, whatever is recorded
-        let class_accounts =
-            crate::engine::held::class_accounts(model.card(), 0, steps_held + graph_budget_bytes());
+        let class_accounts = crate::engine::held::class_accounts(
+            model.card(),
+            0,
+            steps_held + model.graph_budget().bytes(),
+        );
         let record = model.state_parts().floats * 4;
         let (states, arena) = if one_budget {
             let arena = model
@@ -311,6 +314,19 @@ impl VoxEngine {
         self.graph_nodes
     }
 
+    /// The graphs recorded and kept, patch and walk graphs together.
+    pub(crate) fn graphs(&self) -> usize {
+        self.patches
+            .values()
+            .filter(|call| call.graph.is_some())
+            .count()
+            + self
+                .walks
+                .values()
+                .filter(|call| call.graph.is_some())
+                .count()
+    }
+
     /// The most nodes the recorded graphs held at once since the build began.
     #[cfg(test)]
     pub(crate) const fn most_graph_nodes(&self) -> usize {
@@ -337,7 +353,7 @@ impl VoxEngine {
 
     /// **The default schedule's graphs recorded at the build**: a patch graph at the default flow steps and a walk graph
     /// for every round of 1 to [`SPEECH_STEP_MAX_ROWS`] seats (at most the engine's seats), the whole of the graphs'
-    /// budget the price charges ([`GRAPH_NODES`]), so the card holds what the price names from the start and no round of
+    /// budget the price charges ([`VoxModel::graph_budget`]), so the card holds what the price names from the start and no round of
     /// a new size records inside a request. Another schedule records at its first use, the least recently replayed
     /// graphs dropped to make room.
     ///
@@ -1118,7 +1134,7 @@ impl VoxEngine {
     }
 
     /// **A graph just recorded, kept within the graphs' budget**: the least recently replayed graphs of the other calls
-    /// are dropped until it fits [`GRAPH_NODES`] (their calls launch again, and record again at their next use); a graph
+    /// are dropped until it fits the graph budget's nodes and [`GRAPHS`] graphs (their calls launch again, and record again at their next use); a graph
     /// larger than the whole budget is dropped, and its call launches. The call being run is out of the caches meanwhile,
     /// so it never drops its own.
     fn keep_graph(
@@ -1129,10 +1145,11 @@ impl VoxEngine {
             return Ok(None);
         };
         let nodes = template.nodes();
-        if nodes > GRAPH_NODES {
+        let budget = self.model.graph_budget().nodes;
+        if nodes > budget {
             return Ok(None);
         }
-        while self.graph_nodes + nodes > GRAPH_NODES {
+        while self.graph_nodes + nodes > budget || self.graphs() >= GRAPHS {
             let patch = self
                 .patches
                 .iter()
