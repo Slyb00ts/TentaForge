@@ -30,7 +30,7 @@ use crate::engine::{EngineError, f, fail, load_kernel};
 use crate::kernel::{LaunchConfig, Target};
 use tenta_execution_artifact::{
     ResidentMetadata, ResidentMetadataSource, VoxMetadata, VoxPlane, VoxPlaneForm,
-    VoxStackMetadata, WEIGHTS_SPAN_KIND, vox_weight_length,
+    VoxStackMetadata, WEIGHTS_SPAN_KIND,
 };
 use tenta_tts::voxcpm2::layout::Position;
 use tenta_tts::voxcpm2::stream_state::{ContextOf, DILATIONS, KERNEL, VaeShape, decoder_contexts};
@@ -77,7 +77,11 @@ pub(crate) enum ArenaForm {
 #[derive(Clone, Debug)]
 pub(crate) struct ArenaPlane {
     pub name: String,
+    /// Its offset in the image's weights span.
     pub offset: usize,
+    /// **Its offset in the card's span** ([`ArenaPlane::card_span`]): a Q8 step plane's, which the products read in
+    /// place; `None` for every other plane, laid out again from its host copy and never held on the card as the span lays it.
+    pub card: Option<usize>,
     pub bytes: usize,
     pub form: ArenaForm,
     pub rows: usize,
@@ -93,7 +97,7 @@ impl ArenaPlane {
     pub fn of_sources(sources: &[ResidentMetadataSource]) -> R<Vec<Self>> {
         let host =
             |value: u64| usize::try_from(value).map_err(|_| invalid("a plane past this host"));
-        sources
+        let mut planes = sources
             .iter()
             .filter(|source| source.destination_span == WEIGHTS_SPAN_KIND)
             .map(|source| {
@@ -101,6 +105,7 @@ impl ArenaPlane {
                 Ok(Self {
                     name: plane.name.to_owned(),
                     offset: host(plane.offset)?,
+                    card: None,
                     bytes: host(plane.bytes)?,
                     form: match plane.form {
                         VoxPlaneForm::Q8Step => ArenaForm::Q8Step,
@@ -112,9 +117,39 @@ impl ArenaPlane {
                     cols: host(plane.cols)?,
                 })
             })
-            .collect()
+            .collect::<R<Vec<Self>>>()?;
+        // the step planes in the span's order, each on a plane boundary: two that lay side by side there (a plane ends on
+        // a boundary) lie side by side here, so a product over both still reads one run
+        let mut steps: Vec<&mut Self> = planes
+            .iter_mut()
+            .filter(|plane| plane.form == ArenaForm::Q8Step)
+            .collect();
+        steps.sort_by_key(|plane| plane.offset);
+        let mut end = 0_usize;
+        for plane in steps {
+            let start = end.next_multiple_of(PLANE_BOUNDARY);
+            plane.card = Some(start);
+            end = start + plane.bytes;
+        }
+        Ok(planes)
+    }
+
+    /// **The card's span of `planes`**: their Q8 step planes alone, the only ones the products read where the span lays
+    /// them. The image's span also holds the planes laid out again (half, `Q8_0` and `f32` planes, 414 MB of the
+    /// release), which the card would hold unread beside their own layouts.
+    pub fn card_span(planes: &[Self]) -> usize {
+        planes
+            .iter()
+            .filter_map(|plane| plane.card.map(|at| at + plane.bytes))
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(PLANE_BOUNDARY)
+            .max(PLANE_BOUNDARY)
     }
 }
+
+/// The boundary a plane starts on, in the image's span and the card's.
+const PLANE_BOUNDARY: usize = tenta_execution_artifact::VOX_PLANE_ALIGNMENT as usize;
 
 /// **A stack's dimensions** (the host's recognition of the release, `tenta-voxcpm2`'s shape).
 #[derive(Clone, Debug, PartialEq)]
@@ -594,8 +629,11 @@ impl Arena {
             .ok_or_else(|| invalid(format!("the arena holds no plane `{name}`")))
     }
 
-    fn address(&self, plane: &ArenaPlane) -> u64 {
-        self.buffer.address() + plane.offset as u64
+    fn address(&self, plane: &ArenaPlane) -> R<u64> {
+        plane
+            .card
+            .map(|at| self.buffer.address() + at as u64)
+            .ok_or_else(|| invalid(format!("`{}` is not held on the card", plane.name)))
     }
 
     fn host_bytes(&self, plane: &ArenaPlane) -> R<&[u8]> {
@@ -640,17 +678,17 @@ impl Arena {
         };
         match first.form {
             ArenaForm::Q8Step => {
-                let mut end = first.offset;
+                let mut end = first.card;
                 let mut n = 0;
                 for plane in &planes {
-                    if plane.offset != end || plane.rows % 32 != 0 && planes.len() > 1 {
+                    if plane.card != end || plane.rows % 32 != 0 && planes.len() > 1 {
                         return Err(invalid(format!("{names:?} do not lie together")));
                     }
-                    end = plane.offset + plane.bytes;
+                    end = plane.card.map(|at| at + plane.bytes);
                     n += plane.rows.next_multiple_of(32);
                 }
                 Ok(Product::Step {
-                    at: self.address(first),
+                    at: self.address(first)?,
                     n,
                     k,
                     bias,
@@ -1086,7 +1124,7 @@ pub(crate) struct VoxModel {
     fusion: Product,
     enc_in: Product,
     enc_to_lm: Product,
-    cls: u64,
+    cls: DeviceBuffer,
     lm_to_dit: Product,
     res_to_dit: Product,
     dit_in: Product,
@@ -1363,18 +1401,17 @@ impl VoxModel {
         // name before anything is allocated
         VoxDims::of_block(&block, &[])?;
         let planes = ArenaPlane::of_sources(&metadata.sources)?;
-        let length = vox_weight_length(metadata).map_err(|error| invalid(error.to_string()))?;
-        let length =
-            usize::try_from(length).map_err(|_| invalid("a weights span past this host"))?;
         let count = Held::open(card, HeldKind::Weights);
-        let buffer = held::weight_of(card, length.max(256))?;
+        let buffer = held::weight_of(card, ArenaPlane::card_span(&planes))?;
         let (span_held, _) = count.close();
         let mut fill = WeightFill::default();
         let copy = (crate::weight_fill::WeightForm::Copy, Pull::Record);
+        // a step plane lands on the card where the products read it, every other plane on the host alone (its product
+        // lays it out again)
         for plane in &planes {
-            fill.name(&plane.name, &buffer, (plane.offset, plane.bytes), copy)?;
-            if plane.form != ArenaForm::Q8Step {
-                fill.name_host(&plane.name, plane.bytes, copy)?;
+            match plane.card {
+                Some(at) => fill.name(&plane.name, &buffer, (at, plane.bytes), copy)?,
+                None => fill.name_host(&plane.name, plane.bytes, copy)?,
             }
         }
         let card = card.clone();
@@ -1421,8 +1458,17 @@ impl VoxModel {
                     .ok_or_else(|| invalid(format!("`{}` lies past the arena", plane.name)))
             })
             .collect::<R<_>>()?;
+        let mut span = vec![0; ArenaPlane::card_span(planes)];
+        for plane in planes {
+            if let Some(at) = plane.card {
+                let own = bytes
+                    .get(plane.offset..plane.offset + plane.bytes)
+                    .ok_or_else(|| invalid(format!("`{}` lies past the arena", plane.name)))?;
+                span[at..at + plane.bytes].copy_from_slice(own);
+            }
+        }
         let count = Held::open(card, HeldKind::Weights);
-        let buffer = upload(card, bytes)?;
+        let buffer = upload(card, &span)?;
         let (span_held, _) = count.close();
         let arena = Arena {
             buffer,
@@ -1466,13 +1512,13 @@ impl VoxModel {
         let mut model = Self {
             card: card.clone(),
             kernels,
-            embed: arena.address(table),
+            embed: arena.address(table)?,
             fsq_in: arena.linear(card, "fsq.in_proj", true)?,
             fsq_out: arena.linear(card, "fsq.out_proj", true)?,
             fusion: arena.linear(card, "proj.fusion", true)?,
             enc_in: arena.linear(card, "locenc.in_proj", true)?,
             enc_to_lm: arena.linear(card, "proj.enc_to_lm", true)?,
-            cls: arena.address(cls),
+            cls: upload(card, arena.host_bytes(cls)?)?,
             lm_to_dit: arena.linear(card, "proj.lm_to_dit", true)?,
             res_to_dit: arena.linear(card, "proj.res_to_dit", true)?,
             dit_in: arena.linear(card, "locdit.in_proj", true)?,
@@ -2284,7 +2330,16 @@ impl VoxModel {
             enc,
         )?;
         let h = scratch.hidden.address();
-        self.regroup(stream, self.cls, h, enc, count, (0, 0), (segment, 0), 1)?;
+        self.regroup(
+            stream,
+            self.cls.address(),
+            h,
+            enc,
+            count,
+            (0, 0),
+            (segment, 0),
+            1,
+        )?;
         self.regroup(
             stream,
             small,

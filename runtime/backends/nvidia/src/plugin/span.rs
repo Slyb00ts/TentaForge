@@ -1045,6 +1045,19 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
     // lies; its products are built once every plane is whole. Half operands are its only GPU road (ADR-0050 amendment of
     // 2026-12-18), so a plan that requires the exact prompt is refused by name before anything is read
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE {
+        // **the load's peak is held to its own price** before anything is allocated: the metadata that prices it
+        // ([`crate::voxcpm2::VoxPrice`]) arrives with the constants, so the workspace's plan could not ask it
+        let price = crate::voxcpm2::VoxPrice::of(&sealed.metadata).map_err(not_computed)?;
+        let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
+        let room = report.device_free.saturating_sub(report.driver_headroom);
+        let beside = price.weights + price.steps + price.graphs;
+        if beside > room {
+            return Err(NvidiaRefusal::LoadPeakShort {
+                arena: 0,
+                beside,
+                room,
+            });
+        }
         let target = crate::engine::target_of(card).map_err(not_computed)?;
         let seats = limits.seats;
         let blocks = (limits.pool_blocks, limits.max_blocks);

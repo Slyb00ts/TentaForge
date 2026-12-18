@@ -1,16 +1,16 @@
 // =============================================================================
 // File: price.rs
 // Description: What VoxCPM2's engine holds on the card beside P, priced from its resident metadata alone (ADR-0069's
-//              one budget, the working-set words): the weights span and the products laid out again from its planes, the
+//              one budget, the working-set words): the card's span of step planes and the products laid out again from the other planes, the
 //              step buffers of a prompt pass and a round, and the recorded graphs' budget. The seal's count is held to it
 //              on the card.
 // Example: let price = VoxPrice::of(&metadata)?;
 // =============================================================================
 
-use super::{R, VoxDims, invalid};
+use super::{ArenaPlane, R, VoxDims, invalid};
 use crate::emitter::kernels::f16_gemm;
 use crate::emitter::kernels::voxcpm2 as vk;
-use tenta_execution_artifact::{ResidentMetadata, VoxPlaneForm, vox_planes, vox_weight_length};
+use tenta_execution_artifact::{ResidentMetadata, VoxPlaneForm, vox_planes};
 use tenta_tts::voxcpm2::stream_state::decoder_contexts;
 
 /// The rows of a prompt pass.
@@ -27,7 +27,8 @@ pub(crate) const GRAPH_NODE_BYTES: u64 = 4_096;
 /// What the graphs' price is rounded up to: graphs recorded on fresh memory took whole 2 MiB pieces of it.
 const GRAPH_CHUNK_BYTES: u64 = 2 << 20;
 
-/// **The card bytes of a VoxCPM2 engine beside P**: its weights (the span and the products laid out again from it) and
+/// **The card bytes of a VoxCPM2 engine beside P**: its weights (the step planes' span and the products laid out again
+/// from the other planes) and
 /// its step buffers (a prompt pass of [`PROMPT_CHUNK`] rows, a round of `SPEECH_STEP_MAX_ROWS` seats, the decoder's
 /// scratch, the schedules' time rows and the reference encoder's window). Seats' keys, values and stream records are records of P and priced by the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +50,7 @@ impl VoxPrice {
             .as_ref()
             .ok_or_else(|| invalid("metadata without the VoxCPM2 block"))?;
         let dims = VoxDims::of_block(block, &[])?;
-        let span = vox_weight_length(metadata).map_err(|error| invalid(error.to_string()))?;
+        let span = ArenaPlane::card_span(&ArenaPlane::of_sources(&metadata.sources)?) as u64;
         let laid_again: u64 = vox_planes(metadata)
             .map(|plane| {
                 laid_again_bytes(
@@ -86,8 +87,8 @@ pub(crate) const fn graph_budget_bytes() -> u64 {
 
 /// **The card bytes a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0`
 /// plane as its codes and `f32` scales, an `f32` plane once more (its weight-norm gain folded away, a sample-rate
-/// condition's table cut to its bucket); a Q8 step plane and the records read in place (the class row, the rotation's
-/// factors) none.
+/// condition's table cut to its bucket, the class row as it is); a Q8 step plane, read in the card's span, and the
+/// planes the host alone reads (a weight norm's gains, the rotation's factors) none.
 fn laid_again_bytes(name: &str, form: VoxPlaneForm, rows: u64, cols: u64, sr_buckets: u64) -> u64 {
     match form {
         VoxPlaneForm::Q8Step => 0,
@@ -95,7 +96,7 @@ fn laid_again_bytes(name: &str, form: VoxPlaneForm, rows: u64, cols: u64, sr_buc
         VoxPlaneForm::Q8_0 => rows * cols + rows * cols.div_ceil(32) * 4,
         VoxPlaneForm::F32 => {
             let bytes = rows * cols * 4;
-            if name.ends_with(".weight_g") || name == "locenc.cls_token" || name.contains("rope_") {
+            if name.ends_with(".weight_g") || name.contains("rope_") {
                 0
             } else if name.contains(".sr_cond.") {
                 bytes / sr_buckets.max(1)

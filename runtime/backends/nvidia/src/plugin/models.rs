@@ -823,6 +823,7 @@ fn plan_workspace(
     snapshot: &ModelSnapshotRepr,
     policy: &WorkspacePolicyRepr,
     (arena_bytes, arena_on_card, streams): (u64, bool, bool),
+    speech_patches: bool,
 ) -> NvidiaResult<(EngineLimits, u64, bool)> {
     // a load that places its weights as they arrive holds no arena beside them: only the engine's copy is priced
     let arena_held = if streams { 0 } else { arena_bytes };
@@ -888,6 +889,12 @@ fn plan_workspace(
     // the dense engine's working set, and for a speech model its encoder's window buffers and the rows' logits
     // (a Gemma 4 shape's working set is its program's, a layout of no size refused by the shared sentence)
     let working = |limits: &EngineLimits| -> NvidiaResult<u64> {
+        // **VoxCPM2 keeps no dense decoder's buffers**: its engine is priced from its metadata, which arrives with the
+        // constants, and its load's peak is held to that price at its cut (`span::cut_engine`), never to the dense
+        // decoder's estimate of its base LM's shape
+        if speech_patches {
+            return Ok(0);
+        }
         if post_norm {
             return Ok(placement::post_norm_working_bytes(
                 &snapshot.shape,
@@ -1506,6 +1513,9 @@ impl Models {
                 snapshot,
                 policy,
                 (admitted.arena_bytes, arena_on_card, streams),
+                admitted.profile.is_some_and(|profile| {
+                    profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE
+                }),
             )?
         };
         let arena_len =

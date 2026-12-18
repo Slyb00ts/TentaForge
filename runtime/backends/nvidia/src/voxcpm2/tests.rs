@@ -1556,9 +1556,10 @@ fn the_price_holds_the_engines_card_bytes() {
     let model = VoxModel::load(&card, target, &dims, &arena.bytes, &planes).expect("the model");
     let engine = VoxEngine::new(model, 8, (8 * 129, 129), true).expect("the engine");
     eprintln!(
-        "priced: weights {} steps {} (span {})",
+        "priced: weights {} steps {} (the card's span {} of the image's {})",
         price.weights,
         price.steps,
+        ArenaPlane::card_span(&planes),
         tenta_execution_artifact::vox_weight_length(&artifact.metadata).expect("the span")
     );
     eprintln!(
