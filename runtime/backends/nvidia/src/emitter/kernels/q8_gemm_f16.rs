@@ -537,6 +537,7 @@ impl StepEpilogue {
 
 /// **The step tiles** ([`q8_step_gemm_f16`] and its six other blocks): one order, the same bits whatever a launch holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 pub(crate) enum StepTile {
     Narrow,
     Small,
@@ -547,6 +548,7 @@ pub(crate) enum StepTile {
     Wide,
 }
 
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 impl StepTile {
     /// Every tile.
     pub(crate) const ALL: [Self; 7] = [
@@ -590,6 +592,7 @@ impl StepTile {
 ///
 /// # Errors
 /// Only a builder error.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
 pub(crate) fn q8_step_gemm_f16_fused(
     target: Target,
     tile: StepTile,
