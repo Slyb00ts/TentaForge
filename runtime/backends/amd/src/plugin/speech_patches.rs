@@ -280,6 +280,11 @@ impl LoadedModel {
             ))
         })?;
         for ((at, _, _), patch) in chosen.iter().zip(patches) {
+            // **a row with no number** (ABI 89): its seat ended in the round, and none of its samples is written
+            if patch.holds_no_number() {
+                answers[*at] = SpeechStepAnswerRepr::NO_NUMBER;
+                continue;
+            }
             let written = destinations
                 .get_mut(*at)
                 .and_then(|destination| destination.get_mut(..patch.samples.len()))

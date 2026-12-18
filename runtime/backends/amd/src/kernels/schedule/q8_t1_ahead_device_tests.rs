@@ -130,7 +130,14 @@ fn the_ahead_one_token_product_is_the_plain_ones_bits() {
             .submit(&[half(activation.va(), row.va(), columns, 1)])
             .expect("the row converted");
         let plain = gemm(&plane, 0, activation.va(), weights.va(), 1);
-        assert_eq!(plain.program, Program::Q8GemmF16T1, "{rows} x {columns}");
+        // the selection takes the ahead form on the table's planes alone (both programs then run below, forced)
+        let listed = crate::kernels::product::Q8_T1_AHEAD.contains(&(rows, columns));
+        let chosen = if listed {
+            Program::Q8GemmF16T1Ahead
+        } else {
+            Program::Q8GemmF16T1
+        };
+        assert_eq!(plain.program, chosen, "{rows} x {columns}");
         let mut outputs = Vec::new();
         let mut micros = Vec::new();
         for program in [Program::Q8GemmF16T1, Program::Q8GemmF16T1Ahead] {

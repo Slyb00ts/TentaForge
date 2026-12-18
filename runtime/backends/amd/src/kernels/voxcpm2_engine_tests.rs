@@ -541,3 +541,116 @@ fn voxcpm2_engine_holds_what_its_working_set_prices() {
         working.host_held_bytes
     );
 }
+
+/// **A reference past one pass of the local encoder** (the review of the series, its first High; the Apple GPU's
+/// `voxcpm2_a_long_reference_encodes_in_chunks_bit_for_bit`): a prompt of 500 reference patches, past the 409 one encoder
+/// pass of 2,048 rows holds, is taken, its patches encoded in chunks. The same latents stored in reverse, each audio
+/// position naming its patch's new place (so most patches fall in another chunk), leave the seat the same bits: its first
+/// patch's samples and the stop logits that decided it.
+///
+/// **Mutation caught:** a chunk's latents or embeddings at another patch's offset, or a prompt of more than 409 patches
+/// refused.
+#[test]
+#[ignore = "opens /dev/kfd and reads the voxcpm2 release"]
+fn voxcpm2_engine_a_long_reference_encodes_in_chunks_bit_for_bit() {
+    use tenta_tts::voxcpm2::layout::Position;
+    const PATCHES: usize = 500;
+    let (shape, mut engine) = engine(2);
+    let ids = station().ids();
+    let values = shape.patch_values();
+    let mut latents = vec![0.0_f32; PATCHES * values];
+    for (patch, values) in latents.chunks_exact_mut(values).enumerate() {
+        flow::patch_noise(77, patch as u32, values);
+    }
+    let in_order = SpeechPrompt::build(&ids, &Voice::Reference(latents), shape.special, values);
+    assert!(in_order.positions.len() <= crate::kernels::voxcpm2::MOST_PROMPT);
+    let reversed = SpeechPrompt {
+        positions: in_order
+            .positions
+            .iter()
+            .map(|position| match position {
+                Position::Audio(patch) => Position::Audio((PATCHES - 1) as u32 - patch),
+                other => *other,
+            })
+            .collect(),
+        latents: in_order
+            .latents
+            .chunks_exact(values)
+            .rev()
+            .flatten()
+            .copied()
+            .collect(),
+    };
+    let mut answers = Vec::new();
+    for prompt in [in_order, reversed] {
+        let ask = VoxRequest {
+            prompt,
+            min_patches: 1,
+            ..request(&shape, &ids, 2.0, 8)
+        };
+        prefill(&mut engine, &[(0, &ask)]);
+        answers.push(round(&mut engine, &shape, &[(0, 5, 0)]).remove(0));
+    }
+    assert!(answers[0].samples.iter().all(|value| value.is_finite()));
+    assert_eq!(
+        bits(&answers[0].samples),
+        bits(&answers[1].samples),
+        "the same embeddings, the same bits"
+    );
+    assert_eq!(bits(&answers[0].stop_logits), bits(&answers[1].stop_logits));
+}
+
+/// **A patch with no number ends its seat** (ABI 89, check 72's road on the card): a round whose noise holds a NaN
+/// answers a patch that holds no number (`VoxPatch::holds_no_number`, the shared `flow::holds_no_number`), the seat is
+/// left done, and the seat beside it in the same round speaks the patch it speaks alone.
+///
+/// **Mutation caught:** a seat that goes on stepping after a patch with no number, or a row's NaN reaching another
+/// row of the round.
+#[test]
+#[ignore = "opens /dev/kfd and reads the voxcpm2 release"]
+fn voxcpm2_engine_a_patch_with_no_number_ends_its_seat() {
+    let (shape, mut engine) = engine(2);
+    let ids = station().ids();
+    let ask = request(&shape, &ids, 2.0, 8);
+    prefill(&mut engine, &[(1, &ask)]);
+    let alone = round(&mut engine, &shape, &[(1, 9, 0)]).remove(0);
+    prefill(&mut engine, &[(0, &ask), (1, &ask)]);
+    let mut poisoned = noise(&shape, 5, 0);
+    poisoned[3] = f32::NAN;
+    let clean = noise(&shape, 9, 0);
+    for seat in [0, 1] {
+        let promise = engine
+            .vox_seat(seat)
+            .expect("a speaking seat")
+            .next_promise();
+        assert_eq!(
+            engine
+                .reserve_sequence(Seat::admitted(seat), promise)
+                .expect("a promise"),
+            None
+        );
+    }
+    let patches = engine
+        .vox_round(&[
+            VoxRow {
+                seat: 0,
+                noise: &poisoned,
+            },
+            VoxRow {
+                seat: 1,
+                noise: &clean,
+            },
+        ])
+        .expect("a round");
+    assert!(patches[0].holds_no_number(), "the poisoned row");
+    assert!(
+        engine.vox_seat(0).expect("its seat").done,
+        "the seat with no number ended"
+    );
+    assert!(!patches[1].holds_no_number());
+    assert_eq!(
+        bits(&patches[1].samples),
+        bits(&alone.samples),
+        "the row beside it, its own bits"
+    );
+}

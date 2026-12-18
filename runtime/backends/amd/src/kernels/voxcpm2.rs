@@ -276,6 +276,16 @@ pub(crate) struct VoxPatch {
     pub(crate) stop_logits: [f32; 2],
 }
 
+impl VoxPatch {
+    /// **Whether the patch held no number** (ABI 89, `tenta_tts::voxcpm2::flow::holds_no_number`): the stop logits that
+    /// decided it, or any of its samples, not finite. Its seat steps no more, and its row answers
+    /// `SpeechStepAnswerRepr::NO_NUMBER` with none of its samples written.
+    #[must_use]
+    pub(crate) fn holds_no_number(&self) -> bool {
+        flow::holds_no_number(self.stop_logits, &self.samples)
+    }
+}
+
 /// **A Q8 step or F16 plane and the address its offset counts from.**
 #[derive(Clone, Copy, Debug)]
 struct Mat {
@@ -1889,13 +1899,41 @@ impl VoxCard {
     }
 
     /// **The local encoder** over `patches` patches of latents (64-wide rows) at `latents`: their embeddings in `emb`
-    /// (the LMs' width a row).
+    /// (the LMs' width a row), in chunks of the patches one encoder pass of [`MOST_PROMPT`] rows holds (409 of five
+    /// rows; the review of the series, its first High, as the Apple GPU's `8a959db61`). A patch is encoded alone (its
+    /// own segment of the attention, every product row-exact), so its embedding is the same bits in any chunk.
     fn encode_patches(
         &self,
         plan: &mut Vec<Dispatch>,
         uploads: &mut Uploads,
         patches: usize,
         latents: u64,
+    ) -> io::Result<()> {
+        let chunk = MOST_PROMPT / (self.shape.patch_frames + 1);
+        let (values, lm) = (self.shape.patch_values(), self.shape.base_lm.width);
+        let mut first = 0;
+        while first < patches {
+            let count = chunk.min(patches - first);
+            self.encode_chunk(
+                plan,
+                uploads,
+                count,
+                latents + (first * values * 4) as u64,
+                self.va.emb + (first * lm * 4) as u64,
+            )?;
+            first += count;
+        }
+        Ok(())
+    }
+
+    /// One chunk of [`Self::encode_patches`]: `patches` patches at `latents`, their embeddings at `emb`.
+    fn encode_chunk(
+        &self,
+        plan: &mut Vec<Dispatch>,
+        uploads: &mut Uploads,
+        patches: usize,
+        latents: u64,
+        emb: u64,
     ) -> io::Result<()> {
         let va = &self.va;
         let enc = self.shape.encoder.width;
@@ -1935,7 +1973,7 @@ impl VoxCard {
         plan.push(bias_act(&BiasAct::rows(
             va.delta,
             p.enc_to_lm.bias,
-            va.emb,
+            emb,
             lm,
             patches,
         ))?);
@@ -2022,9 +2060,7 @@ impl VoxCard {
         }
         let values = shape.patch_values();
         let patches = prompt.latents.len() / values;
-        if patches * values != prompt.latents.len()
-            || patches * (shape.patch_frames + 1) > MOST_PROMPT
-        {
+        if patches * values != prompt.latents.len() || patches > MOST_PROMPT {
             return Err(refused(
                 "the prompt's latents are no whole patches a pass holds",
             ));
@@ -2055,24 +2091,24 @@ impl VoxCard {
         rows: &[(SeatRows, &VoxRequest)],
         submit: &mut dyn FnMut(&[Dispatch]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let frames = self.shape.patch_frames;
         let values = self.shape.patch_values();
         let mut pass: Vec<(SeatRows, &VoxRequest)> = Vec::new();
         let mut stop_logits = Vec::with_capacity(rows.len());
-        let (mut positions, mut encoder_rows) = (0_usize, 0_usize);
+        // (a pass holds at most `MOST_PROMPT` positions and as many latent patches; its encoder runs them in chunks)
+        let (mut positions, mut patches) = (0_usize, 0_usize);
         for &(seat, request) in rows {
             let count = request.prompt.positions.len();
-            let encoded = request.prompt.latents.len() / values * (frames + 1);
+            let latent = request.prompt.latents.len() / values;
             if !pass.is_empty()
-                && (positions + count > MOST_PROMPT || encoder_rows + encoded > MOST_PROMPT)
+                && (positions + count > MOST_PROMPT || patches + latent > MOST_PROMPT)
             {
                 stop_logits.extend(self.prompt_pass(pool, &pass, submit)?);
                 pass.clear();
-                (positions, encoder_rows) = (0, 0);
+                (positions, patches) = (0, 0);
             }
             pass.push((seat, request));
             positions += count;
-            encoder_rows += encoded;
+            patches += latent;
         }
         if !pass.is_empty() {
             stop_logits.extend(self.prompt_pass(pool, &pass, submit)?);
@@ -2669,19 +2705,22 @@ impl VoxCard {
                 .as_mut()
                 .ok_or_else(|| refused("a seat with no prompt"))?;
             let (_, _, stop, stop_logits) = admitted[order[index]];
-            if let Some(&next) = next_stops.get(index) {
-                seat.positions += 1;
-                seat.patch += 1;
-                seat.stop_logits = next;
-            } else {
-                seat.done = true;
-            }
-            answers[order[index]] = Some(VoxPatch {
+            let patch = VoxPatch {
                 samples: samples[index * patch_samples..(index + 1) * patch_samples].to_vec(),
                 latents: latents[index * values..(index + 1) * values].to_vec(),
                 stop,
                 stop_logits,
-            });
+            };
+            // (a patch with no number ends its seat: ABI 89, its row answers no samples)
+            match next_stops.get(index) {
+                Some(&next) if !patch.holds_no_number() => {
+                    seat.positions += 1;
+                    seat.patch += 1;
+                    seat.stop_logits = next;
+                }
+                _ => seat.done = true,
+            }
+            answers[order[index]] = Some(patch);
         }
         answers
             .into_iter()
