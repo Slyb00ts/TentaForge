@@ -12,7 +12,12 @@
         // s[34:35] the mirror (zero none), s33 its tokens and the BF16 exchange's bit
         s_load_dwordx2 s[34:35], s[0:1], 0x70
         s_load_dword s33, s[0:1], 0x6c
+        // VoxCPM2's epilogue (vox::PRODUCT_EPILOGUE_ARGUMENT, zero none)
+        s_load_dwordx4 s[44:47], s[0:1], 0x88
+        s_load_dwordx8 s[48:55], s[0:1], 0x98
+        s_load_dwordx2 s[56:57], s[0:1], 0xb8
         s_wait_kmcnt 0x0
+        s_and_b32 s58, s44, 0xff
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
         v_and_b32 v3, 15, v1
@@ -48,6 +53,35 @@
         v_lshlrev_b32 v203, 3, v4
         v_add_u32 v202, 0, v3
         v_add_u32 v202, v200, v202
+        s_cmp_eq_u32 s58, 0
+        s_cbranch_scc1 .Lrow_read0
+        s_cmp_eq_u32 s58, 1
+        s_cbranch_scc0 .Lrow_rotated0
+        // the gate's row j and the up's j + width: j = 8 (row / 16) + 4 (row / 8 mod 2) + row mod 4
+        v_lshrrev_b32 v206, 4, v202
+        v_lshlrev_b32 v206, 3, v206
+        v_bfe_u32 v207, v202, 3, 1
+        v_lshl_add_u32 v206, v207, 2, v206
+        v_and_b32 v207, 3, v202
+        v_add_nc_u32 v206, v206, v207
+        v_bfe_u32 v207, v202, 2, 1
+        v_mul_u32_u24 v207, s48, v207
+        v_add_nc_u32 v202, v206, v207
+        s_branch .Lrow_read0
+.Lrow_rotated0:
+        // a head's value i and i + 64, the same pattern inside each head of the rotated rows
+        v_and_b32 v206, 0xffffff80, v202
+        v_bfe_u32 v207, v202, 4, 3
+        v_lshl_add_u32 v206, v207, 3, v206
+        v_bfe_u32 v207, v202, 3, 1
+        v_lshl_add_u32 v206, v207, 2, v206
+        v_and_b32 v207, 3, v202
+        v_add_nc_u32 v206, v206, v207
+        v_bfe_u32 v207, v202, 2, 1
+        v_lshl_add_u32 v206, v207, 6, v206
+        v_cmp_gt_u32 vcc_lo, 2304, v202
+        v_cndmask_b32 v202, v202, v206, vcc_lo
+.Lrow_read0:
         v_lshrrev_b32 v206, s25, v202
         v_mul_lo_u32 v182, s23, v206
         v_and_b32 v206, s27, v202
@@ -820,6 +854,1475 @@
         s_add_u32 s21, s21, 1
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
+        s_cmp_eq_u32 s58, 0
+        s_cbranch_scc1 .Lrows_out
+        // VoxOps' denormal mode for the epilogue's arithmetic
+        s_denorm_mode 0xf
+        s_mov_b32 s59, exec_lo
+        s_cmp_eq_u32 s58, 1
+        s_cbranch_scc0 .Lepilogue_rope
+        s_lshl_b32 s60, s48, 5
+        v_add_nc_u32 v8, v201, v3
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v112
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v112, v112, v11
+        v_mul_f32 v112, v112, v116
+        v_cvt_f16_f32 v112, v112
+        v_mul_f32 v11, 0xbfb8aa3b, v113
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v113, v113, v11
+        v_mul_f32 v113, v113, v117
+        v_cvt_f16_f32 v113, v113
+        v_mul_f32 v11, 0xbfb8aa3b, v114
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v114, v114, v11
+        v_mul_f32 v114, v114, v118
+        v_cvt_f16_f32 v114, v114
+        v_mul_f32 v11, 0xbfb8aa3b, v115
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v115, v115, v11
+        v_mul_f32 v115, v115, v119
+        v_cvt_f16_f32 v115, v115
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v112, 0xffff, v112
+        v_lshl_or_b32 v12, v114, 16, v112
+        v_and_b32 v113, 0xffff, v113
+        v_lshl_or_b32 v13, v115, 16, v113
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 16, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v120
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v120, v120, v11
+        v_mul_f32 v120, v120, v124
+        v_cvt_f16_f32 v120, v120
+        v_mul_f32 v11, 0xbfb8aa3b, v121
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v121, v121, v11
+        v_mul_f32 v121, v121, v125
+        v_cvt_f16_f32 v121, v121
+        v_mul_f32 v11, 0xbfb8aa3b, v122
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v122, v122, v11
+        v_mul_f32 v122, v122, v126
+        v_cvt_f16_f32 v122, v122
+        v_mul_f32 v11, 0xbfb8aa3b, v123
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v123, v123, v11
+        v_mul_f32 v123, v123, v127
+        v_cvt_f16_f32 v123, v123
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v120, 0xffff, v120
+        v_lshl_or_b32 v12, v122, 16, v120
+        v_and_b32 v121, 0xffff, v121
+        v_lshl_or_b32 v13, v123, 16, v121
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 32, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v128
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v128, v128, v11
+        v_mul_f32 v128, v128, v132
+        v_cvt_f16_f32 v128, v128
+        v_mul_f32 v11, 0xbfb8aa3b, v129
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v129, v129, v11
+        v_mul_f32 v129, v129, v133
+        v_cvt_f16_f32 v129, v129
+        v_mul_f32 v11, 0xbfb8aa3b, v130
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v130, v130, v11
+        v_mul_f32 v130, v130, v134
+        v_cvt_f16_f32 v130, v130
+        v_mul_f32 v11, 0xbfb8aa3b, v131
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v131, v131, v11
+        v_mul_f32 v131, v131, v135
+        v_cvt_f16_f32 v131, v131
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v128, 0xffff, v128
+        v_lshl_or_b32 v12, v130, 16, v128
+        v_and_b32 v129, 0xffff, v129
+        v_lshl_or_b32 v13, v131, 16, v129
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 48, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v136
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v136, v136, v11
+        v_mul_f32 v136, v136, v140
+        v_cvt_f16_f32 v136, v136
+        v_mul_f32 v11, 0xbfb8aa3b, v137
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v137, v137, v11
+        v_mul_f32 v137, v137, v141
+        v_cvt_f16_f32 v137, v137
+        v_mul_f32 v11, 0xbfb8aa3b, v138
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v138, v138, v11
+        v_mul_f32 v138, v138, v142
+        v_cvt_f16_f32 v138, v138
+        v_mul_f32 v11, 0xbfb8aa3b, v139
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v139, v139, v11
+        v_mul_f32 v139, v139, v143
+        v_cvt_f16_f32 v139, v139
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v136, 0xffff, v136
+        v_lshl_or_b32 v12, v138, 16, v136
+        v_and_b32 v137, 0xffff, v137
+        v_lshl_or_b32 v13, v139, 16, v137
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 64, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v144
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v144, v144, v11
+        v_mul_f32 v144, v144, v148
+        v_cvt_f16_f32 v144, v144
+        v_mul_f32 v11, 0xbfb8aa3b, v145
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v145, v145, v11
+        v_mul_f32 v145, v145, v149
+        v_cvt_f16_f32 v145, v145
+        v_mul_f32 v11, 0xbfb8aa3b, v146
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v146, v146, v11
+        v_mul_f32 v146, v146, v150
+        v_cvt_f16_f32 v146, v146
+        v_mul_f32 v11, 0xbfb8aa3b, v147
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v147, v147, v11
+        v_mul_f32 v147, v147, v151
+        v_cvt_f16_f32 v147, v147
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v144, 0xffff, v144
+        v_lshl_or_b32 v12, v146, 16, v144
+        v_and_b32 v145, 0xffff, v145
+        v_lshl_or_b32 v13, v147, 16, v145
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 80, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v152
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v152, v152, v11
+        v_mul_f32 v152, v152, v156
+        v_cvt_f16_f32 v152, v152
+        v_mul_f32 v11, 0xbfb8aa3b, v153
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v153, v153, v11
+        v_mul_f32 v153, v153, v157
+        v_cvt_f16_f32 v153, v153
+        v_mul_f32 v11, 0xbfb8aa3b, v154
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v154, v154, v11
+        v_mul_f32 v154, v154, v158
+        v_cvt_f16_f32 v154, v154
+        v_mul_f32 v11, 0xbfb8aa3b, v155
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v155, v155, v11
+        v_mul_f32 v155, v155, v159
+        v_cvt_f16_f32 v155, v155
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v152, 0xffff, v152
+        v_lshl_or_b32 v12, v154, 16, v152
+        v_and_b32 v153, 0xffff, v153
+        v_lshl_or_b32 v13, v155, 16, v153
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 96, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v160
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v160, v160, v11
+        v_mul_f32 v160, v160, v164
+        v_cvt_f16_f32 v160, v160
+        v_mul_f32 v11, 0xbfb8aa3b, v161
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v161, v161, v11
+        v_mul_f32 v161, v161, v165
+        v_cvt_f16_f32 v161, v161
+        v_mul_f32 v11, 0xbfb8aa3b, v162
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v162, v162, v11
+        v_mul_f32 v162, v162, v166
+        v_cvt_f16_f32 v162, v162
+        v_mul_f32 v11, 0xbfb8aa3b, v163
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v163, v163, v11
+        v_mul_f32 v163, v163, v167
+        v_cvt_f16_f32 v163, v163
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v160, 0xffff, v160
+        v_lshl_or_b32 v12, v162, 16, v160
+        v_and_b32 v161, 0xffff, v161
+        v_lshl_or_b32 v13, v163, 16, v161
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 112, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v200
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v168
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v168, v168, v11
+        v_mul_f32 v168, v168, v172
+        v_cvt_f16_f32 v168, v168
+        v_mul_f32 v11, 0xbfb8aa3b, v169
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v169, v169, v11
+        v_mul_f32 v169, v169, v173
+        v_cvt_f16_f32 v169, v169
+        v_mul_f32 v11, 0xbfb8aa3b, v170
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v170, v170, v11
+        v_mul_f32 v170, v170, v174
+        v_cvt_f16_f32 v170, v170
+        v_mul_f32 v11, 0xbfb8aa3b, v171
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v171, v171, v11
+        v_mul_f32 v171, v171, v175
+        v_cvt_f16_f32 v171, v171
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v168, 0xffff, v168
+        v_lshl_or_b32 v12, v170, 16, v168
+        v_and_b32 v169, 0xffff, v169
+        v_lshl_or_b32 v13, v171, 16, v169
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        s_branch .Lepilogue_done
+.Lepilogue_rope:
+        v_add_nc_u32 v13, 0, v200
+        v_add_nc_u32 v8, v201, v3
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_0
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_0
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v112, v20
+        v_fma_f32 v28, -v116, v24, v28
+        v_mul_f32 v32, v116, v20
+        v_fma_f32 v32, v112, v24, v32
+        v_mul_f32 v29, v113, v21
+        v_fma_f32 v29, -v117, v25, v29
+        v_mul_f32 v33, v117, v21
+        v_fma_f32 v33, v113, v25, v33
+        v_mul_f32 v30, v114, v22
+        v_fma_f32 v30, -v118, v26, v30
+        v_mul_f32 v34, v118, v22
+        v_fma_f32 v34, v114, v26, v34
+        v_mul_f32 v31, v115, v23
+        v_fma_f32 v31, -v119, v27, v31
+        v_mul_f32 v35, v119, v23
+        v_fma_f32 v35, v115, v27, v35
+        v_mov_b32 v112, v28
+        v_mov_b32 v116, v32
+        v_mov_b32 v113, v29
+        v_mov_b32 v117, v33
+        v_mov_b32 v114, v30
+        v_mov_b32 v118, v34
+        v_mov_b32 v115, v31
+        v_mov_b32 v119, v35
+.Lepilogue_still0_0:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_0
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[112:115], s[46:47]
+        global_store_dwordx4 v9, v[116:119], s[46:47] offset:256
+.Lepilogue_keys0_0:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_0
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v112, v112
+        v_cvt_f16_f32 v113, v113
+        v_cvt_f16_f32 v114, v114
+        v_cvt_f16_f32 v115, v115
+        v_cvt_f16_f32 v116, v116
+        v_cvt_f16_f32 v117, v117
+        v_cvt_f16_f32 v118, v118
+        v_cvt_f16_f32 v119, v119
+        v_and_b32 v112, 0xffff, v112
+        v_lshl_or_b32 v36, v113, 16, v112
+        v_and_b32 v114, 0xffff, v114
+        v_lshl_or_b32 v37, v115, 16, v114
+        v_and_b32 v116, 0xffff, v116
+        v_lshl_or_b32 v38, v117, 16, v116
+        v_and_b32 v118, 0xffff, v118
+        v_lshl_or_b32 v39, v119, 16, v118
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_0:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_0:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_0
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v112, v112
+        v_cvt_f16_f32 v113, v113
+        v_cvt_f16_f32 v114, v114
+        v_cvt_f16_f32 v115, v115
+        v_cvt_f16_f32 v116, v116
+        v_cvt_f16_f32 v117, v117
+        v_cvt_f16_f32 v118, v118
+        v_cvt_f16_f32 v119, v119
+        v_and_b32 v112, 0xffff, v112
+        v_lshl_or_b32 v36, v113, 16, v112
+        v_and_b32 v114, 0xffff, v114
+        v_lshl_or_b32 v37, v115, 16, v114
+        v_and_b32 v116, 0xffff, v116
+        v_lshl_or_b32 v38, v117, 16, v116
+        v_and_b32 v118, 0xffff, v118
+        v_lshl_or_b32 v39, v119, 16, v118
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_0:
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 16, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_1
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_1
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v120, v20
+        v_fma_f32 v28, -v124, v24, v28
+        v_mul_f32 v32, v124, v20
+        v_fma_f32 v32, v120, v24, v32
+        v_mul_f32 v29, v121, v21
+        v_fma_f32 v29, -v125, v25, v29
+        v_mul_f32 v33, v125, v21
+        v_fma_f32 v33, v121, v25, v33
+        v_mul_f32 v30, v122, v22
+        v_fma_f32 v30, -v126, v26, v30
+        v_mul_f32 v34, v126, v22
+        v_fma_f32 v34, v122, v26, v34
+        v_mul_f32 v31, v123, v23
+        v_fma_f32 v31, -v127, v27, v31
+        v_mul_f32 v35, v127, v23
+        v_fma_f32 v35, v123, v27, v35
+        v_mov_b32 v120, v28
+        v_mov_b32 v124, v32
+        v_mov_b32 v121, v29
+        v_mov_b32 v125, v33
+        v_mov_b32 v122, v30
+        v_mov_b32 v126, v34
+        v_mov_b32 v123, v31
+        v_mov_b32 v127, v35
+.Lepilogue_still0_1:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_1
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[120:123], s[46:47]
+        global_store_dwordx4 v9, v[124:127], s[46:47] offset:256
+.Lepilogue_keys0_1:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_1
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v120, v120
+        v_cvt_f16_f32 v121, v121
+        v_cvt_f16_f32 v122, v122
+        v_cvt_f16_f32 v123, v123
+        v_cvt_f16_f32 v124, v124
+        v_cvt_f16_f32 v125, v125
+        v_cvt_f16_f32 v126, v126
+        v_cvt_f16_f32 v127, v127
+        v_and_b32 v120, 0xffff, v120
+        v_lshl_or_b32 v36, v121, 16, v120
+        v_and_b32 v122, 0xffff, v122
+        v_lshl_or_b32 v37, v123, 16, v122
+        v_and_b32 v124, 0xffff, v124
+        v_lshl_or_b32 v38, v125, 16, v124
+        v_and_b32 v126, 0xffff, v126
+        v_lshl_or_b32 v39, v127, 16, v126
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_1:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_1:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_1
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v120, v120
+        v_cvt_f16_f32 v121, v121
+        v_cvt_f16_f32 v122, v122
+        v_cvt_f16_f32 v123, v123
+        v_cvt_f16_f32 v124, v124
+        v_cvt_f16_f32 v125, v125
+        v_cvt_f16_f32 v126, v126
+        v_cvt_f16_f32 v127, v127
+        v_and_b32 v120, 0xffff, v120
+        v_lshl_or_b32 v36, v121, 16, v120
+        v_and_b32 v122, 0xffff, v122
+        v_lshl_or_b32 v37, v123, 16, v122
+        v_and_b32 v124, 0xffff, v124
+        v_lshl_or_b32 v38, v125, 16, v124
+        v_and_b32 v126, 0xffff, v126
+        v_lshl_or_b32 v39, v127, 16, v126
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_1:
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 32, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_2
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_2
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v128, v20
+        v_fma_f32 v28, -v132, v24, v28
+        v_mul_f32 v32, v132, v20
+        v_fma_f32 v32, v128, v24, v32
+        v_mul_f32 v29, v129, v21
+        v_fma_f32 v29, -v133, v25, v29
+        v_mul_f32 v33, v133, v21
+        v_fma_f32 v33, v129, v25, v33
+        v_mul_f32 v30, v130, v22
+        v_fma_f32 v30, -v134, v26, v30
+        v_mul_f32 v34, v134, v22
+        v_fma_f32 v34, v130, v26, v34
+        v_mul_f32 v31, v131, v23
+        v_fma_f32 v31, -v135, v27, v31
+        v_mul_f32 v35, v135, v23
+        v_fma_f32 v35, v131, v27, v35
+        v_mov_b32 v128, v28
+        v_mov_b32 v132, v32
+        v_mov_b32 v129, v29
+        v_mov_b32 v133, v33
+        v_mov_b32 v130, v30
+        v_mov_b32 v134, v34
+        v_mov_b32 v131, v31
+        v_mov_b32 v135, v35
+.Lepilogue_still0_2:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_2
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[128:131], s[46:47]
+        global_store_dwordx4 v9, v[132:135], s[46:47] offset:256
+.Lepilogue_keys0_2:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_2
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v128, v128
+        v_cvt_f16_f32 v129, v129
+        v_cvt_f16_f32 v130, v130
+        v_cvt_f16_f32 v131, v131
+        v_cvt_f16_f32 v132, v132
+        v_cvt_f16_f32 v133, v133
+        v_cvt_f16_f32 v134, v134
+        v_cvt_f16_f32 v135, v135
+        v_and_b32 v128, 0xffff, v128
+        v_lshl_or_b32 v36, v129, 16, v128
+        v_and_b32 v130, 0xffff, v130
+        v_lshl_or_b32 v37, v131, 16, v130
+        v_and_b32 v132, 0xffff, v132
+        v_lshl_or_b32 v38, v133, 16, v132
+        v_and_b32 v134, 0xffff, v134
+        v_lshl_or_b32 v39, v135, 16, v134
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_2:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_2:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_2
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v128, v128
+        v_cvt_f16_f32 v129, v129
+        v_cvt_f16_f32 v130, v130
+        v_cvt_f16_f32 v131, v131
+        v_cvt_f16_f32 v132, v132
+        v_cvt_f16_f32 v133, v133
+        v_cvt_f16_f32 v134, v134
+        v_cvt_f16_f32 v135, v135
+        v_and_b32 v128, 0xffff, v128
+        v_lshl_or_b32 v36, v129, 16, v128
+        v_and_b32 v130, 0xffff, v130
+        v_lshl_or_b32 v37, v131, 16, v130
+        v_and_b32 v132, 0xffff, v132
+        v_lshl_or_b32 v38, v133, 16, v132
+        v_and_b32 v134, 0xffff, v134
+        v_lshl_or_b32 v39, v135, 16, v134
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_2:
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 48, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_3
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_3
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v136, v20
+        v_fma_f32 v28, -v140, v24, v28
+        v_mul_f32 v32, v140, v20
+        v_fma_f32 v32, v136, v24, v32
+        v_mul_f32 v29, v137, v21
+        v_fma_f32 v29, -v141, v25, v29
+        v_mul_f32 v33, v141, v21
+        v_fma_f32 v33, v137, v25, v33
+        v_mul_f32 v30, v138, v22
+        v_fma_f32 v30, -v142, v26, v30
+        v_mul_f32 v34, v142, v22
+        v_fma_f32 v34, v138, v26, v34
+        v_mul_f32 v31, v139, v23
+        v_fma_f32 v31, -v143, v27, v31
+        v_mul_f32 v35, v143, v23
+        v_fma_f32 v35, v139, v27, v35
+        v_mov_b32 v136, v28
+        v_mov_b32 v140, v32
+        v_mov_b32 v137, v29
+        v_mov_b32 v141, v33
+        v_mov_b32 v138, v30
+        v_mov_b32 v142, v34
+        v_mov_b32 v139, v31
+        v_mov_b32 v143, v35
+.Lepilogue_still0_3:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_3
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[136:139], s[46:47]
+        global_store_dwordx4 v9, v[140:143], s[46:47] offset:256
+.Lepilogue_keys0_3:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_3
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v136, v136
+        v_cvt_f16_f32 v137, v137
+        v_cvt_f16_f32 v138, v138
+        v_cvt_f16_f32 v139, v139
+        v_cvt_f16_f32 v140, v140
+        v_cvt_f16_f32 v141, v141
+        v_cvt_f16_f32 v142, v142
+        v_cvt_f16_f32 v143, v143
+        v_and_b32 v136, 0xffff, v136
+        v_lshl_or_b32 v36, v137, 16, v136
+        v_and_b32 v138, 0xffff, v138
+        v_lshl_or_b32 v37, v139, 16, v138
+        v_and_b32 v140, 0xffff, v140
+        v_lshl_or_b32 v38, v141, 16, v140
+        v_and_b32 v142, 0xffff, v142
+        v_lshl_or_b32 v39, v143, 16, v142
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_3:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_3:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_3
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v136, v136
+        v_cvt_f16_f32 v137, v137
+        v_cvt_f16_f32 v138, v138
+        v_cvt_f16_f32 v139, v139
+        v_cvt_f16_f32 v140, v140
+        v_cvt_f16_f32 v141, v141
+        v_cvt_f16_f32 v142, v142
+        v_cvt_f16_f32 v143, v143
+        v_and_b32 v136, 0xffff, v136
+        v_lshl_or_b32 v36, v137, 16, v136
+        v_and_b32 v138, 0xffff, v138
+        v_lshl_or_b32 v37, v139, 16, v138
+        v_and_b32 v140, 0xffff, v140
+        v_lshl_or_b32 v38, v141, 16, v140
+        v_and_b32 v142, 0xffff, v142
+        v_lshl_or_b32 v39, v143, 16, v142
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_3:
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 64, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_4
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_4
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v144, v20
+        v_fma_f32 v28, -v148, v24, v28
+        v_mul_f32 v32, v148, v20
+        v_fma_f32 v32, v144, v24, v32
+        v_mul_f32 v29, v145, v21
+        v_fma_f32 v29, -v149, v25, v29
+        v_mul_f32 v33, v149, v21
+        v_fma_f32 v33, v145, v25, v33
+        v_mul_f32 v30, v146, v22
+        v_fma_f32 v30, -v150, v26, v30
+        v_mul_f32 v34, v150, v22
+        v_fma_f32 v34, v146, v26, v34
+        v_mul_f32 v31, v147, v23
+        v_fma_f32 v31, -v151, v27, v31
+        v_mul_f32 v35, v151, v23
+        v_fma_f32 v35, v147, v27, v35
+        v_mov_b32 v144, v28
+        v_mov_b32 v148, v32
+        v_mov_b32 v145, v29
+        v_mov_b32 v149, v33
+        v_mov_b32 v146, v30
+        v_mov_b32 v150, v34
+        v_mov_b32 v147, v31
+        v_mov_b32 v151, v35
+.Lepilogue_still0_4:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_4
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[144:147], s[46:47]
+        global_store_dwordx4 v9, v[148:151], s[46:47] offset:256
+.Lepilogue_keys0_4:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_4
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v144, v144
+        v_cvt_f16_f32 v145, v145
+        v_cvt_f16_f32 v146, v146
+        v_cvt_f16_f32 v147, v147
+        v_cvt_f16_f32 v148, v148
+        v_cvt_f16_f32 v149, v149
+        v_cvt_f16_f32 v150, v150
+        v_cvt_f16_f32 v151, v151
+        v_and_b32 v144, 0xffff, v144
+        v_lshl_or_b32 v36, v145, 16, v144
+        v_and_b32 v146, 0xffff, v146
+        v_lshl_or_b32 v37, v147, 16, v146
+        v_and_b32 v148, 0xffff, v148
+        v_lshl_or_b32 v38, v149, 16, v148
+        v_and_b32 v150, 0xffff, v150
+        v_lshl_or_b32 v39, v151, 16, v150
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_4:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_4:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_4
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v144, v144
+        v_cvt_f16_f32 v145, v145
+        v_cvt_f16_f32 v146, v146
+        v_cvt_f16_f32 v147, v147
+        v_cvt_f16_f32 v148, v148
+        v_cvt_f16_f32 v149, v149
+        v_cvt_f16_f32 v150, v150
+        v_cvt_f16_f32 v151, v151
+        v_and_b32 v144, 0xffff, v144
+        v_lshl_or_b32 v36, v145, 16, v144
+        v_and_b32 v146, 0xffff, v146
+        v_lshl_or_b32 v37, v147, 16, v146
+        v_and_b32 v148, 0xffff, v148
+        v_lshl_or_b32 v38, v149, 16, v148
+        v_and_b32 v150, 0xffff, v150
+        v_lshl_or_b32 v39, v151, 16, v150
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_4:
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 80, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_5
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_5
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v152, v20
+        v_fma_f32 v28, -v156, v24, v28
+        v_mul_f32 v32, v156, v20
+        v_fma_f32 v32, v152, v24, v32
+        v_mul_f32 v29, v153, v21
+        v_fma_f32 v29, -v157, v25, v29
+        v_mul_f32 v33, v157, v21
+        v_fma_f32 v33, v153, v25, v33
+        v_mul_f32 v30, v154, v22
+        v_fma_f32 v30, -v158, v26, v30
+        v_mul_f32 v34, v158, v22
+        v_fma_f32 v34, v154, v26, v34
+        v_mul_f32 v31, v155, v23
+        v_fma_f32 v31, -v159, v27, v31
+        v_mul_f32 v35, v159, v23
+        v_fma_f32 v35, v155, v27, v35
+        v_mov_b32 v152, v28
+        v_mov_b32 v156, v32
+        v_mov_b32 v153, v29
+        v_mov_b32 v157, v33
+        v_mov_b32 v154, v30
+        v_mov_b32 v158, v34
+        v_mov_b32 v155, v31
+        v_mov_b32 v159, v35
+.Lepilogue_still0_5:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_5
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[152:155], s[46:47]
+        global_store_dwordx4 v9, v[156:159], s[46:47] offset:256
+.Lepilogue_keys0_5:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_5
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v152, v152
+        v_cvt_f16_f32 v153, v153
+        v_cvt_f16_f32 v154, v154
+        v_cvt_f16_f32 v155, v155
+        v_cvt_f16_f32 v156, v156
+        v_cvt_f16_f32 v157, v157
+        v_cvt_f16_f32 v158, v158
+        v_cvt_f16_f32 v159, v159
+        v_and_b32 v152, 0xffff, v152
+        v_lshl_or_b32 v36, v153, 16, v152
+        v_and_b32 v154, 0xffff, v154
+        v_lshl_or_b32 v37, v155, 16, v154
+        v_and_b32 v156, 0xffff, v156
+        v_lshl_or_b32 v38, v157, 16, v156
+        v_and_b32 v158, 0xffff, v158
+        v_lshl_or_b32 v39, v159, 16, v158
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_5:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_5:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_5
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v152, v152
+        v_cvt_f16_f32 v153, v153
+        v_cvt_f16_f32 v154, v154
+        v_cvt_f16_f32 v155, v155
+        v_cvt_f16_f32 v156, v156
+        v_cvt_f16_f32 v157, v157
+        v_cvt_f16_f32 v158, v158
+        v_cvt_f16_f32 v159, v159
+        v_and_b32 v152, 0xffff, v152
+        v_lshl_or_b32 v36, v153, 16, v152
+        v_and_b32 v154, 0xffff, v154
+        v_lshl_or_b32 v37, v155, 16, v154
+        v_and_b32 v156, 0xffff, v156
+        v_lshl_or_b32 v38, v157, 16, v156
+        v_and_b32 v158, 0xffff, v158
+        v_lshl_or_b32 v39, v159, 16, v158
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_5:
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 96, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_6
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_6
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v160, v20
+        v_fma_f32 v28, -v164, v24, v28
+        v_mul_f32 v32, v164, v20
+        v_fma_f32 v32, v160, v24, v32
+        v_mul_f32 v29, v161, v21
+        v_fma_f32 v29, -v165, v25, v29
+        v_mul_f32 v33, v165, v21
+        v_fma_f32 v33, v161, v25, v33
+        v_mul_f32 v30, v162, v22
+        v_fma_f32 v30, -v166, v26, v30
+        v_mul_f32 v34, v166, v22
+        v_fma_f32 v34, v162, v26, v34
+        v_mul_f32 v31, v163, v23
+        v_fma_f32 v31, -v167, v27, v31
+        v_mul_f32 v35, v167, v23
+        v_fma_f32 v35, v163, v27, v35
+        v_mov_b32 v160, v28
+        v_mov_b32 v164, v32
+        v_mov_b32 v161, v29
+        v_mov_b32 v165, v33
+        v_mov_b32 v162, v30
+        v_mov_b32 v166, v34
+        v_mov_b32 v163, v31
+        v_mov_b32 v167, v35
+.Lepilogue_still0_6:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_6
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[160:163], s[46:47]
+        global_store_dwordx4 v9, v[164:167], s[46:47] offset:256
+.Lepilogue_keys0_6:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_6
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v160, v160
+        v_cvt_f16_f32 v161, v161
+        v_cvt_f16_f32 v162, v162
+        v_cvt_f16_f32 v163, v163
+        v_cvt_f16_f32 v164, v164
+        v_cvt_f16_f32 v165, v165
+        v_cvt_f16_f32 v166, v166
+        v_cvt_f16_f32 v167, v167
+        v_and_b32 v160, 0xffff, v160
+        v_lshl_or_b32 v36, v161, 16, v160
+        v_and_b32 v162, 0xffff, v162
+        v_lshl_or_b32 v37, v163, 16, v162
+        v_and_b32 v164, 0xffff, v164
+        v_lshl_or_b32 v38, v165, 16, v164
+        v_and_b32 v166, 0xffff, v166
+        v_lshl_or_b32 v39, v167, 16, v166
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_6:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_6:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_6
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v160, v160
+        v_cvt_f16_f32 v161, v161
+        v_cvt_f16_f32 v162, v162
+        v_cvt_f16_f32 v163, v163
+        v_cvt_f16_f32 v164, v164
+        v_cvt_f16_f32 v165, v165
+        v_cvt_f16_f32 v166, v166
+        v_cvt_f16_f32 v167, v167
+        v_and_b32 v160, 0xffff, v160
+        v_lshl_or_b32 v36, v161, 16, v160
+        v_and_b32 v162, 0xffff, v162
+        v_lshl_or_b32 v37, v163, 16, v162
+        v_and_b32 v164, 0xffff, v164
+        v_lshl_or_b32 v38, v165, 16, v164
+        v_and_b32 v166, 0xffff, v166
+        v_lshl_or_b32 v39, v167, 16, v166
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_6:
+        s_mov_b32 exec_lo, s59
+        v_add_nc_u32 v8, v201, v3
+        v_add_nc_u32 v8, 112, v8
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_7
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_7
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v168, v20
+        v_fma_f32 v28, -v172, v24, v28
+        v_mul_f32 v32, v172, v20
+        v_fma_f32 v32, v168, v24, v32
+        v_mul_f32 v29, v169, v21
+        v_fma_f32 v29, -v173, v25, v29
+        v_mul_f32 v33, v173, v21
+        v_fma_f32 v33, v169, v25, v33
+        v_mul_f32 v30, v170, v22
+        v_fma_f32 v30, -v174, v26, v30
+        v_mul_f32 v34, v174, v22
+        v_fma_f32 v34, v170, v26, v34
+        v_mul_f32 v31, v171, v23
+        v_fma_f32 v31, -v175, v27, v31
+        v_mul_f32 v35, v175, v23
+        v_fma_f32 v35, v171, v27, v35
+        v_mov_b32 v168, v28
+        v_mov_b32 v172, v32
+        v_mov_b32 v169, v29
+        v_mov_b32 v173, v33
+        v_mov_b32 v170, v30
+        v_mov_b32 v174, v34
+        v_mov_b32 v171, v31
+        v_mov_b32 v175, v35
+.Lepilogue_still0_7:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_7
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[168:171], s[46:47]
+        global_store_dwordx4 v9, v[172:175], s[46:47] offset:256
+.Lepilogue_keys0_7:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_7
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v168, v168
+        v_cvt_f16_f32 v169, v169
+        v_cvt_f16_f32 v170, v170
+        v_cvt_f16_f32 v171, v171
+        v_cvt_f16_f32 v172, v172
+        v_cvt_f16_f32 v173, v173
+        v_cvt_f16_f32 v174, v174
+        v_cvt_f16_f32 v175, v175
+        v_and_b32 v168, 0xffff, v168
+        v_lshl_or_b32 v36, v169, 16, v168
+        v_and_b32 v170, 0xffff, v170
+        v_lshl_or_b32 v37, v171, 16, v170
+        v_and_b32 v172, 0xffff, v172
+        v_lshl_or_b32 v38, v173, 16, v172
+        v_and_b32 v174, 0xffff, v174
+        v_lshl_or_b32 v39, v175, 16, v174
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_7:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_7:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_7
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v168, v168
+        v_cvt_f16_f32 v169, v169
+        v_cvt_f16_f32 v170, v170
+        v_cvt_f16_f32 v171, v171
+        v_cvt_f16_f32 v172, v172
+        v_cvt_f16_f32 v173, v173
+        v_cvt_f16_f32 v174, v174
+        v_cvt_f16_f32 v175, v175
+        v_and_b32 v168, 0xffff, v168
+        v_lshl_or_b32 v36, v169, 16, v168
+        v_and_b32 v170, 0xffff, v170
+        v_lshl_or_b32 v37, v171, 16, v170
+        v_and_b32 v172, 0xffff, v172
+        v_lshl_or_b32 v38, v173, 16, v172
+        v_and_b32 v174, 0xffff, v174
+        v_lshl_or_b32 v39, v175, 16, v174
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_7:
+        s_mov_b32 exec_lo, s59
+.Lepilogue_done:
+        s_mov_b32 exec_lo, s59
+        s_branch .Lepilogue_end
+.Lrows_out:
         // the result, token major
         v_lshlrev_b32 v204, 3, v4
         v_add_u32 v202, v201, v3
@@ -1360,6 +2863,7 @@
         global_store_dwordx4 v202, v[168:171], s[34:35]
 .Lnomirror:
         s_mov_b32 exec_lo, s36
+.Lepilogue_end:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_endpgm

@@ -256,11 +256,11 @@ pub(crate) const ACCESS_TABLES: &[(&str, Roles)] = &[
     (
         "q8_gemm_f16_t16_gfx1201_v1.s",
         Roles {
-            reads: 0x00014000037c,
-            writes: 0x000330000383,
+            reads: 0xc3c14000037c,
+            writes: 0x3c7370000383,
             scalar_reads: 0x000000000000,
             atomics: 0x000000000000,
-            indexed: 0x000000000000,
+            indexed: 0xfff140000300,
             untracked: false,
         },
     ),

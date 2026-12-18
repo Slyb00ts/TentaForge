@@ -12,7 +12,12 @@
         // s[34:35] the mirror (zero none), s33 its tokens and the BF16 exchange's bit
         s_load_dwordx2 s[34:35], s[0:1], 0x70
         s_load_dword s33, s[0:1], 0x6c
+        // VoxCPM2's epilogue (vox::PRODUCT_EPILOGUE_ARGUMENT, zero none)
+        s_load_dwordx4 s[44:47], s[0:1], 0x88
+        s_load_dwordx8 s[48:55], s[0:1], 0x98
+        s_load_dwordx2 s[56:57], s[0:1], 0xb8
         s_wait_kmcnt 0x0
+        s_and_b32 s58, s44, 0xff
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
         v_and_b32 v3, 15, v1
@@ -37,41 +42,70 @@
         s_add_i32 s27, s27, -1
         s_mul_i32 s20, s10, 8192
         s_mov_b32 s22, 0x00ff00ff
-        v_and_b32 v100, 7, v2
-        v_mul_u32_u24 v98, 16, v100
-        v_add_u32 v98, s17, v98
-        v_lshrrev_b32 v99, 3, v2
-        v_mul_u32_u24 v99, 16, v99
-        v_add_u32 v99, s19, v99
-        v_mov_b32 v92, 0x64006400
-        v_mov_b32 v93, 0xe480e480
-        v_lshlrev_b32 v101, 3, v4
-        v_add_u32 v100, 0, v3
-        v_add_u32 v100, v98, v100
-        v_lshrrev_b32 v104, s25, v100
-        v_mul_lo_u32 v94, s23, v104
-        v_and_b32 v104, s27, v100
-        v_mul_u32_u24 v104, 272, v104
-        v_add_u32 v94, v104, v94
-        v_add_u32 v95, v101, v94
-        v_add_u32 v95, 16, v95
+        v_and_b32 v132, 7, v2
+        v_mul_u32_u24 v130, 16, v132
+        v_add_u32 v130, s17, v130
+        v_lshrrev_b32 v131, 3, v2
+        v_mul_u32_u24 v131, 16, v131
+        v_add_u32 v131, s19, v131
+        v_mov_b32 v124, 0x64006400
+        v_mov_b32 v125, 0xe480e480
+        v_lshlrev_b32 v133, 3, v4
+        v_add_u32 v132, 0, v3
+        v_add_u32 v132, v130, v132
+        s_cmp_eq_u32 s58, 0
+        s_cbranch_scc1 .Lrow_read0
+        s_cmp_eq_u32 s58, 1
+        s_cbranch_scc0 .Lrow_rotated0
+        // the gate's row j and the up's j + width: j = 8 (row / 16) + 4 (row / 8 mod 2) + row mod 4
+        v_lshrrev_b32 v136, 4, v132
+        v_lshlrev_b32 v136, 3, v136
+        v_bfe_u32 v137, v132, 3, 1
+        v_lshl_add_u32 v136, v137, 2, v136
+        v_and_b32 v137, 3, v132
+        v_add_nc_u32 v136, v136, v137
+        v_bfe_u32 v137, v132, 2, 1
+        v_mul_u32_u24 v137, s48, v137
+        v_add_nc_u32 v132, v136, v137
+        s_branch .Lrow_read0
+.Lrow_rotated0:
+        // a head's value i and i + 64, the same pattern inside each head of the rotated rows
+        v_and_b32 v136, 0xffffff80, v132
+        v_bfe_u32 v137, v132, 4, 3
+        v_lshl_add_u32 v136, v137, 3, v136
+        v_bfe_u32 v137, v132, 3, 1
+        v_lshl_add_u32 v136, v137, 2, v136
+        v_and_b32 v137, 3, v132
+        v_add_nc_u32 v136, v136, v137
+        v_bfe_u32 v137, v132, 2, 1
+        v_lshl_add_u32 v136, v137, 6, v136
+        v_cmp_gt_u32 vcc_lo, 2304, v132
+        v_cndmask_b32 v132, v132, v136, vcc_lo
+.Lrow_read0:
+        v_lshrrev_b32 v136, s25, v132
+        v_mul_lo_u32 v126, s23, v136
+        v_and_b32 v136, s27, v132
+        v_mul_u32_u24 v136, 272, v136
+        v_add_u32 v126, v136, v126
+        v_add_u32 v127, v133, v126
+        v_add_u32 v127, 16, v127
         // The activation tile is stored lane-major: the sixteen bytes one lane reads for one
         // matrix step sit at sixteen times the lane inside a five-hundred-and-twelve-byte
         // tile, so one instruction fetches that whole tile rather than sixteen rows.
-        v_lshlrev_b32 v102, 4, v1
-        v_lshrrev_b32 v103, 4, v99
-        v_add_u32 v100, 0, v103
-        v_mul_lo_u32 v96, s20, v100
-        v_add_u32 v96, v102, v96
-        v_add_u32 v97, 0x1000, v96
-        v_mov_b32 v80, 0
-        v_mov_b32 v81, 0
-        v_mov_b32 v82, 0
-        v_mov_b32 v83, 0
-        v_mov_b32 v84, 0
-        v_mov_b32 v85, 0
-        v_mov_b32 v86, 0
-        v_mov_b32 v87, 0
+        v_lshlrev_b32 v134, 4, v1
+        v_lshrrev_b32 v135, 4, v131
+        v_add_u32 v132, 0, v135
+        v_mul_lo_u32 v128, s20, v132
+        v_add_u32 v128, v134, v128
+        v_add_u32 v129, 0x1000, v128
+        v_mov_b32 v112, 0
+        v_mov_b32 v113, 0
+        v_mov_b32 v114, 0
+        v_mov_b32 v115, 0
+        v_mov_b32 v116, 0
+        v_mov_b32 v117, 0
+        v_mov_b32 v118, 0
+        v_mov_b32 v119, 0
         s_lshr_b32 s42, s10, s38
         s_mul_i32 s43, s41, s42
         s_mul_i32 s40, s43, s26
@@ -84,417 +118,1010 @@
         s_add_u32 s4, s4, s40
         s_addc_u32 s5, s5, 0
         s_mov_b32 s10, s42
+        // the first super-block's loads, in the order a super-block before it would have issued them
+        global_load_dwordx4 v[138:141], v126, s[6:7]
+        global_load_dwordx4 v[48:51], v128, s[8:9] offset:0
+        global_load_dwordx4 v[52:55], v128, s[8:9] offset:512
+        global_load_dwordx4 v[56:59], v128, s[8:9] offset:1024
+        global_load_dwordx4 v[60:63], v128, s[8:9] offset:1536
+        global_load_dwordx4 v[64:67], v128, s[8:9] offset:2048
+        global_load_dwordx4 v[68:71], v128, s[8:9] offset:2560
+        global_load_dwordx4 v[72:75], v128, s[8:9] offset:3072
+        global_load_dwordx4 v[76:79], v128, s[8:9] offset:3584
+        global_load_dwordx2 v[8:9], v127, s[6:7] offset:0
+        global_load_dwordx2 v[10:11], v127, s[6:7] offset:16
+        global_load_dwordx2 v[12:13], v127, s[6:7] offset:32
+        global_load_dwordx2 v[14:15], v127, s[6:7] offset:48
+        global_load_dwordx2 v[16:17], v127, s[6:7] offset:64
+        global_load_dwordx2 v[18:19], v127, s[6:7] offset:80
+        global_load_dwordx2 v[20:21], v127, s[6:7] offset:96
+        global_load_dwordx2 v[22:23], v127, s[6:7] offset:112
+        global_load_dwordx4 v[80:83], v129, s[8:9] offset:0
+        global_load_dwordx4 v[84:87], v129, s[8:9] offset:512
+        global_load_dwordx4 v[88:91], v129, s[8:9] offset:1024
+        global_load_dwordx4 v[92:95], v129, s[8:9] offset:1536
+        global_load_dwordx4 v[96:99], v129, s[8:9] offset:2048
+        global_load_dwordx4 v[100:103], v129, s[8:9] offset:2560
+        global_load_dwordx4 v[104:107], v129, s[8:9] offset:3072
+        global_load_dwordx4 v[108:111], v129, s[8:9] offset:3584
+        global_load_dwordx2 v[24:25], v127, s[6:7] offset:128
+        global_load_dwordx2 v[26:27], v127, s[6:7] offset:144
+        global_load_dwordx2 v[28:29], v127, s[6:7] offset:160
+        global_load_dwordx2 v[30:31], v127, s[6:7] offset:176
+        global_load_dwordx2 v[32:33], v127, s[6:7] offset:192
+        global_load_dwordx2 v[34:35], v127, s[6:7] offset:208
+        global_load_dwordx2 v[36:37], v127, s[6:7] offset:224
+        global_load_dwordx2 v[38:39], v127, s[6:7] offset:240
         s_mov_b32 s21, 0
+        s_cmp_le_u32 s10, 1
+        s_cbranch_scc1 .Llastblock
 .Lsuperblock:
-        // the eight scales of this lane's row, one load for the whole step
-        global_load_dwordx4 v[88:91], v94, s[6:7]
-        // the whole super-block's weights, issued before any of them is waited on
-        global_load_dwordx2 v[8:9], v95, s[6:7] offset:0
-        global_load_dwordx2 v[10:11], v95, s[6:7] offset:16
-        global_load_dwordx2 v[12:13], v95, s[6:7] offset:32
-        global_load_dwordx2 v[14:15], v95, s[6:7] offset:48
-        global_load_dwordx2 v[16:17], v95, s[6:7] offset:64
-        global_load_dwordx2 v[18:19], v95, s[6:7] offset:80
-        global_load_dwordx2 v[20:21], v95, s[6:7] offset:96
-        global_load_dwordx2 v[22:23], v95, s[6:7] offset:112
-        global_load_dwordx2 v[24:25], v95, s[6:7] offset:128
-        global_load_dwordx2 v[26:27], v95, s[6:7] offset:144
-        global_load_dwordx2 v[28:29], v95, s[6:7] offset:160
-        global_load_dwordx2 v[30:31], v95, s[6:7] offset:176
-        global_load_dwordx2 v[32:33], v95, s[6:7] offset:192
-        global_load_dwordx2 v[34:35], v95, s[6:7] offset:208
-        global_load_dwordx2 v[36:37], v95, s[6:7] offset:224
-        global_load_dwordx2 v[38:39], v95, s[6:7] offset:240
-        // eight blocks of thirty-two, two matrix steps each
-        // this bank's sub-blocks, and the only stop they will need
-        global_load_dwordx4 v[48:51], v96, s[8:9] offset:0
-        global_load_dwordx4 v[52:55], v96, s[8:9] offset:512
-        global_load_dwordx4 v[56:59], v96, s[8:9] offset:1024
-        global_load_dwordx4 v[60:63], v96, s[8:9] offset:1536
-        global_load_dwordx4 v[64:67], v96, s[8:9] offset:2048
-        global_load_dwordx4 v[68:71], v96, s[8:9] offset:2560
-        global_load_dwordx4 v[72:75], v96, s[8:9] offset:3072
-        global_load_dwordx4 v[76:79], v96, s[8:9] offset:3584
+        s_wait_loadcnt 0x10
+        // this super-block's scales, the next one's landing behind them
+        v_mov_b32 v120, v138
+        v_mov_b32 v121, v139
+        v_mov_b32 v122, v140
+        v_mov_b32 v123, v141
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v8, s22, v124
+        v_lshrrev_b32 v136, 8, v8
+        v_and_or_b32 v42, v9, s22, v124
+        v_lshrrev_b32 v137, 8, v9
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[48:51], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v10, s22, v124
+        v_lshrrev_b32 v136, 8, v10
+        v_and_or_b32 v42, v11, s22, v124
+        v_lshrrev_b32 v137, 8, v11
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[52:55], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v12, s22, v124
+        v_lshrrev_b32 v136, 8, v12
+        v_and_or_b32 v42, v13, s22, v124
+        v_lshrrev_b32 v137, 8, v13
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[56:59], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v14, s22, v124
+        v_lshrrev_b32 v136, 8, v14
+        v_and_or_b32 v42, v15, s22, v124
+        v_lshrrev_b32 v137, 8, v15
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[60:63], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v16, s22, v124
+        v_lshrrev_b32 v136, 8, v16
+        v_and_or_b32 v42, v17, s22, v124
+        v_lshrrev_b32 v137, 8, v17
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[64:67], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v18, s22, v124
+        v_lshrrev_b32 v136, 8, v18
+        v_and_or_b32 v42, v19, s22, v124
+        v_lshrrev_b32 v137, 8, v19
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[68:71], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v20, s22, v124
+        v_lshrrev_b32 v136, 8, v20
+        v_and_or_b32 v42, v21, s22, v124
+        v_lshrrev_b32 v137, 8, v21
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[72:75], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v22, s22, v124
+        v_lshrrev_b32 v136, 8, v22
+        v_and_or_b32 v42, v23, s22, v124
+        v_lshrrev_b32 v137, 8, v23
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[76:79], v[112:119]
+        v_add_u32 v126, s26, v126
+        v_add_u32 v127, s26, v127
+        global_load_dwordx4 v[138:141], v126, s[6:7]
+        v_add_u32 v128, 8192, v128
+        v_add_u32 v129, 8192, v129
+        global_load_dwordx4 v[48:51], v128, s[8:9] offset:0
+        global_load_dwordx4 v[52:55], v128, s[8:9] offset:512
+        global_load_dwordx4 v[56:59], v128, s[8:9] offset:1024
+        global_load_dwordx4 v[60:63], v128, s[8:9] offset:1536
+        global_load_dwordx4 v[64:67], v128, s[8:9] offset:2048
+        global_load_dwordx4 v[68:71], v128, s[8:9] offset:2560
+        global_load_dwordx4 v[72:75], v128, s[8:9] offset:3072
+        global_load_dwordx4 v[76:79], v128, s[8:9] offset:3584
+        global_load_dwordx2 v[8:9], v127, s[6:7] offset:0
+        global_load_dwordx2 v[10:11], v127, s[6:7] offset:16
+        global_load_dwordx2 v[12:13], v127, s[6:7] offset:32
+        global_load_dwordx2 v[14:15], v127, s[6:7] offset:48
+        global_load_dwordx2 v[16:17], v127, s[6:7] offset:64
+        global_load_dwordx2 v[18:19], v127, s[6:7] offset:80
+        global_load_dwordx2 v[20:21], v127, s[6:7] offset:96
+        global_load_dwordx2 v[22:23], v127, s[6:7] offset:112
+        s_wait_loadcnt 0x11
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v24, s22, v124
+        v_lshrrev_b32 v136, 8, v24
+        v_and_or_b32 v42, v25, s22, v124
+        v_lshrrev_b32 v137, 8, v25
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[80:83], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v26, s22, v124
+        v_lshrrev_b32 v136, 8, v26
+        v_and_or_b32 v42, v27, s22, v124
+        v_lshrrev_b32 v137, 8, v27
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[84:87], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v28, s22, v124
+        v_lshrrev_b32 v136, 8, v28
+        v_and_or_b32 v42, v29, s22, v124
+        v_lshrrev_b32 v137, 8, v29
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[88:91], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v30, s22, v124
+        v_lshrrev_b32 v136, 8, v30
+        v_and_or_b32 v42, v31, s22, v124
+        v_lshrrev_b32 v137, 8, v31
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[92:95], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v32, s22, v124
+        v_lshrrev_b32 v136, 8, v32
+        v_and_or_b32 v42, v33, s22, v124
+        v_lshrrev_b32 v137, 8, v33
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[96:99], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v34, s22, v124
+        v_lshrrev_b32 v136, 8, v34
+        v_and_or_b32 v42, v35, s22, v124
+        v_lshrrev_b32 v137, 8, v35
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[100:103], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v36, s22, v124
+        v_lshrrev_b32 v136, 8, v36
+        v_and_or_b32 v42, v37, s22, v124
+        v_lshrrev_b32 v137, 8, v37
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[104:107], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v38, s22, v124
+        v_lshrrev_b32 v136, 8, v38
+        v_and_or_b32 v42, v39, s22, v124
+        v_lshrrev_b32 v137, 8, v39
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[108:111], v[112:119]
+        global_load_dwordx4 v[80:83], v129, s[8:9] offset:0
+        global_load_dwordx4 v[84:87], v129, s[8:9] offset:512
+        global_load_dwordx4 v[88:91], v129, s[8:9] offset:1024
+        global_load_dwordx4 v[92:95], v129, s[8:9] offset:1536
+        global_load_dwordx4 v[96:99], v129, s[8:9] offset:2048
+        global_load_dwordx4 v[100:103], v129, s[8:9] offset:2560
+        global_load_dwordx4 v[104:107], v129, s[8:9] offset:3072
+        global_load_dwordx4 v[108:111], v129, s[8:9] offset:3584
+        global_load_dwordx2 v[24:25], v127, s[6:7] offset:128
+        global_load_dwordx2 v[26:27], v127, s[6:7] offset:144
+        global_load_dwordx2 v[28:29], v127, s[6:7] offset:160
+        global_load_dwordx2 v[30:31], v127, s[6:7] offset:176
+        global_load_dwordx2 v[32:33], v127, s[6:7] offset:192
+        global_load_dwordx2 v[34:35], v127, s[6:7] offset:208
+        global_load_dwordx2 v[36:37], v127, s[6:7] offset:224
+        global_load_dwordx2 v[38:39], v127, s[6:7] offset:240
+        s_add_u32 s21, s21, 1
+        s_add_u32 s24, s21, 1
+        s_cmp_lt_u32 s24, s10
+        s_cbranch_scc1 .Lsuperblock
+.Llastblock:
+        // the last super-block, which loads nothing past itself
+        s_wait_loadcnt 0x10
+        // this super-block's scales, the next one's landing behind them
+        v_mov_b32 v120, v138
+        v_mov_b32 v121, v139
+        v_mov_b32 v122, v140
+        v_mov_b32 v123, v141
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v8, s22, v124
+        v_lshrrev_b32 v136, 8, v8
+        v_and_or_b32 v42, v9, s22, v124
+        v_lshrrev_b32 v137, 8, v9
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[48:51], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v10, s22, v124
+        v_lshrrev_b32 v136, 8, v10
+        v_and_or_b32 v42, v11, s22, v124
+        v_lshrrev_b32 v137, 8, v11
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[52:55], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v12, s22, v124
+        v_lshrrev_b32 v136, 8, v12
+        v_and_or_b32 v42, v13, s22, v124
+        v_lshrrev_b32 v137, 8, v13
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[56:59], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v14, s22, v124
+        v_lshrrev_b32 v136, 8, v14
+        v_and_or_b32 v42, v15, s22, v124
+        v_lshrrev_b32 v137, 8, v15
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v120 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[60:63], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v16, s22, v124
+        v_lshrrev_b32 v136, 8, v16
+        v_and_or_b32 v42, v17, s22, v124
+        v_lshrrev_b32 v137, 8, v17
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[64:67], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v18, s22, v124
+        v_lshrrev_b32 v136, 8, v18
+        v_and_or_b32 v42, v19, s22, v124
+        v_lshrrev_b32 v137, 8, v19
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[68:71], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v20, s22, v124
+        v_lshrrev_b32 v136, 8, v20
+        v_and_or_b32 v42, v21, s22, v124
+        v_lshrrev_b32 v137, 8, v21
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[72:75], v[112:119]
+        // One mask reaches bytes zero and two of a word, so a register of the
+        // operand holds contraction values zero and two rather than zero and one.
+        // The activation tile is written in that same order, which is why no byte
+        // shuffle appears here.
+        v_and_or_b32 v40, v22, s22, v124
+        v_lshrrev_b32 v136, 8, v22
+        v_and_or_b32 v42, v23, s22, v124
+        v_lshrrev_b32 v137, 8, v23
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
+        // The seed's own value is removed before the scale is applied. Both
+        // `1152 + q` and `q` are exact in half precision, so this subtraction is
+        // exact, whereas scaling first cancels away most of a small weight.
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v121 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[76:79], v[112:119]
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v8, s22, v92
-        v_lshrrev_b32 v104, 8, v8
-        v_and_or_b32 v42, v9, s22, v92
-        v_lshrrev_b32 v105, 8, v9
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v24, s22, v124
+        v_lshrrev_b32 v136, 8, v24
+        v_and_or_b32 v42, v25, s22, v124
+        v_lshrrev_b32 v137, 8, v25
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[48:51], v[80:87]
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[80:83], v[112:119]
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v10, s22, v92
-        v_lshrrev_b32 v104, 8, v10
-        v_and_or_b32 v42, v11, s22, v92
-        v_lshrrev_b32 v105, 8, v11
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v26, s22, v124
+        v_lshrrev_b32 v136, 8, v26
+        v_and_or_b32 v42, v27, s22, v124
+        v_lshrrev_b32 v137, 8, v27
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v88 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[52:55], v[80:87]
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[84:87], v[112:119]
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v12, s22, v92
-        v_lshrrev_b32 v104, 8, v12
-        v_and_or_b32 v42, v13, s22, v92
-        v_lshrrev_b32 v105, 8, v13
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v28, s22, v124
+        v_lshrrev_b32 v136, 8, v28
+        v_and_or_b32 v42, v29, s22, v124
+        v_lshrrev_b32 v137, 8, v29
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[56:59], v[80:87]
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[88:91], v[112:119]
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v14, s22, v92
-        v_lshrrev_b32 v104, 8, v14
-        v_and_or_b32 v42, v15, s22, v92
-        v_lshrrev_b32 v105, 8, v15
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v30, s22, v124
+        v_lshrrev_b32 v136, 8, v30
+        v_and_or_b32 v42, v31, s22, v124
+        v_lshrrev_b32 v137, 8, v31
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v88 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[60:63], v[80:87]
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v122 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[92:95], v[112:119]
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v16, s22, v92
-        v_lshrrev_b32 v104, 8, v16
-        v_and_or_b32 v42, v17, s22, v92
-        v_lshrrev_b32 v105, 8, v17
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v32, s22, v124
+        v_lshrrev_b32 v136, 8, v32
+        v_and_or_b32 v42, v33, s22, v124
+        v_lshrrev_b32 v137, 8, v33
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[64:67], v[80:87]
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[96:99], v[112:119]
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v18, s22, v92
-        v_lshrrev_b32 v104, 8, v18
-        v_and_or_b32 v42, v19, s22, v92
-        v_lshrrev_b32 v105, 8, v19
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v34, s22, v124
+        v_lshrrev_b32 v136, 8, v34
+        v_and_or_b32 v42, v35, s22, v124
+        v_lshrrev_b32 v137, 8, v35
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v89 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[68:71], v[80:87]
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,0] op_sel_hi:[1,0]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[100:103], v[112:119]
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v20, s22, v92
-        v_lshrrev_b32 v104, 8, v20
-        v_and_or_b32 v42, v21, s22, v92
-        v_lshrrev_b32 v105, 8, v21
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v36, s22, v124
+        v_lshrrev_b32 v136, 8, v36
+        v_and_or_b32 v42, v37, s22, v124
+        v_lshrrev_b32 v137, 8, v37
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[72:75], v[80:87]
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[104:107], v[112:119]
         // One mask reaches bytes zero and two of a word, so a register of the
         // operand holds contraction values zero and two rather than zero and one.
         // The activation tile is written in that same order, which is why no byte
         // shuffle appears here.
-        v_and_or_b32 v40, v22, s22, v92
-        v_lshrrev_b32 v104, 8, v22
-        v_and_or_b32 v42, v23, s22, v92
-        v_lshrrev_b32 v105, 8, v23
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
+        v_and_or_b32 v40, v38, s22, v124
+        v_lshrrev_b32 v136, 8, v38
+        v_and_or_b32 v42, v39, s22, v124
+        v_lshrrev_b32 v137, 8, v39
+        v_and_or_b32 v41, v136, s22, v124
+        v_and_or_b32 v43, v137, s22, v124
         // The seed's own value is removed before the scale is applied. Both
         // `1152 + q` and `q` are exact in half precision, so this subtraction is
         // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v89 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[76:79], v[80:87]
-        // this bank's sub-blocks, and the only stop they will need
-        global_load_dwordx4 v[48:51], v97, s[8:9] offset:0
-        global_load_dwordx4 v[52:55], v97, s[8:9] offset:512
-        global_load_dwordx4 v[56:59], v97, s[8:9] offset:1024
-        global_load_dwordx4 v[60:63], v97, s[8:9] offset:1536
-        global_load_dwordx4 v[64:67], v97, s[8:9] offset:2048
-        global_load_dwordx4 v[68:71], v97, s[8:9] offset:2560
-        global_load_dwordx4 v[72:75], v97, s[8:9] offset:3072
-        global_load_dwordx4 v[76:79], v97, s[8:9] offset:3584
+        v_pk_add_f16 v40, v40, v125
+        v_pk_add_f16 v41, v41, v125
+        v_pk_add_f16 v42, v42, v125
+        v_pk_add_f16 v43, v43, v125
+        v_pk_mul_f16 v40, v40, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v41, v41, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v42, v42, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_pk_mul_f16 v43, v43, v123 op_sel:[0,1] op_sel_hi:[1,1]
+        v_wmma_f32_16x16x16_f16 v[112:119], v[40:43], v[108:111], v[112:119]
+        s_cmp_eq_u32 s58, 0
+        s_cbranch_scc1 .Lrows_out
+        // VoxOps' denormal mode for the epilogue's arithmetic
+        s_denorm_mode 0xf
+        s_mov_b32 s59, exec_lo
+        s_cmp_eq_u32 s58, 1
+        s_cbranch_scc0 .Lepilogue_rope
+        s_lshl_b32 s60, s48, 5
+        v_add_nc_u32 v8, v131, v3
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // j: the tile's first pair, the lane's four from it
+        v_lshrrev_b32 v9, 4, v130
+        v_lshlrev_b32 v9, 3, v9
+        v_lshl_add_u32 v9, v4, 2, v9
+        v_mul_f32 v11, 0xbfb8aa3b, v112
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v112, v112, v11
+        v_mul_f32 v112, v112, v116
+        v_cvt_f16_f32 v112, v112
+        v_mul_f32 v11, 0xbfb8aa3b, v113
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v113, v113, v11
+        v_mul_f32 v113, v113, v117
+        v_cvt_f16_f32 v113, v113
+        v_mul_f32 v11, 0xbfb8aa3b, v114
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v114, v114, v11
+        v_mul_f32 v114, v114, v118
+        v_cvt_f16_f32 v114, v114
+        v_mul_f32 v11, 0xbfb8aa3b, v115
+        v_exp_f32 v11, v11
+        v_add_f32 v11, 1.0, v11
+        v_rcp_f32 v11, v11
+        v_mul_f32 v115, v115, v11
+        v_mul_f32 v115, v115, v119
+        v_cvt_f16_f32 v115, v115
+        // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
+        v_and_b32 v112, 0xffff, v112
+        v_lshl_or_b32 v12, v114, 16, v112
+        v_and_b32 v113, 0xffff, v113
+        v_lshl_or_b32 v13, v115, 16, v113
+        v_lshrrev_b32 v10, 4, v8
+        v_mul_lo_u32 v10, s60, v10
+        v_and_b32 v11, 15, v8
+        v_lshl_add_u32 v10, v11, 4, v10
+        v_lshrrev_b32 v11, 7, v9
+        v_lshl_add_u32 v10, v11, 12, v10
+        v_bfe_u32 v11, v9, 4, 3
+        v_lshl_add_u32 v10, v11, 9, v10
+        v_bfe_u32 v11, v9, 3, 1
+        v_lshl_add_u32 v10, v11, 8, v10
+        // the slot: the lane's eight values stored 0, 2, 1, 3, 4, 6, 5, 7
+        v_bfe_u32 v11, v9, 2, 1
+        v_lshl_add_u32 v10, v11, 3, v10
+        v_and_b32 v11, 1, v9
+        v_lshl_add_u32 v10, v11, 2, v10
+        v_bfe_u32 v11, v9, 1, 1
+        v_lshl_add_u32 v10, v11, 1, v10
+        global_store_dwordx2 v10, v[12:13], s[46:47]
+        s_mov_b32 exec_lo, s59
+        s_branch .Lepilogue_done
+.Lepilogue_rope:
+        v_add_nc_u32 v13, 0, v130
+        v_add_nc_u32 v8, v131, v3
+        v_cmp_gt_u32 vcc_lo, s45, v8
+        s_and_b32 exec_lo, s59, vcc_lo
+        // the token's record: its rotation's position, its block list's word, the position it writes
+        v_lshlrev_b32 v9, 4, v8
+        global_load_dwordx4 v[16:19], v9, s[48:49]
         s_wait_loadcnt 0x0
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v24, s22, v92
-        v_lshrrev_b32 v104, 8, v24
-        v_and_or_b32 v42, v25, s22, v92
-        v_lshrrev_b32 v105, 8, v25
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[48:51], v[80:87]
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v26, s22, v92
-        v_lshrrev_b32 v104, 8, v26
-        v_and_or_b32 v42, v27, s22, v92
-        v_lshrrev_b32 v105, 8, v27
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v90 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[52:55], v[80:87]
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v28, s22, v92
-        v_lshrrev_b32 v104, 8, v28
-        v_and_or_b32 v42, v29, s22, v92
-        v_lshrrev_b32 v105, 8, v29
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[56:59], v[80:87]
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v30, s22, v92
-        v_lshrrev_b32 v104, 8, v30
-        v_and_or_b32 v42, v31, s22, v92
-        v_lshrrev_b32 v105, 8, v31
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v90 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[60:63], v[80:87]
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v32, s22, v92
-        v_lshrrev_b32 v104, 8, v32
-        v_and_or_b32 v42, v33, s22, v92
-        v_lshrrev_b32 v105, 8, v33
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[64:67], v[80:87]
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v34, s22, v92
-        v_lshrrev_b32 v104, 8, v34
-        v_and_or_b32 v42, v35, s22, v92
-        v_lshrrev_b32 v105, 8, v35
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v41, v41, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v42, v42, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_pk_mul_f16 v43, v43, v91 op_sel:[0,0] op_sel_hi:[1,0]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[68:71], v[80:87]
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v36, s22, v92
-        v_lshrrev_b32 v104, 8, v36
-        v_and_or_b32 v42, v37, s22, v92
-        v_lshrrev_b32 v105, 8, v37
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[72:75], v[80:87]
-        // One mask reaches bytes zero and two of a word, so a register of the
-        // operand holds contraction values zero and two rather than zero and one.
-        // The activation tile is written in that same order, which is why no byte
-        // shuffle appears here.
-        v_and_or_b32 v40, v38, s22, v92
-        v_lshrrev_b32 v104, 8, v38
-        v_and_or_b32 v42, v39, s22, v92
-        v_lshrrev_b32 v105, 8, v39
-        v_and_or_b32 v41, v104, s22, v92
-        v_and_or_b32 v43, v105, s22, v92
-        // The seed's own value is removed before the scale is applied. Both
-        // `1152 + q` and `q` are exact in half precision, so this subtraction is
-        // exact, whereas scaling first cancels away most of a small weight.
-        v_pk_add_f16 v40, v40, v93
-        v_pk_add_f16 v41, v41, v93
-        v_pk_add_f16 v42, v42, v93
-        v_pk_add_f16 v43, v43, v93
-        v_pk_mul_f16 v40, v40, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v41, v41, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v42, v42, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_pk_mul_f16 v43, v43, v91 op_sel:[0,1] op_sel_hi:[1,1]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[40:43], v[76:79], v[80:87]
-        v_add_u32 v94, s26, v94
-        v_add_u32 v95, s26, v95
-        v_add_u32 v96, 8192, v96
-        v_add_u32 v97, 8192, v97
-        s_add_u32 s21, s21, 1
-        s_cmp_lt_u32 s21, s10
-        s_cbranch_scc1 .Lsuperblock
+        s_wait_storecnt 0x0
+        v_lshrrev_b32 v9, 4, v19
+        v_add_nc_u32 v9, v17, v9
+        v_lshlrev_b32 v9, 2, v9
+        global_load_dword v12, v9, s[56:57]
+        s_wait_loadcnt 0x0
+        // the written position's row in a cache: its block's, then its place in it
+        v_lshlrev_b32 v10, 4, v12
+        v_and_b32 v9, 15, v19
+        v_add_nc_u32 v10, v10, v9
+        v_lshlrev_b32 v10, 9, v10
+        v_cmp_gt_u32 vcc_lo, 2304, v13
+        s_and_saveexec_b32 s61, vcc_lo
+        s_cbranch_execz .Lepilogue_values0_0
+        // i: the lane's first pair in its head
+        v_bfe_u32 v11, v13, 4, 3
+        v_lshlrev_b32 v11, 3, v11
+        v_lshl_add_u32 v11, v4, 2, v11
+        s_bitcmp1_b32 s44, 8
+        s_cbranch_scc0 .Lepilogue_still0_0
+        v_lshlrev_b32 v9, 9, v16
+        v_lshl_add_u32 v9, v11, 2, v9
+        global_load_dwordx4 v[20:23], v9, s[50:51]
+        global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
+        s_wait_loadcnt 0x0
+        v_mul_f32 v28, v112, v20
+        v_fma_f32 v28, -v116, v24, v28
+        v_mul_f32 v32, v116, v20
+        v_fma_f32 v32, v112, v24, v32
+        v_mul_f32 v29, v113, v21
+        v_fma_f32 v29, -v117, v25, v29
+        v_mul_f32 v33, v117, v21
+        v_fma_f32 v33, v113, v25, v33
+        v_mul_f32 v30, v114, v22
+        v_fma_f32 v30, -v118, v26, v30
+        v_mul_f32 v34, v118, v22
+        v_fma_f32 v34, v114, v26, v34
+        v_mul_f32 v31, v115, v23
+        v_fma_f32 v31, -v119, v27, v31
+        v_mul_f32 v35, v119, v23
+        v_fma_f32 v35, v115, v27, v35
+        v_mov_b32 v112, v28
+        v_mov_b32 v116, v32
+        v_mov_b32 v113, v29
+        v_mov_b32 v117, v33
+        v_mov_b32 v114, v30
+        v_mov_b32 v118, v34
+        v_mov_b32 v115, v31
+        v_mov_b32 v119, v35
+.Lepilogue_still0_0:
+        v_cmp_gt_u32 vcc_lo, 2048, v13
+        s_and_saveexec_b32 s62, vcc_lo
+        s_cbranch_execz .Lepilogue_keys0_0
+        // a query head: its rotated halves to the queries' row
+        v_and_b32 v9, 0xffffff80, v13
+        v_add_nc_u32 v9, v9, v11
+        v_lshlrev_b32 v9, 2, v9
+        v_lshl_add_u32 v9, v8, 13, v9
+        global_store_dwordx4 v9, v[112:115], s[46:47]
+        global_store_dwordx4 v9, v[116:119], s[46:47] offset:256
+.Lepilogue_keys0_0:
+        s_xor_b32 exec_lo, s62, exec_lo
+        s_cbranch_execz .Lepilogue_keyed0_0
+        // a key head: its rotated halves, half, to the cache row
+        v_and_b32 v9, 0xffffff80, v13
+        v_subrev_nc_u32 v9, 2048, v9
+        v_add_nc_u32 v9, v9, v11
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v112, v112
+        v_cvt_f16_f32 v113, v113
+        v_cvt_f16_f32 v114, v114
+        v_cvt_f16_f32 v115, v115
+        v_cvt_f16_f32 v116, v116
+        v_cvt_f16_f32 v117, v117
+        v_cvt_f16_f32 v118, v118
+        v_cvt_f16_f32 v119, v119
+        v_and_b32 v112, 0xffff, v112
+        v_lshl_or_b32 v36, v113, 16, v112
+        v_and_b32 v114, 0xffff, v114
+        v_lshl_or_b32 v37, v115, 16, v114
+        v_and_b32 v116, 0xffff, v116
+        v_lshl_or_b32 v38, v117, 16, v116
+        v_and_b32 v118, 0xffff, v118
+        v_lshl_or_b32 v39, v119, 16, v118
+        global_store_dwordx2 v9, v[36:37], s[52:53]
+        global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
+.Lepilogue_keyed0_0:
+        s_mov_b32 exec_lo, s62
+.Lepilogue_values0_0:
+        s_xor_b32 exec_lo, s61, exec_lo
+        s_cbranch_execz .Lepilogue_next0_0
+        // a value row: its eight halves, as they lie, to the cache row
+        v_subrev_nc_u32 v9, 2304, v13
+        v_lshl_add_u32 v9, v4, 3, v9
+        v_lshl_add_u32 v9, v9, 1, v10
+        v_cvt_f16_f32 v112, v112
+        v_cvt_f16_f32 v113, v113
+        v_cvt_f16_f32 v114, v114
+        v_cvt_f16_f32 v115, v115
+        v_cvt_f16_f32 v116, v116
+        v_cvt_f16_f32 v117, v117
+        v_cvt_f16_f32 v118, v118
+        v_cvt_f16_f32 v119, v119
+        v_and_b32 v112, 0xffff, v112
+        v_lshl_or_b32 v36, v113, 16, v112
+        v_and_b32 v114, 0xffff, v114
+        v_lshl_or_b32 v37, v115, 16, v114
+        v_and_b32 v116, 0xffff, v116
+        v_lshl_or_b32 v38, v117, 16, v116
+        v_and_b32 v118, 0xffff, v118
+        v_lshl_or_b32 v39, v119, 16, v118
+        global_store_dwordx4 v9, v[36:39], s[54:55]
+.Lepilogue_next0_0:
+        s_mov_b32 exec_lo, s59
+.Lepilogue_done:
+        s_mov_b32 exec_lo, s59
+        s_branch .Lepilogue_end
+.Lrows_out:
         // the result, token major
-        v_lshlrev_b32 v102, 3, v4
-        v_add_u32 v100, v99, v3
-        v_mul_lo_u32 v100, s11, v100
-        v_add_u32 v101, v98, v102
-        v_add_u32 v100, v101, v100
-        v_lshlrev_b32 v100, 2, v100
-        global_store_dwordx4 v100, v[80:83], s[4:5]
-        global_store_dwordx4 v100, v[84:87], s[4:5] offset:16
+        v_lshlrev_b32 v134, 3, v4
+        v_add_u32 v132, v131, v3
+        v_mul_lo_u32 v132, s11, v132
+        v_add_u32 v133, v130, v134
+        v_add_u32 v132, v133, v132
+        v_lshlrev_b32 v132, 2, v132
+        global_store_dwordx4 v132, v[112:115], s[4:5]
+        global_store_dwordx4 v132, v[116:119], s[4:5] offset:16
         // **the same rows into the mirror** (the pair scaling series of 2026-12-12), the tile's tokens below the
         // mirror's (the pass's real rows), as f32 rows or, under the BF16 exchange, two bytes a value at half the offset
         s_mov_b32 s36, exec_lo
@@ -503,67 +1130,68 @@
         s_bitcmp1_b32 s33, 31
         s_cbranch_scc1 .Lmirrorbf16
         s_mov_b32 exec_lo, s36
-        v_add_u32 v100, v99, v3
-        v_cmp_gt_u32 vcc_lo, s33, v100
+        v_add_u32 v132, v131, v3
+        v_cmp_gt_u32 vcc_lo, s33, v132
         s_and_b32 exec_lo, s36, vcc_lo
-        v_mul_lo_u32 v100, s11, v100
-        v_add_u32 v101, v98, v102
-        v_add_u32 v100, v101, v100
-        v_lshlrev_b32 v100, 2, v100
-        global_store_dwordx4 v100, v[80:83], s[34:35]
-        global_store_dwordx4 v100, v[84:87], s[34:35] offset:16
+        v_mul_lo_u32 v132, s11, v132
+        v_add_u32 v133, v130, v134
+        v_add_u32 v132, v133, v132
+        v_lshlrev_b32 v132, 2, v132
+        global_store_dwordx4 v132, v[112:115], s[34:35]
+        global_store_dwordx4 v132, v[116:119], s[34:35] offset:16
         s_branch .Lnomirror
         // the BF16 exchange: each value rounded to BF16, two bytes a value (MIRROR_BF16)
 .Lmirrorbf16:
         s_bitset0_b32 s33, 31
         s_mov_b32 exec_lo, s36
-        v_add_u32 v100, v99, v3
-        v_cmp_gt_u32 vcc_lo, s33, v100
+        v_add_u32 v132, v131, v3
+        v_cmp_gt_u32 vcc_lo, s33, v132
         s_and_b32 exec_lo, s36, vcc_lo
-        v_mul_lo_u32 v100, s11, v100
-        v_add_u32 v101, v98, v102
-        v_add_u32 v100, v101, v100
-        v_lshlrev_b32 v100, 2, v100
-        v_bfe_u32 v88, v80, 16, 1
-        v_add3_u32 v88, v80, v88, 0x7fff
-        v_cmp_u_f32 vcc_lo, v80, v80
-        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
-        v_bfe_u32 v89, v81, 16, 1
-        v_add3_u32 v89, v81, v89, 0x7fff
-        v_cmp_u_f32 vcc_lo, v81, v81
-        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
-        v_perm_b32 v80, v89, v88, 0x7060302
-        v_bfe_u32 v88, v82, 16, 1
-        v_add3_u32 v88, v82, v88, 0x7fff
-        v_cmp_u_f32 vcc_lo, v82, v82
-        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
-        v_bfe_u32 v89, v83, 16, 1
-        v_add3_u32 v89, v83, v89, 0x7fff
-        v_cmp_u_f32 vcc_lo, v83, v83
-        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
-        v_perm_b32 v81, v89, v88, 0x7060302
-        v_bfe_u32 v88, v84, 16, 1
-        v_add3_u32 v88, v84, v88, 0x7fff
-        v_cmp_u_f32 vcc_lo, v84, v84
-        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
-        v_bfe_u32 v89, v85, 16, 1
-        v_add3_u32 v89, v85, v89, 0x7fff
-        v_cmp_u_f32 vcc_lo, v85, v85
-        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
-        v_perm_b32 v82, v89, v88, 0x7060302
-        v_bfe_u32 v88, v86, 16, 1
-        v_add3_u32 v88, v86, v88, 0x7fff
-        v_cmp_u_f32 vcc_lo, v86, v86
-        v_cndmask_b32_e64 v88, v88, 0x7fc00000, vcc_lo
-        v_bfe_u32 v89, v87, 16, 1
-        v_add3_u32 v89, v87, v89, 0x7fff
-        v_cmp_u_f32 vcc_lo, v87, v87
-        v_cndmask_b32_e64 v89, v89, 0x7fc00000, vcc_lo
-        v_perm_b32 v83, v89, v88, 0x7060302
-        v_lshrrev_b32 v100, 1, v100
-        global_store_dwordx4 v100, v[80:83], s[34:35]
+        v_mul_lo_u32 v132, s11, v132
+        v_add_u32 v133, v130, v134
+        v_add_u32 v132, v133, v132
+        v_lshlrev_b32 v132, 2, v132
+        v_bfe_u32 v120, v112, 16, 1
+        v_add3_u32 v120, v112, v120, 0x7fff
+        v_cmp_u_f32 vcc_lo, v112, v112
+        v_cndmask_b32_e64 v120, v120, 0x7fc00000, vcc_lo
+        v_bfe_u32 v121, v113, 16, 1
+        v_add3_u32 v121, v113, v121, 0x7fff
+        v_cmp_u_f32 vcc_lo, v113, v113
+        v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
+        v_perm_b32 v112, v121, v120, 0x7060302
+        v_bfe_u32 v120, v114, 16, 1
+        v_add3_u32 v120, v114, v120, 0x7fff
+        v_cmp_u_f32 vcc_lo, v114, v114
+        v_cndmask_b32_e64 v120, v120, 0x7fc00000, vcc_lo
+        v_bfe_u32 v121, v115, 16, 1
+        v_add3_u32 v121, v115, v121, 0x7fff
+        v_cmp_u_f32 vcc_lo, v115, v115
+        v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
+        v_perm_b32 v113, v121, v120, 0x7060302
+        v_bfe_u32 v120, v116, 16, 1
+        v_add3_u32 v120, v116, v120, 0x7fff
+        v_cmp_u_f32 vcc_lo, v116, v116
+        v_cndmask_b32_e64 v120, v120, 0x7fc00000, vcc_lo
+        v_bfe_u32 v121, v117, 16, 1
+        v_add3_u32 v121, v117, v121, 0x7fff
+        v_cmp_u_f32 vcc_lo, v117, v117
+        v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
+        v_perm_b32 v114, v121, v120, 0x7060302
+        v_bfe_u32 v120, v118, 16, 1
+        v_add3_u32 v120, v118, v120, 0x7fff
+        v_cmp_u_f32 vcc_lo, v118, v118
+        v_cndmask_b32_e64 v120, v120, 0x7fc00000, vcc_lo
+        v_bfe_u32 v121, v119, 16, 1
+        v_add3_u32 v121, v119, v121, 0x7fff
+        v_cmp_u_f32 vcc_lo, v119, v119
+        v_cndmask_b32_e64 v121, v121, 0x7fc00000, vcc_lo
+        v_perm_b32 v115, v121, v120, 0x7060302
+        v_lshrrev_b32 v132, 1, v132
+        global_store_dwordx4 v132, v[112:115], s[34:35]
 .Lnomirror:
         s_mov_b32 exec_lo, s36
+.Lepilogue_end:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_endpgm

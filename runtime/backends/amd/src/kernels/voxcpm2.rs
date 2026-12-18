@@ -85,6 +85,16 @@ const OP_LAST: u32 = 11;
 const OP_IM2COL: u32 = 12;
 const OP_DENSE: u32 = 13;
 
+/// **Where a tiled `Q8_0` product reads VoxCPM2's epilogue** (kernel-forge's `vox::PRODUCT_EPILOGUE_ARGUMENT`): the
+/// mode, its flags and the pass's rows, then six words the mode reads.
+const PRODUCT_EPILOGUE_ARGUMENT: usize = 136;
+/// `silu(gate) · up` into the down product's tile (`vox::EPILOGUE_SILU_MUL`).
+const EPILOGUE_SILU_MUL: u32 = 1;
+/// The rotation and the cache append of `q | k | v` (`vox::EPILOGUE_ROPE_KV`).
+const EPILOGUE_ROPE_KV: u32 = 2;
+/// [`EPILOGUE_ROPE_KV`]'s rotation flag (`vox::EPILOGUE_ROTATE`).
+const EPILOGUE_ROTATE: u32 = 256;
+
 /// A token pair's source that reads zeros.
 const ZERO_SOURCE: u32 = 4;
 
@@ -286,6 +296,88 @@ impl Mat {
         })
     }
 
+    /// **The product and the operation after it in one dispatch** where the plane is `Q8_0` (the tile products'
+    /// epilogue, kernel-forge's `vox::product_epilogue`): the operation's rows written by the product, the same bits; an
+    /// F16 plane's product writes its rows and the operation runs after it.
+    fn product_then(
+        &self,
+        plan: &mut Vec<Dispatch>,
+        (output, tile, rows): (u64, u64, usize),
+        then: Then,
+    ) -> io::Result<()> {
+        let mut product = self.product(output, tile, rows)?;
+        if self.plane.kind != Kind::Q8 {
+            plan.push(product);
+            plan.push(match then {
+                Then::SiluMul { tile, width } => op(
+                    OP_SILU_MUL,
+                    rows,
+                    width,
+                    [output, tile, 0, 0, 0, 0, 0, 0],
+                    &[],
+                )?,
+                Then::RopeKv {
+                    q,
+                    records,
+                    table,
+                    keys,
+                    values,
+                    lists,
+                    rotate,
+                } => op(
+                    OP_ROPE_KV,
+                    rows,
+                    QKV_WIDTH,
+                    [output, records, table, keys, values, lists, q, 0],
+                    &[u32::from(rotate)],
+                )?,
+            });
+            return Ok(());
+        }
+        // the epilogue reads a whole row's sums and writes no mirror: a product cut into contraction slices or
+        // mirrored to a tensor group's peers keeps the operation after it
+        let carries = |at: usize| {
+            product
+                .arguments
+                .iter()
+                .any(|&(offset, word)| offset == at && word != 0)
+        };
+        if carries(crate::kernels::product::SLICE_ARGUMENT)
+            || carries(crate::kernels::qwen::GEMM_MXFP4_MIRROR_ARGUMENT)
+        {
+            return Err(refused(
+                "a VoxCPM2 product epilogue beside a contraction cut or a mirror: the epilogue reads a whole row's sums \
+                 and writes no mirror",
+            ));
+        }
+        let (mode, words) = match then {
+            Then::SiluMul { tile, width } => (EPILOGUE_SILU_MUL, [tile, width as u64, 0, 0, 0, 0]),
+            Then::RopeKv {
+                q,
+                records,
+                table,
+                keys,
+                values,
+                lists,
+                rotate,
+            } => (
+                EPILOGUE_ROPE_KV | if rotate { EPILOGUE_ROTATE } else { 0 },
+                [q, records, table, keys, values, lists],
+            ),
+        };
+        product.arguments.push((
+            PRODUCT_EPILOGUE_ARGUMENT,
+            u64::from(mode) | (u64::from(narrow(rows)?) << 32),
+        ));
+        for (index, word) in words.into_iter().enumerate() {
+            product
+                .arguments
+                .push((PRODUCT_EPILOGUE_ARGUMENT + 8 * (index + 1), word));
+        }
+        plan.push(product);
+        Ok(())
+    }
+
     /// The plane's rows (the output's row stride).
     const fn rows(&self) -> usize {
         self.plane.rows
@@ -295,6 +387,24 @@ impl Mat {
     const fn columns(&self) -> usize {
         self.plane.columns
     }
+}
+
+/// **What runs after a stack's product**: `OP_SILU_MUL` into the down product's tile, or `OP_ROPE_KV`'s rotation and
+/// cache append ([`Mat::product_then`]).
+enum Then {
+    SiluMul {
+        tile: u64,
+        width: usize,
+    },
+    RopeKv {
+        q: u64,
+        records: u64,
+        table: u64,
+        keys: u64,
+        values: u64,
+        lists: u64,
+        rotate: bool,
+    },
 }
 
 struct CardLayer {
@@ -1644,23 +1754,19 @@ impl VoxCard {
                 index > 0,
                 NormOut::Tile(va.xt),
             )?);
-            plan.push(layer.qkv.product(va.qkv, va.xt, rows)?);
-            plan.push(op(
-                OP_ROPE_KV,
-                rows,
-                QKV_WIDTH,
-                [
-                    va.qkv,
-                    pass.rope_records,
-                    self.planes.rope,
+            layer.qkv.product_then(
+                plan,
+                (va.qkv, va.xt, rows),
+                Then::RopeKv {
+                    q: va.q,
+                    records: pass.rope_records,
+                    table: self.planes.rope,
                     keys,
                     values,
-                    pass.block_lists,
-                    va.q,
-                    0,
-                ],
-                &[u32::from(stack.rope)],
-            )?);
+                    lists: pass.block_lists,
+                    rotate: stack.rope,
+                },
+            )?;
             plan.push(Dispatch {
                 program,
                 workgroups: attention_workgroups,
@@ -1676,14 +1782,14 @@ impl VoxCard {
                 true,
                 NormOut::Tile(va.xt),
             )?);
-            plan.push(layer.gate_up.product(va.gu, va.xt, rows)?);
-            plan.push(op(
-                OP_SILU_MUL,
-                rows,
-                stack.ffn,
-                [va.gu, va.ft, 0, 0, 0, 0, 0, 0],
-                &[],
-            )?);
+            layer.gate_up.product_then(
+                plan,
+                (va.gu, va.xt, rows),
+                Then::SiluMul {
+                    tile: va.ft,
+                    width: stack.ffn,
+                },
+            )?;
             plan.push(layer.down.product(va.delta, va.ft, rows)?);
         }
         plan.push(add_norm(

@@ -338,14 +338,30 @@ pub fn write_hoisted_grouped(
     let b = af + 8 * ROW_TILES;
     // The activation operand of one matrix step: a bank's slot for the block, and the step's half
     // of it. The unhoisted loop refills one slot's first half every step.
-    let operand = |block: usize, tile: usize, step: usize| {
+    // **The next stage's loads go out before this stage's are spent** (`prefetch`, 2026-12-18): a narrow tile's
+    // super-block is cut into stages of a bank each, and the loads a stage spends were issued two stages (its
+    // activations) and a whole super-block (its weights) before it, so a wave keeps the next super-block's bytes in
+    // flight while it computes this one's. Two sets of activation slots, by the stage's parity, and a second set of
+    // scales. The matrix steps, their operands and their order are the same, so every answer is the same bits.
+    //
+    // **The tiles only, not the single token.** The one-token form prefetched too and served Qwen3.5 0.8B's decode
+    // 3.6 % faster on one R9700 and 4.5 % on the pair, but Qwen4-35B-A3B's 1.1 % slower on one card (116.95 against
+    // 115.63 t/s, four starts each), half of it in the launched form and half in the persistent program's body
+    // (evidence/TF-P02-082/amd-q8-prefetch-and-vox-epilogue-20261218.md); which of its planes loses is not yet
+    // known, so the single token keeps the hoisted loop.
+    let prefetch = hoist && !flat && TOKEN_TILES <= 2;
+    // **VoxCPM2's epilogue** (`vox::product_epilogue`, 2026-12-18): a tiled hoisted product reads the word and, where
+    // it names a mode, writes what the dispatch after it would have written in place of its rows.
+    let epilogue = hoist && !flat;
+    let parities = if prefetch { 2 } else { 1 };
+    let operand_in = |parity: usize, block: usize, tile: usize, step: usize| {
         if hoist {
-            b + 8 * ((block % banks) * TOKEN_TILES + tile) + 4 * step
+            b + 8 * ((parity * banks + block % banks) * TOKEN_TILES + tile) + 4 * step
         } else {
             b + 8 * tile
         }
     };
-    let acc = b + 8 * TOKEN_TILES * banks;
+    let acc = b + 8 * TOKEN_TILES * banks * parities;
     let sc = acc + 8 * ROW_TILES * TOKEN_TILES;
     let bias = sc + 4 * ROW_TILES;
     let neg = bias + 1;
@@ -357,6 +373,8 @@ pub fn write_hoisted_grouped(
     let tbase = rowb + 1;
     let tmp = tbase + 1;
     let pt = tmp + 4;
+    // the next super-block's scales, moved into `sc` when its first stage is spent (`prefetch` only)
+    let scn = pt + 2;
 
     // A continuation has one token, and a tile has sixteen columns. Reading a materialised tile
     // means reading the same token sixteen times, which is why this shape ran at half the board's
@@ -403,7 +421,14 @@ pub fn write_hoisted_grouped(
         "s_load_dword s33, s[0:1], {:#x}",
         super::gemm_mxfp4::MIRROR_ROWS_ARGUMENT
     ));
+    if epilogue {
+        out.comment("VoxCPM2's epilogue (vox::PRODUCT_EPILOGUE_ARGUMENT, zero none)");
+        super::vox::product_epilogue_words(&mut out);
+    }
     out.line("s_waitcnt lgkmcnt(0)");
+    if epilogue {
+        super::vox::product_epilogue_mode(&mut out);
+    }
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
     out.line("v_and_b32 v3, 15, v1");
@@ -448,6 +473,9 @@ pub fn write_hoisted_grouped(
     for tile in 0..ROW_TILES {
         out.line(&format!("v_add_u32 v{tmp}, {}, v3", 16 * tile));
         out.line(&format!("v_add_u32 v{tmp}, v{rowb}, v{tmp}"));
+        if epilogue {
+            super::vox::product_row(&mut out, tmp, pt, tile);
+        }
         out.line(&format!("v_lshrrev_b32 v{pt}, s25, v{tmp}"));
         out.line(&format!("v_mul_lo_u32 v{}, s23, v{pt}", wh + tile));
         out.line(&format!("v_and_b32 v{pt}, s27, v{tmp}"));
@@ -493,17 +521,6 @@ pub fn write_hoisted_grouped(
         out.line(&format!("v_mov_b32 v{}, 0", acc + index));
     }
     slice_bases(&mut out, act(8 * 1024));
-    out.line("s_mov_b32 s21, 0");
-    out.label(".Lsuperblock");
-    out.comment("the eight scales of this lane's row, one load for the whole step");
-    for tile in 0..ROW_TILES {
-        out.line(&format!(
-            "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
-            sc + 4 * tile,
-            sc + 4 * tile + 3,
-            wh + tile
-        ));
-    }
     let weights_of = |out: &mut Source, block: usize| {
         for tile in 0..ROW_TILES {
             out.line(&format!(
@@ -522,124 +539,177 @@ pub fn write_hoisted_grouped(
             ));
         }
     };
-    let activations_of = |out: &mut Source, block: usize, step: usize| {
+    let activations_into = |out: &mut Source, parity: usize, block: usize, step: usize| {
         for tile in 0..TOKEN_TILES {
             let base = if block < 4 { xq } else { xq2 } + tile;
             let offset = act((block % 4) * 1024 + step * 512);
             out.line(&format!(
                 "global_load_dwordx4 v[{}:{}], v{base}, s[8:9] offset:{offset}",
-                operand(block, tile, step),
-                operand(block, tile, step) + 3
+                operand_in(parity, block, tile, step),
+                operand_in(parity, block, tile, step) + 3
             ));
         }
     };
-    if hoist {
-        out.comment("the whole super-block's weights, issued before any of them is waited on");
-        for block in 0..SUB_BLOCKS {
-            weights_of(&mut out, block);
-        }
-    }
-    out.comment("eight blocks of thirty-two, two matrix steps each");
-    for block in 0..SUB_BLOCKS {
-        if !hoist {
-            weights_of(&mut out, block);
-        } else if block % banks == 0 {
-            out.comment("this bank's sub-blocks, and the only stop they will need");
-            for offset in 0..banks {
-                for step in 0..2 {
-                    activations_of(&mut out, block + offset, step);
-                }
+    let activations_of =
+        |out: &mut Source, block: usize, step: usize| activations_into(out, 0, block, step);
+    // one matrix step of a block: its weights unpacked and scaled, then every tile's product
+    let spend = |out: &mut Source, block: usize, step: usize, parity: usize| {
+        for tile in 0..ROW_TILES {
+            out.comment("One mask reaches bytes zero and two of a word, so a register of the");
+            out.comment("operand holds contraction values zero and two rather than zero and one.");
+            out.comment("The activation tile is written in that same order, which is why no byte");
+            out.comment("shuffle appears here.");
+            for half in 0..2 {
+                let source = raw(block, tile) + 2 * step + half;
+                out.line(&format!(
+                    "v_and_or_b32 v{}, v{source}, s22, v{bias}",
+                    af + 8 * tile + 2 * half
+                ));
+                out.line(&format!("v_lshrrev_b32 v{}, 8, v{source}", pt + half));
             }
-            out.line("s_waitcnt vmcnt(0)");
+            for half in 0..2 {
+                out.line(&format!(
+                    "v_and_or_b32 v{}, v{}, s22, v{bias}",
+                    af + 8 * tile + 2 * half + 1,
+                    pt + half
+                ));
+            }
+            out.comment("The seed's own value is removed before the scale is applied. Both");
+            out.comment("`1152 + q` and `q` are exact in half precision, so this subtraction is");
+            out.comment("exact, whereas scaling first cancels away most of a small weight.");
+            for index in 0..4 {
+                out.line(&format!(
+                    "v_pk_add_f16 v{0}, v{0}, v{neg}",
+                    af + 8 * tile + index
+                ));
+            }
+            for index in 0..4 {
+                out.line(&format!(
+                    "v_pk_mul_f16 v{0}, v{0}, v{1} op_sel:[0,{2}] op_sel_hi:[1,{2}]",
+                    af + 8 * tile + index,
+                    sc + 4 * tile + block / 2,
+                    block % 2
+                ));
+            }
         }
-        for step in 0..2 {
+        for tile in 0..ROW_TILES {
+            for token in 0..TOKEN_TILES {
+                let target = acc + 8 * (tile * TOKEN_TILES + token);
+                out.line(&format!(
+                    "v_wmma_f32_16x16x16_f16 v[{target}:{}], v[{}:{}], v[{}:{}], v[{target}:{}]",
+                    target + 7,
+                    af + 8 * tile,
+                    af + 8 * tile + 3,
+                    operand_in(parity, block, token, step),
+                    operand_in(parity, block, token, step) + 3,
+                    target + 7
+                ));
+            }
+        }
+    };
+    if prefetch {
+        prefetched_superblocks(
+            &mut out,
+            &Stages {
+                banks,
+                row_tiles: ROW_TILES,
+                sc,
+                scn,
+                wh,
+                wq,
+                xq,
+                xq2,
+                token_tiles: TOKEN_TILES,
+                advance: act(8 * 1024),
+                weights: &weights_of,
+                activations: &activations_into,
+                spend: &spend,
+            },
+        );
+    } else {
+        out.line("s_mov_b32 s21, 0");
+        out.label(".Lsuperblock");
+        out.comment("the eight scales of this lane's row, one load for the whole step");
+        for tile in 0..ROW_TILES {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
+                sc + 4 * tile,
+                sc + 4 * tile + 3,
+                wh + tile
+            ));
+        }
+        if hoist {
+            out.comment("the whole super-block's weights, issued before any of them is waited on");
+            for block in 0..SUB_BLOCKS {
+                weights_of(&mut out, block);
+            }
+        }
+        out.comment("eight blocks of thirty-two, two matrix steps each");
+        for block in 0..SUB_BLOCKS {
             if !hoist {
-                activations_of(&mut out, block, step);
-                out.comment(
-                    "Issuing both steps' tiles before either waits was measured and is slower",
-                );
-                out.comment("here, the same way the deeper pipelines of the Q4_K kernel were.");
+                weights_of(&mut out, block);
+            } else if block % banks == 0 {
+                out.comment("this bank's sub-blocks, and the only stop they will need");
+                for offset in 0..banks {
+                    for step in 0..2 {
+                        activations_of(&mut out, block + offset, step);
+                    }
+                }
                 out.line("s_waitcnt vmcnt(0)");
             }
-            for tile in 0..ROW_TILES {
-                out.comment("One mask reaches bytes zero and two of a word, so a register of the");
-                out.comment(
-                    "operand holds contraction values zero and two rather than zero and one.",
-                );
-                out.comment(
-                    "The activation tile is written in that same order, which is why no byte",
-                );
-                out.comment("shuffle appears here.");
-                for half in 0..2 {
-                    let source = raw(block, tile) + 2 * step + half;
-                    out.line(&format!(
-                        "v_and_or_b32 v{}, v{source}, s22, v{bias}",
-                        af + 8 * tile + 2 * half
-                    ));
-                    out.line(&format!("v_lshrrev_b32 v{}, 8, v{source}", pt + half));
+            for step in 0..2 {
+                if !hoist {
+                    activations_of(&mut out, block, step);
+                    out.comment(
+                        "Issuing both steps' tiles before either waits was measured and is slower",
+                    );
+                    out.comment("here, the same way the deeper pipelines of the Q4_K kernel were.");
+                    out.line("s_waitcnt vmcnt(0)");
                 }
-                for half in 0..2 {
-                    out.line(&format!(
-                        "v_and_or_b32 v{}, v{}, s22, v{bias}",
-                        af + 8 * tile + 2 * half + 1,
-                        pt + half
-                    ));
-                }
-                out.comment("The seed's own value is removed before the scale is applied. Both");
-                out.comment(
-                    "`1152 + q` and `q` are exact in half precision, so this subtraction is",
-                );
-                out.comment("exact, whereas scaling first cancels away most of a small weight.");
-                for index in 0..4 {
-                    out.line(&format!(
-                        "v_pk_add_f16 v{0}, v{0}, v{neg}",
-                        af + 8 * tile + index
-                    ));
-                }
-                for index in 0..4 {
-                    out.line(&format!(
-                        "v_pk_mul_f16 v{0}, v{0}, v{1} op_sel:[0,{2}] op_sel_hi:[1,{2}]",
-                        af + 8 * tile + index,
-                        sc + 4 * tile + block / 2,
-                        block % 2
-                    ));
-                }
-            }
-            for tile in 0..ROW_TILES {
-                for token in 0..TOKEN_TILES {
-                    let target = acc + 8 * (tile * TOKEN_TILES + token);
-                    out.line(&format!(
-                        "v_wmma_f32_16x16x16_f16 v[{target}:{}], v[{}:{}], v[{}:{}], v[{target}:{}]",
-                        target + 7,
-                        af + 8 * tile,
-                        af + 8 * tile + 3,
-                        operand(block, token, step),
-                        operand(block, token, step) + 3,
-                        target + 7
-                    ));
-                }
+                spend(&mut out, block, step, 0);
             }
         }
+        for tile in 0..ROW_TILES {
+            out.line(&format!("v_add_u32 v{0}, s26, v{0}", wh + tile));
+            out.line(&format!("v_add_u32 v{0}, s26, v{0}", wq + tile));
+        }
+        for tile in 0..TOKEN_TILES {
+            out.line(&format!(
+                "v_add_u32 v{0}, {1}, v{0}",
+                xq + tile,
+                act(8 * 1024)
+            ));
+            out.line(&format!(
+                "v_add_u32 v{0}, {1}, v{0}",
+                xq2 + tile,
+                act(8 * 1024)
+            ));
+        }
+        out.line("s_add_u32 s21, s21, 1");
+        out.line("s_cmp_lt_u32 s21, s10");
+        out.line("s_cbranch_scc1 .Lsuperblock");
     }
-    for tile in 0..ROW_TILES {
-        out.line(&format!("v_add_u32 v{0}, s26, v{0}", wh + tile));
-        out.line(&format!("v_add_u32 v{0}, s26, v{0}", wq + tile));
+    if epilogue {
+        out.line("s_cmp_eq_u32 s58, 0");
+        out.line("s_cbranch_scc1 .Lrows_out");
+        assert!(
+            acc - araw >= 32,
+            "the epilogue's scratch is the spent weights' and operands' registers"
+        );
+        super::vox::product_epilogue(
+            &mut out,
+            &super::vox::ProductEpilogue {
+                acc,
+                row_tiles: ROW_TILES,
+                token_tiles: TOKEN_TILES,
+                rowb,
+                tbase,
+                scratch: araw,
+            },
+        );
+        out.line("s_branch .Lepilogue_end");
+        out.label(".Lrows_out");
     }
-    for tile in 0..TOKEN_TILES {
-        out.line(&format!(
-            "v_add_u32 v{0}, {1}, v{0}",
-            xq + tile,
-            act(8 * 1024)
-        ));
-        out.line(&format!(
-            "v_add_u32 v{0}, {1}, v{0}",
-            xq2 + tile,
-            act(8 * 1024)
-        ));
-    }
-    out.line("s_add_u32 s21, s21, 1");
-    out.line("s_cmp_lt_u32 s21, s10");
-    out.line("s_cbranch_scc1 .Lsuperblock");
     out.comment("the result, token major");
     if flat {
         out.comment(
@@ -706,9 +776,221 @@ pub fn write_hoisted_grouped(
     if flat {
         stream_fold(&mut out, rows_per_group);
     }
+    if epilogue {
+        out.label(".Lepilogue_end");
+    }
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **A load of a prefetched super-block** (`prefetch`), by what it fills: the super-block's scales, a stage's weights or
+/// a stage's activations, the super-block counted from the one the loop stands at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Load {
+    Scales(usize),
+    Weights(usize, usize),
+    Activations(usize, usize),
+}
+
+/// **The loads in the order they were issued**, one entry an instruction: a load is waited on by how many were issued
+/// after it, since a wave's loads land in the order it issued them.
+#[derive(Clone, Default)]
+struct Issued(Vec<Load>);
+
+impl Issued {
+    fn push(&mut self, load: Load, instructions: usize) {
+        self.0.extend(std::iter::repeat_n(load, instructions));
+    }
+
+    /// The loads issued after the last of `needed`: the count a wait for all of them stops at.
+    fn behind(&self, needed: &[Load]) -> usize {
+        let last = self
+            .0
+            .iter()
+            .rposition(|load| needed.contains(load))
+            .expect("a stage waits only for loads issued before it");
+        self.0.len() - 1 - last
+    }
+}
+
+/// What [`prefetched_superblocks`] reads of the program it writes into: the registers and the three writers.
+struct Stages<'a> {
+    banks: usize,
+    row_tiles: usize,
+    token_tiles: usize,
+    sc: usize,
+    scn: usize,
+    wh: usize,
+    wq: usize,
+    xq: usize,
+    xq2: usize,
+    /// The activation bytes of a super-block.
+    advance: usize,
+    weights: &'a dyn Fn(&mut Source, usize),
+    activations: &'a dyn Fn(&mut Source, usize, usize, usize),
+    spend: &'a dyn Fn(&mut Source, usize, usize, usize),
+}
+
+/// **The super-blocks of a narrow tile with the next one's loads in flight** (`prefetch`, 2026-12-18).
+///
+/// A super-block is cut into stages of a bank's sub-blocks. When a stage is spent, its registers take what is next
+/// for them: its activation slots (one set a parity) the activations of the stage two on, its weights those of the
+/// same stage of the next super-block, and the first stage's moved scales the next super-block's. The prologue issues
+/// what the stages before the first would have, in their order, so every pass of the loop finds the loads it waits
+/// for as many instructions back; each wait stops at the loads issued after the ones it needs, counted by [`Issued`]
+/// over the first pass and a later one, the lesser. The last super-block is written apart and loads nothing past
+/// itself. Each stage spends its blocks and steps as the unprefetched loop does, in the same order.
+fn prefetched_superblocks(out: &mut Source, stages: &Stages) {
+    let mut issued = Issued::default();
+    let count = SUB_BLOCKS / stages.banks;
+    assert!(
+        count.is_multiple_of(2),
+        "the activation slots alternate between two stages"
+    );
+    out.comment("the first super-block's loads, in the order a super-block before it would have issued them");
+    for stage in 0..count {
+        if stage == 0 {
+            scales(out, &mut issued, stages, 0);
+        }
+        if stage + 2 >= count {
+            activations(out, &mut issued, stages, 0, stage + 2 - count);
+        }
+        weights(out, &mut issued, stages, 0, stage);
+    }
+    let lesser = |a: Vec<usize>, b: Vec<usize>| -> Vec<usize> {
+        a.into_iter().zip(b).map(|(a, b)| a.min(b)).collect()
+    };
+    let counted = |passes: &[bool]| -> Vec<usize> {
+        let mut seen = issued.clone();
+        let mut waits = Vec::new();
+        for (at, &next) in passes.iter().enumerate() {
+            waits = superblock(&mut Source::deferred(), &mut seen, stages, at, next, None);
+        }
+        waits
+    };
+    let looped = lesser(counted(&[true]), counted(&[true, true]));
+    let last = lesser(counted(&[false]), counted(&[true, false]));
+    out.line("s_mov_b32 s21, 0");
+    out.line("s_cmp_le_u32 s10, 1");
+    out.line("s_cbranch_scc1 .Llastblock");
+    out.label(".Lsuperblock");
+    superblock(out, &mut issued.clone(), stages, 0, true, Some(&looped));
+    out.line("s_add_u32 s21, s21, 1");
+    out.line("s_add_u32 s24, s21, 1");
+    out.line("s_cmp_lt_u32 s24, s10");
+    out.line("s_cbranch_scc1 .Lsuperblock");
+    out.label(".Llastblock");
+    out.comment("the last super-block, which loads nothing past itself");
+    superblock(out, &mut issued, stages, 0, false, Some(&last));
+}
+
+/// One super-block's stages (`at`), loading the next one's where `next`; answers the wait counts it found, and writes
+/// `waits` where given.
+fn superblock(
+    out: &mut Source,
+    issued: &mut Issued,
+    stages: &Stages,
+    at: usize,
+    next: bool,
+    waits: Option<&[usize]>,
+) -> Vec<usize> {
+    let count = SUB_BLOCKS / stages.banks;
+    let mut found = Vec::with_capacity(count);
+    let mut activations_at = at;
+    for stage in 0..count {
+        let mut needed = vec![Load::Weights(at, stage), Load::Activations(at, stage)];
+        if stage == 0 {
+            needed.push(Load::Scales(at));
+        }
+        found.push(issued.behind(&needed));
+        let wait = waits.map_or(found[stage], |waits| waits[stage]);
+        assert!(
+            wait <= 63,
+            "a stage waits behind more loads than the counter holds"
+        );
+        out.line(&format!("s_waitcnt vmcnt({wait})"));
+        if stage == 0 {
+            out.comment("this super-block's scales, the next one's landing behind them");
+            for index in 0..4 * stages.row_tiles {
+                out.line(&format!(
+                    "v_mov_b32 v{}, v{}",
+                    stages.sc + index,
+                    stages.scn + index
+                ));
+            }
+        }
+        for block in stage * stages.banks..(stage + 1) * stages.banks {
+            for step in 0..2 {
+                (stages.spend)(out, block, step, stage % 2);
+            }
+        }
+        if next && stage == 0 {
+            for tile in 0..stages.row_tiles {
+                out.line(&format!("v_add_u32 v{0}, s26, v{0}", stages.wh + tile));
+                out.line(&format!("v_add_u32 v{0}, s26, v{0}", stages.wq + tile));
+            }
+            scales(out, issued, stages, at + 1);
+        }
+        let (target, of) = if stage + 2 < count {
+            (at, stage + 2)
+        } else {
+            (at + 1, stage + 2 - count)
+        };
+        if target == at || next {
+            if target != activations_at {
+                for tile in 0..stages.token_tiles {
+                    for base in [stages.xq, stages.xq2] {
+                        out.line(&format!(
+                            "v_add_u32 v{0}, {1}, v{0}",
+                            base + tile,
+                            stages.advance
+                        ));
+                    }
+                }
+                activations_at = target;
+            }
+            activations(out, issued, stages, target, of);
+        }
+        if next {
+            weights(out, issued, stages, at + 1, stage);
+        }
+    }
+    found
+}
+
+fn scales(out: &mut Source, issued: &mut Issued, stages: &Stages, at: usize) {
+    for tile in 0..stages.row_tiles {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
+            stages.scn + 4 * tile,
+            stages.scn + 4 * tile + 3,
+            stages.wh + tile
+        ));
+    }
+    issued.push(Load::Scales(at), stages.row_tiles);
+}
+
+fn weights(out: &mut Source, issued: &mut Issued, stages: &Stages, at: usize, stage: usize) {
+    for block in stage * stages.banks..(stage + 1) * stages.banks {
+        (stages.weights)(out, block);
+    }
+    issued.push(
+        Load::Weights(at, stage),
+        2 * stages.banks * stages.row_tiles,
+    );
+}
+
+fn activations(out: &mut Source, issued: &mut Issued, stages: &Stages, at: usize, stage: usize) {
+    for block in stage * stages.banks..(stage + 1) * stages.banks {
+        for step in 0..2 {
+            (stages.activations)(out, stage % 2, block, step);
+        }
+    }
+    issued.push(
+        Load::Activations(at, stage),
+        2 * stages.banks * stages.token_tiles,
+    );
 }
 
 #[cfg(test)]
@@ -736,6 +1018,8 @@ mod tests {
     /// the scale of the neighbouring block, mask the other byte pair, or drop the seed subtraction:
     /// a half differs and this fails. The shapes are every `Q8_0` product `kernel-forge` writes,
     /// with the wide tile both unhoisted (the shipped form) and hoisted (the generator's other form).
+    /// The narrow tiles prefetch: the partial run passes through the loop's super-block and the last one, and both are
+    /// held.
     #[test]
     fn every_q8_product_dequantizes_its_operands_as_the_registry_decodes_them() {
         let registry = NumericRegistry::with_standard_formats().expect("the registry");
@@ -820,12 +1104,20 @@ mod tests {
                     }
                     after_scaling = line.starts_with("v_pk_mul_f16 ");
                 });
+                // a prefetching form writes its loop's super-block and its last one apart, and the partial run
+                // passes through both
+                let passes = if hoist && !flat && token_tiles <= 2 {
+                    2
+                } else {
+                    1
+                };
                 assert_eq!(
                     captured.len(),
-                    64,
-                    "four operands for each of two steps of eight blocks"
+                    64 * passes,
+                    "four operands for each of two steps of eight blocks, a pass"
                 );
                 for (at, word) in captured.iter().enumerate() {
+                    let at = at % 64;
                     let (block, step, register) = (at / 8, (at / 4) % 2, at % 4);
                     let (half, odd) = (register / 2, register % 2);
                     for word_half in 0..2 {

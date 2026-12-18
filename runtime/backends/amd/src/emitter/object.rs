@@ -7515,27 +7515,27 @@ fn q8_gemm_f16_t1_spec() -> ModuleSpec {
     }
 }
 
-/// The micro `Q8_0` tile: highest `v105` since `TF-P02-062` hoisted the super-block, so the
-/// granule is thirteen.
+/// The micro `Q8_0` tile: highest `v141` since its next super-block's loads go out before this one's are spent
+/// (2026-12-18; `v105` when `TF-P02-062` hoisted the super-block), so the granule is seventeen.
 fn q8_gemm_f16_t16_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q8-gemm-f16-t16-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q8GemmF16T16KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_000d,
+        compute_pgm_rsrc1: 0xe00c_0011,
         source_bytes: Q8GemmF16T16KernelIr::V1.canonical_bytes(),
         program: q8_gemm_f16_t16_program().to_vec(),
     }
 }
 
-/// The narrow `Q8_0` tile, hoisted like the sixteen-token one (TF-P02-021, eight clients): the
-/// granule is fourteen.
+/// The narrow `Q8_0` tile, hoisted like the sixteen-token one (TF-P02-021, eight clients) and prefetching like it
+/// (2026-12-18): the granule is eighteen.
 fn q8_gemm_f16_t32_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q8-gemm-f16-t32-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q8GemmF16T32KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_000e,
+        compute_pgm_rsrc1: 0xe00c_0012,
         source_bytes: Q8GemmF16T32KernelIr::V1.canonical_bytes(),
         program: q8_gemm_f16_t32_program().to_vec(),
     }

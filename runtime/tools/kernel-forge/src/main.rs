@@ -5459,6 +5459,28 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_INTERLEAVE_SCALE_ARGUMENT",
         },
+        // VoxCPM2's epilogue of the tiled `Q8_0` products (`vox::product_epilogue`): where it reads its words and which
+        // operation each mode names.
+        HostConstant {
+            generated: kernels::vox::PRODUCT_EPILOGUE_ARGUMENT as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "PRODUCT_EPILOGUE_ARGUMENT",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::EPILOGUE_SILU_MUL),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "EPILOGUE_SILU_MUL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::EPILOGUE_ROPE_KV),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "EPILOGUE_ROPE_KV",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::EPILOGUE_ROTATE),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "EPILOGUE_ROTATE",
+        },
         // The stream read's fold in the one-row `Q8_0` and BF16 products (`gemm_q8::stream_fold`): where it reads its
         // word and which operation each code names.
         HostConstant {

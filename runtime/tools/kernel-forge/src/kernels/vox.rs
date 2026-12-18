@@ -101,7 +101,7 @@ fn bits(value: f32) -> String {
 
 /// **`v[dst]` = the tile's byte offset of value `(v[t], v[c])`** of rows `width` wide, `s[width32]` holding `width ·
 /// 32`; `v[scratch]` is clobbered.
-fn tile_offset(out: &mut Source, dst: u32, t: u32, c: u32, width32: &str, scratch: u32) {
+pub(crate) fn tile_offset(out: &mut Source, dst: u32, t: u32, c: u32, width32: &str, scratch: u32) {
     let (d, s) = (dst, scratch);
     out.line(&format!("v_lshrrev_b32 v{d}, 4, v{t}"));
     out.line(&format!("v_mul_lo_u32 v{d}, {width32}, v{d}"));
@@ -1173,6 +1173,348 @@ fn dense(out: &mut Source) {
     out.label(".Lde_store");
     out.line(&format!("global_store_dword v63, v40, {}", address(3)));
     out.line("s_branch .Lend");
+}
+
+/// **Where a tiled `Q8_0` product reads VoxCPM2's epilogue** (`0x88`, seven words): the mode, its flags and the pass's
+/// rows (`mode | flags << 8`, rows in the high half); the output (the rotated queries' rows, or the tile); the rows'
+/// records (or, under [`EPILOGUE_SILU_MUL`], the tile's width); the rotation table; one layer's key and value caches; the
+/// block lists. A product that reads zero there stores its rows as it always did.
+pub const PRODUCT_EPILOGUE_ARGUMENT: usize = 0x88;
+/// `silu(gate) · up` of the gate-and-up product into the down product's tile, as [`OP_SILU_MUL`] rounds it.
+pub const EPILOGUE_SILU_MUL: u32 = 1;
+/// The `q | k | v` product's rotation and cache append, as [`OP_ROPE_KV`] writes them.
+pub const EPILOGUE_ROPE_KV: u32 = 2;
+/// [`EPILOGUE_ROPE_KV`]'s flag: rotate (the stack's own rotation), else copy.
+pub const EPILOGUE_ROTATE: u32 = 1 << 8;
+
+/// The rows of `q | k` a product's rotation pairs: [`ROPE_HEADS`] and [`ROPE_KV_HEADS`] heads of [`ROPE_HEAD_DIM`].
+const PAIRED_ROWS: usize = (ROPE_HEADS + ROPE_KV_HEADS) * ROPE_HEAD_DIM;
+
+/// **The epilogue's words** (`s44` the mode and flags, `s45` the rows, `s[46:47]` the output, `s[48:49]` the records or
+/// the width, `s[50:51]` the table, `s[52:53]` and `s[54:55]` the caches, `s[56:57]` the block lists), loaded beside
+/// the product's own; `s58` takes the mode once they land.
+pub(crate) fn product_epilogue_words(out: &mut Source) {
+    out.line(&format!(
+        "s_load_dwordx4 s[44:47], s[0:1], {PRODUCT_EPILOGUE_ARGUMENT:#x}"
+    ));
+    out.line(&format!(
+        "s_load_dwordx8 s[48:55], s[0:1], {:#x}",
+        PRODUCT_EPILOGUE_ARGUMENT + 16
+    ));
+    out.line(&format!(
+        "s_load_dwordx2 s[56:57], s[0:1], {:#x}",
+        PRODUCT_EPILOGUE_ARGUMENT + 48
+    ));
+}
+
+/// `s58` = the epilogue's mode, after the words landed.
+pub(crate) fn product_epilogue_mode(out: &mut Source) {
+    out.line("s_and_b32 s58, s44, 0xff");
+}
+
+/// **The weight row a lane of a tile reads, `v[row]` in place** (the tile's own row before): under an epilogue, the
+/// sixteen rows of a tile are four of one half of a pair, four of the other, four of the first, four of the other, so a
+/// lane's eight sums (rows `8 · (lane / 16)` on) are four whole pairs. [`EPILOGUE_SILU_MUL`]'s pairs are the gate's row
+/// `j` and the up's `j + width`; [`EPILOGUE_ROPE_KV`]'s are a head's values `i` and `i + 64`, over the heads it
+/// rotates, the values' rows read as they lie. `v[scratch]` and `v[scratch + 1]` are clobbered; `tag` names the labels.
+pub(crate) fn product_row(out: &mut Source, row: usize, scratch: usize, tag: usize) {
+    let (a, b) = (scratch, scratch + 1);
+    let half = ROPE_HEAD_DIM / 2;
+    out.line("s_cmp_eq_u32 s58, 0");
+    out.line(&format!("s_cbranch_scc1 .Lrow_read{tag}"));
+    out.line(&format!("s_cmp_eq_u32 s58, {EPILOGUE_SILU_MUL}"));
+    out.line(&format!("s_cbranch_scc0 .Lrow_rotated{tag}"));
+    out.comment(
+        "the gate's row j and the up's j + width: j = 8 (row / 16) + 4 (row / 8 mod 2) + row mod 4",
+    );
+    out.line(&format!("v_lshrrev_b32 v{a}, 4, v{row}"));
+    out.line(&format!("v_lshlrev_b32 v{a}, 3, v{a}"));
+    out.line(&format!("v_bfe_u32 v{b}, v{row}, 3, 1"));
+    out.line(&format!("v_lshl_add_u32 v{a}, v{b}, 2, v{a}"));
+    out.line(&format!("v_and_b32 v{b}, 3, v{row}"));
+    out.line(&format!("v_add_nc_u32 v{a}, v{a}, v{b}"));
+    out.line(&format!("v_bfe_u32 v{b}, v{row}, 2, 1"));
+    out.line(&format!("v_mul_u32_u24 v{b}, s48, v{b}"));
+    out.line(&format!("v_add_nc_u32 v{row}, v{a}, v{b}"));
+    out.line(&format!("s_branch .Lrow_read{tag}"));
+    out.label(&format!(".Lrow_rotated{tag}"));
+    out.comment(
+        "a head's value i and i + 64, the same pattern inside each head of the rotated rows",
+    );
+    out.line(&format!(
+        "v_and_b32 v{a}, {:#x}, v{row}",
+        !(ROPE_HEAD_DIM as u32 - 1)
+    ));
+    out.line(&format!("v_bfe_u32 v{b}, v{row}, 4, 3"));
+    out.line(&format!("v_lshl_add_u32 v{a}, v{b}, 3, v{a}"));
+    out.line(&format!("v_bfe_u32 v{b}, v{row}, 3, 1"));
+    out.line(&format!("v_lshl_add_u32 v{a}, v{b}, 2, v{a}"));
+    out.line(&format!("v_and_b32 v{b}, 3, v{row}"));
+    out.line(&format!("v_add_nc_u32 v{a}, v{a}, v{b}"));
+    out.line(&format!("v_bfe_u32 v{b}, v{row}, 2, 1"));
+    out.line(&format!(
+        "v_lshl_add_u32 v{a}, v{b}, {}, v{a}",
+        half.trailing_zeros()
+    ));
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {PAIRED_ROWS}, v{row}"));
+    out.line(&format!("v_cndmask_b32 v{row}, v{row}, v{a}, vcc_lo"));
+    out.label(&format!(".Lrow_read{tag}"));
+}
+
+/// The registers [`product_epilogue`] reads and the scratch it may take (32 free registers from `scratch`).
+pub(crate) struct ProductEpilogue {
+    pub acc: usize,
+    pub row_tiles: usize,
+    pub token_tiles: usize,
+    pub rowb: usize,
+    pub tbase: usize,
+    pub scratch: usize,
+}
+
+/// Four rounded halves packed two a word, `v[first + 2·pair]` and its neighbour's halves in `v[to + pair]`'s order:
+/// `(x, y)` pairs `x | y << 16`.
+fn pack_halves(out: &mut Source, to: usize, pairs: &[(usize, usize)]) {
+    for (at, &(x, y)) in pairs.iter().enumerate() {
+        out.line(&format!("v_and_b32 v{x}, 0xffff, v{x}"));
+        out.line(&format!("v_lshl_or_b32 v{}, v{y}, 16, v{x}", to + at));
+    }
+}
+
+/// **VoxCPM2's epilogue of a tiled `Q8_0` product** (2026-12-18), `s58` its mode, the product's sums in `acc`: the
+/// rows a dispatch after it read are written here, the same values by the same instructions in the same denormal mode
+/// (`VoxOps`'), so a pass answers the bits it answered with the dispatch after it; tokens past the pass's rows write
+/// nothing. A lane holds four whole pairs a tile and token ([`product_row`]).
+///
+/// [`EPILOGUE_SILU_MUL`]: `half(silu(g) · u)` of the four pairs into the tile at `(token, j)`, `width` from `s48`, eight
+/// bytes a lane in the tile's slot order. [`EPILOGUE_ROPE_KV`]: the token's record (its rotation's position, its block
+/// list, the position it writes), the pairs rotated by the table where [`EPILOGUE_ROTATE`] is set (`a cos - b sin`,
+/// `b cos + a sin`), a query head's to the queries' `f32` row, a key head's halved into the key cache's row, and a value
+/// row's eight halves into the value cache's.
+pub(crate) fn product_epilogue(out: &mut Source, e: &ProductEpilogue) {
+    let s = e.scratch;
+    let half = ROPE_HEAD_DIM / 2;
+    let kv_width = ROPE_KV_HEADS * ROPE_HEAD_DIM;
+    let q_rows = ROPE_HEADS * ROPE_HEAD_DIM;
+    out.comment("VoxOps' denormal mode for the epilogue's arithmetic");
+    out.line("s_denorm_mode 0xf");
+    out.line("s_mov_b32 s59, exec_lo");
+    out.line(&format!("s_cmp_eq_u32 s58, {EPILOGUE_SILU_MUL}"));
+    out.line("s_cbranch_scc0 .Lepilogue_rope");
+    let (t, j, at, scratch) = (s, s + 1, s + 2, s + 3);
+    out.line("s_lshl_b32 s60, s48, 5");
+    for tile in 0..e.row_tiles {
+        for token in 0..e.token_tiles {
+            let acc = e.acc + 8 * (tile * e.token_tiles + token);
+            token_lanes(out, t, e.tbase, token);
+            out.comment("j: the tile's first pair, the lane's four from it");
+            out.line(&format!("v_lshrrev_b32 v{j}, 4, v{}", e.rowb));
+            if tile > 0 {
+                out.line(&format!("v_add_nc_u32 v{j}, {tile}, v{j}"));
+            }
+            out.line(&format!("v_lshlrev_b32 v{j}, 3, v{j}"));
+            out.line(&format!("v_lshl_add_u32 v{j}, v4, 2, v{j}"));
+            for w in 0..4 {
+                silu(out, (acc + w) as u32, scratch as u32);
+                out.line(&format!("v_mul_f32 v{0}, v{0}, v{1}", acc + w, acc + w + 4));
+                out.line(&format!("v_cvt_f16_f32 v{0}, v{0}", acc + w));
+            }
+            out.comment(
+                "j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3",
+            );
+            pack_halves(out, s + 4, &[(acc, acc + 2), (acc + 1, acc + 3)]);
+            tile_offset(out, at as u32, t as u32, j as u32, "s60", scratch as u32);
+            out.line(&format!(
+                "global_store_dwordx2 v{at}, v[{}:{}], s[46:47]",
+                s + 4,
+                s + 5
+            ));
+            out.line("s_mov_b32 exec_lo, s59");
+        }
+    }
+    out.line("s_branch .Lepilogue_done");
+    out.label(".Lepilogue_rope");
+    let (t, o, row, i, block, vr) = (s, s + 1, s + 2, s + 3, s + 4, s + 5);
+    let (rec, cos, sin, x, y, packed) = (s + 8, s + 12, s + 16, s + 20, s + 24, s + 28);
+    for tile in 0..e.row_tiles {
+        out.line(&format!("v_add_nc_u32 v{vr}, {}, v{}", 16 * tile, e.rowb));
+        for token in 0..e.token_tiles {
+            let acc = e.acc + 8 * (tile * e.token_tiles + token);
+            let tag = format!("{tile}_{token}");
+            token_lanes(out, t, e.tbase, token);
+            out.comment("the token's record: its rotation's position, its block list's word, the position it writes");
+            out.line(&format!("v_lshlrev_b32 v{o}, 4, v{t}"));
+            out.line(&format!(
+                "global_load_dwordx4 v[{rec}:{}], v{o}, s[48:49]",
+                rec + 3
+            ));
+            out.line("s_waitcnt vmcnt(0)");
+            out.line(&format!(
+                "v_lshrrev_b32 v{o}, {}, v{}",
+                BLOCK_POSITIONS.trailing_zeros(),
+                rec + 3
+            ));
+            out.line(&format!("v_add_nc_u32 v{o}, v{}, v{o}", rec + 1));
+            out.line(&format!("v_lshlrev_b32 v{o}, 2, v{o}"));
+            out.line(&format!("global_load_dword v{block}, v{o}, s[56:57]"));
+            out.line("s_waitcnt vmcnt(0)");
+            out.comment("the written position's row in a cache: its block's, then its place in it");
+            out.line(&format!(
+                "v_lshlrev_b32 v{row}, {}, v{block}",
+                BLOCK_POSITIONS.trailing_zeros()
+            ));
+            out.line(&format!(
+                "v_and_b32 v{o}, {}, v{}",
+                BLOCK_POSITIONS - 1,
+                rec + 3
+            ));
+            out.line(&format!("v_add_nc_u32 v{row}, v{row}, v{o}"));
+            out.line(&format!(
+                "v_lshlrev_b32 v{row}, {}, v{row}",
+                (kv_width * 2).trailing_zeros()
+            ));
+            out.line(&format!("v_cmp_gt_u32 vcc_lo, {PAIRED_ROWS}, v{vr}"));
+            out.line("s_and_saveexec_b32 s61, vcc_lo");
+            out.line(&format!("s_cbranch_execz .Lepilogue_values{tag}"));
+            out.comment("i: the lane's first pair in its head");
+            out.line(&format!("v_bfe_u32 v{i}, v{vr}, 4, 3"));
+            out.line(&format!("v_lshlrev_b32 v{i}, 3, v{i}"));
+            out.line(&format!("v_lshl_add_u32 v{i}, v4, 2, v{i}"));
+            out.line(&format!(
+                "s_bitcmp1_b32 s44, {}",
+                EPILOGUE_ROTATE.trailing_zeros()
+            ));
+            out.line(&format!("s_cbranch_scc0 .Lepilogue_still{tag}"));
+            out.line(&format!(
+                "v_lshlrev_b32 v{o}, {}, v{rec}",
+                (ROPE_HEAD_DIM * 4).trailing_zeros()
+            ));
+            out.line(&format!("v_lshl_add_u32 v{o}, v{i}, 2, v{o}"));
+            out.line(&format!(
+                "global_load_dwordx4 v[{cos}:{}], v{o}, s[50:51]",
+                cos + 3
+            ));
+            out.line(&format!(
+                "global_load_dwordx4 v[{sin}:{}], v{o}, s[50:51] offset:{}",
+                sin + 3,
+                half * 4
+            ));
+            out.line("s_waitcnt vmcnt(0)");
+            for w in 0..4 {
+                let (a, b) = (acc + w, acc + w + 4);
+                out.line(&format!("v_mul_f32 v{}, v{a}, v{}", x + w, cos + w));
+                out.line(&format!(
+                    "v_fma_f32 v{0}, -v{b}, v{1}, v{0}",
+                    x + w,
+                    sin + w
+                ));
+                out.line(&format!("v_mul_f32 v{}, v{b}, v{}", y + w, cos + w));
+                out.line(&format!("v_fma_f32 v{0}, v{a}, v{1}, v{0}", y + w, sin + w));
+            }
+            for w in 0..4 {
+                out.line(&format!("v_mov_b32 v{}, v{}", acc + w, x + w));
+                out.line(&format!("v_mov_b32 v{}, v{}", acc + w + 4, y + w));
+            }
+            out.label(&format!(".Lepilogue_still{tag}"));
+            out.line(&format!("v_cmp_gt_u32 vcc_lo, {q_rows}, v{vr}"));
+            out.line("s_and_saveexec_b32 s62, vcc_lo");
+            out.line(&format!("s_cbranch_execz .Lepilogue_keys{tag}"));
+            out.comment("a query head: its rotated halves to the queries' row");
+            out.line(&format!(
+                "v_and_b32 v{o}, {:#x}, v{vr}",
+                !(ROPE_HEAD_DIM as u32 - 1)
+            ));
+            out.line(&format!("v_add_nc_u32 v{o}, v{o}, v{i}"));
+            out.line(&format!("v_lshlrev_b32 v{o}, 2, v{o}"));
+            out.line(&format!(
+                "v_lshl_add_u32 v{o}, v{t}, {}, v{o}",
+                (q_rows * 4).trailing_zeros()
+            ));
+            out.line(&format!(
+                "global_store_dwordx4 v{o}, v[{acc}:{}], s[46:47]",
+                acc + 3
+            ));
+            out.line(&format!(
+                "global_store_dwordx4 v{o}, v[{}:{}], s[46:47] offset:{}",
+                acc + 4,
+                acc + 7,
+                half * 4
+            ));
+            out.label(&format!(".Lepilogue_keys{tag}"));
+            out.line("s_xor_b32 exec_lo, s62, exec_lo");
+            out.line(&format!("s_cbranch_execz .Lepilogue_keyed{tag}"));
+            out.comment("a key head: its rotated halves, half, to the cache row");
+            out.line(&format!(
+                "v_and_b32 v{o}, {:#x}, v{vr}",
+                !(ROPE_HEAD_DIM as u32 - 1)
+            ));
+            out.line(&format!("v_subrev_nc_u32 v{o}, {q_rows}, v{o}"));
+            out.line(&format!("v_add_nc_u32 v{o}, v{o}, v{i}"));
+            out.line(&format!("v_lshl_add_u32 v{o}, v{o}, 1, v{row}"));
+            for w in 0..8 {
+                out.line(&format!("v_cvt_f16_f32 v{0}, v{0}", acc + w));
+            }
+            pack_halves(
+                out,
+                packed,
+                &[
+                    (acc, acc + 1),
+                    (acc + 2, acc + 3),
+                    (acc + 4, acc + 5),
+                    (acc + 6, acc + 7),
+                ],
+            );
+            out.line(&format!(
+                "global_store_dwordx2 v{o}, v[{packed}:{}], s[52:53]",
+                packed + 1
+            ));
+            out.line(&format!(
+                "global_store_dwordx2 v{o}, v[{}:{}], s[52:53] offset:{}",
+                packed + 2,
+                packed + 3,
+                half * 2
+            ));
+            out.label(&format!(".Lepilogue_keyed{tag}"));
+            out.line("s_mov_b32 exec_lo, s62");
+            out.label(&format!(".Lepilogue_values{tag}"));
+            out.line("s_xor_b32 exec_lo, s61, exec_lo");
+            out.line(&format!("s_cbranch_execz .Lepilogue_next{tag}"));
+            out.comment("a value row: its eight halves, as they lie, to the cache row");
+            out.line(&format!("v_subrev_nc_u32 v{o}, {PAIRED_ROWS}, v{vr}"));
+            out.line(&format!("v_lshl_add_u32 v{o}, v4, 3, v{o}"));
+            out.line(&format!("v_lshl_add_u32 v{o}, v{o}, 1, v{row}"));
+            for w in 0..8 {
+                out.line(&format!("v_cvt_f16_f32 v{0}, v{0}", acc + w));
+            }
+            pack_halves(
+                out,
+                packed,
+                &[
+                    (acc, acc + 1),
+                    (acc + 2, acc + 3),
+                    (acc + 4, acc + 5),
+                    (acc + 6, acc + 7),
+                ],
+            );
+            out.line(&format!(
+                "global_store_dwordx4 v{o}, v[{packed}:{}], s[54:55]",
+                packed + 3
+            ));
+            out.label(&format!(".Lepilogue_next{tag}"));
+            out.line("s_mov_b32 exec_lo, s59");
+        }
+    }
+    out.label(".Lepilogue_done");
+    out.line("s_mov_b32 exec_lo, s59");
+}
+
+/// `v[t]` = the lane's token of token tile `token`, the lanes past the pass's rows (`s45`) retired from `s59`'s.
+fn token_lanes(out: &mut Source, t: usize, tbase: usize, token: usize) {
+    out.line(&format!("v_add_nc_u32 v{t}, v{tbase}, v3"));
+    if token > 0 {
+        out.line(&format!("v_add_nc_u32 v{t}, {}, v{t}", 16 * token));
+    }
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, s45, v{t}"));
+    out.line("s_and_b32 exec_lo, s59, vcc_lo");
 }
 
 #[cfg(test)]
