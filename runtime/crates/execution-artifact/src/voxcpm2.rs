@@ -171,7 +171,7 @@ pub struct VoxMetadata {
 
 impl VoxMetadata {
     /// Admits a block: every count and width bounded, every stack sound, the two LMs one key/value kind (their keys and
-    /// values are one block table, ADR-0071 §4), the scales finite and positive, the rate lists bounded and the
+    /// values are one block table, ADR-0071 §4), the decoder's latent width the patch's, the scales finite and positive, the rate lists bounded and the
     /// boundaries ascending, and the four special tokens distinct words of the vocabulary.
     pub fn admit(&self) -> ExecutionArtifactResult<()> {
         if ![self.base_lm, self.residual_lm, self.encoder, self.dit]
@@ -210,6 +210,13 @@ impl VoxMetadata {
             || !(1..=MAX_SAMPLE_RATE).contains(&self.out_rate)
         {
             return Err(refusal("the VoxCPM2 block is outside the profile's bounds"));
+        }
+        // the decoder reads a seat's patch as `latent_width` values a frame: a decoder of another latent width would read
+        // across the seats of a round
+        if self.vae_latent_dim != self.latent_width {
+            return Err(refusal(
+                "the VoxCPM2 decoder's latent width is not the patch's latent width",
+            ));
         }
         let rates_ok = |rates: &[u32]| {
             (1..=MAX_RATES).contains(&rates.len())

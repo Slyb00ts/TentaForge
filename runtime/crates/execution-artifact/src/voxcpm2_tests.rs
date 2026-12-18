@@ -328,7 +328,7 @@ fn the_profile_is_four_rows_on_its_own_schedule() {
 #[test]
 fn the_block_refuses_what_the_amendment_refuses() {
     type Break = (&'static str, fn(&mut VoxMetadata));
-    let broken: [Break; 12] = [
+    let broken: [Break; 13] = [
         ("no layer", |v| v.base_lm.layers = 0),
         ("heads not a multiple of the key heads", |v| {
             v.dit.kv_heads = 3;
@@ -345,6 +345,9 @@ fn the_block_refuses_what_the_amendment_refuses() {
         ("a rate past the bound", |v| v.vae_encoder_rates[0] = 65),
         ("unsorted boundaries", |v| v.sr_boundaries.swap(0, 1)),
         ("two tokens alike", |v| v.audio_end = v.audio_start),
+        ("a decoder of another latent width", |v| {
+            v.vae_latent_dim = 128
+        }),
     ];
     for (name, mutate) in broken {
         let mut block = release_block();

@@ -16,10 +16,12 @@ use std::io::{Read, Seek};
 
 use sha2::{Digest, Sha256};
 use tenta_core_types::ContentHash;
+/// The VoxCPM2 profile's name, which the host's pricing word names beside the model's manifest.
+pub use tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
 use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, ExecutionManifest, ResidentMetadata,
-    ResidentMetadataContext, ResidentProfile, VOXCPM2_PROFILE_NAME, VoxMetadata, resident_profiles,
-    vox_manifest, vox_resident_metadata,
+    ResidentMetadataContext, ResidentProfile, VoxMetadata, resident_profiles, vox_manifest,
+    vox_resident_metadata,
 };
 use tenta_model_formats::{GgufByteOrder, GgufDocument};
 use tenta_voxcpm2::resident::{PlannedPlane, ResidentArena};

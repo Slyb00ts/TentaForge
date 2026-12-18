@@ -31,9 +31,13 @@ struct SeatRequest {
     max_patches: u32,
     /// The patch it steps next.
     next: u32,
-    /// The positions its keys and values hold.
+    /// The positions its keys and values hold, its last patch counted once it was spoken (its walk may be pending).
     held: usize,
     stopped: bool,
+    /// **Its last patch spoken and not yet taken in by the LMs** (group 51's answer complete on return): the record holds
+    /// that patch, and the seat's next step call walks it first ([`VoxEngine::run_walk`]); a release drops it, nothing
+    /// being in flight.
+    walk_pending: bool,
 }
 
 /// **One row of a step call**: the seat `slot`'s patch `patch` from `noise` (`latent × frames`, channel-major).
@@ -189,8 +193,6 @@ pub(crate) struct VoxEngine {
     time_rows: DeviceBuffer,
     patches: HashMap<(usize, usize), PatchCall>,
     walks: HashMap<usize, WalkCall>,
-    /// **A round's walk still on the stream** ([`Self::run_walk`]): the next word lands it first ([`Self::land_walk`]).
-    walk_in_flight: bool,
     /// The nodes the recorded graphs hold, at most [`GRAPH_NODES`], and the replays' clock.
     graph_nodes: usize,
     tick: u64,
@@ -279,7 +281,6 @@ impl VoxEngine {
             time_rows,
             patches: HashMap::new(),
             walks: HashMap::new(),
-            walk_in_flight: false,
             graph_nodes: 0,
             tick: 0,
             #[cfg(test)]
@@ -357,8 +358,6 @@ impl VoxEngine {
     /// A seat or row past the limits, a block past the pool, or [`crate::engine::POOL_FULL`].
     pub fn set_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
         self.check_seat(slot)?;
-        // a walk in flight reads the table
-        self.land_walk()?;
         if row.len() > self.max_blocks {
             return Err(invalid(format!(
                 "a row of {} entries past the {} a seat holds",
@@ -380,13 +379,13 @@ impl VoxEngine {
         Ok(())
     }
 
-    /// **Seat `slot` ends its request**: what is in flight on the stream lands first (a walk reads its blocks).
+    /// **Seat `slot` ends its request**: nothing of a call is in flight past its return, so a walk still pending is
+    /// dropped with the request, never launched.
     ///
     /// # Errors
     /// A seat past the engine's, or the card's refusal.
     pub fn release(&mut self, slot: usize) -> R<()> {
         self.check_seat(slot)?;
-        self.land_walk()?;
         self.stream.synchronize().map_err(fail)?;
         self.requests[slot] = None;
         self.records().table.give_back(slot);
@@ -588,7 +587,6 @@ impl VoxEngine {
         if prompts.is_empty() {
             return Err(invalid("a prompt pass of no seat"));
         }
-        self.land_walk()?;
         let d = &self.model.shape;
         let (patch, window) = (d.patch_values(), d.max_length);
         let mut pages = Vec::with_capacity(prompts.len());
@@ -712,6 +710,7 @@ impl VoxEngine {
                 next: 0,
                 held: prompt.positions.len(),
                 stopped: false,
+                walk_pending: false,
             });
         }
         Ok(())
@@ -737,7 +736,9 @@ impl VoxEngine {
     }
 
     /// **One call's rows**, each answered alone: its seat's next patch's samples and stop, or that row's refusal. A
-    /// call of more than [`SPEECH_STEP_MAX_ROWS`] rows or naming a seat twice is refused whole.
+    /// call of more than [`SPEECH_STEP_MAX_ROWS`] rows or naming a seat twice is refused whole. The call's first work is
+    /// the walk of each admitted seat's last patch into the LMs; every launch it makes has landed before it returns, so
+    /// a walk that fails is this call's own failure.
     ///
     /// # Errors
     /// The call's shape, or the card's refusal (the call's whole).
@@ -751,8 +752,6 @@ impl VoxEngine {
                 "a call of no row, of more than 32, or naming a seat twice",
             ));
         }
-        // the last round's walk wrote the rows this round's LMs read and reads the buffers this round writes
-        self.land_walk()?;
         let (latent, frames) = (self.model.shape.latent_width, self.model.shape.patch_frames);
         let samples = self.model.shape.patch_samples();
         let mut answers: Vec<Option<R<VoxPatch>>> = (0..rows.len()).map(|_| None).collect();
@@ -769,7 +768,19 @@ impl VoxEngine {
                 Err(refusal) => answers[at] = Some(Err(refusal)),
             }
         }
-        let mut walking: Vec<usize> = Vec::new();
+        // **each admitted seat's last patch taken in by the LMs first**: the walk a seat's last round left pending, in row
+        // order, before any round of this call reads what it writes
+        let mut pending: Vec<(usize, usize)> = groups
+            .iter()
+            .flat_map(|(_, members)| members.iter())
+            .filter(|(_, request)| request.walk_pending)
+            .map(|(at, _)| (*at, rows[*at].slot))
+            .collect();
+        pending.sort_unstable();
+        if !pending.is_empty() {
+            let seats: Vec<usize> = pending.iter().map(|(_, seat)| *seat).collect();
+            self.run_walk(&seats)?;
+        }
         for (schedule, members) in &groups {
             let count = members.len();
             let slots: Vec<u32> = members
@@ -810,21 +821,20 @@ impl VoxEngine {
                     request.max_patches,
                 );
                 let seat = rows[*at].slot;
+                // a seat that goes on holds its patch's position from here, its walk the first work of its next call
                 if let Some(kept) = self.requests[seat].as_mut() {
                     kept.next += 1;
                     kept.stopped = stop;
-                }
-                if !stop {
-                    walking.push(seat);
+                    if !stop {
+                        kept.held += 1;
+                        kept.walk_pending = true;
+                    }
                 }
                 answers[*at] = Some(Ok(VoxPatch {
                     samples: audio[index * samples..(index + 1) * samples].to_vec(),
                     stop,
                 }));
             }
-        }
-        if !walking.is_empty() {
-            self.run_walk(&walking)?;
         }
         Ok(answers
             .into_iter()
@@ -888,9 +898,9 @@ impl VoxEngine {
         ran
     }
 
-    /// **The walk of `seats` back into the LMs**, left on the stream behind the call's answer (the next round waits for
-    /// it there anyway, and a client's first audio does not): each seat's held positions moved on, and the next word
-    /// lands it first ([`Self::land_walk`]), so a walk that failed fails that word whole.
+    /// **The walk of `seats`' pending patches back into the LMs**, enqueued as the first work of their next step call (a
+    /// client's first audio does not wait for it, and the call's round lands it with its own): each seat's last held
+    /// position written from its record's patch.
     fn run_walk(&mut self, seats: &[usize]) -> R<()> {
         let slots: Vec<u32> = seats
             .iter()
@@ -898,7 +908,7 @@ impl VoxEngine {
             .collect::<R<_>>()?;
         let lm_rows = seats
             .iter()
-            .map(|&seat| self.lm_row(seat, self.held(seat)))
+            .map(|&seat| self.lm_row(seat, self.held(seat).saturating_sub(1)))
             .collect::<R<Vec<_>>>()?;
         let mut call = match self.walks.remove(&seats.len()) {
             Some(call) => {
@@ -945,26 +955,10 @@ impl VoxEngine {
         };
         self.walks.insert(seats.len(), call);
         ran?;
-        self.walk_in_flight = true;
         for &seat in seats {
             if let Some(request) = self.requests[seat].as_mut() {
-                request.held += 1;
+                request.walk_pending = false;
             }
-        }
-        Ok(())
-    }
-
-    /// **The last round's walk landed** before a word that writes what it reads or reads what it writes: the stream
-    /// synchronised once. A walk that failed on the card fails this word whole, so no seat steps on from positions its
-    /// walk never wrote, and the round that launched it answered only its own patches' samples, which had landed.
-    fn land_walk(&mut self) -> R<()> {
-        if self.walk_in_flight {
-            self.stream.synchronize().map_err(|error| {
-                invalid(format!(
-                    "the last round's walk failed on the card: {error:?}"
-                ))
-            })?;
-            self.walk_in_flight = false;
         }
         Ok(())
     }

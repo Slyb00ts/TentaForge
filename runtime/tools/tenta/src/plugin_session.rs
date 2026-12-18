@@ -7699,6 +7699,7 @@ impl PluginHost {
             (
                 tenta_serving::vision_artifact::VISION_PROFILE,
                 "sizing the vision tower's working set",
+                true,
             ),
         )
     }
@@ -7727,20 +7728,50 @@ impl PluginHost {
             (
                 tenta_serving::whisper_artifact::WHISPER_PROFILE,
                 "sizing the speech model's working set",
+                true,
             ),
         )
     }
 
-    /// [`Self::tower_window`]'s and [`Self::whisper_working_set`]'s question: for `seats` seats over
-    /// the shape's window, group 18's `working_set_bytes` in 64-position chunks, or `beside` a side
-    /// model's manifest and metadata group 24's under the load plan in the side model's own pool
-    /// ([`crate::precision::side_load_plan`]); `None` where the backend does not answer it.
+    /// **The working set the backend answers for VoxCPM2 at `seats` seats, before it is loaded** (the review of the
+    /// GB10's round-speed series, its High 4: the pool was cut from the ceiling less the weights alone): group 24's
+    /// `plan_working_set_bytes` beside its encoded manifest and resident metadata (ABI 57 and 58), under the load plan
+    /// with its pool the one budget it is (VoxCPM2's seats are records of `P`), on the loading card; `None` where the
+    /// backend answers nothing (no plan kept, or [`no_disk_tier`]'s refusals), any other failure stopping the start.
+    pub(crate) fn voxcpm2_working_set(
+        &self,
+        artifact: &tenta_serving::voxcpm2_artifact::VoxArtifact,
+        seats: u32,
+    ) -> io::Result<Option<tenta_serving::plugin::WorkingSetRepr>> {
+        let artifacts = resident_artifacts!(artifact)
+            .map_err(|refusal| io::Error::other(format!("the VoxCPM2 manifest: {refusal}")))?;
+        let shape = artifact
+            .load_snapshot()
+            .map_err(|refusal| io::Error::other(refusal.to_string()))?
+            .shape;
+        self.side_working_set(
+            self.loading_card(),
+            (&shape, u64::from(seats)),
+            Some(artifacts.borrowed()),
+            (
+                tenta_serving::voxcpm2_artifact::VOXCPM2_PROFILE_NAME,
+                "sizing VoxCPM2's working set",
+                false,
+            ),
+        )
+    }
+
+    /// [`Self::tower_window`]'s, [`Self::whisper_working_set`]'s and [`Self::voxcpm2_working_set`]'s
+    /// question: for `seats` seats over the shape's window, group 18's `working_set_bytes` in
+    /// 64-position chunks, or `beside` a side model's manifest and metadata group 24's under the load
+    /// plan ([`crate::precision::side_load_plan`]), in the side model's own pool where `own_pool`
+    /// says so; `None` where the backend does not answer it.
     fn side_working_set(
         &self,
         ordinal: u64,
         (shape, seats): (&ModelShapeRepr, u64),
         beside: Option<ResidentArtifactsRef<'_>>,
-        (profile, doing): (&str, &str),
+        (profile, doing, own_pool): (&str, &str, bool),
     ) -> io::Result<Option<tenta_serving::plugin::WorkingSetRepr>> {
         self.on_card(ordinal, |device| {
             let asked = match beside {
@@ -7751,8 +7782,8 @@ impl PluginHost {
                     let Some(plan) = crate::precision::load_plan() else {
                         return Ok(None);
                     };
-                    // priced under the plan its load asks for, in its own pool
-                    let plan = crate::precision::side_load_plan(plan, profile, true);
+                    // priced under the plan its load asks for, in its own pool where it keeps one
+                    let plan = crate::precision::side_load_plan(plan, profile, own_pool);
                     self.execution.plan_working_set(
                         device,
                         shape,

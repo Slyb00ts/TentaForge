@@ -22,8 +22,9 @@ use tenta_device::plugin::repr::{
 use tenta_device::plugin::status::Status;
 use tenta_pool_runtime::speech_seats::speech_promise;
 
-/// **What a seat's speech request stands at**: its prompt's positions, the patches it spoke (each walked into the LMs, so
-/// its keys and values hold `prompt + spoken` positions), its request's most patches and the patch it speaks next.
+/// **What a seat's speech request stands at**: its prompt's positions, the patches it spoke (each held as a position, the
+/// last walked into the LMs as the first work of the seat's next step call, so its keys and values hold `prompt + spoken`
+/// positions once that call begins), its request's most patches and the patch it speaks next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SpeechSeat {
     pub(crate) prompt: usize,
@@ -301,7 +302,7 @@ impl<E: StepEngine> ServedModel<E> {
                         stop: u32::from(stop),
                         status: Status::OK.0,
                     };
-                    // a seat that goes on walked its patch into the LMs: one position more
+                    // a seat that goes on holds its patch's position: one more (its walk the first work of its next call)
                     if !stop {
                         let held = self.seats.held(seat);
                         self.seats.set_held(seat, held + 1);

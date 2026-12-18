@@ -43,47 +43,82 @@ fn refusal(message: impl std::fmt::Display) -> io::Error {
 }
 
 /// **The pool a VoxCPM2 server's seats share**: under the one-budget accounting `P`, what the loading card leaves under
-/// the ceiling past the driver's headroom and the weights; elsewhere the same bytes as the pool's own budget. Printed as
-/// `tenta voxcpm2 pool kind=<one-budget|fit-budget> bytes=.. room=.. weights=..`. A card that leaves nothing refuses the
-/// start by name.
+/// the ceiling past the driver's headroom, the weights and the engine's working set as the backend prices it beside the
+/// model's manifest and metadata (`plan_working_set_bytes`: its step buffers and its graphs' budget; the manifest's arena
+/// and no working set where it answers nothing); elsewhere the same bytes as the pool's own budget. The card's fixed parts
+/// are noted for the post-load `vram_parts` line. Printed as `tenta voxcpm2 pool kind=<one-budget|fit-budget> bytes=..
+/// room=.. weights=.. working_set=.. working_set_answered=yes|no`. A card that leaves nothing past the weights and the
+/// working set refuses the start by name.
 fn pool_under_the_ceiling(
     arguments: &Arguments,
     host: &plugin_session::PluginHost,
     artifact: &tenta_serving::voxcpm2_artifact::VoxArtifact,
+    seats: u32,
 ) -> io::Result<(u32, u64)> {
     host.hold_under(crate::memory_ceiling::MemoryCeiling::device(arguments.vram));
     let encodings = crate::backend::declared_cache_encodings(arguments.backend)?;
-    let reports = host.placement_reports_on(host.loading_card(), &[], encodings)?;
+    let card = host.loading_card();
+    let reports = host.placement_reports_on(card, &[], encodings)?;
     let room = reports
         .capabilities
         .device_free
         .saturating_sub(reports.capabilities.driver_headroom);
-    let weights = artifact
-        .manifest
-        .spans
-        .iter()
-        .fold(0_u64, |sum, span| sum.saturating_add(span.length));
-    let bytes = room.checked_sub(weights).filter(|bytes| *bytes > 0).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!(
-                "VoxCPM2 does not fit the card under the ceiling: {room} bytes of room and its weights {weights}"
-            ),
-        )
-    })?;
     // **one byte budget where the backend takes it** (ADR-0071 §4, ABI 50): the plan asks the one-budget accounting and
-    // the policy's pool kind follows it, one statement, as the text road's `server_seats` makes it
+    // the policy's pool kind follows it, one statement, as the text road's `server_seats` makes it; the working set is
+    // priced under that plan
     if host.declares_seat_lifecycle()? && host.declares_one_budget_pool()? {
         crate::precision::set_pool_accounting();
     }
     let one_budget = crate::precision::names_pool_accounting();
+    let working = host.voxcpm2_working_set(artifact, seats)?;
+    let arena = artifact
+        .manifest
+        .spans
+        .iter()
+        .fold(0_u64, |sum, span| sum.saturating_add(span.length));
+    let weights = working.as_ref().map_or(arena, |working| {
+        crate::backend::weights_on_card_beside(arena, working)
+    });
+    let charged = working.as_ref().map_or(0, |working| {
+        tenta_serving::placement::charged_working_set(
+            working,
+            reports.capabilities.allocation_granule,
+        )
+    });
+    let bytes = room
+        .checked_sub(weights)
+        .and_then(|left| left.checked_sub(charged))
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "VoxCPM2 does not fit the card under the ceiling: {room} bytes of room, its weights {weights} and \
+                     its working set {charged} leave no pool"
+                ),
+            )
+        })?;
+    if let Some(working) = working.as_ref() {
+        crate::memory_ceiling::note_memory_parts(
+            card,
+            crate::memory_ceiling::MemoryParts::of(
+                weights,
+                0,
+                (working, charged),
+                host.process_overhead_charged(card),
+                bytes,
+            ),
+        );
+    }
     println!(
-        "tenta voxcpm2 pool kind={} bytes={bytes} room={room} weights={weights}",
+        "tenta voxcpm2 pool kind={} bytes={bytes} room={room} weights={weights} working_set={charged} \
+         working_set_answered={}",
         if one_budget {
             "one-budget"
         } else {
             "fit-budget"
-        }
+        },
+        if working.is_some() { "yes" } else { "no" }
     );
     Ok((
         if one_budget {
@@ -173,7 +208,7 @@ pub(crate) fn execute_voxcpm2(
         if let Some(ordinal) = ordinal {
             host.span_on(*ordinal);
         }
-        let pool = pool_under_the_ceiling(arguments, &host, &artifact)?;
+        let pool = pool_under_the_ceiling(arguments, &host, &artifact, seats)?;
         let session = host.load_voxcpm2(row, &artifact, &file, seats, pool)?;
         let info = session.speech_patches_info()?;
         println!(
@@ -202,6 +237,9 @@ pub(crate) fn execute_voxcpm2(
         kept.push(session_kept);
     }
     drop(file);
+    // **once loaded, each card's real holding is held to its ceiling** (the review of the GB10's round-speed series, its
+    // High 4): the `vram_held` and `vram_parts` lines, and a card past its ceiling refuses the start by name
+    crate::hold_every_card_to_its_ceiling(arguments, &host)?;
     let mut models = Vec::with_capacity(executors.len());
     for ((executor, info), kept) in executors.into_iter().zip(&kept) {
         let kept_session = kept
