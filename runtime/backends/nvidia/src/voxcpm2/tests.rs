@@ -2273,7 +2273,7 @@ fn a_prompt_timed() {
     let steps = flow::schedule(flow::DEFAULT_STEPS);
     let mut noise = vec![0.0f32; latent * frames];
     flow::patch_noise(case.seed, 0, &mut noise);
-    for want in [32usize, 128, 192, 256, 384, 512, 640] {
+    for want in [32usize, 128, 160, 176, 192, 256, 384, 512, 640] {
         let long: Vec<u32> = ids.iter().copied().cycle().take(want).collect();
         let prompt = SpeechPrompt::build(&long, &Voice::None, special, patch);
         let (mut pass, mut first) = (Vec::new(), Vec::new());
@@ -2371,7 +2371,7 @@ fn a_short_tail_runs_beside_the_wide_tile_where_it_saves_a_wave() {
 }
 
 /// **The pairs tiles' rows by target pick what each target measured** ([`super::pairs_step`]): the GB10's planes leave the
-/// pairs tiles past 128 tokens, its half tile on 1,024 rows alone; the 3090's LM planes keep them to 512 and every other
+/// pairs tiles past 128 tokens (the LMs' o and down past 176), its half tile on 1,024 rows alone; the 3090's LM planes keep them to 512 and every other
 /// plane to 704, the half tile to 256 tokens on 2,560 rows and to 512 on 1,024.
 #[test]
 fn the_pairs_rows_pick_each_targets_tiles() {
@@ -2379,7 +2379,10 @@ fn the_pairs_rows_pick_each_targets_tiles() {
     let gb10 = pairs_rows(Target::Sm121a);
     assert_eq!(pairs_rows(Target::Sm89), gb10);
     assert_eq!(pairs_step(gb10, 2048, 2048, 128), Some(PairsTile::Pairs));
-    assert_eq!(pairs_step(gb10, 2048, 2048, 129), None);
+    assert_eq!(pairs_step(gb10, 2048, 2048, 129), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(gb10, 2048, 6144, 176), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(gb10, 2048, 2048, 177), None);
+    assert_eq!(pairs_step(gb10, 2560, 2048, 129), None);
     assert_eq!(pairs_step(gb10, 12_288, 2048, 128), None);
     assert_eq!(pairs_step(gb10, 2560, 1024, 88), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(gb10, 2560, 1024, 176), None);

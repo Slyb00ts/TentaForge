@@ -4001,6 +4001,8 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => StepEngine::pool_mapped_bytes(&engine.engine, block_bytes),
             // the whole-input encoder's pool is its key/value region, mapped as long inputs reach it
             Self::Encoder(engine) => engine.region_mapped_bytes(),
+            // the speech engine's reservations, each mapped in whole granules
+            Self::VoxCpm2(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
             _ => u64::try_from(self.pool_mapped_blocks())
                 .unwrap_or(u64::MAX)
                 .saturating_mul(block_bytes),

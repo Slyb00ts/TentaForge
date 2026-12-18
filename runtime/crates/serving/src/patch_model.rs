@@ -643,7 +643,9 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
             let mut row = row;
             if answer.holds_no_number() {
                 // a patch with no number in it ends its request with an error, named where the word answered it; a
-                // streamed request's body is cut short (its head went out with its first part)
+                // streamed request's body is cut short (its head went out with its first part). Its seat given back is
+                // the round's progress: a row that waited on the pool beside it may fit now (the review of `ddd0a4424`)
+                moved = true;
                 crate::no_number_rows::speech(index, row.slot, row.patch, || {
                     crate::no_number_rows::steps(call.iter().copied())
                 });
@@ -702,6 +704,8 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
             } else if answer.status == Status::BUSY.0 {
                 kept.push(row);
             } else {
+                // a refused row's seat given back is progress too
+                moved = true;
                 drop(self.speaker.retire(row.slot));
                 finish(
                     row.tag,
@@ -904,6 +908,10 @@ mod tests {
         busy_from: u32,
         stop_at: u32,
         no_number_at: u32,
+        /// The one slot whose patch `no_number_at` holds no number (every slot's where `None`).
+        no_number_slot: Option<u32>,
+        /// `(waiter, holder)`: the waiter's rows answer `BUSY` while the holder's seat is held (its room the waiter's).
+        room_held_by: Option<(u32, u32)>,
         steps: usize,
         retired: Vec<u32>,
         /// Each prompt call's slots, in row order.
@@ -952,6 +960,8 @@ mod tests {
                 busy_from,
                 stop_at,
                 no_number_at,
+                no_number_slot: None,
+                room_held_by: None,
                 steps: 0,
                 retired: Vec::new(),
                 calls: Vec::new(),
@@ -1014,7 +1024,19 @@ mod tests {
                             status: Status::BUSY.0,
                         };
                     }
-                    if row.patch == self.no_number_at {
+                    if let Some((waiter, holder)) = self.room_held_by
+                        && row.slot == waiter
+                        && !self.free.contains(&holder)
+                    {
+                        return SpeechStepAnswerRepr {
+                            samples: 0,
+                            stop: 0,
+                            status: Status::BUSY.0,
+                        };
+                    }
+                    if row.patch == self.no_number_at
+                        && self.no_number_slot.is_none_or(|slot| slot == row.slot)
+                    {
                         samples.fill(f32::NAN);
                         return SpeechStepAnswerRepr::NO_NUMBER;
                     }
@@ -1119,6 +1141,29 @@ mod tests {
         // patches 0 and 1 spoke, patch 2 held no number, and the seat was not stepped again
         assert_eq!(fake.steps, 3);
         assert_eq!(fake.retired, vec![0]);
+    }
+
+    /// **A row with no number gives its seat back as the round's progress** (the review of `ddd0a4424`): the older
+    /// request waits on the pool while the younger holds its room, the younger's patch holds no number in that round, and
+    /// the older steps again once its room is back, never refused as a request the pool cannot hold alone.
+    #[test]
+    fn a_row_with_no_number_beside_a_waiting_row_lets_the_waiting_row_go_on() {
+        let mut fake = Fake::with_no_number(u32::MAX, 6, 2);
+        fake.no_number_slot = Some(1);
+        fake.room_held_by = Some((0, 1));
+        let mut speech = model(fake);
+        let mut answers = Vec::new();
+        speech
+            .synthesize_stream(&mut many(2), &mut |tag, answer| {
+                answers.push((tag, answer.err().map(|refusal| refusal.to_string())));
+            })
+            .expect("the loop ends");
+        answers.sort_by_key(|(tag, _)| *tag);
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert_eq!(answers[0].1, None, "the waiting request is answered whole");
+        let reason = answers[1].1.as_deref().expect("an error, not an answer");
+        assert!(reason.contains("patch 2 held no number"), "{reason}");
+        assert_eq!(speech.speaker_mut().retired, vec![1, 0]);
     }
 
     #[test]

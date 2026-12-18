@@ -119,7 +119,8 @@ const fn small_step(n: u32, m: u32) -> bool {
 }
 
 /// **Where a target runs the pairs step tiles** ([`pairs_step`]): to `to` tokens on a plane of at most `most_rows` rows,
-/// and on a plane of at least 2,048 rows over at least 2,048 columns (the LMs' qkv, o and down) to `large_to` only; the
+/// and on a plane of at least 2,048 rows over at least 2,048 columns (the LMs' qkv, o and down) to `large_to` only, but
+/// for a plane of at most 2,048 rows over at least 2,048 columns (the LMs' o and down) to `square_to` whatever `to`; the
 /// half tile where a plane has at most 2,560 rows (twice its blocks) to `half_to` tokens, and at most 1,024 rows to
 /// `half_narrow_to`. Every tile answers the same bits (`the_step_tiles_answer_the_same_bits`), so a row is speed alone;
 /// the bounds are a function of a product's own shape and token count, never of who asked.
@@ -128,6 +129,7 @@ struct PairsRows {
     short_to: u32,
     short_narrow_to: u32,
     large_to: u32,
+    square_to: u32,
     to: u32,
     most_rows: u32,
     half_to: u32,
@@ -146,8 +148,10 @@ struct PairsRows {
 /// - On 1,024 rows the half tile wins to 256 (the DiT's o and down at 176 29.2 and 56.7 against the pairs tile's 34.4
 ///   and 64.7) and is level at 352, 16 seats (49.0 and 96.3 against the pairs tile's 48.6 and 94.5 and the narrow's 49.6
 ///   and 95.8); at 512 the wide tile wins (56.6 and 106.4 against 94.3 and 150.5).
-/// - The LMs' o and down would still run faster on the pairs tile from 129 to 176 tokens (at 129, 47.7 and 124.0 against
-///   the wide tile's 59.7 and 163.0): no bound is written for them.
+/// - The LMs' o and down keep the pairs tile to 176 tokens (`square_to`; at 129, 47.7 and 124.0 us against the wide
+///   tile's 59.7 and 163.0, at 176 47.3 and 141.1 against 55.3 and 156.7; at 256 the wide tile wins, 58.0 and 170.7
+///   against 84.6 and 231.5): one seat's prompt of 129 positions 21.02-21.37 -> 19.28-19.49 ms, of 161 20.72-21.68 ->
+///   20.15-20.20, 177 and past level, a round level (no round's LM passes 32 rows).
 ///
 /// With [`wide_before_a_tail`]'s one-wave rule, against the rows before (`a_round_timed`, `a_prompt_timed`, diagnostic):
 /// eight seats' round 47.62 -> 46.44 ms (a repeat 46.36), sixteen 71.47 -> 71.46 (70.93); one seat's prompt of 129
@@ -186,6 +190,7 @@ const fn pairs_rows(target: Target) -> PairsRows {
             short_to: 128,
             short_narrow_to: 256,
             large_to: 512,
+            square_to: 0,
             to: 704,
             most_rows: u32::MAX,
             half_to: 256,
@@ -195,6 +200,7 @@ const fn pairs_rows(target: Target) -> PairsRows {
             short_to: 0,
             short_narrow_to: 0,
             large_to: 128,
+            square_to: 176,
             to: 128,
             most_rows: 8192,
             half_to: 0,
@@ -225,9 +231,10 @@ const fn pairs_step(rows: PairsRows, n: u32, k: u32, m: u32) -> Option<PairsTile
     } else {
         PairsTile::Pairs
     };
-    if m > rows.large_to && n >= 2048 && k >= 2048 {
+    let square = n <= 2048 && k >= 2048 && m <= rows.square_to;
+    if m > rows.large_to && n >= 2048 && k >= 2048 && !square {
         None
-    } else if (m <= rows.to && n <= rows.most_rows) || short || half {
+    } else if (m <= rows.to && n <= rows.most_rows) || short || half || square {
         Some(tile)
     } else {
         None
@@ -1428,6 +1435,22 @@ impl CachePool {
             self.blocks
         } else {
             self.mapped
+        }
+    }
+
+    /// **The bytes the pool holds mapped now**: under the one budget each reservation's granules as the card maps them
+    /// (a frontier inside a granule holds the whole granule in every reservation, never its blocks at `block_bytes`;
+    /// the review of `3befc3ee0`), outside it every block at `block_bytes`.
+    pub(crate) fn mapped_bytes(&self, block_bytes: u64) -> u64 {
+        if self.maps.is_empty() {
+            u64::try_from(self.blocks)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(block_bytes)
+        } else {
+            self.maps
+                .iter()
+                .map(|map| u64::try_from(map.mapped_bytes()).unwrap_or(u64::MAX))
+                .fold(0, u64::saturating_add)
         }
     }
 }

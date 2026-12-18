@@ -416,6 +416,13 @@ impl VoxEngine {
         self.pool.mapped()
     }
 
+    /// **The bytes the pool holds mapped now** (the cache pool's `mapped_bytes`): its reservations' granules under the one
+    /// budget, every block at `block_bytes` outside it.
+    #[must_use]
+    pub fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
+        self.pool.mapped_bytes(block_bytes)
+    }
+
     /// **What the model is** (`get_speech_patches`): its rates, its patch, its bounds, its flow's defaults, its markers
     /// and the bytes of a seat's stream state record, as the shared shape answers them; one prompt call takes at most
     /// [`MOST_PROMPT`] positions.

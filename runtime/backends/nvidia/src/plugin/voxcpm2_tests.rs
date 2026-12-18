@@ -19,7 +19,7 @@ use std::path::Path;
 use tenta_device::plugin::repr::{
     ContentHashRepr, ProfileRefRepr, SPEECH_POSITION_TEXT, SeatAcquireRepr, SecurityEnvelope,
     SpeechFlowStepRepr, SpeechPositionRepr, SpeechPrefill, SpeechPrefillRow, SpeechStepAnswerRepr,
-    SpeechStepInput,
+    SpeechStepInput, WorkspacePolicyRepr,
 };
 use tenta_device::plugin::status::Status;
 use tenta_tts::voxcpm2::flow;
@@ -223,6 +223,37 @@ fn voxcpm2_served_through_the_speech_words() {
         answers.iter().all(|answer| answer.status == Status::OK.0),
         "{answers:?}"
     );
+
+    // **the placement report names the pool as the card maps it** (the review of `3befc3ee0`): each reservation holds
+    // whole granules, so a frontier that ends inside one holds more than its blocks at a block's bytes, and the report
+    // names the granules and the records, never the blocks
+    let policy = WorkspacePolicyRepr {
+        struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+        pool_kind: WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        pool_reserved: 0,
+        pool_value: 2 << 30,
+        weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
+        weights_on_card_value: 0,
+        kv_in_host: 0,
+        seats: SEATS as u32,
+        seats_reserved: 0,
+        selected_context: 2_048,
+        prefill_chunk_tokens: 128,
+    };
+    let (_, report) = served.seat_capacity(station, &policy).expect("the figures");
+    let blocks = StepEngine::pool_mapped_blocks(served.engine()) as u64;
+    let logical = blocks * served.seats().block_bytes();
+    let pool = StepEngine::pool_mapped_bytes(served.engine(), served.seats().block_bytes());
+    let records_mapped = StepEngine::one_budget_state_mapped(served.engine());
+    eprintln!(
+        "the pool's frontier: {blocks} blocks, {logical} B at a block's bytes, {pool} B mapped; records {records_mapped} B"
+    );
+    assert!(blocks > 0, "the two prompts mapped blocks");
+    assert!(
+        pool > logical,
+        "a frontier inside a granule holds whole granules"
+    );
+    assert_eq!(report.cache_bytes, pool + records_mapped);
 
     let floats = (info.latent_width * info.patch_frames) as usize;
     let samples = info.patch_samples as usize;

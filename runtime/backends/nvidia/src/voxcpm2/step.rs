@@ -126,6 +126,10 @@ impl StepEngine for VoxEngine {
         self.pool_mapped()
     }
 
+    fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
+        Self::pool_mapped_bytes(self, block_bytes)
+    }
+
     fn speech_patches(&self) -> Option<SpeechPatchesInfoRepr> {
         self.info().ok()
     }
