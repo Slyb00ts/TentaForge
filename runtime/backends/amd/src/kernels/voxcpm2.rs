@@ -43,6 +43,10 @@ pub(crate) const MOST_PROMPT: usize = tenta_tts::voxcpm2::MOST_PROMPT;
 /// The head width, heads and key heads every attention and rotation of the engine is written for (`VoxOps`'s rotation
 /// and the two attentions' geometry): VoxCPM2's four stacks.
 pub(crate) const ATTENTION_HEAD_WIDTH: usize = 128;
+/// The latent width a frame every kernel of the engine is written for (the in-projections' contraction, the DiT's
+/// out-projection, the prompt's latent rows): a kernel constraint, refused by name at the load. That the decoder's
+/// latent width is the patch's is the block's own rule (`VoxMetadata::admit`), not the engine's.
+pub(crate) const LATENT_WIDTH: usize = 64;
 const HEADS: usize = 16;
 const KV_HEADS: usize = 2;
 /// A row of `q | k | v` as the rotation reads it, and the queries' row.
@@ -68,7 +72,7 @@ const PRODUCT_ROW_GROUP: usize = 128;
 const EXTRA: u64 = u64::MAX;
 
 /// **A VoxCPM2 geometry the engine's kernels are not written for**, refused by name at the load.
-pub(crate) const VOX_GEOMETRY_REFUSED: &str = "AMD's VoxCPM2 kernels are written for 16 query heads over 2 key heads of 128 a stack, rows at most 2,048 wide, and a VAE whose widths are whole steps of 8";
+pub(crate) const VOX_GEOMETRY_REFUSED: &str = "AMD's VoxCPM2 kernels are written for 16 query heads over 2 key heads of 128 a stack, rows at most 2,048 wide, latents of 64 a frame, and a VAE whose widths are whole steps of 8";
 
 const OP_ADD_NORM: u32 = 0;
 const OP_ROPE_KV: u32 = 1;
@@ -1100,8 +1104,7 @@ impl VoxCard {
         if shape.residual_lm.width != lm
             || shape.dit.width > lm
             || shape.encoder.width > lm
-            || shape.latent_width != SMALL_COLUMNS
-            || shape.vae.latent_dim != SMALL_COLUMNS
+            || shape.latent_width != LATENT_WIDTH
             || shape.patch_values() != 256
         {
             return Err(refused(format!(
