@@ -364,7 +364,8 @@ const MHA128: Geometry = Geometry {
 /// sixteen heads of one hundred and twenty-eight over two key heads, eight to a key head, a query row of 2,048 and a
 /// cache row of 256, causal, scaled by one over the square root of the head width. Run over every seat of a round in
 /// one dispatch, a seat's record a tile of up to sixteen rows (a prompt's tiles are records of their own), one walk a
-/// head over every key tile.
+/// head over every key tile. The rows are also stored as the output projection's half tile where the record names one
+/// (`tile_out`, 2026-12-18), the gather a stack ran after every attention, bit for bit.
 const VOX: Geometry = Geometry {
     head_dim: 128,
     query_stride: 2048,
@@ -380,7 +381,7 @@ const VOX: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
-    tile_out: false,
+    tile_out: true,
     indexed: false,
 };
 

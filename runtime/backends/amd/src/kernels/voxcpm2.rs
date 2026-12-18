@@ -199,6 +199,22 @@ pub(crate) struct VoxSeat {
     pub(crate) min_patches: u32,
     pub(crate) max_patches: u32,
     pub(crate) done: bool,
+    /// The stop head's pair on the base LM's last hidden state, the one its next patch is conditioned on: the prompt
+    /// pass's, then each LM step's. A round reads its stop from it before it plans, so a row that stops runs no LM step.
+    pub(crate) stop_logits: [f32; 2],
+}
+
+impl VoxSeat {
+    /// Whether the patch it steps next ends its request (`flow::stops` over its stop head's pair).
+    #[must_use]
+    pub(crate) const fn stops(&self) -> bool {
+        flow::stops(
+            self.patch,
+            self.stop_logits[1] > self.stop_logits[0],
+            self.min_patches,
+            self.max_patches,
+        )
+    }
 }
 
 impl VoxSeat {
@@ -858,6 +874,9 @@ pub(crate) struct VoxCard {
     stride: usize,
     pub(crate) seats: Vec<Option<VoxSeat>>,
     uploads_bytes: usize,
+    /// **The sinusoid of each guided step's time seen so far** (`tables::time_sinusoid`, keyed by the time's bits): a
+    /// schedule's times are few, and a round asks for them all.
+    sinusoids: Vec<(u32, Vec<f32>)>,
 }
 
 impl VoxCard {
@@ -927,6 +946,7 @@ impl VoxCard {
             stride,
             seats: (0..seats).map(|_| None).collect(),
             uploads_bytes: 0,
+            sinusoids: Vec::new(),
         };
         card.cut_scratch(context)?;
         Ok(card)
@@ -1599,11 +1619,15 @@ impl VoxCard {
                     (16, keys),
                     (24, values),
                     (32, run.row),
+                    // the output projection's half tile, which the attention stores beside its rows (bit for bit the
+                    // tile a gather of them writes), its rows from the run's first
+                    (40, va.at),
                 ] {
                     record[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
                 }
                 record[48..52].copy_from_slice(&narrow(run.first)?.to_le_bytes());
                 record[56..60].copy_from_slice(&narrow(run.rows)?.to_le_bytes());
+                record[60..64].copy_from_slice(&narrow(run.first_row)?.to_le_bytes());
                 bytes.extend_from_slice(&record);
             }
             records_of.push(uploads.push(&bytes)?);
@@ -1643,7 +1667,6 @@ impl VoxCard {
                 barrier: true,
                 arguments: vec![(0, records_of[at])],
             });
-            plan.push(to_tile(va.att, va.pairs, va.at, rows, Q_WIDTH)?);
             plan.push(layer.o.product(va.delta, va.at, rows)?);
             plan.push(add_norm(
                 va,
@@ -1925,6 +1948,7 @@ impl VoxCard {
         let frames = self.shape.patch_frames;
         let values = self.shape.patch_values();
         let mut pass: Vec<(SeatRows, &VoxRequest)> = Vec::new();
+        let mut stop_logits = Vec::with_capacity(rows.len());
         let (mut positions, mut encoder_rows) = (0_usize, 0_usize);
         for &(seat, request) in rows {
             let count = request.prompt.positions.len();
@@ -1932,7 +1956,7 @@ impl VoxCard {
             if !pass.is_empty()
                 && (positions + count > MOST_PROMPT || encoder_rows + encoded > MOST_PROMPT)
             {
-                self.prompt_pass(pool, &pass, submit)?;
+                stop_logits.extend(self.prompt_pass(pool, &pass, submit)?);
                 pass.clear();
                 (positions, encoder_rows) = (0, 0);
             }
@@ -1941,9 +1965,9 @@ impl VoxCard {
             encoder_rows += encoded;
         }
         if !pass.is_empty() {
-            self.prompt_pass(pool, &pass, submit)?;
+            stop_logits.extend(self.prompt_pass(pool, &pass, submit)?);
         }
-        for &(seat, request) in rows {
+        for (&(seat, request), pair) in rows.iter().zip(stop_logits) {
             let count = request.prompt.positions.len();
             self.seats[seat.seat] = Some(VoxSeat {
                 prompt: count,
@@ -1954,19 +1978,21 @@ impl VoxCard {
                 min_patches: request.min_patches,
                 max_patches: request.max_patches,
                 done: false,
+                stop_logits: pair,
             });
         }
         Ok(())
     }
 
-    /// **One pass over promised prompts**: every row's positions one after the other.
+    /// **One pass over promised prompts**: every row's positions one after the other, and each seat's stop head on
+    /// its record's base row (the pairs, in row order).
     #[allow(clippy::too_many_lines)]
     fn prompt_pass(
         &mut self,
         pool: &PoolView,
         rows: &[(SeatRows, &VoxRequest)],
         submit: &mut dyn FnMut(&[Dispatch]) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<[f32; 2]>> {
         let lm = self.shape.base_lm.width;
         let values = self.shape.patch_values();
         let va = self.va;
@@ -2136,8 +2162,55 @@ impl VoxCard {
         )?);
         plan.push(self.to_records(va.seat_rows, residual_rows_at, lm, lasts.len())?);
         plan.push(self.to_records(previous_at, patch_rows_at, values, lasts.len())?);
+        let seats: Vec<usize> = lasts.iter().map(|&(seat, _)| seat).collect();
+        let base_at = self.record_rows(&mut uploads, &seats)?;
+        self.stop_head(&mut plan, base_at, seats.len())?;
         self.upload(&uploads)?;
-        submit_in_runs(&plan, submit)
+        submit_in_runs(&plan, submit)?;
+        self.stop_pairs(seats.len())
+    }
+
+    /// The gather pairs of `seats`' records' base LM rows (the stop head's input), uploaded.
+    fn record_rows(&self, uploads: &mut Uploads, seats: &[usize]) -> io::Result<u64> {
+        let lm = self.shape.base_lm.width;
+        let pairs: Vec<u32> = seats
+            .iter()
+            .map(|&seat| narrow(self.base_of(seat) / lm).map(|at| [0, at]))
+            .collect::<io::Result<Vec<_>>>()?
+            .concat();
+        uploads.u32s(&pairs)
+    }
+
+    /// **The stop head** (`stop_proj`, SiLU, `stop_head`) of `rows` records' base LM rows (gather pairs at `base_at`):
+    /// each row's two logits at the head of its row group of the logits.
+    fn stop_head(&self, plan: &mut Vec<Dispatch>, base_at: u64, rows: usize) -> io::Result<()> {
+        let lm = self.shape.base_lm.width;
+        let va = self.va;
+        let p = &self.planes;
+        plan.push(gather(
+            [self.records.va(); 4],
+            base_at,
+            Gather::Tile(va.xt, lm, 0),
+            lm,
+            rows,
+        )?);
+        plan.push(p.stop_proj.mat.product(va.delta, va.xt, rows)?);
+        plan.push(bias_act(
+            &BiasAct::tile(va.delta, p.stop_proj.bias, va.ft, lm, rows).silu(),
+        )?);
+        plan.push(p.stop_head.product(va.logits, va.ft, rows)?);
+        Ok(())
+    }
+
+    /// The pairs the stop head left for `rows` rows.
+    fn stop_pairs(&mut self, rows: usize) -> io::Result<Vec<[f32; 2]>> {
+        let logits = self.read(self.va.logits, 0, rows * PRODUCT_ROW_GROUP)?;
+        Ok(logits
+            .as_chunks::<PRODUCT_ROW_GROUP>()
+            .0
+            .iter()
+            .map(|group| [group[0], group[1]])
+            .collect())
     }
 
     // ---- the round --------------------------------------------------------------------------------------------
@@ -2183,7 +2256,7 @@ impl VoxCard {
         if s == 0 || s > MOST_SEATS || steps.len() != s {
             return Err(refused(format!("a round of {s} rows")));
         }
-        let mut walks = Vec::with_capacity(s);
+        let mut admitted = Vec::with_capacity(s);
         for (index, row) in rows.iter().enumerate() {
             if rows[..index].iter().any(|other| other.seat == row.seat)
                 || steps[index].seat != row.seat
@@ -2191,8 +2264,27 @@ impl VoxCard {
                 return Err(refused("a seat named twice, or its rows another's"));
             }
             let seat = self.admit_row(row.seat, row.noise.len())?;
-            walks.push((seat.walk.clone(), seat.cfg));
+            admitted.push((seat.walk.clone(), seat.cfg, seat.stops(), seat.stop_logits));
         }
+        // the rows that go on first, the rows that stop behind them (a row's bits are its own in any order): only the
+        // first `going` rows run the LMs' step, their patches the first of the flow's
+        let order: Vec<usize> = (0..s)
+            .filter(|&i| !admitted[i].2)
+            .chain((0..s).filter(|&i| admitted[i].2))
+            .collect();
+        let going = admitted.iter().filter(|row| !row.2).count();
+        let rows: Vec<VoxRow<'_>> = order
+            .iter()
+            .map(|&i| VoxRow {
+                seat: rows[i].seat,
+                noise: rows[i].noise,
+            })
+            .collect();
+        let steps: Vec<SeatRows> = order.iter().map(|&i| steps[i]).collect();
+        let walks: Vec<(Vec<EulerStep>, f32)> = order
+            .iter()
+            .map(|&i| (admitted[i].0.clone(), admitted[i].1))
+            .collect();
         let values = self.shape.patch_values();
         let lm = self.shape.base_lm.width;
         let local = self.shape.dit.width;
@@ -2215,24 +2307,42 @@ impl VoxCard {
         let lm_at = state_rows(0, lm)?;
         let res_at = state_rows(lm, lm)?;
         let prev_at = state_rows(2 * lm, values)?;
-        // the time rows of every (seat, guided step)
-        let mut sinusoids = Vec::new();
+        // one time row a distinct guided step's time, whichever seats and steps read it: a time embedding is a
+        // function of the time alone (ADR-0071 §3) and a product's row is its own bits beside any others (an unguided
+        // step reads no time row)
+        let mut times: Vec<u32> = Vec::new();
         let mut time_row = vec![Vec::new(); s];
         for (index, (walk, _)) in walks.iter().enumerate() {
             for step in walk {
-                time_row[index].push(sinusoids.len() / local);
-                if step.guided {
-                    sinusoids.extend(tables::time_sinusoid(step.t, local));
+                let row = if step.guided {
+                    let bits = step.t.to_bits();
+                    times.iter().position(|&t| t == bits).unwrap_or_else(|| {
+                        times.push(bits);
+                        times.len() - 1
+                    })
                 } else {
-                    sinusoids.extend(std::iter::repeat_n(0.0, local));
-                }
+                    0
+                };
+                time_row[index].push(row);
             }
         }
-        let time_rows = sinusoids.len() / local;
+        let time_rows = times.len();
+        let mut sinusoids = Vec::with_capacity(time_rows * local);
+        for &bits in &times {
+            let at = match self.sinusoids.iter().position(|&(t, _)| t == bits) {
+                Some(at) => at,
+                None => {
+                    self.sinusoids
+                        .push((bits, tables::time_sinusoid(f32::from_bits(bits), local)));
+                    self.sinusoids.len() - 1
+                }
+            };
+            sinusoids.extend_from_slice(&self.sinusoids[at].1);
+        }
         let sinusoid_at = uploads.f32s(&sinusoids)?;
         let longest = walks.iter().map(|(walk, _)| walk.len()).max().unwrap_or(0);
         let dit_length = 3 + 2 * frames;
-        let mut flow_steps = Vec::new();
+        let mut flow_steps: Vec<(usize, u64, u64, Option<StackPass>, u64, u64)> = Vec::new();
         for k in 0..longest {
             let guided: Vec<usize> = (0..s)
                 .filter(|&i| walks[i].0.get(k).is_some_and(|step| step.guided))
@@ -2277,7 +2387,12 @@ impl VoxCard {
                 let step = walks[i].0[k];
                 euler.extend([narrow(i)?, step.dt.to_bits(), walks[i].1.to_bits(), 0]);
             }
-            let pass = self.segment_pass(&mut uploads, 2 * guided.len(), dit_length)?;
+            // (the first pass of its count uploads its segments; the others read them)
+            let pass = if flow_steps.iter().any(|step| step.0 == guided.len()) {
+                None
+            } else {
+                Some(self.segment_pass(&mut uploads, 2 * guided.len(), dit_length)?)
+            };
             flow_steps.push((
                 guided.len(),
                 uploads.u32s(&x_rows)?,
@@ -2350,7 +2465,9 @@ impl VoxCard {
                 time_rows,
             ))?);
         }
-        // the flow
+        // the flow; a pass of as many guided seats as one before it is the same stack over the same uploads (its
+        // segments' records and rotations are a function of their count), so its dispatches are planned once
+        let mut dit_plans: Vec<(usize, Vec<Dispatch>)> = Vec::new();
         for (guided, x_rows, tokens, pass, out_rows, euler) in &flow_steps {
             let guided = *guided;
             plan.push(gather(
@@ -2369,7 +2486,18 @@ impl VoxCard {
                 local,
                 dit_rows,
             )?);
-            self.stack(&mut plan, &p.dit, pass, &mut uploads)?;
+            match dit_plans.iter().find(|(planned, _)| *planned == guided) {
+                Some((_, stack)) => plan.extend_from_slice(stack),
+                None => {
+                    let pass = pass
+                        .as_ref()
+                        .ok_or_else(|| refused("a pass of a count no pass before it planned"))?;
+                    let mut stack = Vec::new();
+                    self.stack(&mut stack, &p.dit, pass, &mut uploads)?;
+                    plan.extend_from_slice(&stack);
+                    dit_plans.push((guided, stack));
+                }
+            }
             let out = guided * 2 * frames;
             plan.push(gather(
                 [va.out; 4],
@@ -2393,71 +2521,62 @@ impl VoxCard {
         }
         let mut vae = Vec::new();
         self.decode(&mut vae, s, xlat, bases_at)?;
-        // the stop head on the row that conditioned the patch
-        plan.push(gather(
-            [records; 4],
-            lm_at,
-            Gather::Tile(va.xt, lm, 0),
-            lm,
-            s,
-        )?);
-        plan.push(p.stop_proj.mat.product(va.delta, va.xt, s)?);
-        plan.push(bias_act(
-            &BiasAct::tile(va.delta, p.stop_proj.bias, va.ft, lm, s).silu(),
-        )?);
-        plan.push(p.stop_head.product(va.logits, va.ft, s)?);
-        // Every row's LM step rides the round's own submission, reading its patch where the flow left it: a row that
-        // stops steps its record once more into the position the round mapped, a step nothing reads again. It runs
-        // beside the VAE, which shares none of its scratch and only the latents it reads with it (a record's contexts
-        // lie past its LM rows and its last patch).
-        let lm_rows: Vec<(SeatRows, usize)> = rows
-            .iter()
-            .zip(steps)
-            .map(|(row, &step)| {
-                self.seats[row.seat]
-                    .as_ref()
-                    .map(|seat| (step, seat.positions))
-                    .ok_or_else(|| refused("a seat with no prompt"))
-            })
-            .collect::<io::Result<_>>()?;
+        // The LMs' step of every row that goes on rides the round's own submission, reading its patch where the flow
+        // left it, and the stop head on the hidden state it leaves (the next round's stop). It runs beside the VAE,
+        // which shares none of its scratch and only the latents it reads with it (a record's contexts lie past its LM
+        // rows and its last patch). A row that stops runs neither.
         let mut step = Vec::new();
-        self.lm_step(&mut step, &mut uploads, pool, &lm_rows, xlat)?;
+        if going > 0 {
+            let lm_rows: Vec<(SeatRows, usize)> = rows[..going]
+                .iter()
+                .zip(&steps)
+                .map(|(row, &step)| {
+                    self.seats[row.seat]
+                        .as_ref()
+                        .map(|seat| (step, seat.positions))
+                        .ok_or_else(|| refused("a seat with no prompt"))
+                })
+                .collect::<io::Result<_>>()?;
+            self.lm_step(&mut step, &mut uploads, pool, &lm_rows, xlat)?;
+            let seats: Vec<usize> = rows[..going].iter().map(|row| row.seat).collect();
+            let base_at = self.record_rows(&mut uploads, &seats)?;
+            self.stop_head(&mut step, base_at, going)?;
+        }
         beside(&mut plan, vae, step);
         self.upload(&uploads)?;
         submit_in_runs(&plan, submit)?;
         let patch_samples = self.shape.patch_samples();
-        let logits = self.read(va.logits, 0, s * PRODUCT_ROW_GROUP)?;
+        let next_stops = if going > 0 {
+            self.stop_pairs(going)?
+        } else {
+            Vec::new()
+        };
         let samples = self.read(va.samples, 0, s * patch_samples)?;
         let latents = self.read(va.uploads, (xlat - va.uploads) as usize, s * values)?;
-        let mut answers = Vec::with_capacity(s);
+        let mut answers: Vec<Option<VoxPatch>> = vec![None; s];
         for (index, row) in rows.iter().enumerate() {
             let seat = self.seats[row.seat]
                 .as_mut()
                 .ok_or_else(|| refused("a seat with no prompt"))?;
-            let pair = [
-                logits[index * PRODUCT_ROW_GROUP],
-                logits[index * PRODUCT_ROW_GROUP + 1],
-            ];
-            let stop = flow::stops(
-                seat.patch,
-                pair[1] > pair[0],
-                seat.min_patches,
-                seat.max_patches,
-            );
-            if stop {
-                seat.done = true;
-            } else {
+            let (_, _, stop, stop_logits) = admitted[order[index]];
+            if let Some(&next) = next_stops.get(index) {
                 seat.positions += 1;
                 seat.patch += 1;
+                seat.stop_logits = next;
+            } else {
+                seat.done = true;
             }
-            answers.push(VoxPatch {
+            answers[order[index]] = Some(VoxPatch {
                 samples: samples[index * patch_samples..(index + 1) * patch_samples].to_vec(),
                 latents: latents[index * values..(index + 1) * values].to_vec(),
                 stop,
-                stop_logits: pair,
+                stop_logits,
             });
         }
-        Ok(answers)
+        answers
+            .into_iter()
+            .map(|answer| answer.ok_or_else(|| refused("a row with no answer")))
+            .collect()
     }
 
     /// **The LMs' step** of a round's rows, planned behind its flow: each row's patch (frame-major at `patches_at`, in

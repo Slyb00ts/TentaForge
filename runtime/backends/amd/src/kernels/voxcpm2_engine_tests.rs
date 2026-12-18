@@ -494,6 +494,8 @@ fn voxcpm2_engine_holds_what_its_working_set_prices() {
     const SEATS: usize = 32;
     let card = crate::submit::NativeContext::open(crate::discovery::Device::First).expect("card 0");
     let granule = crate::kernels::chunk::CHARGE.granule();
+    // what an earlier test's engines parked is given back first, so the readings below move by this engine alone
+    let _ = card.retention().retire_parked();
     let (card_before, host_before) = (
         card.resident().on_the_card(),
         card.resident().in_host_memory(),
