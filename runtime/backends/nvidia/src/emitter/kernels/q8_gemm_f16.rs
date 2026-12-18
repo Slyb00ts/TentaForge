@@ -159,6 +159,41 @@ impl Geometry {
     }
 }
 
+/// **A `Q4_K` stage's block sums shared by its warps** (`build`): the registers that address them and their layout, a
+/// unit (block `b`, token tile `j`) being `u = b tiles + j`, its eight floats rows `2u` and `2u + 1` of the pad, `stride`
+/// bytes a row.
+struct SharedSums {
+    /// The lane's sums of the stage being read, and of the warp's first unit.
+    read: Reg,
+    write: Reg,
+    /// The warp's first unit's token fragments in the stage being read.
+    frags: Reg,
+    /// The same three in the ring's first stage.
+    lane_at: Reg,
+    warp_at: Reg,
+    frag_at: Reg,
+    /// Lanes 0 to 3, which store a unit's sums (every row of a sum of ones holds the same eight).
+    first: Reg,
+    stride: u32,
+    tiles: u32,
+    /// The units a warp sums a stage.
+    per: u32,
+    warps: u32,
+}
+
+impl SharedSums {
+    /// Loads the sums of tokens `2t`, `2t + 1` of block `block`'s token tile `j` into `dst`.
+    fn read_into(&self, k: &mut KernelBuilder, dst: [Reg; 2], block: u32, j: u32) {
+        k.line(format!(
+            "ld.shared.v2.f32 {{{},{}}}, [{}+{}];",
+            dst[0],
+            dst[1],
+            self.read,
+            2 * (block * self.tiles + j) * self.stride
+        ));
+    }
+}
+
 /// The bytes a paired stage lays a weight row's 32 codes in: 48, so the eight rows of an `ldmatrix` read fall on distinct
 /// banks.
 const PAIRED_ROW_BYTES: u32 = 48;
@@ -408,7 +443,11 @@ pub fn q8_step_gemm_f16_wide(target: Target) -> Result<PtxKernel, EmitError> {
 /// their staging and the token fragments are the Q8 step product's. A nibble is turned into an `f16` by the magic constant
 /// (`1024 + q`, or `1024 + 16 q` scaled by `1/16` and less 64), exact. The block's sum of activations is an `mma` of a
 /// fragment of ones against the block's token fragments, in the tile, so no launch computes it and every tile reads it in
-/// the same order: `out = sum over blocks, ascending, of fma(bias, sum, fma(dot, scale, running))`. Every step tile of the
+/// the same order: `out = sum over blocks, ascending, of fma(bias, sum, fma(dot, scale, running))`. A tile whose warps
+/// would each sum more than four pairs a stage over again sums each block and token tile once a stage, its warps in turn,
+/// and reads the sums from pad bytes of the stage (`SharedSums`): the same `mma`, the same bits, a quarter to an eighth
+/// of the matrix unit's sums (the LMs' gate|up at 352 tokens on the pairs tile 469.5 -> 384.2 us on the GB10, L2 cold,
+/// diagnostic). Every step tile of the
 /// Q8 step product ([`StepTile`]) has its `Q4_K` form (named the tile's Q8 kernel with `q4k` for `q8`) under every
 /// epilogue ([`StepEpilogue`], its suffix after the name), the same bits at any row count. Parameters as
 /// [`q8_step_gemm_f16_fused`]'s; `K` a multiple of 256, `N` of 16. Launch [`StepTile::q4k_launch_config`].
@@ -1664,6 +1703,74 @@ fn build(
             Vec::new()
         },
     });
+    // `Q4_K` on more than one warp: a stage's block sums are summed once, the units (block, token tile) shared out over
+    // the warps in turn, each by the tile's own two `mma` of ones, and laid in pad bytes the stage holds anyway (a paired
+    // weight row's last 16 of 48, an activation row's 16 past its blocks), so every warp reads the same bits it summed
+    // itself before, at a load and a barrier a stage in place of an `mma` pair a token tile and block. Only where a warp
+    // is spared more than four pairs a stage: the short half tile (two warps, four token tiles, four pairs spared) ran 2
+    // to 5 % slower shared below 44 tokens on the GB10, the barrier costing more than the pairs (diagnostic, 2026-12-18)
+    let tiles_u = tile_tokens / 8;
+    let spared = bps * tiles_u - bps * tiles_u / shape.warps;
+    let shared_sums = (q4 && shape.warps > 1 && spared > 4).then(|| {
+        let warps = shape.warps;
+        assert!(
+            (bps * tiles_u).is_multiple_of(warps)
+                && (tiles_u.is_multiple_of(warps) || warps.is_multiple_of(tiles_u)),
+            "a stage's sums share out over its warps"
+        );
+        let (stride, base) = if shape.paired {
+            (PAIRED_ROW_BYTES, 32)
+        } else {
+            (b_row_bytes, b_off + 64 * bps)
+        };
+        let sums = SharedSums {
+            read: r(&mut k),
+            write: r(&mut k),
+            frags: r(&mut k),
+            lane_at: r(&mut k),
+            warp_at: r(&mut k),
+            frag_at: r(&mut k),
+            first: pr(&mut k),
+            stride,
+            tiles: tiles_u,
+            per: bps * tiles_u / warps,
+            warps,
+        };
+        // the lane's tokens `2t`, `2t + 1` of a unit: float `8 u + 2t` lies in row `(8 u + 2t) / 4`, at `4 ((2t) % 4)`
+        k.line(format!("shr.u32 {tmp}, {t}, 1;"));
+        k.line(format!(
+            "mad.lo.u32 {}, {tmp}, {stride}, {sbase};",
+            sums.lane_at
+        ));
+        k.line(format!("and.b32 {tmp}, {t}, 1;"));
+        k.line(format!(
+            "mad.lo.u32 {}, {tmp}, 8, {};",
+            sums.lane_at, sums.lane_at
+        ));
+        k.line(format!(
+            "add.u32 {}, {}, {base};",
+            sums.lane_at, sums.lane_at
+        ));
+        // the warp's first unit is `wid`: its sums two rows a unit on, its fragments at tile `wid % tiles`, block `wid / tiles`
+        k.line(format!(
+            "mul.lo.u32 {}, {wid}, {};",
+            sums.warp_at,
+            2 * stride
+        ));
+        k.line(format!("and.b32 {tmp}, {wid}, {};", tiles_u - 1));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", 8 * b_row_bytes));
+        k.line(format!("add.u32 {}, {fb}, {tmp};", sums.frag_at));
+        k.line(format!(
+            "shr.u32 {tmp}, {wid}, {};",
+            tiles_u.trailing_zeros()
+        ));
+        k.line(format!(
+            "mad.lo.u32 {}, {tmp}, 64, {};",
+            sums.frag_at, sums.frag_at
+        ));
+        k.line(format!("setp.lt.u32 {}, {lane}, 4;", sums.first));
+        sums
+    });
 
     k.label("LOOP")?;
     k.line(format!("cp.async.wait_group {};", stages - 2));
@@ -1676,6 +1783,56 @@ fn build(
     k.line("cp.async.commit_group;");
     k.label("DONEL")?;
     k.line(format!("add.u32 {issued}, {issued}, 1;"));
+    if let (Some(sums), Some(q)) = (&shared_sums, &q4_regs) {
+        k.line(format!(
+            "add.u32 {}, {}, {read_off};",
+            sums.read, sums.lane_at
+        ));
+        k.line(format!(
+            "add.u32 {}, {}, {};",
+            sums.write, sums.read, sums.warp_at
+        ));
+        k.line(format!(
+            "add.u32 {}, {}, {read_off};",
+            sums.frags, sums.frag_at
+        ));
+        for i in 0..sums.per {
+            // unit `wid + warps i`: `warps i` past the warp's first, a whole number of tiles or of blocks
+            let d = sums.warps * i;
+            let frag_off = (d % sums.tiles) * 8 * b_row_bytes + 64 * (d / sums.tiles);
+            let s = q.sums[i as usize % 2];
+            if shape.paired {
+                let b = bq[i as usize % bq.len()];
+                k.line(format!(
+                    "ld.shared.v4.b32 {{{},{},{},{}}}, [{}+{frag_off}];",
+                    b[0], b[1], b[2], b[3], sums.frags
+                ));
+                k.mma_f16_m16n8k16_to(s, ones, [b[0], b[1]], zero)?;
+                k.mma_f16_m16n8k16_to(s, ones, [b[2], b[3]], s)?;
+            } else {
+                for half in 0..2u32 {
+                    let b = bf[half as usize];
+                    k.line(format!(
+                        "ld.shared.v2.b32 {{{},{}}}, [{}+{}];",
+                        b[0],
+                        b[1],
+                        sums.frags,
+                        frag_off + 32 * half
+                    ));
+                    k.mma_f16_m16n8k16_to(s, ones, b, if half == 0 { zero } else { s })?;
+                }
+            }
+            k.line(format!(
+                "@{} st.shared.v2.f32 [{}+{}], {{{},{}}};",
+                sums.first,
+                sums.write,
+                2 * d * sums.stride,
+                s[0],
+                s[1]
+            ));
+        }
+        k.line("bar.sync 0;");
+    }
     for block in 0..bps {
         if let Some(q) = &q4_regs {
             // `Q4_K`: the block is nibble `block % 2` of run `block / 2`; its place in the step picks its scale and minimum
@@ -1721,6 +1878,10 @@ fn build(
                         b[3],
                         j as u32 * 8 * b_row_bytes + 64 * block
                     ));
+                    if let Some(sums) = &shared_sums {
+                        sums.read_into(&mut k, q.tile_sums[j], block, j as u32);
+                        continue;
+                    }
                     let s = q.sums[j % 2];
                     k.mma_f16_m16n8k16_to(s, ones, [b[0], b[1]], zero)?;
                     k.mma_f16_m16n8k16_to(s, ones, [b[2], b[3]], s)?;
@@ -1801,13 +1962,21 @@ fn build(
                         bf[j % 2][1],
                         j as u32 * 8 * b_row_bytes + 64 * block + 32 * half as u32
                     ));
+                    let summed = shared_sums.is_some();
                     if half == 0 {
                         k.mma_f16_m16n8k16_to(dd[j], afr[0], bf[j % 2], zero)?;
-                        k.mma_f16_m16n8k16_to(s, ones, bf[j % 2], zero)?;
+                        if !summed {
+                            k.mma_f16_m16n8k16_to(s, ones, bf[j % 2], zero)?;
+                        }
                     } else {
                         k.mma_f16_m16n8k16_to(dd[j], afr[1], bf[j % 2], dd[j])?;
-                        k.mma_f16_m16n8k16_to(s, ones, bf[j % 2], s)?;
+                        if !summed {
+                            k.mma_f16_m16n8k16_to(s, ones, bf[j % 2], s)?;
+                        }
                     }
+                }
+                if let Some(sums) = &shared_sums {
+                    sums.read_into(&mut k, [s[0], s[1]], block, j as u32);
                 }
                 for (i, (scale, bias, sum)) in [
                     (s_lo, b_lo, s[0]),

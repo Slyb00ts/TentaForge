@@ -506,3 +506,131 @@ fn a_half_convolution_weight_is_refused_by_name() {
     }
     assert!(look.floats("vae.dec.layer.0.bias", outputs).is_ok());
 }
+
+/// **A kept plane is held to its declared shape, not its bytes** (Astra's review of `e46865526`): a `1024 × 64`
+/// in-projection declared `2048 × 32` has the same bytes in every kept form, and read by its bytes it would join two
+/// declared rows into one. Each form's misdeclared plane is refused by name and shape; the same bytes declared right are
+/// read.
+///
+/// **Mutation caught.** `dequantised` checking a plane's bytes alone, or an affine plane's code words as values.
+#[test]
+fn a_kept_plane_declared_another_shape_is_refused_by_name() {
+    let name = "locdit.in_proj.weight";
+    let (rows, cols) = (1024_usize, 64_usize);
+    for (form, bytes, right, wrong) in [
+        (
+            VoxPlaneForm::Q4_0,
+            rows * cols / 32 * 18,
+            (rows, cols),
+            (2 * rows, cols / 2),
+        ),
+        (
+            VoxPlaneForm::Q8_0,
+            rows * cols / 32 * 34,
+            (rows, cols),
+            (2 * rows, cols / 2),
+        ),
+        (
+            VoxPlaneForm::F32,
+            rows * cols * 4,
+            (rows, cols),
+            (2 * rows, cols / 2),
+        ),
+        // 4-bit code words: eight a row, declared as four words over twice the rows
+        (
+            VoxPlaneForm::AffineCodes,
+            rows * cols / 2,
+            (rows, cols / 8),
+            (2 * rows, cols / 16),
+        ),
+    ] {
+        let look_with = |declared: (usize, usize)| {
+            BTreeMap::from([(name.to_owned(), plane_at(0, bytes, form, declared))])
+        };
+        let planes = look_with(wrong);
+        let look = Lookup {
+            planes: &planes,
+            weights: &ZeroWeights,
+            products: Q8_PRODUCTS,
+            derived: RefCell::default(),
+        };
+        let refusal = look
+            .dequantised(name, rows, cols)
+            .expect_err("a misdeclared plane");
+        assert_eq!(
+            refusal.0,
+            format!(
+                "`{name}` is declared {} x {} ({form:?}), not {rows} x {cols}",
+                wrong.0, wrong.1
+            )
+        );
+        if form != VoxPlaneForm::AffineCodes {
+            let planes = look_with(right);
+            let look = Lookup {
+                planes: &planes,
+                weights: &ZeroWeights,
+                products: Q8_PRODUCTS,
+                derived: RefCell::default(),
+            };
+            assert_eq!(
+                look.dequantised(name, rows, cols).expect("the plane").len(),
+                rows * cols,
+                "{form:?}"
+            );
+        }
+    }
+}
+
+/// **A joined product's planes are each held to their own rows** (Astra's review of `c5fbc7c65`): a gate of 224 rows
+/// beside an up of 288 (the shape's 256 each, the same sum) would be split at 256 by the fused gate, reading 32 up rows
+/// as gate rows, and a query of 224 rows beside a key of 288 likewise. Each is refused by the plane's name and rows.
+///
+/// **Mutation caught.** `stack_planes` checking the joined rows' sum alone.
+#[test]
+fn a_joined_products_plane_of_other_rows_is_refused_by_name() {
+    let shape = StackShape {
+        stem: "locdit",
+        layers: 1,
+        width: 256,
+        heads: 1,
+        kv_heads: 1,
+        head_dim: 256,
+        ffn: 256,
+        eps: 1e-6,
+        rope: true,
+    };
+    for (q, k, gate, up, refused_plane, its_rows, rows) in [
+        (256, 256, 224, 288, "ffn_gate", 224, 256),
+        (224, 288, 256, 256, "attn_q", 224, 256),
+    ] {
+        let mut planes = BTreeMap::new();
+        let mut at = 0;
+        for (part, part_rows) in [
+            ("attn_q", q),
+            ("attn_k", k),
+            ("attn_v", 256),
+            ("ffn_gate", gate),
+            ("ffn_up", up),
+            ("attn_output", 256),
+            ("ffn_down", 256),
+        ] {
+            let bytes = part_rows * shape.width * 2;
+            planes.insert(
+                format!("locdit.blk.0.{part}.weight"),
+                plane_at(at, bytes, VoxPlaneForm::F16, (part_rows, shape.width)),
+            );
+            at += bytes;
+        }
+        let look = Lookup {
+            planes: &planes,
+            weights: &ZeroWeights,
+            products: Q8_PRODUCTS,
+            derived: RefCell::default(),
+        };
+        let refusal = stack_planes(&look, &shape).expect_err("a plane of other rows");
+        assert_eq!(
+            refusal.0,
+            format!("`locdit.blk.0.{refused_plane}.weight` has {its_rows} rows, not {rows}")
+        );
+    }
+}

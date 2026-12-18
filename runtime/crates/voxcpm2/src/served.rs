@@ -421,9 +421,24 @@ impl Lookup<'_> {
         }
     }
 
-    /// A `Q8_0`, `Q4_0`, MLX affine code words' or `f32` plane as `f32` rows.
+    /// A `Q8_0`, `Q4_0`, MLX affine code words' or `f32` plane as `f32` rows, held to its declared shape first: its bytes
+    /// alone would admit a `2048 × 32` plane for a `1024 × 64` one, read with two declared rows joined into one. An
+    /// affine plane's declared columns are its code words, the profile's one setting's ([`tenta_execution_artifact::VOX_AFFINE_BITS`]
+    /// a value).
     fn dequantised(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, TtsRefusal> {
         let at = self.at(name)?;
+        let declared_cols = match at.form {
+            VoxPlaneForm::AffineCodes => {
+                at.cols * 32 == cols * tenta_execution_artifact::VOX_AFFINE_BITS as usize
+            }
+            _ => at.cols == cols,
+        };
+        if at.rows != rows || !declared_cols {
+            return Err(refused(format!(
+                "`{name}` is declared {} x {} ({:?}), not {rows} x {cols}",
+                at.rows, at.cols, at.form
+            )));
+        }
         match at.form {
             VoxPlaneForm::AffineCodes => self.affine_rows(name, &at, rows, cols),
             VoxPlaneForm::F32 if at.bytes == rows * cols * 4 => Ok(floats_of(&self.bytes(&at)?)),
@@ -534,11 +549,23 @@ fn stack_planes(look: &Lookup<'_>, shape: &StackShape) -> Result<StackPlanes, Tt
     let mut layers = Vec::with_capacity(shape.layers);
     for layer in 0..shape.layers {
         let name = |part: &str| format!("{}.blk.{layer}.{part}.weight", shape.stem);
-        // the fused products read side-by-side planes of one encoding and width
-        let joined = |parts: &[&str], what: &str| -> Result<VoxProduct, TtsRefusal> {
+        // the fused products read side-by-side planes of one encoding and width, each its own rows: the fused epilogues
+        // split the joined rows at the shape's widths, so a gate of 6,112 rows beside an up of 6,176 (the same sum) would
+        // read 32 up rows as gate rows
+        let joined = |parts: &[(&str, usize)], what: &str| -> Result<VoxProduct, TtsRefusal> {
             let parts = parts
                 .iter()
-                .map(|part| look.product(&name(part)))
+                .map(|&(part, rows)| {
+                    let plane = look.product(&name(part))?;
+                    if plane.rows != rows {
+                        return Err(refused(format!(
+                            "`{}` has {} rows, not {rows}",
+                            name(part),
+                            plane.rows
+                        )));
+                    }
+                    Ok(plane)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let first = *parts.first().ok_or_else(|| refused("no planes"))?;
             let mut end = first.offset;
@@ -562,8 +589,18 @@ fn stack_planes(look: &Lookup<'_>, shape: &StackShape) -> Result<StackPlanes, Tt
                 ..first
             })
         };
-        let qkv = joined(&["attn_q", "attn_k", "attn_v"], "q, k, v")?;
-        let gate_up = joined(&["ffn_gate", "ffn_up"], "gate, up")?;
+        let qkv = joined(
+            &[
+                ("attn_q", shape.q_width()),
+                ("attn_k", shape.kv_width()),
+                ("attn_v", shape.kv_width()),
+            ],
+            "q, k, v",
+        )?;
+        let gate_up = joined(
+            &[("ffn_gate", shape.ffn), ("ffn_up", shape.ffn)],
+            "gate, up",
+        )?;
         if qkv.rows != shape.q_width() + 2 * shape.kv_width()
             || gate_up.rows != 2 * shape.ffn
             || qkv.cols != shape.width
