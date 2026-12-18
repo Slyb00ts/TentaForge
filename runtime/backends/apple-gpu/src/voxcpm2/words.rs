@@ -1,6 +1,6 @@
 // =============================================================================
 // File: voxcpm2/words.rs
-// Description: VoxCPM2's engine answering group 51's words (ABI 87, ADR-0071): its facts, a prompt and a round of rows as the wire states them.
+// Description: VoxCPM2's engine answering group 51's words (ABI 88, ADR-0071): its facts, a prompt and a round of rows as the wire states them.
 // Example: let info = engine.speech_info()?; engine.prefill_words(device, Some(arena), slot, &prefill)?;
 // =============================================================================
 
@@ -8,111 +8,33 @@
 //! the facts the model answers, a prompt's positions and flow, and a round's rows (noise `(channel, frame)` on the wire,
 //! frame-major on the device), each row answered on its own.
 
-use super::{PlaneAt, PlaneForm, VoxDims, VoxEngine, VoxRequest, VoxRow, VoxStack};
+use super::{VoxEngine, VoxRow, invalid};
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::refusal::{AppleRefusal, AppleResult};
 use std::collections::BTreeMap;
 use tenta_device::plugin::repr::{
-    SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPrefill, SpeechPrefillAnswerRepr,
-    SpeechPrefillRow, SpeechStepAnswerRepr, SpeechStepRow,
+    SpeechPatchesInfoRepr, SpeechPrefillAnswerRepr, SpeechPrefillRow, SpeechStepAnswerRepr,
+    SpeechStepRow,
 };
 use tenta_device::plugin::status::Status;
-use tenta_execution_artifact::{
-    ResidentMetadata, VoxMetadata, VoxPlaneForm, VoxStackMetadata, vox_planes,
-};
-use tenta_tts::voxcpm2::flow::{self, EulerStep};
-use tenta_tts::voxcpm2::layout::SpecialTokens;
-use tenta_tts::voxcpm2::layout::{Position, SpeechPrompt};
-use tenta_tts::voxcpm2::stream_state::VaeShape;
-use tenta_tts::voxcpm2::{MOST_PATCHES, MOST_PROMPT};
+use tenta_execution_artifact::ResidentMetadata;
+use tenta_tts::voxcpm2::MOST_PROMPT;
+use tenta_voxcpm2::served::{PlaneAt, VoxRequest, planes_by_name};
+use tenta_voxcpm2::shape::VoxShape;
 
-/// A word of the metadata as a host count.
-fn count(value: u32) -> AppleResult<usize> {
-    usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange)
-}
-
-/// A stack's shape, its tensors under `stem`.
-fn stack(stem: &str, stack: &VoxStackMetadata) -> AppleResult<VoxStack> {
-    Ok(VoxStack {
-        stem: stem.to_owned(),
-        layers: count(stack.layers)?,
-        width: count(stack.width)?,
-        heads: count(stack.heads)?,
-        kv_heads: count(stack.kv_heads)?,
-        head_dim: count(stack.head_dim)?,
-        ffn: count(stack.ffn)?,
-        eps: f32::from_bits(stack.eps_bits),
-        rope: stack.rope,
-    })
-}
-
-/// **The model's shape as its resident metadata states it** (the profile's VoxCPM2 block, admitted at the load).
-fn dims_of(vox: &VoxMetadata) -> AppleResult<VoxDims> {
-    let counts = |values: &[u32]| -> AppleResult<Vec<usize>> {
-        values.iter().map(|&value| count(value)).collect()
-    };
-    Ok(VoxDims {
-        vocab: count(vox.vocab)?,
-        base: stack("tslm", &vox.base_lm)?,
-        residual: stack("ralm", &vox.residual_lm)?,
-        encoder: stack("locenc", &vox.encoder)?,
-        dit: stack("locdit", &vox.dit)?,
-        latent: count(vox.latent_width)?,
-        frames: count(vox.patch_frames)?,
-        fsq: count(vox.fsq_latent)?,
-        fsq_scale: f32::from_bits(vox.fsq_scale_bits),
-        rope_theta: f32::from_bits(vox.rope_theta_bits),
-        vae: VaeShape {
-            latent_dim: count(vox.vae_latent_dim)?,
-            decoder_dim: count(vox.vae_decoder_dim)?,
-            decoder_rates: counts(&vox.vae_decoder_rates)?,
-            depthwise: vox.vae_depthwise,
-        },
-        encoder_dim: count(vox.vae_encoder_dim)?,
-        encoder_rates: counts(&vox.vae_encoder_rates)?,
-        sr_bucket: vox.sr_bucket(),
-        sr_buckets: vox.sr_boundaries.len() + 1,
-        max_positions: count(vox.max_length)?,
-        out_rate: vox.out_rate,
-        reference_rate: vox.reference_rate,
-        special: SpecialTokens {
-            audio_start: vox.audio_start,
-            ref_start: vox.ref_start,
-            ref_end: vox.ref_end,
-        },
-        audio_end: vox.audio_end,
-        cfg: f32::from_bits(vox.inference_cfg_bits),
-    })
-}
-
-/// **Every plane by name**, its offset absolute in the sealed arena (`weights_base` the weights span's start).
+/// **Every plane by name**, its offset absolute in the sealed arena (`weights_base` the weights span's start), so the
+/// shared load's offsets are the arena's.
 fn planes_of(
     metadata: &ResidentMetadata,
     weights_base: usize,
 ) -> AppleResult<BTreeMap<String, PlaneAt>> {
-    vox_planes(metadata)
-        .map(|plane| {
-            let form = match plane.form {
-                VoxPlaneForm::Q8Step => PlaneForm::Q8Step {
-                    shift: plane.group_shift,
-                },
-                VoxPlaneForm::Q8_0 => PlaneForm::Q8_0,
-                VoxPlaneForm::F16 => PlaneForm::F16,
-                VoxPlaneForm::F32 => PlaneForm::F32,
-            };
-            let host = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
-            let at = PlaneAt {
-                offset: weights_base
-                    .checked_add(host(plane.offset)?)
-                    .ok_or(AppleRefusal::OutOfRange)?,
-                bytes: host(plane.bytes)?,
-                form,
-                rows: host(plane.rows)?,
-                cols: host(plane.cols)?,
-            };
-            Ok((plane.name.to_owned(), at))
-        })
-        .collect()
+    let mut planes = planes_by_name(metadata).map_err(|refusal| invalid(refusal.0))?;
+    for at in planes.values_mut() {
+        at.offset = weights_base
+            .checked_add(at.offset)
+            .ok_or(AppleRefusal::OutOfRange)?;
+    }
+    Ok(planes)
 }
 
 impl VoxEngine {
@@ -132,7 +54,7 @@ impl VoxEngine {
         let vox = metadata.vox.as_ref().ok_or(AppleRefusal::NoEngine(
             "a VoxCPM2 load carries no VoxCPM2 block",
         ))?;
-        let dims = dims_of(vox)?;
+        let dims = VoxShape::of_metadata(vox).map_err(|refusal| invalid(refusal.0))?;
         let planes = planes_of(metadata, weights_base)?;
         Self::new(device, dims, arena, &planes, plan)
     }
@@ -144,40 +66,10 @@ impl VoxEngine {
     ///
     /// A figure past its word, or an answer out of the group's bounds.
     pub(crate) fn speech_info(&self) -> AppleResult<SpeechPatchesInfoRepr> {
-        let dims = &self.dims;
-        let narrow = |value: usize| u32::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
-        let hop: usize = dims.encoder_rates.iter().product();
-        // the seat's window is the release's; one prompt call takes at most the prompt scratch's positions
-        let positions = dims.max_positions;
-        let prompt_positions = positions.min(MOST_PROMPT);
-        let patches = u32::try_from(positions.saturating_sub(1))
-            .unwrap_or(u32::MAX)
-            .min(MOST_PATCHES);
-        let info = SpeechPatchesInfoRepr {
-            struct_size: std::mem::size_of::<SpeechPatchesInfoRepr>(),
-            out_sample_rate: dims.out_rate,
-            patch_samples: narrow(dims.patch_samples())?,
-            patch_frames: narrow(dims.frames)?,
-            latent_width: narrow(dims.latent)?,
-            reference_sample_rate: dims.reference_rate,
-            reference_patch_samples: narrow(dims.frames * hop)?,
-            max_patches: patches,
-            max_positions: narrow(positions)?,
-            max_steps: flow::MAX_STEPS,
-            default_steps: flow::DEFAULT_STEPS,
-            default_cfg: dims.cfg,
-            default_min_patches: flow::DEFAULT_MIN_PATCHES,
-            text_vocab: narrow(dims.vocab)?,
-            audio_start: dims.special.audio_start,
-            audio_end: dims.audio_end,
-            ref_start: dims.special.ref_start,
-            ref_end: dims.special.ref_end,
-            max_prompt_positions: narrow(prompt_positions)?,
-            stream_state_bytes: self.seat_record_bytes(),
-        };
-        info.admit()
-            .map_err(|_| AppleRefusal::NoEngine("the model's speech facts are out of bounds"))?;
-        Ok(info)
+        Ok(self
+            .dims
+            .speech_info(MOST_PROMPT, self.seat_record_bytes())
+            .map_err(|refusal| invalid(refusal.0))?)
     }
 
     /// **A call's prompts as the wire states them** (`prefill_speech`, ABI 88): each row's positions and flow mapped
@@ -192,17 +84,17 @@ impl VoxEngine {
         arena: &MetalBuffer,
         rows: &[SpeechPrefillRow],
     ) -> AppleResult<Vec<SpeechPrefillAnswerRepr>> {
-        let mapped: Vec<(usize, SpeechPrompt, VoxRequest)> = rows
+        let mapped: Vec<(usize, VoxRequest)> = rows
             .iter()
             .map(|row| {
+                // a slot past the engine's seats is that row's refusal, before any promise
                 let slot = usize::try_from(row.slot).unwrap_or(usize::MAX);
-                (slot, prompt_of(&row.prompt), request_of(&row.prompt))
+                (slot, VoxRequest::of_wire(&row.prompt))
             })
             .collect();
-        // a slot past the engine's seats is that row's refusal, before any promise
-        let named: Vec<(usize, &SpeechPrompt, &VoxRequest)> = mapped
+        let named: Vec<(usize, &VoxRequest)> = mapped
             .iter()
-            .map(|(slot, prompt, request)| (*slot, prompt, request))
+            .map(|(slot, request)| (*slot, request))
             .collect();
         let answers = self.prefill_rows(device, arena, &named)?;
         Ok(answers
@@ -232,7 +124,7 @@ impl VoxEngine {
         rows: &[SpeechStepRow],
         destinations: &mut [&mut [f32]],
     ) -> AppleResult<Vec<SpeechStepAnswerRepr>> {
-        let (latent, frames) = (self.dims.latent, self.dims.frames);
+        let (latent, frames) = (self.dims.latent_width, self.dims.patch_frames);
         let mut answers = vec![
             SpeechStepAnswerRepr {
                 samples: 0,
@@ -286,41 +178,5 @@ impl VoxEngine {
             }
         }
         Ok(answers)
-    }
-}
-
-/// A wire prompt's positions and latents as the engine reads them.
-fn prompt_of(prefill: &SpeechPrefill) -> SpeechPrompt {
-    SpeechPrompt {
-        positions: prefill
-            .positions
-            .iter()
-            .map(|position| {
-                if position.kind == SPEECH_POSITION_TEXT {
-                    Position::Text(position.value)
-                } else {
-                    Position::Audio(position.value)
-                }
-            })
-            .collect(),
-        latents: prefill.latents.clone(),
-    }
-}
-
-/// A wire prompt's flow and constants as the engine reads them.
-fn request_of(prefill: &SpeechPrefill) -> VoxRequest {
-    VoxRequest {
-        walk: prefill
-            .flow
-            .iter()
-            .map(|step| EulerStep {
-                t: step.t,
-                dt: step.dt,
-                guided: step.guided != 0,
-            })
-            .collect(),
-        cfg: prefill.cfg,
-        min_patches: prefill.min_patches,
-        max_patches: prefill.max_patches,
     }
 }

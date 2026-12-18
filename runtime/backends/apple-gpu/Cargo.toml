@@ -46,13 +46,13 @@ sha2 = { workspace = true }
 # The vision tower's parts and the order of its patches and positions (ADR-0065); the Metal tower is
 # held to this crate's rows.
 tenta-vision-tower = { path = "../../crates/vision-tower" }
+# VoxCPM2's shared served load (`tenta_voxcpm2::served`, ADR-0071): the shape, the planes by name, the host's folds and
+# the wire's request every backend's group 51 reads; its device tests hold the engine to the crate's CPU oracle.
+tenta-voxcpm2 = { path = "../../crates/voxcpm2" }
 
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.
 tenta-test-models = { path = "../../crates/test-models" }
-# VoxCPM2's release reader, resident arena and CPU oracle, which the engine's device tests are held to; a
-# development dependency, so no backend reaches a model format (validator E139).
-tenta-voxcpm2 = { path = "../../crates/voxcpm2" }
 tenta-reference = { path = "../../crates/reference" }
 # `tenta-soft-cap` v2, the definition the card's soft-cap is held to bit for bit.
 tenta-numerics = { path = "../../crates/numerics" }

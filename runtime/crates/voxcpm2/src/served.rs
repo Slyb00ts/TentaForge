@@ -1,7 +1,7 @@
 // =============================================================================
 // File: served.rs
 // Description: VoxCPM2 as a backend serves it (ADR-0071, group 51): the shape and planes its resident metadata names, the host-side folds every engine reads, the facts `get_speech_patches` answers and a prompt and a round's rows off the wire.
-// Example: let model = VoxResident::of_resident(&metadata, &arena)?; let info = model.speech_info(MOST_PROMPT, record_bytes)?;
+// Example: let model = VoxResident::of_resident(&metadata, &arena)?; let info = model.shape.speech_info(MOST_PROMPT, record_bytes)?;
 // =============================================================================
 
 //! **One reading of a served load, for every backend.** A backend's engine is its kernels and its memory; what the
@@ -28,6 +28,10 @@ use crate::shape::{StackShape, VoxShape};
 fn refused(text: impl Into<String>) -> TtsRefusal {
     TtsRefusal(text.into())
 }
+
+/// **The head width every engine's attention is written for** (the Apple GPU's `vox_attend*`, AMD's `VOX` flash rows,
+/// NVIDIA's VoxCPM2 attention): a model of other heads is refused at the load, by name.
+pub const VOX_HEAD_WIDTH: usize = 128;
 
 /// **Where a plane lies in the weights span**, its form and its matrix shape (`rows × cols`; a vector is one row).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +259,9 @@ impl WeightBytes for HostWeights<'_> {
     }
 }
 
-fn floats_of(bytes: &[u8]) -> Vec<f32> {
+/// **Little-endian `f32` words** as values (a trailing part of a word is dropped).
+#[must_use]
+pub fn floats_of(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
         .0
@@ -742,7 +748,7 @@ impl VoxResident {
     /// # Errors
     ///
     /// Metadata of another profile, a plane absent or of another shape, two LMs whose keys are not one row of a seat's
-    /// blocks, or a text embedding that is not the Q8 step of the LM's width with a row a vocabulary word.
+    /// blocks, a stack whose heads are not [`VOX_HEAD_WIDTH`] wide, or a text embedding that is not the Q8 step of the LM's width with a row a vocabulary word.
     pub fn of_resident(
         metadata: &ResidentMetadata,
         weights: &dyn WeightBytes,
@@ -772,6 +778,19 @@ impl VoxResident {
             return Err(refused(
                 "two LMs whose keys are not one row of the seat's blocks",
             ));
+        }
+        for stack in [
+            &shape.base_lm,
+            &shape.residual_lm,
+            &shape.encoder,
+            &shape.dit,
+        ] {
+            if stack.head_dim != VOX_HEAD_WIDTH {
+                return Err(refused(format!(
+                    "`{}` has heads {} wide: every engine's attention is written for {VOX_HEAD_WIDTH}",
+                    stack.stem, stack.head_dim
+                )));
+            }
         }
         let look = Lookup { planes, weights };
         let mut derived = Derived::default();
@@ -865,8 +884,10 @@ impl VoxResident {
     pub const fn record_previous_patch(&self) -> usize {
         self.shape.base_lm.width + self.shape.residual_lm.width
     }
+}
 
-    /// **What the resident model is** (`get_speech_patches`): its rates, its patch, its bounds, its defaults, its markers
+impl VoxShape {
+    /// **What the model is** (`get_speech_patches`): its rates, its patch, its bounds, its defaults, its markers
     /// and `stream_state_bytes`, the bytes of a seat's record as the engine holds it; the model's window as
     /// `max_positions`, one prompt call at most `most_prompt` positions (the engine's own bound, ABI 88's
     /// `max_prompt_positions`) and a request at most [`MOST_PATCHES`] patches.
@@ -879,7 +900,7 @@ impl VoxResident {
         most_prompt: usize,
         stream_state_bytes: u64,
     ) -> Result<SpeechPatchesInfoRepr, TtsRefusal> {
-        let shape = &self.shape;
+        let shape = self;
         let narrow =
             |value: usize| u32::try_from(value).map_err(|_| refused("a figure past 32 bits"));
         let positions = shape.max_length;
@@ -913,9 +934,7 @@ impl VoxResident {
             .map_err(|_| refused("the model's speech facts are out of bounds"))?;
         Ok(info)
     }
-}
 
-impl VoxShape {
     /// **The shape a load's VoxCPM2 block states** (the inverse of [`VoxShape::metadata_block`]).
     ///
     /// # Errors

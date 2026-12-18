@@ -123,6 +123,7 @@ fn the_release_reads_as_a_backend_serves_it() {
         shape.max_length * shape.base_lm.head_dim
     );
     let info = model
+        .shape
         .speech_info(2_048, (model.record_floats * 4) as u64)
         .expect("the facts");
     assert_eq!(info.patch_samples, 7_680);

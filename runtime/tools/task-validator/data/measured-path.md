@@ -460,6 +460,14 @@ reach is argued and not the crate.
     tokenizes, samples or executes.
     conduit tenta-backend-apple-gpu -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
     on the same road as that line and calls none of it.
+    conduit tenta-backend-apple-gpu -> tenta-voxcpm2 = VoxCPM2's shared served load (`tenta_voxcpm2::served`,
+    ADR-0071): the shape, the planes by name, the host's folds and the wire's request every backend's group 51
+    reads, one definition instead of a copy a backend. `tenta-serving` reaches it for the model's front end; the
+    backend calls only the load.
+    conduit tenta-backend-apple-gpu -> tenta-audio = reached only through `tenta-voxcpm2`, whose reference reader it
+    is; the backend calls none of it.
+    conduit tenta-backend-apple-gpu -> tenta-tokenizer = reached only through `tenta-voxcpm2`, whose text front end
+    it is; the backend calls none of it.
     conduit tenta-placement -> tenta-placement-host = the same two asks, which the device-side
     half re-exports and decides against; the binary's edge to `tenta-placement` is a development
     one, for its tests' reports (the allow line above), and a development edge ships nothing. The

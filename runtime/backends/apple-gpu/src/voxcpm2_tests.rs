@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::open;
 use crate::placement::{CacheKind, SeatPlan};
-use crate::voxcpm2::{VoxEngine, VoxRequest, VoxRow};
+use crate::voxcpm2::{VoxEngine, VoxRow};
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::vox_resident_metadata;
 use tenta_model_formats::GgufMetadata;
@@ -22,6 +22,7 @@ use tenta_tts::voxcpm2::layout::{SpeechPrompt, Voice};
 use tenta_voxcpm2::oracle::{FlowRequest, Oracle};
 use tenta_voxcpm2::reference::{ReferenceCase, error, frame_major};
 use tenta_voxcpm2::resident::ResidentArena;
+use tenta_voxcpm2::served::VoxRequest;
 use tenta_voxcpm2::shape::VoxShape;
 use tenta_voxcpm2::weights::GgufTensors;
 
@@ -36,7 +37,8 @@ fn station() -> ReferenceCase {
     .expect("upstream's dump of the station sentence")
 }
 
-/// **One seat's prompt**, the call of its row alone (`prefill_rows` of one row), its row's refusal the answer.
+/// **One seat's prompt**, the call of its row alone (`prefill_rows` of one row), its row's refusal the answer: `request`'s
+/// flow and bounds over `prompt`.
 trait PrefillOne {
     fn prefill_one(
         &mut self,
@@ -57,7 +59,11 @@ impl PrefillOne for VoxEngine {
         prompt: &SpeechPrompt,
         request: &VoxRequest,
     ) -> crate::refusal::AppleResult<()> {
-        self.prefill_rows(device, arena, &[(slot, prompt, request)])?
+        let request = VoxRequest {
+            prompt: prompt.clone(),
+            ..request.clone()
+        };
+        self.prefill_rows(device, arena, &[(slot, &request)])?
             .remove(0)
     }
 }
@@ -138,6 +144,11 @@ fn request(shape: &VoxShape, ids: usize) -> (FlowRequest, VoxRequest) {
         max_patches: flow::max_patches(ids, shape.max_length as u32),
     };
     let request = VoxRequest {
+        // each prefill names its own prompt (`PrefillOne::prefill_one`)
+        prompt: SpeechPrompt {
+            positions: Vec::new(),
+            latents: Vec::new(),
+        },
         walk: flow::schedule(flow_request.steps),
         cfg: flow_request.cfg,
         min_patches: flow_request.min_patches,
@@ -434,11 +445,14 @@ fn voxcpm2_a_packed_prompt_is_each_seats_own() {
     let seats: Vec<usize> = (0..prompts.len())
         .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
         .collect();
-    let rows: Vec<(usize, &SpeechPrompt, &VoxRequest)> = seats
+    let requests: Vec<VoxRequest> = prompts
         .iter()
-        .zip(&prompts)
-        .map(|(seat, prompt)| (*seat, prompt, &request))
+        .map(|prompt| VoxRequest {
+            prompt: prompt.clone(),
+            ..request.clone()
+        })
         .collect();
+    let rows: Vec<(usize, &VoxRequest)> = seats.iter().copied().zip(&requests).collect();
     let answers = engine
         .prefill_rows(device, &arena, &rows)
         .expect("the packed call");
@@ -455,10 +469,7 @@ fn voxcpm2_a_packed_prompt_is_each_seats_own() {
         .prefill_rows(
             device,
             &arena,
-            &[
-                (seats[0], &prompts[1], &request),
-                (fresh, &prompts[1], &request),
-            ],
+            &[(seats[0], &requests[1]), (fresh, &requests[1])],
         )
         .expect("the call");
     assert!(answers[0].is_err() && answers[1].is_ok(), "{answers:?}");

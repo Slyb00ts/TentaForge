@@ -27,12 +27,18 @@ use crate::kernels::KernelSet;
 use crate::shape::{BlockFormat, GemmShape, GemvShape};
 use tenta_tts::voxcpm2::MOST_PROMPT;
 use tenta_tts::voxcpm2::flow::{self, EulerStep};
-use tenta_tts::voxcpm2::layout::{Position, SpecialTokens, SpeechPrompt};
-use tenta_tts::voxcpm2::stream_state::{self, ContextOf, DILATIONS, KERNEL, VaeShape};
+use tenta_tts::voxcpm2::layout::{Position, SpeechPrompt};
+use tenta_tts::voxcpm2::stream_state::{DILATIONS, KERNEL};
 use tenta_tts::voxcpm2::tables;
 
 use crate::refusal::{AppleRefusal, AppleResult};
+use tenta_execution_artifact::VoxPlaneForm;
 use tenta_pool_runtime::speech_seats;
+use tenta_voxcpm2::served::{
+    Conv, Floats, FloatsIn, HostWeights, PlaneAt, SmallLinear, StackPlanes, VoxPlanes, VoxProduct,
+    VoxRequest, VoxResident, floats_of,
+};
+use tenta_voxcpm2::shape::{StackShape, VoxShape};
 
 mod words;
 
@@ -57,8 +63,6 @@ const DECODE_TILE_VALUES: usize = 294_912;
 /// its staged rows hold (`DEPTHWISE_MOST_DILATION`).
 const DEPTHWISE_FRAMES: usize = 32;
 const DEPTHWISE_MOST_DILATION: usize = 9;
-/// The head width every attention kernel of the engine is written for (`vox_attend*`, `vox_rope_kv*`: 32 lanes of four).
-const ATTENTION_HEAD_WIDTH: usize = 128;
 /// The bytes a round's and a prompt's records take past the time rows (seat rows, block lists, step records).
 const RECORDS_BESIDE_TIME_ROWS: usize = 4 << 20;
 
@@ -71,239 +75,6 @@ pub(crate) fn invalid(reason: impl Into<String>) -> MetalError {
 
 fn narrow(value: usize) -> Result<u32, MetalError> {
     u32::try_from(value).map_err(|_| invalid(format!("{value} is past a kernel word")))
-}
-
-/// **One MiniCPM-4 stack's shape.**
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VoxStack {
-    /// The tensors' stem in the release (`tslm`, `ralm`, `locenc`, `locdit`).
-    pub stem: String,
-    pub layers: usize,
-    pub width: usize,
-    pub heads: usize,
-    pub kv_heads: usize,
-    pub head_dim: usize,
-    pub ffn: usize,
-    pub eps: f32,
-    pub rope: bool,
-}
-
-impl VoxStack {
-    const fn q_width(&self) -> usize {
-        self.heads * self.head_dim
-    }
-    const fn kv_width(&self) -> usize {
-        self.kv_heads * self.head_dim
-    }
-    const fn qkv_width(&self) -> usize {
-        self.q_width() + 2 * self.kv_width()
-    }
-}
-
-/// **The model's shape**, as the release declares it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VoxDims {
-    pub vocab: usize,
-    pub base: VoxStack,
-    pub residual: VoxStack,
-    pub encoder: VoxStack,
-    pub dit: VoxStack,
-    pub latent: usize,
-    pub frames: usize,
-    pub fsq: usize,
-    pub fsq_scale: f32,
-    pub rope_theta: f32,
-    pub vae: VaeShape,
-    /// The VAE encoder's first width and its blocks' strides (a reference's patch is `frames · Π rates` samples).
-    pub encoder_dim: usize,
-    pub encoder_rates: Vec<usize>,
-    /// The sample-rate condition's bucket and the buckets of its tables.
-    pub sr_bucket: usize,
-    pub sr_buckets: usize,
-    pub max_positions: usize,
-    /// The rates of the samples a patch writes and of a reference's input, in Hz.
-    pub out_rate: u32,
-    pub reference_rate: u32,
-    /// The prompt's markers and the token that closes the audio (never written by the prompt layout).
-    pub special: SpecialTokens,
-    pub audio_end: u32,
-    /// The release's guidance (`voxcpm2.inference_cfg`).
-    pub cfg: f32,
-}
-
-impl VoxDims {
-    pub(crate) const fn patch_values(&self) -> usize {
-        self.latent * self.frames
-    }
-    pub(crate) fn patch_samples(&self) -> usize {
-        self.frames * self.vae.samples_per_frame()
-    }
-}
-
-/// How a plane of the arena is held.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlaneForm {
-    /// ADR-0016's resident Q8 step, rows interleaved by `1 << shift`.
-    Q8Step {
-        shift: u32,
-    },
-    /// The release's own `Q8_0` blocks (a plane of no whole 256-wide step).
-    Q8_0,
-    F16,
-    F32,
-}
-
-/// **Where a plane lies in the arena**, its form and its matrix shape (`rows × cols`; a vector is one row).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PlaneAt {
-    pub offset: usize,
-    pub bytes: usize,
-    pub form: PlaneForm,
-    pub rows: usize,
-    pub cols: usize,
-}
-
-/// A product the shared kernels run.
-#[derive(Clone, Copy, Debug)]
-struct Product {
-    offset: usize,
-    bytes: usize,
-    format: BlockFormat,
-    shift: u32,
-    rows: usize,
-    cols: usize,
-}
-
-/// A run of `f32` values in a buffer, by byte offset.
-#[derive(Clone, Copy, Debug)]
-struct Floats {
-    slot: usize,
-    offset: usize,
-    count: usize,
-}
-
-struct LayerPlanes {
-    attn_norm: Floats,
-    qkv: Product,
-    o: Product,
-    ffn_norm: Floats,
-    gate_up: Product,
-    down: Product,
-}
-
-struct StackPlanes {
-    dims: VoxStack,
-    layers: Vec<LayerPlanes>,
-    output_norm: Floats,
-}
-
-/// A linear layer: its product and its bias.
-#[derive(Clone, Copy)]
-struct Linear {
-    product: Product,
-    bias: Floats,
-}
-
-/// A 64-wide in-projection, dequantised.
-#[derive(Clone, Copy)]
-struct SmallLinear {
-    weight: Floats,
-    bias: Floats,
-    rows: usize,
-    cols: usize,
-}
-
-struct UnitPlanes {
-    alpha_in: Floats,
-    dw: Floats,
-    dw_bias: Floats,
-    alpha_mid: Floats,
-    mix: Floats,
-    mix_bias: Floats,
-    dilation: usize,
-    context: usize,
-}
-
-struct BlockPlanes {
-    inputs: usize,
-    outputs: usize,
-    stride: usize,
-    scale: Floats,
-    shift: Floats,
-    alpha: Floats,
-    up: Floats,
-    up_bias: Floats,
-    up_context: usize,
-    units: Vec<UnitPlanes>,
-}
-
-struct VaePlanes {
-    first: Floats,
-    first_bias: Floats,
-    first_context: usize,
-    widen: Floats,
-    widen_bias: Floats,
-    blocks: Vec<BlockPlanes>,
-    last_alpha: Floats,
-    last: Floats,
-    last_bias: f32,
-    last_context: usize,
-    last_channels: usize,
-}
-
-/// A strided causal convolution of the VAE encoder, run as gathered rows (`vox_im2col`) through the f32 product: its
-/// weight `outputs × row`, a row's taps input-major and zero past `inputs · kernel`.
-#[derive(Clone, Copy)]
-struct Conv {
-    weight: Floats,
-    bias: Floats,
-    inputs: usize,
-    outputs: usize,
-    kernel: usize,
-    stride: usize,
-    pad: usize,
-    row: usize,
-}
-
-struct DownPlanes {
-    channels: usize,
-    units: Vec<UnitPlanes>,
-    alpha: Floats,
-    down: Conv,
-}
-
-/// **The VAE encoder**, which makes a reference recording's latents.
-struct ReferencePlanes {
-    first: Conv,
-    blocks: Vec<DownPlanes>,
-    mu: Conv,
-}
-
-struct Planes {
-    embed: Product,
-    base: StackPlanes,
-    residual: StackPlanes,
-    encoder: StackPlanes,
-    dit: StackPlanes,
-    rope: Floats,
-    enc_in: SmallLinear,
-    cls: Floats,
-    enc_to_lm: Linear,
-    lm_to_dit: Linear,
-    res_to_dit: Linear,
-    fusion: Linear,
-    fsq_in: Linear,
-    fsq_out: Linear,
-    stop_proj: Linear,
-    stop_head: Product,
-    dit_in: SmallLinear,
-    dit_cond: SmallLinear,
-    dit_out: Linear,
-    time: [Linear; 2],
-    /// `delta_time_mlp(sin(0))`, which every time row adds.
-    time_delta: Floats,
-    vae: VaePlanes,
-    reference: ReferencePlanes,
 }
 
 struct Pipes {
@@ -400,7 +171,21 @@ const fn write(slot: usize) -> Bind {
     Bind::Write(slot, 0, 0)
 }
 const fn floats_read(f: Floats) -> Bind {
-    Bind::Read(f.slot, f.offset, f.count * 4)
+    Bind::Read(floats_slot(f), f.offset, f.count * 4)
+}
+/// The buffer a run of values lies in: the sealed arena the planes' offsets are absolute in, or the derived values.
+const fn floats_slot(f: Floats) -> usize {
+    match f.of {
+        FloatsIn::Weights => ARENA,
+        FloatsIn::Derived => DERIVED,
+    }
+}
+/// The shared products' block format of a product plane (the shared load admits only the Q8 step and half planes).
+const fn format_of(p: &VoxProduct) -> BlockFormat {
+    match p.form {
+        VoxPlaneForm::F16 => BlockFormat::F16,
+        _ => BlockFormat::Q8Step,
+    }
 }
 const fn records(offset: usize) -> Bind {
     Bind::Read(RECORDS, offset, 0)
@@ -572,15 +357,6 @@ impl VoxSeatState {
     }
 }
 
-/// **What a request asks of the flow**: its walk, its guidance and its bounds.
-#[derive(Clone, Debug)]
-pub(crate) struct VoxRequest {
-    pub walk: Vec<EulerStep>,
-    pub cfg: f32,
-    pub min_patches: u32,
-    pub max_patches: u32,
-}
-
 /// **One row of a round**: a seat and its patch's starting noise, frame-major.
 pub(crate) struct VoxRow<'a> {
     pub seat: usize,
@@ -598,10 +374,12 @@ pub(crate) struct VoxPatch {
 
 /// **VoxCPM2's engine.**
 pub(crate) struct VoxEngine {
-    dims: VoxDims,
+    dims: VoxShape,
     kernels: KernelSet,
     pipes: Pipes,
-    planes: Planes,
+    planes: VoxPlanes,
+    /// `delta_time_mlp(sin(0))`'s row in the derived values, which every time row adds ([`Self::compute_time_delta`]).
+    time_delta: Floats,
     set: Vec<MetalBuffer>,
     /// **The seats' keys and values as blocks of `P`** (ADR-0071 §4): one block table over both LMs' layers, its cache
     /// buffers the set's from [`CACHES`], grown and cut through the shared backing (`crate::pool_view`).
@@ -609,394 +387,6 @@ pub(crate) struct VoxEngine {
     seats: Vec<Option<VoxSeatState>>,
     /// Floats of one seat's stream state record.
     state_stride: usize,
-}
-
-fn product_of(at: &PlaneAt, name: &str) -> Result<Product, MetalError> {
-    let (format, shift) = match at.form {
-        PlaneForm::Q8Step { shift } => (BlockFormat::Q8Step, shift),
-        PlaneForm::F16 => (BlockFormat::F16, 0),
-        _ => return Err(invalid(format!("`{name}` is no resident product plane"))),
-    };
-    if !at.cols.is_multiple_of(256) {
-        return Err(invalid(format!("`{name}` is not whole 256-wide steps")));
-    }
-    Ok(Product {
-        offset: at.offset,
-        bytes: at.bytes,
-        format,
-        shift,
-        rows: at.rows,
-        cols: at.cols,
-    })
-}
-
-/// The planes by name, and the arena's bytes, for the host-side folds.
-struct Lookup<'a> {
-    planes: &'a BTreeMap<String, PlaneAt>,
-    arena: &'a [u8],
-}
-
-fn floats_of(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| f32::from_le_bytes(*word))
-        .collect()
-}
-
-impl Lookup<'_> {
-    fn at(&self, name: &str) -> Result<PlaneAt, MetalError> {
-        self.planes
-            .get(name)
-            .copied()
-            .ok_or_else(|| invalid(format!("the arena holds no `{name}`")))
-    }
-    fn product(&self, name: &str) -> Result<Product, MetalError> {
-        product_of(&self.at(name)?, name)
-    }
-    fn bytes(&self, at: &PlaneAt, name: &str) -> Result<&[u8], MetalError> {
-        self.arena
-            .get(at.offset..at.offset + at.bytes)
-            .ok_or_else(|| invalid(format!("`{name}` lies past the arena")))
-    }
-    fn floats(&self, name: &str, count: usize) -> Result<Floats, MetalError> {
-        let at = self.at(name)?;
-        if at.form != PlaneForm::F32 || at.bytes != count * 4 {
-            return Err(invalid(format!(
-                "`{name}` is {:?} of {} bytes, not {count} f32 values",
-                at.form, at.bytes
-            )));
-        }
-        Ok(Floats {
-            slot: ARENA,
-            offset: at.offset,
-            count,
-        })
-    }
-    fn host_floats(&self, name: &str, count: usize) -> Result<Vec<f32>, MetalError> {
-        self.floats(name, count)?;
-        let at = self.at(name)?;
-        Ok(floats_of(self.bytes(&at, name)?))
-    }
-    /// A `Q8_0` or `f32` plane as `f32` rows.
-    fn dequantised(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, MetalError> {
-        let at = self.at(name)?;
-        let bytes = self.bytes(&at, name)?;
-        match at.form {
-            PlaneForm::F32 if at.bytes == rows * cols * 4 => Ok(floats_of(bytes)),
-            PlaneForm::Q8_0 if at.bytes == rows * cols / 32 * 34 => {
-                let mut values = Vec::with_capacity(rows * cols);
-                for block in bytes.as_chunks::<34>().0 {
-                    let [low, high, codes @ ..] = block;
-                    let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([*low, *high]));
-                    values.extend(codes.iter().map(|code| scale * f32::from(*code as i8)));
-                }
-                Ok(values)
-            }
-            _ => Err(invalid(format!(
-                "`{name}` is {:?} of {} bytes, not {rows} x {cols}",
-                at.form, at.bytes
-            ))),
-        }
-    }
-    /// A weight-normed convolution (`{stem}.weight_g`, `.weight_v`, PyTorch's `first × rest`), folded.
-    fn folded(&self, stem: &str, first: usize, rest: usize) -> Result<Vec<f32>, MetalError> {
-        let gain = self.host_floats(&format!("{stem}.weight_g"), first)?;
-        let mut direction = self.host_floats(&format!("{stem}.weight_v"), first * rest)?;
-        tables::fold_weight_norm(&gain, &mut direction, rest);
-        Ok(direction)
-    }
-}
-
-/// The engine's own `f32` planes, appended as they are made.
-#[derive(Default)]
-struct Derived {
-    values: Vec<f32>,
-}
-
-impl Derived {
-    fn push(&mut self, values: &[f32]) -> Floats {
-        // every plane starts on a 16-byte boundary
-        let at = self.values.len().next_multiple_of(4);
-        self.values.resize(at, 0.0);
-        self.values.extend_from_slice(values);
-        Floats {
-            slot: DERIVED,
-            offset: at * 4,
-            count: values.len(),
-        }
-    }
-}
-
-fn stack_planes(look: &Lookup<'_>, dims: &VoxStack) -> Result<StackPlanes, MetalError> {
-    let mut layers = Vec::with_capacity(dims.layers);
-    for layer in 0..dims.layers {
-        let name = |part: &str| format!("{}.blk.{layer}.{part}.weight", dims.stem);
-        // the fused products read side-by-side planes of one encoding and width
-        let joined = |parts: &[&str], what: &str| -> Result<Product, MetalError> {
-            let parts = parts
-                .iter()
-                .map(|part| look.product(&name(part)))
-                .collect::<Result<Vec<_>, _>>()?;
-            let first = *parts.first().ok_or_else(|| invalid("no planes"))?;
-            let mut end = first.offset;
-            for part in &parts {
-                if part.offset != end
-                    || part.format != first.format
-                    || part.shift != first.shift
-                    || part.cols != first.cols
-                    || !part.rows.is_multiple_of(32)
-                {
-                    return Err(invalid(format!(
-                        "{} layer {layer}'s {what} planes are not side by side in one encoding",
-                        dims.stem
-                    )));
-                }
-                end += part.bytes;
-            }
-            Ok(Product {
-                bytes: end - first.offset,
-                rows: parts.iter().map(|p| p.rows).sum(),
-                ..first
-            })
-        };
-        let qkv = joined(&["attn_q", "attn_k", "attn_v"], "q, k, v")?;
-        let gate_up = joined(&["ffn_gate", "ffn_up"], "gate, up")?;
-        if qkv.rows != dims.qkv_width() || gate_up.rows != 2 * dims.ffn || qkv.cols != dims.width {
-            return Err(invalid(format!(
-                "{} layer {layer}'s planes disagree with its shape",
-                dims.stem
-            )));
-        }
-        layers.push(LayerPlanes {
-            attn_norm: look.floats(&name("attn_norm"), dims.width)?,
-            qkv,
-            o: look.product(&name("attn_output"))?,
-            ffn_norm: look.floats(&name("ffn_norm"), dims.width)?,
-            gate_up,
-            down: look.product(&name("ffn_down"))?,
-        });
-    }
-    Ok(StackPlanes {
-        dims: dims.clone(),
-        layers,
-        output_norm: look.floats(&format!("{}.output_norm.weight", dims.stem), dims.width)?,
-    })
-}
-
-fn linear(look: &Lookup<'_>, stem: &str, rows: usize) -> Result<Linear, MetalError> {
-    let product = look.product(&format!("{stem}.weight"))?;
-    if product.rows != rows {
-        return Err(invalid(format!(
-            "`{stem}` has {} rows, not {rows}",
-            product.rows
-        )));
-    }
-    Ok(Linear {
-        product,
-        bias: look.floats(&format!("{stem}.bias"), rows)?,
-    })
-}
-
-fn small_linear(
-    look: &Lookup<'_>,
-    derived: &mut Derived,
-    stem: &str,
-    rows: usize,
-    cols: usize,
-) -> Result<SmallLinear, MetalError> {
-    Ok(SmallLinear {
-        weight: derived.push(&look.dequantised(&format!("{stem}.weight"), rows, cols)?),
-        bias: look.floats(&format!("{stem}.bias"), rows)?,
-        rows,
-        cols,
-    })
-}
-
-/// Where each context of the decoder lies in a seat's record (floats from its base), in the decoder's order, and
-/// the floats of the record before the contexts.
-fn context_offsets(dims: &VoxDims) -> (BTreeMap<String, usize>, usize) {
-    let mut at = 2 * dims.base.width + dims.patch_values();
-    let mut offsets = BTreeMap::new();
-    for context in stream_state::decoder_contexts(&dims.vae) {
-        offsets.insert(format!("{:?}", context.of), at);
-        at += context.floats();
-    }
-    (offsets, at)
-}
-
-fn vae_planes(
-    look: &Lookup<'_>,
-    derived: &mut Derived,
-    dims: &VoxDims,
-    offsets: &BTreeMap<String, usize>,
-) -> Result<VaePlanes, MetalError> {
-    let context = |of: ContextOf| -> Result<usize, MetalError> {
-        offsets
-            .get(&format!("{of:?}"))
-            .copied()
-            .ok_or_else(|| invalid(format!("no context {of:?}")))
-    };
-    let shape = &dims.vae;
-    let latent = shape.latent_dim;
-    let width = shape.decoder_dim;
-    let bucket = dims.sr_bucket;
-    let first = derived.push(&look.folded("vae.dec.layer.0", latent, KERNEL)?);
-    let widen = derived.push(&look.folded("vae.dec.layer.1", width, latent)?);
-    let mut blocks = Vec::new();
-    let mut inputs = width;
-    for (index, stride) in shape.decoder_rates.iter().copied().enumerate() {
-        let layer = index + 2;
-        let outputs = inputs / 2;
-        let stem = format!("vae.dec.layer.{layer}.block");
-        let slice = |part: &str| -> Result<Floats, MetalError> {
-            let table = look.floats(
-                &format!("vae.dec.sr_cond.{layer}.{part}"),
-                dims.sr_buckets * inputs,
-            )?;
-            Ok(Floats {
-                offset: table.offset + bucket * inputs * 4,
-                count: inputs,
-                ..table
-            })
-        };
-        let weight = look.folded(&format!("{stem}.1"), inputs, outputs * 2 * stride)?;
-        let up = derived.push(&tables::up_phase_matrix(&weight, inputs, outputs, stride));
-        let mut units = Vec::new();
-        for (unit, dilation) in DILATIONS.iter().copied().enumerate() {
-            let u = format!("{stem}.{}", unit + 2);
-            units.push(UnitPlanes {
-                alpha_in: look.floats(&format!("{u}.0.alpha"), outputs)?,
-                dw: derived.push(&look.folded(&format!("{u}.1"), outputs, KERNEL)?),
-                dw_bias: look.floats(&format!("{u}.1.bias"), outputs)?,
-                alpha_mid: look.floats(&format!("{u}.2.alpha"), outputs)?,
-                mix: derived.push(&look.folded(&format!("{u}.3"), outputs, outputs)?),
-                mix_bias: look.floats(&format!("{u}.3.bias"), outputs)?,
-                dilation,
-                context: context(ContextOf::Residual { block: index, unit })?,
-            });
-        }
-        blocks.push(BlockPlanes {
-            inputs,
-            outputs,
-            stride,
-            scale: slice("scale_embed")?,
-            shift: slice("bias_embed")?,
-            alpha: look.floats(&format!("{stem}.0.alpha"), inputs)?,
-            up,
-            up_bias: look.floats(&format!("{stem}.1.bias"), outputs)?,
-            up_context: context(ContextOf::Upsample { block: index })?,
-            units,
-        });
-        inputs = outputs;
-    }
-    let last_layer = shape.decoder_rates.len() + 2;
-    let last_bias = look.host_floats(&format!("vae.dec.layer.{}.bias", last_layer + 1), 1)?;
-    Ok(VaePlanes {
-        first,
-        first_bias: look.floats("vae.dec.layer.0.bias", latent)?,
-        first_context: context(ContextOf::First)?,
-        widen,
-        widen_bias: look.floats("vae.dec.layer.1.bias", width)?,
-        blocks,
-        last_alpha: look.floats(&format!("vae.dec.layer.{last_layer}.alpha"), inputs)?,
-        last: derived.push(&look.folded(
-            &format!("vae.dec.layer.{}", last_layer + 1),
-            1,
-            inputs * KERNEL,
-        )?),
-        last_bias: last_bias.first().copied().unwrap_or(0.0),
-        last_context: context(ContextOf::Last)?,
-        last_channels: inputs,
-    })
-}
-
-/// A dense causal convolution `{stem}` (weight-normed, PyTorch's `outputs × inputs × kernel`), its rows padded with
-/// zeros to the f32 product's whole 32-wide steps.
-#[allow(clippy::too_many_arguments)]
-fn conv(
-    look: &Lookup<'_>,
-    derived: &mut Derived,
-    stem: &str,
-    (outputs, inputs, kernel): (usize, usize, usize),
-    stride: usize,
-    pad: usize,
-) -> Result<Conv, MetalError> {
-    let taps = inputs * kernel;
-    let row = taps.next_multiple_of(32);
-    let folded = look.folded(stem, outputs, taps)?;
-    let mut padded = vec![0.0; outputs * row];
-    for (to, from) in padded.chunks_exact_mut(row).zip(folded.chunks_exact(taps)) {
-        to[..taps].copy_from_slice(from);
-    }
-    Ok(Conv {
-        weight: derived.push(&padded),
-        bias: look.floats(&format!("{stem}.bias"), outputs)?,
-        inputs,
-        outputs,
-        kernel,
-        stride,
-        pad,
-        row,
-    })
-}
-
-fn reference_planes(
-    look: &Lookup<'_>,
-    derived: &mut Derived,
-    dims: &VoxDims,
-) -> Result<ReferencePlanes, MetalError> {
-    let mut channels = dims.encoder_dim;
-    let first = conv(
-        look,
-        derived,
-        "vae.enc.conv0",
-        (channels, 1, KERNEL),
-        1,
-        KERNEL - 1,
-    )?;
-    let mut blocks = Vec::new();
-    for (index, stride) in dims.encoder_rates.iter().copied().enumerate() {
-        let stem = format!("vae.enc.blk.{index}");
-        let mut units = Vec::new();
-        for (unit, dilation) in DILATIONS.iter().copied().enumerate() {
-            let u = format!("{stem}.res.{unit}");
-            units.push(UnitPlanes {
-                alpha_in: look.floats(&format!("{u}.0.alpha"), channels)?,
-                dw: derived.push(&look.folded(&format!("{u}.1"), channels, KERNEL)?),
-                dw_bias: look.floats(&format!("{u}.1.bias"), channels)?,
-                alpha_mid: look.floats(&format!("{u}.2.alpha"), channels)?,
-                mix: derived.push(&look.folded(&format!("{u}.3"), channels, channels)?),
-                mix_bias: look.floats(&format!("{u}.3.bias"), channels)?,
-                dilation,
-                context: 0,
-            });
-        }
-        blocks.push(DownPlanes {
-            channels,
-            units,
-            alpha: look.floats(&format!("{stem}.sub.3.alpha"), channels)?,
-            down: conv(
-                look,
-                derived,
-                &format!("{stem}.sub.4"),
-                (2 * channels, channels, 2 * stride),
-                stride,
-                stride,
-            )?,
-        });
-        channels *= 2;
-    }
-    let mu = conv(
-        look,
-        derived,
-        "vae.enc.fc_mu",
-        (dims.vae.latent_dim, channels, 3),
-        1,
-        2,
-    )?;
-    Ok(ReferencePlanes { first, blocks, mu })
 }
 
 impl VoxEngine {
@@ -1009,7 +399,7 @@ impl VoxEngine {
     /// A plane absent or of another shape, two LMs of other key widths, a kernel that does not compile, memory refused.
     pub(crate) fn new(
         device: &MetalDevice,
-        dims: VoxDims,
+        dims: VoxShape,
         arena: &MetalBuffer,
         planes: &BTreeMap<String, PlaneAt>,
         plan: crate::placement::SeatPlan,
@@ -1017,90 +407,26 @@ impl VoxEngine {
         if plan.seats == 0 {
             return Err(invalid("an engine of no seats").into());
         }
-        if dims.base.kv_width() != dims.residual.kv_width()
-            || dims.base.head_dim != dims.residual.head_dim
-        {
-            return Err(invalid("two LMs whose keys are not one row of the seat's blocks").into());
-        }
-        for stack in [&dims.base, &dims.residual, &dims.encoder, &dims.dit] {
-            if stack.head_dim != ATTENTION_HEAD_WIDTH {
-                return Err(invalid(format!(
-                    "`{}` has heads {} wide: the engine's attention is written for {ATTENTION_HEAD_WIDTH}",
-                    stack.stem, stack.head_dim
-                ))
-                .into());
-            }
-        }
-        let look = Lookup {
+        // the shared load reads every plane, folds the VAE and refuses a model the engines do not compute
+        let resident = VoxResident::of_planes(dims, planes, &HostWeights(arena.as_bytes()))
+            .map_err(|refusal| invalid(refusal.0))?;
+        let VoxResident {
+            shape: dims,
             planes,
-            arena: arena.as_bytes(),
-        };
-        let mut derived = Derived::default();
-        let factors = look.host_floats("tslm.rope_short_factors", dims.base.head_dim / 2)?;
-        let rope = derived.push(&tables::rope_table(
-            dims.max_positions,
-            dims.rope_theta,
-            &factors,
-        ));
-        let lm = dims.base.width;
+            derived,
+            time_delta,
+            record_floats: record,
+            ..
+        } = resident;
+        let lm = dims.base_lm.width;
         let local = dims.dit.width;
-        let enc = dims.encoder.width;
-        let (offsets, record) = context_offsets(&dims);
-        let vae = vae_planes(&look, &mut derived, &dims, &offsets)?;
-        let time_delta = derived.push(&vec![0.0; local]);
-        let reference = reference_planes(&look, &mut derived, &dims)?;
-        let reference_widest = reference
+        let reference_widest = planes
+            .reference
             .blocks
             .iter()
             .map(|b| b.channels)
             .max()
             .unwrap_or(1);
-        let planes = Planes {
-            embed: {
-                // `vox_q8_rows` reads the Q8 step's rows of the LM's width, one a vocabulary word
-                let embed = look.product("tslm.token_embd.weight")?;
-                if embed.format != BlockFormat::Q8Step
-                    || embed.cols != lm
-                    || embed.rows < dims.vocab
-                {
-                    return Err(invalid(format!(
-                        "the text embedding is {:?} {} x {}: the engine reads the Q8 step, {} x {lm}",
-                        embed.format, embed.rows, embed.cols, dims.vocab
-                    ))
-                    .into());
-                }
-                embed
-            },
-            base: stack_planes(&look, &dims.base)?,
-            residual: stack_planes(&look, &dims.residual)?,
-            encoder: stack_planes(&look, &dims.encoder)?,
-            dit: stack_planes(&look, &dims.dit)?,
-            rope,
-            enc_in: small_linear(&look, &mut derived, "locenc.in_proj", enc, dims.latent)?,
-            cls: look.floats("locenc.cls_token", enc)?,
-            enc_to_lm: linear(&look, "proj.enc_to_lm", lm)?,
-            lm_to_dit: linear(&look, "proj.lm_to_dit", local)?,
-            res_to_dit: linear(&look, "proj.res_to_dit", local)?,
-            fusion: linear(&look, "proj.fusion", lm)?,
-            fsq_in: linear(&look, "fsq.in_proj", dims.fsq)?,
-            fsq_out: linear(&look, "fsq.out_proj", lm)?,
-            stop_proj: linear(&look, "stop.proj", lm)?,
-            stop_head: look.product("stop.head.weight")?,
-            dit_in: small_linear(&look, &mut derived, "locdit.in_proj", local, dims.latent)?,
-            dit_cond: small_linear(&look, &mut derived, "locdit.cond_proj", local, dims.latent)?,
-            dit_out: linear(&look, "locdit.out_proj", dims.latent)?,
-            time: [
-                linear(&look, "locdit.time_mlp.0", local)?,
-                linear(&look, "locdit.time_mlp.1", local)?,
-            ],
-            time_delta,
-            vae,
-            reference,
-        };
-        let dt = [
-            linear(&look, "locdit.dt_mlp.0", local)?,
-            linear(&look, "locdit.dt_mlp.1", local)?,
-        ];
         let state_stride = record.next_multiple_of(lm.max(local));
         let library = device.compile(VOXCPM2_SOURCE)?;
         let pipe = |name: &str| device.pipeline(&library, name);
@@ -1130,16 +456,20 @@ impl VoxEngine {
         };
         let kernels = KernelSet::compile(device)?;
         let seats = plan.seats.min(MOST_SEATS);
-        let rows = (seats * 2 * (3 + 2 * dims.frames)).max(MOST_PROMPT);
-        let stacks = [&dims.base, &dims.residual, &dims.encoder, &dims.dit];
+        let rows = (seats * 2 * (3 + 2 * dims.patch_frames)).max(MOST_PROMPT);
+        let stacks = [&dims.base_lm, &dims.residual_lm, &dims.encoder, &dims.dit];
         let widest = stacks.iter().map(|s| s.width).max().unwrap_or(lm);
-        let qkv = stacks.iter().map(|s| s.qkv_width()).max().unwrap_or(0);
+        let qkv = stacks
+            .iter()
+            .map(|s| s.q_width() + 2 * s.kv_width())
+            .max()
+            .unwrap_or(0);
         let ffn = stacks.iter().map(|s| s.ffn).max().unwrap_or(0);
         let q_width = stacks.iter().map(|s| s.q_width()).max().unwrap_or(0);
         let seg_kv = rows * dims.dit.kv_width().max(dims.encoder.kv_width()) * 2;
         // the VAE's widest stage: frames of a patch times the rates so far, by its channels
-        let mut vae_floats = seats * dims.frames * dims.vae.decoder_dim;
-        let mut frames = dims.frames;
+        let mut vae_floats = seats * dims.patch_frames * dims.vae.decoder_dim;
+        let mut frames = dims.patch_frames;
         let mut channels = dims.vae.decoder_dim;
         for rate in &dims.vae.decoder_rates {
             vae_floats = vae_floats.max(seats * frames * 2 * channels);
@@ -1149,7 +479,7 @@ impl VoxEngine {
         }
         let sizes: [usize; SLOTS] = [
             0,
-            derived.values.len() * 4,
+            derived.len() * 4,
             state_stride * 4,
             seg_kv * 2,
             // a round's time rows (every seat's every flow step, `local` floats each) and the rest beside them
@@ -1165,8 +495,8 @@ impl VoxEngine {
             rows * widest * 4,
             rows * widest * 2,
             seats * 2 * local * 4,
-            seats * dims.frames * local * 4,
-            seats * dims.frames * local * 4,
+            seats * dims.patch_frames * local * 4,
+            seats * dims.patch_frames * local * 4,
             seats * dims.patch_values() * 4,
             seats * 2 * dims.patch_values() * 4,
             vae_floats * 4,
@@ -1194,12 +524,7 @@ impl VoxEngine {
             let target = buffer.as_bytes_mut();
             target.fill(0);
             if slot == DERIVED {
-                for (word, value) in target
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(&derived.values)
-                {
+                for (word, value) in target.as_chunks_mut::<4>().0.iter_mut().zip(&derived) {
                     *word = value.to_le_bytes();
                 }
             }
@@ -1207,13 +532,13 @@ impl VoxEngine {
         }
         // the seats' blocks: one table over both LMs' layers, its buffers cut small and grown with use under the budget
         let cache_buffers =
-            speech_seats::speech_cache_buffers(dims.base.layers, dims.residual.layers);
+            speech_seats::speech_cache_buffers(dims.base_lm.layers, dims.residual_lm.layers);
         let mut pool = crate::seats::SeatPool::new(
             device,
-            narrow(dims.base.kv_width())?,
-            narrow(dims.base.head_dim)?,
+            narrow(dims.base_lm.kv_width())?,
+            narrow(dims.base_lm.head_dim)?,
             crate::placement::SeatPlan {
-                window: dims.max_positions,
+                window: dims.max_length,
                 ..plan
             },
         )?;
@@ -1252,12 +577,13 @@ impl VoxEngine {
             kernels,
             pipes,
             planes,
+            time_delta,
             set,
             pool,
             seats: vec![None; plan.seats],
             state_stride,
         };
-        engine.compute_time_delta(device, arena, &dt)?;
+        engine.compute_time_delta(device, arena)?;
         Ok(engine)
     }
 
@@ -1266,13 +592,13 @@ impl VoxEngine {
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
-        dt: &[Linear; 2],
     ) -> Result<(), MetalError> {
+        let dt = self.planes.dt;
         let local = self.dims.dit.width;
         let mut uploads = Uploads::default();
         let row = uploads.f32s(&tables::time_sinusoid(0.0, local));
         self.upload(&uploads)?;
-        let delta = self.planes.time_delta;
+        let delta = self.time_delta;
         let Self {
             set,
             kernels,
@@ -1486,7 +812,7 @@ impl VoxEngine {
         let mut planes = BTreeMap::new();
         for layer in &self.planes.dit.layers {
             for p in [layer.qkv, layer.o, layer.gate_up, layer.down] {
-                if p.format != BlockFormat::Q8Step {
+                if p.form != VoxPlaneForm::Q8Step {
                     return Err(invalid("a DiT plane that is not the Q8 step"));
                 }
                 let at = values.len().next_multiple_of(4);
@@ -1497,9 +823,9 @@ impl VoxEngine {
                     .ok_or_else(|| invalid("a DiT plane past the arena"))?;
                 for row in 0..p.rows {
                     for step in 0..steps {
-                        let group = row >> p.shift;
-                        let within = row & ((1 << p.shift) - 1);
-                        let block = ((group * steps + step) << p.shift) + within;
+                        let group = row >> p.group_shift;
+                        let within = row & ((1 << p.group_shift) - 1);
+                        let block = ((group * steps + step) << p.group_shift) + within;
                         let block = &plane[block * STEP_BYTES..(block + 1) * STEP_BYTES];
                         for sub in 0..8 {
                             let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([
@@ -1517,7 +843,7 @@ impl VoxEngine {
                 planes.insert(
                     p.offset,
                     Floats {
-                        slot: DERIVED,
+                        of: FloatsIn::Derived,
                         offset: at * 4,
                         count: p.rows * p.cols,
                     },
@@ -1540,7 +866,7 @@ impl VoxEngine {
         self.pipes.f32_dit = Some(F32Dit {
             planes,
             zero: Floats {
-                slot: DERIVED,
+                of: FloatsIn::Derived,
                 offset: zero_at * 4,
                 count: 1,
             },
@@ -1551,7 +877,7 @@ impl VoxEngine {
     /// A seat's base LM row and residual LM row, as the next patch reads them.
     #[cfg(test)]
     pub(crate) fn hidden_rows(&self, slot: usize) -> Result<(Vec<f32>, Vec<f32>), MetalError> {
-        let lm = self.dims.base.width;
+        let lm = self.dims.base_lm.width;
         let base = slot * self.state_stride;
         Ok((
             self.floats_from(STATE, base, lm)?,
@@ -1590,8 +916,8 @@ impl VoxEngine {
         arena: &MetalBuffer,
         samples: &[f32],
     ) -> Result<Vec<f32>, MetalError> {
-        let hop: usize = self.dims.encoder_rates.iter().product();
-        let unit = self.dims.frames * hop;
+        let hop: usize = self.dims.vae_encoder_rates.iter().product();
+        let unit = self.dims.patch_frames * hop;
         if samples.is_empty() || !samples.len().is_multiple_of(unit) {
             return Err(invalid(format!(
                 "a reference of {} samples is not whole patches of {unit}",
@@ -1773,7 +1099,7 @@ impl VoxEngine {
         StackPass {
             rows,
             records,
-            cache: CACHES + 2 * self.dims.base.layers,
+            cache: CACHES + 2 * self.dims.base_lm.layers,
             paged: true,
             layer_stride: 0,
             values_offset: 0,
@@ -1787,7 +1113,7 @@ impl VoxEngine {
         uploads: &mut Uploads,
         patches: usize,
     ) -> Result<(usize, usize, usize), MetalError> {
-        let frames = self.dims.frames;
+        let frames = self.dims.patch_frames;
         let length = frames + 1;
         let kv = self.dims.encoder.kv_width();
         let mut tokens = Vec::new();
@@ -1839,7 +1165,7 @@ impl VoxEngine {
         }
         if count == 0
             || count > MOST_PROMPT
-            || count + request.max_patches as usize > self.dims.max_positions
+            || count + request.max_patches as usize > self.dims.max_length
         {
             return Err(invalid(format!(
                 "a prompt of {count} positions does not fit the seat"
@@ -1852,7 +1178,7 @@ impl VoxEngine {
         let values = self.dims.patch_values();
         let patches = prompt.latents.len() / values;
         if patches * values != prompt.latents.len()
-            || patches * (self.dims.frames + 1) > MOST_PROMPT
+            || patches * (self.dims.patch_frames + 1) > MOST_PROMPT
         {
             return Err(invalid("the prompt's latents are no whole patches").into());
         }
@@ -1917,12 +1243,13 @@ impl VoxEngine {
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
-        rows: &[(usize, &SpeechPrompt, &VoxRequest)],
+        rows: &[(usize, &VoxRequest)],
     ) -> AppleResult<Vec<AppleResult<()>>> {
         let mut answers: Vec<AppleResult<()>> = Vec::with_capacity(rows.len());
         let mut promised: Vec<usize> = Vec::with_capacity(rows.len());
         let mut busy: Option<AppleRefusal> = None;
-        for (index, &(slot, prompt, request)) in rows.iter().enumerate() {
+        for (index, &(slot, request)) in rows.iter().enumerate() {
+            let prompt = &request.prompt;
             if let Some(refusal) = &busy {
                 answers.push(Err(refusal.clone()));
                 continue;
@@ -1945,12 +1272,12 @@ impl VoxEngine {
             }
         }
         // the promised rows in passes the prompt scratch holds
-        let frames = self.dims.frames;
+        let frames = self.dims.patch_frames;
         let values = self.dims.patch_values();
         let mut pass: Vec<usize> = Vec::new();
         let (mut positions, mut encoder_rows) = (0_usize, 0_usize);
         for index in promised {
-            let (_, prompt, _) = rows[index];
+            let prompt = &rows[index].1.prompt;
             let count = prompt.positions.len();
             let encoded = prompt.latents.len() / values * (frames + 1);
             if !pass.is_empty()
@@ -1978,9 +1305,9 @@ impl VoxEngine {
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
-        rows: &[(usize, &SpeechPrompt, &VoxRequest)],
+        rows: &[(usize, &VoxRequest)],
     ) -> AppleResult<()> {
-        let lm = self.dims.base.width;
+        let lm = self.dims.base_lm.width;
         let values = self.dims.patch_values();
         let stride = self.state_stride;
         let mut uploads = Uploads::default();
@@ -1993,7 +1320,8 @@ impl VoxEngine {
         // each seat's state offset and its last row
         let mut lasts: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
         let mut count = 0_usize;
-        for &(slot, prompt, _) in rows {
+        for &(slot, request) in rows {
+            let prompt = &request.prompt;
             let length = prompt.positions.len();
             let blocks = self.blocks_through(device, slot, 0, length)?;
             let blocks_at = uploads.u32s(&blocks) / 4;
@@ -2022,7 +1350,7 @@ impl VoxEngine {
         let patches = latents.len() / values;
         // a stream starts from zero contexts, whatever the seat's record held: a seat lent again without
         // `acquire_seat` (the executor's anchor) still holds the last request's tail there
-        for &(slot, _, _) in rows {
+        for &(slot, _) in rows {
             self.set
                 .get_mut(STATE)
                 .ok_or_else(|| invalid("no state"))?
@@ -2046,7 +1374,8 @@ impl VoxEngine {
             .concat();
         let last_at = uploads.u32s(&last_rows);
         self.upload(&uploads)?;
-        for &(slot, prompt, _) in rows {
+        for &(slot, request) in rows {
+            let prompt = &request.prompt;
             self.floats_into(
                 STATE,
                 slot * stride + 2 * lm,
@@ -2084,7 +1413,7 @@ impl VoxEngine {
                     records(text_at),
                     write(AUX),
                 ],
-                &[narrow(lm)?, planes.embed.shift, narrow(dims.vocab)?],
+                &[narrow(lm)?, planes.embed.group_shift, narrow(dims.vocab)?],
                 [text.len(), 1, 1],
                 [256, 1, 1],
             )?;
@@ -2162,7 +1491,8 @@ impl VoxEngine {
             )?;
         }
         batch.finish()?;
-        for &(slot, prompt, request) in rows {
+        for &(slot, request) in rows {
+            let prompt = &request.prompt;
             let count = prompt.positions.len();
             let seat = self
                 .seats
@@ -2245,7 +1575,7 @@ impl VoxEngine {
                 invalid("a seat that ended or holds no prompt, or noise of another width").into(),
             );
         }
-        if seat.positions + 1 > self.dims.max_positions {
+        if seat.positions + 1 > self.dims.max_length {
             return Err(invalid("a seat past its positions").into());
         }
         let positions = speech_seats::speech_promise(
@@ -2265,9 +1595,9 @@ impl VoxEngine {
     ) -> AppleResult<Vec<VoxPatch>> {
         let s = rows.len();
         let values = self.dims.patch_values();
-        let lm = self.dims.base.width;
+        let lm = self.dims.base_lm.width;
         let local = self.dims.dit.width;
-        let frames = self.dims.frames;
+        let frames = self.dims.patch_frames;
         if s == 0 || s > MOST_SEATS.min(self.seats.len()) {
             return Err(AppleRefusal::from(invalid(format!("a round of {s} rows"))));
         }
@@ -2286,7 +1616,7 @@ impl VoxEngine {
                     "a seat that ended or holds no prompt, or noise of another width",
                 )));
             }
-            if seat.positions + 1 > self.dims.max_positions {
+            if seat.positions + 1 > self.dims.max_length {
                 return Err(AppleRefusal::from(invalid("a seat past its positions")));
             }
             walks.push((seat.walk.clone(), seat.cfg));
@@ -2395,6 +1725,7 @@ impl VoxEngine {
         {
             let dims = &self.dims;
             let planes = &self.planes;
+            let time_delta = &self.time_delta;
             let Self {
                 set,
                 kernels,
@@ -2509,7 +1840,7 @@ impl VoxEngine {
                 g.bias_act(
                     &mut batch,
                     (AUX, 0),
-                    planes.time_delta,
+                    *time_delta,
                     Act::None,
                     Some((TIME, 0, local)),
                     None,
@@ -2577,7 +1908,7 @@ impl VoxEngine {
                         records(*euler),
                         write(XLAT),
                     ],
-                    &[narrow(dims.latent)?, narrow(frames)?],
+                    &[narrow(dims.latent_width)?, narrow(frames)?],
                     [guided, 1, 1],
                     [values.next_multiple_of(32), 1, 1],
                 )?;
@@ -2660,7 +1991,7 @@ impl VoxEngine {
         going: &[(usize, usize, usize)],
     ) -> AppleResult<()> {
         let c = going.len();
-        let lm = self.dims.base.width;
+        let lm = self.dims.base_lm.width;
         let values = self.dims.patch_values();
         let stride = self.state_stride;
         let mut lists = Vec::with_capacity(c);
@@ -2808,7 +2139,7 @@ impl<'a> Gpu<'a> {
     fn product(
         &self,
         batch: &mut MetalBatch<'a>,
-        p: Product,
+        p: VoxProduct,
         tokens: usize,
         input: (usize, usize),
         output: (usize, usize),
@@ -2844,7 +2175,7 @@ impl<'a> Gpu<'a> {
         }
         let tile = tokens <= DECODE_TILE_ROWS
             || tokens * p.rows <= DECODE_TILE_VALUES
-            || !kernels.mpp_gemm_serves(p.format, count, cols);
+            || !kernels.mpp_gemm_serves(format_of(&p), count, cols);
         batch.encode(move |set| {
             let external = set.external();
             let ([weights, source], [destination]) = set.slots([ARENA, input.0], [output.0])?;
@@ -2852,11 +2183,12 @@ impl<'a> Gpu<'a> {
             let source = MetalView::new(source, input.1, in_bytes)?;
             let destination = MetalViewMut::new(destination, output.1, out_bytes)?;
             if tile {
-                let shape = GemvShape::new(p.format, rows, cols)?.with_group_shift(p.shift)?;
+                let shape =
+                    GemvShape::new(format_of(&p), rows, cols)?.with_group_shift(p.group_shift)?;
                 kernels.gemv_nax_decode(shape, count, weights, source, destination)
             } else {
-                let shape =
-                    GemmShape::new(p.format, count, rows, cols)?.with_group_shift(p.shift)?;
+                let shape = GemmShape::new(format_of(&p), count, rows, cols)?
+                    .with_group_shift(p.group_shift)?;
                 kernels.gemm_mpp_f16(shape, weights, source, destination)
             }
         })
@@ -2886,7 +2218,7 @@ impl<'a> Gpu<'a> {
         batch: &mut MetalBatch<'a>,
         add: bool,
         weight: Floats,
-        d: &VoxStack,
+        d: &StackShape,
         rows: usize,
         out: (usize, bool),
     ) -> Result<(), MetalError> {
@@ -3063,13 +2395,13 @@ impl<'a> Gpu<'a> {
     fn fsq(
         &self,
         batch: &mut MetalBatch<'a>,
-        planes: &Planes,
-        dims: &VoxDims,
+        planes: &VoxPlanes,
+        dims: &VoxShape,
         rows: usize,
         input: (usize, usize),
         output: (usize, usize),
     ) -> Result<(), MetalError> {
-        let lm = dims.base.width;
+        let lm = dims.base_lm.width;
         self.to_half(batch, input, (XH, 0), lm * rows)?;
         self.product(batch, planes.fsq_in.product, rows, (XH, 0), (DELTA, 0))?;
         self.bias_act(
@@ -3078,8 +2410,8 @@ impl<'a> Gpu<'a> {
             planes.fsq_in.bias,
             Act::Fsq(dims.fsq_scale),
             None,
-            Some((FFH, 0, dims.fsq)),
-            dims.fsq,
+            Some((FFH, 0, dims.fsq_latent)),
+            dims.fsq_latent,
             rows,
         )?;
         self.product(batch, planes.fsq_out.product, rows, (FFH, 0), (DELTA, 0))?;
@@ -3099,15 +2431,15 @@ impl<'a> Gpu<'a> {
     fn encode_patches(
         &self,
         batch: &mut MetalBatch<'a>,
-        planes: &Planes,
-        dims: &VoxDims,
+        planes: &VoxPlanes,
+        dims: &VoxShape,
         patches: usize,
         latents: (usize, usize),
         (tokens_at, rows_at, cls_at): (usize, usize, usize),
     ) -> Result<(), MetalError> {
         let enc = dims.encoder.width;
-        let lm = dims.base.width;
-        let frames = dims.frames;
+        let lm = dims.base_lm.width;
+        let frames = dims.patch_frames;
         self.small(batch, planes.enc_in, latents, (AUX, 0), patches * frames)?;
         let tokens = patches * (frames + 1);
         let cls = planes.cls;
@@ -3170,7 +2502,7 @@ impl<'a> Gpu<'a> {
         pass: &StackPass,
         table: Floats,
     ) -> Result<(), MetalError> {
-        let d = &stack.dims;
+        let d = &stack.shape;
         let rows = pass.rows;
         let row_records = records(pass.records);
         for (index, layer) in stack.layers.iter().enumerate() {
@@ -3468,15 +2800,15 @@ impl<'a> Gpu<'a> {
     fn decode(
         &self,
         batch: &mut MetalBatch<'a>,
-        planes: &Planes,
-        dims: &VoxDims,
+        planes: &VoxPlanes,
+        dims: &VoxShape,
         seats: usize,
         bases: usize,
     ) -> Result<(), MetalError> {
         let vae = &planes.vae;
         let latent = dims.vae.latent_dim;
         let width = dims.vae.decoder_dim;
-        let mut frames = dims.frames;
+        let mut frames = dims.patch_frames;
         self.depthwise(
             batch,
             (XLAT, V1, STATE),
@@ -3618,7 +2950,7 @@ impl<'a> Gpu<'a> {
 /// A binding for an input a kernel is told not to read.
 const fn nothing() -> Floats {
     Floats {
-        slot: DERIVED,
+        of: FloatsIn::Derived,
         offset: 0,
         count: 1,
     }
