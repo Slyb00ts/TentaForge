@@ -3305,7 +3305,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(88),
+        supported: AbiVersion(89),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3492,7 +3492,9 @@ fn abi33_refuses_other_versions() {
         ("v86, 2464 bytes", with(86, 2464), mismatch(86)),
         ("v87, 2464 bytes", with(87, 2464), mismatch(87)),
         ("v87, 2512 bytes", with(87, 2512), mismatch(87)),
-        ("v88, 2464 bytes", with(88, 2464), size_mismatch(2464)),
+        ("v88, 2464 bytes", with(88, 2464), mismatch(88)),
+        ("v88, 2512 bytes", with(88, 2512), mismatch(88)),
+        ("v89, 2464 bytes", with(89, 2464), size_mismatch(2464)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3528,7 +3530,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(88, 2512).admit(), Ok(()));
+    assert_eq!(with(89, 2512).admit(), Ok(()));
 }
 
 #[test]
@@ -4934,8 +4936,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 88);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(88));
+    assert_eq!(PLUGIN_ABI_VERSION, 89);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(89));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -24190,6 +24192,9 @@ fn speech_rows_alone_equal_the_batch_on_the_fixture_in_both_modes() {
         assert_eq!(outcome, CheckOutcome::Held);
         let outcome =
             conformance::speech_prefill_packed_equals_alone(adapter, executable, &seat, &info);
+        assert_eq!(outcome, CheckOutcome::Held);
+        // check 72 (ABI 89): a row whose noise holds a NaN answers no number, writes nothing and ends its seat
+        let outcome = conformance::speech_no_number_answered(adapter, executable, &seat, &info, 7);
         assert_eq!(outcome, CheckOutcome::Held);
         let prompt = conformance::ConformanceSpeechPrompt::of(&info);
         let answers = adapter

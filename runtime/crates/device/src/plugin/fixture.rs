@@ -9361,6 +9361,13 @@ extern "C" fn step_speech_rows(
                 written.push(refused);
                 continue;
             };
+            // a row whose noise holds no number makes a patch with none (ABI 89): answered so, nothing written
+            if !row.noise.iter().all(|value| value.is_finite()) {
+                seat.next_patch = row.patch + 1;
+                seat.stopped = true;
+                written.push(SpeechStepAnswerRepr::NO_NUMBER);
+                continue;
+            }
             let (audio, head) = fixture_speech_patch(
                 seat.seed,
                 row.patch,

@@ -115,8 +115,8 @@ pub const fn stops(patch: u32, stop_chosen: bool, min_patches: u32, max_patches:
     (stop_chosen && patch > min_patches) || patch + 1 >= max_patches
 }
 
-/// **Whether a patch held no number** (group 51's `SPEECH_STOP_NO_NUMBER`, ADR-0013 amendment of 2026-12-17 on speech
-/// patches, its note of 2026-12-18): the stop logits that decided it, or any of its samples, not finite. A choice over
+/// **Whether a patch held no number** (group 51's `SPEECH_STOP_NO_NUMBER`, ABI 89, ADR-0013 amendment of 2026-12-18 on
+/// a speech row with no number): the stop logits that decided it, or any of its samples, not finite. A choice over
 /// a NaN is no choice (`stop_logits[1] > stop_logits[0]` is false, so the seat would speak to its last patch), so every
 /// backend answers such a row as no number, its seat ended, and writes none of its samples.
 #[must_use]

@@ -409,11 +409,17 @@ pub enum ConformanceCheck {
     /// a call of its row alone; the suite asks the rule it compares by of answers it builds, and the device crate's
     /// tests drive it on the conformance fixture in both hosting modes.
     SpeechPrefillPackedEqualsAlone,
+    /// **Check 72 (ABI 89): a speech row with no number is admitted as such and only so.** The host's answer admission
+    /// ([`speech_no_number_rules_hold`]) admits `OK` with `stop = 2` (`SPEECH_STOP_NO_NUMBER`) and no samples, and refuses
+    /// that stop with samples, any stop past 2 and stop 2 under another status; the device crate's tests drive the
+    /// fixture, which answers a row whose noise is not finite as no number ([`speech_no_number_answered`]), in both
+    /// hosting modes.
+    SpeechNoNumberAdmitted,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 72] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -536,6 +542,8 @@ impl ConformanceCheck {
         Self::SpeechRowAloneEqualsBatch,
         // Check 71, appended in its turn (ABI 88).
         Self::SpeechPrefillPackedEqualsAlone,
+        // Check 72, appended in its turn (ABI 89).
+        Self::SpeechNoNumberAdmitted,
     ];
 
     #[must_use]
@@ -628,6 +636,7 @@ impl ConformanceCheck {
             Self::SpeechPatchesAdmitted => "speech-patches-admitted",
             Self::SpeechRowAloneEqualsBatch => "speech-row-alone-equals-batch",
             Self::SpeechPrefillPackedEqualsAlone => "speech-prefill-packed-equals-alone",
+            Self::SpeechNoNumberAdmitted => "speech-no-number-admitted",
         }
     }
 
@@ -1029,6 +1038,13 @@ impl ConformanceCheck {
                  model; what IS checked here is the judge's rule. The device crate's tests drive the judge on the \
                  conformance fixture in both hosting modes, and each backend that declares the predicate keeps a permanent \
                  solo-versus-packed card test of its prompts (ADR-0013 amendment of 2026-12-18 on a packed speech prompt).",
+            ),
+            Self::SpeechNoNumberAdmitted => Some(
+                "that a backend answers a patch with no number as such. The suite loads no speech model; what IS checked \
+                 here is the host's admission of the answer. The device crate's tests drive the conformance fixture, \
+                 which answers a row whose noise is not finite as no number, in both hosting modes, and each backend that \
+                 declares the predicate holds its own answer by its tests (ADR-0013 amendment of 2026-12-18 on a speech \
+                 row with no number).",
             ),
             Self::LetGoDraftingIsAdmitted => Some(
                 "that a backend feeds its drafter nothing for a seat let go and breaks no chain for it. The suite loads \
@@ -8445,6 +8461,115 @@ pub fn speech_prefill_packed_equals_alone(
     CheckOutcome::Held
 }
 
+/// **The host's rules for a speech row with no number (check 72, ABI 89)**: `OK` with `stop = 2` and no samples is
+/// admitted; the same stop with samples, a stop past 2, and stop 2 under a status other than `OK` are refused. Answers
+/// whether every one held.
+#[must_use]
+pub fn speech_no_number_rules_hold() -> bool {
+    use crate::plugin::repr::{SPEECH_STOP_NO_NUMBER, SpeechStepAnswerRepr};
+    let info = conformance_speech_patches_info();
+    let patch = info.patch_samples as usize;
+    let no_number = SpeechStepAnswerRepr::NO_NUMBER;
+    let answers = [
+        no_number.holds_no_number() && no_number.admit(&info, patch).is_ok(),
+        SpeechStepAnswerRepr {
+            samples: u64::from(info.patch_samples),
+            ..no_number
+        }
+        .admit(&info, patch)
+        .is_err(),
+        SpeechStepAnswerRepr {
+            samples: 1,
+            ..no_number
+        }
+        .admit(&info, patch)
+        .is_err(),
+        SpeechStepAnswerRepr {
+            stop: SPEECH_STOP_NO_NUMBER + 1,
+            ..no_number
+        }
+        .admit(&info, patch)
+        .is_err(),
+        SpeechStepAnswerRepr {
+            samples: u64::from(info.patch_samples),
+            stop: SPEECH_STOP_NO_NUMBER + 1,
+            status: crate::plugin::status::Status::OK.0,
+        }
+        .admit(&info, patch)
+        .is_err(),
+        SpeechStepAnswerRepr {
+            status: crate::plugin::status::Status::INVALID.0,
+            ..no_number
+        }
+        .admit(&info, patch)
+        .is_err(),
+    ];
+    answers.iter().all(|held| *held)
+}
+
+/// **Check 72 driven on a loaded speech model** (ABI 89): `slot` prefilled with its own prompt, then stepped once with
+/// noise that holds a NaN, answers [`crate::plugin::repr::SpeechStepAnswerRepr::NO_NUMBER`] and writes nothing, and its
+/// seat steps no more (its next row `INVALID`); the seat is released. A backend's noise is its input, so only a model
+/// whose patch follows its noise (the conformance fixture) is driven so. Answers `Held`, `Unrefused` where the row was
+/// answered otherwise, or the refusal a word answered.
+pub fn speech_no_number_answered(
+    adapter: &mut dyn WorkerTransport,
+    executable: crate::plugin::repr::ExecutableHandle,
+    workspace: &SeatContextRepr,
+    info: &crate::plugin::repr::SpeechPatchesInfoRepr,
+    slot: u32,
+) -> CheckOutcome {
+    let seat = SeatContextRepr { slot, ..*workspace };
+    let prompt = ConformanceSpeechPrompt::of_slot(info, slot);
+    match adapter.prefill_speech(executable, workspace, &[prompt.row(slot)]) {
+        Ok(answers) if answers.first().map(|answer| answer.status) == Some(0) => {}
+        Ok(_) => return CheckOutcome::Unrefused,
+        Err(refusal) => return CheckOutcome::Violated(refusal.code()),
+    }
+    let mut noise = vec![0.25_f32; info.patch_floats()];
+    if let Some(value) = noise.get_mut(1) {
+        *value = f32::NAN;
+    }
+    let marker = 7.5_f32;
+    let mut held = true;
+    for patch in 0..2 {
+        let row = crate::plugin::repr::SpeechStepInput {
+            slot,
+            patch: 0,
+            noise: &noise,
+        };
+        let mut samples = vec![marker; info.patch_samples as usize];
+        let answers = match adapter.step_speech_rows(
+            executable,
+            workspace,
+            &[row],
+            &mut [samples.as_mut_slice()],
+        ) {
+            Ok(answers) => answers,
+            Err(refusal) => return CheckOutcome::Violated(refusal.code()),
+        };
+        let Some(answer) = answers.first() else {
+            return CheckOutcome::Unrefused;
+        };
+        held &= if patch == 0 {
+            *answer == crate::plugin::repr::SpeechStepAnswerRepr::NO_NUMBER
+                && samples
+                    .iter()
+                    .all(|value| value.to_bits() == marker.to_bits())
+        } else {
+            answer.status == crate::plugin::status::Status::INVALID.0
+        };
+    }
+    if let Err(refusal) = adapter.release_seat(&seat) {
+        return CheckOutcome::Violated(refusal.code());
+    }
+    if held {
+        CheckOutcome::Held
+    } else {
+        CheckOutcome::Unrefused
+    }
+}
+
 /// **The host's rules for a shape's suppressed words, asked with hostile blocks (check 67, ABI 85)**: every block the
 /// list holds must be refused by the shape's admission, the well-formed list admitted and read back. Answers whether every
 /// one held.
@@ -10787,6 +10912,16 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::SpeechPrefillPackedEqualsAlone,
         outcome: if speech_rows_judge_holds() {
+            CheckOutcome::Held
+        } else {
+            CheckOutcome::Unrefused
+        },
+        not_applicable: None,
+    });
+    // **Check 72 (ABI 89)**: the host's admission of a row with no number, asked of answers it builds.
+    results.push(CheckResult {
+        check: ConformanceCheck::SpeechNoNumberAdmitted,
+        outcome: if speech_no_number_rules_hold() {
             CheckOutcome::Held
         } else {
             CheckOutcome::Unrefused

@@ -28,8 +28,8 @@ pub const SPEECH_MAX_TEXT_VOCAB: u32 = 1 << 24;
 
 /// `stop` of an `OK` [`SpeechStepAnswerRepr`]: the row held no number (its stop logits or its samples were not finite,
 /// `tenta_tts::voxcpm2::flow::holds_no_number`), so it wrote no samples and its seat steps no more; the host ends the
-/// request with an error and names the row on stderr (ADR-0013 amendment of 2026-12-17 on speech patches, its note of
-/// 2026-12-18).
+/// request with an error and names the row on stderr (ABI 89, ADR-0013 amendment of 2026-12-18 on a speech row with no
+/// number).
 pub const SPEECH_STOP_NO_NUMBER: u32 = 2;
 
 /// `kind` of a [`SpeechPositionRepr`]: a text id, `value < text_vocab`.

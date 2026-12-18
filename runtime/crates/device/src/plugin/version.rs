@@ -761,7 +761,13 @@ use std::fmt;
 /// state is bit for bit what the call naming its row alone leaves; no layout moves (`PluginTables` 2512 bytes) and no
 /// opcode is added (143); conformance check 71 `speech-prefill-packed-equals-alone` (71 checks); ABI 87 is refused by
 /// exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 88;
+///
+/// Version 89 (ADR-0013 amendment of 2026-12-18 on a speech row with no number, ADR-0071) widens one word's domain:
+/// `SpeechStepAnswerRepr::stop` of an `OK` row may be 2 (`SPEECH_STOP_NO_NUMBER`), a row whose deciding stop logits or
+/// samples were not finite, answered with no samples and its seat ended; an `OK` row's stop is otherwise 0 or 1, and the
+/// host admits stop 2 only with `samples = 0`. No layout moves (`PluginTables` 2512 bytes) and no opcode is added (143);
+/// conformance check 72 `speech-no-number-admitted` (72 checks); ABI 88 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 89;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

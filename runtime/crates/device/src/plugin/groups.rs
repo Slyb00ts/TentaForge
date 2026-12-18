@@ -2597,7 +2597,7 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 51] = [
     GroupEntry {
         group: FunctionGroup::SpeechPatches,
         name: "speech-patches",
-        scope: "get_speech_patches, encode_reference, prefill_speech, step_speech_rows: what a seated speech model is; a reference's samples encoded to latent patches; each named seat's positions (text ids and latent patches) run into its caches, leaving it at patch 0, the seats promised in row order and a seat's state bit for bit its row's alone; each named seat's next patch of samples made from the row's noise, with its stop flag, a row's answer bit for bit the call naming it alone (ADR-0013 amendments of 2026-12-17 on speech patches and of 2026-12-18 on a packed speech prompt)",
+        scope: "get_speech_patches, encode_reference, prefill_speech, step_speech_rows: what a seated speech model is; a reference's samples encoded to latent patches; each named seat's positions (text ids and latent patches) run into its caches, leaving it at patch 0, the seats promised in row order and a seat's state bit for bit its row's alone; each named seat's next patch of samples made from the row's noise, with its stop flag (a row with no number answers stop 2 and no samples since ABI 89), a row's answer bit for bit the call naming it alone (ADR-0013 amendments of 2026-12-17 on speech patches, of 2026-12-18 on a packed speech prompt and of 2026-12-18 on a speech row with no number)",
         // **Group 38's predicates and its own**: a speech model's seats are handed out and given back through group 15's
         // seat lifecycle words.
         presence: GroupPresence::WhenAllDeclared {
