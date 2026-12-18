@@ -2426,6 +2426,20 @@ fn qwen4_shared_drafter_drafts_its_seats_own_continuation_on_a_pair() {
 #[test]
 #[ignore = "opens /dev/kfd, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; card 0 under its lock"]
 fn qwen4_a_seat_let_go_drafts_nothing_and_a_stale_word_lets_nothing_go() {
+    let_go_bits(false);
+}
+
+/// [`qwen4_a_seat_let_go_drafts_nothing_and_a_stale_word_lets_nothing_go`] on the tensor pair: every rank's mixed engine
+/// lets the seat go and takes it back in at its next request.
+#[test]
+#[ignore = "opens /dev/kfd on both cards, needs the 21 GB Qwen4-35B-A3B Q4_K_M file and the RadixArk DFlash 2 drafter; both \
+            cards under their locks"]
+fn qwen4_a_seat_let_go_drafts_nothing_and_a_stale_word_lets_nothing_go_on_a_pair() {
+    let_go_bits(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn let_go_bits(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
     let dir = std::path::PathBuf::from(tenta_test_models::path(
@@ -2435,7 +2449,7 @@ fn qwen4_a_seat_let_go_drafts_nothing_and_a_stale_word_lets_nothing_go() {
         eprintln!("SKIPPED: {} is absent", dir.display());
         return;
     }
-    let Some(mut loaded) = load_drafted(4_096, &DRAFT_QUESTIONS, false) else {
+    let Some(mut loaded) = load_drafted(4_096, &DRAFT_QUESTIONS, pair) else {
         return;
     };
     let target = loaded.host.seat(&loaded.text, 0);

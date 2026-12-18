@@ -528,6 +528,15 @@ impl ScheduleEngine {
         }
     }
 
+    /// **`seat` starts its next request** (cut to nothing): a seat the host's gate let go ([`Self::let_go_drafting`]) may
+    /// draft again, so the shared drafter takes it back in (`Gemma4Drafter::take_in`), as the dense engine's Gemma 4
+    /// drafter does at the seat's release.
+    pub(crate) fn shared_drafter_take_in(&mut self, seat: usize) {
+        if let Some(drafter) = self.shared_drafter.as_deref_mut() {
+            drafter.take_in(seat);
+        }
+    }
+
     /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`, ADR-0054's handles): the shared drafter
     /// keeps its bookkeeping of them under `handle` and copies the window behind the end from the seat's ring into the
     /// handle's (`Gemma4Drafter::publish`, as Gemma 4's on the dense engine), once this card's queue has run every pass

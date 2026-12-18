@@ -14875,9 +14875,13 @@ impl ScheduleEngine {
         if let Some(drafter) = self.drafter.as_deref_mut() {
             drafter.truncate(region, positions);
         }
-        // a seat cut to nothing gives its shared drafter context back (a recurrent seat is cut to nothing or not at all)
+        // a seat cut to nothing gives its shared drafter context back (a recurrent seat is cut to nothing or not at all),
+        // and starts its next request: a seat the gate let go is taken back into the shared drafter, which left it out
+        // (`Gemma4Drafter::let_go_for_good`), as its mark below is cleared (ABI 86: a let-go lasts until the seat's next
+        // request starts at position zero)
         if positions == 0 {
             self.shared_drafter_release(region);
+            self.shared_drafter_take_in(region);
         }
         if let Some(slot) = self.prefetched.get_mut(region) {
             *slot = None;
