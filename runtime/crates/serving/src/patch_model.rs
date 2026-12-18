@@ -590,12 +590,40 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
             }
         };
         drop(rows);
+        let call: Vec<(u32, u64)> = live
+            .iter()
+            .take(count)
+            .map(|row| (row.slot, u64::from(row.patch)))
+            .collect();
         let mut moved = false;
         let mut kept = Vec::with_capacity(live.len());
         let rest = live.split_off(count);
-        for ((mut row, answer), samples) in
-            live.drain(..).zip(answers).zip(written.chunks_exact(patch))
+        for (index, ((row, answer), samples)) in live
+            .drain(..)
+            .zip(answers)
+            .zip(written.chunks_exact(patch))
+            .enumerate()
         {
+            let mut row = row;
+            if answer.holds_no_number() {
+                // a patch with no number in it ends its request with an error, named where the word answered it; a
+                // streamed request's body is cut short (its head went out with its first part)
+                crate::no_number_rows::speech(index, row.slot, row.patch, || {
+                    crate::no_number_rows::steps(call.iter().copied())
+                });
+                drop(self.speaker.retire(row.slot));
+                finish(
+                    row.tag,
+                    Err(ServingRefusal::ExecutorRefused {
+                        subject: "a speech request",
+                        reason: format!(
+                            "its patch {} held no number (its stop logits or samples were not finite)",
+                            row.patch
+                        ),
+                    }),
+                );
+                continue;
+            }
             if answer.status == Status::OK.0 {
                 moved = true;
                 // the device answered at most its patch (admitted at the bridge), so a longer count is a broken answer
@@ -838,6 +866,7 @@ mod tests {
         free: Vec<u32>,
         busy_from: u32,
         stop_at: u32,
+        no_number_at: u32,
         steps: usize,
         retired: Vec<u32>,
         /// Each prompt call's slots, in row order.
@@ -850,6 +879,11 @@ mod tests {
 
     impl Fake {
         fn new(busy_from: u32, stop_at: u32) -> Self {
+            Self::with_no_number(busy_from, stop_at, u32::MAX)
+        }
+
+        /// A fake whose patch `no_number_at` holds no number.
+        fn with_no_number(busy_from: u32, stop_at: u32, no_number_at: u32) -> Self {
             let info = SpeechPatchesInfoRepr {
                 out_sample_rate: 48_000,
                 patch_samples: 4,
@@ -876,6 +910,7 @@ mod tests {
                 free: (0..8).rev().collect(),
                 busy_from,
                 stop_at,
+                no_number_at,
                 steps: 0,
                 retired: Vec::new(),
                 calls: Vec::new(),
@@ -932,6 +967,10 @@ mod tests {
                             stop: 0,
                             status: Status::BUSY.0,
                         };
+                    }
+                    if row.patch == self.no_number_at {
+                        samples.fill(f32::NAN);
+                        return SpeechStepAnswerRepr::NO_NUMBER;
                     }
                     samples.fill(0.25);
                     SpeechStepAnswerRepr {
@@ -1012,6 +1051,51 @@ mod tests {
             .expect("the loop ends");
         assert_eq!(parts, 3, "no part is handed after one did not arrive");
         assert_eq!(answers, vec![(0, true)]);
+        let fake = speech.speaker_mut();
+        assert_eq!(fake.steps, 3);
+        assert_eq!(fake.retired, vec![0]);
+    }
+
+    #[test]
+    fn a_patch_with_no_number_ends_its_request_with_an_error_and_gives_its_seat_back() {
+        let mut speech = model(Fake::with_no_number(u32::MAX, 10, 2));
+        let mut answers = Vec::new();
+        speech
+            .synthesize_stream(&mut one(ask(false)), &mut |tag, answer| {
+                answers.push((tag, answer.err().map(|refusal| refusal.to_string())));
+            })
+            .expect("the loop ends");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].0, 0);
+        let reason = answers[0].1.as_deref().expect("an error, not an answer");
+        assert!(reason.contains("patch 2 held no number"), "{reason}");
+        let fake = speech.speaker_mut();
+        // patches 0 and 1 spoke, patch 2 held no number, and the seat was not stepped again
+        assert_eq!(fake.steps, 3);
+        assert_eq!(fake.retired, vec![0]);
+    }
+
+    #[test]
+    fn a_streamed_patch_with_no_number_cuts_its_stream_after_the_parts_it_spoke() {
+        let mut speech = model(Fake::with_no_number(u32::MAX, 10, 2));
+        let mut parts = Vec::new();
+        let mut answers = Vec::new();
+        speech
+            .synthesize_stream_parts(
+                &mut one(ask(true)),
+                &mut |_, part| {
+                    parts.push(part.body);
+                    true
+                },
+                &mut |tag, answer| answers.push((tag, answer.is_err())),
+            )
+            .expect("the loop ends");
+        assert_eq!(answers, vec![(0, true)], "the stream ends in an error");
+        assert_eq!(
+            parts.len(),
+            2,
+            "patches 0 and 1 went out, no part of patch 2"
+        );
         let fake = speech.speaker_mut();
         assert_eq!(fake.steps, 3);
         assert_eq!(fake.retired, vec![0]);

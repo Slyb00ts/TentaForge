@@ -62,7 +62,11 @@ pub(crate) const ENC_B: usize = 32;
 pub(crate) const ENC_C: usize = 33;
 pub(crate) const ENC_G: usize = 34;
 pub(crate) const ENC_KEPT: usize = 35;
-pub(crate) const SLOTS: usize = 36;
+/// **The LMs' step's own patch rows and its two new rows a seat** (the base LM's, then the residual LM's region), so the
+/// step shares no written buffer with the VAE it runs beside; a last command buffer copies them into [`STATE`].
+pub(crate) const WALK_PATCH: usize = 36;
+pub(crate) const WALK_ROWS: usize = 37;
+pub(crate) const SLOTS: usize = 38;
 
 /// **The reference encoder's one window** ([`REFERENCE_WINDOW_PATCHES`] patches): its samples, the floats its widest
 /// stage's activations and its widest gathered rows take, and where each convolution's left context lies in
@@ -202,6 +206,8 @@ pub(crate) fn set_bytes(resident: &VoxResident, seats: usize) -> [usize; SLOTS] 
         activations,
         encoder.gathered * 4,
         encoder.contexts * 4,
+        seats * dims.patch_values() * 4,
+        seats * 2 * lm * 4,
     ]
 }
 

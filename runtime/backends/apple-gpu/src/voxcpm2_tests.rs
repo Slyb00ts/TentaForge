@@ -638,6 +638,8 @@ fn voxcpm2_round_ablation() {
         ),
         ("vox_gemm", &["vox_gemm"]),
         ("depthwise", &["vox_depthwise"]),
+        ("keep_context", &["vox_keep_context"]),
+        ("up_gather", &["vox_up_gather"]),
     ];
     for streams in [1_usize, 8] {
         let mut whole = 0.0;
@@ -943,4 +945,121 @@ fn voxcpm2_a_short_pool_waits_then_serves() {
         first_patch.samples, second_patch.samples,
         "the same prompt and noise in another slot, the same bits"
     );
+}
+
+/// **A reference past one pass of the local encoder** (the review of the series, its first High): a prompt of 500
+/// reference patches, past the 409 one encoder pass of 2,048 rows holds, is taken, its patches encoded in chunks; the
+/// same latents stored in reverse, each audio position naming its patch's new place (so most patches fall in the other
+/// chunk), leave the seat the same bits: its first patch's samples and stop logits.
+#[test]
+#[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
+fn voxcpm2_a_long_reference_encodes_in_chunks_bit_for_bit() {
+    use tenta_tts::voxcpm2::layout::Position;
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut engine, arena) = engine(device, 2);
+    let ids = station().ids();
+    let values = shape.patch_values();
+    const PATCHES: usize = 500;
+    let mut latents = vec![0.0_f32; PATCHES * values];
+    for (patch, values) in latents.chunks_exact_mut(values).enumerate() {
+        flow::patch_noise(77, patch as u32, values);
+    }
+    let in_order = SpeechPrompt::build(&ids, &Voice::Reference(latents), shape.special, values);
+    assert!(in_order.positions.len() <= tenta_tts::voxcpm2::MOST_PROMPT);
+    let reversed = SpeechPrompt {
+        positions: in_order
+            .positions
+            .iter()
+            .map(|position| match position {
+                Position::Audio(patch) => Position::Audio((PATCHES - 1) as u32 - patch),
+                other => *other,
+            })
+            .collect(),
+        latents: in_order
+            .latents
+            .chunks_exact(values)
+            .rev()
+            .flatten()
+            .copied()
+            .collect(),
+    };
+    let (_, request) = request(&shape, ids.len());
+    let request = VoxRequest {
+        min_patches: 1,
+        max_patches: 8,
+        ..request
+    };
+    let x = noise(&shape, 5, 0);
+    let mut answers = Vec::new();
+    for prompt in [&in_order, &reversed] {
+        let seat = engine.acquire(device).expect("a seat").expect("a free id");
+        engine
+            .prefill_one(device, &arena, seat, prompt, &request)
+            .expect("a prompt of 500 reference patches");
+        let patch = engine
+            .step(device, &arena, &[VoxRow { seat, noise: &x }])
+            .expect("a round")
+            .remove(0)
+            .expect("the row");
+        engine.retire(seat).expect("a retire");
+        answers.push(patch);
+    }
+    assert!(answers[0].samples.iter().all(|value| value.is_finite()));
+    assert_eq!(
+        answers[0].samples, answers[1].samples,
+        "the same embeddings, the same bits"
+    );
+    assert_eq!(answers[0].stop_logits, answers[1].stop_logits);
+}
+
+/// **The stream state buffer is held as long as it stands** (the review of the series, its second High): under a budget,
+/// four seats prefilled grow the buffer to four records, of which the budget holds the three past the one the working
+/// set prices; retiring every seat gives none of them back (the buffer keeps them), and the seats taken again hold no
+/// more.
+#[test]
+#[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
+fn voxcpm2_the_state_buffer_is_held_as_long_as_it_stands() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut engine, arena) = engine_under(device, 4, Some(4 << 30));
+    let ids = station().ids();
+    let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
+    let (_, request) = request(&shape, ids.len());
+    let record = engine.seat_record_bytes();
+    assert_eq!(
+        engine.state_held(),
+        (1, Some(0)),
+        "the load holds one record, priced"
+    );
+    let mut held = None;
+    for round in 0..2 {
+        let seats: Vec<usize> = (0..4)
+            .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
+            .collect();
+        for seat in &seats {
+            engine
+                .prefill_one(device, &arena, *seat, &prompt, &request)
+                .expect("a prompt");
+        }
+        let (records, budget) = engine.state_held();
+        assert_eq!(records, 4);
+        let budget = budget.expect("a budget");
+        assert!(
+            budget >= 3 * record,
+            "the growth is held: {budget} of {record} B a record"
+        );
+        for seat in seats {
+            engine.retire(seat).expect("a retire");
+        }
+        assert_eq!(
+            engine.state_held(),
+            (4, Some(budget)),
+            "round {round}: nothing given back"
+        );
+        if let Some(before) = held {
+            assert_eq!(budget, before, "the seats taken again hold no more");
+        }
+        held = Some(budget);
+    }
 }

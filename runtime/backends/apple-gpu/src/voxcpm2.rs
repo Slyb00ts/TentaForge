@@ -284,8 +284,6 @@ impl Uploads {
 /// **A seat of the engine**: how far it has spoken and its request.
 #[derive(Clone, Debug)]
 struct VoxSeatState {
-    /// Whether its stream state record is charged to the budget (from its prefill to its release).
-    charged: bool,
     /// The positions its prefill wrote (the promise's base, `tenta_pool_runtime::speech_seats`).
     prompt: usize,
     positions: usize,
@@ -295,13 +293,15 @@ struct VoxSeatState {
     min_patches: u32,
     max_patches: u32,
     done: bool,
+    /// **The stop head's logits on the row that conditions its next patch** (`[go, stop]`), read where that row was
+    /// written: at its prefill and at each LMs' step, so a round knows which seats go on before it runs.
+    stop_logits: [f32; 2],
 }
 
 impl VoxSeatState {
     /// A seat that holds nothing.
     const fn empty() -> Self {
         Self {
-            charged: false,
             prompt: 0,
             positions: 0,
             patch: 0,
@@ -310,6 +310,7 @@ impl VoxSeatState {
             min_patches: 0,
             max_patches: 0,
             done: false,
+            stop_logits: [0.0; 2],
         }
     }
 }
@@ -327,6 +328,8 @@ pub(crate) struct VoxPatch {
     pub latents: Vec<f32>,
     pub stop: bool,
     pub stop_logits: [f32; 2],
+    /// The patch held no number ([`flow::holds_no_number`]): `stop` too, and its seat ended.
+    pub no_number: bool,
 }
 
 /// **VoxCPM2's engine.**
@@ -576,20 +579,20 @@ impl VoxEngine {
     ///
     /// # Errors
     ///
-    /// Memory refused for the stream state's buffer.
-    pub(crate) fn acquire(&mut self, device: &MetalDevice) -> AppleResult<Result<usize, u32>> {
+    /// None today; the pool's refusal where a later rule adds one.
+    pub(crate) fn acquire(&mut self, _device: &MetalDevice) -> AppleResult<Result<usize, u32>> {
         let Some(slot) = self.seats.iter().position(Option::is_none) else {
             return Ok(Err(
                 tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_SEAT_IDS,
             ));
         };
-        self.grow_state(device, slot + 1)?;
         self.pool.mark_live(slot);
         self.seats[slot] = Some(VoxSeatState::empty());
         Ok(Ok(slot))
     }
 
-    /// **The bytes of one seat's stream state record**, as the budget charges it at the seat's prefill.
+    /// **The bytes of one seat's stream state record**: the working set prices the first; the budget holds each one the
+    /// state buffer grows by ([`Self::charge_state`]).
     pub(crate) fn seat_record_bytes(&self) -> u64 {
         (self.state_stride * 4) as u64
     }
@@ -646,10 +649,24 @@ impl VoxEngine {
         self.pool.budget().is_some()
     }
 
-    /// **Charges a seat's stream state record** (at its prefill): `records-short bytes=<N> need=state` where the budget
-    /// cannot hold it, the caches cut down past their live blocks first where that makes room.
-    fn charge_state(&mut self, device: &MetalDevice) -> AppleResult<()> {
-        let bytes = self.seat_record_bytes();
+    /// **Holds the stream state buffer's records through `slot`** (at its prefill): the buffer holds every seat id's
+    /// record at `id x stride`, the working set prices its first, and the budget holds each record it grows by for as
+    /// long as the buffer holds it, which is the process's life (the buffer never shrinks: a retired seat's record stays
+    /// held, so the device never holds what the budget does not count). `records-short bytes=<N> need=state` where the
+    /// budget cannot hold the growth, the caches cut down past their live blocks first where that makes room; nothing is
+    /// grown or held then.
+    fn charge_state(&mut self, device: &MetalDevice, slot: usize) -> AppleResult<()> {
+        let record = self.state_stride * 4;
+        let held = self
+            .set
+            .get(STATE)
+            .ok_or_else(|| invalid("no state"))?
+            .byte_len()
+            / record;
+        if slot < held {
+            return Ok(());
+        }
+        let bytes = ((slot + 1 - held) * record) as u64;
         self.room_for_record(device, bytes)?;
         self.pool
             .hold_record(bytes)
@@ -661,7 +678,12 @@ impl VoxEngine {
                     }
                 }
                 other => other,
-            })
+            })?;
+        if let Err(refusal) = self.grow_state(device, slot + 1) {
+            self.pool.release_record(bytes)?;
+            return Err(refusal);
+        }
+        Ok(())
     }
 
     /// **Makes room under the budget for a record of `bytes`**: the attention caches cut down past their live blocks
@@ -672,6 +694,15 @@ impl VoxEngine {
             crate::pool_view::ArenaHost::recut(self, device, target)?;
         }
         Ok(())
+    }
+
+    /// The records the stream state buffer holds, and the bytes of records the budget holds (`None` without one).
+    #[cfg(test)]
+    pub(crate) fn state_held(&self) -> (usize, Option<u64>) {
+        (
+            self.set[STATE].byte_len() / (self.state_stride * 4),
+            self.pool.budget_records(),
+        )
     }
 
     /// **The stream state buffer for `seats` seat ids**, grown where it holds fewer, every live seat's record kept.
@@ -915,11 +946,8 @@ impl VoxEngine {
             .get_mut(slot)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid(format!("seat {slot} is not taken")))?;
-        let charged = std::mem::replace(seat, VoxSeatState::empty()).charged;
+        *seat = VoxSeatState::empty();
         self.pool.release(slot)?;
-        if charged {
-            self.pool.release_record(self.seat_record_bytes())?;
-        }
         Ok(())
     }
 
@@ -1048,8 +1076,8 @@ impl VoxEngine {
     }
 
     /// **Whether `slot` may take `prompt` under `request`**, nothing moved: a seat that holds no position, a prompt of
-    /// one to [`MOST_PROMPT`] positions that leaves the window its patches, a flow of one to the most steps, whole
-    /// latent patches whose encoder rows fit the prompt scratch, ids inside the vocabulary and audio positions naming
+    /// one to [`MOST_PROMPT`] positions that leaves the window its patches, a flow of one to the most steps, at most
+    /// [`MOST_PROMPT`] whole latent patches, ids inside the vocabulary and audio positions naming
     /// the prompt's own patches.
     fn admit_prompt(
         &self,
@@ -1083,9 +1111,7 @@ impl VoxEngine {
         }
         let values = self.dims.patch_values();
         let patches = prompt.latents.len() / values;
-        if patches * values != prompt.latents.len()
-            || patches * (self.dims.patch_frames + 1) > MOST_PROMPT
-        {
+        if patches * values != prompt.latents.len() || patches > MOST_PROMPT {
             return Err(invalid("the prompt's latents are no whole patches").into());
         }
         for position in &prompt.positions {
@@ -1102,9 +1128,10 @@ impl VoxEngine {
         Ok(())
     }
 
-    /// **Charges `slot`'s stream state record and promises it a prompt of `count` positions and `max_patches`
-    /// patches** (`speech_promise`): a pool that cannot hold them now answers the ordinary `BUSY` (`MEMORY`), the record
-    /// charged here given back, so a waiting request holds nothing.
+    /// **Holds `slot`'s stream state record and promises it a prompt of `count` positions and `max_patches` patches**
+    /// (`speech_promise`): a pool that cannot hold them now answers the ordinary `BUSY` (`MEMORY`). The record is the
+    /// state buffer's, held for the buffer's life once it grew to it ([`Self::charge_state`]); the promise is all a
+    /// waiting request gives back.
     fn promise_prompt(
         &mut self,
         device: &MetalDevice,
@@ -1112,27 +1139,12 @@ impl VoxEngine {
         count: usize,
         max_patches: u32,
     ) -> AppleResult<()> {
-        let charging = !self.seats[slot].as_ref().is_some_and(|seat| seat.charged);
-        if charging {
-            self.charge_state(device)?;
-            if let Some(seat) = self.seats[slot].as_mut() {
-                seat.charged = true;
-            }
-        }
-        if let Err(refusal) = self.promise(
+        self.charge_state(device, slot)?;
+        self.promise(
             device,
             slot,
             speech_seats::speech_promise(count, 0, max_patches as usize),
-        ) {
-            if charging {
-                if let Some(seat) = self.seats[slot].as_mut() {
-                    seat.charged = false;
-                }
-                self.pool.release_record(self.seat_record_bytes())?;
-            }
-            return Err(refusal);
-        }
-        Ok(())
+        )
     }
 
     /// **The prompts' pass, packed** (`prefill_speech`, ABI 88): each row's seat, which holds nothing, run over its
@@ -1177,25 +1189,25 @@ impl VoxEngine {
                 }
             }
         }
-        // the promised rows in passes the prompt scratch holds
-        let frames = self.dims.patch_frames;
+        // the promised rows in passes the prompt scratch holds: positions and latent patches (the local encoder runs a
+        // pass's patches in chunks of its own, `Self::prompt_pass`)
         let values = self.dims.patch_values();
         let mut pass: Vec<usize> = Vec::new();
-        let (mut positions, mut encoder_rows) = (0_usize, 0_usize);
+        let (mut positions, mut patches) = (0_usize, 0_usize);
         for index in promised {
             let prompt = &rows[index].1.prompt;
             let count = prompt.positions.len();
-            let encoded = prompt.latents.len() / values * (frames + 1);
+            let latent = prompt.latents.len() / values;
             if !pass.is_empty()
-                && (positions + count > MOST_PROMPT || encoder_rows + encoded > MOST_PROMPT)
+                && (positions + count > MOST_PROMPT || patches + latent > MOST_PROMPT)
             {
                 let taken: Vec<_> = pass.drain(..).map(|index| rows[index]).collect();
                 self.prompt_pass(device, arena, &taken)?;
-                (positions, encoder_rows) = (0, 0);
+                (positions, patches) = (0, 0);
             }
             pass.push(index);
             positions += count;
-            encoder_rows += encoded;
+            patches += latent;
         }
         if !pass.is_empty() {
             let taken: Vec<_> = pass.drain(..).map(|index| rows[index]).collect();
@@ -1270,7 +1282,11 @@ impl VoxEngine {
         let first_at = uploads.u32s(&first_half);
         let second_at = uploads.u32s(&second_half);
         let latents_at = uploads.f32s(&latents);
-        let (enc_tokens, enc_rows, enc_cls) = self.encoder_records(&mut uploads, patches)?;
+        // the local encoder's chunk: a patch is encoded alone (its own rows attend only to each other) and a product
+        // answers a row the same bits at any row count, so a chunk's patches are the same bits as one pass's
+        let chunk = MOST_PROMPT / (self.dims.patch_frames + 1);
+        let (enc_tokens, enc_rows, enc_cls) =
+            self.encoder_records(&mut uploads, patches.min(chunk))?;
         let base_rows = uploads.u32s(&causal);
         let residual_rows = uploads.u32s(&causal);
         let last_rows: Vec<u32> = lasts
@@ -1279,6 +1295,12 @@ impl VoxEngine {
             .collect::<Result<Vec<_>, _>>()?
             .concat();
         let last_at = uploads.u32s(&last_rows);
+        // the stop head on each seat's last base row, which decides its first patch
+        let stop_rows: Vec<u32> = rows
+            .iter()
+            .flat_map(|&(slot, _)| [0_u32, (slot * stride / lm) as u32])
+            .collect();
+        let stop_at = uploads.u32s(&stop_rows);
         self.upload(&uploads)?;
         for &(slot, request) in rows {
             let prompt = &request.prompt;
@@ -1300,13 +1322,13 @@ impl VoxEngine {
         } = self;
         let g = Gpu { kernels, pipes };
         let mut batch = device.batch_beside(set, Some(arena))?;
-        if patches > 0 {
+        for first in (0..patches).step_by(chunk.max(1)) {
             g.encode_patches(
                 &mut batch,
                 planes,
                 dims,
-                patches,
-                (RECORDS, latents_at),
+                (first, chunk.min(patches - first)),
+                (RECORDS, latents_at + first * values * 4),
                 (enc_tokens, enc_rows, enc_cls),
             )?;
         }
@@ -1396,8 +1418,10 @@ impl VoxEngine {
                 1,
             )?;
         }
+        g.stop_head(&mut batch, planes, lm, rows.len(), (STATE, stop_at))?;
         batch.finish()?;
-        for &(slot, request) in rows {
+        let logits = self.floats_from(LOGITS, 0, 2 * rows.len())?;
+        for (index, &(slot, request)) in rows.iter().enumerate() {
             let prompt = &request.prompt;
             let count = prompt.positions.len();
             let seat = self
@@ -1413,6 +1437,7 @@ impl VoxEngine {
             seat.min_patches = request.min_patches;
             seat.max_patches = request.max_patches;
             seat.done = false;
+            seat.stop_logits = [logits[2 * index], logits[2 * index + 1]];
         }
         Ok(())
     }
@@ -1508,6 +1533,8 @@ impl VoxEngine {
             return Err(AppleRefusal::from(invalid(format!("a round of {s} rows"))));
         }
         let mut walks = Vec::with_capacity(s);
+        let mut stops = Vec::with_capacity(s);
+        let mut going = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             if rows[..index].iter().any(|other| other.seat == row.seat) {
                 return Err(AppleRefusal::from(invalid("a seat named twice")));
@@ -1526,6 +1553,19 @@ impl VoxEngine {
                 return Err(AppleRefusal::from(invalid("a seat past its positions")));
             }
             walks.push((seat.walk.clone(), seat.cfg));
+            // the stop head ran on the row that conditions this patch where that row was written; a pair with no
+            // number in it is no choice, so the seat steps no more (its row answered as no number below)
+            let pair = seat.stop_logits;
+            let stop = flow::stops(
+                seat.patch,
+                pair[1] > pair[0],
+                seat.min_patches,
+                seat.max_patches,
+            ) || flow::holds_no_number(pair, &[]);
+            stops.push((stop, pair));
+            if !stop {
+                going.push((index, row.seat, seat.positions));
+            }
         }
         for (index, row) in rows.iter().enumerate() {
             self.floats_into(XLAT, index * values, row.noise)?;
@@ -1627,6 +1667,12 @@ impl VoxEngine {
             .map(|row| narrow(row.seat * stride))
             .collect::<Result<_, _>>()?;
         let bases_at = uploads.u32s(&bases);
+        // the LMs' step of the seats that go on, in the round's one command buffer after the patch
+        let walk = if going.is_empty() {
+            None
+        } else {
+            Some(self.walk_records(device, &mut uploads, &going)?)
+        };
         self.upload(&uploads)?;
         {
             let dims = &self.dims;
@@ -1819,83 +1865,64 @@ impl VoxEngine {
                     [values.next_multiple_of(32), 1, 1],
                 )?;
             }
+            // **the VAE and the LMs' step side by side**: each its own command buffer after the flow, writing no buffer
+            // the other touches, so the queue runs them together; the step's rows reach the records after both
+            batch.flush()?;
             g.decode(&mut batch, planes, dims, s, bases_at)?;
-            // the stop head on the row that conditioned the patch
-            g.tokens(
-                &mut batch,
-                [STATE, STATE, STATE, STATE],
-                records(lm_at),
-                (AUXH, lm, 0, true),
-                lm,
-                s,
-            )?;
-            g.product(
-                &mut batch,
-                planes.stop_proj.product,
-                s,
-                (AUXH, 0),
-                (DELTA, 0),
-            )?;
-            g.bias_act(
-                &mut batch,
-                (DELTA, 0),
-                planes.stop_proj.bias,
-                Act::Silu,
-                None,
-                Some((FFH, 0, lm)),
-                lm,
-                s,
-            )?;
-            g.product(&mut batch, planes.stop_head, s, (FFH, 0), (LOGITS, 0))?;
+            if let Some(walk) = &walk {
+                batch.flush()?;
+                g.walk(&mut batch, planes, dims, walk)?;
+                batch.flush()?;
+                g.settle(&mut batch, dims, walk)?;
+            }
             batch.finish()?;
         }
         let patch_samples = self.dims.patch_samples();
-        let logits = self.floats_from(LOGITS, 0, 2 * s)?;
+        let next = self.floats_from(LOGITS, 0, 2 * going.len())?;
         let samples = self.floats_from(SAMPLES, 0, s * patch_samples)?;
         let latents = self.floats_from(XLAT, 0, s * values)?;
         let mut answers = Vec::with_capacity(s);
-        let mut going = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
+        let mut walked = 0;
+        for (index, (row, (stop, pair))) in rows.iter().zip(stops).enumerate() {
             let seat = self
                 .seats
                 .get_mut(row.seat)
                 .and_then(Option::as_mut)
                 .ok_or_else(|| invalid("no such seat"))?;
-            let pair = [logits[2 * index], logits[2 * index + 1]];
-            let stop = flow::stops(
-                seat.patch,
-                pair[1] > pair[0],
-                seat.min_patches,
-                seat.max_patches,
-            );
             if stop {
                 seat.done = true;
             } else {
-                going.push((index, row.seat, seat.positions));
                 seat.positions += 1;
                 seat.patch += 1;
+                seat.stop_logits = [next[2 * walked], next[2 * walked + 1]];
+                walked += 1;
+            }
+            let patch = &samples[index * patch_samples..(index + 1) * patch_samples];
+            let no_number = flow::holds_no_number(pair, patch);
+            if no_number {
+                seat.done = true;
             }
             answers.push(VoxPatch {
-                samples: samples[index * patch_samples..(index + 1) * patch_samples].to_vec(),
+                samples: patch.to_vec(),
                 latents: latents[index * values..(index + 1) * values].to_vec(),
-                stop,
+                stop: stop || no_number,
                 stop_logits: pair,
+                no_number,
             });
-        }
-        if !going.is_empty() {
-            self.lm_step(device, arena, &going)?;
         }
         Ok(answers)
     }
 
-    /// **The LMs' step** of the seats that go on: each patch's embedding through the base LM (FSQ after), fused with
-    /// it into the residual LM; both rows and the patch kept in the seat's record.
-    fn lm_step(
+    /// **The records of the LMs' step** of a round's seats that go on (`going`: the round's row, the seat, the position
+    /// the step writes), written into `uploads` beside the round's own: each patch's embedding through the local
+    /// encoder and the base LM (FSQ after), fused with it into the residual LM, both rows and the patch kept in the
+    /// seat's record, and the stop head on the new base row, which decides the seat's next patch.
+    fn walk_records(
         &mut self,
         device: &MetalDevice,
-        arena: &MetalBuffer,
+        uploads: &mut Uploads,
         going: &[(usize, usize, usize)],
-    ) -> AppleResult<()> {
+    ) -> AppleResult<WalkAt> {
         let c = going.len();
         let lm = self.dims.base_lm.width;
         let values = self.dims.patch_values();
@@ -1904,14 +1931,13 @@ impl VoxEngine {
         for (_, slot, position) in going {
             lists.push(self.blocks_through(device, *slot, *position, position + 1)?);
         }
-        let mut uploads = Uploads::default();
         let lists_at: Vec<usize> = lists.iter().map(|list| uploads.u32s(list) / 4).collect();
         let latent_rows: Vec<u32> = going
             .iter()
             .flat_map(|(index, _, _)| [0_u32, *index as u32])
             .collect();
-        let latent_at = uploads.u32s(&latent_rows);
-        let (enc_tokens, enc_rows, enc_cls) = self.encoder_records(&mut uploads, c)?;
+        let latent = uploads.u32s(&latent_rows);
+        let encoder = self.encoder_records(uploads, c)?;
         let mut base_records = Vec::new();
         let mut residual_records = Vec::new();
         for ((_, _, position), list) in going.iter().zip(&lists_at) {
@@ -1921,81 +1947,101 @@ impl VoxEngine {
         let base_at = uploads.u32s(&base_records);
         let residual_at = uploads.u32s(&residual_records);
         let identity: Vec<u32> = (0..c).flat_map(|row| [0_u32, row as u32]).collect();
-        let identity_at = uploads.u32s(&identity);
-        let lm_index: Vec<u32> = going
-            .iter()
-            .map(|(_, slot, _)| (slot * stride / lm) as u32)
-            .collect();
-        let res_index: Vec<u32> = going
-            .iter()
-            .map(|(_, slot, _)| ((slot * stride + lm) / lm) as u32)
-            .collect();
-        let prev_index: Vec<u32> = going
-            .iter()
-            .map(|(_, slot, _)| ((slot * stride + 2 * lm) / values) as u32)
-            .collect();
-        let lm_at = uploads.u32s(&lm_index);
-        let res_at = uploads.u32s(&res_index);
-        let prev_at = uploads.u32s(&prev_index);
-        self.upload(&uploads)?;
-        let base_pass = Self::base_pass(c, base_at);
-        let residual_pass = self.residual_pass(c, residual_at);
-        let dims = &self.dims;
-        let planes = &self.planes;
-        let Self {
-            set,
-            kernels,
-            pipes,
-            ..
-        } = self;
-        let g = Gpu { kernels, pipes };
-        let mut batch = device.batch_beside(set, Some(arena))?;
-        g.tokens(
-            &mut batch,
+        let identity = uploads.u32s(&identity);
+        let order: Vec<u32> = (0..c).map(|row| row as u32).collect();
+        let order = uploads.u32s(&order);
+        let index = |of: &dyn Fn(usize) -> usize| -> Vec<u32> {
+            going.iter().map(|(_, slot, _)| of(*slot) as u32).collect()
+        };
+        let lm_index = uploads.u32s(&index(&|slot| slot * stride / lm));
+        let res_index = uploads.u32s(&index(&|slot| (slot * stride + lm) / lm));
+        let prev_index = uploads.u32s(&index(&|slot| (slot * stride + 2 * lm) / values));
+        Ok(WalkAt {
+            rows: c,
+            latent,
+            encoder,
+            identity,
+            base: Self::base_pass(c, base_at),
+            residual: self.residual_pass(c, residual_at),
+            lm: lm_index,
+            res: res_index,
+            prev: prev_index,
+            order,
+            residual_rows: self.set[WALK_ROWS].byte_len() / 2,
+        })
+    }
+}
+
+/// **Where a round's LMs' step reads its records** ([`VoxEngine::walk_records`]), byte offsets in [`RECORDS`].
+struct WalkAt {
+    rows: usize,
+    latent: usize,
+    encoder: (usize, usize, usize),
+    identity: usize,
+    base: StackPass,
+    residual: StackPass,
+    lm: usize,
+    res: usize,
+    prev: usize,
+    /// The step's rows in order (`0..rows`), where [`WALK_ROWS`] and [`WALK_PATCH`] hold them.
+    order: usize,
+    /// The byte where [`WALK_ROWS`]' residual rows begin.
+    residual_rows: usize,
+}
+
+impl<'a> Gpu<'a> {
+    /// **The LMs' step** [`WalkAt`] describes: the round's patches through the local encoder, the base LM, FSQ and the
+    /// residual LM, the patch and both new rows kept in [`WALK_PATCH`] and [`WALK_ROWS`] (no buffer the VAE writes, so the
+    /// two run side by side), then the stop head on the new base rows; [`Self::settle`] copies them into the records.
+    fn walk(
+        &self,
+        batch: &mut MetalBatch<'a>,
+        planes: &VoxPlanes,
+        dims: &VoxShape,
+        at: &WalkAt,
+    ) -> Result<(), MetalError> {
+        let c = at.rows;
+        let lm = dims.base_lm.width;
+        let values = dims.patch_values();
+        self.tokens(
+            batch,
             [XLAT, XLAT, XLAT, XLAT],
-            records(latent_at),
-            (GATHER, values, 0, false),
+            records(at.latent),
+            (WALK_PATCH, values, 0, false),
             values,
             c,
         )?;
-        g.encode_patches(
-            &mut batch,
-            planes,
-            dims,
-            c,
-            (GATHER, 0),
-            (enc_tokens, enc_rows, enc_cls),
-        )?;
-        g.tokens(
-            &mut batch,
+        self.encode_patches(batch, planes, dims, (0, c), (WALK_PATCH, 0), at.encoder)?;
+        self.tokens(
+            batch,
             [EMB, EMB, EMB, EMB],
-            records(identity_at),
+            records(at.identity),
             (HIDDEN, lm, 0, false),
             lm,
             c,
         )?;
-        g.tokens(
-            &mut batch,
+        self.tokens(
+            batch,
             [EMB, EMB, EMB, EMB],
-            records(identity_at),
+            records(at.identity),
             (FUSE, 2 * lm, lm, true),
             lm,
             c,
         )?;
-        Gpu::stack(&g, &mut batch, &planes.base, &base_pass, planes.rope)?;
-        g.fsq(&mut batch, planes, dims, c, (OUT, 0), (AUX, 0))?;
-        g.tokens(
-            &mut batch,
+        Gpu::stack(self, batch, &planes.base, &at.base, planes.rope)?;
+        self.fsq(batch, planes, dims, c, (OUT, 0), (AUX, 0))?;
+        self.tokens(
+            batch,
             [AUX, AUX, AUX, AUX],
-            records(identity_at),
+            records(at.identity),
             (FUSE, 2 * lm, 0, true),
             lm,
             c,
         )?;
-        g.scatter(&mut batch, (AUX, 0), lm_at, (STATE, lm, 0), lm, c)?;
-        g.product(&mut batch, planes.fusion.product, c, (FUSE, 0), (DELTA, 0))?;
-        g.bias_act(
-            &mut batch,
+        self.scatter(batch, (AUX, 0), at.order, (WALK_ROWS, lm, 0), lm, c)?;
+        self.product(batch, planes.fusion.product, c, (FUSE, 0), (DELTA, 0))?;
+        self.bias_act(
+            batch,
             (DELTA, 0),
             planes.fusion.bias,
             Act::None,
@@ -2004,24 +2050,77 @@ impl VoxEngine {
             lm,
             c,
         )?;
-        Gpu::stack(
-            &g,
-            &mut batch,
-            &planes.residual,
-            &residual_pass,
-            planes.rope,
+        Gpu::stack(self, batch, &planes.residual, &at.residual, planes.rope)?;
+        self.scatter(
+            batch,
+            (OUT, 0),
+            at.order,
+            (WALK_ROWS, lm, at.residual_rows / 4),
+            lm,
+            c,
         )?;
-        g.scatter(&mut batch, (OUT, 0), res_at, (STATE, lm, 0), lm, c)?;
-        g.scatter(
-            &mut batch,
-            (GATHER, 0),
-            prev_at,
+        self.stop_head(batch, planes, lm, c, (WALK_ROWS, at.identity))
+    }
+
+    /// **The LMs' step's rows into the seats' records** ([`STATE`]): the base and residual rows and the patch, after
+    /// both the step and the VAE (which writes the records' contexts) landed.
+    fn settle(
+        &self,
+        batch: &mut MetalBatch<'a>,
+        dims: &VoxShape,
+        at: &WalkAt,
+    ) -> Result<(), MetalError> {
+        let lm = dims.base_lm.width;
+        let values = dims.patch_values();
+        let c = at.rows;
+        self.scatter(batch, (WALK_ROWS, 0), at.lm, (STATE, lm, 0), lm, c)?;
+        self.scatter(
+            batch,
+            (WALK_ROWS, at.residual_rows),
+            at.res,
+            (STATE, lm, 0),
+            lm,
+            c,
+        )?;
+        self.scatter(
+            batch,
+            (WALK_PATCH, 0),
+            at.prev,
             (STATE, values, 0),
             values,
             c,
+        )
+    }
+
+    /// **The stop head** on `rows` base rows of `source` (`at` their records): its two logits a row into [`LOGITS`].
+    fn stop_head(
+        &self,
+        batch: &mut MetalBatch<'a>,
+        planes: &VoxPlanes,
+        lm: usize,
+        rows: usize,
+        (source, at): (usize, usize),
+    ) -> Result<(), MetalError> {
+        self.tokens(
+            batch,
+            [source, source, source, source],
+            records(at),
+            (AUXH, lm, 0, true),
+            lm,
+            rows,
         )?;
-        batch.finish()?;
-        Ok(())
+        self.product(batch, planes.stop_proj.product, rows, (AUXH, 0), (DELTA, 0))?;
+        self.bias_act(
+            batch,
+            (DELTA, 0),
+            planes.stop_proj.bias,
+            Act::Silu,
+            None,
+            Some((FFH, 0, lm)),
+            lm,
+            rows,
+        )?;
+        self.product(batch, planes.stop_head, rows, (FFH, 0), (LOGITS, 0))
     }
 }
 
@@ -2333,13 +2432,14 @@ impl<'a> Gpu<'a> {
         )
     }
 
-    /// **The local encoder** over `patches` patches of f32 latents at `latents`: their embeddings in [`EMB`].
+    /// **The local encoder** over `patches` patches of f32 latents at `latents`: their embeddings in [`EMB`] from row
+    /// `first` on (the records name a chunk's patches from zero).
     fn encode_patches(
         &self,
         batch: &mut MetalBatch<'a>,
         planes: &VoxPlanes,
         dims: &VoxShape,
-        patches: usize,
+        (first, patches): (usize, usize),
         latents: (usize, usize),
         (tokens_at, rows_at, cls_at): (usize, usize, usize),
     ) -> Result<(), MetalError> {
@@ -2393,7 +2493,7 @@ impl<'a> Gpu<'a> {
             (DELTA, 0),
             planes.enc_to_lm.bias,
             Act::None,
-            Some((EMB, 0, lm)),
+            Some((EMB, first * lm, lm)),
             None,
             lm,
             patches,
@@ -2545,10 +2645,14 @@ impl<'a> Gpu<'a> {
         accumulate: bool,
         period: usize,
     ) -> Result<(), MetalError> {
-        if weight.count != n * k || !n.is_multiple_of(32) || !k.is_multiple_of(32) {
+        if weight.count != n * k
+            || !n.is_multiple_of(32)
+            || !k.is_multiple_of(32)
+            || !weight.offset.is_multiple_of(16)
+        {
             return Err(invalid(format!(
-                "a VAE product of {n} x {k} over {} weights",
-                weight.count
+                "a VAE product of {n} x {k} over {} weights at byte {}",
+                weight.count, weight.offset
             )));
         }
         dispatch(

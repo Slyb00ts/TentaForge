@@ -26,6 +26,12 @@ pub const SPEECH_MAX_PATCH_FLOATS: u32 = 65_536;
 /// The largest text vocabulary a model may answer.
 pub const SPEECH_MAX_TEXT_VOCAB: u32 = 1 << 24;
 
+/// `stop` of an `OK` [`SpeechStepAnswerRepr`]: the row held no number (its stop logits or its samples were not finite,
+/// `tenta_tts::voxcpm2::flow::holds_no_number`), so it wrote no samples and its seat steps no more; the host ends the
+/// request with an error and names the row on stderr (ADR-0013 amendment of 2026-12-17 on speech patches, its note of
+/// 2026-12-18).
+pub const SPEECH_STOP_NO_NUMBER: u32 = 2;
+
 /// `kind` of a [`SpeechPositionRepr`]: a text id, `value < text_vocab`.
 pub const SPEECH_POSITION_TEXT: u32 = 0;
 /// `kind` of a [`SpeechPositionRepr`]: an audio position, `value` the index of a patch of the prompt's latents.
@@ -571,7 +577,7 @@ pub fn admit_speech_rows(
 /// ```text
 /// offset  width  field
 /// 0       8      samples  (written into the row's destination: patch_samples on OK, zero otherwise)
-/// 8       4      stop     (1 where the seat steps no more, else 0)
+/// 8       4      stop     (1 where the seat steps no more, 2 where the row held no number, else 0)
 /// 12      4      status   (OK, or the row's own refusal)
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,13 +596,28 @@ impl SpeechStepAnswerRepr {
         status: u32::MAX,
     };
 
+    /// The answer of a row that held no number ([`SPEECH_STOP_NO_NUMBER`]): `OK`, no samples, its seat ended.
+    pub const NO_NUMBER: Self = Self {
+        samples: 0,
+        stop: SPEECH_STOP_NO_NUMBER,
+        status: 0,
+    };
+
+    /// Whether the row held no number ([`Self::NO_NUMBER`]).
+    #[must_use]
+    pub const fn holds_no_number(&self) -> bool {
+        self.status == crate::plugin::status::Status::OK.0 && self.stop == SPEECH_STOP_NO_NUMBER
+    }
+
     /// **A row's answer held to its rules**: an `OK` row wrote exactly `patch_samples` samples into a destination that
-    /// holds them and a stop flag of zero or one; any other row wrote nothing, stops nothing and carries a status that
-    /// is not [`Self::UNWRITTEN`]'s.
+    /// holds them and a stop flag of zero or one, or is [`Self::NO_NUMBER`] (no samples); any other row wrote nothing,
+    /// stops nothing and carries a status that is not [`Self::UNWRITTEN`]'s.
     pub fn admit(&self, info: &SpeechPatchesInfoRepr, destination_len: usize) -> PluginResult<()> {
         let ok = self.status == crate::plugin::status::Status::OK.0;
         let sound = self.status != u32::MAX
-            && if ok {
+            && if self.holds_no_number() {
+                self.samples == 0
+            } else if ok {
                 self.samples == u64::from(info.patch_samples)
                     && self.samples <= destination_len as u64
                     && self.stop <= 1
@@ -608,5 +629,43 @@ impl SpeechStepAnswerRepr {
         } else {
             Err(malformed(GroupFunction::StepSpeechRows))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_with_no_number_is_admitted_only_with_no_samples() {
+        let info = SpeechPatchesInfoRepr {
+            patch_samples: 4,
+            ..SpeechPatchesInfoRepr::UNWRITTEN
+        };
+        assert!(SpeechStepAnswerRepr::NO_NUMBER.holds_no_number());
+        assert!(SpeechStepAnswerRepr::NO_NUMBER.admit(&info, 4).is_ok());
+        let wrote = SpeechStepAnswerRepr {
+            samples: 4,
+            ..SpeechStepAnswerRepr::NO_NUMBER
+        };
+        assert!(
+            wrote.admit(&info, 4).is_err(),
+            "a row with no number writes no samples"
+        );
+        let refused = SpeechStepAnswerRepr {
+            status: crate::plugin::status::Status::INVALID.0,
+            ..SpeechStepAnswerRepr::NO_NUMBER
+        };
+        assert!(!refused.holds_no_number());
+        assert!(
+            refused.admit(&info, 4).is_err(),
+            "a refused row stops nothing"
+        );
+        let past = SpeechStepAnswerRepr {
+            samples: 4,
+            stop: SPEECH_STOP_NO_NUMBER + 1,
+            status: 0,
+        };
+        assert!(past.admit(&info, 4).is_err());
     }
 }

@@ -160,6 +160,9 @@ impl VoxEngine {
         let patches = self.step(device, arena, &round)?;
         for ((index, _), patch) in chosen.into_iter().zip(patches) {
             match patch {
+                Ok(patch) if patch.no_number => {
+                    answers[index] = SpeechStepAnswerRepr::NO_NUMBER;
+                }
                 Ok(patch) => {
                     let written = destinations
                         .get_mut(index)

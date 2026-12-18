@@ -115,9 +115,30 @@ pub const fn stops(patch: u32, stop_chosen: bool, min_patches: u32, max_patches:
     (stop_chosen && patch > min_patches) || patch + 1 >= max_patches
 }
 
+/// **Whether a patch held no number** (group 51's `SPEECH_STOP_NO_NUMBER`, ADR-0013 amendment of 2026-12-17 on speech
+/// patches, its note of 2026-12-18): the stop logits that decided it, or any of its samples, not finite. A choice over
+/// a NaN is no choice (`stop_logits[1] > stop_logits[0]` is false, so the seat would speak to its last patch), so every
+/// backend answers such a row as no number, its seat ended, and writes none of its samples.
+#[must_use]
+pub fn holds_no_number(stop_logits: [f32; 2], samples: &[f32]) -> bool {
+    !stop_logits
+        .iter()
+        .chain(samples)
+        .all(|value| value.is_finite())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_holds_no_number_where_a_stop_logit_or_a_sample_is_not_finite() {
+        assert!(!holds_no_number([0.5, -1.0], &[0.0, 1.0, -0.25]));
+        assert!(holds_no_number([f32::NAN, 0.0], &[0.0]));
+        assert!(holds_no_number([0.0, f32::INFINITY], &[0.0]));
+        assert!(holds_no_number([0.0, 1.0], &[0.0, f32::NAN]));
+        assert!(holds_no_number([0.0, 1.0], &[f32::NEG_INFINITY]));
+    }
 
     #[test]
     fn ten_steps_walk_upstreams_grid_and_skip_one() {

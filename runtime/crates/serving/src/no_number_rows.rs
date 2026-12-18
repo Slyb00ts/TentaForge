@@ -74,6 +74,19 @@ pub(crate) fn row(
     );
 }
 
+/// Names a speech row a backend answered as holding no number (group 51's `SPEECH_STOP_NO_NUMBER`): its stop logits or
+/// its samples were not finite; `index` is its place among the call's rows, `patch` the patch it was to speak.
+pub(crate) fn speech(index: usize, slot: u32, patch: u32, call: impl Fn() -> String) {
+    name(
+        "step_speech_rows",
+        index,
+        slot,
+        u64::from(patch),
+        "speech-patch-no-number",
+        &call,
+    );
+}
+
 fn name(
     word: &'static str,
     index: usize,

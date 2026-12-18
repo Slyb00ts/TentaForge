@@ -641,8 +641,10 @@ kernel void vox_last(device const float *x [[buffer(0)]],
 // ---------------------------------------------------------------------------------------------------------------
 // vox_gemm: `C[m][n] = (accumulate ? C[m][n] : 0) + sum_k A[m][k] W[n][k] + bias[n % period]` in f32 on the SIMD
 // group matrices: a threadgroup of four SIMD groups a 32 x 64 tile, each SIMD group 16 x 32 (2 x 4 matrices of 8 x 8),
-// A staged 32 rows by 32 k in threadgroup memory (zeros past M), W read in place. N a multiple of 64 or of 32 (a
-// half tile), K of 32. The sum runs k in order, so a row is the same in any batch.
+// A (32 rows) and W (64 rows) staged by 32 k in threadgroup memory in four-value loads (zeros past M and N), an 8-row
+// block past M given no product. N a multiple of 32 (a half tile), K of 32, A's rows, W and its offset whole four-value
+// runs. The sum runs k in order in the same 8 x 8 x 8 steps, so a row is the same in any batch, and the same bits as the
+// product that read W in place (evidence/TF-P02-082/apple-voxcpm2-vae-product-staged-20261218.md).
 // w: 0 M, 1 N, 2 K, 3 lda, 4 ldc, 5 accumulate, 6 bias period.
 // ---------------------------------------------------------------------------------------------------------------
 // `vox_gemm_ha` is the same product over half rows of A, each widened exactly: the guard's diagnostic of a DiT whose
@@ -655,8 +657,10 @@ kernel void vox_gemm_t(device const TA *a [[buffer(0)]],
                      constant P16 &p [[buffer(4)]],
                      uint2 group [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float a_tile[32 * 32];
-    threadgroup float c_tile[32 * 64];
+    // A then W while the sum runs, the C tile after it
+    threadgroup float shared[32 * 32 + 64 * 32];
+    threadgroup float *a_tile = shared;
+    threadgroup float *w_tile = shared + 32 * 32;
     const uint M = p.w[0], N = p.w[1], K = p.w[2], lda = p.w[3], ldc = p.w[4];
     const uint m0 = group.y * 32, n0 = group.x * 64;
     const uint simd = tid / 32;
@@ -669,9 +673,21 @@ kernel void vox_gemm_t(device const TA *a [[buffer(0)]],
         }
     }
     for (uint k0 = 0; k0 < K; k0 += 32) {
-        for (uint e = tid; e < 32 * 32; e += 128) {
-            const uint r = e / 32, k = e % 32;
-            a_tile[e] = m0 + r < M ? float(a[ulong(m0 + r) * lda + k0 + k]) : 0.0f;
+        for (uint e = tid; e < 32 * 8; e += 128) {
+            const uint r = e / 8, k = (e % 8) * 4;
+            float4 v = 0.0f;
+            if (m0 + r < M) {
+                v = float4(*(device const vec<TA, 4> *)(a + ulong(m0 + r) * lda + k0 + k));
+            }
+            *(threadgroup float4 *)(a_tile + r * 32 + k) = v;
+        }
+        for (uint e = tid; e < 64 * 8; e += 128) {
+            const uint r = e / 8, k = (e % 8) * 4;
+            float4 v = 0.0f;
+            if (n0 + r < N) {
+                v = *(device const float4 *)(w + ulong(n0 + r) * K + k0 + k);
+            }
+            *(threadgroup float4 *)(w_tile + r * 32 + k) = v;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (live) {
@@ -680,9 +696,12 @@ kernel void vox_gemm_t(device const TA *a [[buffer(0)]],
                 simdgroup_load(am[0], a_tile + (sm) * 32 + kk, 32);
                 simdgroup_load(am[1], a_tile + (sm + 8) * 32 + kk, 32);
                 for (uint j = 0; j < 4; ++j) {
-                    simdgroup_load(wm[j], w + ulong(n0 + sn + 8 * j) * K + k0 + kk, K, ulong2(0, 0), true);
+                    simdgroup_load(wm[j], w_tile + (sn + 8 * j) * 32 + kk, 32, ulong2(0, 0), true);
                 }
                 for (uint i = 0; i < 2; ++i) {
+                    if (m0 + sm + 8 * i >= M) {
+                        break;
+                    }
                     for (uint j = 0; j < 4; ++j) {
                         simdgroup_multiply_accumulate(acc[i][j], am[i], wm[j], acc[i][j]);
                     }
@@ -691,6 +710,7 @@ kernel void vox_gemm_t(device const TA *a [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup float *c_tile = shared;
     if (live) {
         for (uint i = 0; i < 2; ++i) {
             for (uint j = 0; j < 4; ++j) {
