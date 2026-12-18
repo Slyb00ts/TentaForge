@@ -62,8 +62,9 @@ fn invalid(reason: impl Into<String>) -> EngineError {
     EngineError(format!("voxcpm2: {}", reason.into()))
 }
 
-/// **Where a target runs the tiny step tile** ([`tiny_step`]): from `from` tokens to `to` on every plane, and to
-/// `large_to` on a plane of at least [`TINY_PAST_16_VALUES`] weights. All four tiles answer the same bits
+/// **Where a target runs the tiny step tile** ([`tiny_step`]): on a plane of at most `most_rows` rows, from `from` tokens to
+/// `to`, to `large_to` on a plane of at least [`TINY_PAST_16_VALUES`] weights and to `narrow_to` on a plane of at most
+/// 1,024 rows. All four tiles answer the same bits
 /// (`the_step_tiles_answer_the_same_bits`), so a row is speed alone; the bounds are a function of a product's own token
 /// count, never of who asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub(crate) struct TinyRows {
     from: u32,
     to: u32,
     large_to: u32,
+    most_rows: u32,
+    narrow_to: u32,
 }
 
 /// **The tiny tile's rows by target** (`the_step_tiles_timed_on_the_release`, the release's layers, L2 cold).
@@ -91,11 +94,15 @@ const fn tiny_rows(target: Target) -> TinyRows {
             from: 1,
             to: 8,
             large_to: 8,
+            most_rows: u32::MAX,
+            narrow_to: 0,
         },
         Target::Sm89 | Target::Sm121a => TinyRows {
             from: 1,
             to: 16,
             large_to: q8_gemm_f16::F16_TINY_LIMIT,
+            most_rows: u32::MAX,
+            narrow_to: 0,
         },
     }
 }
@@ -105,18 +112,22 @@ const fn tiny_rows(target: Target) -> TinyRows {
 const fn tiny_step(rows: TinyRows, n: u32, k: u32, m: u32) -> bool {
     m >= rows.from
         && m <= q8_gemm_f16::F16_TINY_LIMIT
-        && (m <= rows.to || (m <= rows.large_to && n as u64 * k as u64 >= TINY_PAST_16_VALUES))
+        && n <= rows.most_rows
+        && (m <= rows.to
+            || (m <= rows.large_to && n as u64 * k as u64 >= TINY_PAST_16_VALUES)
+            || (n <= 1024 && m <= rows.narrow_to))
 }
 
 /// The weights from which a plane runs the tiny tile past 16 tokens ([`tiny_step`]): 1,024 x 4,096.
 const TINY_PAST_16_VALUES: u64 = 4 << 20;
 
-/// **Whether a step product of `n` rows over `m` tokens runs the small-token tile** (past [`tiny_step`]): to 64 tokens,
-/// and to 96 on a plane of at most 1,024 rows, whose pairs blocks are too few to fill the card. Measured on the GB10 over
-/// the release's layers, L2 cold: at 44 tokens the small tile is the fastest on every plane, at 88 on the DiT's o (24.6
-/// against the half pairs tile's 27.9 us) and down (47.4 against 52.0) alone.
-const fn small_step(n: u32, m: u32) -> bool {
-    m <= 64 || (m <= 96 && n <= 1024)
+/// **Whether a step product of `n` rows over `m` tokens runs the small-token tile** (past [`tiny_step`]) on a target whose
+/// row is `rows` ([`pairs_rows`]): to `small_to` tokens, and to `small_narrow_to` on a plane of at most 1,024 rows, whose
+/// pairs blocks are too few to fill the card. Every row but sm_86's `Q4_K` row runs it to 64 and to 96, measured on the
+/// GB10 over the release's layers, L2 cold: at 44 tokens the small tile is the fastest on every plane, at 88 on the DiT's
+/// o (24.6 against the half pairs tile's 27.9 us) and down (47.4 against 52.0) alone.
+const fn small_step(rows: PairsRows, n: u32, m: u32) -> bool {
+    q8_gemm_f16::f16_small(m) && (m <= rows.small_to || (m <= rows.small_narrow_to && n <= 1024))
 }
 
 /// **Where a target runs the pairs step tiles** ([`pairs_step`]): to `to` tokens on a plane of at most `most_rows` rows,
@@ -130,6 +141,9 @@ pub(crate) struct PairsRows {
     /// The most rows and columns of a plane the long pairs tile runs where it saves a wave ([`pairs_long`]), zero none.
     long_rows: u32,
     long_k: u32,
+    /// The most tokens the small-token tile runs, on every plane and on a plane of at most 1,024 rows ([`small_step`]).
+    small_to: u32,
+    small_narrow_to: u32,
     short_to: u32,
     short_narrow_to: u32,
     large_to: u32,
@@ -193,6 +207,8 @@ const fn pairs_rows(target: Target) -> PairsRows {
         Target::Sm86 => PairsRows {
             long_rows: 8192,
             long_k: 2048,
+            small_to: 64,
+            small_narrow_to: 96,
             short_to: 128,
             short_narrow_to: 256,
             large_to: 512,
@@ -205,6 +221,8 @@ const fn pairs_rows(target: Target) -> PairsRows {
         Target::Sm89 | Target::Sm121a => PairsRows {
             long_rows: 0,
             long_k: 0,
+            small_to: 64,
+            small_narrow_to: 96,
             short_to: 0,
             short_narrow_to: 0,
             large_to: 128,
@@ -224,14 +242,29 @@ const fn pairs_rows(target: Target) -> PairsRows {
 /// bytes, so the small tile's fewer blocks read the narrow planes as fast: the LMs' qkv at 8 tokens 23.7 us on the tiny
 /// tile against 21.4 on the small, their down 55.5 against 48.6, while the gate|ups keep the tiny tile (the LMs' at 16
 /// 85.3 against 105.9, the DiT's 32.8 against 36.3) and at one token every large plane does (the LMs' down 50.4 against
-/// 56.6). sm_89 keeps the GB10's row; the 3090 keeps the Q8 row until it times its own.
+/// 56.6). sm_89 keeps the GB10's row.
+///
+/// The 3090 (sm_86, 2026-12-18, two runs): to 8 tokens on a plane of at most 2,560 rows and to 22 on one of at most 1,024,
+/// never on a gate|up. Its `Q4_K` one-warp blocks pay the dequantisation's arithmetic for fewer tokens than the small
+/// tile's, so the gate|ups read faster on the small tile from one token (the LMs' at 1 and 8 31.5 and 32.4 us against
+/// 36.5 and 42.6, the DiT's 12.6 and 14.0 against 15.6 and 26.1), while the narrow planes keep the tiny tile (the LMs'
+/// qkv, o and down at 8 11.3, 10.1 and 25.2 against 12.1, 12.1 and 32.3; the DiT's o and down at 22, one seat's DiT,
+/// 11.1 and 18.6 against 12.5 and 22.7).
 const fn q4k_tiny_rows(target: Target) -> TinyRows {
     match target {
-        Target::Sm86 => tiny_rows(target),
+        Target::Sm86 => TinyRows {
+            from: 1,
+            to: 8,
+            large_to: 8,
+            most_rows: 2560,
+            narrow_to: 22,
+        },
         Target::Sm89 | Target::Sm121a => TinyRows {
             from: 1,
             to: 1,
             large_to: 16,
+            most_rows: u32::MAX,
+            narrow_to: 0,
         },
     }
 }
@@ -246,20 +279,43 @@ const fn q4k_tiny_rows(target: Target) -> TinyRows {
 /// half tile against the half tile's 47.4 and 121.8; at 385 (a prompt) the LMs' qkv, o, gate|up and down 115.8, 116.6,
 /// 538.6 and 318.7 on the pairs tile against the wide's 150.5, 147.2, 607.2 and 440.5. Summed over every timed shape and
 /// token count the row costs 20.05 ms against 19.83 for the fastest tile of each cell, where the Q8 rows cost 22.52.
-/// sm_89 keeps the GB10's row; the 3090 keeps the Q8 row until it times its own.
+/// sm_89 keeps the GB10's row.
+///
+/// The 3090 (sm_86, 2026-12-18, 82 SMs, two runs): the small tile to 176 tokens on a plane of at most 1,024 rows, the
+/// short half tile to 256 on 2,560 rows and to 704 on 1,024, the pairs tile on every other plane to 704, never the half
+/// tile, the long pairs tile or the wide tile. Summed over every timed shape and token count the row costs 14.99 ms
+/// against 14.83 for the fastest tile of each cell, where the Q8 rows cost 16.66 on the `Q4_K` planes:
+/// - the half tile (two warps by 64 tokens) loses everywhere: the DiT's o and down at 352 (16 seats) 61.9 and 123.2 us
+///   against the short half tile's 46.6 and 89.1, the LMs' down at 129 185.2 against 89.3;
+/// - the small tile runs the DiT's o and down to 176 (eight seats) 27.2 and 51.4 against the short half tile's 29.9 and
+///   57.0, at 129 19.5 and 35.6 against 28.3 and 54.7;
+/// - the DiT's qkv at 176 runs the short half tile level with the pairs tile (27.2) where the Q8 rows' half tile took
+///   35.0;
+/// - the LMs' planes keep the pairs tile past 512, where the Q8 rows run the wide tile: their qkv, o, gate|up and down
+///   at 704 139.1, 131.3, 623.6 and 389.6 against 195.7, 181.5, 768.0 and 516.9;
+/// - the long pairs tile's `Q4_K` form holds 58,368 B of dynamic shared memory, one block an SM: the DiT's gate|up at 385
+///   203.6 against the pairs tile's 153.1; it is the fastest tile of one cell alone, the DiT's o at 704 by 0.6 %.
 const fn q4k_pairs_rows(target: Target) -> PairsRows {
     match target {
-        // the long pairs tile's `Q4_K` form holds 58,368 B of dynamic shared memory, one block an SM: off until the 3090
-        // times its `Q4_K` rows (the DiT's o at 352 tokens 77.5 us against the pairs tile's 65.5, its gate|up 198.8 against
-        // 174.5)
         Target::Sm86 => PairsRows {
             long_rows: 0,
             long_k: 0,
-            ..pairs_rows(target)
+            small_to: 64,
+            small_narrow_to: 176,
+            short_to: 256,
+            short_narrow_to: 704,
+            large_to: 704,
+            square_to: 0,
+            to: 704,
+            most_rows: u32::MAX,
+            half_to: 0,
+            half_narrow_to: 0,
         },
         Target::Sm89 | Target::Sm121a => PairsRows {
             long_rows: 0,
             long_k: 0,
+            small_to: 64,
+            small_narrow_to: 96,
             short_to: 128,
             short_narrow_to: 256,
             large_to: 704,
@@ -357,7 +413,7 @@ fn wide_before_a_tail(
         || tail > 64
         || main == 0
         || multiprocessors == 0
-        || small_step(n, m)
+        || small_step(pairs, n, m)
         || pairs_step(pairs, n, k, m).is_some()
         || !q8_gemm_f16::step_wide(n, m, multiprocessors)
     {
@@ -930,7 +986,8 @@ impl Kernels {
     fn step_tile(&self, (tiny, pairs): (TinyRows, PairsRows), n: u32, k: u32, m: u32) -> StepTile {
         if tiny_step(tiny, n, k, m) && q8_gemm_f16::f16_tiny_launch_config(k, n, m).is_some() {
             StepTile::Tiny
-        } else if small_step(n, m) && q8_gemm_f16::f16_small_launch_config(k, n, m).is_some() {
+        } else if small_step(pairs, n, m) && q8_gemm_f16::f16_small_launch_config(k, n, m).is_some()
+        {
             StepTile::Small
         } else if let Some(tile) = pairs_step(pairs, n, k, m) {
             match tile {

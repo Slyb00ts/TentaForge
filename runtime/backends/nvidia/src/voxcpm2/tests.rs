@@ -3229,6 +3229,23 @@ fn the_pairs_rows_pick_each_targets_tiles() {
         176,
         82
     ));
+    // sm_86's `Q4_K` row: the tiny tile never on a gate|up and to 22 tokens on 1,024 rows, the small tile to 176 on 1,024
+    // rows, the short half tile to 256 on 2,560 rows and to 704 on 1,024, never the half tile, the pairs tile to 704
+    let (tiny, q4k) = (
+        super::q4k_tiny_rows(Target::Sm86),
+        super::q4k_pairs_rows(Target::Sm86),
+    );
+    assert!(super::tiny_step(tiny, 2048, 6144, 8) && !super::tiny_step(tiny, 2048, 6144, 12));
+    assert!(!super::tiny_step(tiny, 8192, 1024, 1) && !super::tiny_step(tiny, 12_288, 2048, 1));
+    assert!(super::tiny_step(tiny, 1024, 4096, 22) && !super::tiny_step(tiny, 2560, 1024, 22));
+    assert!(super::small_step(q4k, 1024, 176) && !super::small_step(q4k, 1024, 177));
+    assert!(super::small_step(q4k, 8192, 64) && !super::small_step(q4k, 2560, 88));
+    assert!(super::small_step(sm86, 1024, 96) && !super::small_step(sm86, 1024, 97));
+    assert_eq!(pairs_step(q4k, 2560, 1024, 176), Some(PairsTile::HalfShort));
+    assert_eq!(pairs_step(q4k, 2560, 2048, 257), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(q4k, 1024, 4096, 704), Some(PairsTile::HalfShort));
+    assert_eq!(pairs_step(q4k, 12_288, 2048, 704), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(q4k, 2048, 6144, 641), Some(PairsTile::Pairs));
     // the short half tile: on sm_86 to 128 tokens on 2,560 rows and to 256 on 1,024; never on the GB10
     assert_eq!(pairs_step(sm86, 2560, 1024, 88), Some(PairsTile::HalfShort));
     assert_eq!(
