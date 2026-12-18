@@ -1043,7 +1043,30 @@ fn the_step_tiles_answer_the_same_bits() {
             m,
         );
         assert!(same(&reference, &wide), "wide k {k} n {n}");
-        for rows in [1usize, 7, 16, 22, 32, 39, 64] {
+        for rows in [1usize, 7, 16, 22, 32, 39, 44, 64, 65, 88, 130, 176] {
+            for (tile, function, config) in [
+                (
+                    "pairs",
+                    &kernels.step_pairs,
+                    q8_gemm_f16::f16_step_pairs_launch_config(k32, n32, rows as u32),
+                ),
+                (
+                    "pairs half",
+                    &kernels.step_pairs_half,
+                    q8_gemm_f16::f16_step_pairs_half_launch_config(k32, n32, rows as u32),
+                ),
+                (
+                    "wide",
+                    &kernels.step_wide,
+                    q8_gemm_f16::f16_step_wide_launch_config(k32, n32, rows as u32),
+                ),
+            ] {
+                let answer = run(function, config, rows);
+                assert!(
+                    same(&answer, &reference[..rows * n]),
+                    "{tile} k {k} n {n} m {rows}"
+                );
+            }
             if let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k32, n32, rows as u32) {
                 let tiny = run(&kernels.step_tiny, Some(config), rows);
                 assert!(
@@ -1070,7 +1093,7 @@ fn the_step_tiles_answer_the_same_bits() {
                 "narrow k {k} n {n} m {rows}"
             );
         }
-        eprintln!("k {k} n {n}: the four tiles agree bit for bit");
+        eprintln!("k {k} n {n}: the six tiles agree bit for bit at every row count");
     }
 }
 
@@ -1265,7 +1288,7 @@ fn a_round_for_the_profiler() {
     let station = prompt_ids(&bench.oracle, &case.ids());
     let steps = flow::schedule(flow::DEFAULT_STEPS);
     let (latent, frames) = (model.dims.latent, model.dims.patch_frames);
-    for count in [1usize, 8] {
+    for count in [1usize, 8, 16] {
         let prompts = vec![station.clone(); count];
         let pool = pool_for(model, count, 64);
         let scratch = model.scratch(station.len(), count).expect("scratch");
@@ -1344,7 +1367,7 @@ fn the_step_tiles_timed_on_the_release() {
                 pick(&stack.layers[0], part).k(),
             );
             let bytes = (n * kk) as f64 * 272.0 / 256.0;
-            for m in [1usize, 8, 16, 22, 44, 88, 176] {
+            for m in [1usize, 8, 16, 22, 32, 44, 88, 176, 352, 704] {
                 let x = model.card().alloc(m * kk * 2).expect("x");
                 x.fill(0x3c).expect("x");
                 let out = model.card().alloc(m * n * 4).expect("out");
@@ -1369,6 +1392,18 @@ fn the_step_tiles_timed_on_the_release() {
                         "wide",
                         &k.step_wide,
                         q8_gemm_f16::f16_step_wide_launch_config(kk as u32, n as u32, m as u32),
+                    ),
+                    (
+                        "pairs",
+                        &k.step_pairs,
+                        q8_gemm_f16::f16_step_pairs_launch_config(kk as u32, n as u32, m as u32),
+                    ),
+                    (
+                        "half",
+                        &k.step_pairs_half,
+                        q8_gemm_f16::f16_step_pairs_half_launch_config(
+                            kk as u32, n as u32, m as u32,
+                        ),
                     ),
                 ] {
                     let Some(config) = config else { continue };

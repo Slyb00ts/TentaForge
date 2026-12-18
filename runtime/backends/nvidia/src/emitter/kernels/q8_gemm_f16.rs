@@ -56,6 +56,11 @@ struct Geometry {
     /// Blocks of 32 elements of `k` one stage of the Q8 and of the affine product holds.
     q8_blocks: u32,
     affine_blocks: u32,
+    /// The 16-row weight fragments a warp answers (1, or 2: each token fragment it reads feeds two `mma`).
+    frags: u32,
+    /// The activations staged by 8-byte copies in the order a lane reads them (its four halves of each `k16` half side
+    /// by side), so one 16-byte read gives both halves of a token fragment.
+    paired: bool,
 }
 
 impl Geometry {
@@ -66,6 +71,8 @@ impl Geometry {
         small: false,
         q8_blocks: 1,
         affine_blocks: 2,
+        frags: 1,
+        paired: false,
     };
     /// The wide step tile ([`q8_step_gemm_f16_wide`]): 128 weight rows by 128 tokens, two blocks of `k` a stage.
     const STEPS_WIDE: Self = Self {
@@ -75,6 +82,8 @@ impl Geometry {
         small: false,
         q8_blocks: 2,
         affine_blocks: 2,
+        frags: 1,
+        paired: false,
     };
     // three stages: 4.5 ms of product time on a 5-token jina encode against 5.4 with two
     /// The tiny step tile ([`q8_step_gemm_f16_tiny`]): one warp of 16 weight rows by 8 tokens, eight stages, the most
@@ -86,6 +95,27 @@ impl Geometry {
         small: true,
         q8_blocks: 4,
         affine_blocks: 4,
+        frags: 1,
+        paired: false,
+    };
+    /// The pairs step tile ([`q8_step_gemm_f16_pairs`]): four warps of two 16-row fragments (128 rows) by
+    /// [`STEP_PAIRS_TOKENS`] tokens, four stages, the activations paired.
+    const STEPS_PAIRS: Self = Self {
+        warps: 4,
+        tokens: STEP_PAIRS_TOKENS,
+        stages: 4,
+        small: false,
+        q8_blocks: 1,
+        affine_blocks: 1,
+        frags: 2,
+        paired: true,
+    };
+    /// The half pairs step tile ([`q8_step_gemm_f16_pairs_half`]): two warps (64 rows), three stages, twice the blocks
+    /// of a plane of few rows.
+    const STEPS_PAIRS_HALF: Self = Self {
+        warps: 2,
+        stages: 3,
+        ..Self::STEPS_PAIRS
     };
     const SMALL: Self = Self {
         warps: F16_SMALL_WARPS,
@@ -94,18 +124,29 @@ impl Geometry {
         small: true,
         q8_blocks: 4,
         affine_blocks: 4,
+        frags: 1,
+        paired: false,
     };
     const fn threads(self) -> u32 {
         32 * self.warps
     }
     const fn rows(self) -> u32 {
-        16 * self.warps
+        16 * self.warps * self.frags
     }
-    /// Bytes of one 32-element block of the stage's weights.
+    /// Bytes of one 32-element block of the stage's weights (paired: each tile's rows laid whole, [`PAIRED_ROW_BYTES`]
+    /// apart).
     const fn a_block(self) -> u32 {
-        512 * self.warps
+        if self.paired {
+            16 * PAIRED_ROW_BYTES * self.warps * self.frags
+        } else {
+            512 * self.warps * self.frags
+        }
     }
 }
+
+/// The bytes a paired stage lays a weight row's 32 codes in: 48, so the eight rows of an `ldmatrix` read fall on distinct
+/// banks.
+const PAIRED_ROW_BYTES: u32 = 48;
 
 /// Token tiles a group of CTAs walks together (see the grid decode).
 const TOKEN_GROUP: u32 = 16;
@@ -129,7 +170,11 @@ impl StageLayout {
         } else {
             shape.q8_blocks
         };
-        let b_row_bytes = bps * 64 + 16;
+        let b_row_bytes = if shape.paired {
+            bps * 64
+        } else {
+            bps * 64 + 16
+        };
         let a_bytes = shape.a_block() * bps;
         let b_bytes = shape.tokens * b_row_bytes;
         let sa_bytes = shape.rows() * 4 * bps;
@@ -206,6 +251,61 @@ pub fn f16_tiny_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
     (m <= F16_TINY_LIMIT)
         .then(|| launch_config(Geometry::STEPS_TINY, k, n, m))
         .flatten()
+}
+
+/// Tokens a block of [`q8_step_gemm_f16_pairs`] and [`q8_step_gemm_f16_pairs_half`] covers: at 32 a plane's weights are
+/// dequantised for too few tokens (the GB10, VoxCPM2's DiT at 88 and 176 tokens: 1.3 to 2 times slower).
+pub const STEP_PAIRS_TOKENS: u32 = 64;
+// a pairs block holds two fragments a warp, one block of `k` a stage, and a thread for each of its rows' scales
+const _: () = {
+    let mut at = 0;
+    let both = [Geometry::STEPS_PAIRS, Geometry::STEPS_PAIRS_HALF];
+    while at < both.len() {
+        let shape = both[at];
+        assert!(
+            shape.frags == 2
+                && shape.paired
+                && shape.q8_blocks == 1
+                && shape.affine_blocks == 1
+                && shape.rows() <= shape.threads()
+        );
+        at += 1;
+    }
+};
+
+/// Builds `q8_step_gemm_f16_pairs`: [`q8_step_gemm_f16`] on warps of two 16-row fragments by [`STEP_PAIRS_TOKENS`]
+/// tokens (four warps a block, launch [`f16_step_pairs_launch_config`]). A weight row's codes are copied whole, 16 bytes
+/// a lane, and a fragment read by one `ldmatrix`; the activations are staged in the order a lane reads them, so it reads
+/// both `k16` halves of a token fragment at once, and each token fragment feeds both of its warp's fragments. Every
+/// `mma` takes the one-fragment tiles' operands and every output's blocks the same ascending order, so it answers their
+/// bits, with a quarter of their shared-memory instructions an `mma` (the narrow tile stalled on them: Nsight Compute's
+/// MIO throttle, the tensor pipe 19 % busy, VoxCPM2's DiT gate|up at 176 tokens on the GB10).
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_step_gemm_f16_pairs(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Steps, Geometry::STEPS_PAIRS)
+}
+
+/// The launch of [`q8_step_gemm_f16_pairs`] for `m` tokens against `n` rows of `k` elements.
+#[must_use]
+pub fn f16_step_pairs_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    launch_config(Geometry::STEPS_PAIRS, k, n, m)
+}
+
+/// Builds `q8_step_gemm_f16_pairs_half`: [`q8_step_gemm_f16_pairs`] on blocks of two warps (64 rows, three stages), so a
+/// plane of few rows is read by twice the blocks (launch [`f16_step_pairs_half_launch_config`]); the same bits.
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_step_gemm_f16_pairs_half(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Steps, Geometry::STEPS_PAIRS_HALF)
+}
+
+/// The launch of [`q8_step_gemm_f16_pairs_half`] for `m` tokens against `n` rows of `k` elements.
+#[must_use]
+pub fn f16_step_pairs_half_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    launch_config(Geometry::STEPS_PAIRS_HALF, k, n, m)
 }
 
 /// Tokens a block of [`q8_step_gemm_f16_wide`] covers.
@@ -357,10 +457,15 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         (Weights::TileMajor, false) => "q8_gemm_f16_tiled",
         (Weights::Affine, true) => "affine_gemm_f16_small",
         (Weights::TileMajor, true) => "q8_gemm_f16_small",
+        (Weights::Steps, _) if shape.frags == 2 && shape.warps == 2 => {
+            "q8_step_gemm_f16_pairs_half"
+        }
+        (Weights::Steps, _) if shape.frags == 2 => "q8_step_gemm_f16_pairs",
         (Weights::Steps, _) if shape.tokens == STEP_WIDE_TOKENS => "q8_step_gemm_f16_wide",
         (Weights::Steps, _) if shape.warps == 1 => "q8_step_gemm_f16_tiny",
         (Weights::Steps, _) => "q8_step_gemm_f16",
     };
+    let frags = shape.frags as usize;
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([threads, 1, 1])?;
     if stages * stage_bytes > 48 * 1024 {
@@ -473,8 +578,10 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
 
     // ---- the copies of a stage ----
     let tmp = r(&mut k);
-    // weights: bps blocks of one 16-row tile a warp: piece `tid` of each, tile `tid / 32`, lane `tid % 32`
-    let (ga, da) = (rd(&mut k), r(&mut k));
+    // weights: bps blocks of each of a warp's `frags` 16-row tiles: piece `tid % 32` of tile `(tid / 32) * frags + f`
+    let gas: Vec<Reg> = (0..frags).map(|_| rd(&mut k)).collect();
+    let das: Vec<Reg> = (0..frags).map(|_| r(&mut k)).collect();
+    let (ga, da) = (gas[0], das[0]);
     // a drafter image's steps: the step row of the lane's row `g` of its warp's tile (its word at column `4t` folded in),
     // the rows' group stride, and the next block a copy issues
     let (step_stride, next_block) = (r(&mut k), r(&mut k));
@@ -485,25 +592,60 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             "mul.lo.u32 {step_stride}, {step_stride}, {};",
             STEP_GROUP_ROWS * STEP_BYTES
         ));
-        k.line(format!("shr.u32 {tile}, {tid}, 5;"));
-        k.line(format!("and.b32 {lane_p}, {tid}, 31;"));
-        k.line(format!("shr.u32 {tmp}, {row_base}, 4;"));
-        k.line(format!("add.u32 {tile}, {tile}, {tmp};"));
-        k.line(format!("min.u32 {tile}, {tile}, {tiles_less};"));
-        k.line(format!("shl.b32 {row}, {tile}, 4;"));
-        k.line(format!("shr.u32 {tmp}, {lane_p}, 2;"));
-        k.line(format!("add.u32 {row}, {row}, {tmp};"));
-        k.line(format!("shr.u32 {tmp}, {row}, 5;"));
-        k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
-        k.line(format!("add.u64 {ga}, {w_codes}, {wide};"));
-        k.line(format!("and.b32 {tmp}, {row}, {};", STEP_GROUP_ROWS - 1));
-        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {STEP_BYTES};"));
-        k.line(format!("and.b32 {lane_p}, {lane_p}, 3;"));
-        k.line(format!("mad.lo.u32 {tmp}, {lane_p}, 4, {tmp};"));
-        k.line(format!("add.u32 {tmp}, {tmp}, 16;"));
-        k.line(format!("cvt.u64.u32 {wide}, {tmp};"));
-        k.line(format!("add.u64 {ga}, {ga}, {wide};"));
-        k.line(format!("shl.b32 {da}, {tid}, 4;"));
+        for f in 0..frags {
+            let (ga, da) = (gas[f], das[f]);
+            k.line(format!("shr.u32 {tile}, {tid}, 5;"));
+            k.line(format!("mul.lo.u32 {tile}, {tile}, {frags};"));
+            k.line(format!("add.u32 {tile}, {tile}, {f};"));
+            // the tile's place in the stage, before it is clamped to the matrix's last
+            k.line(format!("and.b32 {lane_p}, {tid}, 31;"));
+            if shape.paired {
+                // row `lane / 2` of the tile, its half `lane % 2`, at the row's place
+                k.line(format!(
+                    "mul.lo.u32 {da}, {tile}, {};",
+                    16 * PAIRED_ROW_BYTES
+                ));
+                k.line(format!("shr.u32 {tmp}, {lane_p}, 1;"));
+                k.line(format!("mad.lo.u32 {da}, {tmp}, {PAIRED_ROW_BYTES}, {da};"));
+                k.line(format!("and.b32 {tmp}, {lane_p}, 1;"));
+                k.line(format!("mad.lo.u32 {da}, {tmp}, 16, {da};"));
+                k.line(format!("shr.u32 {tmp}, {row_base}, 4;"));
+                k.line(format!("add.u32 {tile}, {tile}, {tmp};"));
+                k.line(format!("min.u32 {tile}, {tile}, {tiles_less};"));
+                k.line(format!("shl.b32 {row}, {tile}, 4;"));
+                k.line(format!("shr.u32 {tmp}, {lane_p}, 1;"));
+                k.line(format!("add.u32 {row}, {row}, {tmp};"));
+                k.line(format!("shr.u32 {tmp}, {row}, 5;"));
+                k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
+                k.line(format!("add.u64 {ga}, {w_codes}, {wide};"));
+                k.line(format!("and.b32 {tmp}, {row}, {};", STEP_GROUP_ROWS - 1));
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {STEP_BYTES};"));
+                k.line(format!("and.b32 {lane_p}, {lane_p}, 1;"));
+                k.line(format!("mad.lo.u32 {tmp}, {lane_p}, 16, {tmp};"));
+                k.line(format!("add.u32 {tmp}, {tmp}, 16;"));
+                k.line(format!("cvt.u64.u32 {wide}, {tmp};"));
+                k.line(format!("add.u64 {ga}, {ga}, {wide};"));
+                continue;
+            }
+            k.line(format!("shl.b32 {da}, {tile}, 9;"));
+            k.line(format!("mad.lo.u32 {da}, {lane_p}, 16, {da};"));
+            k.line(format!("shr.u32 {tmp}, {row_base}, 4;"));
+            k.line(format!("add.u32 {tile}, {tile}, {tmp};"));
+            k.line(format!("min.u32 {tile}, {tile}, {tiles_less};"));
+            k.line(format!("shl.b32 {row}, {tile}, 4;"));
+            k.line(format!("shr.u32 {tmp}, {lane_p}, 2;"));
+            k.line(format!("add.u32 {row}, {row}, {tmp};"));
+            k.line(format!("shr.u32 {tmp}, {row}, 5;"));
+            k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
+            k.line(format!("add.u64 {ga}, {w_codes}, {wide};"));
+            k.line(format!("and.b32 {tmp}, {row}, {};", STEP_GROUP_ROWS - 1));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {STEP_BYTES};"));
+            k.line(format!("and.b32 {lane_p}, {lane_p}, 3;"));
+            k.line(format!("mad.lo.u32 {tmp}, {lane_p}, 4, {tmp};"));
+            k.line(format!("add.u32 {tmp}, {tmp}, 16;"));
+            k.line(format!("cvt.u64.u32 {wide}, {tmp};"));
+            k.line(format!("add.u64 {ga}, {ga}, {wide};"));
+        }
         k.line(format!("mov.u32 {next_block}, 0;"));
     } else {
         let (tile, lane_p, wide) = (r(&mut k), r(&mut k), rd(&mut k));
@@ -518,10 +660,15 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         k.line(format!("add.u64 {ga}, {ga}, {wide};"));
         k.line(format!("shl.b32 {da}, {tid}, 4;"));
     }
-    // activations: the stage's tokens of bps * 64 bytes, 16-byte pieces `tid + threads * j`
-    let piece_total = tile_tokens * bps * 4;
+    // activations: the stage's tokens of bps * 64 bytes, 16-byte pieces `tid + threads * j` (paired: 8-byte pieces, the
+    // lane `t`'s halves of a block's two `k16` halves side by side at `16 t`)
+    let piece_bytes = if shape.paired { 8 } else { 16 };
+    let piece_total = tile_tokens * bps * 64 / piece_bytes;
     let pieces_b = piece_total.div_ceil(threads) as usize;
-    let (token_shift, part_mask) = ((bps * 4).trailing_zeros(), bps * 4 - 1);
+    let (token_shift, part_mask) = (
+        (bps * 64 / piece_bytes).trailing_zeros(),
+        bps * 64 / piece_bytes - 1,
+    );
     let gbs: Vec<Reg> = (0..pieces_b).map(|_| rd(&mut k)).collect();
     let dbs: Vec<Reg> = (0..pieces_b).map(|_| r(&mut k)).collect();
     // a thread past the stage's pieces (the small blocks have more threads than a Q8 stage has pieces) copies none
@@ -544,10 +691,19 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             k.line(format!("min.u32 {row}, {row}, {m_less};"));
             k.line(format!("mul.wide.u32 {gb}, {row}, {row_bytes};"));
             k.line(format!("add.u64 {gb}, {gb}, {x};"));
-            k.line(format!("mul.wide.u32 {wide}, {part}, 16;"));
+            k.line(format!("mul.wide.u32 {wide}, {part}, {piece_bytes};"));
             k.line(format!("add.u64 {gb}, {gb}, {wide};"));
             k.line(format!("mad.lo.u32 {db}, {token}, {b_row_bytes}, {b_off};"));
-            k.line(format!("mad.lo.u32 {db}, {part}, 16, {db};"));
+            if shape.paired {
+                // piece `q` of one block (bps 1): half `q / 4`, lane `q % 4`, laid at `16 (q % 4) + 8 (q / 4)`
+                let lane_q = r(&mut k);
+                k.line(format!("and.b32 {lane_q}, {part}, 3;"));
+                k.line(format!("mad.lo.u32 {db}, {lane_q}, 16, {db};"));
+                k.line(format!("shr.u32 {lane_q}, {part}, 2;"));
+                k.line(format!("mad.lo.u32 {db}, {lane_q}, 8, {db};"));
+            } else {
+                k.line(format!("mad.lo.u32 {db}, {part}, 16, {db};"));
+            }
         }
     }
     // the block scales of the stage's rows: one thread a row, bps words each
@@ -593,42 +749,50 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
     }
     let (step_at, step_off, step_tmp) = (rd(&mut k), r(&mut k), r(&mut k));
     let issue = |k: &mut KernelBuilder, stage: Reg, dst: Reg| {
-        for block in 0..bps {
-            k.line(format!("add.u32 {dst}, {da}, {stage};"));
-            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
-            k.line(format!("add.u32 {dst}, {dst}, {};", a_block * block));
-            if steps_layout {
-                // the block's step and its place in it: the lane's words of rows g and g + 8 at columns 4t and 16 + 4t
-                k.line(format!("add.u32 {step_tmp}, {next_block}, {block};"));
-                k.line(format!("shr.u32 {step_off}, {step_tmp}, 3;"));
-                k.line(format!(
-                    "mul.lo.u32 {step_off}, {step_off}, {};",
-                    STEP_GROUP_ROWS * STEP_BYTES
-                ));
-                k.line(format!("and.b32 {step_tmp}, {step_tmp}, 7;"));
-                k.line(format!(
-                    "mad.lo.u32 {step_off}, {step_tmp}, 32, {step_off};"
-                ));
-                k.line(format!("cvt.u64.u32 {step_at}, {step_off};"));
-                k.line(format!("add.u64 {step_at}, {step_at}, {ga};"));
-                for (word, at) in [0, 8 * STEP_BYTES, 16, 8 * STEP_BYTES + 16]
-                    .into_iter()
-                    .enumerate()
-                {
+        for (&ga, &da) in gas.iter().zip(&das) {
+            for block in 0..bps {
+                k.line(format!("add.u32 {dst}, {da}, {stage};"));
+                k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+                k.line(format!("add.u32 {dst}, {dst}, {};", a_block * block));
+                if steps_layout {
+                    // the block's step and its place in it: the lane's words of rows g and g + 8 at columns 4t and 16 + 4t
+                    k.line(format!("add.u32 {step_tmp}, {next_block}, {block};"));
+                    k.line(format!("shr.u32 {step_off}, {step_tmp}, 3;"));
                     k.line(format!(
-                        "cp.async.ca.shared.global [{dst}+{}], [{step_at}+{at}], 4;",
-                        4 * word
+                        "mul.lo.u32 {step_off}, {step_off}, {};",
+                        STEP_GROUP_ROWS * STEP_BYTES
+                    ));
+                    k.line(format!("and.b32 {step_tmp}, {step_tmp}, 7;"));
+                    k.line(format!(
+                        "mad.lo.u32 {step_off}, {step_tmp}, 32, {step_off};"
+                    ));
+                    k.line(format!("cvt.u64.u32 {step_at}, {step_off};"));
+                    k.line(format!("add.u64 {step_at}, {step_at}, {ga};"));
+                    if shape.paired {
+                        k.line(format!(
+                            "cp.async.cg.shared.global [{dst}], [{step_at}], 16;"
+                        ));
+                        continue;
+                    }
+                    for (word, at) in [0, 8 * STEP_BYTES, 16, 8 * STEP_BYTES + 16]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        k.line(format!(
+                            "cp.async.ca.shared.global [{dst}+{}], [{step_at}+{at}], 4;",
+                            4 * word
+                        ));
+                    }
+                } else {
+                    k.line(format!(
+                        "cp.async.cg.shared.global [{dst}], [{ga}+{}], 16;",
+                        512 * block
                     ));
                 }
-            } else {
-                k.line(format!(
-                    "cp.async.cg.shared.global [{dst}], [{ga}+{}], 16;",
-                    512 * block
-                ));
             }
-        }
-        if !steps_layout {
-            k.line(format!("add.u64 {ga}, {ga}, {};", 512 * bps));
+            if !steps_layout {
+                k.line(format!("add.u64 {ga}, {ga}, {};", 512 * bps));
+            }
         }
         for j in 0..pieces_b {
             k.line(format!("add.u32 {dst}, {}, {stage};", dbs[j]));
@@ -638,10 +802,17 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             } else {
                 String::new()
             };
-            k.line(format!(
-                "{guard}cp.async.cg.shared.global [{dst}], [{}], 16;",
-                gbs[j]
-            ));
+            if shape.paired {
+                k.line(format!(
+                    "{guard}cp.async.ca.shared.global [{dst}], [{}], 8;",
+                    gbs[j]
+                ));
+            } else {
+                k.line(format!(
+                    "{guard}cp.async.cg.shared.global [{dst}], [{}], 16;",
+                    gbs[j]
+                ));
+            }
         }
         for gb in &gbs {
             k.line(format!("add.u64 {gb}, {gb}, {};", 64 * bps));
@@ -715,7 +886,7 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
 
     // ---- accumulators and constants ----
     let tiles = (tile_tokens / 8) as usize;
-    let acc: Vec<[Reg; 4]> = (0..tiles)
+    let acc: Vec<[Reg; 4]> = (0..tiles * frags)
         .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
         .collect();
     for c in &acc {
@@ -736,17 +907,42 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
     ));
     // this thread's addresses inside a stage
     let (fa, fsa, fb) = (r(&mut k), r(&mut k), r(&mut k));
-    k.line(format!("mad.lo.u32 {fa}, {wid}, 512, {sbase};"));
-    k.line(format!("mad.lo.u32 {tmp}, {lane}, 16, 0;"));
-    k.line(format!("add.u32 {fa}, {fa}, {tmp};"));
+    if shape.paired {
+        // lane `l` names row `l % 8 + 8 ((l / 8) % 2)` of its warp's first tile at byte `16 (l / 16)`: the matrices are
+        // the words of rows g and g + 8 at columns 4t, then at 16 + 4t, as the one-fragment tiles read them
+        k.line(format!(
+            "mad.lo.u32 {fa}, {wid}, {}, {sbase};",
+            16 * PAIRED_ROW_BYTES * shape.frags
+        ));
+        k.line(format!("and.b32 {tmp}, {lane}, 7;"));
+        k.line(format!("mad.lo.u32 {fa}, {tmp}, {PAIRED_ROW_BYTES}, {fa};"));
+        k.line(format!("shr.u32 {tmp}, {lane}, 3;"));
+        k.line(format!("and.b32 {tmp}, {tmp}, 1;"));
+        k.line(format!(
+            "mad.lo.u32 {fa}, {tmp}, {}, {fa};",
+            8 * PAIRED_ROW_BYTES
+        ));
+        k.line(format!("shr.u32 {tmp}, {lane}, 4;"));
+        k.line(format!("mad.lo.u32 {fa}, {tmp}, 16, {fa};"));
+    } else {
+        k.line(format!(
+            "mad.lo.u32 {fa}, {wid}, {}, {sbase};",
+            512 * shape.frags
+        ));
+        k.line(format!("mad.lo.u32 {tmp}, {lane}, 16, 0;"));
+        k.line(format!("add.u32 {fa}, {fa}, {tmp};"));
+    }
     k.line(format!(
         "mad.lo.u32 {fsa}, {wid}, {}, {sbase};",
-        16 * 4 * bps
+        16 * 4 * bps * shape.frags
     ));
     k.line(format!("mad.lo.u32 {fsa}, {g}, {}, {fsa};", 4 * bps));
     k.line(format!("add.u32 {fsa}, {fsa}, {sa_off};"));
     k.line(format!("mad.lo.u32 {fb}, {g}, {b_row_bytes}, {sbase};"));
-    k.line(format!("mad.lo.u32 {fb}, {t}, 8, {fb};"));
+    k.line(format!(
+        "mad.lo.u32 {fb}, {t}, {}, {fb};",
+        if shape.paired { 16 } else { 8 }
+    ));
     k.line(format!("add.u32 {fb}, {fb}, {b_off};"));
     let (read_off, write_off, cnt) = (r(&mut k), r(&mut k), r(&mut k));
     let ring = stages * stage_bytes;
@@ -780,6 +976,14 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
         .collect();
     let pair = r(&mut k);
+    // paired: a block's token fragments, both `k16` halves of tile `j` in `bq[j]`
+    let bq: Vec<[Reg; 4]> = if shape.paired {
+        (0..tiles)
+            .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     k.label("LOOP")?;
     k.line(format!("cp.async.wait_group {};", stages - 2));
@@ -793,6 +997,88 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
     k.label("DONEL")?;
     k.line(format!("add.u32 {issued}, {issued}, 1;"));
     for block in 0..bps {
+        if shape.paired {
+            // the block's token fragments once, then each of the warp's fragments: the same `mma` and `fma` as the
+            // one-fragment tiles, each output's blocks in the same order
+            k.line(format!("add.u32 {tmp}, {fb}, {read_off};"));
+            for (j, b) in bq.iter().enumerate() {
+                k.line(format!(
+                    "ld.shared.v4.b32 {{{},{},{},{}}}, [{tmp}+{}];",
+                    b[0],
+                    b[1],
+                    b[2],
+                    b[3],
+                    j as u32 * 8 * b_row_bytes + 64 * block
+                ));
+            }
+            k.line(format!("mad.lo.u32 {scale_shift}, {cnt}, {bps}, {block};"));
+            k.line(format!("and.b32 {scale_shift}, {scale_shift}, 1;"));
+            k.line(format!("shl.b32 {scale_shift}, {scale_shift}, 4;"));
+            for f in 0..frags {
+                k.line(format!("add.u32 {tmp}, {fa}, {read_off};"));
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{tmp}+{}];",
+                    words[0],
+                    words[1],
+                    words[2],
+                    words[3],
+                    a_block * block + 16 * PAIRED_ROW_BYTES * f as u32
+                ));
+                for half in 0..2usize {
+                    let (w_row_g, w_row_g8) = (words[2 * half], words[2 * half + 1]);
+                    for (slot, (word, selector)) in [
+                        (w_row_g, 0x5140u32),
+                        (w_row_g8, 0x5140),
+                        (w_row_g, 0x5342),
+                        (w_row_g8, 0x5342),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        k.line(format!("prmt.b32 {pair}, {word}, {magic}, 0x{selector:x};"));
+                        k.line(format!(
+                            "sub.rn.f16x2 {}, {pair}, {c1152};",
+                            afr[half][slot]
+                        ));
+                    }
+                }
+                k.line(format!("add.u32 {tmp}, {fsa}, {read_off};"));
+                let rows_at = 16 * 4 * bps * f as u32;
+                for (scale, at) in [
+                    (s_lo, rows_at + 4 * block),
+                    (s_hi, rows_at + 8 * 4 * bps + 4 * block),
+                ] {
+                    k.line(format!("ld.shared.b32 {scale_word}, [{tmp}+{at}];"));
+                    k.line(format!(
+                        "shr.b32 {scale_word}, {scale_word}, {scale_shift};"
+                    ));
+                    k.line(format!(
+                        "mov.b32 {{{scale_half}, {scale_high}}}, {scale_word};"
+                    ));
+                    k.line(format!("cvt.f32.f16 {scale}, {scale_half};"));
+                }
+                for half in 0..2usize {
+                    for (j, b) in bq.iter().enumerate() {
+                        let operand = [b[2 * half], b[2 * half + 1]];
+                        if half == 0 {
+                            k.mma_f16_m16n8k16_to(dd[j], afr[0], operand, zero)?;
+                        } else {
+                            k.mma_f16_m16n8k16_to(dd[j], afr[1], operand, dd[j])?;
+                        }
+                    }
+                }
+                for j in 0..tiles {
+                    let c = acc[f * tiles + j];
+                    for (i, scale) in [s_lo, s_lo, s_hi, s_hi].into_iter().enumerate() {
+                        k.line(format!(
+                            "fma.rn.f32 {}, {}, {scale}, {};",
+                            c[i], dd[j][i], c[i]
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
         // the warp's weight fragment: four words, turned into the f16x2 pairs of two mma
         k.line(format!("add.u32 {tmp}, {fa}, {read_off};"));
         k.line(format!(
@@ -933,28 +1219,34 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
     let (row0, row1, tok0, tok1, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     let (okr0, okr1, okt0, okt1, ok) = (pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k));
     let addr = rd(&mut k);
-    k.line(format!("mad.lo.u32 {row0}, {wid}, 16, {row_base};"));
-    k.line(format!("add.u32 {row0}, {row0}, {g};"));
-    k.line(format!("add.u32 {row1}, {row0}, 8;"));
-    k.line(format!("setp.lt.u32 {okr0}, {row0}, {n};"));
-    k.line(format!("setp.lt.u32 {okr1}, {row1}, {n};"));
     k.line(format!("add.u32 {tmp}, {t}, {t};"));
     k.line(format!("add.u32 {tmp}, {tmp}, {tok_base};"));
-    for (j, c) in acc.iter().enumerate() {
-        k.line(format!("add.u32 {tok0}, {tmp}, {};", 8 * j));
-        k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
-        k.line(format!("setp.lt.u32 {okt0}, {tok0}, {m};"));
-        k.line(format!("setp.lt.u32 {okt1}, {tok1}, {m};"));
-        for (value, token, row, okr, okt) in [
-            (c[0], tok0, row0, okr0, okt0),
-            (c[1], tok1, row0, okr0, okt1),
-            (c[2], tok0, row1, okr1, okt0),
-            (c[3], tok1, row1, okr1, okt1),
-        ] {
-            k.line(format!("and.pred {ok}, {okr}, {okt};"));
-            k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-            k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-            k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+    for f in 0..frags {
+        k.line(format!(
+            "mad.lo.u32 {row0}, {wid}, {}, {row_base};",
+            16 * shape.frags
+        ));
+        k.line(format!("add.u32 {row0}, {row0}, {};", 16 * f));
+        k.line(format!("add.u32 {row0}, {row0}, {g};"));
+        k.line(format!("add.u32 {row1}, {row0}, 8;"));
+        k.line(format!("setp.lt.u32 {okr0}, {row0}, {n};"));
+        k.line(format!("setp.lt.u32 {okr1}, {row1}, {n};"));
+        for (j, c) in acc[f * tiles..(f + 1) * tiles].iter().enumerate() {
+            k.line(format!("add.u32 {tok0}, {tmp}, {};", 8 * j));
+            k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
+            k.line(format!("setp.lt.u32 {okt0}, {tok0}, {m};"));
+            k.line(format!("setp.lt.u32 {okt1}, {tok1}, {m};"));
+            for (value, token, row, okr, okt) in [
+                (c[0], tok0, row0, okr0, okt0),
+                (c[1], tok1, row0, okr0, okt1),
+                (c[2], tok0, row1, okr1, okt0),
+                (c[3], tok1, row1, okr1, okt1),
+            ] {
+                k.line(format!("and.pred {ok}, {okr}, {okt};"));
+                k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
+                k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+                k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+            }
         }
     }
     k.line("ret;");

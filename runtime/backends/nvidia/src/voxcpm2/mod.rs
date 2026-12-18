@@ -66,13 +66,32 @@ const fn tiny_step(n: u32, k: u32, m: u32) -> bool {
 /// The weights from which a plane runs the tiny tile past 16 tokens ([`tiny_step`]): 1,024 x 4,096.
 const TINY_PAST_16_VALUES: u64 = 4 << 20;
 
-/// **Whether a step product of `n` rows over `m` tokens runs the small-token tile** (past [`tiny_step`]), else the
-/// narrow or the wide tile: all four answer the same bits, so the choice is speed alone. Measured on the GB10 over the release's layers, L2 cold: the small tile is the
-/// fastest to 64 tokens, and further while the narrow and wide tiles' 128-row blocks are too few to fill the card (to 96
-/// tokens at 2,560 rows, to 192 at 1,024).
+/// **Whether a step product of `n` rows over `m` tokens runs the small-token tile** (past [`tiny_step`]): to 64 tokens,
+/// and to 96 on a plane of at most 1,024 rows, whose pairs blocks are too few to fill the card. Measured on the GB10 over
+/// the release's layers, L2 cold: at 44 tokens the small tile is the fastest on every plane, at 88 on the DiT's o (24.6
+/// against the half pairs tile's 27.9 us) and down (47.4 against 52.0) alone.
 const fn small_step(n: u32, m: u32) -> bool {
-    m <= 64 || (m <= 96 && n <= 2560) || (m <= 192 && n <= 1024)
+    m <= 64 || (m <= 96 && n <= 1024)
 }
+
+/// **The pairs tile a step product of `n` rows over `m` tokens runs**, past [`small_step`]: to [`PAIRS_MOST_TOKENS`], the
+/// half tile on a plane of at most 2,560 rows (twice its blocks) and the pairs tile to 8,192; `None` past them, where the
+/// wide tile's 128 tokens a block win (or the narrow tile, where the wide's blocks do not fill the card). Measured on the
+/// GB10 over the release's layers, L2 cold, against the tiles chosen before: at 176 tokens (eight seats' DiT) its o 42.1
+/// -> 28.9 us, down 81.7 -> 57.3, gate|up 123.5 -> 95.8, qkv 39.4 -> 38.7; at 88 its qkv 31.2 -> 24.1, gate|up 79.1 ->
+/// 67.7; an LM's o at 176 61.3 -> 52.5 (the prompt pass); at 352 the wide tile wins the DiT's qkv and gate|up again (59.5
+/// and 149.4 against the pairs tile's 65.3 and 192.4). Every tile answers the same bits.
+const fn pairs_step(n: u32, m: u32) -> Option<bool> {
+    if m > PAIRS_MOST_TOKENS || n > 8192 {
+        None
+    } else {
+        Some(n <= 2560)
+    }
+}
+
+/// The most tokens a step product runs a pairs tile at ([`pairs_step`]): between the 176 they win at and the 352 they
+/// lose at.
+const PAIRS_MOST_TOKENS: u32 = 256;
 
 /// **How a plane lies in the arena** (`tenta_voxcpm2::resident::ResidentForm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +471,8 @@ struct Kernels {
     step_tiny: Function,
     step_small: Function,
     step_wide: Function,
+    step_pairs: Function,
+    step_pairs_half: Function,
     half: Function,
     half_matvec: [Function; 3],
     multiprocessors: u32,
@@ -492,6 +513,16 @@ impl Kernels {
             step_small: load_kernel(
                 card,
                 e(q8_gemm_f16::q8_step_gemm_f16_small(target))?,
+                &mut keep,
+            )?,
+            step_pairs: load_kernel(
+                card,
+                e(q8_gemm_f16::q8_step_gemm_f16_pairs(target))?,
+                &mut keep,
+            )?,
+            step_pairs_half: load_kernel(
+                card,
+                e(q8_gemm_f16::q8_step_gemm_f16_pairs_half(target))?,
                 &mut keep,
             )?,
             step_wide: load_kernel(
@@ -1814,6 +1845,18 @@ impl VoxModel {
                     && let Some(config) = q8_gemm_f16::f16_small_launch_config(k, n, m32)
                 {
                     (&self.kernels.step_small, Some(config))
+                } else if let Some(half) = pairs_step(n, m32) {
+                    if half {
+                        (
+                            &self.kernels.step_pairs_half,
+                            q8_gemm_f16::f16_step_pairs_half_launch_config(k, n, m32),
+                        )
+                    } else {
+                        (
+                            &self.kernels.step_pairs,
+                            q8_gemm_f16::f16_step_pairs_launch_config(k, n, m32),
+                        )
+                    }
                 } else if q8_gemm_f16::step_wide(n, m32, self.kernels.multiprocessors) {
                     (
                         &self.kernels.step_wide,
