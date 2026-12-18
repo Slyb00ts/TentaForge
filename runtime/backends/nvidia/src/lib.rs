@@ -81,6 +81,9 @@ pub mod whisper;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod piper;
 
+// VoxCPM2 (ADR-0071): the release on the card, both LMs, the fused patch and the VAE chunk.
+pub(crate) mod voxcpm2;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod encoder_step;
 

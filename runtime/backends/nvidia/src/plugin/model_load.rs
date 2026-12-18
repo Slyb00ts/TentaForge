@@ -52,7 +52,7 @@ use tenta_execution_artifact::{
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
 /// recurrence-and-attention schedule.
-pub(crate) const PROFILE_NAMES: [&str; 14] = [
+pub(crate) const PROFILE_NAMES: [&str; 15] = [
     "amd-qwen38-mxfp4",
     "amd-qwen36-nvfp4",
     "amd-qwen38-mixed",
@@ -67,6 +67,7 @@ pub(crate) const PROFILE_NAMES: [&str; 14] = [
     NVIDIA_POST_NORM_PROFILE,
     NVIDIA_GEMMA4_PROFILE,
     NVIDIA_STREAM_PROFILE,
+    NVIDIA_VOXCPM2_PROFILE,
 ];
 
 /// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
@@ -116,6 +117,11 @@ pub(crate) const NVIDIA_GEMMA4_PROFILE: &str = tenta_execution_artifact::GEMMA4_
 /// `qwen4exp` GGUF kept in its file's encodings (`F32`, `BF16`, `F16`, `Q4_K`, `Q8_0`), run by `crate::stream`'s engine
 /// under the routed stream's schedule class 5. Version 1 (the converted Flash-Next artifact) is refused by name.
 pub(crate) const NVIDIA_STREAM_PROFILE: &str = tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME;
+
+/// **VoxCPM2's resident profile** (ADR-0016 amendment of 2026-12-18, kind 17): its planes in the weights span at the one
+/// placement rule's places (the `F32` vectors and convolutions, the `F16` planes, the Q8 step products and the release's own
+/// `Q8_0` blocks), run by `crate::voxcpm2`'s engine under schedule class 6 and spoken through group 51.
+pub(crate) const NVIDIA_VOXCPM2_PROFILE: &str = tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
 
 /// The one version of [`NVIDIA_STREAM_PROFILE`] the stream engine runs.
 pub(crate) const NVIDIA_STREAM_PROFILE_VERSION: u32 = 3;
@@ -203,6 +209,8 @@ pub(crate) fn schedule_class_of(profile: &ResidentProfile) -> u32 {
         WHISPER_SCHEDULE_CLASS
     } else if profile.name == NVIDIA_STREAM_PROFILE {
         tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+    } else if profile.name == NVIDIA_VOXCPM2_PROFILE {
+        tenta_execution_artifact::VOX_SCHEDULE_CLASS
     } else {
         MIXED_SCHEDULE_CLASS
     }
@@ -235,6 +243,7 @@ pub(crate) fn computes_in(name: &str, code: u32) -> bool {
         || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
         || (name == NVIDIA_STREAM_PROFILE && code == tenta_execution_artifact::STREAM_GGUF_Q8_0)
+        || (name == NVIDIA_VOXCPM2_PROFILE && code == tenta_execution_artifact::VOX_Q8_0)
         || (name == NVIDIA_GEMMA4_PROFILE
             && (code == tenta_core_types::encoding_code::Q4_0_SOURCE
                 || code == tenta_execution_artifact::GEMMA4_BF16
@@ -470,6 +479,7 @@ pub(crate) fn admit_manifest(
         || profile.name == NVIDIA_WHISPER_PROFILE
         || profile.name == NVIDIA_VISION_PROFILE
         || profile.name == NVIDIA_POST_NORM_PROFILE
+        || profile.name == NVIDIA_VOXCPM2_PROFILE
         || ENCODER_PROFILE_NAMES.contains(&profile.name);
     if engine.is_dense() != recurrence_free {
         return Err(NvidiaRefusal::NotComputed(format!(
@@ -897,6 +907,12 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
     pub(crate) fn runs_gemma4(&self) -> bool {
         self.profile
             .is_some_and(|profile| profile.name == NVIDIA_GEMMA4_PROFILE)
+    }
+
+    /// Whether the load's profile is VoxCPM2's ([`NVIDIA_VOXCPM2_PROFILE`]).
+    pub(crate) fn runs_voxcpm2(&self) -> bool {
+        self.profile
+            .is_some_and(|profile| profile.name == NVIDIA_VOXCPM2_PROFILE)
     }
 
     /// Whether the load's profile is the gated-residual routed family's ([`NVIDIA_STREAM_PROFILE`]), the `Stream` engine's.

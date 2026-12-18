@@ -2175,40 +2175,14 @@ impl DenseEngine {
         else {
             return Ok(());
         };
-        if top <= self.mapped_blocks {
-            return Ok(());
-        }
         let block = self.block_bytes_a_pool();
-        let (from, len) = (
-            self.mapped_blocks * block,
-            (top - self.mapped_blocks) * block,
-        );
-        let granule = self.pool_maps[0].granule();
-        let free = self.card.free_memory().map_err(fail)?;
-        let per_pool = (from + len).div_ceil(granule) * granule - from.div_ceil(granule) * granule;
-        if (per_pool * self.pool_maps.len()) as u64 > free {
-            return Err(EngineError(crate::engine::POOL_FULL.into()));
-        }
-        for index in 0..self.pool_maps.len() {
-            if let Err(error) = self.pool_maps[index].map_beside(from, len, free) {
-                // the failed pool too: a map whose runs were made and whose zeroing failed keeps them as its last map
-                for done in &mut self.pool_maps[..=index] {
-                    // a rollback's unmap the driver refuses (its wait refused inside a capture) leaves the granules
-                    // mapped and charged: room held until a later map takes them or a trim gives them back; said
-                    if let Err(refused) = done.undo_last_map() {
-                        eprintln!(
-                            "tenta-backend-nvidia rollback_unmap=refused kept=mapped-and-charged refusal={refused:?}"
-                        );
-                    }
-                }
-                if error.is_budget_short() || error.is_out_of_memory() {
-                    return Err(EngineError(crate::engine::POOL_FULL.into()));
-                }
-                return Err(fail(error));
-            }
-        }
-        self.mapped_blocks = top;
-        Ok(())
+        crate::engine::map_pools_through(
+            &self.card,
+            &mut self.pool_maps,
+            &mut self.mapped_blocks,
+            top,
+            block,
+        )
     }
 
     /// **This engine as the shared pool manager's device** (ADR-0069, `engine::pool_device`), `in_flight` what holds

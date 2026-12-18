@@ -656,6 +656,7 @@ dependencies = [
  "tenta-test-models",
  "tenta-tts",
  "tenta-vision-tower",
+ "tenta-voxcpm2",
  "tenta-whisper",
 ]
 

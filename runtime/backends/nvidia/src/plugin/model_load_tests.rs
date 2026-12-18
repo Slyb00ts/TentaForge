@@ -512,6 +512,7 @@ fn every_other_profile_is_refused() {
             "piper-vits",
             "post-norm-encoder",
             "gemma4-text",
+            "voxcpm2",
         ]
         .contains(&profile.name)
         {

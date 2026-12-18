@@ -141,6 +141,10 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     // ABI 35 group 34 (ADR-0013 amendment of 2026-11-01, TF-P02-082): a sealed `piper-vits` voice speaks phoneme ids
     // (`crate::piper`, `plugin::voice`), held to the independent CPU voice on the card.
     capabilities.speech_synthesis = true;
+    // ABI 87 group 51 (ADR-0013 amendment of 2026-12-17, ADR-0071): a sealed VoxCPM2 speaks a patch a row through
+    // `get_speech_patches`, `encode_reference`, `prefill_speech` and `step_speech_rows`, its seats' keys and values blocks
+    // of the pool and its stream state a record of `P` (`crate::voxcpm2`, `plugin::speech_patches`).
+    capabilities.speech_patches = true;
     // ABI 36 group 35 (ADR-0064): `enqueue_step_rows` leaves a decode round of the dense and the mixed engine of one card
     // on its stream (one ticket on the executable; group 41 below allows two); every other engine runs the word inside the enqueue.
     capabilities.async_step = true;

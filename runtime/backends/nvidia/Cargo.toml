@@ -65,6 +65,8 @@ tenta-audio = { path = "../../crates/audio" }
 # The vision tower's CPU reference, the oracle the NVIDIA tower is compared with (ADR-0065).
 tenta-vision-tower = { path = "../../crates/vision-tower" }
 tenta-whisper = { path = "../../crates/whisper" }
+# VoxCPM2's CPU oracle and upstream's dumps' reader (ADR-0071), the definition the card is held to.
+tenta-voxcpm2 = { path = "../../crates/voxcpm2" }
 # The tensor-graph kernels' oracle (TF-P02-080): the CPU backend's binary32 reference kernels, which the other backends are held to;
 # `drift-control` for the Gemma 4 oracle's own drift, the bound a card's logits are held to.
 tenta-backend-cpu = { path = "../cpu", features = ["drift-control"] }

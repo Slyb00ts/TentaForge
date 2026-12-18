@@ -75,12 +75,14 @@ mod serving;
 mod sharing;
 mod span;
 mod speech;
+mod speech_patches;
 pub mod tables;
 mod voice;
 
 /// A sealed arena's record by name, which a tensor group's rank reads its pieces by.
 pub(crate) use model_load::{NVIDIA_DENSE_PROFILE_NAME, source_named};
 /// The step logic's engine calls, which `crate::dense_step` answers for the dense llama engine.
+pub(crate) use serving::speech_patches::SpeechSeat;
 pub(crate) use serving::{
     NvidiaSpeechRegion, ServedPoolDevice, StepEngine, WidePass, empty_page_window, engine_failed,
 };
@@ -114,6 +116,8 @@ mod tests;
 mod vision_tests;
 #[cfg(test)]
 mod voice_tests;
+#[cfg(test)]
+mod voxcpm2_tests;
 #[cfg(test)]
 mod working_set_tests;
 

@@ -67,4 +67,5 @@ pub mod stream_routed;
 pub mod top_candidates;
 pub mod vision_kernels;
 pub mod vits_kernels;
+pub(crate) mod voxcpm2;
 pub mod whisper_kernels;

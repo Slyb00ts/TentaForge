@@ -522,6 +522,7 @@ pub(crate) const fn word_settle(function: GroupFunction) -> WordSettle {
         | GroupFunction::GetPrefixHolding
         | GroupFunction::GetSnapshotStore
         | GroupFunction::GetCrossRegion
+        | GroupFunction::GetSpeechPatches
         | GroupFunction::GetTransferAsyncLimits
         | GroupFunction::GetPrecisionCapabilities
         | GroupFunction::GetPrecisionPlan
@@ -1205,10 +1206,12 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         }
         // Gemma 4's program reads its records row-major as they lie, whatever their encoding, but an affine matrix's
         // interleaved steps (a release's)
-        // (and the qwen4-exp stream engine reads a GGUF member's records as the file stores them, every one row-major)
-        let layout = if (view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
+        // (and the qwen4-exp stream engine reads a GGUF member's records as the file stores them, every one row-major;
+        // VoxCPM2's engine reads every plane of its weights span as the arena lays it, its Q8 steps interleaved)
+        let layout = if ((view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
             || view.profile.name == crate::plugin::model_load::NVIDIA_STREAM_PROFILE)
-            && source.destination_group_shift == 0
+            && source.destination_group_shift == 0)
+            || view.profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE
         {
             crate::weight_fill::RowLayout::Rows
         } else {
@@ -1954,6 +1957,7 @@ impl Models {
                 Resident::Encoder(_)
                 | Resident::PostNorm(_)
                 | Resident::Whisper(_)
+                | Resident::VoxCpm2(_)
                 | Resident::Vision(_) => Ok(()),
             };
             set.map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
@@ -2362,6 +2366,16 @@ impl Models {
         {
             return Ok(Err(why.to_owned()));
         }
+        // **VoxCPM2's one GPU road** (ADR-0050 amendment of 2026-12-18): the exact road is refused by name, and so is a
+        // pool outside the one byte budget (its seats' keys, values and stream records are records of P), nothing changed
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_voxcpm2)
+            && let Some(why) = placement::voxcpm2_plan_refusal(plan)
+        {
+            return Ok(Err(why.to_owned()));
+        }
         let (state, mut answers) = match crate::plugin::precision::resolve(
             plan,
             crate::plugin::precision::flash_attention(&record.card),
@@ -2376,6 +2390,13 @@ impl Models {
             .is_some_and(NvidiaModelLoad::runs_gemma4)
         {
             placement::gemma4_cache_falls_back(plan, &mut answers, codes_built);
+        }
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_voxcpm2)
+        {
+            placement::voxcpm2_cache_falls_back(plan, &mut answers);
         }
         // a tensor group takes the default state, which for it is f32; a written lower one is refused
         let state = if record.tensor.is_some() && !crate::plugin::precision::state_written(plan) {
@@ -2617,6 +2638,29 @@ impl Models {
         // (group 39). Not before: a stale or a foreign-context caller never writes that card's record
         crate::plugin::reason::set_current(record.dev.raw);
         Ok((std::sync::Arc::clone(&record.voice), record.facts))
+    }
+
+    /// **The served model `model` names, under its load context** (group 51's model words): admitted to its device and
+    /// its incarnation and held to its security context, its refusals then that device's (group 39).
+    pub(crate) fn model_served(
+        &self,
+        model: ModelHandle,
+        context: &ModelLoadContextRepr,
+        function: GroupFunction,
+    ) -> NvidiaResult<SharedServed> {
+        let record = self
+            .models
+            .get(&model.0.raw)
+            .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
+        Self::admit_context(&record.dev, context, function)?;
+        Self::fence(record.dev.generation, model.generation())?;
+        if record.security != context.security {
+            return Err(NvidiaRefusal::Identity(
+                crate::plugin::error::NvidiaIdentityDefect::SecurityContext,
+            ));
+        }
+        crate::plugin::reason::set_current(record.dev.raw);
+        Ok(record.served.clone())
     }
 
     /// `attach_workspace`: one workspace a model, the one its load cut.

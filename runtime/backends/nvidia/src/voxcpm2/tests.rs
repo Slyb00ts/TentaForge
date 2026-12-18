@@ -1,0 +1,1442 @@
+// =============================================================================
+// File: tests.rs
+// Description: VoxCPM2 on the card held to upstream's own run (the Spark's cuda-sm121 float32 dump) and to the CPU
+//              oracle (`tenta-voxcpm2`), every product's tiles to the same bits, and every seat's bits alone against a
+//              batch.
+// Example: cargo test --release -p tenta-backend-nvidia --lib voxcpm2 -- --ignored --nocapture --test-threads 1
+// =============================================================================
+
+use std::path::Path;
+use std::sync::Arc;
+
+use super::*;
+use crate::driver::{Driver, StreamKind};
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_model_formats::GgufMetadata;
+use tenta_tts::voxcpm2::flow;
+use tenta_tts::voxcpm2::layout::{Position, SpeechPrompt, Voice};
+use tenta_voxcpm2::oracle::{FlowRequest, Oracle};
+use tenta_voxcpm2::reference::{ReferenceCase, error};
+use tenta_voxcpm2::resident::ResidentArena;
+use tenta_voxcpm2::weights::GgufTensors;
+
+const RELEASE: &str = "voxcpm2/voxcpm2-q8_0.gguf";
+const STATION: &str = "voxcpm2/reference/cuda-sm121-float32/text.pl03-station.s1234.json";
+
+/// The card, the model, the oracle and the station sentence's dump.
+struct Bench {
+    model: VoxModel,
+    oracle: Oracle,
+    case: ReferenceCase,
+    stream: Stream,
+}
+
+fn open_card() -> (Arc<Card>, Target) {
+    let card: Arc<Card> = Driver::load().expect("the driver").open(0).expect("card 0");
+    let target = crate::engine::target_of(&card).expect("a target");
+    (card, target)
+}
+
+fn bench() -> Bench {
+    let path = tenta_test_models::cached(RELEASE);
+    let oracle = Oracle::load(Path::new(&path)).expect("the release");
+    let case = ReferenceCase::read(Path::new(&tenta_test_models::path(STATION))).expect("the dump");
+    let mut file = GgufTensors::open(Path::new(&path)).expect("the release");
+    let hash = ContentHash::new(
+        SchemaId::new("voxcpm2-resident-plane", 1).expect("a schema"),
+        [0; 32],
+    );
+    let planned = ResidentArena::plan(file.header().tensors(), file.data_offset(), &hash, |_| {
+        Ok(hash.clone())
+    })
+    .expect("the plan");
+    let sources: Vec<_> = planned.iter().map(|p| p.record.clone()).collect();
+    let arena = ResidentArena::of_gguf(&mut file).expect("the arena");
+    let block = oracle.shape.metadata_block().expect("the block");
+    let planes = ArenaPlane::of_sources(&sources).expect("the planes");
+    let factors_plane = planes
+        .iter()
+        .find(|p| p.name == "tslm.rope_short_factors")
+        .expect("the factors");
+    let factors: Vec<f32> = arena.bytes
+        [factors_plane.offset..factors_plane.offset + factors_plane.bytes]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let dims = VoxDims::of_block(&block, &factors).expect("the dimensions");
+    let (card, target) = open_card();
+    let model = VoxModel::load(&card, target, &dims, &arena.bytes, &planes).expect("the model");
+    let stream = card
+        .create_stream(StreamKind::blocking())
+        .expect("a stream");
+    Bench {
+        model,
+        oracle,
+        case,
+        stream,
+    }
+}
+
+/// The text prompt's positions (upstream's layout of the text mode) as token ids.
+fn prompt_ids(oracle: &Oracle, ids: &[u32]) -> Vec<u32> {
+    let shape = &oracle.shape;
+    SpeechPrompt::build(ids, &Voice::None, shape.special, shape.patch_values())
+        .positions
+        .iter()
+        .map(|p| match p {
+            Position::Text(id) => *id,
+            Position::Audio(_) => panic!("a text prompt"),
+        })
+        .collect()
+}
+
+fn read_at(buffer: &DeviceBuffer, offset_floats: usize, floats: usize) -> Vec<f32> {
+    let mut bytes = vec![0u8; floats * 4];
+    buffer
+        .view(offset_floats * 4, floats * 4)
+        .expect("a view")
+        .read(&mut bytes)
+        .expect("the read");
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+fn write_at(buffer: &DeviceBuffer, offset_floats: usize, values: &[f32]) {
+    buffer
+        .view(offset_floats * 4, values.len() * 4)
+        .expect("a view")
+        .write(&floats_bytes(values))
+        .expect("the write");
+}
+
+/// Channel-major `[latent][frames]` to the card's frame-major `[frames][latent]`, and back.
+fn frame_major(values: &[f32], latent: usize, frames: usize) -> Vec<f32> {
+    (0..latent * frames)
+        .map(|e| values[(e % latent) * frames + e / latent])
+        .collect()
+}
+
+fn channel_major(values: &[f32], latent: usize, frames: usize) -> Vec<f32> {
+    (0..latent * frames)
+        .map(|e| values[(e % frames) * latent + e / frames])
+        .collect()
+}
+
+/// A seat of the card: its blocks from `first` (the pool's table is the identity), its next position.
+struct CardSeat {
+    first: u32,
+    position: u32,
+}
+
+/// Prefills the text prompt `prompts[s]` into seat `s` (its blocks and its record `s`).
+fn prefill_all(
+    bench: &Bench,
+    pool: &CachePool,
+    (scratch, states): (&VoxScratch, &SeatStates),
+    prompts: &[Vec<u32>],
+    blocks_a_seat: u32,
+) -> Vec<CardSeat> {
+    prompts
+        .iter()
+        .enumerate()
+        .map(|(index, ids)| {
+            let positions: Vec<Position> = ids.iter().map(|id| Position::Text(*id)).collect();
+            prefill_seat(
+                bench,
+                pool,
+                (scratch, states),
+                (&positions, &[]),
+                (index, index),
+                blocks_a_seat,
+            )
+        })
+        .collect()
+}
+
+/// Prefills a prompt's positions and latent patches into seat `index` (its blocks from `index × blocks_a_seat`) and
+/// its record `slot`.
+fn prefill_seat(
+    bench: &Bench,
+    pool: &CachePool,
+    (scratch, states): (&VoxScratch, &SeatStates),
+    (positions, latents): (&[Position], &[f32]),
+    (index, slot): (usize, usize),
+    blocks_a_seat: u32,
+) -> CardSeat {
+    let model = &bench.model;
+    let first = index as u32 * blocks_a_seat;
+    let rows: Vec<(u32, u32, u32, u32)> = (0..positions.len() as u32)
+        .map(|i| (i, first * vk::CACHE_BLOCK + i, first, i + 1))
+        .collect();
+    let pass = model.pass_rows(&rows).expect("rows");
+    let prompt = model
+        .prompt_rows(positions, latents)
+        .expect("the prompt's rows");
+    model
+        .prefill(&bench.stream, scratch, (states, slot), &prompt, &pass, pool)
+        .expect("the prompt");
+    bench.stream.synchronize().expect("the prompt");
+    CardSeat {
+        first,
+        position: positions.len() as u32,
+    }
+}
+
+/// The part `at` (`width` floats) of record `slot`.
+fn record_read(
+    model: &VoxModel,
+    states: &SeatStates,
+    slot: usize,
+    at: usize,
+    width: usize,
+) -> Vec<f32> {
+    read_at(
+        &states.buffer,
+        slot * model.state_parts().floats + at,
+        width,
+    )
+}
+
+fn record_write(model: &VoxModel, states: &SeatStates, slot: usize, at: usize, values: &[f32]) {
+    write_at(
+        &states.buffer,
+        slot * model.state_parts().floats + at,
+        values,
+    );
+}
+
+fn pool_for(model: &VoxModel, seats: usize, blocks_a_seat: usize) -> CachePool {
+    let blocks = seats * blocks_a_seat;
+    let pool = model.cache_pool(blocks, blocks, false).expect("a pool");
+    pool.table
+        .write(&words_bytes(&(0..blocks as u32).collect::<Vec<_>>()))
+        .expect("the table");
+    pool
+}
+
+/// The rows of the seats' next LM step, the seats moved on.
+fn step_rows(model: &VoxModel, seats: &mut [CardSeat]) -> PassRows {
+    let rows: Vec<(u32, u32, u32, u32)> = seats
+        .iter_mut()
+        .map(|seat| {
+            let p = seat.position;
+            seat.position += 1;
+            (p, seat.first * vk::CACHE_BLOCK + p, seat.first, p + 1)
+        })
+        .collect();
+    model.pass_rows(&rows).expect("rows")
+}
+
+fn request_of(case: &ReferenceCase) -> FlowRequest {
+    FlowRequest {
+        seed: case.seed,
+        cfg: flow::DEFAULT_CFG,
+        steps: flow::DEFAULT_STEPS,
+        min_patches: flow::DEFAULT_MIN_PATCHES,
+        max_patches: flow::max_patches(case.ids().len(), 2000),
+    }
+}
+
+/// **Both LMs over the prompt, then a step a patch fed upstream's own patch embeddings**, held to upstream's states
+/// (each patch's conditioning `lm_hidden` after FSQ and `res_hidden`).
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn both_lms_follow_upstream_on_the_station_sentence() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let (width, parts) = (model.dims.base.width, model.state_parts());
+    let ids = prompt_ids(&bench.oracle, &case.ids());
+    let pool = pool_for(model, 1, 64);
+    let scratch = model.scratch(ids.len(), 1).expect("scratch");
+    let states = model.seat_states(1).expect("the records");
+    let mut seats = prefill_all(
+        &bench,
+        &pool,
+        (&scratch, &states),
+        std::slice::from_ref(&ids),
+        64,
+    );
+    let lm = record_read(model, &states, 0, parts.lm, width);
+    let res = record_read(model, &states, 0, parts.residual, width);
+    let (lm_up, res_up) = (
+        case.floats("prompt.lm_hidden"),
+        case.floats("prompt.res_hidden"),
+    );
+    let shape = &bench.oracle.shape;
+    let prompt = SpeechPrompt::build(
+        &case.ids(),
+        &Voice::None,
+        shape.special,
+        shape.patch_values(),
+    );
+    let seat = bench
+        .oracle
+        .prefill(&prompt, &request_of(case))
+        .expect("a seat");
+    eprintln!(
+        "prompt against upstream: lm {:.3e}, residual {:.3e}; against the oracle: lm {:.3e}, residual {:.3e}",
+        error(&lm, &lm_up),
+        error(&res, &res_up),
+        error(&lm, seat.lm_hidden()),
+        error(&res, seat.residual_hidden())
+    );
+    assert!(error(&lm, &lm_up) < 2e-2 && error(&res, &res_up) < 2e-2);
+    for p in 0..30 {
+        let embed = case.floats(&format!("p{p:04}.locenc_lm"));
+        let next = format!("p{:04}", p + 1);
+        if embed.is_empty() || case.floats(&format!("{next}.lm_hidden")).is_empty() {
+            break;
+        }
+        write_at(&scratch.embed, 0, &embed);
+        let rows = step_rows(model, &mut seats);
+        model
+            .step_lms(stream, &scratch, &rows, &pool)
+            .expect("the step");
+        stream.synchronize().expect("the step");
+        let (lm, res) = (
+            read_at(&scratch.lm_hidden, 0, width),
+            read_at(&scratch.res_hidden, 0, width),
+        );
+        let errs = (
+            error(&lm, &case.floats(&format!("{next}.lm_hidden"))),
+            error(&res, &case.floats(&format!("{next}.res_hidden"))),
+        );
+        eprintln!("{next}: lm {:.3e}, residual {:.3e}", errs.0, errs.1);
+        assert!(errs.0 < 6e-2 && errs.1 < 3e-2, "{next}");
+    }
+}
+
+/// **The first patches of the station sentence** on the card: each patch's flow from the noise against upstream's
+/// own patch and stop logits, then the card's walk back (LocEnc, both LMs) from upstream's patch against upstream's
+/// next states; each patch is conditioned on upstream's states, so each is held alone.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn the_first_patches_follow_upstream() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let d = &model.dims;
+    let (width, latent, frames, local) = (d.base.width, d.latent, d.patch_frames, d.dit.width);
+    let parts = model.state_parts();
+    let ids = prompt_ids(&bench.oracle, &case.ids());
+    let pool = pool_for(model, 1, 64);
+    let scratch = model.scratch(ids.len(), 1).expect("scratch");
+    let vae = model.vae_scratch(1).expect("the decoder");
+    let states = model.seat_states(1).expect("the records");
+    let slots = model.slots(&states, &[0]).expect("the slots");
+    let mut seats = prefill_all(
+        &bench,
+        &pool,
+        (&scratch, &states),
+        std::slice::from_ref(&ids),
+        64,
+    );
+    let schedule = model
+        .schedule_rows(
+            stream,
+            &scratch,
+            &flow::schedule(flow::DEFAULT_STEPS),
+            model.time_rows().expect("the time rows"),
+        )
+        .expect("the schedule");
+    write_at(&scratch.cfg, 0, &[flow::DEFAULT_CFG]);
+    for p in 0..4u32 {
+        let name = |part: &str| format!("p{p:04}.{part}");
+        let mut noise = vec![0.0f32; latent * frames];
+        flow::patch_noise(case.seed, p, &mut noise);
+        let dumped = case.floats(&name("noise"));
+        if !dumped.is_empty() {
+            eprintln!(
+                "{}: against upstream's {:.3e}",
+                name("noise"),
+                error(&noise, &dumped)
+            );
+        }
+        if p > 0 {
+            let previous = frame_major(
+                &case.floats(&format!("p{:04}.patch", p - 1)),
+                latent,
+                frames,
+            );
+            record_write(model, &states, 0, parts.previous, &previous);
+        }
+        write_at(&scratch.noise, 0, &frame_major(&noise, latent, frames));
+        model
+            .patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+            .expect("the patch");
+        stream.synchronize().expect("the patch");
+        let mut mu = read_at(&scratch.mu_a, 0, local);
+        mu.extend(read_at(&scratch.mu_b, 0, local));
+        let patch = channel_major(&read_at(&scratch.flow, 0, latent * frames), latent, frames);
+        let logits = read_at(&scratch.logits, 0, 2);
+        let (mu_err, patch_err) = (
+            error(&mu, &case.floats(&name("mu"))),
+            error(&patch, &case.floats(&name("patch"))),
+        );
+        eprintln!(
+            "{}: mu {mu_err:.3e}, patch {patch_err:.3e}, stop {logits:?} against {:?}",
+            name("patch"),
+            case.floats(&name("stop_logit"))
+        );
+        assert!(mu_err < 3e-2 && patch_err < 6e-2, "{}", name("patch"));
+        record_write(
+            model,
+            &states,
+            0,
+            parts.previous,
+            &frame_major(&case.floats(&name("patch")), latent, frames),
+        );
+        let rows = step_rows(model, &mut seats);
+        model
+            .walk(stream, &scratch, &states, &slots, &rows, &pool)
+            .expect("the walk");
+        stream.synchronize().expect("the walk");
+        let embed = read_at(&scratch.embed, 0, width);
+        let next = format!("p{:04}", p + 1);
+        let (lm, res) = (
+            record_read(model, &states, 0, parts.lm, width),
+            record_read(model, &states, 0, parts.residual, width),
+        );
+        let embed_err = error(&embed, &case.floats(&name("locenc_lm")));
+        eprintln!(
+            "{}: locenc_lm {embed_err:.3e}; {next}: lm {:.3e}, residual {:.3e}",
+            name("patch"),
+            error(&lm, &case.floats(&format!("{next}.lm_hidden"))),
+            error(&res, &case.floats(&format!("{next}.res_hidden")))
+        );
+        assert!(embed_err < 3e-2, "{}", name("locenc_lm"));
+        record_write(
+            model,
+            &states,
+            0,
+            parts.lm,
+            &case.floats(&format!("{next}.lm_hidden")),
+        );
+        record_write(
+            model,
+            &states,
+            0,
+            parts.residual,
+            &case.floats(&format!("{next}.res_hidden")),
+        );
+    }
+}
+
+/// **The guard of ADR-0071 §6 on the station sentence**: the card's own walk (its prompt, then patch after patch from
+/// its own states) against the CPU oracle's from the same prompt and noise, the prompt's rows within 2e-2, each of the
+/// first patches' latents within 3e-2 and samples within 5e-2.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn the_guard_holds_against_the_oracle() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let d = &model.dims;
+    let (width, latent, frames, parts) =
+        (d.base.width, d.latent, d.patch_frames, model.state_parts());
+    let ids = prompt_ids(&bench.oracle, &case.ids());
+    let pool = pool_for(model, 1, 64);
+    let scratch = model.scratch(ids.len(), 1).expect("scratch");
+    let vae = model.vae_scratch(1).expect("the decoder");
+    let states = model.seat_states(1).expect("the records");
+    let slots = model.slots(&states, &[0]).expect("the slots");
+    let mut seats = prefill_all(
+        &bench,
+        &pool,
+        (&scratch, &states),
+        std::slice::from_ref(&ids),
+        64,
+    );
+    let shape = &bench.oracle.shape;
+    let prompt = SpeechPrompt::build(
+        &case.ids(),
+        &Voice::None,
+        shape.special,
+        shape.patch_values(),
+    );
+    let mut seat = bench
+        .oracle
+        .prefill(&prompt, &request_of(case))
+        .expect("a seat");
+    let (lm, res) = (
+        record_read(model, &states, 0, parts.lm, width),
+        record_read(model, &states, 0, parts.residual, width),
+    );
+    let prompt_err = error(&lm, seat.lm_hidden()).max(error(&res, seat.residual_hidden()));
+    eprintln!(
+        "prompt rows against the oracle: lm {:.3e}, residual {:.3e}",
+        error(&lm, seat.lm_hidden()),
+        error(&res, seat.residual_hidden())
+    );
+    assert!(prompt_err < 2e-2);
+    let schedule = model
+        .schedule_rows(
+            stream,
+            &scratch,
+            &flow::schedule(flow::DEFAULT_STEPS),
+            model.time_rows().expect("the time rows"),
+        )
+        .expect("the schedule");
+    write_at(&scratch.cfg, 0, &[flow::DEFAULT_CFG]);
+    for p in 0..3u32 {
+        let mut noise = vec![0.0f32; latent * frames];
+        flow::patch_noise(case.seed, p, &mut noise);
+        write_at(&scratch.noise, 0, &frame_major(&noise, latent, frames));
+        model
+            .patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+            .expect("the patch");
+        stream.synchronize().expect("the patch");
+        let latents = read_at(&scratch.flow, 0, latent * frames);
+        let samples = read_at(&vae.samples, 0, frames * d.vae.samples_per_frame());
+        let logits = read_at(&scratch.logits, 0, 2);
+        let out = bench.oracle.step(&mut seat).expect("the oracle's patch");
+        let (latent_err, sample_err) =
+            (error(&latents, &out.latents), error(&samples, &out.samples));
+        eprintln!(
+            "p{p:04}: latents {latent_err:.3e}, samples {sample_err:.3e}, stop {logits:?} against {:?}",
+            out.stop_logits
+        );
+        assert!(latent_err < 3e-2 && sample_err < 5e-2, "p{p:04}");
+        let rows = step_rows(model, &mut seats);
+        model
+            .walk(stream, &scratch, &states, &slots, &rows, &pool)
+            .expect("the walk");
+        stream.synchronize().expect("the walk");
+    }
+}
+
+/// **A prompt with audio positions follows the oracle**: the station sentence after a reference of three patches and
+/// before a continuation of three (the oracle's own first six patches), both LMs' rows, the previous patch and the
+/// next patch's latents and samples within the guard's bounds. The continuation's last row is FSQ's, and the half road
+/// may round one of its codes otherwise than the oracle (one of 512 measured, 2 against 1: the rows 8.5e-3 apart where
+/// a reference alone leaves them 4.3e-4), which every later patch inherits: only the first is held.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn a_prompt_with_audio_follows_the_oracle() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let d = &model.dims;
+    let (width, latent, frames, patch) = (d.base.width, d.latent, d.patch_frames, d.patch_values());
+    let shape = &bench.oracle.shape;
+    let text = SpeechPrompt::build(&case.ids(), &Voice::None, shape.special, patch);
+    let mut source = bench
+        .oracle
+        .prefill(&text, &request_of(case))
+        .expect("a seat");
+    let made: Vec<f32> = (0..6)
+        .flat_map(|_| bench.oracle.step(&mut source).expect("a patch").latents)
+        .collect();
+    let voice = Voice::Both {
+        reference: made[..3 * patch].to_vec(),
+        prompt: made[3 * patch..].to_vec(),
+    };
+    let prompt = SpeechPrompt::build(&case.ids(), &voice, shape.special, patch);
+    let audio = prompt
+        .positions
+        .iter()
+        .filter(|p| matches!(p, Position::Audio(_)))
+        .count();
+    assert_eq!(audio, 6);
+    assert!(matches!(prompt.positions.last(), Some(Position::Audio(_))));
+    let pool = pool_for(model, 1, 64);
+    let scratch = model
+        .scratch(prompt.positions.len().max(d.encoder_segment() * 6), 1)
+        .expect("scratch");
+    let vae = model.vae_scratch(1).expect("the decoder");
+    let states = model.seat_states(1).expect("the records");
+    let slots = model.slots(&states, &[0]).expect("the slots");
+    prefill_seat(
+        &bench,
+        &pool,
+        (&scratch, &states),
+        (&prompt.positions, &prompt.latents),
+        (0, 0),
+        64,
+    );
+    let mut seat = bench
+        .oracle
+        .prefill(&prompt, &request_of(case))
+        .expect("a seat");
+    let parts = model.state_parts();
+    let (lm, res) = (
+        record_read(model, &states, 0, parts.lm, width),
+        record_read(model, &states, 0, parts.residual, width),
+    );
+    let previous = record_read(model, &states, 0, parts.previous, patch);
+    let (lm_err, res_err) = (
+        error(&lm, seat.lm_hidden()),
+        error(&res, seat.residual_hidden()),
+    );
+    eprintln!(
+        "{} positions, {audio} audio: lm {lm_err:.3e}, residual {res_err:.3e}",
+        prompt.positions.len()
+    );
+    assert!(lm_err < 2e-2 && res_err < 2e-2);
+    assert_eq!(
+        previous,
+        prompt.previous_patch(patch),
+        "the previous patch is the last position's"
+    );
+    let schedule = model
+        .schedule_rows(
+            stream,
+            &scratch,
+            &flow::schedule(flow::DEFAULT_STEPS),
+            model.time_rows().expect("the time rows"),
+        )
+        .expect("the schedule");
+    write_at(&scratch.cfg, 0, &[flow::DEFAULT_CFG]);
+    let mut noise = vec![0.0f32; latent * frames];
+    flow::patch_noise(case.seed, 0, &mut noise);
+    write_at(&scratch.noise, 0, &frame_major(&noise, latent, frames));
+    model
+        .patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+        .expect("the patch");
+    stream.synchronize().expect("the patch");
+    let latents = read_at(&scratch.flow, 0, patch);
+    let samples = read_at(&vae.samples, 0, frames * d.vae.samples_per_frame());
+    let out = bench.oracle.step(&mut seat).expect("the oracle's patch");
+    let (latent_err, sample_err) = (error(&latents, &out.latents), error(&samples, &out.samples));
+    eprintln!("p0000: latents {latent_err:.3e}, samples {sample_err:.3e}");
+    assert!(latent_err < 3e-2 && sample_err < 5e-2);
+}
+
+/// **A seat's patches are its own alone and in a round of any size**: the station sentence in seat 0 alone and beside
+/// other seats (shorter prompts, other seeds and CFG weights), three patches each, every latent, stop logit and LM
+/// state bit for bit.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn a_seats_patches_are_the_same_alone_and_in_any_round() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let d = &model.dims;
+    let (width, latent, frames, parts) =
+        (d.base.width, d.latent, d.patch_frames, model.state_parts());
+    let station = prompt_ids(&bench.oracle, &case.ids());
+    let steps = flow::schedule(flow::DEFAULT_STEPS);
+    // seat q at round row `count - 1 - q` and record `(q + 1) % count`
+    let run = |count: usize| -> Vec<Vec<f32>> {
+        let pool = pool_for(model, count, 16);
+        let scratch = model.scratch(station.len(), count).expect("scratch");
+        let vae = model.vae_scratch(count).expect("the decoder");
+        let states = model.seat_states(count).expect("the records");
+        let order: Vec<usize> = (0..count).rev().collect();
+        let mut seats: Vec<CardSeat> = order
+            .iter()
+            .map(|&q| {
+                let ids = if q == 0 {
+                    station.clone()
+                } else {
+                    station[q..].to_vec()
+                };
+                let positions: Vec<Position> = ids.iter().map(|id| Position::Text(*id)).collect();
+                prefill_seat(
+                    &bench,
+                    &pool,
+                    (&scratch, &states),
+                    (&positions, &[]),
+                    (q, (q + 1) % count),
+                    16,
+                )
+            })
+            .collect();
+        let record_of: Vec<u32> = order.iter().map(|&q| ((q + 1) % count) as u32).collect();
+        let slots = model.slots(&states, &record_of).expect("the slots");
+        let schedule = model
+            .schedule_rows(
+                stream,
+                &scratch,
+                &steps,
+                model.time_rows().expect("the time rows"),
+            )
+            .expect("the schedule");
+        let cfgs: Vec<f32> = order.iter().map(|&q| 2.0 + 0.25 * q as f32).collect();
+        write_at(&scratch.cfg, 0, &cfgs);
+        let row = count - 1;
+        let mut answers = Vec::new();
+        for p in 0..3u32 {
+            let mut noise = vec![0.0f32; count * latent * frames];
+            for (seat_noise, &q) in noise.chunks_exact_mut(latent * frames).zip(&order) {
+                let mut own = vec![0.0f32; latent * frames];
+                flow::patch_noise(case.seed + q as u64, p, &mut own);
+                seat_noise.copy_from_slice(&frame_major(&own, latent, frames));
+            }
+            write_at(&scratch.noise, 0, &noise);
+            model
+                .patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+                .expect("the patch");
+            let rows = step_rows(model, &mut seats);
+            model
+                .walk(stream, &scratch, &states, &slots, &rows, &pool)
+                .expect("the walk");
+            stream.synchronize().expect("the round");
+            answers.push(read_at(
+                &scratch.flow,
+                row * latent * frames,
+                latent * frames,
+            ));
+            answers.push(read_at(&scratch.logits, row * 32, 2));
+            answers.push(read_at(&vae.samples, row * 7680, 7680));
+            let record = 1 % count;
+            answers.push(record_read(model, &states, record, parts.lm, width));
+            answers.push(record_read(model, &states, record, parts.residual, width));
+            answers.push(record_read(model, &states, record, 0, parts.floats));
+        }
+        answers
+    };
+    let alone = run(1);
+    for count in [2usize, 5, 8] {
+        let batch = run(count);
+        for (index, (a, b)) in alone.iter().zip(&batch).enumerate() {
+            let differ = a
+                .iter()
+                .zip(b)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            assert_eq!(
+                differ,
+                0,
+                "seat 0 beside {} others: answer {index} differs in {differ} values",
+                count - 1
+            );
+        }
+        eprintln!(
+            "{count} seats: seat 0 (round row {}, record {}) bit for bit its own",
+            count - 1,
+            1 % count
+        );
+    }
+}
+
+/// **The decoder streams upstream's own latents** of the station sentence, every patch's samples against upstream's
+/// and the CPU oracle's (each its own stream state), and a seat's stream is the same alone and beside other seats.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn the_decoder_follows_upstream_and_the_oracle() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let d = &model.dims;
+    let (latent, frames) = (d.latent, d.patch_frames);
+    let samples = frames * d.vae.samples_per_frame();
+    let mut oracle_state = bench.oracle.new_decoder_state();
+    let patches: Vec<Vec<f32>> = (0..64)
+        .map(|p| case.floats(&format!("p{p:04}.patch")))
+        .take_while(|patch| !patch.is_empty())
+        .map(|patch| frame_major(&patch, latent, frames))
+        .collect();
+    // one seat beside three others fed other patches, and the same seat alone
+    let run = |seats: usize| -> Vec<Vec<f32>> {
+        let vae = model.vae_scratch(seats).expect("the scratch");
+        let latents = model
+            .card()
+            .alloc(seats * latent * frames * 4)
+            .expect("latents");
+        let mut out = Vec::new();
+        for (p, patch) in patches.iter().enumerate() {
+            let mut all = patch.clone();
+            for s in 1..seats {
+                all.extend(&patches[(p + 7 * s) % patches.len()]);
+            }
+            latents.write(&floats_bytes(&all)).expect("latents");
+            model
+                .decode(stream, &vae, latents.address(), seats)
+                .expect("the decode");
+            stream.synchronize().expect("the decode");
+            out.push(read_at(&vae.samples, 0, samples));
+        }
+        out
+    };
+    let alone = run(1);
+    let mut worst = (0.0f64, 0.0f64);
+    for (p, (card, patch)) in alone.iter().zip(&patches).enumerate() {
+        let oracle = bench.oracle.decode_patch(patch, &mut oracle_state);
+        let upstream = case.floats(&format!("p{p:04}.pcm"));
+        let (to_oracle, to_upstream) = (error(card, &oracle), error(card, &upstream));
+        worst = (worst.0.max(to_oracle), worst.1.max(to_upstream));
+        if p < 3 || p + 1 == alone.len() {
+            eprintln!(
+                "p{p:04}: samples against the oracle {to_oracle:.3e}, against upstream {to_upstream:.3e}"
+            );
+        }
+    }
+    eprintln!(
+        "{} patches: worst against the oracle {:.3e}, against upstream {:.3e}",
+        alone.len(),
+        worst.0,
+        worst.1
+    );
+    assert!(worst.0 < 5e-2 && worst.1 < 5e-2);
+    let batch = run(4);
+    for (p, (a, b)) in alone.iter().zip(&batch).enumerate() {
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "p{p:04}: the seat beside three others"
+        );
+    }
+    eprintln!("a seat's stream beside three others: bit for bit its own");
+}
+
+/// **The reference encoder follows the oracle**: upstream's patches of the station sentence decoded by the oracle and
+/// taken at 16 kHz (every third sample), whole patches, to latent frames against the oracle's `encode_reference`; two
+/// runs bit-equal.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn the_reference_encoder_follows_the_oracle() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let (latent, frames) = (model.dims.latent, model.dims.patch_frames);
+    let mut vae = bench.oracle.new_decoder_state();
+    let mut samples = Vec::new();
+    for patch in 0.. {
+        let latents = case.floats(&format!("p{patch:04}.patch"));
+        if latents.is_empty() {
+            break;
+        }
+        samples.extend(
+            bench
+                .oracle
+                .decode_patch(&frame_major(&latents, latent, frames), &mut vae)
+                .into_iter()
+                .step_by(3),
+        );
+    }
+    let unit = model.dims.reference_patch_samples();
+    samples.truncate(samples.len() / unit * unit);
+    let expected = bench.oracle.encode_reference(&samples, false);
+    model
+        .encode_reference(stream, &samples)
+        .expect("a warm run");
+    let begin = std::time::Instant::now();
+    let latents = model
+        .encode_reference(stream, &samples)
+        .expect("the reference's latents");
+    let elapsed = begin.elapsed().as_secs_f64();
+    let again = model.encode_reference(stream, &samples).expect("again");
+    let err = error(&latents, &expected);
+    eprintln!(
+        "{} samples ({:.2} s) to {} latent frames in {:.1} ms; against the oracle {err:.2e}",
+        samples.len(),
+        samples.len() as f64 / 16_000.0,
+        latents.len() / latent,
+        elapsed * 1e3
+    );
+    assert_eq!(latents.len(), expected.len());
+    assert!(err < 1e-3);
+    assert!(
+        latents
+            .iter()
+            .zip(&again)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "two runs"
+    );
+    // **a window is a window**: the reference in windows of one, four and sixteen patches, each convolution's context
+    // carried across, answers the same bits
+    for window in [1, 4, REFERENCE_WINDOW_PATCHES] {
+        let windowed = model
+            .encode_reference_in(stream, &samples, window)
+            .expect("in windows");
+        assert!(
+            latents
+                .iter()
+                .zip(&windowed)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+                && windowed.len() == latents.len(),
+            "windows of {window} patches"
+        );
+    }
+    eprintln!("windows of 1, 4 and {REFERENCE_WINDOW_PATCHES} patches: bit for bit");
+}
+
+/// A pseudo-random `f32` of index `i` in `[-1, 1)`.
+fn noise(i: usize, salt: u64) -> f32 {
+    let mut z = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt;
+    z = (z ^ (z >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z ^= z >> 29;
+    ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+}
+
+/// `v` as half bits, rounded to nearest even (the finite, normal values a test makes; below half's range zero).
+fn f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    if exp <= 0 {
+        return sign;
+    }
+    let mant = bits & 0x7f_ffff;
+    let mut h = (u32::from(sign) | ((exp as u32) << 10) | (mant >> 13)) as u16;
+    let rest = mant & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    h
+}
+
+/// `Q8_0` blocks of `values` and their exact `f32` values.
+fn q8_blocks(values: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let (mut blocks, mut exact) = (Vec::new(), Vec::new());
+    for block in values.as_chunks::<32>().0 {
+        let amax = block.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let bits = f16_bits(amax / 127.0);
+        let scale = crate::loader::f16_value(bits);
+        blocks.extend_from_slice(&bits.to_le_bytes());
+        for v in block {
+            let q = if scale == 0.0 {
+                0
+            } else {
+                (v / scale).round().clamp(-127.0, 127.0) as i8
+            };
+            blocks.push(q as u8);
+            exact.push(f32::from(q) * scale);
+        }
+    }
+    (blocks, exact)
+}
+
+/// **The row product answers its definition's bits** (`rows_reference`) for both forms, alone and in any batch.
+#[test]
+#[ignore = "a card test"]
+fn the_row_product_answers_its_definition() {
+    let (card, target) = open_card();
+    let kernels = Kernels::load(&card, target).expect("kernels");
+    let stream = card
+        .create_stream(StreamKind::blocking())
+        .expect("a stream");
+    for (k, n, m) in [
+        (2048usize, 40usize, 13usize),
+        (64, 1024, 3),
+        (1024, 2, 9),
+        (64, 1024, 32),
+    ] {
+        let x: Vec<f32> = (0..m * k).map(|i| noise(i, 1)).collect();
+        let w: Vec<f32> = (0..n * k).map(|i| noise(i, 2)).collect();
+        let bias: Vec<f32> = (0..n).map(|i| noise(i, 3)).collect();
+        let (blocks, exact) = q8_blocks(&w);
+        let (codes, scales) = crate::loader::split_q8_0(&blocks);
+        for (form, values, scales, want_w) in [
+            (
+                WeightForm::Q8,
+                codes.clone(),
+                Some(floats_bytes(&scales)),
+                exact.clone(),
+            ),
+            (WeightForm::F32, floats_bytes(&w), None, w.clone()),
+        ] {
+            let function = match form {
+                WeightForm::Q8 => &kernels.rows_q8,
+                WeightForm::F32 => &kernels.rows_f32,
+            };
+            let values = upload(&card, &values).expect("values");
+            let scales = scales.map(|s| upload(&card, &s).expect("scales"));
+            let bias_buffer = upload(&card, &floats_bytes(&bias)).expect("bias");
+            let xb = upload(&card, &floats_bytes(&x)).expect("x");
+            let out = card.alloc(m * n * 4).expect("out");
+            let run = |rows: usize, from: usize| {
+                launch(
+                    function,
+                    vk::rows_launch(n as u32, rows as u32),
+                    &[
+                        Arg::U64(xb.address() + (from * k * 4) as u64),
+                        Arg::Ptr(&values),
+                        Arg::U64(scales.as_ref().map_or(0, DeviceBuffer::address)),
+                        Arg::Ptr(&bias_buffer),
+                        Arg::U64(0),
+                        Arg::U64(out.address() + (from * n * 4) as u64),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(rows as u32),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                    ],
+                    &stream,
+                )
+                .expect("launch");
+                stream.synchronize().expect("sync");
+                read_at(&out, 0, m * n)
+            };
+            let all = run(m, 0);
+            let want = vk::rows_reference(&x, m, k, &want_w, n, Some(&bias));
+            let bad = all
+                .iter()
+                .zip(&want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(bad, 0, "{form:?} k {k} n {n} m {m}");
+            for t in 0..m {
+                let one = run(1, t);
+                assert_eq!(
+                    one[t * n..(t + 1) * n],
+                    all[t * n..(t + 1) * n],
+                    "{form:?} row {t} alone"
+                );
+            }
+        }
+    }
+}
+
+/// **The shared step product's four tiles answer the same bits** (`q8_step_gemm_f16_tiny`, `q8_step_gemm_f16_small`,
+/// `q8_step_gemm_f16`, `q8_step_gemm_f16_wide`) on VoxCPM2's shapes, so a row's answer is its own whatever rows its launch holds and
+/// whichever tile its row count picks.
+#[test]
+#[ignore = "a card test"]
+fn the_step_tiles_answer_the_same_bits() {
+    let (card, target) = open_card();
+    let kernels = Kernels::load(&card, target).expect("kernels");
+    let stream = card
+        .create_stream(StreamKind::blocking())
+        .expect("a stream");
+    for (k, n) in [
+        (2048usize, 2560usize),
+        (6144, 2048),
+        (1024, 8192),
+        (4096, 1024),
+        (1024, 64),
+        (2048, 32),
+    ] {
+        // scales 0x1c00 (2^-8) and 0, codes spread over the byte
+        let steps: Vec<u8> = (0..n * k / 256 * 272)
+            .map(|i| match i % 272 {
+                s if s < 16 => [0x00, 0x1c][s % 2],
+                _ => (i * 7 % 251) as u8,
+            })
+            .collect();
+        let weights = upload(&card, &steps).expect("weights");
+        let m = 176usize;
+        let x: Vec<u8> = (0..m * k)
+            .flat_map(|i| f16_bits(noise(i, 9)).to_le_bytes())
+            .collect();
+        let x = upload(&card, &x).expect("x");
+        let out = card.alloc(m * n * 4).expect("out");
+        let run = |function: &Function, config: Option<LaunchConfig>, rows: usize| -> Vec<f32> {
+            out.fill(0).expect("zero");
+            launch(
+                function,
+                config,
+                &[
+                    Arg::Ptr(&weights),
+                    Arg::Ptr(&x),
+                    Arg::Ptr(&out),
+                    Arg::U32(k as u32),
+                    Arg::U32(n as u32),
+                    Arg::U32(rows as u32),
+                ],
+                &stream,
+            )
+            .expect("launch");
+            stream.synchronize().expect("sync");
+            read_at(&out, 0, rows * n)
+        };
+        let (k32, n32) = (k as u32, n as u32);
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let reference = run(
+            &kernels.step,
+            q8_gemm_f16::f16_launch_config(k32, n32, m as u32),
+            m,
+        );
+        let wide = run(
+            &kernels.step_wide,
+            q8_gemm_f16::f16_step_wide_launch_config(k32, n32, m as u32),
+            m,
+        );
+        assert!(same(&reference, &wide), "wide k {k} n {n}");
+        for rows in [1usize, 7, 16, 22, 39, 64] {
+            if let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k32, n32, rows as u32) {
+                let tiny = run(&kernels.step_tiny, Some(config), rows);
+                assert!(
+                    same(&tiny, &reference[..rows * n]),
+                    "tiny k {k} n {n} m {rows}"
+                );
+            }
+            let small = run(
+                &kernels.step_small,
+                q8_gemm_f16::f16_small_launch_config(k32, n32, rows as u32),
+                rows,
+            );
+            let narrow = run(
+                &kernels.step,
+                q8_gemm_f16::f16_launch_config(k32, n32, rows as u32),
+                rows,
+            );
+            assert!(
+                same(&small, &reference[..rows * n]),
+                "small k {k} n {n} m {rows}"
+            );
+            assert!(
+                same(&narrow, &reference[..rows * n]),
+                "narrow k {k} n {n} m {rows}"
+            );
+        }
+        eprintln!("k {k} n {n}: the four tiles agree bit for bit");
+    }
+}
+
+/// **A round timed** (diagnostic): the walk of 1 to 16 seats back into the LMs, their patch and its samples, launched one by one
+/// and replayed as one recorded graph, the replay's answers the launches' bit for bit.
+#[test]
+#[ignore = "a card test (diagnostic timing)"]
+fn a_round_timed() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let station = prompt_ids(&bench.oracle, &case.ids());
+    let steps = flow::schedule(flow::DEFAULT_STEPS);
+    let (latent, frames) = (model.dims.latent, model.dims.patch_frames);
+    for count in [1usize, 2, 4, 8, 16] {
+        let mut answers = Vec::new();
+        for recorded in [false, true] {
+            let prompts = vec![station.clone(); count];
+            let pool = pool_for(model, count, 32);
+            let scratch = model.scratch(station.len(), count).expect("scratch");
+            let vae = model.vae_scratch(count).expect("the decoder");
+            let states = model.seat_states(count).expect("the records");
+            let mut seats = prefill_all(&bench, &pool, (&scratch, &states), &prompts, 32);
+            let slots = model
+                .slots(&states, &(0..count as u32).collect::<Vec<_>>())
+                .expect("the slots");
+            let schedule = model
+                .schedule_rows(
+                    stream,
+                    &scratch,
+                    &steps,
+                    model.time_rows().expect("the time rows"),
+                )
+                .expect("the schedule");
+            write_at(&scratch.cfg, 0, &vec![2.0; count]);
+            let rows = step_rows(model, &mut seats);
+            let graphs = recorded.then(|| {
+                let patch = VoxModel::record(stream, || {
+                    model.patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+                });
+                let walk = VoxModel::record(stream, || {
+                    model.walk(stream, &scratch, &states, &slots, &rows, &pool)
+                });
+                (
+                    patch.expect("a record").expect("the gate"),
+                    walk.expect("a record").expect("the gate"),
+                )
+            });
+            let rounds = 30;
+            let mut noise = vec![0.0f32; count * latent * frames];
+            let (mut to_samples, mut whole) = (0.0, 0.0);
+            let mut answer = Vec::new();
+            for round in 0..rounds {
+                for (s, seat_noise) in noise.chunks_exact_mut(latent * frames).enumerate() {
+                    flow::patch_noise(case.seed + s as u64, round, seat_noise);
+                }
+                write_at(&scratch.noise, 0, &noise);
+                if round > 0 {
+                    let next: Vec<(u32, u32, u32, u32)> = seats
+                        .iter_mut()
+                        .map(|seat| {
+                            let p = seat.position;
+                            seat.position += 1;
+                            (p, seat.first * vk::CACHE_BLOCK + p, seat.first, p + 1)
+                        })
+                        .collect();
+                    rows.rewrite(&next).expect("the rows");
+                }
+                let begin = std::time::Instant::now();
+                match &graphs {
+                    Some((patch, _)) => patch.launch(stream).expect("the replay"),
+                    None => model
+                        .patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+                        .expect("the patch"),
+                }
+                stream.synchronize().expect("the patch");
+                let samples_at = begin.elapsed().as_secs_f64();
+                answer.extend(read_at(&scratch.flow, 0, count * latent * frames));
+                answer.extend(read_at(&vae.samples, 0, count * 7680));
+                match &graphs {
+                    Some((_, walk)) => walk.launch(stream).expect("the replay"),
+                    None => model
+                        .walk(stream, &scratch, &states, &slots, &rows, &pool)
+                        .expect("the walk"),
+                }
+                stream.synchronize().expect("the walk");
+                if round > 0 {
+                    to_samples += samples_at;
+                    whole += begin.elapsed().as_secs_f64();
+                }
+                answer.extend(read_at(
+                    &scratch.res_hidden,
+                    0,
+                    count * model.dims.base.width,
+                ));
+            }
+            let (patch_ms, round_ms) = (
+                to_samples * 1e3 / f64::from(rounds - 1),
+                whole * 1e3 / f64::from(rounds - 1),
+            );
+            eprintln!(
+                "{count:2} seats, {}: a round {round_ms:.2} ms (its samples at {patch_ms:.2}), {:.1} patches/s a seat, {:.1} s of audio a second",
+                if recorded { "two graphs" } else { "launched" },
+                1e3 / round_ms,
+                count as f64 * 0.16 * 1e3 / round_ms
+            );
+            answers.push(answer);
+        }
+        assert!(
+            answers[0]
+                .iter()
+                .zip(&answers[1])
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{count} seats: the replay"
+        );
+    }
+}
+
+/// **The step tiles timed on the release's own layers** (diagnostic): each shape over every layer of its stack in turn
+/// (so no layer's weights wait in L2), each tile at the row counts a round runs.
+#[test]
+#[ignore = "a card test (diagnostic timing)"]
+fn the_step_tiles_timed_on_the_release() {
+    let bench = bench();
+    let (model, stream) = (&bench.model, &bench.stream);
+    let k = &model.kernels;
+    for (stack, what) in [(&model.base, "LM"), (&model.dit, "DiT")] {
+        for (part, name) in [(0usize, "qkv"), (1, "o"), (2, "gate|up"), (3, "down")] {
+            fn pick(layer: &Layer, part: usize) -> &Product {
+                match part {
+                    0 => &layer.qkv,
+                    1 => &layer.o,
+                    2 => &layer.gate_up,
+                    _ => &layer.down,
+                }
+            }
+            let (n, kk) = (
+                pick(&stack.layers[0], part).n(),
+                pick(&stack.layers[0], part).k(),
+            );
+            let bytes = (n * kk) as f64 * 272.0 / 256.0;
+            for m in [1usize, 8, 16, 22, 44, 88, 176] {
+                let x = model.card().alloc(m * kk * 2).expect("x");
+                x.fill(0x3c).expect("x");
+                let out = model.card().alloc(m * n * 4).expect("out");
+                let mut line = format!("{what:3} {name:7} n {n:5} k {kk:5} m {m:3}:");
+                for (tile, function, config) in [
+                    (
+                        "tiny",
+                        &k.step_tiny,
+                        q8_gemm_f16::f16_tiny_launch_config(kk as u32, n as u32, m as u32),
+                    ),
+                    (
+                        "small",
+                        &k.step_small,
+                        q8_gemm_f16::f16_small_launch_config(kk as u32, n as u32, m as u32),
+                    ),
+                    (
+                        "narrow",
+                        &k.step,
+                        q8_gemm_f16::f16_launch_config(kk as u32, n as u32, m as u32),
+                    ),
+                    (
+                        "wide",
+                        &k.step_wide,
+                        q8_gemm_f16::f16_step_wide_launch_config(kk as u32, n as u32, m as u32),
+                    ),
+                ] {
+                    let Some(config) = config else { continue };
+                    let reps = 4;
+                    let run = || {
+                        for layer in &stack.layers {
+                            let Product::Step { at, .. } = pick(layer, part) else {
+                                panic!("a step product")
+                            };
+                            launch(
+                                function,
+                                Some(config),
+                                &[
+                                    Arg::U64(*at),
+                                    Arg::Ptr(&x),
+                                    Arg::Ptr(&out),
+                                    Arg::U32(kk as u32),
+                                    Arg::U32(n as u32),
+                                    Arg::U32(m as u32),
+                                ],
+                                stream,
+                            )
+                            .expect("launch");
+                        }
+                    };
+                    run();
+                    stream.synchronize().expect("sync");
+                    let start = std::time::Instant::now();
+                    for _ in 0..reps {
+                        run();
+                    }
+                    stream.synchronize().expect("sync");
+                    let us =
+                        start.elapsed().as_secs_f64() * 1e6 / (reps * stack.layers.len()) as f64;
+                    line += &format!("  {tile} {us:6.1} us {:4.0} GB/s", bytes / (us * 1e3));
+                }
+                eprintln!("{line}");
+            }
+        }
+    }
+}
+
+/// **The served engine answers a row alone as in any call** ([`VoxEngine`], the plugin's road): a one-budget pool mapped
+/// as the host's rows name blocks, the station sentence in seat 3 stepped four patches alone and as the sixth row of a
+/// call of eight seats (other prompts, seeds and CFG weights), its samples and stop flags bit for bit, the walks left in
+/// flight behind each answer; its first patch within the guard's bounds of the oracle.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn the_served_engine_answers_a_row_alone_as_in_any_call() {
+    const SEATS: usize = 8;
+    const BLOCKS: usize = 32;
+    let run = |count: usize| -> (Vec<VoxPatch>, Vec<f32>) {
+        let bench = bench();
+        let (case, latent, frames) = (
+            &bench.case,
+            bench.model.dims.latent,
+            bench.model.dims.patch_frames,
+        );
+        let station = prompt_ids(&bench.oracle, &case.ids());
+        let shape = &bench.oracle.shape;
+        let prompt = SpeechPrompt::build(
+            &case.ids(),
+            &Voice::None,
+            shape.special,
+            shape.patch_values(),
+        );
+        let mut seat = bench
+            .oracle
+            .prefill(&prompt, &request_of(case))
+            .expect("a seat");
+        let mut noise0 = vec![0.0f32; latent * frames];
+        flow::patch_noise(case.seed, 0, &mut noise0);
+        let oracle_samples = bench
+            .oracle
+            .step(&mut seat)
+            .expect("the oracle's patch")
+            .samples;
+        let mut engine =
+            VoxEngine::new(bench.model, SEATS, (SEATS * BLOCKS, BLOCKS), true).expect("the engine");
+        // seat q's blocks run downward from the pool's top, so rows name blocks out of order
+        for q in 0..SEATS {
+            let row: Vec<u32> = (0..BLOCKS)
+                .map(|b| (SEATS * BLOCKS - 1 - (q * BLOCKS + b)) as u32)
+                .collect();
+            engine.set_table_row(q, &row).expect("a row");
+        }
+        let steps = flow::schedule(flow::DEFAULT_STEPS);
+        // seat 3 is the station sentence; the others step beside it in a call of `count`
+        let others: Vec<usize> = (0..SEATS).filter(|q| *q != 3).take(count - 1).collect();
+        for &q in std::iter::once(&3).chain(&others) {
+            let ids = if q == 3 {
+                station.clone()
+            } else {
+                station[q..].to_vec()
+            };
+            let positions: Vec<Position> = ids.iter().map(|id| Position::Text(*id)).collect();
+            let cfg = if q == 3 {
+                flow::DEFAULT_CFG
+            } else {
+                1.5 + 0.1 * q as f32
+            };
+            engine.acquire_state(q).expect("a record");
+            engine
+                .prefill(q, (&positions, &[]), &steps, cfg, (2, 40))
+                .expect("the prompt");
+        }
+        let mut answers = Vec::new();
+        for p in 0..4u32 {
+            let noises: Vec<Vec<f32>> = (0..SEATS)
+                .map(|q| {
+                    let mut own = vec![0.0f32; latent * frames];
+                    flow::patch_noise(
+                        case.seed + if q == 3 { 0 } else { 17 * q as u64 },
+                        p,
+                        &mut own,
+                    );
+                    own
+                })
+                .collect();
+            let mut order: Vec<usize> = others.clone();
+            order.insert(order.len().min(5), 3);
+            let rows: Vec<VoxRow<'_>> = order
+                .iter()
+                .map(|&q| VoxRow {
+                    slot: q,
+                    patch: p,
+                    noise: &noises[q],
+                })
+                .collect();
+            let answered = engine.step(&rows).expect("the call");
+            let at = order.iter().position(|q| *q == 3).expect("seat 3");
+            answers.push(answered[at].clone().expect("seat 3's patch"));
+        }
+        (answers, oracle_samples)
+    };
+    let (alone, oracle) = run(1);
+    let first = error(&alone[0].samples, &oracle);
+    eprintln!(
+        "alone: the first patch's samples {first:.3e} from the oracle; stops {:?}",
+        alone.iter().map(|a| a.stop).collect::<Vec<_>>()
+    );
+    assert!(first < 5e-2);
+    let (batch, _) = run(SEATS);
+    for (p, (a, b)) in alone.iter().zip(&batch).enumerate() {
+        assert_eq!(a.stop, b.stop, "p{p:04}'s stop");
+        assert!(
+            a.samples
+                .iter()
+                .zip(&b.samples)
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "p{p:04}: seat 3 beside seven others"
+        );
+    }
+    eprintln!("seat 3 as the sixth row of eight: four patches bit for bit its own");
+}
+
+/// **The price holds what the engine takes of the card** (ADR-0069's one budget): the model and its engine built from
+/// the release, as the working-set words price them from its metadata alone, measured by the process's card memory
+/// over the build (a unified card's reading; a discrete card's fall is said, never asserted).
+#[test]
+#[ignore = "the GB10 and the VoxCPM2 Q8_0 release"]
+fn the_price_holds_the_engines_card_bytes() {
+    let path = tenta_test_models::cached(RELEASE);
+    let (artifact, _) = tenta_serving::voxcpm2_artifact::artifact_from_path(Path::new(&path))
+        .expect("the artifact");
+    let price = VoxPrice::of(&artifact.metadata).expect("the price");
+    let (card, target) = open_card();
+    let mut file = GgufTensors::open(Path::new(&path)).expect("the release");
+    let arena = ResidentArena::of_gguf(&mut file).expect("the arena");
+    let planes = ArenaPlane::of_sources(&artifact.metadata.sources).expect("the planes");
+    let factors_plane = planes
+        .iter()
+        .find(|p| p.name == "tslm.rope_short_factors")
+        .expect("the factors");
+    let factors: Vec<f32> = arena.bytes
+        [factors_plane.offset..factors_plane.offset + factors_plane.bytes]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let block = artifact.metadata.vox.clone().expect("the block");
+    let dims = VoxDims::of_block(&block, &factors).expect("the dimensions");
+    let before = card.audit_before();
+    let model = VoxModel::load(&card, target, &dims, &arena.bytes, &planes).expect("the model");
+    let engine = VoxEngine::new(model, 8, (8 * 129, 129), true).expect("the engine");
+    eprintln!(
+        "priced: weights {} steps {} (span {})",
+        price.weights,
+        price.steps,
+        tenta_execution_artifact::vox_weight_length(&artifact.metadata).expect("the span")
+    );
+    eprintln!(
+        "held: {} (the ledger backs {})",
+        engine.held_bytes(),
+        card.ledger().backed()
+    );
+    crate::engine::held::check_count_against_the_card(&card, before, price.weights + price.steps);
+    assert!(
+        engine.held_bytes() <= price.weights + price.steps,
+        "the ledger holds no more than the price"
+    );
+    drop(engine);
+}

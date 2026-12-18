@@ -33,6 +33,7 @@
 
 pub(crate) mod chunk_run;
 mod prefill;
+pub(crate) mod speech_patches;
 pub(crate) use encode::NvidiaEncodeRequest;
 pub(crate) use prefill::PrefillChunkIn;
 pub(crate) use speech::NvidiaSpeechRegion;
@@ -762,6 +763,42 @@ pub(crate) trait StepEngine {
     /// A section of another size or a driver refusal.
     fn context_import(&mut self, _slot: usize, _section: &[u8]) -> Result<(), EngineError> {
         Ok(())
+    }
+    /// **Group 51's facts** (`get_speech_patches`, ABI 87): `None` for a model that speaks no patches.
+    fn speech_patches(&self) -> Option<tenta_device::plugin::repr::SpeechPatchesInfoRepr> {
+        None
+    }
+    /// **A reference recording to its latent patches** (`encode_reference`), frame-major.
+    fn encode_reference(&self, _samples: &[f32]) -> Result<Vec<f32>, EngineError> {
+        Err(EngineError(
+            "a reference encoder is not built for this engine".into(),
+        ))
+    }
+    /// **Seat `slot`'s speech request** (group 51): its prompt's positions, the patches it spoke, its most patches and
+    /// the patch it speaks next; `None` for a seat that holds none or stopped.
+    fn speech_seat(&self, _slot: usize) -> Option<speech_patches::SpeechSeat> {
+        None
+    }
+    /// **Seat `slot`'s prompt** (`prefill_speech`) over the positions its row maps.
+    fn prefill_speech(
+        &mut self,
+        _slot: usize,
+        _prefill: &tenta_device::plugin::repr::SpeechPrefill,
+    ) -> Result<(), EngineError> {
+        Err(EngineError(
+            "a speech prompt is not built for this engine".into(),
+        ))
+    }
+    /// **One call's rows** (`step_speech_rows`, `(seat, patch, noise)`), each answered alone: its samples and stop, or
+    /// its own refusal.
+    #[allow(clippy::type_complexity)]
+    fn step_speech(
+        &mut self,
+        _rows: &[(usize, u32, &[f32])],
+    ) -> Result<Vec<Result<(Vec<f32>, bool), EngineError>>, EngineError> {
+        Err(EngineError(
+            "a speech step is not built for this engine".into(),
+        ))
     }
     /// What a seat of this model holds for a speech encoder's product (ABI 31 group 32); `None` for a model with no
     /// cross-attention.

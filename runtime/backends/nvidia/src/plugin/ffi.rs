@@ -26,6 +26,18 @@ pub(crate) fn read_in<T: Copy>(pointer: *const T) -> Option<T> {
     Some(unsafe { *pointer })
 }
 
+/// **The prompt `prefill_speech` names** (ABI 87 group 51), read through the device crate's one reader and admitted against
+/// the model's facts `info`: `None` for a pointer or a prompt it refuses. Everything is copied out, so nothing borrowed
+/// from the caller survives the call.
+pub(crate) fn read_speech_prefill(
+    pointer: *const tenta_device::plugin::repr::SpeechPrefillRepr,
+    info: &tenta_device::plugin::repr::SpeechPatchesInfoRepr,
+) -> Option<tenta_device::plugin::repr::SpeechPrefill> {
+    // SAFETY: reachable only from inside the `prefill_speech` call the pointer arrived in; the reader checks the pointer and
+    // its three slices for null and alignment, admits the representation before it reads them, and copies all three.
+    unsafe { tenta_device::plugin::ffi::read_speech_prefill(pointer, info) }.ok()
+}
+
 /// **The side rows `stage_side_rows` names** (ABI 78), read through the device crate's one reader: `None` for a pointer
 /// or a payload it refuses. Everything is copied out, so nothing borrowed from the caller survives the call.
 pub(crate) fn read_step_side_rows(

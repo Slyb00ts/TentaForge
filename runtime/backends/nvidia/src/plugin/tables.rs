@@ -528,6 +528,10 @@ pub fn tables() -> PluginTables {
         compute_precision: OptionalApiTable::present(model_tables::compute_precision_table()),
         speech_window: OptionalApiTable::present(crate::plugin::speech::speech_window_table()),
         speech_synthesis: OptionalApiTable::present(crate::plugin::voice::speech_synthesis_table()),
+        // ABI 87 group 51: a seated speech model spoken a patch a row (VoxCPM2).
+        speech_patches: OptionalApiTable::present(
+            crate::plugin::speech_patches::speech_patches_table(),
+        ),
         // ABI 36 group 35 (ADR-0064): tickets for the batched step and the encoder.
         async_step: OptionalApiTable::present(crate::plugin::async_step::async_step_table()),
         // ABI 44 group 41: a greedy round queued behind the previous one on a one-card model.

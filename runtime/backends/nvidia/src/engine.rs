@@ -231,6 +231,51 @@ pub(crate) fn reserve_pool(
     .map_err(fail)
 }
 
+/// **Maps every one-budget pool of `maps` through block `top`** (`block` bytes a block of each), from the `mapped`
+/// frontier, all of them or none: the dense engine's and VoxCPM2's keys and values, each a reservation per layer, mapped
+/// as the table rows name blocks. [`POOL_FULL`] where the card or its ledger has no room.
+///
+/// # Errors
+/// [`POOL_FULL`], or a driver refusal.
+pub(crate) fn map_pools_through(
+    card: &Arc<Card>,
+    maps: &mut [GrowableBuffer],
+    mapped: &mut usize,
+    top: usize,
+    block: usize,
+) -> R<()> {
+    if top <= *mapped {
+        return Ok(());
+    }
+    let (from, len) = (*mapped * block, (top - *mapped) * block);
+    let granule = maps[0].granule();
+    let free = card.free_memory().map_err(fail)?;
+    let per_pool = (from + len).div_ceil(granule) * granule - from.div_ceil(granule) * granule;
+    if (per_pool * maps.len()) as u64 > free {
+        return Err(EngineError(crate::engine::POOL_FULL.into()));
+    }
+    for index in 0..maps.len() {
+        if let Err(error) = maps[index].map_beside(from, len, free) {
+            // the failed pool too: a map whose runs were made and whose zeroing failed keeps them as its last map
+            for done in &mut maps[..=index] {
+                // a rollback's unmap the driver refuses (its wait refused inside a capture) leaves the granules
+                // mapped and charged: room held until a later map takes them or a trim gives them back; said
+                if let Err(refused) = done.undo_last_map() {
+                    eprintln!(
+                        "tenta-backend-nvidia rollback_unmap=refused kept=mapped-and-charged refusal={refused:?}"
+                    );
+                }
+            }
+            if error.is_budget_short() || error.is_out_of_memory() {
+                return Err(EngineError(crate::engine::POOL_FULL.into()));
+            }
+            return Err(fail(error));
+        }
+    }
+    *mapped = top;
+    Ok(())
+}
+
 /// A recurrent arena of `bytes`: a plain allocation, or in the one-budget mode a reservation with nothing mapped; a page is
 /// mapped when a seat takes it.
 fn arena_buffer(

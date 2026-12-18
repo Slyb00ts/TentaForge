@@ -1813,6 +1813,18 @@ fn card_working_parts(
             parts.pass_scratch = steps;
             parts.graphs = Vec::new();
         }
+        // **VoxCPM2 prices its own engine** from its metadata's block ([`crate::voxcpm2::VoxPrice`]): the weights span and
+        // the products laid out again from it, and the step buffers of a prompt pass and a round; its seats' keys, values
+        // and stream records are records of P, and it keeps no dense decoder's buffers or graphs
+        if manifest.profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE
+            && let Some(metadata) = &beside.metadata
+        {
+            let price = crate::voxcpm2::VoxPrice::of(metadata)
+                .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+            parts.device_weights = price.weights;
+            parts.pass_scratch = vec![price.steps];
+            parts.graphs = Vec::new();
+        }
     }
     // **the embedding the host keeps is registered too** (pinned pages mapped into the card, the review of 022d03e41,
     // its Medium 1): its real length, the manifest's `token_embd.weight` where the metadata came with it, else the
@@ -2366,6 +2378,56 @@ pub(crate) fn shape_repr_of(engine: &EngineShape) -> ModelShapeRepr {
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
         kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         suppressed: ::tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
+    }
+}
+
+/// **What VoxCPM2 refuses of a plan**, by name and before any effect: the exact road (`--precision exact`, a required
+/// native prompt-activation entry), since its GPU products take half operands with `f32` sums and its exact road is the
+/// CPU oracle (ADR-0050 amendment of 2026-12-18), and a pool outside the one byte budget (`pool-accounting`), since its
+/// seats' keys, values and stream records are records of P (ADR-0071).
+pub(crate) fn voxcpm2_plan_refusal(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> Option<&'static str> {
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let exact = plan.iter().any(|entry| {
+        entry.role == role::PROMPT_ACTIVATION
+            && entry.encoding == Role::NATIVE
+            && entry.requirement == Role::REQUIRED
+            && entry.parameters == [0; 4]
+    });
+    if exact {
+        return Some(
+            "VoxCPM2's GPU products take half operands with f32 sums (ADR-0050 amendment of 2026-12-18): its exact \
+             road is the CPU oracle",
+        );
+    }
+    if plan
+        .iter()
+        .any(|entry| is_e4m3_cache(entry) && entry.requirement == Role::REQUIRED)
+    {
+        return Some(
+            "VoxCPM2's keys and values are half precision: its kernels read no E4M3 cache",
+        );
+    }
+    if !super::precision::one_budget(plan) {
+        return Some(
+            "VoxCPM2's seats are records of P: its pool runs under the one byte budget (pool-accounting) alone",
+        );
+    }
+    None
+}
+
+/// **VoxCPM2's cache falls back to half precision**: an E4M3 cache the plan prefers is answered native, not computed (a
+/// required one is refused by [`voxcpm2_plan_refusal`]), so no E4M3 pool reaches its kernels.
+pub(crate) fn voxcpm2_cache_falls_back(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    answers: &mut [tenta_device::plugin::repr::PrecisionRoleRepr],
+) {
+    use tenta_device::plugin::repr::PrecisionRoleRepr as Role;
+    for (entry, answer) in plan.iter().zip(answers) {
+        if is_e4m3_cache(entry) {
+            *answer = Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
+        }
     }
 }
 
@@ -4334,6 +4396,48 @@ mod tests {
     /// load's admission and the plan word answer.
     ///
     /// **Mutation.** Drop any one test: its row answers another sentence (or none) and fails.
+    /// **What VoxCPM2 refuses of a plan, and its cache's fallback**: the exact road, a pool outside the one byte budget
+    /// and a required E4M3 cache are refused by name; a preferred E4M3 cache is answered native, never honoured.
+    #[test]
+    fn voxcpm2_refuses_the_exact_road_and_an_e4m3_cache() {
+        use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+        let entry = |which: u32, requirement: u32, encoding: u32, first: u64| {
+            Role::request(which, requirement, encoding, [first, 0, 0, 0])
+        };
+        let accounting = entry(role::POOL_ACCOUNTING, Role::REQUIRED, Role::NATIVE, 1);
+        assert_eq!(voxcpm2_plan_refusal(&[accounting]), None);
+        assert!(voxcpm2_plan_refusal(&[]).is_some_and(|why| why.contains("one byte budget")));
+        let exact = entry(role::PROMPT_ACTIVATION, Role::REQUIRED, Role::NATIVE, 0);
+        assert!(
+            voxcpm2_plan_refusal(&[accounting, exact])
+                .is_some_and(|why| why.contains("CPU oracle"))
+        );
+        let e4m3 = crate::plugin::precision::PLAN_E4M3;
+        let required = [
+            accounting,
+            entry(role::KV_CACHE_KEY, Role::REQUIRED, e4m3, 0),
+            entry(role::KV_CACHE_VALUE, Role::REQUIRED, e4m3, 0),
+        ];
+        assert!(voxcpm2_plan_refusal(&required).is_some_and(|why| why.contains("E4M3")));
+        let preferred = [
+            accounting,
+            entry(role::KV_CACHE_KEY, Role::PREFERRED, e4m3, 0),
+            entry(role::KV_CACHE_VALUE, Role::PREFERRED, e4m3, 0),
+        ];
+        assert_eq!(voxcpm2_plan_refusal(&preferred), None);
+        let mut answers: Vec<Role> = preferred
+            .iter()
+            .map(|entry| Role::answer(entry, entry.encoding, [0; 4], Role::REASON_HONOURED))
+            .collect();
+        voxcpm2_cache_falls_back(&preferred, &mut answers);
+        assert!(
+            answers[1..]
+                .iter()
+                .all(|answer| answer.encoding == Role::NATIVE && !answer.honoured())
+        );
+        assert!(answers[0].honoured());
+    }
+
     #[test]
     fn every_road_gemma4_does_not_take_is_refused_by_name() {
         use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};

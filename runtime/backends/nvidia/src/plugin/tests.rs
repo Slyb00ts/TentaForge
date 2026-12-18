@@ -229,8 +229,8 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
         offered += usize::from(admitted);
     }
     assert_eq!(
-        offered, 38,
-        "core, telemetry/health, memory, queues/events, identity, placement, executable, model load, seats, serving support, step rows, step side rows, speculative verify, cache sharing, recurrent snapshots, device span, tensor span, tensor composition, prefix transfer, batched prefill, prompt chunk run, compute precision, model encode, tensor graph, speech window, greedy rows, speech synthesis, async step, tower attachment, shared graph weights, seat lifecycle, refusal reason, chained greedy, sampled rows, seat image, prefix transfer async, disk directory and tensor graph async"
+        offered, 39,
+        "core, telemetry/health, memory, queues/events, identity, placement, executable, model load, seats, serving support, step rows, step side rows, speculative verify, cache sharing, recurrent snapshots, device span, tensor span, tensor composition, prefix transfer, batched prefill, prompt chunk run, compute precision, model encode, tensor graph, speech window, greedy rows, speech synthesis, async step, tower attachment, shared graph weights, seat lifecycle, refusal reason, chained greedy, sampled rows, seat image, prefix transfer async, disk directory, tensor graph async and speech patches"
     );
 }
 
@@ -257,7 +257,7 @@ fn the_offered_groups_and_declared_predicates_are_pinned_by_name() {
     );
 }
 
-const PINNED_GROUPS: [&str; 38] = [
+const PINNED_GROUPS: [&str; 39] = [
     "core",
     "memory",
     "queues-events",
@@ -296,8 +296,9 @@ const PINNED_GROUPS: [&str; 38] = [
     "tensor-graph-async",
     "prompt-chunk-run",
     "step-side-rows",
+    "speech-patches",
 ];
-const PINNED_PREDICATE_BITS: &str = "0xddff9bffeffbf403";
+const PINNED_PREDICATE_BITS: &str = "0x1ddff9bffeffbf403";
 
 #[test]
 fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
@@ -349,7 +350,8 @@ fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
         .with(CapabilityPredicate::PrefixTransferAsync)
         .with(CapabilityPredicate::PrefixSpill)
         .with(CapabilityPredicate::DiskDirectory)
-        .with(CapabilityPredicate::TensorGraphAsync);
+        .with(CapabilityPredicate::TensorGraphAsync)
+        .with(CapabilityPredicate::SpeechPatches);
     assert_eq!(capability::declared_predicates().bits(), expected.bits());
     assert!(!capability::nvidia_capabilities(OPENED_CARD_FLOOR).async_copy);
 }

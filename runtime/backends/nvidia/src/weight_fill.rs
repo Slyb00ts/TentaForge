@@ -2029,6 +2029,15 @@ impl<E: Send + 'static> EngineCut<E> {
         EngineCut::new(self.fill, move |fill| finish(fill).map(then))
     }
 
+    /// The same cut, its engine made into another by `then`, which may refuse.
+    pub(crate) fn and_then<F: Send + 'static>(
+        self,
+        then: impl FnOnce(E) -> R<F> + Send + 'static,
+    ) -> EngineCut<F> {
+        let finish = self.finish;
+        EngineCut::new(self.fill, move |fill| finish(fill).and_then(then))
+    }
+
     /// **The engine, its weights pulled whole from `source`.**
     ///
     /// # Errors

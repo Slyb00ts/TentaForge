@@ -77,6 +77,16 @@ impl Geometry {
         affine_blocks: 2,
     };
     // three stages: 4.5 ms of product time on a 5-token jina encode against 5.4 with two
+    /// The tiny step tile ([`q8_step_gemm_f16_tiny`]): one warp of 16 weight rows by 8 tokens, eight stages, the most
+    /// blocks a short product's weights can be read by.
+    const STEPS_TINY: Self = Self {
+        warps: 1,
+        tokens: 8,
+        stages: 8,
+        small: true,
+        q8_blocks: 4,
+        affine_blocks: 4,
+    };
     const SMALL: Self = Self {
         warps: F16_SMALL_WARPS,
         tokens: F16_SMALL_TOKENS,
@@ -163,6 +173,38 @@ pub fn q8_gemm_f16_tiled(target: Target) -> Result<PtxKernel, EmitError> {
 /// Only a builder error.
 pub fn q8_step_gemm_f16(target: Target) -> Result<PtxKernel, EmitError> {
     build(target, Weights::Steps, Geometry::LARGE)
+}
+
+/// Builds `q8_step_gemm_f16_small`: [`q8_step_gemm_f16`] on the small-token blocks of [`q8_gemm_f16_small`] (launch
+/// [`f16_small_launch_config`]): every output's blocks in the same ascending order by the same `mma` and `fma`, so the
+/// three step kernels answer the same bits.
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_step_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Steps, Geometry::SMALL)
+}
+
+/// The most tokens [`q8_step_gemm_f16_tiny`] takes ([`f16_tiny_launch_config`]).
+pub const F16_TINY_LIMIT: u32 = 16;
+
+/// Builds `q8_step_gemm_f16_tiny`: [`q8_step_gemm_f16`] on blocks of one warp (16 weight rows by 8 tokens, eight stages
+/// of four blocks of `k`), so a product of a few tokens is read by many more blocks: on the GB10 its weights read at
+/// 150 to 190 GB/s where the small tile reads 120 to 140 (VoxCPM2's shapes, 1 to 16 tokens). Every output's blocks in the
+/// same ascending order by the same `mma` and `fma`, so the four step kernels answer the same bits.
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_step_gemm_f16_tiny(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Steps, Geometry::STEPS_TINY)
+}
+
+/// The launch of [`q8_step_gemm_f16_tiny`] for `m` tokens, within [`F16_TINY_LIMIT`].
+#[must_use]
+pub fn f16_tiny_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    (m <= F16_TINY_LIMIT)
+        .then(|| launch_config(Geometry::STEPS_TINY, k, n, m))
+        .flatten()
 }
 
 /// Tokens a block of [`q8_step_gemm_f16_wide`] covers.
@@ -315,6 +357,7 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         (Weights::Affine, true) => "affine_gemm_f16_small",
         (Weights::TileMajor, true) => "q8_gemm_f16_small",
         (Weights::Steps, _) if shape.tokens == STEP_WIDE_TOKENS => "q8_step_gemm_f16_wide",
+        (Weights::Steps, _) if shape.warps == 1 => "q8_step_gemm_f16_tiny",
         (Weights::Steps, _) => "q8_step_gemm_f16",
     };
     let mut k = KernelBuilder::new(target, name)?;
