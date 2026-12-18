@@ -401,3 +401,139 @@ fn qwen4_a_one_row_route_writes_the_sorts_words() {
     println!("qwen4 one-row route sort differing={}", differing.len());
     assert!(differing.is_empty(), "{differing:#?}");
 }
+
+/// `schedule::routed`'s rows a `MoeRoutePartialsE256Rows` workgroup scores and the count from which a pass runs it.
+const ROUTE_E256_ROWS_ROWS: usize = 8;
+const ROUTE_E256_ROWS_FROM: usize = 128;
+
+/// **The two router partials programs write the same words for every row at any count, and nothing past it.**
+///
+/// `schedule::routed::route_partials_dispatch` chooses `MoeRoutePartialsE256Rows` for a pass of
+/// [`ROUTE_E256_ROWS_FROM`] rows or more and `MoeRoutePartialsE256` below, so a row's partials, and every logit,
+/// route and weight folded from them, must not depend on which ran. Counts on both sides of the threshold and of a
+/// workgroup's eight rows, a pass of one row and a joined pass's 2,048: each program writes into a buffer of `0xa5`
+/// words eight rows longer than the count, and every word of the two buffers is compared, the ones past the count too.
+/// The router carries signed zeros, denormals and values near `f32`'s range beside a trained router's scale, so a
+/// fused or reordered sum would round apart. The rows' device time beside the decode program's at one and eight
+/// passes' rows is printed (diagnostic).
+///
+/// **Mutation caught:** a product fused into its sum, terms summed in another order or from another start, a quad
+/// stored at another partial's or expert's place, the shared gate's row scored for the wrong row or not at all, a row
+/// past the count stored, a workgroup's rows reading one row's values.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_two_router_partials_programs_write_the_same_words() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let router: Vec<f32> = (0..(EXPERTS + 1) * HIDDEN)
+        .map(|index| match mix(0x5e7, index) % 97 {
+            0 => -0.0,
+            1 => f32::from_bits(1 + (mix(0x5e8, index) % 0x007f_ffff) as u32),
+            2 => 1.0e18 * pseudo_random(0x5e9, index),
+            _ => pseudo_random(0x4e1, index) / 32.0,
+        })
+        .collect();
+    let most = 2_048;
+    let hidden: Vec<f32> = (0..most * HIDDEN)
+        .map(|index| match mix(0x6a1, index) % 89 {
+            0 => 0.0,
+            1 => -f32::from_bits(1 + (mix(0x6a2, index) % 0x007f_ffff) as u32),
+            _ => pseudo_random(0x77 + (index / HIDDEN) as u64, index % HIDDEN),
+        })
+        .collect();
+    let router_buffer = upload(&runner, &floats(&router));
+    let input = upload(&runner, &floats(&hidden));
+    let words = ROUTE_E256_PARTIAL_BYTES / 4;
+    let mut differing = Vec::new();
+    for rows in [
+        1, 7, 8, 9, 37, 127, 128, 129, 255, 256, 1_000, 1_024, 2_040, 2_048,
+    ] {
+        let length = (rows + ROUTE_E256_ROWS_ROWS).min(most + ROUTE_E256_ROWS_ROWS)
+            * ROUTE_E256_PARTIAL_BYTES;
+        let run = |runner: &mut DispatchRunner, program: Program, workgroups: u32| {
+            let out = upload(runner, &vec![0xa5; length]);
+            let arguments = vec![
+                (0, out.va()),
+                (8, input.va()),
+                (16, router_buffer.va()),
+                (24, HIDDEN as u64),
+                (28, rows as u64),
+            ];
+            runner
+                .submit(&[Dispatch {
+                    program,
+                    barrier: true,
+                    workgroups,
+                    arguments,
+                }])
+                .expect("the partials run");
+            read_words(&out, length / 4)
+        };
+        let decode = run(
+            &mut runner,
+            Program::MoeRoutePartialsE256,
+            route_partials_workgroups(rows),
+        );
+        let prompt = run(
+            &mut runner,
+            Program::MoeRoutePartialsE256Rows,
+            rows.div_ceil(ROUTE_E256_ROWS_ROWS) as u32,
+        );
+        for (at, (want, got)) in decode.iter().zip(&prompt).enumerate() {
+            if want != got && differing.len() < 32 {
+                differing.push(format!(
+                    "rows {rows}: row {} scored {} partial {}: {want:#x} against {got:#x}",
+                    at / words,
+                    at % words / 16,
+                    at % 16
+                ));
+            }
+        }
+        let untouched = decode[rows * words..]
+            .iter()
+            .all(|word| *word == 0xa5a5_a5a5);
+        if !untouched {
+            differing.push(format!(
+                "rows {rows}: the decode program wrote past the count"
+            ));
+        }
+    }
+    const { assert!(ROUTE_E256_ROWS_FROM > 1 && ROUTE_E256_ROWS_FROM <= 2_048) };
+    for rows in [64, 128, 256, 512, 1_024, 2_048] {
+        let out = upload(&runner, &vec![0; rows * ROUTE_E256_PARTIAL_BYTES]);
+        let arguments = vec![
+            (0, out.va()),
+            (8, input.va()),
+            (16, router_buffer.va()),
+            (24, HIDDEN as u64),
+            (28, rows as u64),
+        ];
+        let mut time = |program: Program, workgroups: u32| {
+            let plan: Vec<Dispatch> = (0..20)
+                .map(|_| Dispatch {
+                    program,
+                    barrier: true,
+                    workgroups,
+                    arguments: arguments.clone(),
+                })
+                .collect();
+            runner.submit(&plan).expect("warm");
+            runner.submit(&plan).expect("timed").as_secs_f64() * 1e6 / 20.0
+        };
+        let decode = time(
+            Program::MoeRoutePartialsE256,
+            route_partials_workgroups(rows),
+        );
+        let prompt = time(
+            Program::MoeRoutePartialsE256Rows,
+            rows.div_ceil(ROUTE_E256_ROWS_ROWS) as u32,
+        );
+        println!(
+            "qwen4 router partials rows={rows} decode_us={decode:.1} rows_us={prompt:.1} (diagnostic)"
+        );
+    }
+    println!(
+        "qwen4 router partials programs differing={}",
+        differing.len()
+    );
+    assert!(differing.is_empty(), "{differing:#?}");
+}

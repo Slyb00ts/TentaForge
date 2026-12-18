@@ -6732,6 +6732,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::MoeRoute
         | Program::MoeRouteE256Shared
         | Program::MoeRoutePartialsE256
+        | Program::MoeRoutePartialsE256Rows
         | Program::MoeGroup
         | Program::MoeGroupE256
         | Program::QsaIndexPrep
@@ -6877,8 +6878,14 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
 /// writes, so the two chains one after the other would gate with the previous layer's logit: only this shape and the
 /// one with the sort are the shapes a routed-stream model plans.
 fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispatch> {
+    let partials = |program: Program| {
+        matches!(
+            program,
+            Program::MoeRoutePartialsE256 | Program::MoeRoutePartialsE256Rows
+        )
+    };
     let routes = routed.len() > 3
-        && routed[0].program == Program::MoeRoutePartialsE256
+        && partials(routed[0].program)
         && routed[1].program == Program::MoeRouteE256Shared;
     let sorts = routes && routed[2].program == Program::MoeGroupE256;
     let opening = if sorts { 3 } else { 2 };
@@ -6886,7 +6893,7 @@ fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispat
         && routed[opening].barrier
         && routed[2..]
             .iter()
-            .all(|dispatch| dispatch.program != Program::MoeRoutePartialsE256);
+            .all(|dispatch| !partials(dispatch.program));
     // the activation's conversion into the down product's tile, where several rows have one
     let converts = shared.len() == 6 && shared[3].program == Program::PrefillHalf;
     // one row's folded chain (`shared_folds`): the gate and up products, then the down product, the route beside it

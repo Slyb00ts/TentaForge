@@ -35,6 +35,9 @@ pub const MOE_ROUTE_THREADS: u16 = 512;
 /// Threads of a `MoeRoutePartialsE256` workgroup: four experts' sixteen partial lanes (`kernel-forge`'s
 /// `QWEN4_ROUTE_PARTIAL_THREADS`).
 pub const MOE_ROUTE_PARTIALS_THREADS: u16 = 64;
+/// Threads of a `MoeRoutePartialsE256Rows` workgroup: every expert, four a lane, four lanes an expert's sixteen
+/// partials (`kernel-forge`'s `QWEN4_ROUTE_ROWS_THREADS`).
+pub const MOE_ROUTE_PARTIALS_ROWS_THREADS: u16 = 256;
 pub const MOE_ROUTE_GROUP_SEGMENT: u32 = 5_440;
 /// **The routed feed-forward's sort**: one lane an expert, and the experts' tile counts in local
 /// memory. Bound to `moe::GROUP_THREADS`.
@@ -174,11 +177,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// proposes (ADR-0016 amendment of 2026-12-16) 300 in the same, and Gemma 4 12B's DFlash drafter's two block attentions
 /// and a pair rank's share of them (the same amendment) 304 in a hundred and seventy-one, and the persistent-kernel
 /// road's stage 0 probe (a diagnostic's, 2026-12-17) 305 in a hundred and seventy-two, and VoxCPM2's element operations and
-/// its two attentions (ADR-0071, 2026-12-18) 315 in a hundred and seventy-eight.
+/// its two attentions (ADR-0071, 2026-12-18) 315 in a hundred and seventy-eight, and Qwen4-35B-A3B's router partials for
+/// a prompt pass's rows (2026-12-18) 317 in a hundred and seventy-nine.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 178 * 65_536;
+pub const CODE_BYTES: u64 = 179 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1038,6 +1042,9 @@ pub enum Program {
     /// **The qwen4exp router** (ADR-0068): `MoeRoute` over 256 experts with the shared expert's gate logit beside them.
     MoeRouteE256Shared,
     MoeRoutePartialsE256,
+    /// **The qwen4exp router's partials for a prompt pass's rows** (ADR-0068): `MoeRoutePartialsE256`'s words, bit for
+    /// bit, a workgroup every eight rows and every scored row.
+    MoeRoutePartialsE256Rows,
     /// **The counting sort of a pass's pairs by expert**: one workgroup, the tile table, every
     /// expert-sorted row's pair and every pair's sorted row, a function of the routes alone.
     MoeGroup,
@@ -1062,7 +1069,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 316;
+    pub const COUNT: usize = 317;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1375,6 +1382,7 @@ impl Program {
         Self::MoeRoute,
         Self::MoeRouteE256Shared,
         Self::MoeRoutePartialsE256,
+        Self::MoeRoutePartialsE256Rows,
         Self::MoeGroup,
         Self::MoeGroupE256,
         Self::QsaIndexSelect,
@@ -1647,6 +1655,7 @@ impl Program {
             Self::MoeRoute => "emit_moe_route",
             Self::MoeRouteE256Shared => "emit_moe_route_e256_shared",
             Self::MoeRoutePartialsE256 => "emit_moe_route_partials_e256",
+            Self::MoeRoutePartialsE256Rows => "emit_moe_route_partials_e256_rows",
             Self::MoeGroup => "emit_moe_group",
             Self::MoeGroupE256 => "emit_moe_group_e256",
             Self::QsaIndexSelect => "emit_qsa_index_select",
@@ -2017,6 +2026,7 @@ impl Program {
             Self::MoeRoute => emitter.emit_moe_route(),
             Self::MoeRouteE256Shared => emitter.emit_moe_route_e256_shared(),
             Self::MoeRoutePartialsE256 => emitter.emit_moe_route_partials_e256(),
+            Self::MoeRoutePartialsE256Rows => emitter.emit_moe_route_partials_e256_rows(),
             Self::MoeGroup => emitter.emit_moe_group(),
             Self::MoeGroupE256 => emitter.emit_moe_group_e256(),
             Self::QsaIndexSelect => emitter.emit_qsa_index_select(),
@@ -2397,6 +2407,7 @@ impl Program {
             Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
             Self::MoeRouteE256Shared => Some("moe_route_e256_shared_gfx1201_v1.s"),
             Self::MoeRoutePartialsE256 => Some("moe_route_partials_e256_gfx1201_v1.s"),
+            Self::MoeRoutePartialsE256Rows => Some("moe_route_partials_e256_rows_gfx1201_v1.s"),
             Self::MoeGroup => Some("moe_group_gfx1201_v1.s"),
             Self::MoeGroupE256 => Some("moe_group_e256_gfx1201_v1.s"),
             Self::QsaIndexSelect => Some("qsa_index_select_gfx1201_v1.s"),
@@ -2769,6 +2780,7 @@ impl Program {
             Self::MoeRoute => MOE_ROUTE_THREADS,
             Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
             Self::MoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
+            Self::MoeRoutePartialsE256Rows => MOE_ROUTE_PARTIALS_ROWS_THREADS,
             Self::MoeGroup => MOE_GROUP_THREADS,
             Self::MoeGroupE256 => MOE_GROUP_E256_THREADS,
             Self::QsaIndexSelect => QSA_INDEX_SELECT_THREADS,
@@ -3107,7 +3119,7 @@ impl Program {
             }
             Self::MoeRoute => MOE_ROUTE_GROUP_SEGMENT,
             Self::MoeRouteE256Shared => MOE_ROUTE_E256_GROUP_SEGMENT,
-            Self::MoeRoutePartialsE256 => 0,
+            Self::MoeRoutePartialsE256 | Self::MoeRoutePartialsE256Rows => 0,
             Self::MoeGroup => MOE_GROUP_GROUP_SEGMENT,
             Self::MoeGroupE256 => MOE_GROUP_E256_GROUP_SEGMENT,
             Self::QsaIndexSelect => QSA_INDEX_SELECT_GROUP_SEGMENT,
@@ -3593,10 +3605,14 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 108] = [
+        const MIXED_ONLY: [(&str, &str); 109] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
+            ),
+            (
+                "MoeRoutePartialsE256Rows",
+                "the same partials for a prompt pass's rows, dispatched only by the mixed engine's routed-stream step",
             ),
             (
                 "MoeRouteE256Shared",

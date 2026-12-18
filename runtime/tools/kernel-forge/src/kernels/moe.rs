@@ -371,6 +371,326 @@ pub fn route_partials() -> String {
     out.finish()
 }
 
+/// Rows one workgroup of [`route_partials_rows`] scores: each lane holds every one of them.
+pub const QWEN4_ROUTE_ROWS_ROWS: usize = 8;
+/// Experts one lane of [`route_partials_rows`] scores.
+const ROUTE_ROWS_EXPERTS: usize = 4;
+/// Partials one wave of [`route_partials_rows`] holds of a scored row: four consecutive ones, a quad, the same for
+/// every lane of the wave, so the rows' values a step reads are the wave's alone and come through the scalar cache.
+const ROUTE_ROWS_QUAD: usize = 4;
+/// Waves of a [`route_partials_rows`] workgroup that share a quad: two, each 128 experts.
+const ROUTE_ROWS_GROUPS: usize = QWEN4_ROUTE_EXPERTS / (32 * ROUTE_ROWS_EXPERTS);
+/// Threads of a [`route_partials_rows`] workgroup: four quads by two groups of 128 experts, a wave each.
+pub const QWEN4_ROUTE_ROWS_THREADS: usize = 32 * (PARTIALS / ROUTE_ROWS_QUAD) * ROUTE_ROWS_GROUPS;
+const _: () = assert!(
+    QWEN4_ROUTE_ROWS_THREADS == 256 && QWEN4_ROUTE_ROWS_ROWS.is_multiple_of(ROUTE_ROWS_GROUPS)
+);
+
+/// The products [`route_rows_products`] keeps in flight: a product is added this many pairs after it is made, so no
+/// pair waits on the one before it.
+const ROUTE_ROWS_DISTANCE: usize = 4;
+
+/// **The products of one step as dual-issue pairs**, in the order of their accumulators: `(acc, a, b)` is
+/// `acc += f32(a · b)` (`a` a scalar register, `b` a vector one), the product rounded on its own and then added, never
+/// fused. A product is made into a ring of eight registers from `v0` and added [`ROUTE_ROWS_DISTANCE`] pairs later,
+/// beside the product made then, so no pair reads what the pair just before it wrote. Ring slot `j` is `v(j xor 1)`:
+/// of the other parity than the product's place in the list, whose accumulator (of the list's parity) the same pair
+/// writes, and in another bank than slot `j`'s product's `b` (bank `j mod 4`, a partial's quad lane), which the same
+/// pair reads. `before[m]` and `after[m]` are lines written before and after the instruction that makes product `m`.
+fn route_rows_products(
+    out: &mut Source,
+    products: &[(usize, usize, usize)],
+    before: &[Vec<String>],
+    after: &[Vec<String>],
+) {
+    const RING: usize = 8;
+    let slot = |m: usize| (m % RING) ^ 1;
+    let distance = ROUTE_ROWS_DISTANCE;
+    assert!(products.len() > distance && distance < RING);
+    for (m, &(_, a, b)) in products.iter().enumerate() {
+        for line in &before[m] {
+            out.line(line);
+        }
+        if m < distance {
+            out.line(&format!("v_mul_f32 v{}, s{a}, v{b}", slot(m)));
+        } else {
+            let (earlier, _, _) = products[m - distance];
+            out.line(&format!(
+                "v_dual_mul_f32 v{}, s{a}, v{b} :: v_dual_add_f32 v{earlier}, v{earlier}, v{}",
+                slot(m),
+                slot(m - distance)
+            ));
+        }
+        for line in &after[m] {
+            out.line(line);
+        }
+    }
+    let tail = products.len() - distance;
+    for (m, &(acc, _, _)) in products.iter().enumerate().skip(tail) {
+        out.line(&format!("v_add_f32 v{acc}, v{acc}, v{}", slot(m)));
+    }
+}
+
+/// **The qwen4exp router's partials for a prompt pass's rows: one workgroup eight rows and every scored row** (the
+/// decode's [`route_partials`] is a workgroup of four experts, so every row was read by all 65 workgroups of its eight
+/// rows, a dword a term, and a pass of 1,024 rows took 305 us a layer of the prompt). Wave `w` holds partials
+/// `4 (w mod 4) ..+4` (its quad) and its lane `t` experts `128 (w / 4) + 4 t ..+4`, for each of the workgroup's eight
+/// rows: a step reads one `b128` of the router an expert into the lane and the quad of each row through the scalar
+/// cache, every term a separate `f32` multiply then an add from `+0` in ascending term order, so each partial is
+/// [`route_partials`]'s bit for bit (the two programs' words are held equal at every row count by
+/// `qwen4_route_device_tests`). The shared gate's row (scored row 256) is summed by every lane of a wave alike, the
+/// first group's waves for rows 0 to 3, the second's for 4 to 7, and stored by the first lane. A row at or past the
+/// count reads the last row and stores nothing. Kernarg block: [`route_partials`]'s; the grid is a workgroup every
+/// eight rows.
+#[must_use]
+pub fn route_partials_rows() -> String {
+    let rows = QWEN4_ROUTE_ROWS_ROWS;
+    let experts = ROUTE_ROWS_EXPERTS;
+    let quad = ROUTE_ROWS_QUAD;
+    let shared_rows = rows / ROUTE_ROWS_GROUPS;
+    // scalar registers: a row's quad at `s[36 + 32 set + 4r]` (two sets taken in turn, a step ahead), each row's
+    // address `s[20 + 2r]`, the step's offset s12
+    let row_quad = |set: usize, row: usize| 36 + 32 * set + quad * row;
+    // vector registers: the router's quads from v16 (bank c), the shared gate's quad v32 (bank c), its sums from v36
+    // and every other sum from v52, the sum of (row r, expert i, partial c) at `52 + 16 r + 4 i + c`, so a product
+    // list in register order alternates even and odd; the router's addresses past the sums
+    let (router, shared_router, shared_sums, sums) = (16, 32, 36, 52);
+    let addresses = sums + rows * experts * quad;
+    assert!(addresses + experts <= 256 && row_quad(1, rows) <= 100);
+    let acc = |row: usize, expert: usize, c: usize| sums + quad * (experts * row + expert) + c;
+    let mut out = Source::new(
+        "moe_route_partials_e256_rows_gfx1201_v1.s",
+        "Project-owned gfx1201 partials of the qwen4exp router (ADR-0068) for a prompt pass, one workgroup eight rows and every scored row: a wave one quad of partials, a lane four experts, the rows' quads through the scalar cache, each term a separate f32 multiply then an add from +0 in ascending order, dual-issued four products apart, the loads a step ahead, the decode program's partials bit for bit.",
+    );
+    out.comment("s[4:5] partials out, s[6:7] hidden rows, s[8:9] router, s10 n, s11 rows");
+    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("s14 = the first row, s15 = the last row, s16 = a row's bytes");
+    out.line(&format!("s_lshl_b32 s14, ttmp9, {}", rows.trailing_zeros()));
+    out.line("s_sub_u32 s15, s11, 1");
+    out.line("s_lshl_b32 s16, s10, 2");
+    out.comment("s[20 + 2r] = row r of the workgroup (clamped to the last row)");
+    for row in 0..rows {
+        out.line(&format!("s_add_u32 s19, s14, {row}"));
+        out.line("s_min_u32 s19, s19, s15");
+        out.line("s_mul_i32 s19, s19, s16");
+        out.line(&format!("s_add_u32 s{}, s6, s19", 20 + 2 * row));
+        out.line(&format!("s_addc_u32 s{}, s7, 0", 21 + 2 * row));
+    }
+    out.comment(
+        "s17 = the wave's quad q, s18 = its group g; s12 = 16 q, the step's offset into a row",
+    );
+    out.line("v_lshrrev_b32 v7, 5, v0");
+    out.line("v_readfirstlane_b32 s19, v7");
+    out.line(&format!("s_and_b32 s17, s19, {}", PARTIALS / quad - 1));
+    out.line(&format!(
+        "s_lshr_b32 s18, s19, {}",
+        (PARTIALS / quad).trailing_zeros()
+    ));
+    out.line("s_lshl_b32 s12, s17, 4");
+    out.comment("v6 = the lane's first expert e = 128 g + 4 t; v[180 + i] = the router's address of expert e + i at the step");
+    out.line("v_and_b32 v5, 31, v0");
+    out.line(&format!(
+        "v_lshlrev_b32 v6, {}, v5",
+        experts.trailing_zeros()
+    ));
+    out.line("s_lshl_b32 s19, s18, 7");
+    out.line("v_add_nc_u32 v6, s19, v6");
+    for expert in 0..experts {
+        let at = addresses + expert;
+        out.line(&format!("v_add_nc_u32 v{at}, {expert}, v6"));
+        out.line(&format!("v_mul_lo_u32 v{at}, v{at}, s16"));
+        out.line(&format!("v_add_nc_u32 v{at}, s12, v{at}"));
+    }
+    out.comment("v11 = the shared gate's address at the step (row 256), v8 = where the lane's quads land, 64 e + 16 q");
+    out.line(&format!("s_mul_i32 s19, s16, {QWEN4_ROUTE_EXPERTS}"));
+    out.line("s_add_u32 s19, s19, s12");
+    out.line("v_mov_b32 v11, s19");
+    out.line(&format!(
+        "v_lshlrev_b32 v8, {}, v6",
+        (PARTIALS * 4).trailing_zeros()
+    ));
+    out.line("v_add_nc_u32 v8, s12, v8");
+    for register in
+        (sums..sums + rows * experts * quad).chain(shared_sums..shared_sums + shared_rows * quad)
+    {
+        out.line(&format!("v_mov_b32 v{register}, 0"));
+    }
+    let step = 4 * PARTIALS;
+    let router_load = |expert: usize| {
+        let at = router + quad * expert;
+        vec![
+            format!(
+                "global_load_dwordx4 v[{at}:{}], v{}, s[8:9]",
+                at + 3,
+                addresses + expert
+            ),
+            format!("v_add_nc_u32 v{0}, {step}, v{0}", addresses + expert),
+        ]
+    };
+    let shared_load = || {
+        vec![
+            format!(
+                "global_load_dwordx4 v[{shared_router}:{}], v11, s[8:9]",
+                shared_router + 3
+            ),
+            format!("v_add_nc_u32 v11, {step}, v11"),
+        ]
+    };
+    let row_loads = |out: &mut Source, set: usize| {
+        for row in 0..rows {
+            out.line(&format!(
+                "s_load_dwordx4 s[{}:{}], s[{}:{}], s12",
+                row_quad(set, row),
+                row_quad(set, row) + 3,
+                20 + 2 * row,
+                21 + 2 * row
+            ));
+        }
+        out.line(&format!("s_add_u32 s12, s12, {step}"));
+    };
+    out.comment("the first step's loads: the router's quads in order (five in flight from here on), the rows' quads");
+    for expert in 0..experts {
+        for line in router_load(expert) {
+            out.line(&line);
+        }
+    }
+    for line in shared_load() {
+        out.line(&line);
+    }
+    row_loads(&mut out, 0);
+    out.comment("s13 = the steps (an even count)");
+    out.line(&format!(
+        "s_lshr_b32 s13, s10, {}",
+        PARTIALS.trailing_zeros()
+    ));
+    let in_flight = experts + 1;
+    for group in 0..ROUTE_ROWS_GROUPS {
+        let label = format!(".Lgroup{group}");
+        out.label(&label);
+        if group + 1 < ROUTE_ROWS_GROUPS {
+            out.line(&format!("s_cmp_eq_u32 s18, {group}"));
+            out.line(&format!("s_cbranch_scc0 .Lgroup{}", group + 1));
+        }
+        // a step over scalar set `set`: products expert by expert, each expert's next quad asked for once its last
+        // product has read it; `last` asks for nothing past the rows' end
+        let body = |out: &mut Source, set: usize, last: bool| {
+            let mut list = Vec::new();
+            for expert in 0..experts {
+                for row in 0..rows {
+                    for c in 0..quad {
+                        list.push((
+                            acc(row, expert, c),
+                            row_quad(set, row) + c,
+                            router + quad * expert + c,
+                        ));
+                    }
+                }
+            }
+            for j in 0..shared_rows {
+                for c in 0..quad {
+                    list.push((
+                        shared_sums + quad * j + c,
+                        row_quad(set, group * shared_rows + j) + c,
+                        shared_router + c,
+                    ));
+                }
+            }
+            let per_expert = rows * quad;
+            let mut before = vec![Vec::new(); list.len()];
+            let mut after = vec![Vec::new(); list.len()];
+            for part in 0..=experts {
+                let first = part * per_expert;
+                // the oldest quad in flight is this part's: wait for it alone, the rest may still be on their way
+                let left = if last {
+                    in_flight - 1 - part
+                } else {
+                    in_flight - 1
+                };
+                before[first].push(format!("s_wait_loadcnt 0x{left:x}"));
+                if !last {
+                    let end = if part < experts {
+                        first + per_expert
+                    } else {
+                        list.len()
+                    } - 1;
+                    after[end] = if part < experts {
+                        router_load(part)
+                    } else {
+                        shared_load()
+                    };
+                }
+            }
+            out.comment("this step's rows' quads (asked a step ago), then the next step's into the other set");
+            out.line("s_wait_kmcnt 0x0");
+            if !last {
+                row_loads(out, 1 - set);
+            }
+            out.comment("each term rounded on its own, then added: never fused");
+            route_rows_products(out, &list, &before, &after);
+        };
+        out.label(&format!("{label}_turn"));
+        out.line("s_cmp_le_u32 s13, 2");
+        out.line(&format!("s_cbranch_scc1 {label}_tail"));
+        body(&mut out, 0, false);
+        body(&mut out, 1, false);
+        out.line("s_sub_u32 s13, s13, 2");
+        out.line(&format!("s_branch {label}_turn"));
+        out.label(&format!("{label}_tail"));
+        out.comment("the last two steps, the last asking for nothing");
+        body(&mut out, 0, false);
+        body(&mut out, 1, true);
+        out.comment("the first lane: the shared gate's quads of the group's rows, a row past the count storing none");
+        out.line("s_mov_b32 s30, exec_lo");
+        out.line("s_mov_b32 exec_lo, 1");
+        out.line("s_lshl_b32 s19, s17, 4");
+        out.line("v_mov_b32 v9, s19");
+        for j in 0..shared_rows {
+            let row = group * shared_rows + j;
+            out.line(&format!("s_add_u32 s19, s14, {row}"));
+            out.line("s_cmp_lt_u32 s19, s11");
+            out.line(&format!("s_cbranch_scc0 {label}_shared_done"));
+            out.line(&format!("s_mul_i32 s19, s19, {QWEN4_ROUTE_PARTIAL_BYTES}"));
+            out.line(&format!(
+                "s_add_u32 s19, s19, 0x{:x}",
+                QWEN4_ROUTE_EXPERTS * PARTIALS * 4
+            ));
+            out.line("s_add_u32 s24, s4, s19");
+            out.line("s_addc_u32 s25, s5, 0");
+            let at = shared_sums + quad * j;
+            out.line(&format!(
+                "global_store_dwordx4 v9, v[{at}:{}], s[24:25]",
+                at + 3
+            ));
+        }
+        out.label(&format!("{label}_shared_done"));
+        out.line("s_mov_b32 exec_lo, s30");
+        out.line("s_branch .Lstore");
+    }
+    out.label(".Lstore");
+    out.comment("each row's quads at its place, a row past the count storing none");
+    for row in 0..rows {
+        out.line(&format!("s_add_u32 s19, s14, {row}"));
+        out.line("s_cmp_lt_u32 s19, s11");
+        out.line("s_cbranch_scc0 .Ldone");
+        out.line(&format!("s_mul_i32 s19, s19, {QWEN4_ROUTE_PARTIAL_BYTES}"));
+        out.line("s_add_u32 s24, s4, s19");
+        out.line("s_addc_u32 s25, s5, 0");
+        for expert in 0..experts {
+            let at = acc(row, expert, 0);
+            out.line(&format!(
+                "global_store_dwordx4 v8, v[{at}:{}], s[24:25] offset:{}",
+                at + 3,
+                expert * PARTIALS * 4
+            ));
+        }
+    }
+    out.label(".Ldone");
+    out.line("s_endpgm");
+    out.finish()
+}
+
 /// **The router, the top-eight selection and the weights of one row a workgroup.**
 ///
 /// Kernarg block: `0x00` the routes out (a row's sixteen words: its eight experts in ascending

@@ -992,6 +992,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::moe::route_partials(),
             "moe_route_partials_e256_gfx1201_v1.s",
         ),
+        "moe-route-partials-e256-rows" => (
+            kernels::moe::route_partials_rows(),
+            "moe_route_partials_e256_rows_gfx1201_v1.s",
+        ),
         "moe-gather-half" => (kernels::moe::gather_half(), "moe_gather_half_gfx1201_v1.s"),
         // **The qwen4exp sparse attention's indexer** (ADR-0068 §9): prep, scores and selection.
         "qsa-index-prep" => (kernels::qsa::index_prep(), "qsa_index_prep_gfx1201_v1.s"),
@@ -1823,6 +1827,10 @@ const EVERY: &[(&str, &str)] = &[
     ("moe-route-e256-shared", "moe_route_e256_shared"),
     ("moe-group-e256", "moe_group_e256"),
     ("moe-route-partials-e256", "moe_route_partials_e256"),
+    (
+        "moe-route-partials-e256-rows",
+        "moe_route_partials_e256_rows",
+    ),
     ("moe-gather-half", "moe_gather_half"),
     ("qsa-index-prep", "qsa_index_prep"),
     ("qsa-index-scores", "qsa_index_scores"),
@@ -4723,6 +4731,16 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::moe::QWEN4_ROUTE_PASSES as u64,
             host: "backends/amd/src/kernels/schedule/routed.rs",
             constant: "ROUTE_E256_PASSES",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_ROUTE_ROWS_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "MOE_ROUTE_PARTIALS_ROWS_THREADS",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_ROUTE_ROWS_ROWS as u64,
+            host: "backends/amd/src/kernels/schedule/routed.rs",
+            constant: "ROUTE_E256_ROWS_ROWS",
         },
         HostConstant {
             generated: kernels::moe::ROUTE_GROUP_SEGMENT as u64,

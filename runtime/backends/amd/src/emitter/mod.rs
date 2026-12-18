@@ -305,6 +305,7 @@ mod moe_group_e256;
 mod moe_route;
 mod moe_route_e256_shared;
 mod moe_route_partials_e256;
+mod moe_route_partials_e256_rows;
 mod mx_activation_fp8;
 mod mx_activation_fp8_maximum;
 mod mx_quantize_half;
@@ -682,6 +683,7 @@ pub enum Instruction {
     MoeRouteProgram,
     MoeRouteE256SharedProgram,
     MoeRoutePartialsE256Program,
+    MoeRoutePartialsE256RowsProgram,
     MoeGroupProgram,
     MoeGroupE256Program,
     QsaIndexSelectProgram,
@@ -2318,6 +2320,12 @@ pub struct MoeRouteE256SharedKernelIr {
 /// Closed gfx1201 wave32 program of the qwen4exp router's partials (ADR-0068): one workgroup eight rows and a pass of thirty-two experts, each lane's sixteen interleaved terms of ADR-0066's product a row stored for the router to fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeRoutePartialsE256KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// Closed gfx1201 wave32 program of the qwen4exp router's partials for a prompt pass (ADR-0068): one workgroup eight rows and every scored row, each lane four experts' four partials of every row, the decode program's partials bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeRoutePartialsE256RowsKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -5594,6 +5602,20 @@ impl MoeRoutePartialsE256KernelIr {
         bytes
     }
 }
+impl MoeRoutePartialsE256RowsKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 32,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"moe-rt-rows-e256");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 
 impl MoeGroupKernelIr {
     pub const V1: Self = Self {
@@ -7917,6 +7939,10 @@ impl Emitter {
                 output.extend_from_slice(&moe_route_partials_e256::program());
                 return Ok(());
             }
+            Instruction::MoeRoutePartialsE256RowsProgram => {
+                output.extend_from_slice(&moe_route_partials_e256_rows::program());
+                return Ok(());
+            }
             Instruction::MoeGroupProgram => {
                 output.extend_from_slice(&moe_group::program());
                 return Ok(());
@@ -9802,6 +9828,9 @@ impl Emitter {
     }
     pub fn emit_moe_route_partials_e256(self) -> Result<NativeModule, EmitterError> {
         object::build_moe_route_partials_e256(self)
+    }
+    pub fn emit_moe_route_partials_e256_rows(self) -> Result<NativeModule, EmitterError> {
+        object::build_moe_route_partials_e256_rows(self)
     }
 
     pub fn emit_moe_group(self) -> Result<NativeModule, EmitterError> {
@@ -11864,6 +11893,9 @@ fn moe_route_e256_shared_program() -> [Instruction; 1] {
 }
 fn moe_route_partials_e256_program() -> [Instruction; 1] {
     [Instruction::MoeRoutePartialsE256Program]
+}
+fn moe_route_partials_e256_rows_program() -> [Instruction; 1] {
+    [Instruction::MoeRoutePartialsE256RowsProgram]
 }
 
 fn moe_group_program() -> [Instruction; 1] {

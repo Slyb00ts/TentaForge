@@ -244,6 +244,28 @@ pub(crate) const ROUTE_E256_PARTIAL_ROWS: usize = 8;
 pub(crate) const fn route_partials_workgroups(rows: usize) -> u32 {
     (rows.div_ceil(ROUTE_E256_PARTIAL_ROWS) * ROUTE_E256_PASSES) as u32
 }
+/// Rows one workgroup of `MoeRoutePartialsE256Rows` scores, every scored row of each (`kernel-forge`'s
+/// `QWEN4_ROUTE_ROWS_ROWS`).
+pub(crate) const ROUTE_E256_ROWS_ROWS: usize = 8;
+/// **The rows from which a pass's router partials run `MoeRoutePartialsE256Rows`**: the two programs write the same
+/// words for every row at any count (`qwen4_route_device_tests::the_two_router_partials_programs_write_the_same_words`
+/// holds them at counts on both sides of this one), so the choice moves no bit; below it the decode's program, a
+/// workgroup of four experts, fills the card where the rows' program would run a few workgroups.
+pub(crate) const ROUTE_E256_ROWS_FROM: usize = 128;
+/// **The program and grid of a pass's router partials over `rows` rows** ([`ROUTE_E256_ROWS_FROM`]).
+pub(crate) const fn route_partials_dispatch(rows: usize) -> (Program, u32) {
+    if rows >= ROUTE_E256_ROWS_FROM {
+        (
+            Program::MoeRoutePartialsE256Rows,
+            rows.div_ceil(ROUTE_E256_ROWS_ROWS) as u32,
+        )
+    } else {
+        (
+            Program::MoeRoutePartialsE256,
+            route_partials_workgroups(rows),
+        )
+    }
+}
 /// Bytes of one row's router partials: 257 scored rows of sixteen `f32` (`kernel-forge`'s
 /// `QWEN4_ROUTE_PARTIAL_BYTES`).
 pub(crate) const ROUTE_E256_PARTIAL_BYTES: usize = 257 * ROUTE_E256_PARTIALS * 4;
@@ -540,10 +562,11 @@ pub(super) fn routed_block(
                 // was one workgroup walking nine dependent passes over a 2 MB router, 38 us a layer); the route then
                 // folds the same partials in the same order, bit for bit
                 let partials = router.partials + (first * ROUTE_E256_PARTIAL_BYTES) as u64;
+                let (program, workgroups) = route_partials_dispatch(rows);
                 plan.push(Dispatch {
-                    program: Program::MoeRoutePartialsE256,
+                    program,
                     barrier: true,
-                    workgroups: route_partials_workgroups(rows),
+                    workgroups,
                     arguments: vec![
                         (0, partials),
                         (8, row_at(at.normed)),

@@ -3092,8 +3092,9 @@ mod tests {
         // (768 KiB more since the persistent routed block, 2026-12-17: six programs' code and the runners' phase tables)
         // (128 KiB more since VoxCPM2's element operations and its two attentions, 2026-12-18)
         // (128 KiB more since VoxCPM2's element operations and its two attentions, 2026-12-18)
-        assert_eq!((card.bytes, card.allocations), (1_885_970_432, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_898_635_264, 54));
+        // (64 KiB more since Qwen4's router partials for a prompt pass's rows, 2026-12-18)
+        assert_eq!((card.bytes, card.allocations), (1_886_035_968, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_898_700_800, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -4364,7 +4365,8 @@ mod tests {
         // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
         // (768 KiB more since the persistent routed block, 2026-12-17: six programs' code and the runners' phase tables)
         // (128 KiB more since VoxCPM2's element operations and its two attentions, 2026-12-18)
-        assert_eq!(qwen.bytes, 994_418_688);
+        // (64 KiB more since Qwen4's router partials for a prompt pass's rows, 2026-12-18)
+        assert_eq!(qwen.bytes, 994_484_224);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4388,7 +4390,8 @@ mod tests {
         // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
         // (768 KiB more since the persistent routed block, 2026-12-17: six programs' code and the runners' phase tables)
         // (128 KiB more since VoxCPM2's element operations and its two attentions, 2026-12-18)
-        assert_eq!(one.bytes, 680_624_128);
+        // (64 KiB more since Qwen4's router partials for a prompt pass's rows, 2026-12-18)
+        assert_eq!(one.bytes, 680_689_664);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4446,7 +4449,8 @@ mod tests {
         // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
         // (768 KiB more since the persistent routed block, 2026-12-17: six programs' code and the runners' phase tables)
         // (128 KiB more since VoxCPM2's element operations and its two attentions, 2026-12-18)
-        assert_eq!(bielik.bytes, 157_396_992);
+        // (64 KiB more since Qwen4's router partials for a prompt pass's rows, 2026-12-18)
+        assert_eq!(bielik.bytes, 157_462_528);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4594,7 +4598,8 @@ mod tests {
         // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
         // (768 KiB more since the persistent routed block, 2026-12-17: six programs' code and the runners' phase tables)
         // (128 KiB more since VoxCPM2's element operations and its two attentions, 2026-12-18)
-        assert_eq!(one_chunk, 87_674_880);
+        // (64 KiB more since Qwen4's router partials for a prompt pass's rows, 2026-12-18)
+        assert_eq!(one_chunk, 87_740_416);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4659,7 +4664,8 @@ mod tests {
         // (64 KiB more since the persistent kernel's stage 0 probe, 2026-12-17)
         // (768 KiB more since the persistent routed block, 2026-12-17: six programs' code and the runners' phase tables)
         // (128 KiB more since VoxCPM2's element operations and its two attentions, 2026-12-18)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 592_465_920);
+        // (64 KiB more since Qwen4's router partials for a prompt pass's rows, 2026-12-18)
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 592_531_456);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

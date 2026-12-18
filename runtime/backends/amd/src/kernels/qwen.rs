@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 248] = [
+pub const COMPARED_ELSEWHERE: [&str; 249] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -48,6 +48,7 @@ pub const COMPARED_ELSEWHERE: [&str; 248] = [
     // `tenta_reference::olmoe::{router_logits, route}` and its sort against a host counting sort
     "MoeRouteE256Shared",
     "MoeRoutePartialsE256",
+    "MoeRoutePartialsE256Rows",
     "MoeGroupE256",
     // the qwen4exp prompt attention: `AttentionFlashWide`'s body at eight query heads to a key head, held with the
     // routed-stream layer's card test (ADR-0068)
