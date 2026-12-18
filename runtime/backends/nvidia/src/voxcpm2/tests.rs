@@ -1305,6 +1305,11 @@ fn the_step_tiles_answer_the_same_bits() {
                     q8_gemm_f16::f16_step_pairs_half_launch_config(k32, n32, rows as u32),
                 ),
                 (
+                    "pairs half short",
+                    &kernels.step_pairs_half_short,
+                    q8_gemm_f16::f16_step_pairs_half_short_launch_config(k32, n32, rows as u32),
+                ),
+                (
                     "wide",
                     &kernels.step_wide,
                     q8_gemm_f16::f16_step_wide_launch_config(k32, n32, rows as u32),
@@ -1648,6 +1653,13 @@ fn the_step_tiles_timed_on_the_release() {
                         "pairs",
                         &k.step_pairs,
                         q8_gemm_f16::f16_step_pairs_launch_config(kk as u32, n as u32, m as u32),
+                    ),
+                    (
+                        "half32",
+                        &k.step_pairs_half_short,
+                        q8_gemm_f16::f16_step_pairs_half_short_launch_config(
+                            kk as u32, n as u32, m as u32,
+                        ),
                     ),
                     (
                         "half",
@@ -2357,26 +2369,44 @@ fn a_short_tail_runs_beside_the_wide_tile_where_it_saves_a_wave() {
 /// 704, the half tile to 256 tokens on 2,560 rows and to 512 on 1,024.
 #[test]
 fn the_pairs_rows_pick_each_targets_tiles() {
-    use super::{pairs_rows, pairs_step};
+    use super::{PairsTile, pairs_rows, pairs_step};
     let gb10 = pairs_rows(Target::Sm121a);
     assert_eq!(pairs_rows(Target::Sm89), gb10);
-    assert_eq!(pairs_step(gb10, 2048, 2048, 128), Some(true));
+    assert_eq!(pairs_step(gb10, 2048, 2048, 128), Some(PairsTile::Half));
     assert_eq!(pairs_step(gb10, 2048, 2048, 129), None);
     assert_eq!(pairs_step(gb10, 12_288, 2048, 128), None);
-    assert_eq!(pairs_step(gb10, 8192, 1024, 176), Some(false));
+    assert_eq!(pairs_step(gb10, 8192, 1024, 176), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(gb10, 8192, 1024, 352), None);
-    assert_eq!(pairs_step(gb10, 1024, 4096, 384), Some(true));
+    assert_eq!(pairs_step(gb10, 1024, 4096, 384), Some(PairsTile::Half));
     assert_eq!(pairs_step(gb10, 1024, 4096, 385), None);
     let sm86 = pairs_rows(Target::Sm86);
-    assert_eq!(pairs_step(sm86, 2560, 2048, 256), Some(true));
-    assert_eq!(pairs_step(sm86, 2560, 2048, 257), Some(false));
-    assert_eq!(pairs_step(sm86, 12_288, 2048, 128), Some(false));
-    assert_eq!(pairs_step(sm86, 12_288, 2048, 512), Some(false));
+    assert_eq!(pairs_step(sm86, 2560, 2048, 256), Some(PairsTile::Half));
+    assert_eq!(pairs_step(sm86, 2560, 2048, 257), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(sm86, 12_288, 2048, 128), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(sm86, 12_288, 2048, 512), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(sm86, 12_288, 2048, 513), None);
-    assert_eq!(pairs_step(sm86, 2048, 6144, 385), Some(false));
+    assert_eq!(pairs_step(sm86, 2048, 6144, 385), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(sm86, 2048, 6144, 641), None);
-    assert_eq!(pairs_step(sm86, 1024, 4096, 512), Some(true));
-    assert_eq!(pairs_step(sm86, 1024, 4096, 513), Some(false));
-    assert_eq!(pairs_step(sm86, 8192, 1024, 704), Some(false));
+    assert_eq!(pairs_step(sm86, 1024, 4096, 512), Some(PairsTile::Half));
+    assert_eq!(pairs_step(sm86, 1024, 4096, 513), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(sm86, 8192, 1024, 704), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(sm86, 8192, 1024, 705), None);
+    // the short half tile: on sm_86 to 128 tokens on 2,560 rows and to 256 on 1,024; never on the GB10
+    assert_eq!(pairs_step(sm86, 2560, 1024, 88), Some(PairsTile::HalfShort));
+    assert_eq!(
+        pairs_step(sm86, 2048, 6144, 128),
+        Some(PairsTile::HalfShort)
+    );
+    assert_eq!(pairs_step(sm86, 2560, 2048, 129), Some(PairsTile::Half));
+    assert_eq!(
+        pairs_step(sm86, 1024, 2048, 176),
+        Some(PairsTile::HalfShort)
+    );
+    assert_eq!(
+        pairs_step(sm86, 1024, 4096, 256),
+        Some(PairsTile::HalfShort)
+    );
+    assert_eq!(pairs_step(sm86, 1024, 4096, 257), Some(PairsTile::Half));
+    assert_eq!(pairs_step(sm86, 8192, 1024, 88), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(gb10, 1024, 2048, 176), Some(PairsTile::Half));
 }

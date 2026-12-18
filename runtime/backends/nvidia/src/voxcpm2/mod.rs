@@ -125,6 +125,8 @@ const fn small_step(n: u32, m: u32) -> bool {
 /// the bounds are a function of a product's own shape and token count, never of who asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PairsRows {
+    short_to: u32,
+    short_narrow_to: u32,
     large_to: u32,
     to: u32,
     most_rows: u32,
@@ -160,12 +162,21 @@ struct PairsRows {
 /// 73.9 against 71.8 ms (one of 513 60.3 against 65.1: the crossover between is not measured, and 512 is the bound that
 /// loses nowhere measured).
 ///
+/// The short half tile ([`q8_gemm_f16::q8_step_gemm_f16_pairs_half_short`], 32 tokens a block) runs a plane of at most
+/// 2,560 rows to 128 tokens and one of at most 1,024 rows to 256, twice the half tile's blocks (L2 cold, 2026-12-18): the
+/// DiT's o and down at 176 tokens (eight seats) 25.0 and 52.2 us against the half tile's 34.5 and 69.0, at 256 32.3 and
+/// 61.8 against 36.6 and 70.0; at 88 the DiT's qkv 16.3 against 19.1; the LMs' qkv, o and down at 88 (a short prompt)
+/// 30.1, 25.0 and 82.9. At 352 the half tile wins the DiT's o and down again (37.4 and 75.9). The GB10's row keeps it off,
+/// unmeasured there.
+///
 /// The half tile keeps to 256 tokens on 2,560 rows (the LMs' qkv at 385 92.6 against the pairs tile's 79.6, their down at
 /// 385 256.7 against 208.0) and runs to 512 on 1,024 rows (the DiT's o and down at 512 43.7 and 87.2 against 47.3 and
 /// 93.8; at 640 the pairs tile wins, 49.6 and 97.2 against 54.3 and 114.3).
 const fn pairs_rows(target: Target) -> PairsRows {
     match target {
         Target::Sm86 => PairsRows {
+            short_to: 128,
+            short_narrow_to: 256,
             large_to: 512,
             to: 704,
             most_rows: u32::MAX,
@@ -173,6 +184,8 @@ const fn pairs_rows(target: Target) -> PairsRows {
             half_narrow_to: 512,
         },
         Target::Sm89 | Target::Sm121a => PairsRows {
+            short_to: 0,
+            short_narrow_to: 0,
             large_to: 128,
             to: 256,
             most_rows: 8192,
@@ -182,17 +195,32 @@ const fn pairs_rows(target: Target) -> PairsRows {
     }
 }
 
+/// **The pairs tile a step product runs** ([`pairs_step`]): two warps of two fragments by 64 tokens (the half tile),
+/// by 32 (the short half tile), or four warps by 64 (the pairs tile). All answer the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairsTile {
+    Pairs,
+    Half,
+    HalfShort,
+}
+
 /// **The pairs tile a step product of `n` rows of `k` over `m` tokens runs** on a target whose row is `rows`
-/// ([`pairs_rows`]), past [`small_step`]: `Some(true)` the half tile, `Some(false)` the pairs tile, `None` past the row's
-/// bounds, where the wide tile's 128 tokens a block run (or the narrow tile, where the wide's blocks do not fill the card).
-const fn pairs_step(rows: PairsRows, n: u32, k: u32, m: u32) -> Option<bool> {
+/// ([`pairs_rows`]), past [`small_step`]; `None` past the row's bounds, where the wide tile's 128 tokens a block run (or
+/// the narrow tile, where the wide's blocks do not fill the card).
+const fn pairs_step(rows: PairsRows, n: u32, k: u32, m: u32) -> Option<PairsTile> {
     let half = (n <= 2560 && m <= rows.half_to) || (n <= 1024 && m <= rows.half_narrow_to);
+    let short = (n <= 2560 && m <= rows.short_to) || (n <= 1024 && m <= rows.short_narrow_to);
+    let tile = if short {
+        PairsTile::HalfShort
+    } else if half {
+        PairsTile::Half
+    } else {
+        PairsTile::Pairs
+    };
     if m > rows.large_to && n >= 2048 && k >= 2048 {
         None
-    } else if m <= rows.to && n <= rows.most_rows {
-        Some(half)
-    } else if half {
-        Some(true)
+    } else if (m <= rows.to && n <= rows.most_rows) || short || half {
+        Some(tile)
     } else {
         None
     }
@@ -535,6 +563,7 @@ struct Kernels {
     step_wide: Function,
     step_pairs: Function,
     step_pairs_half: Function,
+    step_pairs_half_short: Function,
     half: Function,
     half_matvec: [Function; 3],
     multiprocessors: u32,
@@ -593,6 +622,11 @@ impl Kernels {
             step_pairs_half: load_kernel(
                 card,
                 e(q8_gemm_f16::q8_step_gemm_f16_pairs_half(target))?,
+                &mut keep,
+            )?,
+            step_pairs_half_short: load_kernel(
+                card,
+                e(q8_gemm_f16::q8_step_gemm_f16_pairs_half_short(target))?,
                 &mut keep,
             )?,
             step_wide: load_kernel(
@@ -1904,17 +1938,20 @@ impl VoxModel {
                     && let Some(config) = q8_gemm_f16::f16_small_launch_config(k, n, m32)
                 {
                     (&self.kernels.step_small, Some(config))
-                } else if let Some(half) = pairs_step(self.kernels.pairs, n, k, m32) {
-                    if half {
-                        (
-                            &self.kernels.step_pairs_half,
-                            q8_gemm_f16::f16_step_pairs_half_launch_config(k, n, m32),
-                        )
-                    } else {
-                        (
+                } else if let Some(tile) = pairs_step(self.kernels.pairs, n, k, m32) {
+                    match tile {
+                        PairsTile::Pairs => (
                             &self.kernels.step_pairs,
                             q8_gemm_f16::f16_step_pairs_launch_config(k, n, m32),
-                        )
+                        ),
+                        PairsTile::Half => (
+                            &self.kernels.step_pairs_half,
+                            q8_gemm_f16::f16_step_pairs_half_launch_config(k, n, m32),
+                        ),
+                        PairsTile::HalfShort => (
+                            &self.kernels.step_pairs_half_short,
+                            q8_gemm_f16::f16_step_pairs_half_short_launch_config(k, n, m32),
+                        ),
                     }
                 } else if q8_gemm_f16::step_wide(n, m32, self.kernels.multiprocessors) {
                     (

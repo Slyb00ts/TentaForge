@@ -117,6 +117,12 @@ impl Geometry {
         stages: 3,
         ..Self::STEPS_PAIRS
     };
+    /// The short half pairs step tile ([`q8_step_gemm_f16_pairs_half_short`]): the half tile on
+    /// [`STEP_PAIRS_SHORT_TOKENS`] tokens.
+    const STEPS_PAIRS_HALF_SHORT: Self = Self {
+        tokens: STEP_PAIRS_SHORT_TOKENS,
+        ..Self::STEPS_PAIRS_HALF
+    };
     const SMALL: Self = Self {
         warps: F16_SMALL_WARPS,
         tokens: F16_SMALL_TOKENS,
@@ -259,7 +265,11 @@ pub const STEP_PAIRS_TOKENS: u32 = 64;
 // a pairs block holds two fragments a warp, one block of `k` a stage, and a thread for each of its rows' scales
 const _: () = {
     let mut at = 0;
-    let both = [Geometry::STEPS_PAIRS, Geometry::STEPS_PAIRS_HALF];
+    let both = [
+        Geometry::STEPS_PAIRS,
+        Geometry::STEPS_PAIRS_HALF,
+        Geometry::STEPS_PAIRS_HALF_SHORT,
+    ];
     while at < both.len() {
         let shape = both[at];
         assert!(
@@ -306,6 +316,25 @@ pub fn q8_step_gemm_f16_pairs_half(target: Target) -> Result<PtxKernel, EmitErro
 #[must_use]
 pub fn f16_step_pairs_half_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
     launch_config(Geometry::STEPS_PAIRS_HALF, k, n, m)
+}
+
+/// Tokens a block of [`q8_step_gemm_f16_pairs_half_short`] covers: twice the blocks of the half pairs tile, on a plane
+/// of few rows (the 3090: VoxCPM2's DiT o and down at 176 tokens 25.0 and 52.2 us against the half tile's 34.5 and 69.0).
+pub const STEP_PAIRS_SHORT_TOKENS: u32 = 32;
+
+/// Builds `q8_step_gemm_f16_pairs_half_short`: [`q8_step_gemm_f16_pairs_half`] on [`STEP_PAIRS_SHORT_TOKENS`] tokens a
+/// block (launch [`f16_step_pairs_half_short_launch_config`]); the same bits.
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_step_gemm_f16_pairs_half_short(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Steps, Geometry::STEPS_PAIRS_HALF_SHORT)
+}
+
+/// The launch of [`q8_step_gemm_f16_pairs_half_short`] for `m` tokens against `n` rows of `k` elements.
+#[must_use]
+pub fn f16_step_pairs_half_short_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    launch_config(Geometry::STEPS_PAIRS_HALF_SHORT, k, n, m)
 }
 
 /// Tokens a block of [`q8_step_gemm_f16_wide`] covers.
@@ -457,6 +486,11 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         (Weights::TileMajor, false) => "q8_gemm_f16_tiled",
         (Weights::Affine, true) => "affine_gemm_f16_small",
         (Weights::TileMajor, true) => "q8_gemm_f16_small",
+        (Weights::Steps, _)
+            if shape.frags == 2 && shape.warps == 2 && shape.tokens == STEP_PAIRS_SHORT_TOKENS =>
+        {
+            "q8_step_gemm_f16_pairs_half_short"
+        }
         (Weights::Steps, _) if shape.frags == 2 && shape.warps == 2 => {
             "q8_step_gemm_f16_pairs_half"
         }
