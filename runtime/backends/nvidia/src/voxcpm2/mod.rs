@@ -117,21 +117,80 @@ const fn small_step(n: u32, m: u32) -> bool {
     m <= 64 || (m <= 96 && n <= 1024)
 }
 
-/// **The pairs tile a step product of `n` rows over `m` tokens runs**, past [`small_step`]: to [`PAIRS_MOST_TOKENS`], the
-/// half tile on a plane of at most 2,560 rows (twice its blocks) and the pairs tile to 8,192; `None` past them, where the
-/// wide tile's 128 tokens a block win (or the narrow tile, where the wide's blocks do not fill the card). Measured on the
-/// GB10 over the release's layers, L2 cold, against the tiles chosen before: at 176 tokens (eight seats' DiT) its o 42.1
-/// -> 28.9 us, down 81.7 -> 57.3, gate|up 123.5 -> 95.8, qkv 39.4 -> 38.7; at 88 its qkv 31.2 -> 24.1, gate|up 79.1 ->
-/// 67.7; an LM's o at 176 61.3 -> 52.5 (the prompt pass); at 352 the wide tile wins the DiT's qkv and gate|up again (59.5
-/// and 149.4 against the pairs tile's 65.3 and 192.4). A plane of at least 2,048 rows over at least 2,048 columns (the
-/// LMs' qkv, o and down) runs it to 128 tokens only: at 256 the wide tile wins all three (66.2, 60.4 and 168.9 us against
-/// 81.8, 90.5 and 232.0, the prompt pass). Every tile answers the same bits.
-const fn pairs_step(n: u32, k: u32, m: u32) -> Option<bool> {
-    if m > 128 && n >= 2048 && k >= 2048 {
+/// **Where a target runs the pairs step tiles** ([`pairs_step`]): to `to` tokens on a plane of at most `most_rows` rows,
+/// and on a plane of at least 2,048 rows over at least 2,048 columns (the LMs' qkv, o and down) to `large_to` only; the
+/// half tile where a plane has at most 2,560 rows (twice its blocks) to `half_to` tokens, and at most 1,024 rows to
+/// `half_narrow_to`. Every tile answers the same bits (`the_step_tiles_answer_the_same_bits`), so a row is speed alone;
+/// the bounds are a function of a product's own shape and token count, never of who asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PairsRows {
+    large_to: u32,
+    to: u32,
+    most_rows: u32,
+    half_to: u32,
+    half_narrow_to: u32,
+}
+
+/// **The pairs tiles' rows by target** (`the_step_tiles_timed_on_the_release`, the release's layers, L2 cold).
+///
+/// The GB10 (sm_121a), against the tiles chosen before: at 176 tokens (eight seats' DiT) its o 42.1 -> 28.9 us, down
+/// 81.7 -> 57.3, gate|up 123.5 -> 95.8, qkv 39.4 -> 38.7; at 88 its qkv 31.2 -> 24.1, gate|up 79.1 -> 67.7; an LM's o at
+/// 176 61.3 -> 52.5 (the prompt pass); at 352 the wide tile wins the DiT's qkv and gate|up again (59.5 and 149.4 against
+/// the pairs tile's 65.3 and 192.4), so the tiles stop at 256 tokens, on planes of at most 8,192 rows. The LMs' qkv, o
+/// and down stop at 128: at 256 the wide tile wins all three (66.2, 60.4 and 168.9 us against 81.8, 90.5 and 232.0, the
+/// prompt pass). The half tile runs at most 2,560 rows to 256 tokens and at most 1,024 rows to 384: 16 seats' DiT (352
+/// tokens), where its o and down planes ran the narrow tile (51.3 and 97.9 us a layer against 48.6 and 94.6), short of
+/// the 512 where the wide tile wins them (55.4 and 106.3 against 94.6 and 150.3). sm_89 is not measured and keeps the
+/// GB10's row.
+///
+/// The 3090 (sm_86, 2026-12-18, 82 SMs): the pairs tiles to 704 tokens (a prompt pass's and a round's most rows) on every
+/// plane of the DiT, and to 512 on the LMs' planes, their gate|up of 12,288 rows included. Below 512 its wide tile and
+/// the narrow tile it falls back to (where the wide's blocks would not fill the card) lose:
+/// - an LM layer's qkv, o, gate|up and down at 257 tokens, the pairs tiles 72.0, 50.1, 243.8 and 134.6 us against the
+///   tiles chosen before (wide, narrow, wide behind its tail, narrow) 176.0, 91.7, about 400 and 236.7;
+/// - at 385, 79.6, 74.9, 398.8 and 208.0 against 181.8, 143.8, about 480 and 335.4;
+/// - one seat's prompt and first patch (`a_prompt_timed`): 129 positions 38.6 to 29.8 ms, 257 48.2 to 39.4, 385 59.5 to
+///   50.1;
+/// - the DiT's qkv and gate|up at 352 (16 seats) 43.4 and 117.1 against 49.3 and 142.0, at 704 (32 seats) 81.5 and
+///   217.2 against 98.5 and 284.0.
+///
+/// Past 512 the LMs' planes keep the wide tile: at 641 tokens it runs the o and down behind its one-token tail (about 115
+/// and 300 us against the pairs tiles' 139.2 and 408.3), and with the pairs tiles to 704 a prompt of 641 positions took
+/// 73.9 against 71.8 ms (one of 513 60.3 against 65.1: the crossover between is not measured, and 512 is the bound that
+/// loses nowhere measured).
+///
+/// The half tile keeps to 256 tokens on 2,560 rows (the LMs' qkv at 385 92.6 against the pairs tile's 79.6, their down at
+/// 385 256.7 against 208.0) and runs to 512 on 1,024 rows (the DiT's o and down at 512 43.7 and 87.2 against 47.3 and
+/// 93.8; at 640 the pairs tile wins, 49.6 and 97.2 against 54.3 and 114.3).
+const fn pairs_rows(target: Target) -> PairsRows {
+    match target {
+        Target::Sm86 => PairsRows {
+            large_to: 512,
+            to: 704,
+            most_rows: u32::MAX,
+            half_to: 256,
+            half_narrow_to: 512,
+        },
+        Target::Sm89 | Target::Sm121a => PairsRows {
+            large_to: 128,
+            to: 256,
+            most_rows: 8192,
+            half_to: 256,
+            half_narrow_to: 384,
+        },
+    }
+}
+
+/// **The pairs tile a step product of `n` rows of `k` over `m` tokens runs** on a target whose row is `rows`
+/// ([`pairs_rows`]), past [`small_step`]: `Some(true)` the half tile, `Some(false)` the pairs tile, `None` past the row's
+/// bounds, where the wide tile's 128 tokens a block run (or the narrow tile, where the wide's blocks do not fill the card).
+const fn pairs_step(rows: PairsRows, n: u32, k: u32, m: u32) -> Option<bool> {
+    let half = (n <= 2560 && m <= rows.half_to) || (n <= 1024 && m <= rows.half_narrow_to);
+    if m > rows.large_to && n >= 2048 && k >= 2048 {
         None
-    } else if m <= PAIRS_MOST_TOKENS && n <= 8192 {
-        Some(n <= 2560)
-    } else if m <= PAIRS_HALF_MOST_TOKENS && n <= 1024 {
+    } else if m <= rows.to && n <= rows.most_rows {
+        Some(half)
+    } else if half {
         Some(true)
     } else {
         None
@@ -144,7 +203,13 @@ const fn pairs_step(n: u32, k: u32, m: u32) -> Option<bool> {
 /// or tiny tile), so a prompt pass of 385 rows pays no second wave on the LMs' o and down (16 blocks a row of 128 tokens,
 /// 48 SMs on the GB10). `None` where the product runs another tile or the tail adds no wave. Every tile answers a row's
 /// bits whatever its launch holds.
-fn wide_before_a_tail(n: u32, k: u32, m: u32, multiprocessors: u32) -> Option<u32> {
+fn wide_before_a_tail(
+    pairs: PairsRows,
+    n: u32,
+    k: u32,
+    m: u32,
+    multiprocessors: u32,
+) -> Option<u32> {
     let tail = m % q8_gemm_f16::STEP_WIDE_TOKENS;
     let main = m - tail;
     if tail == 0
@@ -152,7 +217,7 @@ fn wide_before_a_tail(n: u32, k: u32, m: u32, multiprocessors: u32) -> Option<u3
         || main == 0
         || multiprocessors == 0
         || small_step(n, m)
-        || pairs_step(n, k, m).is_some()
+        || pairs_step(pairs, n, k, m).is_some()
         || !q8_gemm_f16::step_wide(n, m, multiprocessors)
     {
         return None;
@@ -167,15 +232,6 @@ fn wide_before_a_tail(n: u32, k: u32, m: u32, multiprocessors: u32) -> Option<u3
         None
     }
 }
-
-/// The most tokens a step product of at most 1,024 rows runs the half pairs tile at ([`pairs_step`]): 16 seats' DiT
-/// (352 tokens), where its o and down planes ran the narrow tile (51.3 and 97.9 us a layer against 48.6 and 94.6), short
-/// of the 512 where the wide tile wins them (55.4 and 106.3 against 94.6 and 150.3).
-const PAIRS_HALF_MOST_TOKENS: u32 = 384;
-
-/// The most tokens a step product runs a pairs tile at ([`pairs_step`]): between the 176 they win at and the 352 they
-/// lose at.
-const PAIRS_MOST_TOKENS: u32 = 256;
 
 /// The boundary a plane starts on, in the image's span and the card's.
 const PLANE_BOUNDARY: usize = tenta_execution_artifact::VOX_PLANE_ALIGNMENT as usize;
@@ -483,6 +539,8 @@ struct Kernels {
     multiprocessors: u32,
     /// The target's row of [`tiny_rows`].
     tiny: TinyRows,
+    /// The target's row of [`pairs_rows`].
+    pairs: PairsRows,
     rope_store: Function,
     cache_attend: Function,
     /// A prompt pass's attention on the matrix unit ([`paged_flash::paged_flash_prompt_tiles_f16`]).
@@ -547,6 +605,7 @@ impl Kernels {
             ],
             multiprocessors: card.info().multiprocessors,
             tiny: tiny_rows(target),
+            pairs: pairs_rows(target),
             rope_store: load_kernel(card, e(vk::vox_rope_store(target))?, &mut keep)?,
             cache_attend: load_kernel(card, e(vk::vox_cache_attend(target))?, &mut keep)?,
             prompt_attend: load_kernel(
@@ -1788,7 +1847,9 @@ impl VoxModel {
                 if residual.is_some() || out_stride != product.n() {
                     return Err(invalid("a step product writes dense rows of its own"));
                 }
-                if let Some(main) = wide_before_a_tail(n, k, m32, self.kernels.multiprocessors) {
+                if let Some(main) =
+                    wide_before_a_tail(self.kernels.pairs, n, k, m32, self.kernels.multiprocessors)
+                {
                     // the whole 128s wide, then the tail's rows (`f16` in, `f32` out) on their own tile
                     let main = main as usize;
                     self.product_leaving_bias(
@@ -1813,7 +1874,7 @@ impl VoxModel {
                     && let Some(config) = q8_gemm_f16::f16_small_launch_config(k, n, m32)
                 {
                     (&self.kernels.step_small, Some(config))
-                } else if let Some(half) = pairs_step(n, k, m32) {
+                } else if let Some(half) = pairs_step(self.kernels.pairs, n, k, m32) {
                     if half {
                         (
                             &self.kernels.step_pairs_half,
