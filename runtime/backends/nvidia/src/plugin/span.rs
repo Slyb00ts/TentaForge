@@ -3988,6 +3988,10 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn maps_its_own_pool(&self) -> bool {
+        matches!(self, Self::VoxCpm2(_))
+    }
+
     fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),

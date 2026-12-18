@@ -1081,6 +1081,12 @@ pub(crate) trait StepEngine {
             .unwrap_or(u64::MAX)
             .saturating_mul(block_bytes)
     }
+    /// **Whether the engine maps its own pool on demand outside the shared pool manager's budget** (VoxCPM2: its seats'
+    /// blocks mapped at their promise under the speech rule, ADR-0071 §4): the placement report then names what it has
+    /// mapped and the records it holds, never the table's whole reach.
+    fn maps_its_own_pool(&self) -> bool {
+        false
+    }
     /// The free memory the card's reports state now (`Card::reported_free`: on a card that shares the host's memory
     /// the first figure less what the backend holds, never the live host figure), `None` for an engine that does not
     /// read a card of its own.
@@ -4808,6 +4814,13 @@ impl<E: StepEngine> ServedModel<E> {
                 .pool_mapped_bytes(self.seats.block_bytes())
                 .saturating_add(self.engine.one_budget_state_mapped())
                 .saturating_add(self.seats.shared().stored_hold().backed);
+        } else if self.engine.maps_its_own_pool() {
+            // **a pool its engine maps on demand is what it has mapped** (the review of the GB10 VoxCPM2 series, finding
+            // 4): the table's reach is no holding, and the host's `vram_parts` line takes this figure off the card's
+            report.cache_bytes = self
+                .engine
+                .pool_mapped_bytes(self.seats.block_bytes())
+                .saturating_add(self.engine.one_budget_state_mapped());
         }
         Ok((capacity, report))
     }
