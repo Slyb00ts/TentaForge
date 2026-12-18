@@ -28,9 +28,14 @@
 //! **Where there is one body there is no thread.** [`overlapping`] of a single body runs it on the
 //! calling thread with no baton taken, and a crossing on a thread that holds no baton puts nothing
 //! down: every caller outside a replica group runs exactly as before.
+//!
+//! **A call that must run on the calling thread is lent to it** ([`on_the_lender`]): the thread that
+//! called [`overlapping`] waits for its bodies by serving their lent calls, each under the baton,
+//! while the asking body waits with its own baton put down. A model word the source parent admits
+//! only on the thread that published its rows (ADR-0035) runs there, the gate unchanged.
 
 use crate::plugin::error::{PluginRefusal, PluginResult};
-use crate::plugin::ffi::ThreadBound;
+use crate::plugin::ffi::{LentCall, ThreadBound, lend};
 use crate::plugin::groups::GroupFunction;
 use crate::plugin::repr::{
     BatchedStepRepr, ExecutableHandle, GreedyPickRepr, MutSliceRepr, PrefillChunkInput,
@@ -44,6 +49,7 @@ use crate::plugin::repr::{
 use crate::plugin::status::Status;
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The one baton of this process.
@@ -52,6 +58,24 @@ static BATON: Mutex<()> = Mutex::new(());
 thread_local! {
     /// The baton, while this thread holds it.
     static HELD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+    /// The thread that called [`overlapping`], while this thread runs one of its bodies.
+    static LENDER: RefCell<Option<mpsc::Sender<ToTheLender>>> = const { RefCell::new(None) };
+}
+
+/// What a body sends the thread that called [`overlapping`]: a call to run, or its own end.
+enum ToTheLender {
+    Call(LentCall),
+    Ended,
+}
+
+/// A body's end told to the lender however the body ends, a panic included.
+struct Ending(mpsc::Sender<ToTheLender>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        LENDER.with(|lender| lender.borrow_mut().take());
+        let _told = self.0.send(ToTheLender::Ended);
+    }
 }
 
 /// The stack each overlapping body runs on: the serving composition's turn is deep, and a spawned
@@ -86,20 +110,29 @@ pub fn overlapping<'scope, T>(bodies: Vec<Box<dyn FnOnce() -> T + 'scope>>) -> V
     // **The baton is held while the bodies are handed out**, so a body whose thread cannot be
     // started is dropped holding it, and no body's host code starts before every thread is spawned.
     let handing = holding_guard();
+    let (lending, lent) = mpsc::channel();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(bodies.len());
         for body in bodies {
             let body = ThreadBound::new(body);
+            let lending = lending.clone();
             let spawned = std::thread::Builder::new()
                 .name("tenta-overlap".to_owned())
                 .stack_size(BODY_STACK_BYTES)
                 .spawn_scoped(scope, move || {
                     let body = body.into_inner();
+                    LENDER.with(|lender| *lender.borrow_mut() = Some(lending.clone()));
+                    let _ending = Ending(lending);
                     ThreadBound::new(holding(body))
                 });
             handles.push(spawned);
         }
+        drop(lending);
         drop(handing);
+        serve_lent_calls(
+            &lent,
+            handles.iter().filter(|handle| handle.is_ok()).count(),
+        );
         let mut answers = Vec::with_capacity(handles.len());
         let mut panicked = None;
         let mut refused = None;
@@ -126,6 +159,46 @@ pub fn overlapping<'scope, T>(bodies: Vec<Box<dyn FnOnce() -> T + 'scope>>) -> V
         }
         answers
     })
+}
+
+/// **The calling thread's wait for its bodies**: it runs each lent call under the baton until every
+/// started body has told its end.
+fn serve_lent_calls(lent: &mpsc::Receiver<ToTheLender>, mut running: usize) {
+    while running > 0 {
+        match lent.recv() {
+            Ok(ToTheLender::Call(call)) => holding(|| call.run()),
+            Ok(ToTheLender::Ended) => running -= 1,
+            Err(_) => break,
+        }
+    }
+}
+
+/// **Runs `call` on the thread that called [`overlapping`]**, from a body of it: the call is lent to
+/// that thread, which runs it holding the baton, while this body waits with its baton put down; a
+/// panic in `call` is resumed here. Outside a body (a lone body, or no overlap) it is a plain call.
+/// For a host call that only the calling thread may make: a model word the source parent admits only
+/// on the thread that published its rows (the replicas of a speech model encoding a reference).
+pub fn on_the_lender<T>(call: impl FnOnce() -> T) -> T {
+    let Some(lender) = LENDER.with(|lender| lender.borrow().clone()) else {
+        return call();
+    };
+    let answer = lend(
+        call,
+        |lent| {
+            let _handed = lender.send(ToTheLender::Call(lent));
+        },
+        |finished| {
+            released(|| {
+                let _ran = finished.recv();
+            });
+        },
+    );
+    match answer {
+        Ok(Ok(value)) => value,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        // the lender is gone (it serves until every body ended, so never while one asks)
+        Err(call) => call(),
+    }
 }
 
 /// The baton taken on this thread for a moment, not recorded as held: [`overlapping`]'s hand-out.
@@ -1494,5 +1567,119 @@ mod tests {
             Box::new(|| 3),
         ]);
         assert_eq!(again, vec![2, 3]);
+    }
+
+    /// **A body's lent call runs on the thread that called `overlapping`, holding the baton**, and
+    /// every call of every body is answered there.
+    ///
+    /// **Mutation.** Make `on_the_lender` a plain call: the calls run on the bodies' threads and the
+    /// thread assertion fails.
+    #[test]
+    fn a_bodys_lent_call_runs_on_the_lender() {
+        let here = std::thread::current().id();
+        let body = || {
+            (0..25)
+                .map(|turn| {
+                    on_the_lender(|| {
+                        assert!(holds_baton(), "a lent call runs holding the baton");
+                        assert_eq!(
+                            std::thread::current().id(),
+                            here,
+                            "a lent call runs on the lender"
+                        );
+                        turn
+                    })
+                })
+                .sum::<usize>()
+        };
+        let answers = overlapping(vec![
+            Box::new(body) as Box<dyn FnOnce() -> usize>,
+            Box::new(body),
+            Box::new(body),
+        ]);
+        assert_eq!(answers, vec![300, 300, 300]);
+        assert!(!holds_baton());
+    }
+
+    /// **Outside a body a lent call is a plain call**: on a thread that started no overlap, and in a
+    /// lone body (which runs on the calling thread).
+    #[test]
+    fn a_lent_call_outside_a_body_is_plain() {
+        let here = std::thread::current().id();
+        assert_eq!(on_the_lender(|| std::thread::current().id()), here);
+        assert!(!holds_baton());
+        let lone = overlapping(vec![Box::new(|| {
+            on_the_lender(|| (std::thread::current().id(), holds_baton()))
+        })
+            as Box<dyn FnOnce() -> (std::thread::ThreadId, bool)>]);
+        assert_eq!(lone, vec![(here, false)]);
+    }
+
+    /// **A panic in a lent call is resumed in the body that asked**, and the lender serves on: the
+    /// same body's next call and the other body's calls are answered.
+    #[test]
+    fn a_lent_calls_panic_reaches_the_asking_body() {
+        let answers = overlapping(vec![
+            Box::new(|| {
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    on_the_lender(|| -> usize { panic!("a lent call failed") })
+                }));
+                let message = failed.err().and_then(|payload| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                });
+                assert_eq!(message.as_deref(), Some("a lent call failed"));
+                assert!(holds_baton(), "the asking body holds its baton again");
+                on_the_lender(|| 5_usize)
+            }) as Box<dyn FnOnce() -> usize>,
+            Box::new(|| on_the_lender(|| 6)),
+        ]);
+        assert_eq!(answers, vec![5, 6]);
+    }
+
+    /// **The lender serves a call while the other bodies keep their batons' turns**: a lent call's
+    /// host section never meets another body's, and a body that waits for a lent call's effect,
+    /// putting its baton down between looks, sees it (the asking body's baton is down while its call
+    /// is out, so nothing deadlocks).
+    ///
+    /// **Mutation.** Let the asking body keep its baton while it waits: the lender never takes the
+    /// baton, the call never runs and the test hangs.
+    #[test]
+    fn the_lender_serves_while_other_bodies_keep_their_turns() {
+        let in_host = AtomicBool::new(false);
+        let clashes = AtomicUsize::new(0);
+        let lent_ran = AtomicBool::new(false);
+        let host = || {
+            if in_host.swap(true, Ordering::SeqCst) {
+                clashes.fetch_add(1, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            in_host.store(false, Ordering::SeqCst);
+        };
+        let answers = overlapping(vec![
+            Box::new(|| {
+                for _ in 0..10 {
+                    on_the_lender(host);
+                }
+                on_the_lender(|| lent_ran.store(true, Ordering::SeqCst));
+                1_usize
+            }) as Box<dyn FnOnce() -> usize>,
+            Box::new(|| {
+                let mut looks = 0_usize;
+                while !lent_ran.load(Ordering::SeqCst) {
+                    host();
+                    without_baton(|| std::thread::sleep(Duration::from_millis(1)));
+                    looks += 1;
+                }
+                usize::from(looks > 0) + 1
+            }),
+        ]);
+        assert_eq!(answers, vec![1, 2]);
+        assert_eq!(
+            clashes.load(Ordering::SeqCst),
+            0,
+            "a lent call met another body's host section"
+        );
     }
 }

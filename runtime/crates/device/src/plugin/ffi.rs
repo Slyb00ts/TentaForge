@@ -2408,6 +2408,88 @@ impl<T> ThreadBound<T> {
 // the body reaches is accessed only while that thread holds the process's one overlap baton.
 unsafe impl<T> Send for ThreadBound<T> {}
 
+/// **A host call lent to the thread that started an overlap** (`overlap::on_the_lender`): a body of
+/// [`crate::plugin::overlap::overlapping`] whose call must run on the calling thread (a model word the
+/// source parent admits only there) hands it over and waits, its baton put down.
+///
+/// It points into the stack of [`lend`], which does not return while the call can still run: it
+/// waits until the call's `done` sender is gone, whether the call ran or was dropped unrun. The call
+/// and its answer need not be `Send`: the thread that runs it holds the overlap baton, as
+/// [`ThreadBound`]'s bodies do, and the asking body waits with its own baton put down.
+pub(crate) struct LentCall {
+    slot: *mut (),
+    run: unsafe fn(*mut ()),
+    done: std::sync::mpsc::SyncSender<()>,
+}
+
+// SAFETY: a `LentCall` is built by `lend` alone and moved once, to the thread that runs it. What it
+// points at is reached on that thread only while `lend`'s thread waits for its `done` sender to go,
+// and everything the call touches is touched under the overlap baton (see the type's documentation).
+unsafe impl Send for LentCall {}
+
+impl LentCall {
+    /// Runs the lent call, a panic kept as its answer, and tells the lender's asker it ran.
+    pub(crate) fn run(self) {
+        // SAFETY: `slot` is the `LentSlot<F, T>` that `lend` built for `run` on its own stack, and
+        // `lend` neither returns nor touches the slot until this call's `done` sender is dropped,
+        // which is after this line.
+        unsafe { (self.run)(self.slot) };
+        let _told = self.done.send(());
+    }
+}
+
+/// The call a [`LentCall`] runs and the answer it leaves, on [`lend`]'s stack.
+struct LentSlot<F, T> {
+    call: Option<F>,
+    answer: Option<std::thread::Result<T>>,
+}
+
+/// Runs the call in `slot` once, keeping a panic as its answer.
+///
+/// # Safety
+///
+/// `slot` points at a live `LentSlot<F, T>` that nothing else touches during the call.
+unsafe fn run_lent_slot<F: FnOnce() -> T, T>(slot: *mut ()) {
+    // SAFETY: the caller's contract: `slot` is `lend`'s live `LentSlot<F, T>`, touched by no one else.
+    let slot = unsafe { &mut *slot.cast::<LentSlot<F, T>>() };
+    if let Some(call) = slot.call.take() {
+        slot.answer = Some(catch_unwind(AssertUnwindSafe(call)));
+    }
+}
+
+/// **Lends `call` to another thread and waits for it**: `hand` gives the [`LentCall`] away (to be run
+/// once, or dropped unrun), and `put_down` waits on its `done` receiver however the caller waits
+/// (the overlap's baton put down). Whatever `put_down` does, this answers only once the lent call is
+/// gone: its answer (a panic kept as one), or the call itself where it was dropped unrun.
+pub(crate) fn lend<F: FnOnce() -> T, T>(
+    call: F,
+    hand: impl FnOnce(LentCall),
+    put_down: impl FnOnce(&std::sync::mpsc::Receiver<()>),
+) -> Result<std::thread::Result<T>, F> {
+    let mut slot = LentSlot {
+        call: Some(call),
+        answer: None,
+    };
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    hand(LentCall {
+        slot: std::ptr::addr_of_mut!(slot).cast(),
+        run: run_lent_slot::<F, T>,
+        done,
+    });
+    put_down(&finished);
+    // the call is gone only once its `done` sender is
+    while finished.recv().is_ok() {}
+    match (slot.answer, slot.call) {
+        (Some(answer), _) => Ok(answer),
+        (None, Some(call)) => Err(call),
+        (None, None) => {
+            let lost: Box<dyn std::any::Any + Send> =
+                Box::new("a lent call was taken and left no answer".to_owned());
+            Ok(Err(lost))
+        }
+    }
+}
+
 /// **Gives `SIGINT` and `SIGTERM` their default action again, for a process that inherited them
 /// ignored or blocked** (`tenta serve` shutdown hang, 2026-11-12).
 ///

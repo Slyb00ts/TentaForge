@@ -252,14 +252,17 @@ pub(crate) fn execute_voxcpm2(
         let kept_session = kept
             .downcast_ref::<plugin_session::KeptSession>()
             .ok_or_else(|| io::Error::other("the executor's session is not a model's"))?;
-        // a reference recording is encoded by the model's own word, beside the executor's seat words
+        // a reference recording is encoded by the model's own word, beside the executor's seat words, on the thread that
+        // published the rows: the source parent admits a model word only there, and a replica's round runs on a thread
+        // of its own (`SpeechReplicas`), so the word is lent to the serving thread
         let encoder: ReferenceEncoder<'_> = Box::new(|samples: &[f32], latents: &mut [f32]| {
-            kept_session
-                .encode_reference(samples, latents)
-                .map_err(|error| ServingRefusal::ExecutorRefused {
-                    subject: "a reference recording",
-                    reason: error.to_string(),
-                })
+            tenta_serving::plugin::overlap::on_the_lender(|| {
+                kept_session.encode_reference(samples, latents)
+            })
+            .map_err(|error| ServingRefusal::ExecutorRefused {
+                subject: "a reference recording",
+                reason: error.to_string(),
+            })
         });
         let speaker = ExecutorPatches::new(executor, info, seats as usize).with_encoder(encoder);
         let ids = text_ids(&tokenizer).map_err(refusal)?;
