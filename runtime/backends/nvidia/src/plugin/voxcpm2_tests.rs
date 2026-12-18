@@ -317,6 +317,60 @@ fn voxcpm2_served_through_the_speech_words() {
             "patch {patch} of a request on a seat lent again is the same request's on a cold seat"
         );
     }
+    // **a row with no number** (ABI 89): the other seat's patch 3 from a noise holding a NaN answers `NO_NUMBER`, writes
+    // nothing to its destination and ends its seat; the station seat's row beside it answers its samples, all numbers
+    let next = other_cold.len() as u32;
+    let mut poisoned = vec![0.0_f32; floats];
+    flow::patch_noise(case.seed + 17, next, &mut poisoned);
+    poisoned[floats / 2] = f32::NAN;
+    let mut clean = vec![0.0_f32; floats];
+    flow::patch_noise(case.seed + 17, next, &mut clean);
+    let mut out = vec![vec![7.0_f32; samples]; 2];
+    let mut destinations: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+    let answers = served
+        .step_speech_rows(
+            &[
+                SpeechStepInput {
+                    slot: other,
+                    patch: 3,
+                    noise: &poisoned,
+                },
+                SpeechStepInput {
+                    slot: station,
+                    patch: next,
+                    noise: &clean,
+                },
+            ],
+            &mut destinations,
+        )
+        .expect("a round with a row of no number");
+    for (answer, destination) in answers.iter().zip(&out) {
+        answer
+            .admit(&info, destination.len())
+            .expect("an answer the host admits");
+    }
+    assert_eq!(answers[0], SpeechStepAnswerRepr::NO_NUMBER, "{answers:?}");
+    assert!(
+        out[0]
+            .iter()
+            .all(|value| value.to_bits() == 7.0_f32.to_bits()),
+        "a row with no number writes nothing"
+    );
+    assert_eq!(answers[1].status, Status::OK.0);
+    assert!(out[1].iter().all(|value| value.is_finite()));
+    // its seat speaks no more: a row naming its next patch is its own `INVALID`
+    let mut again = vec![0.0_f32; samples];
+    let answers = served
+        .step_speech_rows(
+            &[SpeechStepInput {
+                slot: other,
+                patch: 4,
+                noise: &clean,
+            }],
+            &mut [again.as_mut_slice()],
+        )
+        .expect("a row of an ended seat");
+    assert_eq!(answers[0].status, Status::INVALID.0);
     // the host releases a seat's positions and blocks before its retire
     for seat in [station, other] {
         served.release_seat(seat).expect("released");

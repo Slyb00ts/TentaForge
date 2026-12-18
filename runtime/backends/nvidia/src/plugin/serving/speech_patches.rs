@@ -15,9 +15,9 @@
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::serving::{ServedModel, StepEngine, engine_failed, index};
 use tenta_device::plugin::repr::{
-    SpeechPatchesInfoRepr, SpeechPrefill, SpeechPrefillAnswerRepr, SpeechPrefillRow,
-    SpeechPrefillRowInput, SpeechStepAnswerRepr, SpeechStepInput, admit_speech_prefill,
-    admit_speech_prefill_rows, admit_speech_rows,
+    SPEECH_STOP_NO_NUMBER, SpeechPatchesInfoRepr, SpeechPrefill, SpeechPrefillAnswerRepr,
+    SpeechPrefillRow, SpeechPrefillRowInput, SpeechStepAnswerRepr, SpeechStepInput,
+    admit_speech_prefill, admit_speech_prefill_rows, admit_speech_rows,
 };
 use tenta_device::plugin::status::Status;
 use tenta_pool_runtime::speech_seats::speech_promise;
@@ -289,7 +289,16 @@ impl<E: StepEngine> ServedModel<E> {
         })?;
         for ((at, seat), patch) in chosen.into_iter().zip(patches) {
             match patch {
+                Ok((_, SPEECH_STOP_NO_NUMBER)) => {
+                    // its deciding stop logits or a sample were not finite: nothing written, its seat ended
+                    eprintln!(
+                        "tenta-backend-nvidia speech row of seat {seat} held no number (patch {})",
+                        rows[at].patch
+                    );
+                    answers[at] = SpeechStepAnswerRepr::NO_NUMBER;
+                }
                 Ok((samples, stop)) => {
+                    let stop = stop != 0;
                     let written = destinations
                         .get_mut(at)
                         .and_then(|destination| destination.get_mut(..samples.len()))

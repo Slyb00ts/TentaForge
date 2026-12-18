@@ -65,6 +65,9 @@ pub(crate) struct VoxPrompt<'a> {
 pub(crate) struct VoxPatch {
     pub samples: Vec<f32>,
     pub stop: bool,
+    /// The patch held no number (`flow::holds_no_number`: its deciding stop logits or a sample not finite): no
+    /// samples, its seat ended (ABI 89's `SPEECH_STOP_NO_NUMBER`).
+    pub no_number: bool,
 }
 
 /// Each recorded graph's nodes ([`VoxEngine::recorded_nodes`]): the patch graphs by (schedule slot, seats), the walk
@@ -940,14 +943,30 @@ impl VoxEngine {
             let logits = read_floats(&self.scratch.logits, 0, count * stride)?;
             let audio = read_floats(&self.vae.samples, 0, count * samples)?;
             for (index, (at, request)) in members.iter().enumerate() {
-                let chosen = logits[index * stride + 1] > logits[index * stride];
+                let seat = rows[*at].slot;
+                let decided = [logits[index * stride], logits[index * stride + 1]];
+                let patch = &audio[index * samples..(index + 1) * samples];
+                // a patch with no number answers none of its samples and its seat speaks no more
+                if flow::holds_no_number(decided, patch) {
+                    if let Some(kept) = self.requests[seat].as_mut() {
+                        kept.next += 1;
+                        kept.stopped = true;
+                        kept.walk_pending = false;
+                    }
+                    answers[*at] = Some(Ok(VoxPatch {
+                        samples: Vec::new(),
+                        stop: true,
+                        no_number: true,
+                    }));
+                    continue;
+                }
+                let chosen = decided[1] > decided[0];
                 let stop = flow::stops(
                     request.next,
                     chosen,
                     request.min_patches,
                     request.max_patches,
                 );
-                let seat = rows[*at].slot;
                 // a seat that goes on holds its patch's position from here, its walk the first work of its next call
                 if let Some(kept) = self.requests[seat].as_mut() {
                     kept.next += 1;
@@ -958,8 +977,9 @@ impl VoxEngine {
                     }
                 }
                 answers[*at] = Some(Ok(VoxPatch {
-                    samples: audio[index * samples..(index + 1) * samples].to_vec(),
+                    samples: patch.to_vec(),
                     stop,
+                    no_number: false,
                 }));
             }
         }

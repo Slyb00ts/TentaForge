@@ -2324,7 +2324,7 @@ fn a_prompt_timed() {
 }
 
 /// A prompt pass past a multiple of 128 rows by a short tail runs the whole 128s wide and the tail alone, only where the
-/// tail would add a wave (the GB10's 48 multiprocessors).
+/// 128s fit one wave and the tail would add a second (the GB10's 48 multiprocessors).
 #[test]
 fn a_short_tail_runs_beside_the_wide_tile_where_it_saves_a_wave() {
     use super::{pairs_rows, wide_before_a_tail};
@@ -2332,8 +2332,14 @@ fn a_short_tail_runs_beside_the_wide_tile_where_it_saves_a_wave() {
     // the LMs' o (2,048 x 2,048) and down (2,048 x 6,144): 64 blocks against 48
     assert_eq!(wide_before_a_tail(gb10, 2048, 2048, 385, 48), Some(384));
     assert_eq!(wide_before_a_tail(gb10, 2048, 6144, 400, 48), Some(384));
-    // gate|up (12,288 rows): 8 waves against 6
-    assert_eq!(wide_before_a_tail(gb10, 12_288, 2048, 385, 48), Some(384));
+    // gate|up (12,288 rows): its 128s take six waves already, so the tail's read of the plane would cost more
+    assert_eq!(wide_before_a_tail(gb10, 12_288, 2048, 385, 48), None);
+    assert_eq!(wide_before_a_tail(gb10, 12_288, 2048, 129, 48), None);
+    // the DiT's qkv (2,560 rows) at 12 seats: one wave of 40 blocks, 60 with the tail
+    assert_eq!(wide_before_a_tail(gb10, 2560, 1024, 264, 48), Some(256));
+    // the DiT's gate|up (8,192 rows) at 8 and 12 seats: two and three waves already
+    assert_eq!(wide_before_a_tail(gb10, 8192, 1024, 176, 48), None);
+    assert_eq!(wide_before_a_tail(gb10, 8192, 1024, 264, 48), None);
     // qkv (2,560 rows): two waves either way
     assert_eq!(wide_before_a_tail(gb10, 2560, 2048, 385, 48), None);
     // a tail past 64 tokens, a whole 128, the pairs tile's reach
@@ -2360,22 +2366,26 @@ fn a_short_tail_runs_beside_the_wide_tile_where_it_saves_a_wave() {
     }
     assert_eq!(wide_before_a_tail(sm86, 2048, 2048, 641, 82), Some(640));
     assert_eq!(wide_before_a_tail(sm86, 2048, 6144, 641, 82), Some(640));
-    assert_eq!(wide_before_a_tail(sm86, 12_288, 2048, 513, 82), Some(512));
+    assert_eq!(wide_before_a_tail(sm86, 12_288, 2048, 513, 82), None);
     assert_eq!(wide_before_a_tail(sm86, 8192, 1024, 641, 82), None);
 }
 
-/// **The pairs tiles' rows by target pick what each target measured** ([`super::pairs_step`]): the GB10's LM planes leave
-/// the pairs tiles past 128 tokens and every plane past 256; the 3090's LM planes keep them to 512 and every other plane to
-/// 704, the half tile to 256 tokens on 2,560 rows and to 512 on 1,024.
+/// **The pairs tiles' rows by target pick what each target measured** ([`super::pairs_step`]): the GB10's planes leave the
+/// pairs tiles past 128 tokens, its half tile on 1,024 rows alone; the 3090's LM planes keep them to 512 and every other
+/// plane to 704, the half tile to 256 tokens on 2,560 rows and to 512 on 1,024.
 #[test]
 fn the_pairs_rows_pick_each_targets_tiles() {
     use super::{PairsTile, pairs_rows, pairs_step};
     let gb10 = pairs_rows(Target::Sm121a);
     assert_eq!(pairs_rows(Target::Sm89), gb10);
-    assert_eq!(pairs_step(gb10, 2048, 2048, 128), Some(PairsTile::Half));
+    assert_eq!(pairs_step(gb10, 2048, 2048, 128), Some(PairsTile::Pairs));
     assert_eq!(pairs_step(gb10, 2048, 2048, 129), None);
     assert_eq!(pairs_step(gb10, 12_288, 2048, 128), None);
-    assert_eq!(pairs_step(gb10, 8192, 1024, 176), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(gb10, 2560, 1024, 88), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(gb10, 2560, 1024, 176), None);
+    assert_eq!(pairs_step(gb10, 8192, 1024, 128), Some(PairsTile::Pairs));
+    assert_eq!(pairs_step(gb10, 8192, 1024, 176), None);
+    assert_eq!(pairs_step(gb10, 1024, 2048, 176), Some(PairsTile::Half));
     assert_eq!(pairs_step(gb10, 8192, 1024, 352), None);
     assert_eq!(pairs_step(gb10, 1024, 4096, 384), Some(PairsTile::Half));
     assert_eq!(pairs_step(gb10, 1024, 4096, 385), None);

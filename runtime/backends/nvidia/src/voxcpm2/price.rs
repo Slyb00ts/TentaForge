@@ -24,13 +24,12 @@ pub(crate) const PROMPT_CHUNK: usize = 704;
 /// dropped before a new one is instantiated): the default schedule's graphs the build records, a patch graph at the
 /// default 10 flow steps for every round of 1 to 32 seats and a walk graph for each, as the GB10 counts them
 /// (`the_graphs_hold_their_budget_across_a_replacement` holds the build's count to this figure): a patch graph is 1,163
-/// nodes where the round's DiT rows take no short tail beside the wide tile, 1,271 at 18 to 20 and 30 to 32 seats and
-/// 1,379 at 12 to 14 and 24 to 26 seats (the tail's own launches, `wide_before_a_tail`), and a walk graph 452 at any
-/// seat count: 20 x 1,163 + 6 x 1,271 + 6 x 1,379 + 32 x 452 = 53,624 (the decoder's twelve narrow units fused,
-/// `vox_unit`: three launches a unit where five were). The largest graph any schedule records (a patch graph of 32
+/// nodes where the round's DiT rows take no short tail beside the wide tile and 1,271 at 12 to 14 seats (the qkv's tail,
+/// `wide_before_a_tail`), and a walk graph 452 at any seat count: 29 x 1,163 + 3 x 1,271 + 32 x 452 = 52,004 (the
+/// decoder's twelve narrow units fused, `vox_unit`: three launches a unit where five were). The largest graph any schedule records (a patch graph of 32
 /// steps, 3,715 nodes and its tail's) fits it many times over, so a schedule past the default replaces the
 /// default graphs it needs room from, one by one.
-pub(crate) const GRAPH_NODES: usize = 53_624;
+pub(crate) const GRAPH_NODES: usize = 52_004;
 /// **The card bytes a recorded graph's node is priced at**: a served start on the GB10 held 139,124,736 B for the 52,018
 /// nodes its build kept (2,674.5 B a node; the `vram_parts` line's holding past every other part), rounded up to 16 B.
 /// (A lone first graph takes more a node, 3,865 B: the graphs' first pieces of the card.)

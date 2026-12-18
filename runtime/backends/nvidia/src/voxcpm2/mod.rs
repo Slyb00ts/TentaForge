@@ -136,15 +136,23 @@ struct PairsRows {
 
 /// **The pairs tiles' rows by target** (`the_step_tiles_timed_on_the_release`, the release's layers, L2 cold).
 ///
-/// The GB10 (sm_121a), against the tiles chosen before: at 176 tokens (eight seats' DiT) its o 42.1 -> 28.9 us, down
-/// 81.7 -> 57.3, gate|up 123.5 -> 95.8, qkv 39.4 -> 38.7; at 88 its qkv 31.2 -> 24.1, gate|up 79.1 -> 67.7; an LM's o at
-/// 176 61.3 -> 52.5 (the prompt pass); at 352 the wide tile wins the DiT's qkv and gate|up again (59.5 and 149.4 against
-/// the pairs tile's 65.3 and 192.4), so the tiles stop at 256 tokens, on planes of at most 8,192 rows. The LMs' qkv, o
-/// and down stop at 128: at 256 the wide tile wins all three (66.2, 60.4 and 168.9 us against 81.8, 90.5 and 232.0, the
-/// prompt pass). The half tile runs at most 2,560 rows to 256 tokens and at most 1,024 rows to 384: 16 seats' DiT (352
-/// tokens), where its o and down planes ran the narrow tile (51.3 and 97.9 us a layer against 48.6 and 94.6), short of
-/// the 512 where the wide tile wins them (55.4 and 106.3 against 94.6 and 150.3). sm_89 is not measured and keeps the
-/// GB10's row.
+/// The GB10 (sm_121a, re-timed on 2026-12-18 once a step tile read no token past `m`): the pairs tiles to 128 tokens on
+/// planes of at most 8,192 rows, the half tile on planes of at most 1,024 rows (the DiT's o and down) alone, to 384.
+/// - Past 128 the wide tile wins every plane of more than 1,024 rows: at 176 tokens (eight seats' DiT) its qkv 31.1 us
+///   against the half tile's 38.5 and its gate|up 86.2 against the pairs tile's 94.3; at 256 the LMs' qkv, o and down
+///   61.8, 58.0 and 170.7 against 81.5, 84.6 and 231.5.
+/// - On 2,048 to 2,560 rows the pairs tile wins the half at 88 and 128 (the LMs' qkv 48.6 and 49.1 against 54.5 and
+///   54.0, their down 122.6 and 131.0 against 129.1 and 154.2, the DiT's qkv 23.8 and 24.6 against 24.2 and 26.1).
+/// - On 1,024 rows the half tile wins to 256 (the DiT's o and down at 176 29.2 and 56.7 against the pairs tile's 34.4
+///   and 64.7) and is level at 352, 16 seats (49.0 and 96.3 against the pairs tile's 48.6 and 94.5 and the narrow's 49.6
+///   and 95.8); at 512 the wide tile wins (56.6 and 106.4 against 94.3 and 150.5).
+/// - The LMs' o and down would still run faster on the pairs tile from 129 to 176 tokens (at 129, 47.7 and 124.0 against
+///   the wide tile's 59.7 and 163.0): no bound is written for them.
+///
+/// With [`wide_before_a_tail`]'s one-wave rule, against the rows before (`a_round_timed`, `a_prompt_timed`, diagnostic):
+/// eight seats' round 47.62 -> 46.44 ms (a repeat 46.36), sixteen 71.47 -> 71.46 (70.93); one seat's prompt of 129
+/// positions 26.60-28.02 -> 21.13-21.97 ms, 257 31.07-33.32 -> 26.15-28.29, 385 41.35-43.65 -> 37.56-37.95, 641
+/// 64.86-65.77 -> 60.17-62.65. sm_89 is not measured and keeps the GB10's row.
 ///
 /// The 3090 (sm_86, 2026-12-18, 82 SMs): the pairs tiles to 704 tokens (a prompt pass's and a round's most rows) on every
 /// plane of the DiT, and to 512 on the LMs' planes, their gate|up of 12,288 rows included. Below 512 its wide tile and
@@ -187,9 +195,9 @@ const fn pairs_rows(target: Target) -> PairsRows {
             short_to: 0,
             short_narrow_to: 0,
             large_to: 128,
-            to: 256,
+            to: 128,
             most_rows: 8192,
-            half_to: 256,
+            half_to: 0,
             half_narrow_to: 384,
         },
     }
@@ -227,11 +235,14 @@ const fn pairs_step(rows: PairsRows, n: u32, k: u32, m: u32) -> Option<PairsTile
 }
 
 /// **The tokens a step product runs wide before a short tail** ([`q8_gemm_f16::q8_step_gemm_f16_wide`], one block an
-/// SM): where `m` passes a multiple of 128 by at most 64 tokens and that tail's block row would add a wave of wide
-/// blocks on a card of `multiprocessors`, the whole 128s run wide and the tail its own tile (at most 64 tokens: the small
-/// or tiny tile), so a prompt pass of 385 rows pays no second wave on the LMs' o and down (16 blocks a row of 128 tokens,
-/// 48 SMs on the GB10). `None` where the product runs another tile or the tail adds no wave. Every tile answers a row's
-/// bits whatever its launch holds.
+/// SM): where `m` passes a multiple of 128 by at most 64 tokens, the whole 128s fit one wave of wide blocks on a card of
+/// `multiprocessors` and that tail's block row would make it two, the whole 128s run wide and the tail its own tile (at
+/// most 64 tokens: the small or tiny tile), so a prompt pass of 385 rows pays no second wave on the LMs' o and down (16
+/// blocks a row of 128 tokens, 48 SMs on the GB10). `None` where the product runs another tile, the tail adds no wave or
+/// the 128s already take more than one: there the tail's own read of the plane costs more than the wave it saves (the
+/// GB10, L2 cold: the LMs' gate|up of 12,288 rows at 129 tokens 246.4 and 158.9 us split against 239.2 whole, at 385
+/// 369.5 and 158.9 against 460.6; one seat's prompt of 129 positions 26.60-28.02 -> 21.13-21.97 ms with that split
+/// gone). Every tile answers a row's bits whatever its launch holds.
 fn wide_before_a_tail(
     pairs: PairsRows,
     n: u32,
@@ -255,7 +266,7 @@ fn wide_before_a_tail(
     let waves = |tokens: u32| {
         (row * tokens.div_ceil(q8_gemm_f16::STEP_WIDE_TOKENS)).div_ceil(multiprocessors)
     };
-    if waves(main) < waves(m) {
+    if waves(main) == 1 && waves(m) > 1 {
         Some(main)
     } else {
         None

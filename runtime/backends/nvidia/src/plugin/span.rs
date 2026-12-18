@@ -3695,7 +3695,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn step_speech(
         &mut self,
         rows: &[(usize, u32, &[f32])],
-    ) -> Result<Vec<Result<(Vec<f32>, bool), EngineError>>, EngineError> {
+    ) -> Result<Vec<Result<(Vec<f32>, u32), EngineError>>, EngineError> {
         match self {
             Self::VoxCpm2(engine) => StepEngine::step_speech(&mut **engine, rows),
             _ => Err(EngineError(

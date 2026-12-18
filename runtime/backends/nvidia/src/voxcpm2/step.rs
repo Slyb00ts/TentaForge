@@ -169,7 +169,7 @@ impl StepEngine for VoxEngine {
     fn step_speech(
         &mut self,
         rows: &[(usize, u32, &[f32])],
-    ) -> Result<Vec<Result<(Vec<f32>, bool), EngineError>>, EngineError> {
+    ) -> Result<Vec<Result<(Vec<f32>, u32), EngineError>>, EngineError> {
         let rows: Vec<VoxRow<'_>> = rows
             .iter()
             .map(|&(slot, patch, noise)| VoxRow { slot, patch, noise })
@@ -177,7 +177,16 @@ impl StepEngine for VoxEngine {
         Ok(self
             .step(&rows)?
             .into_iter()
-            .map(|patch| patch.map(|patch| (patch.samples, patch.stop)))
+            .map(|patch| {
+                patch.map(|patch| {
+                    let stop = if patch.no_number {
+                        tenta_device::plugin::repr::SPEECH_STOP_NO_NUMBER
+                    } else {
+                        u32::from(patch.stop)
+                    };
+                    (patch.samples, stop)
+                })
+            })
             .collect())
     }
 

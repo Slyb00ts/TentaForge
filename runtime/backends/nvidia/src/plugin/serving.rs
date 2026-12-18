@@ -789,13 +789,13 @@ pub(crate) trait StepEngine {
             "a speech prompt is not built for this engine".into(),
         ))
     }
-    /// **One call's rows** (`step_speech_rows`, `(seat, patch, noise)`), each answered alone: its samples and stop, or
-    /// its own refusal.
+    /// **One call's rows** (`step_speech_rows`, `(seat, patch, noise)`), each answered alone: its samples and stop word
+    /// (0 goes on, 1 stops, `SPEECH_STOP_NO_NUMBER` held no number and has no samples), or its own refusal.
     #[allow(clippy::type_complexity)]
     fn step_speech(
         &mut self,
         _rows: &[(usize, u32, &[f32])],
-    ) -> Result<Vec<Result<(Vec<f32>, bool), EngineError>>, EngineError> {
+    ) -> Result<Vec<Result<(Vec<f32>, u32), EngineError>>, EngineError> {
         Err(EngineError(
             "a speech step is not built for this engine".into(),
         ))
