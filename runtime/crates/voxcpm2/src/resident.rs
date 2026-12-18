@@ -1,6 +1,6 @@
 // =============================================================================
 // File: resident.rs
-// Description: VoxCPM2's planes laid out for a GPU backend's resident products (ADR-0071): every 256-wide Q8_0 matrix transcoded to ADR-0016's interleaved Q8 step, the rest as the release keeps it, a layer's q, k, v and gate, up planes side by side.
+// Description: VoxCPM2's planes laid out for a GPU backend's resident products (ADR-0071): every 256-wide Q8_0 matrix transcoded to ADR-0016's interleaved Q8 step and every Q4_K matrix to the interleaved Q4_K step, the rest as the release keeps it, a layer's q, k, v and gate, up planes side by side.
 // Example: let arena = ResidentArena::of_gguf(&mut GgufTensors::open(path)?)?;
 // =============================================================================
 
@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{
-    INTERLEAVE_ROWS, ResidentMetadataSource, VOX_F16, VOX_F32, VOX_PLANE_ALIGNMENT, VOX_Q8_0,
-    WEIGHTS_SPAN_KIND, vox_placement, vox_plane_offset, write_resident_tensor,
+    INTERLEAVE_ROWS, ResidentMetadataSource, VOX_F16, VOX_F32, VOX_PLANE_ALIGNMENT, VOX_Q4_0,
+    VOX_Q4_K, VOX_Q8_0, WEIGHTS_SPAN_KIND, vox_placement, vox_plane_offset, write_resident_tensor,
 };
 use tenta_model_formats::{GgufMetadata, QuantizationType, TensorDescriptor};
 use tenta_tts::TtsRefusal;
@@ -77,6 +77,8 @@ fn placement_order(mut names: Vec<String>) -> Vec<String> {
 fn encoding_of(name: &str, quantization: QuantizationType) -> Result<u32, TtsRefusal> {
     match quantization {
         QuantizationType::Q8_0 => Ok(VOX_Q8_0),
+        QuantizationType::Q4K => Ok(VOX_Q4_K),
+        QuantizationType::Q4_0 => Ok(VOX_Q4_0),
         QuantizationType::F16 => Ok(VOX_F16),
         QuantizationType::F32 => Ok(VOX_F32),
         other => Err(refused(format!(

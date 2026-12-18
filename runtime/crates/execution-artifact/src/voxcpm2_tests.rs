@@ -312,12 +312,104 @@ fn the_placement_refuses_an_encoding_or_a_length_no_row_keeps() {
     );
 }
 
+/// **The `Q4_K` release places**: a `Q4_K` matrix lands in the `Q4_K` step padded to one group of 32 rows, and the
+/// release's 64-wide `Q4_0` in-projections are kept as stored; the step is written by the shared transcode.
+///
+/// **Mutation caught.** The `3 → 7` row padded to the mixed profile's 256, a `Q4_K` matrix kept, a `Q4_0` matrix refused
+/// or stepped, or a form read off the wrong code.
 #[test]
-fn the_profile_is_four_rows_on_its_own_schedule() {
+fn the_q4_k_release_places_its_steps_and_keeps_its_q4_0() {
+    let step = vox_placement(VOX_Q4_K, &[2048, 2], 2 * 8 * 144).expect("Q4_K");
+    assert_eq!(
+        (
+            step.encoding,
+            step.rows,
+            step.row_padding,
+            step.groups,
+            step.group_shift,
+            step.block_bytes,
+            step.length
+        ),
+        (VOX_Q4K_STEP, 32, 30, 8, 5, 144, 32 * 8 * 144)
+    );
+    assert_eq!(
+        VoxPlaneForm::of(step.encoding, VOX_Q4_K),
+        VoxPlaneForm::Q4kStep
+    );
+    assert!(
+        vox_placement(VOX_Q4_K, &[2048, 2], 2 * 8 * 144 + 1).is_err(),
+        "a length"
+    );
+    let kept = vox_placement(VOX_Q4_0, &[64, 1024], 1024 * 2 * 18).expect("Q4_0");
+    assert_eq!(
+        (
+            kept.encoding,
+            kept.rows,
+            kept.columns,
+            kept.groups,
+            kept.group_shift,
+            kept.length
+        ),
+        (VOX_Q4_0, 1024, 64, 0, 0, 1024 * 2 * 18)
+    );
+    assert_eq!(
+        VoxPlaneForm::of(kept.encoding, VOX_Q4_0),
+        VoxPlaneForm::Q4_0
+    );
+    // the shared transcode writes the step: each row's blocks whole at their interleaved place, the padding rows zero
+    let source = ResidentMetadataSource {
+        name: "tslm.blk.0.attn_o.weight".to_owned(),
+        source_artifact_hash: hash("tentaforge-model-source", 1),
+        source_byte_offset: 0,
+        source_byte_length: 2 * 8 * 144,
+        source_dimensions: vec![2048, 2],
+        source_encoding: VOX_Q4_K,
+        source_content_hash: hash("tentaforge-model-source", 2),
+        destination_span: WEIGHTS_SPAN_KIND,
+        destination_offset: 0,
+        destination_length: step.length,
+        destination_rows: step.rows,
+        destination_columns: step.columns,
+        destination_groups: step.groups,
+        destination_encoding: step.encoding,
+        destination_group_shift: step.group_shift,
+        destination_row_padding: step.row_padding,
+        destination_block_bytes: step.block_bytes,
+        destination_alignment: VOX_PLANE_ALIGNMENT,
+    };
+    let bytes: Vec<u8> = (0..2 * 8 * 144)
+        .map(|index| (index % 251) as u8 + 1)
+        .collect();
+    let mut resident = vec![0xAA; step.length as usize];
+    crate::write_resident_tensor(&source, &bytes, &mut resident).expect("the Q4_K step");
+    for row in 0..2 {
+        for block in 0..8 {
+            let from = (row * 8 + block) * 144;
+            let to = (block * 32 + row) * 144;
+            assert_eq!(
+                &resident[to..to + 144],
+                &bytes[from..from + 144],
+                "row {row} block {block}"
+            );
+        }
+    }
+    for block in 0..8 {
+        for row in 2..32 {
+            let to = (block * 32 + row) * 144;
+            assert!(
+                resident[to..to + 144].iter().all(|byte| *byte == 0),
+                "padding row {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_profile_is_seven_rows_on_its_own_schedule() {
     let body = profile().decode_body().expect("body");
     assert_eq!(body.profile_kind, crate::ResidentProfileKind::VoxCpm2);
     assert_eq!(body.recipes[0].formats, crate::vox_format_recipes());
-    assert_eq!(body.recipes[0].formats.len(), 4);
+    assert_eq!(body.recipes[0].formats.len(), 7);
     assert_eq!(body.profile_kind.schedule_class(), VOX_SCHEDULE_CLASS);
     assert!(!body.profile_kind.is_mixed() && !body.profile_kind.interleaves());
 }

@@ -1404,7 +1404,8 @@ impl VoxPrice {
     pub(crate) fn of(metadata: &tenta_execution_artifact::ResidentMetadata) -> io::Result<Self> {
         let zeros = VoxCapture::of(metadata)?;
         let resident =
-            VoxResident::of_resident(metadata, &zeros).map_err(|refusal| refused(refusal.0))?;
+            VoxResident::of_resident(metadata, &zeros, tenta_voxcpm2::served::Q8_PRODUCTS)
+                .map_err(|refusal| refused(refusal.0))?;
         let (planes, extra) = VoxCard::layout(&resident, 0, 0, &zeros)?;
         let stride = record_stride(&resident);
         let sizes = ScratchSizes::of(&resident.shape, &planes, stride);

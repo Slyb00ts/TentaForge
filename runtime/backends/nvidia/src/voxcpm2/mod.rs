@@ -1764,7 +1764,13 @@ impl VoxModel {
         planes: &BTreeMap<String, PlaneAt>,
         arena: Arena,
     ) -> R<Self> {
-        let resident = VoxResident::of_planes(shape, planes, &arena.host).map_err(refused)?;
+        let resident = VoxResident::of_planes(
+            shape,
+            planes,
+            &arena.host,
+            tenta_voxcpm2::served::Q8_PRODUCTS,
+        )
+        .map_err(refused)?;
         let parts = StateParts::of(&resident);
         // every product laid again, the rotation table and the reference encoder's scratch are counted on the card's
         // ledger (the span already was, at the cut)

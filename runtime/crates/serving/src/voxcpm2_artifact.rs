@@ -363,7 +363,19 @@ mod tests {
     #[test]
     #[ignore = "reads the VoxCPM2 Q8_0 release under the engine's model cache (2.5 GB)"]
     fn the_release_loads_as_the_profiles_artifact_and_streams_its_arena() {
-        let path = std::path::Path::new(tenta_test_models::cached("voxcpm2/voxcpm2-q8_0.gguf"));
+        loads_as_the_profiles_artifact("voxcpm2/voxcpm2-q8_0.gguf");
+    }
+
+    /// **The `Q4_K` release loads the same way** (ADR-0071 amendment of 2026-12-18): its `Q4_K` matrices in the
+    /// interleaved `Q4_K` step and its `Q4_0` in-projections kept, the chunk stream the arena's byte for byte.
+    #[test]
+    #[ignore = "reads the VoxCPM2 Q4_K release under the engine's model cache (1.7 GB)"]
+    fn the_q4k_release_loads_as_the_profiles_artifact_and_streams_its_arena() {
+        loads_as_the_profiles_artifact("voxcpm2/voxcpm2-q4_k.gguf");
+    }
+
+    fn loads_as_the_profiles_artifact(release: &str) {
+        let path = std::path::Path::new(tenta_test_models::cached(release));
         if !path.exists() {
             eprintln!("skipped: {} is absent", path.display());
             return;

@@ -358,42 +358,22 @@ fn resident_payload<'a>(
     )
 }
 
-/// A `Q8_0` matrix (34-byte blocks of 32 values) in the 32-row interleaved layout.
+/// An interleaved matrix (rows in groups of 32: Qwen3-ASR's `Q8_0` decoder, VoxCPM2's `Q8_0` and `Q4_K` steps) laid out
+/// by the shared resident writer (`tenta_execution_artifact::write_resident_tensor`), whatever its source encoding.
 fn interleaved_payload(
     source: &tenta_execution_artifact::ResidentMetadataSource,
     payload: &[u8],
 ) -> ServingResult<Vec<u8>> {
     let fail = |reason: &str| refusal_of("resident payload", format!("{}: {reason}", source.name));
-    if source.source_encoding != tenta_execution_artifact::VISION_Q8_ENCODING {
-        return Err(fail("only a Q8_0 matrix is interleaved here"));
-    }
-    let columns = source.destination_columns as usize;
-    let rows = (source.destination_rows as usize)
-        .checked_sub(source.destination_row_padding as usize)
-        .ok_or_else(|| fail("row padding underflow"))?;
-    let group_rows = tenta_execution_artifact::INTERLEAVE_ROWS;
-    let row_bytes = (columns / 32)
-        .checked_mul(34)
-        .ok_or_else(|| fail("row length overflow"))?;
-    let group_bytes = group_rows
-        .checked_mul(columns / 256)
-        .and_then(|value| value.checked_mul(source.destination_block_bytes as usize))
-        .ok_or_else(|| fail("group length overflow"))?;
+    let length = usize::try_from(source.destination_length)
+        .map_err(|_| fail("the resident length exceeds the host's width"))?;
     let mut out = Vec::new();
-    out.try_reserve_exact((source.destination_length as usize).max(group_bytes))
+    out.try_reserve_exact(length)
         .map_err(|_| fail("a resident buffer"))?;
-    let mut group = vec![0_u8; group_bytes];
-    for start in (0..source.destination_rows as usize).step_by(group_rows) {
-        let actual = rows.saturating_sub(start).min(group_rows);
-        let at = start * row_bytes;
-        let bytes = payload
-            .get(at..at + actual * row_bytes)
-            .ok_or_else(|| fail("a group lies outside the payload"))?;
-        tenta_execution_artifact::write_resident_group(source, bytes, &mut group, start, actual)
-            .map_err(|error| fail(&error.to_string()))?;
-        out.extend_from_slice(&group);
-    }
-    if out.len() as u64 != source.destination_length {
+    out.resize(length, 0);
+    let written = tenta_execution_artifact::write_resident_tensor(source, payload, &mut out)
+        .map_err(|error| fail(&error.to_string()))?;
+    if written != length {
         return Err(fail("the resident length is not the destination's"));
     }
     Ok(out)

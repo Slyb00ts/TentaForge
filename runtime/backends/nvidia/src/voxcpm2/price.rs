@@ -161,8 +161,8 @@ impl VoxPrice {
     }
 }
 
-/// **The card buffers a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0`
-/// plane (a 64-wide in-projection) as the `f32` rows the shared load dequantises it to, an `f32` plane once more (its
+/// **The card buffers a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0` or
+/// `Q4_0` plane (a 64-wide in-projection) as the `f32` rows the shared load dequantises it to, an `f32` plane once more (its
 /// weight-norm gain folded away, a sample-rate condition's table cut to its bucket, the class row as it is); a Q8 step
 /// plane, read in the card's span, and the planes the host alone reads (a weight norm's gains, the rotation's factors)
 /// none.
@@ -174,11 +174,11 @@ fn laid_again_buffers(
     sr_buckets: u64,
 ) -> Vec<u64> {
     match form {
-        VoxPlaneForm::Q8Step => Vec::new(),
+        VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep => Vec::new(),
         VoxPlaneForm::F16 => {
             vec![f16_gemm::f16_tile_major_bytes(rows as usize, cols as usize) as u64]
         }
-        VoxPlaneForm::Q8_0 => vec![rows * cols * 4],
+        VoxPlaneForm::Q8_0 | VoxPlaneForm::Q4_0 => vec![rows * cols * 4],
         VoxPlaneForm::F32 => {
             let bytes = rows * cols * 4;
             if name.ends_with(".weight_g") || name.contains("rope_") {

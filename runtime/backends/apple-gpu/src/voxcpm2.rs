@@ -370,8 +370,13 @@ impl VoxEngine {
             return Err(invalid("an engine of no seats").into());
         }
         // the shared load reads every plane, folds the VAE and refuses a model the engines do not compute
-        let resident = VoxResident::of_planes(dims, planes, &HostWeights(arena.as_bytes()))
-            .map_err(|refusal| invalid(refusal.0))?;
+        let resident = VoxResident::of_planes(
+            dims,
+            planes,
+            &HostWeights(arena.as_bytes()),
+            tenta_voxcpm2::served::Q8_PRODUCTS,
+        )
+        .map_err(|refusal| invalid(refusal.0))?;
         // the set's buffers, the list the working set's price counts (`crate::voxcpm2_price`)
         let sizes = set_bytes(&resident, plan.seats);
         let VoxResident {

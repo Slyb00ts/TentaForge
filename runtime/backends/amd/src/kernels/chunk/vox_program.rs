@@ -286,8 +286,9 @@ impl NativePrefillEngine {
         let capture = part.capture.take().ok_or_else(|| {
             io::Error::other("VoxCPM2's planes were not kept while the weights landed")
         })?;
-        let resident = VoxResident::of_resident(&part.metadata, &capture)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        let resident =
+            VoxResident::of_resident(&part.metadata, &capture, tenta_voxcpm2::served::Q8_PRODUCTS)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
         let weights_base = part
             .weights
             .region(part.first)?

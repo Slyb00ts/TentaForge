@@ -641,6 +641,21 @@ const PIN_VOXCPM2_Q8_0: Repository = Repository {
     }],
 };
 
+/// `voxcpm2-q4_k.gguf` of `cstr/voxcpm2-GGUF` (Apache-2.0) at the Q8_0 file's commit: VoxCPM2's LMs, LocDiT and LocEnc in
+/// `Q4_K` (the four 64-wide in-projections `Q4_0`), its projections in F16 and its AudioVAE in F32, arch `voxcpm2`
+/// (ADR-0071 amendment of 2026-12-18); the hub's LFS length and SHA-256.
+const PIN_VOXCPM2_Q4_K: Repository = Repository {
+    name: "cstr/voxcpm2-GGUF",
+    revision: "fb5f9e6c592f86638e474b7076ac684e0491d854",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "voxcpm2-q4_k.gguf",
+        bytes: 1689498432,
+        sha256: "502efe74f6a59c370b3abf5a3fcfd7c3955ca6c167b411c8aee3977e9e46c079",
+    }],
+};
+
 /// `ggml-org/VoxCPM2-GGUF` at the commit the hub listed on 2026-12-17: the `minicpm` LM in `Q8_0` and its `voxcpm2_gen`
 /// projector in BF16, llama.cpp's `llama-tts` files (ADR-0071); the hub's LFS lengths and SHA-256.
 const PIN_VOXCPM2_GGML_Q8_0: Repository = Repository {
@@ -1477,6 +1492,19 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &["voxcpm2-tokenizer"],
         note: "VoxCPM2 (OpenBMB) in Q8_0 with its F32 AudioVAE (ADR-0071); its tokenizer is the original release's",
+        encoder_role: None,
+    },
+    ModelEntry {
+        id: "voxcpm2-q4_k",
+        role: TextToSpeech,
+        family: "voxcpm2",
+        release: None,
+        source: Acquire::Bundle(PIN_VOXCPM2_Q4_K),
+        license: "Apache-2.0",
+        terms_url: "https://huggingface.co/cstr/voxcpm2-GGUF",
+        gated: false,
+        needs: &["voxcpm2-tokenizer"],
+        note: "VoxCPM2 (OpenBMB) in Q4_K with its F32 AudioVAE, the operator's choice of a smaller release (ADR-0071 amendment of 2026-12-18); its tokenizer is the original release's",
         encoder_role: None,
     },
     ModelEntry {

@@ -228,8 +228,9 @@ pub(crate) fn voxcpm2_working_set(
 ) -> AppleResult<WorkingSetRepr> {
     let past = || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
     // the load's own layout over a span of zeros: its derived values' length and its encoder's planes, no weight read
-    let resident = VoxResident::of_resident(metadata, &ZeroWeights)
-        .map_err(|refusal| AppleRefusal::ModelManifest(refusal.0))?;
+    let resident =
+        VoxResident::of_resident(metadata, &ZeroWeights, tenta_voxcpm2::served::Q8_PRODUCTS)
+            .map_err(|refusal| AppleRefusal::ModelManifest(refusal.0))?;
     let bytes = set_bytes(
         &resident,
         usize::try_from(seats).map_err(|_| AppleRefusal::OutOfRange)?,

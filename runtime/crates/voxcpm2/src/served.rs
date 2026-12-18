@@ -24,6 +24,7 @@ use tenta_tts::voxcpm2::stream_state::{self, ContextOf, DILATIONS, KERNEL, VaeSh
 use tenta_tts::voxcpm2::tables;
 
 use crate::shape::{StackShape, VoxShape};
+use crate::weights::{Q4Blocks, decode_q4_blocks};
 
 fn refused(text: impl Into<String>) -> TtsRefusal {
     TtsRefusal(text.into())
@@ -44,14 +45,18 @@ pub struct PlaneAt {
     pub offset: usize,
     pub bytes: usize,
     pub form: VoxPlaneForm,
-    /// A Q8 step plane's rows interleaved by `1 << group_shift` (ADR-0016 amendment of 2026-12-18); zero otherwise.
+    /// A step plane's rows interleaved by `1 << group_shift` (ADR-0016 amendment of 2026-12-18); zero otherwise.
     pub group_shift: u32,
     pub rows: usize,
     pub cols: usize,
 }
 
-/// **A matrix a product reads**: a resident Q8 step plane or a half one, whole 256-wide steps, several side-by-side
-/// planes of one encoding joined into one (a layer's q, k and v; its gate and up).
+/// **The `Q8_0` release's product forms**: the Q8 step and half planes. What a backend that computes no 4-bit product
+/// passes to [`VoxResident::of_resident`], so the `Q4_K` release is refused at its load by tensor and type.
+pub const Q8_PRODUCTS: &[VoxPlaneForm] = &[VoxPlaneForm::Q8Step, VoxPlaneForm::F16];
+
+/// **A matrix a product reads**: a resident Q8 step plane, a `Q4_K` step plane or a half one, whole 256-wide steps,
+/// several side-by-side planes of one encoding joined into one (a layer's q, k and v; its gate and up).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoxProduct {
     pub offset: usize,
@@ -287,10 +292,11 @@ pub fn floats_of(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// The planes by name and the span's bytes, for the host-side folds.
+/// The planes by name and the span's bytes, for the host-side folds, and the product forms the backend computes.
 struct Lookup<'a> {
     planes: &'a BTreeMap<String, PlaneAt>,
     weights: &'a dyn WeightBytes,
+    products: &'a [VoxPlaneForm],
 }
 
 impl Lookup<'_> {
@@ -303,8 +309,17 @@ impl Lookup<'_> {
 
     fn product(&self, name: &str) -> Result<VoxProduct, TtsRefusal> {
         let at = self.at(name)?;
-        if !matches!(at.form, VoxPlaneForm::Q8Step | VoxPlaneForm::F16) {
+        if !matches!(
+            at.form,
+            VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep | VoxPlaneForm::F16
+        ) {
             return Err(refused(format!("`{name}` is no resident product plane")));
+        }
+        if !self.products.contains(&at.form) {
+            return Err(refused(format!(
+                "`{name}` is {}, which this backend computes no product of",
+                at.form.type_name()
+            )));
         }
         if !at.cols.is_multiple_of(256) {
             return Err(refused(format!("`{name}` is not whole 256-wide steps")));
@@ -343,7 +358,7 @@ impl Lookup<'_> {
         Ok(floats_of(&self.bytes(&self.at(name)?)?))
     }
 
-    /// A `Q8_0` or `f32` plane as `f32` rows.
+    /// A `Q8_0`, `Q4_0` or `f32` plane as `f32` rows.
     fn dequantised(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, TtsRefusal> {
         let at = self.at(name)?;
         match at.form {
@@ -356,6 +371,11 @@ impl Lookup<'_> {
                     let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([*low, *high]));
                     values.extend(codes.iter().map(|code| scale * f32::from(*code as i8)));
                 }
+                Ok(values)
+            }
+            VoxPlaneForm::Q4_0 if cols.is_multiple_of(32) && at.bytes == rows * cols / 32 * 18 => {
+                let mut values = vec![0.0; rows * cols];
+                decode_q4_blocks(Q4Blocks::Q4_0, &self.bytes(&at)?, &mut values)?;
                 Ok(values)
             }
             _ => Err(refused(format!(
@@ -760,15 +780,19 @@ pub struct VoxResident {
 }
 
 impl VoxResident {
-    /// **The model `metadata` describes** over its weights span `weights` (offsets from its start).
+    /// **The model `metadata` describes** over its weights span `weights` (offsets from its start), for a backend whose
+    /// products read the forms `products` ([`Q8_PRODUCTS`] for one with no 4-bit product).
     ///
     /// # Errors
     ///
-    /// Metadata of another profile, a plane absent or of another shape, two LMs whose keys are not one row of a seat's
-    /// blocks, a stack whose heads are not [`VOX_HEAD_WIDTH`] wide, or a text embedding that is not the Q8 step of the LM's width with a row a vocabulary word.
+    /// Metadata of another profile, a plane absent or of another shape, a product plane (the embedding's included) whose
+    /// form is not in `products`, named by tensor and type, two LMs whose keys are not one row of a seat's blocks, a
+    /// stack whose heads are not [`VOX_HEAD_WIDTH`] wide, or a text embedding that is not a step of the LM's width with
+    /// a row a vocabulary word.
     pub fn of_resident(
         metadata: &ResidentMetadata,
         weights: &dyn WeightBytes,
+        products: &[VoxPlaneForm],
     ) -> Result<Self, TtsRefusal> {
         let vox = metadata
             .vox
@@ -776,10 +800,10 @@ impl VoxResident {
             .ok_or_else(|| refused("a VoxCPM2 load carries no VoxCPM2 block"))?;
         let shape = VoxShape::of_metadata(vox)?;
         let planes = planes_by_name(metadata)?;
-        Self::of_planes(shape, &planes, weights)
+        Self::of_planes(shape, &planes, weights, products)
     }
 
-    /// The model of `shape` over `planes`, read from `weights`.
+    /// The model of `shape` over `planes`, read from `weights`, for a backend whose products read the forms `products`.
     ///
     /// # Errors
     ///
@@ -788,6 +812,7 @@ impl VoxResident {
         shape: VoxShape,
         planes: &BTreeMap<String, PlaneAt>,
         weights: &dyn WeightBytes,
+        products: &[VoxPlaneForm],
     ) -> Result<Self, TtsRefusal> {
         if shape.base_lm.kv_width() != shape.residual_lm.kv_width()
             || shape.base_lm.head_dim != shape.residual_lm.head_dim
@@ -809,7 +834,11 @@ impl VoxResident {
                 )));
             }
         }
-        let look = Lookup { planes, weights };
+        let look = Lookup {
+            planes,
+            weights,
+            products,
+        };
         let mut derived = Derived::default();
         let factors = look.host_floats("tslm.rope_short_factors", shape.base_lm.head_dim / 2)?;
         let rope = derived.push(&tables::rope_table(
@@ -825,9 +854,12 @@ impl VoxResident {
         let time_delta = derived.push(&vec![0.0; local]);
         let reference = reference_planes(&look, &mut derived, &shape)?;
         let embed = look.product("tslm.token_embd.weight")?;
-        if embed.form != VoxPlaneForm::Q8Step || embed.cols != lm || embed.rows < shape.vocab {
+        if !matches!(embed.form, VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep)
+            || embed.cols != lm
+            || embed.rows < shape.vocab
+        {
             return Err(refused(format!(
-                "the text embedding is {:?} {} x {}: an engine reads the Q8 step, {} x {lm}",
+                "the text embedding is {:?} {} x {}: an engine reads a step, {} x {lm}",
                 embed.form, embed.rows, embed.cols, shape.vocab
             )));
         }

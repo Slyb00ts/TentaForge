@@ -6,8 +6,9 @@
 
 //! **What this module is.** `voxcpm2` (profile kind 17, schedule class 6): every tensor of a `voxcpm2` GGUF in one
 //! weights span, in the order `tenta_voxcpm2::resident::ResidentArena` lays them, each on a 256-byte boundary. A `Q8_0`
-//! matrix whose rows are whole 256-value steps is resident in ADR-0016's Q8 step (rows interleaved by 32, padded to 32);
-//! every other tensor is kept as the file stores it (`Q8_0`, `F16`, `F32`). The constants span holds the metadata alone.
+//! matrix whose rows are whole 256-value steps is resident in ADR-0016's Q8 step, and a `Q4_K` matrix (always whole
+//! steps) in the mixed profile's `Q4_K` step, both with rows interleaved by 32 and padded to 32; every other tensor is
+//! kept as the file stores it (`Q8_0`, `Q4_0`, `F16`, `F32`). The constants span holds the metadata alone.
 //! The VoxCPM2 block carries what a backend needs to cut its engine with no file reader: the four stacks' shapes, the
 //! patch, the scalar quantizer, the AudioVAE, the sample rates and the special tokens. There are no layer records and no
 //! regions: a backend finds a plane by its own name, and a seat's keys, values and stream state are records of `P`.
@@ -31,11 +32,14 @@ pub const VOX_METADATA_DOMAIN: &[u8; 28] = b"tentaforge-model-metadata/11";
 pub const VOX_ARCHITECTURE: &str = "voxcpm2";
 /// The speech-patch schedule (ADR-0016 amendment of 2026-12-18).
 pub const VOX_SCHEDULE_CLASS: u32 = 6;
-/// The profile's codes of the tensor types a VoxCPM2 file stores, and of the Q8 step.
+/// The profile's codes of the tensor types a VoxCPM2 file stores, and of the Q8 and `Q4_K` steps.
 pub const VOX_F32: u32 = 0;
 pub const VOX_F16: u32 = 2;
 pub const VOX_Q8_0: u32 = 9;
 pub const VOX_Q8_STEP: u32 = 6;
+pub const VOX_Q4_K: u32 = 3;
+pub const VOX_Q4K_STEP: u32 = 7;
+pub const VOX_Q4_0: u32 = tenta_core_types::encoding_code::Q4_0_SOURCE;
 /// Every plane starts on this boundary.
 pub const VOX_PLANE_ALIGNMENT: u64 = 256;
 /// The metadata's alignment in the constants span.
@@ -434,7 +438,7 @@ pub struct VoxPlacement {
 
 /// **The one placement rule** (ADR-0016 amendment of 2026-12-18): a tensor of `dimensions` (the file's order, the first
 /// the columns, the rest the rows) stored in `source_encoding` as `source_length` bytes. A source row whose columns are
-/// whole blocks of a recipe row that groups (`9 → 6`) is resident in that row's step; any other is kept by the row that
+/// whole blocks of a recipe row that groups (`3 → 7`, `9 → 6`) is resident in that row's step; any other is kept by the row that
 /// keeps its encoding. The source's length must be its rows of whole blocks of its kept row.
 ///
 /// # Errors
@@ -675,12 +679,15 @@ pub fn vox_resident_metadata(
     })
 }
 
-/// **How a resident plane is held**, read off its source's destination and source encodings: a Q8 step plane (rows
-/// interleaved by `1 << destination_group_shift`, padded to whole groups), or the release's own `Q8_0`, `F16` or `F32`.
+/// **How a resident plane is held**, read off its source's destination and source encodings: a Q8 step or a `Q4_K`
+/// step plane (rows interleaved by `1 << destination_group_shift`, padded to whole groups), or the release's own
+/// `Q8_0`, `Q4_0`, `F16` or `F32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoxPlaneForm {
     Q8Step,
+    Q4kStep,
     Q8_0,
+    Q4_0,
     F16,
     F32,
 }
@@ -691,9 +698,23 @@ impl VoxPlaneForm {
     pub const fn of(destination_encoding: u32, source_encoding: u32) -> Self {
         match (destination_encoding, source_encoding) {
             (VOX_Q8_STEP, _) => Self::Q8Step,
+            (VOX_Q4K_STEP, _) => Self::Q4kStep,
             (_, VOX_Q8_0) => Self::Q8_0,
+            (_, VOX_Q4_0) => Self::Q4_0,
             (_, VOX_F16) => Self::F16,
             _ => Self::F32,
+        }
+    }
+
+    /// The GGUF type name a refusal states for a plane of this form: the release's own type, a step's included.
+    #[must_use]
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Q8Step | Self::Q8_0 => "Q8_0",
+            Self::Q4kStep => "Q4_K",
+            Self::Q4_0 => "Q4_0",
+            Self::F16 => "F16",
+            Self::F32 => "F32",
         }
     }
 }

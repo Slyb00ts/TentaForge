@@ -165,7 +165,7 @@ pub(crate) const COMPUTED_DESTINATIONS: [(u32, &str); 13] = [
     ),
     (
         7,
-        "Q4_K resident: kquant_q4k_gemm over the repacked super-blocks (and the Q4_K embedding gather)",
+        "Q4_K resident: kquant_q4k_gemm over the repacked super-blocks (and the Q4_K embedding gather); VoxCPM2's interleaved Q4_K step: q4k_step_gemm_f16 and vox_embed_q4k",
     ),
     (
         8,
@@ -236,14 +236,17 @@ pub(crate) fn computes(code: u32) -> bool {
 /// for Gemma 4's text profile `Q4_0` as stored (108), split at load for `q4_0_gemm`, a release's `BF16` vectors (1),
 /// widened at the upload, and its MLX affine matrices (Gemma 4's program alone reads these three); a Quark release's
 /// MXFP4 matrices (95) and `BF16` table (71), and a ModelOpt release's NVFP4 matrices (5) and `BF16` attention (71), are
-/// the decoders' own resident layouts.
+/// the decoders' own resident layouts. VoxCPM2's profile keeps its small `Q8_0` (9) and `Q4_0` (108) planes, read on the
+/// host at the load.
 #[must_use]
 pub(crate) fn computes_in(name: &str, code: u32) -> bool {
     computes(code)
         || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
         || (name == NVIDIA_STREAM_PROFILE && code == tenta_execution_artifact::STREAM_GGUF_Q8_0)
-        || (name == NVIDIA_VOXCPM2_PROFILE && code == tenta_execution_artifact::VOX_Q8_0)
+        || (name == NVIDIA_VOXCPM2_PROFILE
+            && (code == tenta_execution_artifact::VOX_Q8_0
+                || code == tenta_execution_artifact::VOX_Q4_0))
         || (name == NVIDIA_GEMMA4_PROFILE
             && (code == tenta_core_types::encoding_code::Q4_0_SOURCE
                 || code == tenta_execution_artifact::GEMMA4_BF16

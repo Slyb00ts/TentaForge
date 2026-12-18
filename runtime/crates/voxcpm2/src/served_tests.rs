@@ -92,7 +92,10 @@ fn the_release_reads_as_a_backend_serves_it() {
                     offset: plane.offset,
                     bytes: plane.bytes,
                     form: plane.form,
-                    group_shift: if plane.form == VoxPlaneForm::Q8Step {
+                    group_shift: if matches!(
+                        plane.form,
+                        VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep
+                    ) {
                         GROUP_SHIFT
                     } else {
                         0
@@ -103,8 +106,13 @@ fn the_release_reads_as_a_backend_serves_it() {
             )
         })
         .collect();
-    let model = VoxResident::of_planes(shape.clone(), &planes, &HostWeights(&arena.bytes))
-        .expect("the served model");
+    let model = VoxResident::of_planes(
+        shape.clone(),
+        &planes,
+        &HostWeights(&arena.bytes),
+        Q8_PRODUCTS,
+    )
+    .expect("the served model");
     assert_eq!(model.planes.base.layers.len(), shape.base_lm.layers);
     assert_eq!(model.planes.dit.layers.len(), shape.dit.layers);
     assert_eq!(model.planes.vae.blocks.len(), shape.vae.decoder_rates.len());
@@ -133,7 +141,93 @@ fn the_release_reads_as_a_backend_serves_it() {
     // a plane absent is refused by name
     let mut short = planes.clone();
     short.remove("stop.head.weight");
-    let refusal = VoxResident::of_planes(shape, &short, &HostWeights(&arena.bytes))
+    let refusal = VoxResident::of_planes(shape, &short, &HostWeights(&arena.bytes), Q8_PRODUCTS)
         .expect_err("a plane absent");
     assert!(refusal.0.contains("stop.head.weight"), "{}", refusal.0);
+}
+
+/// **A product plane of a form the backend does not compute is refused by tensor and type**: a `Q4_K` step plane under
+/// the `Q8_0` release's products, admitted where the backend names the `Q4_K` step; a kept `Q4_0` plane is no product.
+///
+/// **Mutation caught.** The products not consulted, or a refusal that names neither the tensor nor its type.
+#[test]
+fn a_product_the_backend_does_not_compute_is_refused_by_name_and_type() {
+    let name = "tslm.blk.0.attn_q.weight";
+    let plane = |form| PlaneAt {
+        offset: 0,
+        bytes: 32 * 8 * 144,
+        form,
+        group_shift: 5,
+        rows: 2,
+        cols: 2048,
+    };
+    let planes = BTreeMap::from([
+        (name.to_owned(), plane(VoxPlaneForm::Q4kStep)),
+        (
+            "locdit.in_proj.weight".to_owned(),
+            plane(VoxPlaneForm::Q4_0),
+        ),
+    ]);
+    let look = |products| Lookup {
+        planes: &planes,
+        weights: &ZeroWeights,
+        products,
+    };
+    let refusal = look(Q8_PRODUCTS).product(name).expect_err("Q4_K under Q8");
+    assert_eq!(
+        refusal.0,
+        "`tslm.blk.0.attn_q.weight` is Q4_K, which this backend computes no product of"
+    );
+    let four = [
+        VoxPlaneForm::Q8Step,
+        VoxPlaneForm::Q4kStep,
+        VoxPlaneForm::F16,
+    ];
+    let product = look(&four).product(name).expect("Q4_K admitted");
+    assert_eq!(
+        (product.form, product.rows, product.cols),
+        (VoxPlaneForm::Q4kStep, 2, 2048)
+    );
+    assert!(
+        look(&four).product("locdit.in_proj.weight").is_err(),
+        "a kept Q4_0 plane is no product"
+    );
+}
+
+/// **A kept `Q4_0` in-projection is dequantised** by the registry's definition: `d · (q − 8)`.
+#[test]
+fn a_q4_0_in_projection_is_dequantised() {
+    // two rows of one block each: d = 1 (0x3c00), codes 0..16 low and 16 - 1 - i high
+    let mut bytes = Vec::new();
+    for _ in 0..2 {
+        bytes.extend_from_slice(&0x3c00_u16.to_le_bytes());
+        bytes.extend((0..16_u8).map(|i| i | ((15 - i) << 4)));
+    }
+    let planes = BTreeMap::from([(
+        "locdit.in_proj.weight".to_owned(),
+        PlaneAt {
+            offset: 0,
+            bytes: bytes.len(),
+            form: VoxPlaneForm::Q4_0,
+            group_shift: 0,
+            rows: 2,
+            cols: 32,
+        },
+    )]);
+    let look = Lookup {
+        planes: &planes,
+        weights: &HostWeights(&bytes),
+        products: Q8_PRODUCTS,
+    };
+    let values = look
+        .dequantised("locdit.in_proj.weight", 2, 32)
+        .expect("Q4_0");
+    assert_eq!(values[0], -8.0);
+    assert_eq!(values[15], 7.0);
+    assert_eq!(values[16], 7.0);
+    assert_eq!(values[32 + 31], -8.0);
+    assert!(
+        look.dequantised("locdit.in_proj.weight", 2, 64).is_err(),
+        "another shape"
+    );
 }

@@ -11,6 +11,18 @@ use crate::reference::{ReferenceCase, error, frame_major};
 use tenta_tts::voxcpm2::flow;
 use tenta_tts::voxcpm2::layout::{SpeechPrompt, Voice};
 
+/// **What the oracle over a release must hold against upstream's `f32` run**: each figure an [`error`] bound, and the
+/// request's patches within `patches` of upstream's.
+struct Bounds {
+    prompt: f64,
+    decoded: f64,
+    encoded: f64,
+    passes: f64,
+    mu: f64,
+    patch: f64,
+    patches: usize,
+}
+
 /// **The oracle over the `Q8_0` release follows upstream's `f32` run within the release's rounding** (measured on
 /// 2026-12-17: prompt 7.6e-3 and 5.1e-3, upstream's patches decoded 5.0e-6 and encoded 6.7e-3, patch 0's passes at
 /// most 1.4e-2, its patch 9.6e-3, 31 patches as upstream's). The one-value-a-block shift of a `Q8_0` row (a zip led by
@@ -18,10 +30,41 @@ use tenta_tts::voxcpm2::layout::{SpeechPrompt, Voice};
 #[test]
 #[ignore = "reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn oracle_follows_upstream_on_the_station_sentence() {
-    let oracle = Oracle::load(Path::new(tenta_test_models::cached(
+    follows_upstream(
         "voxcpm2/voxcpm2-q8_0.gguf",
-    )))
-    .expect("the release");
+        &Bounds {
+            prompt: 2e-2,
+            decoded: 1e-4,
+            encoded: 2e-2,
+            passes: 3e-2,
+            mu: 2e-2,
+            patch: 3e-2,
+            patches: 2,
+        },
+    );
+}
+
+/// **The oracle over the `Q4_K` release follows upstream's `f32` run within the release's rounding** (ADR-0071
+/// amendment of 2026-12-18): bounds MEASURED_Q4K.
+#[test]
+#[ignore = "reads the voxcpm2 Q4_K release and upstream's dump from the test models' directory"]
+fn oracle_follows_upstream_on_the_station_sentence_over_the_q4k_release() {
+    follows_upstream(
+        "voxcpm2/voxcpm2-q4_k.gguf",
+        &Bounds {
+            prompt: 1.5e-1,
+            decoded: 1e-4,
+            encoded: 1.5e-1,
+            passes: 6e-1,
+            mu: 1e-1,
+            patch: 2e-1,
+            patches: 6,
+        },
+    );
+}
+
+fn follows_upstream(release: &str, bounds: &Bounds) {
+    let oracle = Oracle::load(Path::new(tenta_test_models::cached(release))).expect("the release");
     let case = ReferenceCase::read(Path::new(tenta_test_models::path(
         "voxcpm2/reference/cpu-float32/text.pl03-station.s1234.json",
     )))
@@ -38,11 +81,14 @@ fn oracle_follows_upstream_on_the_station_sentence() {
         max_patches: flow::max_patches(ids.len(), 2000),
     };
     let mut seat = oracle.prefill(&prompt, &request).expect("a seat");
-    assert!(error(seat.lm_hidden(), &case.floats("prompt.lm_hidden")) < 2e-2);
-    assert!(error(seat.residual_hidden(), &case.floats("prompt.res_hidden")) < 2e-2);
+    let lm = error(seat.lm_hidden(), &case.floats("prompt.lm_hidden"));
+    let residual = error(seat.residual_hidden(), &case.floats("prompt.res_hidden"));
+    eprintln!("{release}: prompt {lm:.2e} and {residual:.2e}");
+    assert!(lm < bounds.prompt && residual < bounds.prompt);
 
     let mut vae = oracle.new_decoder_state();
     let mut upstream_patches: usize = 0;
+    let (mut most_decoded, mut most_encoded) = (0f64, 0f64);
     loop {
         let p = format!("p{upstream_patches:04}");
         let latents = case.floats(&format!("{p}.patch"));
@@ -51,40 +97,43 @@ fn oracle_follows_upstream_on_the_station_sentence() {
         }
         let latents = frame_major(&latents, frames);
         let pcm = oracle.decode_patch(&latents, &mut vae);
-        assert!(
-            error(&pcm, &case.floats(&format!("{p}.pcm"))) < 1e-4,
-            "{p} decoded"
-        );
+        let decoded = error(&pcm, &case.floats(&format!("{p}.pcm")));
+        assert!(decoded < bounds.decoded, "{p} decoded {decoded:.2e}");
         let encoded = oracle.embed_patches(&latents, 1);
-        assert!(
-            error(&encoded, &case.floats(&format!("{p}.locenc_lm"))) < 2e-2,
-            "{p} encoded"
-        );
+        let encoded = error(&encoded, &case.floats(&format!("{p}.locenc_lm")));
+        assert!(encoded < bounds.encoded, "{p} encoded {encoded:.2e}");
+        most_decoded = most_decoded.max(decoded);
+        most_encoded = most_encoded.max(encoded);
         upstream_patches += 1;
     }
+    eprintln!(
+        "{release}: upstream's patches decoded {most_decoded:.2e}, encoded {most_encoded:.2e}"
+    );
     assert_eq!(upstream_patches, 31);
 
     let mu = case.floats("p0000.mu");
     let cond = frame_major(&case.floats("p0000.cond"), frames);
+    let mut most_pass = 0f64;
     for j in 0..9 {
         let x = case.floats(&format!("p0000.dit{j}.x"));
         let v = case.floats(&format!("p0000.dit{j}.v"));
         let half = x.len() / 2;
         let t = case.floats(&format!("p0000.dit{j}.t"));
         let (c, u) = oracle.velocities(&mu, &cond, &x[..half], t[0]);
-        assert!(
-            error(&c, &v[..half]) < 3e-2 && error(&u, &v[half..]) < 3e-2,
-            "pass {j}"
-        );
+        let pass = error(&c, &v[..half]).max(error(&u, &v[half..]));
+        eprintln!("{release}: pass {j} {pass:.2e}");
+        assert!(pass < bounds.passes, "pass {j} {pass:.2e}");
+        most_pass = most_pass.max(pass);
     }
     let first = oracle.step(&mut seat).expect("a patch");
-    assert!(error(&first.mu, &mu) < 2e-2);
-    assert!(
-        error(
-            &first.latents,
-            &frame_major(&case.floats("p0000.patch"), frames)
-        ) < 3e-2
+    let mu_error = error(&first.mu, &mu);
+    let patch_error = error(
+        &first.latents,
+        &frame_major(&case.floats("p0000.patch"), frames),
     );
+    eprintln!("{release}: passes {most_pass:.2e}, mu {mu_error:.2e}, patch {patch_error:.2e}");
+    assert!(mu_error < bounds.mu);
+    assert!(patch_error < bounds.patch);
     let mut patches: usize = 1;
     while let Some(patch) = oracle.step(&mut seat) {
         patches += 1;
@@ -92,5 +141,9 @@ fn oracle_follows_upstream_on_the_station_sentence() {
             break;
         }
     }
-    assert!(patches.abs_diff(upstream_patches) <= 2, "{patches} patches");
+    eprintln!("{release}: {patches} patches, upstream {upstream_patches}");
+    assert!(
+        patches.abs_diff(upstream_patches) <= bounds.patches,
+        "{patches} patches"
+    );
 }
