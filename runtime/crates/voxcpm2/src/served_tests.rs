@@ -421,3 +421,88 @@ fn a_release_s_channels_last_convolution_reads_as_the_gguf_s_fold() {
         }
     }
 }
+
+/// **A product is held to the width its producer writes, whatever its form**: the MLX int4 release's stop head is
+/// `[2, 256]` code words, 2,048 columns, read after `stop.proj`'s 2,048 outputs; a head of half that width would be read at
+/// a 1,024 stride, where a batch's second request reads the first's activation, so it is refused by name, and so are a
+/// step form's and a half plane's (Astra's review of `2471f169f`).
+///
+/// **Mutation caught.** `shaped` comparing the rows alone, or the stop head admitted through `product` unshaped.
+#[test]
+fn a_product_read_at_another_width_is_refused_by_name() {
+    let affine = affine_products().expect("the products");
+    let resident = affine
+        .iter()
+        .copied()
+        .find(|form| matches!(form, VoxPlaneForm::Affine(_)))
+        .expect("the affine form");
+    for (form, products) in [
+        (resident, &affine[..]),
+        (VoxPlaneForm::Q8Step, Q8_PRODUCTS),
+        (VoxPlaneForm::F16, Q8_PRODUCTS),
+    ] {
+        for cols in [1024, 2048] {
+            let planes = BTreeMap::from([(
+                "stop.head.weight".to_owned(),
+                plane_at(0, 0, form, (2, cols)),
+            )]);
+            let look = Lookup {
+                planes: &planes,
+                weights: &ZeroWeights,
+                products,
+                derived: RefCell::default(),
+            };
+            let product = look.product("stop.head.weight").expect("a product");
+            let head = shaped(product, "stop.head", 2, 2048);
+            if cols == 2048 {
+                assert_eq!(head.expect("the head").cols, 2048, "{form:?}");
+            } else {
+                assert_eq!(
+                    head.expect_err("a narrow head").0,
+                    "`stop.head` is 2 x 1024, not 2 x 2048",
+                    "{form:?}"
+                );
+            }
+        }
+    }
+}
+
+/// **A VAE convolution's weight in half is refused by name**, weight-normed or folded, as it was before the MLX release
+/// (a backend prices it as stored): only a norm, a bias, an affine matrix's scales and biases and the class token are
+/// widened from half (Astra's review of `2471f169f`).
+///
+/// **Mutation caught.** `widens_from_half` answering every name.
+#[test]
+fn a_half_convolution_weight_is_refused_by_name() {
+    let (outputs, rest) = (2_usize, 6_usize);
+    let half = |count: usize| plane_at(0, count * 2, VoxPlaneForm::F16, (1, count));
+    let planes = BTreeMap::from([
+        ("vae.dec.layer.2.block.1.weight_g".to_owned(), half(outputs)),
+        (
+            "vae.dec.layer.2.block.1.weight_v".to_owned(),
+            half(outputs * rest),
+        ),
+        ("vae.dec.layer.0.weight".to_owned(), half(outputs * rest)),
+        ("vae.dec.layer.0.bias".to_owned(), half(outputs)),
+    ]);
+    let look = Lookup {
+        planes: &planes,
+        weights: &ZeroWeights,
+        products: Q8_PRODUCTS,
+        derived: RefCell::default(),
+    };
+    for (stem, layout) in [
+        ("vae.dec.layer.2.block.1", ConvLayout::Conv { kernel: 3 }),
+        ("vae.dec.layer.0", ConvLayout::Conv { kernel: 3 }),
+    ] {
+        let refusal = look
+            .folded(stem, outputs, rest, layout)
+            .expect_err("a half convolution");
+        assert!(
+            refusal.0.contains(stem) && refusal.0.contains("is a half plane"),
+            "{}",
+            refusal.0
+        );
+    }
+    assert!(look.floats("vae.dec.layer.0.bias", outputs).is_ok());
+}

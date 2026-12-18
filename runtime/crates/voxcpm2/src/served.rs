@@ -396,11 +396,17 @@ impl Lookup<'_> {
         }
     }
 
-    /// `count` values of the plane `name` on the host: an `f32` plane's, a half one's widened (exactly).
+    /// `count` values of the plane `name` on the host: an `f32` plane's, a half one's widened (exactly) where its role is
+    /// one an MLX release stores in half ([`widens_from_half`]); any other half plane, a convolution's weight above all,
+    /// is refused by name, as a backend prices it as stored.
     fn host_floats(&self, name: &str, count: usize) -> Result<Vec<f32>, TtsRefusal> {
         let at = self.at(name)?;
         match at.form {
             VoxPlaneForm::F32 if at.bytes == count * 4 => Ok(floats_of(&self.bytes(&at)?)),
+            VoxPlaneForm::F16 if !widens_from_half(name) => Err(refused(format!(
+                "`{name}` is a half plane: only a norm, a bias, an affine matrix's scales and biases and the class \
+                 token are widened from half"
+            ))),
             VoxPlaneForm::F16 if at.bytes == count * 2 => Ok(self
                 .bytes(&at)?
                 .as_chunks::<2>()
@@ -513,6 +519,17 @@ impl Derived {
     }
 }
 
+/// **Whether a half plane `name` is widened to `f32`**: the roles an MLX release stores in half (a norm's weight, a
+/// bias, an affine matrix's `.scales` and `.biases`, the encoder's class token). A VAE convolution's weight is not one of
+/// them: in half it stays refused, as it was before the release (ADR-0071 amendment of 2026-12-18).
+fn widens_from_half(name: &str) -> bool {
+    name.ends_with("norm.weight")
+        || name.ends_with(".bias")
+        || name.ends_with(".scales")
+        || name.ends_with(".biases")
+        || name == "locenc.cls_token"
+}
+
 fn stack_planes(look: &Lookup<'_>, shape: &StackShape) -> Result<StackPlanes, TtsRefusal> {
     let mut layers = Vec::with_capacity(shape.layers);
     for layer in 0..shape.layers {
@@ -550,6 +567,7 @@ fn stack_planes(look: &Lookup<'_>, shape: &StackShape) -> Result<StackPlanes, Tt
         if qkv.rows != shape.q_width() + 2 * shape.kv_width()
             || gate_up.rows != 2 * shape.ffn
             || qkv.cols != shape.width
+            || gate_up.cols != shape.width
         {
             return Err(refused(format!(
                 "{} layer {layer}'s planes disagree with its shape",
@@ -559,10 +577,20 @@ fn stack_planes(look: &Lookup<'_>, shape: &StackShape) -> Result<StackPlanes, Tt
         layers.push(LayerPlanes {
             attn_norm: look.floats(&name("attn_norm"), shape.width)?,
             qkv,
-            o: look.product(&name("attn_output"))?,
+            o: shaped(
+                look.product(&name("attn_output"))?,
+                &name("attn_output"),
+                shape.width,
+                shape.q_width(),
+            )?,
             ffn_norm: look.floats(&name("ffn_norm"), shape.width)?,
             gate_up,
-            down: look.product(&name("ffn_down"))?,
+            down: shaped(
+                look.product(&name("ffn_down"))?,
+                &name("ffn_down"),
+                shape.width,
+                shape.ffn,
+            )?,
         });
     }
     Ok(StackPlanes {
@@ -572,18 +600,30 @@ fn stack_planes(look: &Lookup<'_>, shape: &StackShape) -> Result<StackPlanes, Tt
     })
 }
 
-fn linear(look: &Lookup<'_>, stem: &str, rows: usize) -> Result<Linear, TtsRefusal> {
-    let product = look.product(&format!("{stem}.weight"))?;
-    if product.rows != rows {
-        return Err(refused(format!(
-            "`{stem}` has {} rows, not {rows}",
-            product.rows
-        )));
-    }
+fn linear(look: &Lookup<'_>, stem: &str, rows: usize, cols: usize) -> Result<Linear, TtsRefusal> {
+    let product = shaped(look.product(&format!("{stem}.weight"))?, stem, rows, cols)?;
     Ok(Linear {
         product,
         bias: look.floats(&format!("{stem}.bias"), rows)?,
     })
+}
+
+/// **A product held to the rows it writes and the width it reads** (`rows × cols`): the width is its producer's output
+/// width, so a plane narrower or wider than the activation before it is refused by name rather than read at another
+/// stride, where a batch's rows would cross.
+fn shaped(
+    product: VoxProduct,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<VoxProduct, TtsRefusal> {
+    if product.rows != rows || product.cols != cols {
+        return Err(refused(format!(
+            "`{name}` is {} x {}, not {rows} x {cols}",
+            product.rows, product.cols
+        )));
+    }
+    Ok(product)
 }
 
 fn small_linear(
@@ -999,24 +1039,24 @@ impl VoxResident {
             rope,
             enc_in: small_linear(&look, "locenc.in_proj", enc, shape.latent_width)?,
             cls: look.floats("locenc.cls_token", enc)?,
-            enc_to_lm: linear(&look, "proj.enc_to_lm", lm)?,
-            lm_to_dit: linear(&look, "proj.lm_to_dit", local)?,
-            res_to_dit: linear(&look, "proj.res_to_dit", local)?,
-            fusion: linear(&look, "proj.fusion", lm)?,
-            fsq_in: linear(&look, "fsq.in_proj", shape.fsq_latent)?,
-            fsq_out: linear(&look, "fsq.out_proj", lm)?,
-            stop_proj: linear(&look, "stop.proj", lm)?,
-            stop_head: look.product("stop.head.weight")?,
+            enc_to_lm: linear(&look, "proj.enc_to_lm", lm, enc)?,
+            lm_to_dit: linear(&look, "proj.lm_to_dit", local, lm)?,
+            res_to_dit: linear(&look, "proj.res_to_dit", local, shape.residual_lm.width)?,
+            fusion: linear(&look, "proj.fusion", lm, 2 * lm)?,
+            fsq_in: linear(&look, "fsq.in_proj", shape.fsq_latent, lm)?,
+            fsq_out: linear(&look, "fsq.out_proj", lm, shape.fsq_latent)?,
+            stop_proj: linear(&look, "stop.proj", lm, lm)?,
+            stop_head: shaped(look.product("stop.head.weight")?, "stop.head", 2, lm)?,
             dit_in: small_linear(&look, "locdit.in_proj", local, shape.latent_width)?,
             dit_cond: small_linear(&look, "locdit.cond_proj", local, shape.latent_width)?,
-            dit_out: linear(&look, "locdit.out_proj", shape.latent_width)?,
+            dit_out: linear(&look, "locdit.out_proj", shape.latent_width, local)?,
             time: [
-                linear(&look, "locdit.time_mlp.0", local)?,
-                linear(&look, "locdit.time_mlp.1", local)?,
+                linear(&look, "locdit.time_mlp.0", local, local)?,
+                linear(&look, "locdit.time_mlp.1", local, local)?,
             ],
             dt: [
-                linear(&look, "locdit.dt_mlp.0", local)?,
-                linear(&look, "locdit.dt_mlp.1", local)?,
+                linear(&look, "locdit.dt_mlp.0", local, local)?,
+                linear(&look, "locdit.dt_mlp.1", local, local)?,
             ],
             vae,
             reference,
