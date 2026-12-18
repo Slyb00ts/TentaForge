@@ -290,12 +290,15 @@ pub(crate) const GEMMA4_DESTINATIONS: [u32; 6] = [
 
 /// **The destinations VoxCPM2's profile stores** (ADR-0016 amendment of 2026-12-18), read by its engine
 /// (`crate::voxcpm2`): the F32 vectors and convolutions, the F16 planes, the Q8 step products and the release's own
-/// `Q8_0` blocks. Only that profile may name the F16 and `Q8_0` codes.
-pub(crate) const VOX_DESTINATIONS: [u32; 4] = [
+/// `Q8_0` and `Q4_0` blocks, which the load dequantises on the host (`tenta_voxcpm2::served`). Only that profile may name
+/// the F16, `Q8_0` and `Q4_0` codes. The profile's `Q4_K` step is computed by [`computes`]'s row, and a file whose
+/// products this engine lacks is refused by tensor and type at the cut, not here.
+pub(crate) const VOX_DESTINATIONS: [u32; 5] = [
     tenta_execution_artifact::VOX_F32,
     tenta_execution_artifact::VOX_F16,
     tenta_execution_artifact::VOX_Q8_STEP,
     tenta_execution_artifact::VOX_Q8_0,
+    tenta_execution_artifact::VOX_Q4_0,
 ];
 
 /// The schedule classes whose arena this backend cuts an engine for: the dense decoder (class 0)

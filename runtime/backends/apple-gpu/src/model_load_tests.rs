@@ -352,6 +352,7 @@ fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
         "amd-qwen36-nvfp4",
         "amd-qwen38-mxfp4",
         "amd-qwen38-mixed",
+        tenta_execution_artifact::VOXCPM2_PROFILE_NAME,
     ] {
         assert!(computed_profile(&reference(name)).is_ok(), "{name}");
     }
