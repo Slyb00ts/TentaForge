@@ -79,14 +79,15 @@ struct TinyRows {
 /// against 198.2 and its down 77.7 against 93.9; the DiT's qkv (2.6M weights) 29.4 against 20.9 and its o (2.1M) 16.5
 /// against 12.8. sm_89 is not measured and keeps the GB10's row.
 ///
-/// The 3090 (sm_86, 2026-12-18): 3 to 8 tokens on every plane. Its one-warp blocks win where a product's tokens fill
-/// one block of eight (an LM's four planes at 8 tokens 88.5 against 151.9 us, at 4 174.1 against 193.0); the small tile
-/// wins at one token (233.9 against 260.1), at 12 to 32 on every plane but the DiT's o and down (an LM's four at 16 100.6
-/// against 131.1, at 32 126.8 against 226.2) and at 22 on the DiT's gate|up and down (65.7 against 69.7).
+/// The 3090 (sm_86, 2026-12-18): 1 to 8 tokens on every plane. With a block's tokens past `m` zero-filled rather than
+/// re-read (`q8_gemm_f16`), its one-warp blocks win to 8 tokens (an LM's qkv, o, gate|up and down at one token 9.9, 11.0,
+/// 39.5 and 27.6 us against the small tile's 14.2, 18.6, 46.4 and 56.0; at 8 12.7, 9.7, 46.1 and 26.3 against 14.3, 12.3,
+/// 44.4 and 32.9); the small tile wins at 12 to 32 on an LM's planes (at 16 13.0, 12.4, 47.3 and 33.3 against 16.5, 14.7,
+/// 75.6 and 39.8).
 const fn tiny_rows(target: Target) -> TinyRows {
     match target {
         Target::Sm86 => TinyRows {
-            from: 3,
+            from: 1,
             to: 8,
             large_to: 8,
         },

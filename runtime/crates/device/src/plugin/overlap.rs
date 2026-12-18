@@ -1641,7 +1641,9 @@ mod tests {
     /// **The lender serves a call while the other bodies keep their batons' turns**: a lent call's
     /// host section never meets another body's, and a body that waits for a lent call's effect,
     /// putting its baton down between looks, sees it (the asking body's baton is down while its call
-    /// is out, so nothing deadlocks).
+    /// is out, so nothing deadlocks). The bodies are ordered by a barrier, never by timing: the
+    /// waiting body's first look is taken before the asking body sends the call it waits for, so
+    /// it always finds the effect absent first and present at last.
     ///
     /// **Mutation.** Let the asking body keep its baton while it waits: the lender never takes the
     /// baton, the call never runs and the test hangs.
@@ -1650,6 +1652,9 @@ mod tests {
         let in_host = AtomicBool::new(false);
         let clashes = AtomicUsize::new(0);
         let lent_ran = AtomicBool::new(false);
+        // both bodies meet here with their batons put down: the waiting body after its first look,
+        // the asking body before it sends the call whose effect is looked for
+        let first_look_taken = std::sync::Barrier::new(2);
         let host = || {
             if in_host.swap(true, Ordering::SeqCst) {
                 clashes.fetch_add(1, Ordering::SeqCst);
@@ -1662,17 +1667,19 @@ mod tests {
                 for _ in 0..10 {
                     on_the_lender(host);
                 }
+                without_baton(|| first_look_taken.wait());
                 on_the_lender(|| lent_ran.store(true, Ordering::SeqCst));
                 1_usize
             }) as Box<dyn FnOnce() -> usize>,
             Box::new(|| {
-                let mut looks = 0_usize;
+                host();
+                let absent_first = !lent_ran.load(Ordering::SeqCst);
+                without_baton(|| first_look_taken.wait());
                 while !lent_ran.load(Ordering::SeqCst) {
                     host();
                     without_baton(|| std::thread::sleep(Duration::from_millis(1)));
-                    looks += 1;
                 }
-                usize::from(looks > 0) + 1
+                usize::from(absent_first) + 1
             }),
         ]);
         assert_eq!(answers, vec![1, 2]);

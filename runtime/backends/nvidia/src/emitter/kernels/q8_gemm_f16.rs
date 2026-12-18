@@ -674,8 +674,13 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
     // a thread past the stage's pieces (the small blocks have more threads than a Q8 stage has pieces) copies none
     let guarded = piece_total % threads != 0;
     let duty_b: Vec<Reg> = (0..pieces_b).map(|_| pr(&mut k)).collect();
+    // the bytes a piece reads: all of it for a token below `m`, none past it (its slot zero-filled): a token past `m` is
+    // never stored and an `mma`'s columns are independent, so no stored bit moves, where the clamped re-reads of the last
+    // token cost a plane's product up to three times its time (the 3090, one token on the tiny tile: 141 against 40 us)
+    let size_b: Vec<Reg> = (0..pieces_b).map(|_| r(&mut k)).collect();
     {
         let (token, part, row, wide) = (r(&mut k), r(&mut k), r(&mut k), rd(&mut k));
+        let live = pr(&mut k);
         for j in 0..pieces_b {
             let (gb, db) = (gbs[j], dbs[j]);
             k.line(format!("add.u32 {token}, {tid}, {};", threads * j as u32));
@@ -688,6 +693,8 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             k.line(format!("and.b32 {part}, {token}, {part_mask};"));
             k.line(format!("shr.u32 {token}, {token}, {token_shift};"));
             k.line(format!("add.u32 {row}, {tok_base}, {token};"));
+            k.line(format!("setp.lt.u32 {live}, {row}, {m};"));
+            k.line(format!("selp.u32 {}, {piece_bytes}, 0, {live};", size_b[j]));
             k.line(format!("min.u32 {row}, {row}, {m_less};"));
             k.line(format!("mul.wide.u32 {gb}, {row}, {row_bytes};"));
             k.line(format!("add.u64 {gb}, {gb}, {x};"));
@@ -804,13 +811,13 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             };
             if shape.paired {
                 k.line(format!(
-                    "{guard}cp.async.ca.shared.global [{dst}], [{}], 8;",
-                    gbs[j]
+                    "{guard}cp.async.ca.shared.global [{dst}], [{}], 8, {};",
+                    gbs[j], size_b[j]
                 ));
             } else {
                 k.line(format!(
-                    "{guard}cp.async.cg.shared.global [{dst}], [{}], 16;",
-                    gbs[j]
+                    "{guard}cp.async.cg.shared.global [{dst}], [{}], 16, {};",
+                    gbs[j], size_b[j]
                 ));
             }
         }
