@@ -411,7 +411,11 @@ fn the_routed_stream_profile_is_kind_fourteen_on_schedule_class_five() {
         ResidentProfileKind::from_code(16),
         Ok(ResidentProfileKind::Gemma4Text)
     );
-    assert!(ResidentProfileKind::from_code(17).is_err());
+    assert_eq!(
+        ResidentProfileKind::from_code(17),
+        Ok(ResidentProfileKind::VoxCpm2)
+    );
+    assert!(ResidentProfileKind::from_code(18).is_err());
     for code in 0..13 {
         let other = ResidentProfileKind::from_code(code).expect("registered kind");
         assert_ne!(other.schedule_class(), STREAM_SCHEDULE_CLASS, "kind {code}");
@@ -575,11 +579,11 @@ fn flash_next_metadata_round_trips_through_a_manifest() {
     .expect("decoded");
     assert_eq!(decoded, metadata);
     assert_eq!(decoded.shape, flash_next_shape());
-    // A class past 5 is refused by the manifest grammar.
-    let mut class_six = manifest;
-    class_six.schedule_class = 6;
-    let class_six = class_six.with_derived_hashes().expect("rehashed");
-    assert!(class_six.encode().is_err());
+    // A class past 6 (VoxCPM2's speech-patch schedule since 2026-12-18) is refused by the manifest grammar.
+    let mut class_seven = manifest;
+    class_seven.schedule_class = 7;
+    let class_seven = class_seven.with_derived_hashes().expect("rehashed");
+    assert!(class_seven.encode().is_err());
 }
 
 /// **The stream block and a stream shape are refused under another profile**, version 8 is refused

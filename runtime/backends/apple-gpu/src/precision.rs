@@ -492,12 +492,13 @@ fn is_encoder(shape: Option<&ModelShapeRepr>, schedule_class: Option<u32>) -> bo
         && schedule_class.is_none_or(|class| class == tenta_schedule::mixed::SCHEDULE_MIXED)
 }
 
-/// **Whether a model is a speech model or a vision tower (schedule class 2) or a voice (class 3)**, whose engines cut
-/// a half-precision cache too.
+/// **Whether a model is a speech model or a vision tower (schedule class 2), a voice (class 3) or VoxCPM2 (class 6)**,
+/// whose engines cut a half-precision cache too (VoxCPM2's paged keys and values are half, `vox_rope_kv_paged`).
 fn is_side_model(schedule_class: Option<u32>) -> bool {
     schedule_class.is_some_and(|class| {
         class == crate::model_load::SPEECH_SCHEDULE_CLASS
             || class == crate::model_load::VOICE_SCHEDULE_CLASS
+            || class == tenta_execution_artifact::VOX_SCHEDULE_CLASS
     })
 }
 

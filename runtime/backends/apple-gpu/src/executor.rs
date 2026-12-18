@@ -53,6 +53,7 @@ pub(crate) mod encode_words;
 pub(crate) use async_words::{collect_step, poll_step};
 pub(crate) mod graph_words;
 mod park_words;
+mod patch_words;
 mod resident_table;
 mod seat_image_words;
 mod seat_words;
@@ -3608,6 +3609,46 @@ fn cut_engine(
             engine: with_prompt_int8(engine, model)?,
             window: policy.selected_context,
             chunk: 1,
+            shares: BTreeMap::new(),
+            snapshot_budget: 0,
+            transfer: transfer_words::TransferState::default(),
+            parked: park_words::ParkedStore::default(),
+            moves: transfer_async_words::AsyncMoves::default(),
+            chained: chained_words::ModelChains::default(),
+        });
+    }
+    // **VoxCPM2** (schedule class 6, ADR-0071) is cut from its planes, read in place from the sealed arena handed to
+    // every word: its seat ids are the policy's, its keys and values blocks of the pool under the plan's one budget, a
+    // seat's stream state a record of `P` charged at its prompt. It runs no text pass, so no chunk is read.
+    if model.metadata.schedule_class == tenta_execution_artifact::VOX_SCHEDULE_CLASS {
+        // the operator's exact road (`--precision exact`, a required native prompt-activation entry) is refused by name
+        if model.precision.prompt_exact {
+            return Err(AppleRefusal::PrecisionRefused(
+                "VoxCPM2's GPU products take half operands with f32 sums (ADR-0050 amendment of 2026-12-18): its exact road is the CPU oracle"
+                    .to_owned(),
+            ));
+        }
+        let mut seats = placement::seat_plan(
+            policy,
+            &placement::shape_repr(&model.metadata.shape),
+            fit.free,
+            fit.headroom,
+            fit.page,
+            model.precision.cache,
+        )?;
+        seats.account_cap = model.precision.account_cap;
+        seats.owner = owner;
+        let engine = PlatformEngine::cut_patches(
+            device,
+            &model.metadata,
+            weights_base,
+            &model.arena,
+            seats,
+        )?;
+        return Ok(EngineRecord {
+            engine,
+            window: policy.selected_context,
+            chunk: 0,
             shares: BTreeMap::new(),
             snapshot_budget: 0,
             transfer: transfer_words::TransferState::default(),

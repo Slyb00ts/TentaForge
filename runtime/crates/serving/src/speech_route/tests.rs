@@ -341,6 +341,37 @@ fn a_voice_body_is_read_into_the_model_it_names_and_an_owned_request() {
     );
     assert_eq!(request.voice.as_deref(), Some("F1"));
     assert_eq!(request.language.as_deref(), Some("pl"));
+    assert!(!request.stream);
+    let streamed = |body: &[u8]| read_voice_text(body, &["reader"]).expect("read").1.stream;
+    assert!(streamed(
+        br#"{"model":"reader","input":"a","stream": true}"#
+    ));
+    assert!(!streamed(
+        br#"{"model":"reader","input":"a","stream":false}"#
+    ));
+    assert!(!streamed(
+        br#"{"model":"reader","input":"a","stream_format":"audio"}"#
+    ));
+    // a reference recording: base64 or a data: URL of it, decoded; anything else refused
+    let reference = |body: &[u8]| read_voice_text(body, &["reader"]).map(|read| read.1.reference);
+    assert_eq!(request.reference, None);
+    assert_eq!(
+        reference(br#"{"model":"reader","input":"a","reference_audio":"UklGRg=="}"#).expect("read"),
+        Some(b"RIFF".to_vec())
+    );
+    assert_eq!(
+        reference(
+            br#"{"model":"reader","input":"a","reference_audio":"data:audio/wav;base64,UklGRg=="}"#
+        )
+        .expect("read"),
+        Some(b"RIFF".to_vec())
+    );
+    assert!(matches!(
+        reference(br#"{"model":"reader","input":"a","reference_audio":"not base64!"}"#),
+        Err(ServingRefusal::Speech {
+            code: SpeechCode::InputInvalid
+        })
+    ));
     // the owned request is the borrowed one `answer_voice` hands a voice that reads text
     let answer = Reader.synthesize(&request.borrowed()).expect("spoken");
     assert_eq!(
@@ -382,6 +413,8 @@ fn the_default_stream_speaks_requests_one_after_another_in_arrival_order() {
                     language: None,
                     steps: None,
                     phonemes: None,
+                    reference: None,
+                    stream: false,
                 },
                 tag + 10,
             )

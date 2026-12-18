@@ -26,17 +26,40 @@ use crate::error::MetalError;
 use crate::kernels::KernelSet;
 use crate::shape::{BlockFormat, GemmShape, GemvShape};
 use tenta_tts::voxcpm2::flow::{self, EulerStep};
-use tenta_tts::voxcpm2::layout::{Position, SpeechPrompt};
+use tenta_tts::voxcpm2::layout::{Position, SpecialTokens, SpeechPrompt};
 use tenta_tts::voxcpm2::stream_state::{self, ContextOf, DILATIONS, KERNEL, VaeShape};
 use tenta_tts::voxcpm2::tables;
+
+use crate::refusal::{AppleRefusal, AppleResult};
+use tenta_pool_runtime::speech_seats;
+
+mod words;
 
 /// The Metal source of VoxCPM2's own kernels.
 pub(crate) const VOXCPM2_SOURCE: &str = include_str!("voxcpm2.metal");
 
-/// The most seats one round steps (`step_speech_rows`'s row ceiling).
-pub(crate) const MOST_SEATS: usize = 32;
+/// The most seats one round steps (`step_speech_rows`'s row ceiling, group 51's own).
+pub(crate) const MOST_SEATS: usize = tenta_device::plugin::repr::SPEECH_STEP_MAX_ROWS;
 /// A product of at most this many rows runs the decode tile, past it the prompt product (the same bits).
 const DECODE_TILE_ROWS: usize = 32;
+/// **A product of at most this many output values (rows times the plane's rows) runs the decode tile at any row
+/// count** (the same bits as the prompt product, `the_affine_decode_tile_writes_the_bits_of_the_prompt_product` (the Q8 step at 191 to 194 rows) and
+/// `the_prompt_product_and_the_decode_tile_sum_in_one_order_for_the_resident_formats` hold them): VoxCPM2's local planes
+/// are short and wide (1,024 to 8,192 rows), so the prompt product's grid of 64-row tiles leaves most of the M5 Max's 40
+/// cores idle and each walks the whole of K alone, where the decode tile splits K. Measured on the M5 Max at the local
+/// and LM shapes from 44 to 352 rows (`vox_q8step_gemm_scan`, a working set past the system cache, diagnostic): the
+/// tile ran 1,024 x 4,096 at 176 rows in 55.9 against 88.0 us, 1,280 x 1,024 in 22.1 against 27.9, 2,560 x 2,048 at
+/// 88 rows in 43.5 against 62.8, and stopped winning between 270K and 340K values (2,048 x 2,048 at 176 rows 59.5
+/// against 54.5, 8,192 x 1,024 at 64 rows 45.3 against 40.0).
+const DECODE_TILE_VALUES: usize = 294_912;
+/// The frames of one seat a threadgroup of `vox_depthwise` convolves (its `DEPTHWISE_FRAMES`), and the widest dilation
+/// its staged rows hold (`DEPTHWISE_MOST_DILATION`).
+const DEPTHWISE_FRAMES: usize = 32;
+const DEPTHWISE_MOST_DILATION: usize = 9;
+/// The head width every attention kernel of the engine is written for (`vox_attend*`, `vox_rope_kv*`: 32 lanes of four).
+const ATTENTION_HEAD_WIDTH: usize = 128;
+/// The bytes a round's and a prompt's records take past the time rows (seat rows, block lists, step records).
+const RECORDS_BESIDE_TIME_ROWS: usize = 4 << 20;
 /// The most positions one prompt pass takes.
 pub(crate) const MOST_PROMPT: usize = 2_048;
 
@@ -99,6 +122,14 @@ pub(crate) struct VoxDims {
     pub sr_bucket: usize,
     pub sr_buckets: usize,
     pub max_positions: usize,
+    /// The rates of the samples a patch writes and of a reference's input, in Hz.
+    pub out_rate: u32,
+    pub reference_rate: u32,
+    /// The prompt's markers and the token that closes the audio (never written by the prompt layout).
+    pub special: SpecialTokens,
+    pub audio_end: u32,
+    /// The release's guidance (`voxcpm2.inference_cfg`).
+    pub cfg: f32,
 }
 
 impl VoxDims {
@@ -131,15 +162,6 @@ pub(crate) struct PlaneAt {
     pub form: PlaneForm,
     pub rows: usize,
     pub cols: usize,
-}
-
-/// **The room an engine is built for.**
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct VoxRoom {
-    /// Seat slots.
-    pub seats: usize,
-    /// Positions a seat's keys and values hold (prompt and patches).
-    pub positions: usize,
 }
 
 /// A product the shared kernels run.
@@ -288,7 +310,9 @@ struct Planes {
 struct Pipes {
     add_norm: MetalPipeline,
     rope_kv: MetalPipeline,
+    rope_kv_paged: MetalPipeline,
     attend: MetalPipeline,
+    attend_paged: MetalPipeline,
     silu_mul: MetalPipeline,
     bias_act: MetalPipeline,
     small_linear: MetalPipeline,
@@ -302,49 +326,65 @@ struct Pipes {
     im2col: MetalPipeline,
     last: MetalPipeline,
     gemm: MetalPipeline,
+    /// The guard's diagnostic road ([`VoxEngine::with_f32_dit`]): the DiT's products in `f32` over dequantised planes.
+    #[cfg(test)]
+    f32_dit: Option<F32Dit>,
+    #[cfg(test)]
+    gemm_ha: MetalPipeline,
+}
+
+/// **The DiT's products in `f32`** (ADR-0050 amendment of 2026-12-18, the guard's third check on the Apple GPU, a
+/// diagnostic and never a served road): every DiT plane dequantised to `f32` rows in the derived slot, keyed by its
+/// place in the arena, and the `f32` simdgroup product over half activations widened exactly.
+#[cfg(test)]
+struct F32Dit {
+    planes: BTreeMap<usize, Floats>,
+    zero: Floats,
 }
 
 // The engine's buffers, by slot in its set.
 const ARENA: usize = 0;
 const DERIVED: usize = 1;
 const STATE: usize = 2;
-const KV: usize = 3;
-const SEG: usize = 4;
-const RECORDS: usize = 5;
-const HIDDEN: usize = 6;
-const XH: usize = 7;
-const QKV: usize = 8;
-const ATTH: usize = 9;
-const DELTA: usize = 10;
-const GU: usize = 11;
-const FFH: usize = 12;
-const OUT: usize = 13;
-const AUX: usize = 14;
-const AUXH: usize = 15;
-const MU: usize = 16;
-const COND: usize = 17;
-const XTOK: usize = 18;
-const XLAT: usize = 19;
-const VEL: usize = 20;
-const V1: usize = 21;
-const V2: usize = 22;
-const V3: usize = 23;
-const GATHER: usize = 24;
-const SAMPLES: usize = 25;
-const LOGITS: usize = 26;
-const EMB: usize = 27;
-const FUSE: usize = 28;
-const TIME: usize = 29;
+const SEG: usize = 3;
+const RECORDS: usize = 4;
+const HIDDEN: usize = 5;
+const XH: usize = 6;
+const QKV: usize = 7;
+const ATTH: usize = 8;
+const DELTA: usize = 9;
+const GU: usize = 10;
+const FFH: usize = 11;
+const OUT: usize = 12;
+const AUX: usize = 13;
+const AUXH: usize = 14;
+const MU: usize = 15;
+const COND: usize = 16;
+const XTOK: usize = 17;
+const XLAT: usize = 18;
+const VEL: usize = 19;
+const V1: usize = 20;
+const V2: usize = 21;
+const V3: usize = 22;
+const GATHER: usize = 23;
+const SAMPLES: usize = 24;
+const LOGITS: usize = 25;
+const EMB: usize = 26;
+const FUSE: usize = 27;
+const TIME: usize = 28;
 /// Two buffers a kernel binds for an output it is told not to write.
-const NOWHERE_F: usize = 30;
-const NOWHERE_H: usize = 31;
+const NOWHERE_F: usize = 29;
+const NOWHERE_H: usize = 30;
 /// The reference encoder's activations, its gathered rows and its zero left contexts, grown to a call's recording.
-const ENC_A: usize = 32;
-const ENC_B: usize = 33;
-const ENC_C: usize = 34;
-const ENC_G: usize = 35;
-const ENC_ZERO: usize = 36;
-const SLOTS: usize = 37;
+const ENC_A: usize = 31;
+const ENC_B: usize = 32;
+const ENC_C: usize = 33;
+const ENC_G: usize = 34;
+const ENC_ZERO: usize = 35;
+const SLOTS: usize = 36;
+/// **The pool's cache buffers**, from here on: a key buffer and a value buffer a layer of the seats' block table, the base
+/// LM's layers first, then the residual LM's (`crate::seats`' paging; the buffers the pool's growth re-cuts).
+const CACHES: usize = SLOTS;
 
 /// A binding of a dispatch, in its kernel's buffer order: a slot, a byte offset and a length (zero: the rest of the
 /// buffer from the offset).
@@ -398,6 +438,8 @@ fn dispatch<'s, const N: usize>(
         }
     }
     batch.encode(move |set| {
+        // a sealed arena the engine reads in place stands in for the set's own (`MetalDevice::batch_beside`)
+        let external = set.external();
         let (shared, exclusive) = set.slots_listed(&reads, &writes)?;
         let mut exclusive: Vec<Option<&mut MetalBuffer>> =
             exclusive.into_iter().map(Some).collect();
@@ -413,6 +455,10 @@ fn dispatch<'s, const N: usize>(
                         .get(at)
                         .copied()
                         .ok_or_else(|| invalid("a read slot"))?;
+                    let buffer = match external {
+                        Some(arena) if slot == ARENA => arena,
+                        _ => buffer,
+                    };
                     if offset == 0 && length == 0 {
                         MetalBinding::Read(buffer)
                     } else {
@@ -456,8 +502,12 @@ struct StackPass {
     rows: usize,
     /// The records' byte offset in [`RECORDS`].
     records: usize,
-    /// [`KV`] for a seat's caches, [`SEG`] for a segment's keys.
+    /// [`SEG`] for a segment's keys; for a seat's, the first of the stack's cache buffers (a key and a value buffer a
+    /// layer, from [`CACHES`]).
     cache: usize,
+    /// **The keys are a seat's blocks** (`cache` the stack's first key buffer, a record's base the word of
+    /// [`RECORDS`] its block list starts at); else flat in `cache` from a record's base.
+    paged: bool,
     /// Elements between one layer's keys and values and the next's, and between a layer's keys and its values.
     layer_stride: usize,
     values_offset: usize,
@@ -493,6 +543,10 @@ impl Uploads {
 /// **A seat of the engine**: how far it has spoken and its request.
 #[derive(Clone, Debug)]
 struct VoxSeatState {
+    /// Whether its stream state record is charged to the budget (from its prefill to its release).
+    charged: bool,
+    /// The positions its prefill wrote (the promise's base, `tenta_pool_runtime::speech_seats`).
+    prompt: usize,
     positions: usize,
     patch: u32,
     walk: Vec<EulerStep>,
@@ -500,6 +554,23 @@ struct VoxSeatState {
     min_patches: u32,
     max_patches: u32,
     done: bool,
+}
+
+impl VoxSeatState {
+    /// A seat that holds nothing.
+    const fn empty() -> Self {
+        Self {
+            charged: false,
+            prompt: 0,
+            positions: 0,
+            patch: 0,
+            walk: Vec::new(),
+            cfg: 0.0,
+            min_patches: 0,
+            max_patches: 0,
+            done: false,
+        }
+    }
 }
 
 /// **What a request asks of the flow**: its walk, its guidance and its bounds.
@@ -533,12 +604,12 @@ pub(crate) struct VoxEngine {
     pipes: Pipes,
     planes: Planes,
     set: Vec<MetalBuffer>,
-    room: VoxRoom,
+    /// **The seats' keys and values as blocks of `P`** (ADR-0071 §4): one block table over both LMs' layers, its cache
+    /// buffers the set's from [`CACHES`], grown and cut through the shared backing (`crate::pool_view`).
+    pool: crate::seats::SeatPool,
     seats: Vec<Option<VoxSeatState>>,
     /// Floats of one seat's stream state record.
     state_stride: usize,
-    /// Halves of one seat's keys and values (both LMs).
-    kv_stride: usize,
 }
 
 fn product_of(at: &PlaneAt, name: &str) -> Result<Product, MetalError> {
@@ -930,20 +1001,36 @@ fn reference_planes(
 }
 
 impl VoxEngine {
-    /// **Builds the engine** over `arena` (the release's planes, as `planes` places them) for `room`.
+    /// **Builds the engine** over `arena` (the release's planes, as `planes` places them) for `plan`'s seat ids and pool:
+    /// a seat's window is the model's `max_positions`, its keys and values blocks of the pool, under `OneBudget(P)` where
+    /// the plan names one.
     ///
     /// # Errors
     ///
-    /// A plane absent or of another shape, a kernel that does not compile, memory refused.
+    /// A plane absent or of another shape, two LMs of other key widths, a kernel that does not compile, memory refused.
     pub(crate) fn new(
         device: &MetalDevice,
         dims: VoxDims,
-        arena: MetalBuffer,
+        arena: &MetalBuffer,
         planes: &BTreeMap<String, PlaneAt>,
-        room: VoxRoom,
-    ) -> Result<Self, MetalError> {
-        if room.seats == 0 || room.positions == 0 || room.positions > dims.max_positions {
-            return Err(invalid("a room of no seats or positions past the model's"));
+        plan: crate::placement::SeatPlan,
+    ) -> AppleResult<Self> {
+        if plan.seats == 0 {
+            return Err(invalid("an engine of no seats").into());
+        }
+        if dims.base.kv_width() != dims.residual.kv_width()
+            || dims.base.head_dim != dims.residual.head_dim
+        {
+            return Err(invalid("two LMs whose keys are not one row of the seat's blocks").into());
+        }
+        for stack in [&dims.base, &dims.residual, &dims.encoder, &dims.dit] {
+            if stack.head_dim != ATTENTION_HEAD_WIDTH {
+                return Err(invalid(format!(
+                    "`{}` has heads {} wide: the engine's attention is written for {ATTENTION_HEAD_WIDTH}",
+                    stack.stem, stack.head_dim
+                ))
+                .into());
+            }
         }
         let look = Lookup {
             planes,
@@ -970,7 +1057,21 @@ impl VoxEngine {
             .max()
             .unwrap_or(1);
         let planes = Planes {
-            embed: look.product("tslm.token_embd.weight")?,
+            embed: {
+                // `vox_q8_rows` reads the Q8 step's rows of the LM's width, one a vocabulary word
+                let embed = look.product("tslm.token_embd.weight")?;
+                if embed.format != BlockFormat::Q8Step
+                    || embed.cols != lm
+                    || embed.rows < dims.vocab
+                {
+                    return Err(invalid(format!(
+                        "the text embedding is {:?} {} x {}: the engine reads the Q8 step, {} x {lm}",
+                        embed.format, embed.rows, embed.cols, dims.vocab
+                    ))
+                    .into());
+                }
+                embed
+            },
             base: stack_planes(&look, &dims.base)?,
             residual: stack_planes(&look, &dims.residual)?,
             encoder: stack_planes(&look, &dims.encoder)?,
@@ -1002,16 +1103,14 @@ impl VoxEngine {
             linear(&look, "locdit.dt_mlp.1", local)?,
         ];
         let state_stride = record.next_multiple_of(lm.max(local));
-        let kv_stride = (dims.base.layers * dims.base.kv_width()
-            + dims.residual.layers * dims.residual.kv_width())
-            * 2
-            * room.positions;
         let library = device.compile(VOXCPM2_SOURCE)?;
         let pipe = |name: &str| device.pipeline(&library, name);
         let pipes = Pipes {
             add_norm: pipe("vox_add_norm")?,
             rope_kv: pipe("vox_rope_kv")?,
+            rope_kv_paged: pipe("vox_rope_kv_paged")?,
             attend: pipe("vox_attend")?,
+            attend_paged: pipe("vox_attend_paged")?,
             silu_mul: pipe("vox_silu_mul")?,
             bias_act: pipe("vox_bias_act")?,
             small_linear: pipe("vox_small_linear")?,
@@ -1025,9 +1124,13 @@ impl VoxEngine {
             im2col: pipe("vox_im2col")?,
             last: pipe("vox_last")?,
             gemm: pipe("vox_gemm")?,
+            #[cfg(test)]
+            f32_dit: None,
+            #[cfg(test)]
+            gemm_ha: pipe("vox_gemm_ha")?,
         };
         let kernels = KernelSet::compile(device)?;
-        let seats = room.seats.min(MOST_SEATS);
+        let seats = plan.seats.min(MOST_SEATS);
         let rows = (seats * 2 * (3 + 2 * dims.frames)).max(MOST_PROMPT);
         let stacks = [&dims.base, &dims.residual, &dims.encoder, &dims.dit];
         let widest = stacks.iter().map(|s| s.width).max().unwrap_or(lm);
@@ -1048,10 +1151,10 @@ impl VoxEngine {
         let sizes: [usize; SLOTS] = [
             0,
             derived.values.len() * 4,
-            room.seats * state_stride * 4,
-            room.seats * kv_stride * 2,
+            state_stride * 4,
             seg_kv * 2,
-            4 << 20,
+            // a round's time rows (every seat's every flow step, `local` floats each) and the rest beside them
+            seats * flow::MAX_STEPS as usize * local * 4 + RECORDS_BESIDE_TIME_ROWS,
             rows * widest * 4,
             rows * 2 * lm * 2,
             rows * qkv * 4,
@@ -1085,7 +1188,8 @@ impl VoxEngine {
             (KERNEL - 1) * DILATIONS.iter().max().copied().unwrap_or(1) * reference_widest * 4,
         ];
         let mut set = Vec::with_capacity(SLOTS);
-        set.push(arena);
+        // the sealed arena the engine reads in place stands in for this placeholder (`MetalDevice::batch_beside`)
+        set.push(device.allocate(16)?);
         for (slot, bytes) in sizes.iter().enumerate().skip(1) {
             let mut buffer = device.allocate((*bytes).max(16))?;
             let target = buffer.as_bytes_mut();
@@ -1102,18 +1206,59 @@ impl VoxEngine {
             }
             set.push(buffer);
         }
+        // the seats' blocks: one table over both LMs' layers, its buffers cut small and grown with use under the budget
+        let cache_buffers =
+            speech_seats::speech_cache_buffers(dims.base.layers, dims.residual.layers);
+        let mut pool = crate::seats::SeatPool::new(
+            device,
+            narrow(dims.base.kv_width())?,
+            narrow(dims.base.head_dim)?,
+            crate::placement::SeatPlan {
+                window: dims.max_positions,
+                ..plan
+            },
+        )?;
+        let budget = match plan.budget {
+            Some(bytes) => Some((
+                bytes,
+                crate::platform::page_bytes().ok_or(AppleRefusal::OutOfRange)?,
+            )),
+            None => None,
+        };
+        let start = budget.map_or(crate::seats::INITIAL_COMMIT_BLOCKS, |(bytes, page)| {
+            crate::seats::INITIAL_COMMIT_BLOCKS
+                .min(pool.cache_blocks_within(
+                    pool.first_cut_bytes(bytes),
+                    cache_buffers as u64,
+                    page,
+                ))
+                .max(1)
+        });
+        pool.start_lazy(start, cache_buffers)?;
+        let paging = pool.paging();
+        let held = if budget.is_some() {
+            crate::device::HeldAs::Pooled
+        } else {
+            crate::device::HeldAs::Fixed
+        };
+        for _ in 0..cache_buffers / 2 {
+            set.push(device.allocate_as(held, paging.key_cache_bytes())?);
+            set.push(device.allocate_as(held, paging.value_cache_bytes())?);
+        }
+        if let Some((bytes, page)) = budget {
+            pool.hold_under(device.budget_ledger(), bytes, cache_buffers as u64, page)?;
+        }
         let mut engine = Self {
             dims,
             kernels,
             pipes,
             planes,
             set,
-            room,
-            seats: vec![None; room.seats],
+            pool,
+            seats: vec![None; plan.seats],
             state_stride,
-            kv_stride,
         };
-        engine.compute_time_delta(device, &dt)?;
+        engine.compute_time_delta(device, arena, &dt)?;
         Ok(engine)
     }
 
@@ -1121,6 +1266,7 @@ impl VoxEngine {
     fn compute_time_delta(
         &mut self,
         device: &MetalDevice,
+        arena: &MetalBuffer,
         dt: &[Linear; 2],
     ) -> Result<(), MetalError> {
         let local = self.dims.dit.width;
@@ -1135,7 +1281,7 @@ impl VoxEngine {
             ..
         } = self;
         let g = Gpu { kernels, pipes };
-        let mut batch = device.batch(set)?;
+        let mut batch = device.batch_beside(set, Some(arena))?;
         g.to_half(&mut batch, (RECORDS, row), (AUXH, 0), local)?;
         g.product(&mut batch, dt[0].product, 1, (AUXH, 0), (DELTA, 0))?;
         g.bias_act(
@@ -1209,30 +1355,198 @@ impl VoxEngine {
         Ok(floats_of(bytes))
     }
 
-    /// **Takes a free seat slot**, its stream state zeroed.
-    pub(crate) fn acquire(&mut self) -> Result<usize, MetalError> {
-        let slot = self
-            .seats
+    /// **Takes the lowest seat id nobody took** (`acquire_seat`): the code of the exhausted ids where none is free,
+    /// nothing taken. Its stream state is zeroed by its prefill, not here: a host lends a seat it keeps (the executor's
+    /// anchor) without asking this word again. A seat costs nothing until its prefill charges its record and promise (the
+    /// platform's rule: a seat's record at the window that makes it, never at `acquire_seat`).
+    ///
+    /// # Errors
+    ///
+    /// Memory refused for the stream state's buffer.
+    pub(crate) fn acquire(&mut self, device: &MetalDevice) -> AppleResult<Result<usize, u32>> {
+        let Some(slot) = self.seats.iter().position(Option::is_none) else {
+            return Ok(Err(
+                tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_SEAT_IDS,
+            ));
+        };
+        self.grow_state(device, slot + 1)?;
+        self.pool.mark_live(slot);
+        self.seats[slot] = Some(VoxSeatState::empty());
+        Ok(Ok(slot))
+    }
+
+    /// **The bytes of one seat's stream state record**, as the budget charges it at the seat's prefill.
+    pub(crate) fn seat_record_bytes(&self) -> u64 {
+        (self.state_stride * 4) as u64
+    }
+
+    /// **The patch a seat speaks next**, or `None` for a seat that holds no prompt or stopped.
+    pub(crate) fn next_patch(&self, slot: usize) -> Option<u32> {
+        self.seats
+            .get(slot)
+            .and_then(Option::as_ref)
+            .filter(|seat| seat.positions != 0 && !seat.done)
+            .map(|seat| seat.patch)
+    }
+
+    /// The seat ids the engine was cut for.
+    pub(crate) fn seat_count(&self) -> usize {
+        self.seats.len()
+    }
+
+    /// The seats' block pool.
+    pub(crate) const fn pool(&self) -> &crate::seats::SeatPool {
+        &self.pool
+    }
+
+    /// **One seat's figures and its pool's** (groups 15 and 16): a seat reused whole, its cache both LMs' keys and
+    /// values; under the budget the bytes the pool maps and the records it charges, otherwise the buffers that exist.
+    pub(crate) fn seat_figures(&self, seat: usize) -> AppleResult<crate::placement::SeatFigures> {
+        self.pool.admit(seat)?;
+        let buffers = self.set[CACHES..]
             .iter()
-            .position(Option::is_none)
-            .ok_or_else(|| invalid("every seat slot is taken"))?;
-        let stride = self.state_stride * 4;
-        let state = self.set.get_mut(STATE).ok_or_else(|| invalid("no state"))?;
-        state
+            .chain(std::iter::once(&self.set[STATE]))
+            .map(|buffer| buffer.byte_len() as u64)
+            .sum::<u64>();
+        Ok(crate::placement::SeatFigures {
+            held_positions: self.pool.held(seat) as u64,
+            held_blocks: self.pool.held_blocks(seat) as u64,
+            pool_blocks: self.pool.pool_blocks() as u64,
+            free_blocks: self.pool.room_blocks() as u64,
+            cache_bytes: match (self.pool.budget_mapped(), self.pool.budget_records()) {
+                (Some(mapped), Some(records)) => mapped + records,
+                _ => buffers,
+            },
+            occupancy: self.pool.occupancy(seat),
+            rewinds: false,
+        })
+    }
+
+    /// The seat ids nobody took.
+    pub(crate) fn free_ids(&self) -> usize {
+        self.seats.iter().filter(|seat| seat.is_none()).count()
+    }
+
+    /// Whether the pool is under one budget (`OneBudget(P)`).
+    pub(crate) fn budgeted(&self) -> bool {
+        self.pool.budget().is_some()
+    }
+
+    /// **Charges a seat's stream state record** (at its prefill): `records-short bytes=<N> need=state` where the budget
+    /// cannot hold it, the caches cut down past their live blocks first where that makes room.
+    fn charge_state(&mut self, device: &MetalDevice) -> AppleResult<()> {
+        let bytes = self.seat_record_bytes();
+        self.room_for_record(device, bytes)?;
+        self.pool
+            .hold_record(bytes)
+            .map_err(|refusal| match refusal {
+                AppleRefusal::BudgetShort { .. } | AppleRefusal::PoolShrunk { .. } => {
+                    AppleRefusal::RecordsShort {
+                        bytes,
+                        need: "state",
+                    }
+                }
+                other => other,
+            })
+    }
+
+    /// **Makes room under the budget for a record of `bytes`**: the attention caches cut down past their live blocks
+    /// where the record fits only so. Nothing without a budget.
+    fn room_for_record(&mut self, device: &MetalDevice, bytes: u64) -> AppleResult<()> {
+        self.pool.recover(|| crate::seats::device_can_give(device));
+        if let crate::seats::RecordRoom::AfterRecut(target) = self.pool.record_room(bytes) {
+            crate::pool_view::ArenaHost::recut(self, device, target)?;
+        }
+        Ok(())
+    }
+
+    /// **The stream state buffer for `seats` seat ids**, grown where it holds fewer, every live seat's record kept.
+    fn grow_state(&mut self, device: &MetalDevice, seats: usize) -> AppleResult<()> {
+        let bytes = seats * self.state_stride * 4;
+        let state = self.set.get(STATE).ok_or_else(|| invalid("no state"))?;
+        if state.byte_len() >= bytes {
+            return Ok(());
+        }
+        let grown = crate::seats::regrown(device, crate::device::HeldAs::Fixed, state, bytes)?;
+        self.set[STATE] = grown;
+        Ok(())
+    }
+
+    /// **The guard's diagnostic road** (ADR-0050 amendment of 2026-12-18): from here on every product of the local DiT
+    /// runs the `f32` simdgroup product (`vox_gemm_ha`) over its plane dequantised to `f32` (a step's scale times its
+    /// code, as the release's `Q8_0`), appended to the derived slot; everything else is the shipped round.
+    #[cfg(test)]
+    pub(crate) fn with_f32_dit(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+    ) -> Result<(), MetalError> {
+        const STEP_BYTES: usize = 272;
+        let bytes = arena.as_bytes();
+        let mut values = floats_of(self.set[DERIVED].as_bytes());
+        let mut planes = BTreeMap::new();
+        for layer in &self.planes.dit.layers {
+            for p in [layer.qkv, layer.o, layer.gate_up, layer.down] {
+                if p.format != BlockFormat::Q8Step {
+                    return Err(invalid("a DiT plane that is not the Q8 step"));
+                }
+                let at = values.len().next_multiple_of(4);
+                values.resize(at, 0.0);
+                let steps = p.cols / 256;
+                let plane = bytes
+                    .get(p.offset..p.offset + p.bytes)
+                    .ok_or_else(|| invalid("a DiT plane past the arena"))?;
+                for row in 0..p.rows {
+                    for step in 0..steps {
+                        let group = row >> p.shift;
+                        let within = row & ((1 << p.shift) - 1);
+                        let block = ((group * steps + step) << p.shift) + within;
+                        let block = &plane[block * STEP_BYTES..(block + 1) * STEP_BYTES];
+                        for sub in 0..8 {
+                            let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([
+                                block[2 * sub],
+                                block[2 * sub + 1],
+                            ]));
+                            values.extend(
+                                block[16 + 32 * sub..16 + 32 * (sub + 1)]
+                                    .iter()
+                                    .map(|code| scale * (f32::from(*code) - 128.0)),
+                            );
+                        }
+                    }
+                }
+                planes.insert(
+                    p.offset,
+                    Floats {
+                        slot: DERIVED,
+                        offset: at * 4,
+                        count: p.rows * p.cols,
+                    },
+                );
+            }
+        }
+        let zero_at = values.len().next_multiple_of(4);
+        values.resize(zero_at + 4, 0.0);
+        let mut buffer = device.allocate(values.len() * 4)?;
+        for (word, value) in buffer
             .as_bytes_mut()
-            .get_mut(slot * stride..(slot + 1) * stride)
-            .ok_or_else(|| invalid("a seat past the state"))?
-            .fill(0);
-        self.seats[slot] = Some(VoxSeatState {
-            positions: 0,
-            patch: 0,
-            walk: Vec::new(),
-            cfg: 0.0,
-            min_patches: 0,
-            max_patches: 0,
-            done: false,
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&values)
+        {
+            *word = value.to_le_bytes();
+        }
+        self.set[DERIVED] = buffer;
+        self.pipes.f32_dit = Some(F32Dit {
+            planes,
+            zero: Floats {
+                slot: DERIVED,
+                offset: zero_at * 4,
+                count: 1,
+            },
         });
-        Ok(slot)
+        Ok(())
     }
 
     /// A seat's base LM row and residual LM row, as the next patch reads them.
@@ -1274,6 +1588,7 @@ impl VoxEngine {
     pub(crate) fn encode_reference(
         &mut self,
         device: &MetalDevice,
+        arena: &MetalBuffer,
         samples: &[f32],
     ) -> Result<Vec<f32>, MetalError> {
         let hop: usize = self.dims.encoder_rates.iter().product();
@@ -1315,7 +1630,7 @@ impl VoxEngine {
         } = self;
         let g = Gpu { kernels, pipes };
         let reference = &planes.reference;
-        let mut batch = device.batch(set)?;
+        let mut batch = device.batch_beside(set, Some(arena))?;
         g.conv(&mut batch, &reference.first, (ENC_A, ENC_B), n, None)?;
         let (mut x, mut spare) = (ENC_B, ENC_A);
         let mut frames = n;
@@ -1357,10 +1672,74 @@ impl VoxEngine {
         self.floats_from(spare, 0, latent_frames * self.dims.vae.latent_dim)
     }
 
-    /// Releases a seat slot.
-    pub(crate) fn release(&mut self, slot: usize) {
-        if let Some(seat) = self.seats.get_mut(slot) {
-            *seat = None;
+    /// **Releases what a seat holds** (`release_seat`): its blocks, its promise and its stream state record given back;
+    /// its id stays taken, ready for another prompt.
+    ///
+    /// # Errors
+    ///
+    /// A seat nobody took; the pool's refusal of the give-back.
+    pub(crate) fn release(&mut self, slot: usize) -> AppleResult<()> {
+        let seat = self
+            .seats
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid(format!("seat {slot} is not taken")))?;
+        let charged = std::mem::replace(seat, VoxSeatState::empty()).charged;
+        self.pool.release(slot)?;
+        if charged {
+            self.pool.release_record(self.seat_record_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// **Gives a seat's id back** (`retire_seat`), what it holds released first.
+    ///
+    /// # Errors
+    ///
+    /// A seat nobody took; the pool's refusal.
+    pub(crate) fn retire(&mut self, slot: usize) -> AppleResult<()> {
+        self.release(slot)?;
+        self.pool.retire(slot)?;
+        self.seats[slot] = None;
+        Ok(())
+    }
+
+    /// **A seat's block list through `positions`**, mapped (backed first where the pool must grow), as the paged
+    /// kernels read it.
+    fn blocks_through(
+        &mut self,
+        device: &MetalDevice,
+        slot: usize,
+        first: usize,
+        positions: usize,
+    ) -> AppleResult<Vec<u32>> {
+        crate::pool_view::back_for(self, device, &[(slot, first, positions)])?;
+        self.pool.map_through(slot, positions)?;
+        self.pool.mapped_blocks(
+            slot,
+            positions.div_ceil(crate::engine::CACHE_BLOCK_POSITIONS as usize),
+        )
+    }
+
+    /// **Promises `slot` the positions its next word writes** (`tenta_pool_runtime::speech_seats::speech_promise`):
+    /// a shortfall the pool cannot make now is the word's ordinary `BUSY` (`MEMORY`), nothing moved.
+    fn promise(&mut self, device: &MetalDevice, slot: usize, positions: usize) -> AppleResult<()> {
+        let short = crate::pool_view::reserve_backed(self, device, |engine| {
+            engine.pool.reserve(slot, positions)
+        })?;
+        match short {
+            None => Ok(()),
+            Some((wanted, room)) => {
+                let block_bytes = self
+                    .pool
+                    .budget()
+                    .map_or(0, crate::seats::PoolBudget::block_bytes);
+                Err(AppleRefusal::RoomShort(format!(
+                    "pool_room_short: speech seat {slot}'s promise of {positions} positions needs {wanted} blocks and \
+                     the pool lets it hold {room} now landing=0 bytes_short={}",
+                    (wanted.saturating_sub(room) as u64).saturating_mul(block_bytes)
+                )))
+            }
         }
     }
 
@@ -1378,33 +1757,28 @@ impl VoxEngine {
         Ok(records)
     }
 
-    fn base_pass(&self, rows: usize, records: usize) -> StackPass {
+    /// The base LM's pass over the seats' blocks: its layers the first of [`CACHES`].
+    const fn base_pass(rows: usize, records: usize) -> StackPass {
         StackPass {
             rows,
             records,
-            cache: KV,
-            layer_stride: 2 * self.room.positions * self.dims.base.kv_width(),
-            values_offset: self.room.positions * self.dims.base.kv_width(),
+            cache: CACHES,
+            paged: true,
+            layer_stride: 0,
+            values_offset: 0,
         }
     }
 
-    fn residual_pass(&self, rows: usize, records: usize) -> StackPass {
+    /// The residual LM's pass over the seats' blocks: its layers after the base LM's.
+    const fn residual_pass(&self, rows: usize, records: usize) -> StackPass {
         StackPass {
             rows,
             records,
-            cache: KV,
-            layer_stride: 2 * self.room.positions * self.dims.residual.kv_width(),
-            values_offset: self.room.positions * self.dims.residual.kv_width(),
+            cache: CACHES + 2 * self.dims.base.layers,
+            paged: true,
+            layer_stride: 0,
+            values_offset: 0,
         }
-    }
-
-    fn kv_base(&self, slot: usize) -> usize {
-        slot * self.kv_stride
-    }
-
-    fn residual_kv_base(&self, slot: usize) -> usize {
-        self.kv_base(slot)
-            + self.dims.base.layers * 2 * self.room.positions * self.dims.base.kv_width()
     }
 
     /// The local encoder's records for `patches` patches: its input tokens (cls, then the frames), its stack's rows and
@@ -1442,18 +1816,21 @@ impl VoxEngine {
         ))
     }
 
-    /// **The prompt's pass** of a seat that holds nothing: both LMs over its positions, the seat at its first patch.
+    /// **The prompt's pass** of a seat that holds nothing: both LMs over its positions, the seat at its first patch. The
+    /// seat is promised its prompt and a quantum of patches first (`speech_promise`): a pool that cannot hold them now
+    /// answers the ordinary `BUSY` (`MEMORY`) with nothing moved.
     ///
     /// # Errors
     ///
-    /// A seat that holds positions, an empty or overlong prompt, a token past the vocabulary.
+    /// A seat that holds positions, an empty or overlong prompt, a token past the vocabulary, the pool short.
     pub(crate) fn prefill(
         &mut self,
         device: &MetalDevice,
+        arena: &MetalBuffer,
         slot: usize,
         prompt: &SpeechPrompt,
         request: &VoxRequest,
-    ) -> Result<(), MetalError> {
+    ) -> AppleResult<()> {
         let count = prompt.positions.len();
         let held = self
             .seats
@@ -1462,26 +1839,39 @@ impl VoxEngine {
             .ok_or_else(|| invalid("no such seat"))?
             .positions;
         if held != 0 {
-            return Err(invalid("the seat already holds positions"));
+            return Err(AppleRefusal::from(invalid(
+                "the seat already holds positions",
+            )));
         }
         if count == 0
             || count > MOST_PROMPT
-            || count + request.max_patches as usize > self.room.positions
+            || count + request.max_patches as usize > self.dims.max_positions
         {
             return Err(invalid(format!(
                 "a prompt of {count} positions does not fit the seat"
-            )));
+            ))
+            .into());
         }
         if request.walk.is_empty() || request.walk.len() > flow::MAX_STEPS as usize {
-            return Err(invalid("a flow of no steps or past the most"));
+            return Err(invalid("a flow of no steps or past the most").into());
         }
         let lm = self.dims.base.width;
         let frames = self.dims.frames;
         let values = self.dims.patch_values();
         let patches = prompt.latents.len() / values;
         if patches * values != prompt.latents.len() || patches * (frames + 1) > MOST_PROMPT {
-            return Err(invalid("the prompt's latents are no whole patches"));
+            return Err(invalid("the prompt's latents are no whole patches").into());
         }
+        // a stream starts from zero contexts, whatever the seat's record held: a seat lent again without
+        // `acquire_seat` (the executor's anchor) still holds the last request's tail there
+        let stride = self.state_stride * 4;
+        self.set
+            .get_mut(STATE)
+            .ok_or_else(|| invalid("no state"))?
+            .as_bytes_mut()
+            .get_mut(slot * stride..(slot + 1) * stride)
+            .ok_or_else(|| invalid("a seat past the state"))?
+            .fill(0);
         let mut text = Vec::new();
         let mut assemble = Vec::new();
         let mut first_half = Vec::new();
@@ -1491,7 +1881,7 @@ impl VoxEngine {
             match position {
                 Position::Text(id) => {
                     if *id as usize >= self.dims.vocab {
-                        return Err(invalid(format!("token {id} is past the vocabulary")));
+                        return Err(invalid(format!("token {id} is past the vocabulary")).into());
                     }
                     assemble.extend([0_u32, narrow(text.len())?]);
                     text.push(*id);
@@ -1500,7 +1890,9 @@ impl VoxEngine {
                 }
                 Position::Audio(patch) => {
                     if *patch as usize >= patches {
-                        return Err(invalid("an audio position names a patch past the latents"));
+                        return Err(
+                            invalid("an audio position names a patch past the latents").into()
+                        );
                     }
                     assemble.extend([1_u32, *patch]);
                     first_half.extend([1_u32, row]);
@@ -1508,20 +1900,44 @@ impl VoxEngine {
                 }
             }
         }
+        // the seat's stream state record, its promise, then its blocks through the prompt: both LMs' layers share the
+        // one block list; a promise refused gives the record charged here back, so a waiting request holds nothing
+        let charging = !self.seats[slot].as_ref().is_some_and(|seat| seat.charged);
+        if charging {
+            self.charge_state(device)?;
+            if let Some(seat) = self.seats[slot].as_mut() {
+                seat.charged = true;
+            }
+        }
+        if let Err(refusal) = self.promise(
+            device,
+            slot,
+            speech_seats::speech_promise(count, 0, request.max_patches as usize),
+        ) {
+            if charging {
+                if let Some(seat) = self.seats[slot].as_mut() {
+                    seat.charged = false;
+                }
+                self.pool.release_record(self.seat_record_bytes())?;
+            }
+            return Err(refusal);
+        }
+        let blocks = self.blocks_through(device, slot, 0, count)?;
         let base = slot * self.state_stride;
         let mut uploads = Uploads::default();
+        let blocks_at = uploads.u32s(&blocks) / 4;
         let text_at = uploads.u32s(&text);
         let assemble_at = uploads.u32s(&assemble);
         let first_at = uploads.u32s(&first_half);
         let second_at = uploads.u32s(&second_half);
         let latents_at = uploads.f32s(&prompt.latents);
         let (enc_tokens, enc_rows, enc_cls) = self.encoder_records(&mut uploads, patches)?;
-        let base_rows = uploads.u32s(&Self::causal(0, count, self.kv_base(slot))?);
-        let residual_rows = uploads.u32s(&Self::causal(0, count, self.residual_kv_base(slot))?);
+        let base_rows = uploads.u32s(&Self::causal(0, count, blocks_at)?);
+        let residual_rows = uploads.u32s(&Self::causal(0, count, blocks_at)?);
         let last = uploads.u32s(&[0, narrow(count - 1)?]);
         self.upload(&uploads)?;
         self.floats_into(STATE, base + 2 * lm, &prompt.previous_patch(values))?;
-        let base_pass = self.base_pass(count, base_rows);
+        let base_pass = Self::base_pass(count, base_rows);
         let residual_pass = self.residual_pass(count, residual_rows);
         let dims = &self.dims;
         let planes = &self.planes;
@@ -1532,7 +1948,7 @@ impl VoxEngine {
             ..
         } = self;
         let g = Gpu { kernels, pipes };
-        let mut batch = device.batch(set)?;
+        let mut batch = device.batch_beside(set, Some(arena))?;
         if patches > 0 {
             g.encode_patches(
                 &mut batch,
@@ -1631,6 +2047,7 @@ impl VoxEngine {
             .get_mut(slot)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("no such seat"))?;
+        seat.prompt = count;
         seat.positions = count;
         seat.patch = 0;
         seat.walk.clone_from(&request.walk);
@@ -1641,28 +2058,100 @@ impl VoxEngine {
         Ok(())
     }
 
-    /// **One round**: the next patch of every row's seat. A seat whose patch stops runs no LM step after it.
+    /// **One round**: the next patch of every row's seat, each row answered alone. A row whose seat is absent, ended
+    /// or not prefilled, whose noise is of another width or whose promise the pool cannot top up now
+    /// (`speech_promise`: the ordinary `BUSY`, `MEMORY`) is refused alone and the others run; a seat whose patch stops
+    /// runs no LM step after it. A row's answer is bit for bit the round naming it alone.
     ///
     /// # Errors
     ///
-    /// A seat named twice, absent, ended or not prefilled; noise of another width; a device error.
+    /// The call's own shape (no rows, more than the round takes, a seat named twice), or a device error after the rows
+    /// began to run.
     pub(crate) fn step(
         &mut self,
         device: &MetalDevice,
+        arena: &MetalBuffer,
         rows: &[VoxRow<'_>],
-    ) -> Result<Vec<VoxPatch>, MetalError> {
+    ) -> AppleResult<Vec<AppleResult<VoxPatch>>> {
+        if rows.is_empty() || rows.len() > MOST_SEATS.min(self.seats.len()) {
+            return Err(invalid(format!("a round of {} rows", rows.len())).into());
+        }
+        for (index, row) in rows.iter().enumerate() {
+            if rows[..index].iter().any(|other| other.seat == row.seat) {
+                return Err(invalid("a seat named twice").into());
+            }
+        }
+        let mut answers: Vec<Option<AppleResult<VoxPatch>>> = rows.iter().map(|_| None).collect();
+        let mut ready = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            match self.admit_row(device, row) {
+                Ok(()) => ready.push(index),
+                Err(refusal) => answers[index] = Some(Err(refusal)),
+            }
+        }
+        if !ready.is_empty() {
+            let chosen: Vec<VoxRow<'_>> = ready
+                .iter()
+                .map(|&index| VoxRow {
+                    seat: rows[index].seat,
+                    noise: rows[index].noise,
+                })
+                .collect();
+            let patches = self.round(device, arena, &chosen)?;
+            for (index, patch) in ready.into_iter().zip(patches) {
+                answers[index] = Some(Ok(patch));
+            }
+        }
+        Ok(answers
+            .into_iter()
+            .map(|answer| answer.unwrap_or_else(|| Err(invalid("a row left unanswered").into())))
+            .collect())
+    }
+
+    /// **Whether a row may run this round**: its seat prefilled and speaking, its noise a patch wide, and its promise
+    /// topped up to the position its step writes.
+    fn admit_row(&mut self, device: &MetalDevice, row: &VoxRow<'_>) -> AppleResult<()> {
+        let values = self.dims.patch_values();
+        let seat = self
+            .seats
+            .get(row.seat)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("no such seat"))?;
+        if seat.done || seat.positions == 0 || row.noise.len() != values {
+            return Err(
+                invalid("a seat that ended or holds no prompt, or noise of another width").into(),
+            );
+        }
+        if seat.positions + 1 > self.dims.max_positions {
+            return Err(invalid("a seat past its positions").into());
+        }
+        let positions = speech_seats::speech_promise(
+            seat.prompt,
+            seat.patch as usize,
+            seat.max_patches as usize,
+        );
+        self.promise(device, row.seat, positions)
+    }
+
+    /// **The round of rows [`Self::step`] admitted**: the next patch of every row's seat.
+    fn round(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        rows: &[VoxRow<'_>],
+    ) -> AppleResult<Vec<VoxPatch>> {
         let s = rows.len();
         let values = self.dims.patch_values();
         let lm = self.dims.base.width;
         let local = self.dims.dit.width;
         let frames = self.dims.frames;
-        if s == 0 || s > MOST_SEATS.min(self.room.seats) {
-            return Err(invalid(format!("a round of {s} rows")));
+        if s == 0 || s > MOST_SEATS.min(self.seats.len()) {
+            return Err(AppleRefusal::from(invalid(format!("a round of {s} rows"))));
         }
         let mut walks = Vec::with_capacity(s);
         for (index, row) in rows.iter().enumerate() {
             if rows[..index].iter().any(|other| other.seat == row.seat) {
-                return Err(invalid("a seat named twice"));
+                return Err(AppleRefusal::from(invalid("a seat named twice")));
             }
             let seat = self
                 .seats
@@ -1670,12 +2159,12 @@ impl VoxEngine {
                 .and_then(Option::as_ref)
                 .ok_or_else(|| invalid("no such seat"))?;
             if seat.done || seat.positions == 0 || row.noise.len() != values {
-                return Err(invalid(
+                return Err(AppleRefusal::from(invalid(
                     "a seat that ended or holds no prompt, or noise of another width",
-                ));
+                )));
             }
-            if seat.positions + 1 > self.room.positions {
-                return Err(invalid("a seat past its positions"));
+            if seat.positions + 1 > self.dims.max_positions {
+                return Err(AppleRefusal::from(invalid("a seat past its positions")));
             }
             walks.push((seat.walk.clone(), seat.cfg));
         }
@@ -1790,7 +2279,7 @@ impl VoxEngine {
                 ..
             } = self;
             let g = Gpu { kernels, pipes };
-            let mut batch = device.batch(set)?;
+            let mut batch = device.batch_beside(set, Some(arena))?;
             // mu: [lm_to_dit(lm), res_to_dit(residual)] a seat
             g.tokens(
                 &mut batch,
@@ -1936,6 +2425,7 @@ impl VoxEngine {
                     rows: dit_rows,
                     records: *stack_rows,
                     cache: SEG,
+                    paged: false,
                     layer_stride: 0,
                     values_offset: dit_length * dit_kv,
                 };
@@ -2033,7 +2523,7 @@ impl VoxEngine {
             });
         }
         if !going.is_empty() {
-            self.lm_step(device, &going)?;
+            self.lm_step(device, arena, &going)?;
         }
         Ok(answers)
     }
@@ -2043,13 +2533,19 @@ impl VoxEngine {
     fn lm_step(
         &mut self,
         device: &MetalDevice,
+        arena: &MetalBuffer,
         going: &[(usize, usize, usize)],
-    ) -> Result<(), MetalError> {
+    ) -> AppleResult<()> {
         let c = going.len();
         let lm = self.dims.base.width;
         let values = self.dims.patch_values();
         let stride = self.state_stride;
+        let mut lists = Vec::with_capacity(c);
+        for (_, slot, position) in going {
+            lists.push(self.blocks_through(device, *slot, *position, position + 1)?);
+        }
         let mut uploads = Uploads::default();
+        let lists_at: Vec<usize> = lists.iter().map(|list| uploads.u32s(list) / 4).collect();
         let latent_rows: Vec<u32> = going
             .iter()
             .flat_map(|(index, _, _)| [0_u32, *index as u32])
@@ -2058,9 +2554,9 @@ impl VoxEngine {
         let (enc_tokens, enc_rows, enc_cls) = self.encoder_records(&mut uploads, c)?;
         let mut base_records = Vec::new();
         let mut residual_records = Vec::new();
-        for (_, slot, position) in going {
-            base_records.extend(Self::causal(*position, 1, self.kv_base(*slot))?);
-            residual_records.extend(Self::causal(*position, 1, self.residual_kv_base(*slot))?);
+        for ((_, _, position), list) in going.iter().zip(&lists_at) {
+            base_records.extend(Self::causal(*position, 1, *list)?);
+            residual_records.extend(Self::causal(*position, 1, *list)?);
         }
         let base_at = uploads.u32s(&base_records);
         let residual_at = uploads.u32s(&residual_records);
@@ -2082,7 +2578,7 @@ impl VoxEngine {
         let res_at = uploads.u32s(&res_index);
         let prev_at = uploads.u32s(&prev_index);
         self.upload(&uploads)?;
-        let base_pass = self.base_pass(c, base_at);
+        let base_pass = Self::base_pass(c, base_at);
         let residual_pass = self.residual_pass(c, residual_at);
         let dims = &self.dims;
         let planes = &self.planes;
@@ -2093,7 +2589,7 @@ impl VoxEngine {
             ..
         } = self;
         let g = Gpu { kernels, pipes };
-        let mut batch = device.batch(set)?;
+        let mut batch = device.batch_beside(set, Some(arena))?;
         g.tokens(
             &mut batch,
             [XLAT, XLAT, XLAT, XLAT],
@@ -2184,8 +2680,8 @@ struct Gpu<'a> {
 }
 
 impl<'a> Gpu<'a> {
-    /// `output (f32) = input (half) · planeᵀ` over `tokens` rows: the decode tile, or past
-    /// [`DECODE_TILE_ROWS`] the prompt product, which writes a row the same bits.
+    /// `output (f32) = input (half) · planeᵀ` over `tokens` rows: the decode tile, or past [`DECODE_TILE_ROWS`] and
+    /// [`DECODE_TILE_VALUES`] the prompt product, which writes a row the same bits.
     fn product(
         &self,
         batch: &mut MetalBatch<'a>,
@@ -2200,10 +2696,36 @@ impl<'a> Gpu<'a> {
         let count = narrow(tokens)?;
         let in_bytes = tokens * p.cols * 2;
         let out_bytes = tokens * p.rows * 4;
-        let tile = tokens <= DECODE_TILE_ROWS || !kernels.mpp_gemm_serves(p.format, count, cols);
+        #[cfg(test)]
+        if let Some(f32_dit) = &self.pipes.f32_dit
+            && let Some(weight) = f32_dit.planes.get(&p.offset).copied()
+        {
+            if input.1 != 0 || output.1 != 0 {
+                return Err(invalid(
+                    "the f32 DiT diagnostic reads and writes whole slots",
+                ));
+            }
+            return dispatch(
+                batch,
+                &self.pipes.gemm_ha,
+                [
+                    read(input.0),
+                    floats_read(weight),
+                    floats_read(f32_dit.zero),
+                    write(output.0),
+                ],
+                &[count, rows, cols, cols, rows, 0, 1],
+                [p.rows.div_ceil(64), tokens.div_ceil(32), 1],
+                [128, 1, 1],
+            );
+        }
+        let tile = tokens <= DECODE_TILE_ROWS
+            || tokens * p.rows <= DECODE_TILE_VALUES
+            || !kernels.mpp_gemm_serves(p.format, count, cols);
         batch.encode(move |set| {
+            let external = set.external();
             let ([weights, source], [destination]) = set.slots([ARENA, input.0], [output.0])?;
-            let weights = MetalView::new(weights, p.offset, p.bytes)?;
+            let weights = MetalView::new(external.unwrap_or(weights), p.offset, p.bytes)?;
             let source = MetalView::new(source, input.1, in_bytes)?;
             let destination = MetalViewMut::new(destination, output.1, out_bytes)?;
             if tile {
@@ -2485,6 +3007,7 @@ impl<'a> Gpu<'a> {
             rows: tokens,
             records: rows_at,
             cache: SEG,
+            paged: false,
             layer_stride: 0,
             values_offset: (frames + 1) * dims.encoder.kv_width(),
         };
@@ -2530,46 +3053,101 @@ impl<'a> Gpu<'a> {
         for (index, layer) in stack.layers.iter().enumerate() {
             g.add_norm(batch, index > 0, layer.attn_norm, d, rows, (XH, true))?;
             g.product(batch, layer.qkv, rows, (XH, 0), (QKV, 0))?;
-            let layer_offset = narrow(index * pass.layer_stride)?;
-            let values = narrow(pass.values_offset)?;
             let threads = (d.heads + d.kv_heads) * d.head_dim / 2 + d.kv_width();
-            dispatch(
-                batch,
-                &g.pipes.rope_kv,
-                [
-                    write(QKV),
-                    row_records,
-                    floats_read(table),
-                    write(pass.cache),
-                ],
-                &[
+            let scale = (1.0 / (d.head_dim as f32).sqrt()).to_bits();
+            if pass.paged {
+                let (keys, values) = (pass.cache + 2 * index, pass.cache + 2 * index + 1);
+                let block = crate::engine::CACHE_BLOCK_POSITIONS;
+                let words = [
                     narrow(d.heads)?,
                     narrow(d.kv_heads)?,
                     narrow(d.head_dim)?,
                     u32::from(d.rope),
-                    layer_offset,
-                    values,
+                    0,
+                    0,
                     narrow(rows)?,
-                ],
-                [threads.div_ceil(64), rows, 1],
-                [64, 1, 1],
-            )?;
-            dispatch(
-                batch,
-                &g.pipes.attend,
-                [read(QKV), row_records, read(pass.cache), write(ATTH)],
-                &[
-                    narrow(d.heads)?,
-                    narrow(d.kv_heads)?,
-                    narrow(d.head_dim)?,
-                    layer_offset,
-                    values,
-                    (1.0 / (d.head_dim as f32).sqrt()).to_bits(),
-                    narrow(rows)?,
-                ],
-                [d.heads, rows, 1],
-                [128, 1, 1],
-            )?;
+                    block,
+                ];
+                dispatch(
+                    batch,
+                    &g.pipes.rope_kv_paged,
+                    [
+                        write(QKV),
+                        row_records,
+                        floats_read(table),
+                        write(keys),
+                        write(values),
+                        read(RECORDS),
+                    ],
+                    &words,
+                    [threads.div_ceil(64), rows, 1],
+                    [64, 1, 1],
+                )?;
+                dispatch(
+                    batch,
+                    &g.pipes.attend_paged,
+                    [
+                        read(QKV),
+                        row_records,
+                        read(keys),
+                        read(values),
+                        read(RECORDS),
+                        write(ATTH),
+                    ],
+                    &[
+                        narrow(d.heads)?,
+                        narrow(d.kv_heads)?,
+                        narrow(d.head_dim)?,
+                        0,
+                        0,
+                        scale,
+                        narrow(rows)?,
+                        block,
+                    ],
+                    [d.heads, rows, 1],
+                    [128, 1, 1],
+                )?;
+            } else {
+                let layer_offset = narrow(index * pass.layer_stride)?;
+                let values = narrow(pass.values_offset)?;
+                dispatch(
+                    batch,
+                    &g.pipes.rope_kv,
+                    [
+                        write(QKV),
+                        row_records,
+                        floats_read(table),
+                        write(pass.cache),
+                    ],
+                    &[
+                        narrow(d.heads)?,
+                        narrow(d.kv_heads)?,
+                        narrow(d.head_dim)?,
+                        u32::from(d.rope),
+                        layer_offset,
+                        values,
+                        narrow(rows)?,
+                    ],
+                    [threads.div_ceil(64), rows, 1],
+                    [64, 1, 1],
+                )?;
+                dispatch(
+                    batch,
+                    &g.pipes.attend,
+                    [read(QKV), row_records, read(pass.cache), write(ATTH)],
+                    &[
+                        narrow(d.heads)?,
+                        narrow(d.kv_heads)?,
+                        narrow(d.head_dim)?,
+                        layer_offset,
+                        values,
+                        scale,
+                        narrow(rows)?,
+                    ],
+                    [d.heads, rows, 1],
+                    [128, 1, 1],
+                )?;
+            }
             g.product(batch, layer.o, rows, (ATTH, 0), (DELTA, 0))?;
             g.add_norm(batch, true, layer.ffn_norm, d, rows, (XH, true))?;
             g.product(batch, layer.gate_up, rows, (XH, 0), (GU, 0))?;
@@ -2682,6 +3260,11 @@ impl<'a> Gpu<'a> {
         (alpha_in, alpha_out): (Option<Floats>, Option<Floats>),
         seats: usize,
     ) -> Result<(), MetalError> {
+        if dilation > DEPTHWISE_MOST_DILATION {
+            return Err(invalid(format!(
+                "a depthwise convolution dilated {dilation} times, past the kernel's {DEPTHWISE_MOST_DILATION}"
+            )));
+        }
         dispatch(
             batch,
             &self.pipes.depthwise,
@@ -2704,8 +3287,12 @@ impl<'a> Gpu<'a> {
                 u32::from(alpha_out.is_some()),
                 narrow(seats)?,
             ],
-            [channels.div_ceil(64), seats * frames, 1],
-            [64, 1, 1],
+            [
+                channels.div_ceil(64),
+                seats * frames.div_ceil(DEPTHWISE_FRAMES),
+                1,
+            ],
+            [64, 4, 1],
         )
     }
 
@@ -2911,5 +3498,127 @@ const fn nothing() -> Floats {
         slot: DERIVED,
         offset: 0,
         count: 1,
+    }
+}
+
+impl VoxEngine {
+    /// **Replaces the seats' cache buffers for `target` blocks**, larger or smaller (never below a live block), keeping
+    /// every byte below it, with `moves` made in the same replacement: the hybrid engine's road over this engine's
+    /// buffers (a growth held to the device's room, then charged; a cut down built first and credited after).
+    fn cut_caches_for(
+        &mut self,
+        device: &MetalDevice,
+        target: usize,
+        moves: &[(u32, u32)],
+    ) -> AppleResult<()> {
+        let before = self.pool.committed_blocks();
+        if target < before {
+            let paging = self
+                .pool
+                .plan_down(target, || crate::seats::device_can_give(device))?;
+            let regrown = self.recut_caches(device, paging, moves)?;
+            self.pool.commit(target)?;
+            for (place, buffer) in regrown {
+                self.set[place] = buffer;
+            }
+            return Ok(());
+        }
+        let free = || crate::seats::device_can_give(device);
+        self.pool.plan_up(target, free)?;
+        let charged = self.pool.budget_caches();
+        self.pool.commit(target)?;
+        let grown = self
+            .pool
+            .budget_caches()
+            .zip(charged)
+            .map_or(0, |(now, was)| now.saturating_sub(was));
+        let paging = self.pool.paging();
+        let regrown = match self.recut_caches(device, paging, moves) {
+            Ok(regrown) => regrown,
+            Err(error) => {
+                self.pool.rewind_commit(before)?;
+                return self.pool.backed(grown, free, Err(error));
+            }
+        };
+        for (place, buffer) in regrown {
+            self.set[place] = buffer;
+        }
+        Ok(())
+    }
+
+    /// The cache buffers re-cut for `paging`, each holding what the old one held below it, moved blocks copied.
+    fn recut_caches(
+        &self,
+        device: &MetalDevice,
+        paging: crate::shape::KvPaging,
+        moves: &[(u32, u32)],
+    ) -> AppleResult<Vec<(usize, MetalBuffer)>> {
+        let mut regrown = Vec::new();
+        for place in CACHES..self.set.len() {
+            let (bytes, block) = if (place - CACHES).is_multiple_of(2) {
+                (paging.key_cache_bytes(), paging.key_block_bytes())
+            } else {
+                (paging.value_cache_bytes(), paging.value_block_bytes())
+            };
+            let old = self.set.get(place).ok_or(AppleRefusal::OutOfRange)?;
+            let mut new = crate::seats::regrown(device, self.pool.holding(), old, bytes)?;
+            crate::seats::copy_moved_blocks(old, &mut new, moves, block)?;
+            regrown.push((place, new));
+        }
+        Ok(regrown)
+    }
+}
+
+impl crate::pool_view::ArenaHost for VoxEngine {
+    fn pool(&self) -> &crate::seats::SeatPool {
+        &self.pool
+    }
+
+    fn pool_mut(&mut self) -> &mut crate::seats::SeatPool {
+        &mut self.pool
+    }
+
+    fn arenas(&self) -> Vec<(tenta_pool_runtime::ArenaKind, &MetalBuffer)> {
+        self.set
+            .iter()
+            .skip(CACHES)
+            .enumerate()
+            .map(|(place, buffer)| {
+                let layer = u32::try_from(place / 2).unwrap_or(u32::MAX);
+                let kind = if place % 2 == 0 {
+                    tenta_pool_runtime::ArenaKind::Key { layer }
+                } else {
+                    tenta_pool_runtime::ArenaKind::Value { layer }
+                };
+                (kind, buffer)
+            })
+            .collect()
+    }
+
+    fn arenas_mut(&mut self) -> Vec<&mut MetalBuffer> {
+        self.set.iter_mut().skip(CACHES).collect()
+    }
+
+    fn replace_arenas(&mut self, device: &MetalDevice, blocks: usize) -> AppleResult<()> {
+        self.cut_caches_for(device, blocks, &[])
+    }
+
+    fn replace_arenas_moving(
+        &mut self,
+        device: &MetalDevice,
+        blocks: usize,
+        moves: &[(u32, u32)],
+    ) -> AppleResult<()> {
+        self.cut_caches_for(device, blocks, moves)
+    }
+
+    fn pending_verify(&self) -> bool {
+        false
+    }
+
+    /// **The stream state records the promised seats still want**: none, since a seat's record is charged at its
+    /// prefill, before its promise.
+    fn records_still_wanted(&self, _region: Option<usize>, _optional: bool) -> u64 {
+        0
     }
 }

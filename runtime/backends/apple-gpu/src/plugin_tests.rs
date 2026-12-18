@@ -100,6 +100,7 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
             FunctionGroup::TensorGraphAsync,
             FunctionGroup::PromptChunkRun,
             FunctionGroup::StepSideRows,
+            FunctionGroup::SpeechPatches,
         ]
     );
 }

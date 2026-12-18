@@ -4,36 +4,23 @@
 // Example: let arena = ResidentArena::of_gguf(&mut GgufTensors::open(path)?)?;
 // =============================================================================
 
+use std::collections::HashMap;
+
 use tenta_core_types::{ContentHash, SchemaId};
-use tenta_execution_artifact::{INTERLEAVE_ROWS, ResidentMetadataSource, write_resident_tensor};
-use tenta_model_formats::QuantizationType;
-use tenta_quant::{Q8_0_BLOCK_BYTES, Q8_0_ELEMENTS};
+use tenta_execution_artifact::{
+    INTERLEAVE_ROWS, ResidentMetadataSource, VOX_F16, VOX_F32, VOX_PLANE_ALIGNMENT, VOX_Q8_0,
+    WEIGHTS_SPAN_KIND, vox_placement, vox_plane_offset, write_resident_tensor,
+};
+use tenta_model_formats::{GgufMetadata, QuantizationType, TensorDescriptor};
 use tenta_tts::TtsRefusal;
 
 use crate::weights::GgufTensors;
 
 /// ADR-0016's rows a group of the interleaved step (`1 << GROUP_SHIFT`), the shared transcode's.
 pub const GROUP_SHIFT: u32 = INTERLEAVE_ROWS.trailing_zeros();
-/// A Q8 step is eight `Q8_0` blocks: their eight half scales, then their 256 codes, the same bytes.
-const STEP_BLOCKS: usize = 8;
-const STEP_COLUMNS: usize = STEP_BLOCKS * Q8_0_ELEMENTS;
-const STEP_BYTES: usize = STEP_BLOCKS * Q8_0_BLOCK_BYTES;
-/// Every plane starts on this boundary.
-const ALIGNMENT: usize = 256;
-/// The ADR-0016 codes of the transcode: `Q8_0` in, the Q8 step out.
-const SOURCE_Q8_0: u32 = 9;
-const DESTINATION_Q8_STEP: u32 = 6;
 
-/// **How a plane is held.**
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResidentForm {
-    /// ADR-0016's Q8 step, rows interleaved by `1 << GROUP_SHIFT` and padded to whole groups.
-    Q8Step,
-    /// The release's own `Q8_0` blocks (no whole 256-wide step).
-    Q8_0,
-    F16,
-    F32,
-}
+/// **How a plane is held**: the artifact's one reading of a source's encodings.
+pub use tenta_execution_artifact::VoxPlaneForm as ResidentForm;
 
 /// **One plane of the arena**: its name in the release, its bytes, its form and its matrix shape (`rows × cols`, the
 /// file's first axis the columns).
@@ -45,6 +32,14 @@ pub struct ResidentPlane {
     pub form: ResidentForm,
     pub rows: usize,
     pub cols: usize,
+}
+
+/// **One plane as the arena lays it**: the plane, and the resident record the `voxcpm2` profile's metadata carries for
+/// it (the tensor's range in the file, where it lands in the weights span, its destination encoding and geometry).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedPlane {
+    pub plane: ResidentPlane,
+    pub record: ResidentMetadataSource,
 }
 
 /// **Every plane of a release in one arena.**
@@ -78,8 +73,105 @@ fn placement_order(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
+/// The profile's code of a tensor type a plane keeps.
+fn encoding_of(name: &str, quantization: QuantizationType) -> Result<u32, TtsRefusal> {
+    match quantization {
+        QuantizationType::Q8_0 => Ok(VOX_Q8_0),
+        QuantizationType::F16 => Ok(VOX_F16),
+        QuantizationType::F32 => Ok(VOX_F32),
+        other => Err(refused(format!(
+            "`{name}` is {other:?}, which no plane keeps"
+        ))),
+    }
+}
+
 impl ResidentArena {
-    /// **Lays out every tensor of `file`.**
+    /// **The layout of a release's tensors**: `tensors` is the file's directory, its tensor data at `data_offset`. Every
+    /// tensor becomes a plane in the placement order (a layer's joined planes side by side), each on the next 256-byte
+    /// boundary, its destination decided by the `voxcpm2` profile's one placement rule
+    /// (`tenta_execution_artifact::vox_placement`). Each record names `artifact` as its source and `content(index)` (the
+    /// index into `tensors`) as its payload's hash; the source range is the tensor's own bytes in the file.
+    ///
+    /// # Errors
+    ///
+    /// A tensor of an encoding no plane keeps, a tensor the placement rule refuses, or a hash `content` refuses.
+    pub fn plan(
+        tensors: &[TensorDescriptor],
+        data_offset: u64,
+        artifact: &ContentHash,
+        content: impl Fn(usize) -> Result<ContentHash, TtsRefusal>,
+    ) -> Result<Vec<PlannedPlane>, TtsRefusal> {
+        let mut by_offset: Vec<(u64, &str)> = tensors
+            .iter()
+            .map(|tensor| (tensor.relative_offset, tensor.name.as_str()))
+            .collect();
+        by_offset.sort_unstable();
+        let index: HashMap<&str, usize> = tensors
+            .iter()
+            .enumerate()
+            .map(|(at, tensor)| (tensor.name.as_str(), at))
+            .collect();
+        let names = by_offset
+            .into_iter()
+            .map(|(_, name)| name.to_owned())
+            .collect();
+        let mut cursor = 0_u64;
+        let mut planned = Vec::with_capacity(tensors.len());
+        for name in placement_order(names) {
+            let at = index
+                .get(name.as_str())
+                .copied()
+                .ok_or_else(|| refused(format!("`{name}` is not in the directory")))?;
+            let tensor = tensors
+                .get(at)
+                .ok_or_else(|| refused(format!("`{name}` is not in the directory")))?;
+            let source_encoding = encoding_of(&name, tensor.quantization)?;
+            let placement = vox_placement(source_encoding, &tensor.dimensions, tensor.byte_len)
+                .map_err(|error| refused(format!("`{name}` has no plane: {error}")))?;
+            let offset = vox_plane_offset(cursor).map_err(|error| refused(error.to_string()))?;
+            let record = ResidentMetadataSource {
+                name: name.clone(),
+                source_artifact_hash: artifact.clone(),
+                source_byte_offset: data_offset
+                    .checked_add(tensor.relative_offset)
+                    .ok_or_else(|| refused(format!("`{name}` lies past the file")))?,
+                source_byte_length: tensor.byte_len,
+                source_dimensions: tensor.dimensions.clone(),
+                source_encoding,
+                source_content_hash: content(at)?,
+                destination_span: WEIGHTS_SPAN_KIND,
+                destination_offset: offset,
+                destination_length: placement.length,
+                destination_rows: placement.rows,
+                destination_columns: placement.columns,
+                destination_groups: placement.groups,
+                destination_encoding: placement.encoding,
+                destination_group_shift: placement.group_shift,
+                destination_row_padding: placement.row_padding,
+                destination_block_bytes: placement.block_bytes,
+                destination_alignment: VOX_PLANE_ALIGNMENT,
+            };
+            let host = |value: u64| {
+                usize::try_from(value).map_err(|_| refused(format!("`{name}` is past this host")))
+            };
+            let form = ResidentForm::of(placement.encoding, source_encoding);
+            let plane = ResidentPlane {
+                name: name.clone(),
+                offset: host(offset)?,
+                bytes: host(placement.length)?,
+                form,
+                rows: host(u64::from(placement.rows - placement.row_padding))?,
+                cols: host(u64::from(placement.columns))?,
+            };
+            cursor = offset
+                .checked_add(placement.length)
+                .ok_or_else(|| refused(format!("`{name}` lies past the arena")))?;
+            planned.push(PlannedPlane { plane, record });
+        }
+        Ok(planned)
+    }
+
+    /// **Lays out every tensor of `file`** by [`Self::plan`] and writes each through the shared ADR-0016 transcode.
     ///
     /// # Errors
     ///
@@ -90,74 +182,25 @@ impl ResidentArena {
                 .map_err(|error| refused(error.to_string()))?,
             [0; 32],
         );
-        let mut bytes = Vec::new();
-        let mut planes = Vec::new();
-        for name in placement_order(file.names()) {
-            let (quantization, dimensions, source) = file.raw(&name)?;
-            let cols = usize::try_from(dimensions.first().copied().unwrap_or(1))
-                .map_err(|_| refused(format!("`{name}` is past this host")))?;
-            let count: u64 = dimensions.iter().product();
-            let rows = usize::try_from(count)
-                .map_err(|_| refused(format!("`{name}` is past this host")))?
-                / cols.max(1);
-            let offset = bytes.len().next_multiple_of(ALIGNMENT);
-            bytes.resize(offset, 0);
-            let form = match quantization {
-                QuantizationType::Q8_0 if cols.is_multiple_of(STEP_COLUMNS) => {
-                    let padded = rows.next_multiple_of(INTERLEAVE_ROWS);
-                    let steps = cols / STEP_COLUMNS;
-                    let length = padded * steps * STEP_BYTES;
-                    let record = ResidentMetadataSource {
-                        name: name.clone(),
-                        source_artifact_hash: hash.clone(),
-                        source_byte_offset: 0,
-                        source_byte_length: source.len() as u64,
-                        source_dimensions: dimensions.clone(),
-                        source_encoding: SOURCE_Q8_0,
-                        source_content_hash: hash.clone(),
-                        destination_span: 0,
-                        destination_offset: 0,
-                        destination_length: length as u64,
-                        destination_rows: padded as u32,
-                        destination_columns: cols as u32,
-                        destination_groups: steps as u32,
-                        destination_encoding: DESTINATION_Q8_STEP,
-                        destination_group_shift: GROUP_SHIFT,
-                        destination_row_padding: (padded - rows) as u32,
-                        destination_block_bytes: STEP_BYTES as u32,
-                        destination_alignment: ALIGNMENT as u64,
-                    };
-                    bytes.resize(offset + length, 0);
-                    let destination = bytes
-                        .get_mut(offset..)
-                        .ok_or_else(|| refused(format!("`{name}` lies past the arena")))?;
-                    write_resident_tensor(&record, &source, destination).map_err(|error| {
-                        refused(format!("`{name}` is not transcoded: {error:?}"))
-                    })?;
-                    ResidentForm::Q8Step
-                }
-                other => {
-                    bytes.extend_from_slice(&source);
-                    match other {
-                        QuantizationType::Q8_0 => ResidentForm::Q8_0,
-                        QuantizationType::F16 => ResidentForm::F16,
-                        QuantizationType::F32 => ResidentForm::F32,
-                        _ => {
-                            return Err(refused(format!(
-                                "`{name}` is {other:?}, which no plane keeps"
-                            )));
-                        }
-                    }
-                }
-            };
-            planes.push(ResidentPlane {
-                name,
-                offset,
-                bytes: bytes.len() - offset,
-                form,
-                rows,
-                cols,
-            });
+        let planned = Self::plan(file.header().tensors(), file.data_offset(), &hash, |_| {
+            Ok(hash.clone())
+        })?;
+        let length = planned
+            .iter()
+            .map(|planned| planned.plane.offset + planned.plane.bytes)
+            .max()
+            .unwrap_or(0);
+        let mut bytes = vec![0_u8; length];
+        let mut planes = Vec::with_capacity(planned.len());
+        for PlannedPlane { plane, record } in planned {
+            let (_, _, source) = file.raw(&plane.name)?;
+            let destination = bytes
+                .get_mut(plane.offset..plane.offset + plane.bytes)
+                .ok_or_else(|| refused(format!("`{}` lies past the arena", plane.name)))?;
+            write_resident_tensor(&record, &source, destination).map_err(|error| {
+                refused(format!("`{}` is not transcoded: {error:?}", plane.name))
+            })?;
+            planes.push(plane);
         }
         Ok(Self { bytes, planes })
     }

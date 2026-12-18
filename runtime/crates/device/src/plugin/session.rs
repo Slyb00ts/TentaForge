@@ -3460,12 +3460,18 @@ impl ExecutionFront {
     /// [`crate::plugin::hosting::TrustedModelTransport::prefill_speech`].
     pub fn prefill_speech(
         &self,
-        executable: crate::plugin::repr::ExecutableHandle,
+        executable: &ExecutableFront,
         seat: &crate::plugin::repr::SeatContextRepr,
         prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
     ) -> PluginResult<()> {
+        same_session(
+            &self.session,
+            &executable.session,
+            GroupFunction::PrefillSpeech,
+        )?;
+        executable.check(GroupFunction::PrefillSpeech)?;
         self.session.call(GroupFunction::PrefillSpeech, |adapter| {
-            adapter.prefill_speech(executable, seat, prefill)
+            adapter.prefill_speech(executable.handle, seat, prefill)
         })
     }
 
@@ -3473,13 +3479,19 @@ impl ExecutionFront {
     /// [`crate::plugin::hosting::TrustedModelTransport::step_speech_rows`].
     pub fn step_speech_rows(
         &self,
-        executable: crate::plugin::repr::ExecutableHandle,
+        executable: &ExecutableFront,
         workspace: &crate::plugin::repr::SeatContextRepr,
         rows: &[crate::plugin::repr::SpeechStepInput<'_>],
         destinations: &mut [&mut [f32]],
     ) -> PluginResult<Vec<crate::plugin::repr::SpeechStepAnswerRepr>> {
+        same_session(
+            &self.session,
+            &executable.session,
+            GroupFunction::StepSpeechRows,
+        )?;
+        executable.check(GroupFunction::StepSpeechRows)?;
         self.session.call(GroupFunction::StepSpeechRows, |adapter| {
-            adapter.step_speech_rows(executable, workspace, rows, destinations)
+            adapter.step_speech_rows(executable.handle, workspace, rows, destinations)
         })
     }
 

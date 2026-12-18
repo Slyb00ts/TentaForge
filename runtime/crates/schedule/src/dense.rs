@@ -566,6 +566,7 @@ mod geometry_tests {
             routed_stream: None,
             post_norm: None,
             gemma4: None,
+            vox: None,
             moe: None,
             model_snapshot_hash: hash(2),
             architecture_name: "llama".to_owned(),

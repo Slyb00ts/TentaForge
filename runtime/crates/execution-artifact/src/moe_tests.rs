@@ -402,12 +402,12 @@ fn the_schedule_hash_names_class_four() {
     class_one.schedule_class = 1;
     let class_one = class_one.with_derived_hashes().expect("rehashed");
     assert_ne!(class_one.schedule_hash, manifest.schedule_hash);
-    // Class 5 is the routed-stream schedule since the ADR-0016 amendment of 2026-11-12; the first
-    // class past the grammar is 6.
-    let mut class_six = manifest;
-    class_six.schedule_class = 6;
-    let class_six = class_six.with_derived_hashes().expect("rehashed");
-    assert!(ExecutionManifest::decode(&class_six.encode().unwrap_or_default()).is_err());
+    // Class 5 is the routed-stream schedule since the ADR-0016 amendment of 2026-11-12 and 6 VoxCPM2's since the
+    // amendment of 2026-12-18; the first class past the grammar is 7.
+    let mut class_seven = manifest;
+    class_seven.schedule_class = 7;
+    let class_seven = class_seven.with_derived_hashes().expect("rehashed");
+    assert!(ExecutionManifest::decode(&class_seven.encode().unwrap_or_default()).is_err());
 }
 
 /// **Roles 54 to 60 are refused under every other kind**, and the reserved shared-expert roles 58

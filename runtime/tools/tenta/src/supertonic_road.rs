@@ -1653,6 +1653,7 @@ mod tests {
             voice: None,
             language,
             steps: None,
+            reference: None,
         };
         let mut counter = 0;
         let read = |language, counter: &mut u64| config.prepare(&request(language), counter);

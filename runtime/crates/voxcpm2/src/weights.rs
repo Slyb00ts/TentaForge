@@ -153,6 +153,12 @@ impl GgufTensors {
         &self.header
     }
 
+    /// Where the file's tensor data starts: a tensor's bytes lie at this offset plus its own relative offset.
+    #[must_use]
+    pub const fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+
     /// Whether the file holds a tensor named `name`.
     #[must_use]
     pub fn holds(&self, name: &str) -> bool {

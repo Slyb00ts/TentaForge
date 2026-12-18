@@ -9,14 +9,15 @@
 //! copies from the base LM) is read from the tensors' own dimensions, and each tensor the oracle reads is
 //! checked against the shape when it is read. Nothing is read from a checksum.
 
+use tenta_execution_artifact::{VoxMetadata, VoxStackMetadata};
 use tenta_model_formats::{GgufMetadata, MetadataArray, MetadataValue};
 
 use tenta_tts::TtsRefusal;
 use tenta_tts::voxcpm2::layout::SpecialTokens;
 use tenta_tts::voxcpm2::stream_state::VaeShape;
 
-/// The family name a VoxCPM2 file declares.
-pub const ARCHITECTURE: &str = "voxcpm2";
+/// The family name a VoxCPM2 file declares: the `voxcpm2` profile's own.
+pub const ARCHITECTURE: &str = tenta_execution_artifact::VOX_ARCHITECTURE;
 
 /// **One MiniCPM-4 stack's shape**: pre-norm attention and SiLU-gated FFN, no residual scaling (`use_mup` off).
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +67,8 @@ pub struct VoxShape {
     pub out_rate: u32,
     pub sr_boundaries: Vec<u32>,
     pub special: SpecialTokens,
+    /// The token that closes the audio (`voxcpm2.audio_end_token`), which the prompt layout never writes.
+    pub audio_end: u32,
     pub inference_cfg: f32,
     /// The rotation's base: every rotating stack turns by `position / factor[i] · theta^(-2i / head_dim)`, its two
     /// halves rotated as NeoX, the factors LongRoPE's short ones (`tslm.rope_short_factors`; a scale of one, since
@@ -152,6 +155,15 @@ impl<M: GgufMetadata> Keys<'_, M> {
     fn token(&self, key: &str) -> Result<u32, TtsRefusal> {
         u32::try_from(self.unsigned(key)?).map_err(|_| refused(format!("`{key}` is past 32 bits")))
     }
+}
+
+/// **Whether a GGUF names the `voxcpm2` family** (`general.architecture`, ADR-0070): the road a file takes is chosen by
+/// it, and [`VoxShape::of_gguf`] then admits or refuses the file by name.
+#[must_use]
+pub fn names_voxcpm2<M: GgufMetadata>(metadata: &M) -> bool {
+    Keys(metadata)
+        .text("general.architecture")
+        .is_ok_and(|family| family == ARCHITECTURE)
 }
 
 impl VoxShape {
@@ -279,6 +291,7 @@ impl VoxShape {
                 ref_start: keys.token("voxcpm2.ref_audio_start_token")?,
                 ref_end: keys.token("voxcpm2.ref_audio_end_token")?,
             },
+            audio_end: keys.token("voxcpm2.audio_end_token")?,
             inference_cfg: keys.float("voxcpm2.cfm.inference_cfg_rate")?,
             rope_theta: theta,
             base_lm,
@@ -287,6 +300,64 @@ impl VoxShape {
             dit,
             vae,
         })
+    }
+
+    /// **The `voxcpm2` profile's block of this shape** (metadata version 11): what a backend cuts its engine by, with
+    /// no file reader.
+    ///
+    /// # Errors
+    ///
+    /// A figure past 32 bits, or a block the profile does not admit.
+    pub fn metadata_block(&self) -> Result<VoxMetadata, TtsRefusal> {
+        let word = |value: usize| {
+            u32::try_from(value).map_err(|_| refused(format!("{value} is past 32 bits")))
+        };
+        let words = |values: &[usize]| -> Result<Vec<u32>, TtsRefusal> {
+            values.iter().map(|value| word(*value)).collect()
+        };
+        let stack = |shape: &StackShape| -> Result<VoxStackMetadata, TtsRefusal> {
+            Ok(VoxStackMetadata {
+                layers: word(shape.layers)?,
+                width: word(shape.width)?,
+                heads: word(shape.heads)?,
+                kv_heads: word(shape.kv_heads)?,
+                head_dim: word(shape.head_dim)?,
+                ffn: word(shape.ffn)?,
+                eps_bits: shape.eps.to_bits(),
+                rope: shape.rope,
+            })
+        };
+        let block = VoxMetadata {
+            base_lm: stack(&self.base_lm)?,
+            residual_lm: stack(&self.residual_lm)?,
+            encoder: stack(&self.encoder)?,
+            dit: stack(&self.dit)?,
+            vocab: word(self.vocab)?,
+            patch_frames: word(self.patch_frames)?,
+            latent_width: word(self.latent_width)?,
+            fsq_latent: word(self.fsq_latent)?,
+            fsq_scale_bits: self.fsq_scale.to_bits(),
+            max_length: word(self.max_length)?,
+            rope_theta_bits: self.rope_theta.to_bits(),
+            inference_cfg_bits: self.inference_cfg.to_bits(),
+            vae_latent_dim: word(self.vae.latent_dim)?,
+            vae_decoder_dim: word(self.vae.decoder_dim)?,
+            vae_decoder_rates: words(&self.vae.decoder_rates)?,
+            vae_depthwise: self.vae.depthwise,
+            vae_encoder_dim: word(self.vae_encoder_dim)?,
+            vae_encoder_rates: words(&self.vae_encoder_rates)?,
+            reference_rate: self.reference_rate,
+            out_rate: self.out_rate,
+            sr_boundaries: self.sr_boundaries.clone(),
+            audio_start: self.special.audio_start,
+            audio_end: self.audio_end,
+            ref_start: self.special.ref_start,
+            ref_end: self.special.ref_end,
+        };
+        block
+            .admit()
+            .map_err(|error| refused(format!("the VoxCPM2 block is refused: {error}")))?;
+        Ok(block)
     }
 
     /// The latent values of one patch (`frames × width`, 256 for VoxCPM2).

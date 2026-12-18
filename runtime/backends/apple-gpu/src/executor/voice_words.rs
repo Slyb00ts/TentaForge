@@ -22,7 +22,7 @@ const LENGTH_SCALE_MAX: f32 = 4.0;
 
 impl AppleBackend {
     /// The sealed model a voice word names, held to the envelope it was begun under.
-    fn voice_model(
+    pub(super) fn voice_model(
         &self,
         model: ModelHandle,
         context: &ModelLoadContextRepr,

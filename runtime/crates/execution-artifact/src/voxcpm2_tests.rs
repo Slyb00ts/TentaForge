@@ -1,0 +1,396 @@
+// =============================================================================
+// File: voxcpm2_tests.rs
+// Description: The VoxCPM2 profile's codec tests: the block against its independent golden, the one placement rule, a small release's metadata built, encoded, finalized into a manifest and decoded back, and the refusals of every rule the amendment adds.
+// Example: cargo test -p tenta-execution-artifact voxcpm2
+// =============================================================================
+
+use super::super::CONSTANTS_SPAN_KIND;
+use super::*;
+use crate::{
+    AdmittedSourceDescriptor, BindingSchemaExpectation, ResidentProfile, chunk_leaves,
+    resident_profiles,
+};
+use tenta_core_types::SchemaId;
+
+fn hash(name: &str, value: u8) -> ContentHash {
+    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+}
+
+fn stack(layers: u32, width: u32, ffn: u32, rope: bool) -> VoxStackMetadata {
+    VoxStackMetadata {
+        layers,
+        width,
+        heads: 16,
+        kv_heads: 2,
+        head_dim: 128,
+        ffn,
+        eps_bits: 0x3727_c5ac,
+        rope,
+    }
+}
+
+/// The block of `cstr/voxcpm2-GGUF`'s `Q8_0` release, as `goldens/profile-bodies.json` (`voxcpm2_v11`) states it.
+fn release_block() -> VoxMetadata {
+    VoxMetadata {
+        base_lm: stack(28, 2048, 6144, true),
+        residual_lm: stack(8, 2048, 6144, false),
+        encoder: stack(12, 1024, 4096, true),
+        dit: stack(12, 1024, 4096, true),
+        vocab: 73_448,
+        patch_frames: 4,
+        latent_width: 64,
+        fsq_latent: 512,
+        fsq_scale_bits: 9.0_f32.to_bits(),
+        max_length: 8192,
+        rope_theta_bits: 10_000.0_f32.to_bits(),
+        inference_cfg_bits: 2.0_f32.to_bits(),
+        vae_latent_dim: 64,
+        vae_decoder_dim: 2048,
+        vae_decoder_rates: vec![8, 6, 5, 2, 2, 2],
+        vae_depthwise: true,
+        vae_encoder_dim: 128,
+        vae_encoder_rates: vec![2, 5, 8, 8],
+        reference_rate: 16_000,
+        out_rate: 48_000,
+        sr_boundaries: vec![20_000, 30_000, 40_000],
+        audio_start: 101,
+        audio_end: 102,
+        ref_start: 103,
+        ref_end: 104,
+    }
+}
+
+fn profile() -> &'static ResidentProfile {
+    resident_profiles()
+        .expect("registry")
+        .iter()
+        .find(|profile| profile.name == crate::VOXCPM2_PROFILE_NAME)
+        .expect("the VoxCPM2 profile")
+}
+
+/// The bytes a tensor of `dimensions` stores in `encoding`.
+fn stored(encoding: u32, dimensions: &[u64]) -> u64 {
+    let rows: u64 = dimensions[1..].iter().product();
+    let (values, bytes) = match encoding {
+        VOX_F32 => (1, 4),
+        VOX_F16 => (1, 2),
+        _ => (32, 34),
+    };
+    rows * dimensions[0] / values * bytes
+}
+
+/// A small release: a step matrix whose rows pad, a vector, a half matrix and a `Q8_0` matrix of no whole step, laid
+/// as the arena's builder lays them (the one placement and packing rules), their file ranges back to back.
+fn sources(artifact: &ContentHash) -> (Vec<ResidentMetadataSource>, u64) {
+    let tensors: [(&str, u32, Vec<u64>); 4] = [
+        ("tslm.blk.0.attn_q.weight", VOX_Q8_0, vec![256, 40]),
+        ("tslm.blk.0.attn_norm.weight", VOX_F32, vec![256]),
+        ("locdit.time_mlp.weight", VOX_F16, vec![16, 3]),
+        ("vae.decoder.weight", VOX_Q8_0, vec![64, 3]),
+    ];
+    let mut file = 0_u64;
+    let mut cursor = 0_u64;
+    let mut out = Vec::new();
+    for (index, (name, encoding, dimensions)) in tensors.into_iter().enumerate() {
+        let length = stored(encoding, &dimensions);
+        let placement = vox_placement(encoding, &dimensions, length).expect("placement");
+        let offset = vox_plane_offset(cursor).expect("offset");
+        out.push(ResidentMetadataSource {
+            name: name.to_owned(),
+            source_artifact_hash: artifact.clone(),
+            source_byte_offset: file,
+            source_byte_length: length,
+            source_dimensions: dimensions,
+            source_encoding: encoding,
+            source_content_hash: hash("tentaforge-model-source", index as u8 + 1),
+            destination_span: WEIGHTS_SPAN_KIND,
+            destination_offset: offset,
+            destination_length: placement.length,
+            destination_rows: placement.rows,
+            destination_columns: placement.columns,
+            destination_groups: placement.groups,
+            destination_encoding: placement.encoding,
+            destination_group_shift: placement.group_shift,
+            destination_row_padding: placement.row_padding,
+            destination_block_bytes: placement.block_bytes,
+            destination_alignment: VOX_PLANE_ALIGNMENT,
+        });
+        file += length;
+        cursor = offset + placement.length;
+    }
+    (out, file)
+}
+
+struct Fixture {
+    metadata: ResidentMetadata,
+    admitted: AdmittedSourceDescriptor,
+    snapshot: ContentHash,
+    binding: BindingSchemaExpectation,
+}
+
+fn fixture() -> Fixture {
+    let identity = hash("gguf-artifact", 5);
+    let (sources, length) = sources(&identity);
+    let snapshot = hash("model-snapshot", 6);
+    let metadata =
+        vox_resident_metadata(release_block(), snapshot.clone(), sources).expect("the metadata");
+    Fixture {
+        metadata,
+        admitted: AdmittedSourceDescriptor { identity, length },
+        snapshot,
+        binding: BindingSchemaExpectation {
+            id: "decode-v1".to_owned(),
+            version: 1,
+            hash: hash("binding-schema", 7),
+        },
+    }
+}
+
+impl Fixture {
+    fn context<'a>(
+        &'a self,
+        manifest: Option<&'a crate::ExecutionManifest>,
+    ) -> ResidentMetadataContext<'a> {
+        ResidentMetadataContext {
+            profile: profile(),
+            manifest,
+            admitted_source: &self.admitted,
+            expected_model_snapshot: &self.snapshot,
+            expected_binding_schema: &self.binding,
+        }
+    }
+
+    fn encode(&self, metadata: &ResidentMetadata) -> ExecutionArtifactResult<Vec<u8>> {
+        metadata.encode(&self.context(None))
+    }
+
+    /// Encoded, finalized into a manifest over zero bytes, and decoded back.
+    fn round_trip(&self, metadata: &ResidentMetadata) -> ExecutionArtifactResult<ResidentMetadata> {
+        let bytes = self.encode(metadata)?;
+        let leaves = metadata
+            .sources
+            .iter()
+            .map(|source| chunk_leaves(&vec![0_u8; source.destination_length as usize]))
+            .collect();
+        let manifest = vox_manifest(metadata, &bytes, profile(), &self.binding, leaves)?;
+        let encoded = manifest.encode()?;
+        let manifest = crate::ExecutionManifest::decode(&encoded)?;
+        ResidentMetadata::decode(&bytes, &self.context(Some(&manifest)))
+    }
+}
+
+fn reason(result: ExecutionArtifactResult<impl std::fmt::Debug>) -> String {
+    format!("{:?}", result.expect_err("a refusal"))
+}
+
+/// **The block's bytes are the independent packer's.** `goldens/pack_profile_bodies.py` builds `voxcpm2-v11.bin` from
+/// `profile-bodies.json` without calling this codec.
+///
+/// **Mutation caught.** A field moved, a list without its count or a scale stored as an integer.
+#[test]
+fn the_vox_block_is_the_golden_the_python_packer_wrote() {
+    let mut writer = Writer::with_capacity(0).expect("writer");
+    release_block().encode(&mut writer);
+    assert_eq!(
+        writer.bytes,
+        include_bytes!("../goldens/voxcpm2-v11.bin").as_slice()
+    );
+    assert_eq!(release_block().to_bytes(), writer.bytes);
+    assert_eq!(release_block().encoded_len(), writer.bytes.len());
+    let mut reader = Reader {
+        bytes: &writer.bytes,
+        pos: 0,
+    };
+    assert_eq!(
+        VoxMetadata::decode(&mut reader).expect("decode"),
+        release_block()
+    );
+    assert_eq!(reader.pos, writer.bytes.len());
+}
+
+/// **The release's shape** (ADR-0071 §4): one key/value kind over both LMs' 36 layers, the base LM's geometry.
+#[test]
+fn the_shape_is_both_language_models_of_one_kind() {
+    let shape = release_block().model_shape().expect("shape");
+    assert_eq!(
+        (shape.layers, shape.hidden, shape.feed_forward),
+        (36, 2048, 6144)
+    );
+    assert_eq!(
+        (
+            shape.query_heads,
+            shape.kv_heads,
+            shape.head_dim,
+            shape.kv_elements
+        ),
+        (16, 2, 128, 256)
+    );
+    assert_eq!((shape.context, shape.vocabulary), (8192, 73_448));
+    assert!(shape.kv_layout.is_none() && shape.recurrence.is_none());
+}
+
+#[test]
+fn a_small_release_round_trips_through_the_codec_and_its_manifest() {
+    let fixture = fixture();
+    let decoded = fixture.round_trip(&fixture.metadata).expect("round trip");
+    assert_eq!(decoded, fixture.metadata);
+    assert_eq!(decoded.schedule_class, VOX_SCHEDULE_CLASS);
+    assert!(decoded.layers.is_empty() && decoded.regions.is_empty());
+    let bytes = fixture.encode(&fixture.metadata).expect("bytes");
+    assert_eq!(&bytes[..28], VOX_METADATA_DOMAIN);
+    // the step matrix pads 40 rows to 64, one step each; the vector follows on the next boundary
+    let step = &decoded.sources[0];
+    assert_eq!(
+        (
+            step.destination_encoding,
+            step.destination_rows,
+            step.destination_row_padding
+        ),
+        (VOX_Q8_STEP, 64, 24)
+    );
+    assert_eq!(step.destination_length, 64 * 272);
+    assert_eq!(decoded.sources[1].destination_offset, 64 * 272);
+    assert_eq!(
+        decoded.sources[2].destination_offset,
+        (64 * 272 + 1024_u64).next_multiple_of(256)
+    );
+    // a `Q8_0` matrix of no whole step is kept as stored
+    let kept = &decoded.sources[3];
+    assert_eq!(
+        (kept.destination_encoding, kept.destination_length),
+        (VOX_Q8_0, 3 * 2 * 34)
+    );
+    assert_eq!(
+        vox_weight_length(&decoded).expect("length"),
+        (kept.destination_offset + kept.destination_length).next_multiple_of(256)
+    );
+}
+
+/// **The placement rule refuses what no row keeps.**
+///
+/// **Mutation caught.** The step taken for a row of no whole step, or a length not held to the rows.
+#[test]
+fn the_placement_refuses_an_encoding_or_a_length_no_row_keeps() {
+    assert!(vox_placement(1, &[256, 2], 1024).is_err(), "BF16");
+    assert!(
+        vox_placement(VOX_Q8_0, &[48, 2], 2 * 51).is_err(),
+        "half blocks"
+    );
+    assert!(
+        vox_placement(VOX_Q8_0, &[256, 2], 2 * 272 + 1).is_err(),
+        "a length"
+    );
+    assert!(vox_placement(VOX_F32, &[], 0).is_err(), "no dimension");
+    assert!(vox_placement(VOX_F32, &[4, 0], 0).is_err(), "no row");
+    let half = vox_placement(VOX_F16, &[512, 3], 512 * 3 * 2).expect("F16");
+    assert_eq!(
+        (half.encoding, half.groups, half.group_shift),
+        (VOX_F16, 0, 0)
+    );
+    let step = vox_placement(VOX_Q8_0, &[512, 33], 33 * 16 * 34).expect("step");
+    assert_eq!(
+        (step.rows, step.groups, step.group_shift, step.length),
+        (64, 2, 5, 64 * 2 * 272)
+    );
+}
+
+#[test]
+fn the_profile_is_four_rows_on_its_own_schedule() {
+    let body = profile().decode_body().expect("body");
+    assert_eq!(body.profile_kind, crate::ResidentProfileKind::VoxCpm2);
+    assert_eq!(body.recipes[0].formats, crate::vox_format_recipes());
+    assert_eq!(body.recipes[0].formats.len(), 4);
+    assert_eq!(body.profile_kind.schedule_class(), VOX_SCHEDULE_CLASS);
+    assert!(!body.profile_kind.is_mixed() && !body.profile_kind.interleaves());
+}
+
+/// **Every rule of the block is held**, each by the block that breaks it.
+///
+/// **Mutation caught.** A rule dropped from `admit`.
+#[test]
+fn the_block_refuses_what_the_amendment_refuses() {
+    type Break = (&'static str, fn(&mut VoxMetadata));
+    let broken: [Break; 12] = [
+        ("no layer", |v| v.base_lm.layers = 0),
+        ("heads not a multiple of the key heads", |v| {
+            v.dit.kv_heads = 3;
+        }),
+        ("an odd head", |v| v.encoder.head_dim = 127),
+        ("a NaN epsilon", |v| v.dit.eps_bits = f32::NAN.to_bits()),
+        ("two key/value kinds", |v| v.residual_lm.kv_heads = 4),
+        ("no vocabulary", |v| v.vocab = 0),
+        ("a zero FSQ scale", |v| v.fsq_scale_bits = 0),
+        ("a negative guidance", |v| {
+            v.inference_cfg_bits = (-1.0_f32).to_bits();
+        }),
+        ("no decoder rate", |v| v.vae_decoder_rates.clear()),
+        ("a rate past the bound", |v| v.vae_encoder_rates[0] = 65),
+        ("unsorted boundaries", |v| v.sr_boundaries.swap(0, 1)),
+        ("two tokens alike", |v| v.audio_end = v.audio_start),
+    ];
+    for (name, mutate) in broken {
+        let mut block = release_block();
+        mutate(&mut block);
+        assert!(block.admit().is_err(), "{name} must be refused");
+    }
+    assert!(release_block().admit().is_ok());
+}
+
+#[test]
+fn the_structure_refuses_a_moved_plane_a_kept_step_and_a_constant() {
+    let fixture = fixture();
+    let mut moved = fixture.metadata.clone();
+    moved.sources[1].destination_offset += 256;
+    assert!(reason(fixture.encode(&moved)).contains("layout is invalid"));
+    let mut kept = fixture.metadata.clone();
+    kept.sources[0].destination_encoding = VOX_Q8_0;
+    assert!(reason(fixture.encode(&kept)).contains("layout is invalid"));
+    let mut constant = fixture.metadata.clone();
+    constant.sources[1].destination_span = CONSTANTS_SPAN_KIND;
+    assert!(reason(fixture.encode(&constant)).contains("layout is invalid"));
+    let mut twice = fixture.metadata.clone();
+    twice.sources[3].name = twice.sources[2].name.clone();
+    assert!(reason(fixture.encode(&twice)).contains("not unique"));
+    let mut past = fixture.metadata.clone();
+    past.sources[3].source_byte_offset = fixture.admitted.length;
+    assert!(reason(fixture.encode(&past)).contains("bounds are invalid"));
+    let mut overlapping = fixture.metadata.clone();
+    overlapping.sources[1].source_byte_offset = 0;
+    assert!(reason(fixture.encode(&overlapping)).contains("overlap"));
+    let mut seated = fixture.metadata.clone();
+    seated
+        .regions
+        .push(crate::metadata::ResidentRegionMetadata {
+            region_ordinal: 0,
+            region_kind: 0,
+            state_role: 1,
+            layer_start: 0,
+            layer_count: 0,
+        });
+    assert!(reason(fixture.encode(&seated)).contains("header is not canonical"));
+    let mut reshaped = fixture.metadata.clone();
+    reshaped.shape.layers = 28;
+    assert!(reason(fixture.encode(&reshaped)).contains("header is not canonical"));
+}
+
+/// **The block and version 11 are VoxCPM2's alone**, and VoxCPM2's profile takes no other block.
+#[test]
+fn a_vox_block_is_refused_under_another_profile() {
+    let fixture = fixture();
+    let voice = resident_profiles()
+        .expect("registry")
+        .iter()
+        .find(|profile| profile.name == "post-norm-encoder")
+        .expect("post-norm");
+    let context = ResidentMetadataContext {
+        profile: voice,
+        manifest: None,
+        admitted_source: &fixture.admitted,
+        expected_model_snapshot: &fixture.snapshot,
+        expected_binding_schema: &fixture.binding,
+    };
+    assert!(fixture.metadata.encode(&context).is_err());
+    let mut bare = fixture.metadata.clone();
+    bare.vox = None;
+    assert!(reason(fixture.encode(&bare)).contains("carries the VoxCPM2 block"));
+}

@@ -336,6 +336,49 @@ struct Sealed {
     binding: ModelBinding,
 }
 
+/// **What an executor's session keeps beside it** ([`PluginSession::into_executor`]): the drafter, the sealed model, the
+/// peer devices, the port, the registration and the source, dropped in that order (fields drop in declaration order),
+/// and the model words a served model still asks while its executor runs.
+pub(crate) struct KeptSession {
+    _drafter: Option<HeldDrafter>,
+    sealed: Sealed,
+    _peer_devices: Vec<DeviceFront>,
+    port: Rc<ModelPort>,
+    _registration: Rc<dyn std::any::Any>,
+    _source: Option<Rc<OriginalPreparedSourceSlot>>,
+    source_parent: Rc<SourceParent>,
+    source_row: usize,
+    _member_relay: Option<Rc<tenta_serving::member::GroupRelay>>,
+    _tower: Option<HeldTower>,
+}
+
+impl KeptSession {
+    /// **A reference recording's latent patches** (ABI 87, group 51 `encode_reference`): `samples` whole patches at the
+    /// model's reference rate, `latents` their patches frame-major; answers the patch count.
+    pub(crate) fn encode_reference(&self, samples: &[f32], latents: &mut [f32]) -> io::Result<u64> {
+        let doing = "encoding a reference recording";
+        sourced(&self.source_parent, self.source_row, doing, |source| {
+            let call = self
+                .port
+                .try_begin_call(ModelOperation::EncodeReference)
+                .map_err(|refusal| refused(doing, &refusal))?;
+            let ModelCall::EncodeReference(call) = call else {
+                return Err(wrong_call(ModelOperation::EncodeReference, &call));
+            };
+            let mut prepared = call
+                .prepare(source, SECURITY, &self.sealed.front)
+                .map_err(|refusal| refused(doing, &refusal))?;
+            prepared
+                .check_authenticated_owner()
+                .map_err(|refusal| refused(doing, &refusal))?;
+            prepared
+                .dispatch_encode_reference(samples, latents)
+                .settle_with(|result| result)
+                .map_err(|refusal| refused(doing, &refusal))
+        })
+    }
+}
+
 pub(crate) struct OriginalPublicationBody {
     execution: Option<ExecutionFront>,
     port: Option<Rc<ModelPort>>,
@@ -7384,6 +7427,130 @@ impl PluginHost {
         Ok(session)
     }
 
+    /// **Loads a VoxCPM2 file as a resident speech model on `seats` seat ids of its own row** (ADR-0071, TF-P02-082):
+    /// the artifact's chunks written through the same begin, write and seal words every model takes, under the profile
+    /// `voxcpm2`, its seats' keys, values and stream state records of one pool under `pool` (`POOL_ONE_BUDGET` and `P`
+    /// where the plan names the one-budget accounting). The row is the command's only one.
+    pub(crate) fn load_voxcpm2(
+        &self,
+        artifact: &tenta_serving::voxcpm2_artifact::VoxArtifact,
+        file: &[u8],
+        seats: u32,
+        pool: (u32, u64),
+    ) -> io::Result<PluginSession> {
+        let slot: SourceBody = Rc::new(OriginalPreparedSourceSlot::prepare(
+            0,
+            tenta_serving::moe_artifact::RoutedEngine::Declared,
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::AMD_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges::NONE,
+            ),
+        ));
+        let startup = self
+            .startup
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| io::Error::other("the original startup construction is absent"))?;
+        let published = PublishedSources::publish(
+            &self.execution,
+            &self.port,
+            self.ordinal.get(),
+            &[],
+            startup,
+            std::slice::from_ref(&slot),
+        )
+        .map_err(|refusal| refusal.error)?;
+        *self.sources.borrow_mut() = Some(published);
+        let opened = self
+            .sources
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the VoxCPM2 source parent is not published"))?
+            .take(&slot)?;
+        let manifest = artifact
+            .manifest
+            .encode()
+            .map_err(|error| io::Error::other(format!("encoding the VoxCPM2 manifest: {error}")))?;
+        let address = artifact.manifest.content_address().map_err(|error| {
+            io::Error::other(format!("addressing the VoxCPM2 manifest: {error}"))
+        })?;
+        let load = LoadArtifact {
+            hash: ContentHashRepr::of(&address)
+                .map_err(|refusal| refused("the VoxCPM2 manifest's hash", &refusal))?,
+            snapshot: artifact
+                .load_snapshot()
+                .map_err(|refusal| io::Error::other(refusal.to_string()))?,
+            destinations: destination_encodings(
+                artifact
+                    .manifest
+                    .tensors
+                    .iter()
+                    .map(|tensor| tensor.encoding),
+            ),
+            manifest,
+        };
+        let policy = WorkspacePolicyRepr {
+            struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+            pool_kind: pool.0,
+            pool_reserved: 0,
+            pool_value: pool.1,
+            weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
+            weights_on_card_value: 0,
+            kv_in_host: 0,
+            seats,
+            seats_reserved: 0,
+            selected_context: u64::from(
+                artifact
+                    .block()
+                    .map_err(|refusal| io::Error::other(refusal.to_string()))?
+                    .max_length,
+            ),
+            prefill_chunk_tokens: 64,
+        };
+        let vocabulary = u32::try_from(artifact.metadata.shape.vocabulary)
+            .map_err(|_| io::Error::other("the VoxCPM2 vocabulary does not fit"))?;
+        let mut body = slot.borrow_original_mut()?;
+        let session = PluginSession::over_fronts(
+            self.chosen,
+            &mut body.publication,
+            self.execution.clone(),
+            Rc::clone(&self.port),
+            opened,
+            &load,
+            &policy,
+            None,
+            None,
+            |write| {
+                artifact
+                    .for_each_chunk(file, |component, offset, bytes, hash| {
+                        write(LoadChunk {
+                            component,
+                            offset,
+                            bytes,
+                            hash: ContentHashRepr::of(&hash).map_err(|refusal| {
+                                ServingRefusal::ExecutorRefused {
+                                    subject: "a VoxCPM2 chunk's hash",
+                                    reason: refusal.to_string(),
+                                }
+                            })?,
+                        })
+                        .map_err(|error| {
+                            ServingRefusal::ExecutorRefused {
+                                subject: "a VoxCPM2 chunk",
+                                reason: error.to_string(),
+                            }
+                        })
+                    })
+                    .map_err(|refusal| io::Error::other(refusal.to_string()))
+            },
+            vocabulary,
+            None,
+            Rc::clone(&self.registration),
+        )?;
+        drop(body);
+        Ok(session)
+    }
+
     /// **Plans the vision tower `--mmproj` names, before any placement is read** (TF-P02-136,
     /// ADR-0065): the backend must declare `tower-attachment` (ABI 38), the file must be a
     /// `qwen3vl_merger` mmproj the vision artifact admits, and from here every placement report of
@@ -8884,6 +9051,32 @@ impl PluginSession {
         })
     }
 
+    /// **What the resident speech-patches model is** (ABI 87 group 51, `get_speech_patches`), asked once after the load.
+    pub(crate) fn speech_patches_info(
+        &self,
+    ) -> io::Result<tenta_serving::plugin::SpeechPatchesInfoRepr> {
+        let doing = "asking the speech model what it is";
+        sourced(&self.source_parent, self.source_row, doing, |source| {
+            let call = self
+                .port
+                .try_begin_call(ModelOperation::GetSpeechPatches)
+                .map_err(|refusal| refused(doing, &refusal))?;
+            let ModelCall::GetSpeechPatches(call) = call else {
+                return Err(wrong_call(ModelOperation::GetSpeechPatches, &call));
+            };
+            let mut prepared = call
+                .prepare(source, SECURITY, &self.sealed.front)
+                .map_err(|refusal| refused(doing, &refusal))?;
+            prepared
+                .check_authenticated_owner()
+                .map_err(|refusal| refused(doing, &refusal))?;
+            prepared
+                .dispatch_get_speech_patches()
+                .settle_with(|result| result)
+                .map_err(|refusal| refused(doing, &refusal))
+        })
+    }
+
     /// **One request spoken** (ABI 35, `synthesize`): the number of samples written into `samples`.
     pub(crate) fn speak(
         &self,
@@ -9522,17 +9715,18 @@ impl PluginSession {
         // relay last, after the model whose link it carries.
         Ok((
             executor,
-            Box::new((
-                drafter,
+            Box::new(KeptSession {
+                _drafter: drafter,
                 sealed,
-                peer_devices,
+                _peer_devices: peer_devices,
                 port,
-                registration,
-                source,
+                _registration: registration,
+                _source: source,
                 source_parent,
-                member_relay,
-                tower,
-            )),
+                source_row,
+                _member_relay: member_relay,
+                _tower: tower,
+            }),
         ))
     }
 

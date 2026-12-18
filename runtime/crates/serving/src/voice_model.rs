@@ -434,6 +434,7 @@ mod tests {
             voice: None,
             language: None,
             steps: None,
+            reference: None,
         }
     }
 
@@ -540,6 +541,8 @@ mod tests {
             language: None,
             steps: None,
             phonemes: Some(phonemes.to_owned()),
+            reference: None,
+            stream: false,
         }
     }
 
@@ -589,6 +592,7 @@ mod tests {
                     voice: None,
                     language: None,
                     steps: None,
+                    reference: None,
                 })
                 .expect("alone");
             let batched = answer.as_ref().expect("a batched answer");

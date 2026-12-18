@@ -9575,10 +9575,42 @@ impl GraphFront {
                 }
             }
         };
+        // the requests whose head and first part went out: their body is written as it is spoken, and the
+        // connection's close ends it (a request that ends in a refusal there is cut short; its head said 200)
+        let started = RefCell::new(std::collections::HashSet::<usize>::new());
+        let mut part = |tag: usize, part: tenta_serving::VoiceAnswer| -> bool {
+            let mut streams = streams.borrow_mut();
+            let Some(ask) = streams.get_mut(&tag) else {
+                return false;
+            };
+            let mut sink = tenta_serving::http::BoundedWrite::new(&mut ask.stream);
+            let written = if started.borrow_mut().insert(tag) {
+                tenta_serving::HttpResponse::bytes(part.content_type, part.body)
+                    .with_license(part.license)
+                    .with_voice_notes(part.seed, None)
+                    .open_length()
+                    .write_to(&mut sink)
+            } else {
+                std::io::Write::write_all(&mut sink, &part.body)
+                    .and_then(|()| std::io::Write::flush(&mut sink))
+                    .map_err(|error| ServingRefusal::Transport {
+                        at: "response body",
+                        kind: error.kind(),
+                    })
+            };
+            // A part that did not reach its client in whole ends the request: its stream is never written again
+            // (a missing piece would misalign every sample after it) and its seat is given back.
+            written.is_ok()
+        };
         let mut finish = |tag: usize, answer: ServingResult<tenta_serving::VoiceAnswer>| {
             let Some(mut ask) = streams.borrow_mut().remove(&tag) else {
                 return;
             };
+            if started.borrow_mut().remove(&tag) {
+                // the body went out as it was spoken; dropping the stream closes it
+                (report.borrow_mut())(answer.map(|_| ()));
+                return;
+            }
             let response = match &answer {
                 Ok(answer) => {
                     tenta_serving::HttpResponse::bytes(answer.content_type, answer.body.clone())
@@ -9591,7 +9623,7 @@ impl GraphFront {
             drop(response.write_to(&mut tenta_serving::http::BoundedWrite::new(&mut ask.stream)));
             (report.borrow_mut())(answer.map(|_| ()));
         };
-        let outcome = model.synthesize_stream(&mut intake, &mut finish);
+        let outcome = model.synthesize_stream_parts(&mut intake, &mut part, &mut finish);
         match failure {
             Some(refusal) => Err(refusal),
             None => outcome,

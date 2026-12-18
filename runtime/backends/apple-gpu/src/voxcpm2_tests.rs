@@ -7,21 +7,22 @@
 //! **Ignored, and loud when an input is missing.** `voxcpm2/voxcpm2-q8_0.gguf` is the catalogue's pinned release (the
 //! engine downloads it), `voxcpm2/reference/cpu-float32/text.pl03-station.s1234.json` upstream's dump on the CPU.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::open;
-use crate::voxcpm2::{
-    PlaneAt, PlaneForm, VoxDims, VoxEngine, VoxRequest, VoxRoom, VoxRow, VoxStack,
-};
+use crate::placement::{CacheKind, SeatPlan};
+use crate::voxcpm2::{VoxEngine, VoxRequest, VoxRow};
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_execution_artifact::vox_resident_metadata;
+use tenta_model_formats::GgufMetadata;
 use tenta_tts::voxcpm2::flow;
 use tenta_tts::voxcpm2::layout::{SpeechPrompt, Voice};
 use tenta_voxcpm2::oracle::{FlowRequest, Oracle};
 use tenta_voxcpm2::reference::{ReferenceCase, error, frame_major};
-use tenta_voxcpm2::resident::{GROUP_SHIFT, ResidentArena, ResidentForm};
-use tenta_voxcpm2::shape::{StackShape, VoxShape};
+use tenta_voxcpm2::resident::ResidentArena;
+use tenta_voxcpm2::shape::VoxShape;
 use tenta_voxcpm2::weights::GgufTensors;
 
 fn release() -> &'static Path {
@@ -35,74 +36,61 @@ fn station() -> ReferenceCase {
     .expect("upstream's dump of the station sentence")
 }
 
-fn stack(shape: &StackShape) -> VoxStack {
-    VoxStack {
-        stem: shape.stem.to_owned(),
-        layers: shape.layers,
-        width: shape.width,
-        heads: shape.heads,
-        kv_heads: shape.kv_heads,
-        head_dim: shape.head_dim,
-        ffn: shape.ffn,
-        eps: shape.eps,
-        rope: shape.rope,
+/// **A plan of `seats` seat ids** over a pool that holds every seat's whole window, no budget (the caches grow with use).
+fn plan(seats: usize, window: usize) -> SeatPlan {
+    SeatPlan {
+        seats,
+        window,
+        pool_blocks: seats * window / 16,
+        cache: CacheKind::Half,
+        recurrent_state_f32: false,
+        budget: None,
+        account_cap: 0,
+        owner: 0,
     }
 }
 
-fn dims(shape: &VoxShape) -> VoxDims {
-    VoxDims {
-        vocab: shape.vocab,
-        base: stack(&shape.base_lm),
-        residual: stack(&shape.residual_lm),
-        encoder: stack(&shape.encoder),
-        dit: stack(&shape.dit),
-        latent: shape.latent_width,
-        frames: shape.patch_frames,
-        fsq: shape.fsq_latent,
-        fsq_scale: shape.fsq_scale,
-        rope_theta: shape.rope_theta,
-        vae: shape.vae.clone(),
-        encoder_dim: shape.vae_encoder_dim,
-        encoder_rates: shape.vae_encoder_rates.clone(),
-        sr_bucket: shape.sr_bucket(),
-        sr_buckets: shape.sr_boundaries.len() + 1,
-        max_positions: shape.max_length,
-    }
+/// The engine over the release's resident arena, and the arena it reads.
+fn engine(device: &MetalDevice, seats: usize) -> (VoxShape, VoxEngine, MetalBuffer) {
+    engine_under(device, seats, None)
 }
 
-/// The engine over the release's resident arena.
-fn engine(device: &MetalDevice, room: VoxRoom) -> (VoxShape, VoxEngine) {
+/// **The engine as a served load cuts it** (`VoxEngine::of_resident`): the release's resident metadata (its VoxCPM2
+/// block and the arena builder's sources), the arena sealed and read in place at a weights span starting at zero, its
+/// pool under one budget of `budget` bytes where one is named.
+fn engine_under(
+    device: &MetalDevice,
+    seats: usize,
+    budget: Option<u64>,
+) -> (VoxShape, VoxEngine, MetalBuffer) {
     let mut file = GgufTensors::open(release()).expect("the release");
     let shape = VoxShape::of_gguf(file.header()).expect("its shape");
+    let hash = ContentHash::new(
+        SchemaId::new("voxcpm2-resident-plane", 1).expect("a schema"),
+        [0; 32],
+    );
+    let sources = ResidentArena::plan(file.header().tensors(), file.data_offset(), &hash, |_| {
+        Ok(hash.clone())
+    })
+    .expect("its plan")
+    .into_iter()
+    .map(|planned| planned.record)
+    .collect();
+    let metadata = vox_resident_metadata(shape.metadata_block().expect("its block"), hash, sources)
+        .expect("its metadata");
     let arena = ResidentArena::of_gguf(&mut file).expect("its arena");
     let mut buffer: MetalBuffer = device
         .allocate(arena.bytes.len())
         .expect("the arena's memory");
     buffer.as_bytes_mut().copy_from_slice(&arena.bytes);
-    let planes: BTreeMap<String, PlaneAt> = arena
-        .planes
-        .iter()
-        .map(|plane| {
-            let form = match plane.form {
-                ResidentForm::Q8Step => PlaneForm::Q8Step { shift: GROUP_SHIFT },
-                ResidentForm::Q8_0 => PlaneForm::Q8_0,
-                ResidentForm::F16 => PlaneForm::F16,
-                ResidentForm::F32 => PlaneForm::F32,
-            };
-            let at = PlaneAt {
-                offset: plane.offset,
-                bytes: plane.bytes,
-                form,
-                rows: plane.rows,
-                cols: plane.cols,
-            };
-            (plane.name.clone(), at)
-        })
-        .collect();
     let started = Instant::now();
-    let engine = VoxEngine::new(device, dims(&shape), buffer, &planes, room).expect("the engine");
+    let plan = SeatPlan {
+        budget,
+        ..plan(seats, shape.max_length)
+    };
+    let engine = VoxEngine::of_resident(device, &metadata, 0, &buffer, plan).expect("the engine");
     eprintln!("engine built in {:.2} s", started.elapsed().as_secs_f64());
-    (shape, engine)
+    (shape, engine, buffer)
 }
 
 /// A patch's noise, frame-major (the oracle draws it channel-major, upstream's `(latent, frames)`).
@@ -137,13 +125,7 @@ fn request(shape: &VoxShape, ids: usize) -> (FlowRequest, VoxRequest) {
 fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine) = engine(
-        device,
-        VoxRoom {
-            seats: 4,
-            positions: 512,
-        },
-    );
+    let (shape, mut engine, arena) = engine(device, 4);
     let oracle = Oracle::load(release()).expect("the oracle");
     let case = station();
     let ids = case.ids();
@@ -152,10 +134,10 @@ fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
     let mut seat = oracle
         .prefill(&prompt, &flow_request)
         .expect("the oracle's seat");
-    let slot = engine.acquire().expect("a seat");
+    let slot = engine.acquire(device).expect("a seat").expect("a free id");
     let started = Instant::now();
     engine
-        .prefill(device, slot, &prompt, &request)
+        .prefill(device, &arena, slot, &prompt, &request)
         .expect("the prompt's pass");
     eprintln!(
         "prompt of {} positions in {:.1} ms",
@@ -180,13 +162,15 @@ fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
         let out = engine
             .step(
                 device,
+                &arena,
                 &[VoxRow {
                     seat: slot,
                     noise: &x,
                 }],
             )
             .expect("a round")
-            .remove(0);
+            .remove(0)
+            .expect("the row");
         times.push(started.elapsed().as_secs_f64());
         let reference = if oracle_done {
             None
@@ -240,13 +224,7 @@ fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
 fn voxcpm2_a_rows_patch_is_its_own() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine) = engine(
-        device,
-        VoxRoom {
-            seats: 8,
-            positions: 512,
-        },
-    );
+    let (shape, mut engine, arena) = engine(device, 8);
     let ids = station().ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
     let short = SpeechPrompt::build(
@@ -260,9 +238,9 @@ fn voxcpm2_a_rows_patch_is_its_own() {
         min_patches: 4,
         ..request
     };
-    let alone = engine.acquire().expect("a seat");
+    let alone = engine.acquire(device).expect("a seat").expect("a free id");
     engine
-        .prefill(device, alone, &prompt, &request)
+        .prefill(device, &arena, alone, &prompt, &request)
         .expect("a prompt");
     let mut solo = Vec::new();
     for patch in 0..3 {
@@ -271,21 +249,25 @@ fn voxcpm2_a_rows_patch_is_its_own() {
             engine
                 .step(
                     device,
+                    &arena,
                     &[VoxRow {
                         seat: alone,
                         noise: &x,
                     }],
                 )
                 .expect("a round")
-                .remove(0),
+                .remove(0)
+                .expect("the row"),
         );
     }
-    engine.release(alone);
-    let seats: Vec<usize> = (0..5).map(|_| engine.acquire().expect("a seat")).collect();
+    engine.retire(alone).expect("a retire");
+    let seats: Vec<usize> = (0..5)
+        .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
+        .collect();
     for (index, seat) in seats.iter().enumerate() {
         let which = if index == 2 { &prompt } else { &short };
         engine
-            .prefill(device, *seat, which, &request)
+            .prefill(device, &arena, *seat, which, &request)
             .expect("a prompt");
     }
     for (patch, expected) in solo.iter().enumerate() {
@@ -308,8 +290,8 @@ fn voxcpm2_a_rows_patch_is_its_own() {
                 noise: x,
             })
             .collect();
-        let batch = engine.step(device, &rows).expect("a round");
-        let beside = &batch[2];
+        let batch = engine.step(device, &arena, &rows).expect("a round");
+        let beside = batch[2].as_ref().expect("the row");
         assert!(
             beside
                 .samples
@@ -324,6 +306,36 @@ fn voxcpm2_a_rows_patch_is_its_own() {
             "patch {patch}: the row beside four others is not the row alone"
         );
     }
+    // a seat released and prefilled again without `acquire_seat` (the executor's anchor) starts its stream from zero
+    // contexts, not the tail of the request it spoke before
+    let lent = seats[0];
+    engine.release(lent).expect("a release");
+    engine
+        .prefill(device, &arena, lent, &prompt, &request)
+        .expect("a prompt on a seat lent again");
+    for (patch, expected) in solo.iter().enumerate() {
+        let x = noise(&shape, 7, patch as u32);
+        let again = engine
+            .step(
+                device,
+                &arena,
+                &[VoxRow {
+                    seat: lent,
+                    noise: &x,
+                }],
+            )
+            .expect("a round")
+            .remove(0)
+            .expect("the row");
+        assert!(
+            again
+                .samples
+                .iter()
+                .zip(&expected.samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "patch {patch}: a seat lent again speaks the last request's tail"
+        );
+    }
 }
 
 #[test]
@@ -331,13 +343,7 @@ fn voxcpm2_a_rows_patch_is_its_own() {
 fn voxcpm2_round_time() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine) = engine(
-        device,
-        VoxRoom {
-            seats: 16,
-            positions: 256,
-        },
-    );
+    let (shape, mut engine, arena) = engine(device, 16);
     let ids = station().ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
     let (_, request) = request(&shape, ids.len());
@@ -348,12 +354,12 @@ fn voxcpm2_round_time() {
     };
     for streams in [1_usize, 4, 8, 16] {
         let seats: Vec<usize> = (0..streams)
-            .map(|_| engine.acquire().expect("a seat"))
+            .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
             .collect();
         let started = Instant::now();
         for seat in &seats {
             engine
-                .prefill(device, *seat, &prompt, &request)
+                .prefill(device, &arena, *seat, &prompt, &request)
                 .expect("a prompt");
         }
         let prompt_time = started.elapsed().as_secs_f64();
@@ -372,7 +378,9 @@ fn voxcpm2_round_time() {
                 })
                 .collect();
             let started = Instant::now();
-            engine.step(device, &rows).expect("a round");
+            for row in engine.step(device, &arena, &rows).expect("a round") {
+                row.expect("a row");
+            }
             times.push(started.elapsed().as_secs_f64());
         }
         let mean = times[2..].iter().sum::<f64>() / (times.len() - 2) as f64;
@@ -384,7 +392,263 @@ fn voxcpm2_round_time() {
             mean / 0.16
         );
         for seat in seats {
-            engine.release(seat);
+            engine.retire(seat).expect("a retire");
+        }
+    }
+}
+
+/// **Where a round spends its device time** (`--diagnostics apple-profile`, diagnostic, never a gate): one and then eight
+/// seats speak twelve patches after two warm rounds, and the table of device time by kernel prints after each. Every
+/// dispatch is its own command buffer under the instrument, so the sum is not a served time. The instruments are fixed
+/// once a process: run it alone.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib voxcpm2_round_profile_by_kernel -- --ignored --nocapture`
+#[test]
+#[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
+fn voxcpm2_round_profile_by_kernel() {
+    if let Err(fixed) = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+        profile: Some(None),
+        ..crate::diagnostics::AppleDiagnostics::default()
+    }) {
+        eprintln!(
+            "SKIPPED voxcpm2_round_profile_by_kernel: run alone: the process's diagnostics are fixed ({fixed})"
+        );
+        return;
+    }
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut engine, arena) = engine(device, 8);
+    let ids = station().ids();
+    let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
+    let (_, request) = request(&shape, ids.len());
+    let request = VoxRequest {
+        min_patches: 64,
+        max_patches: 64,
+        ..request
+    };
+    for streams in [1_usize, 8] {
+        let seats: Vec<usize> = (0..streams)
+            .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
+            .collect();
+        for seat in &seats {
+            engine
+                .prefill(device, &arena, *seat, &prompt, &request)
+                .expect("a prompt");
+        }
+        for patch in 0..14_u32 {
+            if patch == 2 {
+                crate::device::profile_clear();
+            }
+            let noises: Vec<Vec<f32>> = seats
+                .iter()
+                .map(|seat| noise(&shape, *seat as u64, patch))
+                .collect();
+            let rows: Vec<VoxRow<'_>> = seats
+                .iter()
+                .zip(&noises)
+                .map(|(seat, x)| VoxRow {
+                    seat: *seat,
+                    noise: x,
+                })
+                .collect();
+            for row in engine.step(device, &arena, &rows).expect("a round") {
+                row.expect("a row");
+            }
+        }
+        crate::device::profile_report(&format!("VoxCPM2: twelve rounds of {streams} streams"));
+        for seat in seats {
+            engine.retire(seat).expect("a retire");
+        }
+    }
+}
+
+/// **What each kernel family costs in place** (a diagnostic, never a gate): one and then eight seats speak rounds with
+/// one family left out at a time (`device::ABLATED`, its rows wrong, only the time read), the round's wall time the
+/// median of ten after two warm ones; the difference to the whole round is the family's cost beside its neighbours.
+#[test]
+#[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
+fn voxcpm2_round_ablation() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut engine, arena) = engine(device, 8);
+    let ids = station().ids();
+    let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
+    let (_, request) = request(&shape, ids.len());
+    let request = VoxRequest {
+        min_patches: 64,
+        max_patches: 64,
+        ..request
+    };
+    let families: &[(&str, &[&str])] = &[
+        ("whole", &[]),
+        ("decode tile", &["nax_decode_q8step"]),
+        ("prompt product", &["nax_q8_step_gemm"]),
+        ("add_norm", &["vox_add_norm"]),
+        ("attend", &["vox_attend"]),
+        ("rope", &["vox_rope"]),
+        ("silu_mul", &["vox_silu_mul"]),
+        ("tokens", &["vox_tokens"]),
+        (
+            "VAE",
+            &[
+                "vox_gemm",
+                "vox_depthwise",
+                "vox_keep_context",
+                "vox_up_gather",
+                "vox_last",
+                "vox_bias_act",
+            ],
+        ),
+        ("vox_gemm", &["vox_gemm"]),
+        ("depthwise", &["vox_depthwise"]),
+    ];
+    for streams in [1_usize, 8] {
+        let mut whole = 0.0;
+        for (family, names) in families {
+            crate::device::ABLATED.with(|ablated| {
+                *ablated.borrow_mut() = names.iter().map(|name| (*name).to_owned()).collect();
+            });
+            let seats: Vec<usize> = (0..streams)
+                .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
+                .collect();
+            for seat in &seats {
+                engine
+                    .prefill(device, &arena, *seat, &prompt, &request)
+                    .expect("a prompt");
+            }
+            let mut times = Vec::new();
+            for patch in 0..12_u32 {
+                let noises: Vec<Vec<f32>> = seats
+                    .iter()
+                    .map(|seat| noise(&shape, *seat as u64, patch))
+                    .collect();
+                let rows: Vec<VoxRow<'_>> = seats
+                    .iter()
+                    .zip(&noises)
+                    .map(|(seat, x)| VoxRow {
+                        seat: *seat,
+                        noise: x,
+                    })
+                    .collect();
+                let started = Instant::now();
+                for row in engine.step(device, &arena, &rows).expect("a round") {
+                    row.expect("a row");
+                }
+                if patch >= 2 {
+                    times.push(started.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            let median = times[times.len() / 2];
+            if names.is_empty() {
+                whole = median;
+            }
+            eprintln!(
+                "VOXABLATION {streams} streams, {family} left out: a round {median:.2} ms, the family in place {:.2} ms",
+                whole - median
+            );
+            for seat in seats {
+                engine.retire(seat).expect("a retire");
+            }
+        }
+    }
+    crate::device::ABLATED.with(|ablated| ablated.borrow_mut().clear());
+}
+
+/// **The guard's diagnostic A/B on the Apple GPU** (ADR-0050 amendment of 2026-12-18, third check, never a gate): rounds
+/// of 1, 2, 4, 8 and 16 streams with the DiT's products on the shipped half-operand road and in `f32` over dequantised
+/// planes (`VoxEngine::with_f32_dit`), two engines over one arena, alternated three times, each round the median of ten
+/// after two warm ones; and the first patch of the station sentence on both against the CPU oracle's dump.
+#[test]
+#[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
+fn voxcpm2_f32_dit_round_against_the_shipped_round() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut half, arena) = engine(device, 16);
+    let (_, mut full, _) = engine(device, 16);
+    full.with_f32_dit(device, &arena)
+        .expect("the f32 DiT planes");
+    let ids = station().ids();
+    let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
+    let (_, request) = request(&shape, ids.len());
+    let request = VoxRequest {
+        min_patches: 64,
+        max_patches: 64,
+        ..request
+    };
+    let mut first = Vec::new();
+    for (road, engine) in [("half", &mut half), ("f32", &mut full)] {
+        let seat = engine.acquire(device).expect("a seat").expect("a free id");
+        engine
+            .prefill(device, &arena, seat, &prompt, &request)
+            .expect("a prompt");
+        let x = noise(&shape, seat as u64, 0);
+        let patch = engine
+            .step(device, &arena, &[VoxRow { seat, noise: &x }])
+            .expect("a round")
+            .remove(0)
+            .expect("the row");
+        eprintln!(
+            "VOXF32DIT {road}: the first patch's stop logits {:?}",
+            patch.stop_logits
+        );
+        first.push(patch);
+        engine.retire(seat).expect("a retire");
+    }
+    let relative = |a: &[f32], b: &[f32]| {
+        let (mut d, mut n) = (0.0_f64, 0.0_f64);
+        for (x, y) in a.iter().zip(b) {
+            d += f64::from(x - y).powi(2);
+            n += f64::from(*y).powi(2);
+        }
+        (d / n).sqrt()
+    };
+    eprintln!(
+        "VOXF32DIT the first patch, half against f32: latents {:.3e}, samples {:.3e} (relative L2)",
+        relative(&first[0].latents, &first[1].latents),
+        relative(&first[0].samples, &first[1].samples)
+    );
+    for pass in 0..3 {
+        for streams in [1_usize, 2, 4, 8, 16] {
+            for (road, engine) in [("half", &mut half), ("f32", &mut full)] {
+                let seats: Vec<usize> = (0..streams)
+                    .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
+                    .collect();
+                for seat in &seats {
+                    engine
+                        .prefill(device, &arena, *seat, &prompt, &request)
+                        .expect("a prompt");
+                }
+                let mut times = Vec::new();
+                for patch in 0..12_u32 {
+                    let noises: Vec<Vec<f32>> = seats
+                        .iter()
+                        .map(|seat| noise(&shape, *seat as u64, patch))
+                        .collect();
+                    let rows: Vec<VoxRow<'_>> = seats
+                        .iter()
+                        .zip(&noises)
+                        .map(|(seat, x)| VoxRow {
+                            seat: *seat,
+                            noise: x,
+                        })
+                        .collect();
+                    let started = Instant::now();
+                    for row in engine.step(device, &arena, &rows).expect("a round") {
+                        row.expect("a row");
+                    }
+                    if patch >= 2 {
+                        times.push(started.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                eprintln!(
+                    "VOXF32DIT pass {pass} {streams} streams {road}: a round {:.2} ms (diagnostic)",
+                    times[times.len() / 2]
+                );
+                for seat in seats {
+                    engine.retire(seat).expect("a retire");
+                }
+            }
         }
     }
 }
@@ -394,13 +658,7 @@ fn voxcpm2_round_time() {
 fn voxcpm2_encodes_a_reference_as_the_oracle() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine) = engine(
-        device,
-        VoxRoom {
-            seats: 1,
-            positions: 64,
-        },
-    );
+    let (shape, mut engine, arena) = engine(device, 1);
     let oracle = Oracle::load(release()).expect("the oracle");
     // a recording: upstream's patches of the station sentence decoded, every third sample of 48 kHz (16 kHz)
     let case = station();
@@ -424,10 +682,12 @@ fn voxcpm2_encodes_a_reference_as_the_oracle() {
     let expected = oracle.encode_reference(&samples, false);
     let started = Instant::now();
     let latents = engine
-        .encode_reference(device, &samples)
+        .encode_reference(device, &arena, &samples)
         .expect("the reference's latents");
     let elapsed = started.elapsed().as_secs_f64();
-    let again = engine.encode_reference(device, &samples).expect("again");
+    let again = engine
+        .encode_reference(device, &arena, &samples)
+        .expect("again");
     let latent_error = error(&latents, &expected);
     eprintln!(
         "{} samples ({:.2} s) to {} latent frames in {:.1} ms; against the oracle {latent_error:.2e}",
@@ -444,5 +704,85 @@ fn voxcpm2_encodes_a_reference_as_the_oracle() {
             .zip(&again)
             .all(|(a, b)| a.to_bits() == b.to_bits()),
         "a function of the samples"
+    );
+}
+
+/// **A short pool waits, then serves** (ADR-0071 §4, `OneBudget(P)`): under a budget that holds one seat's stream state
+/// record and promise but not a second's, the second prefill is the ordinary `BUSY` with nothing held, and the same
+/// prefill passes once the first seat retires.
+#[test]
+#[ignore = "reads the voxcpm2 release and upstream's dump; runs on the Apple GPU"]
+fn voxcpm2_a_short_pool_waits_then_serves() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let case = station();
+    let ids = case.ids();
+    // the bytes of one seat: its record, and its promise's blocks over both LMs' layers
+    let (shape, probe, _) = engine(device, 1);
+    let record = probe.seat_record_bytes();
+    drop(probe);
+    let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
+    let (_, request) = request(&shape, ids.len());
+    let positions = tenta_pool_runtime::speech_seats::speech_promise(
+        prompt.positions.len(),
+        0,
+        request.max_patches as usize,
+    );
+    let layers = shape.base_lm.layers + shape.residual_lm.layers;
+    let block = (2 * layers * 16 * shape.base_lm.kv_heads * shape.base_lm.head_dim * 2) as u64;
+    let one_seat = record + positions.div_ceil(16) as u64 * block;
+    let budget = one_seat + one_seat / 2;
+    eprintln!(
+        "a seat: record {record} B, {positions} positions promised, {one_seat} B; budget {budget} B"
+    );
+    // over a sealed arena, read in place as a served load reads it
+    let (_, mut engine, arena) = engine_under(device, 2, Some(budget));
+    let arena = &arena;
+    let first = engine.acquire(device).expect("a seat").expect("a free id");
+    let second = engine.acquire(device).expect("a seat").expect("a free id");
+    engine
+        .prefill(device, arena, first, &prompt, &request)
+        .expect("the first prompt");
+    let refusal = engine
+        .prefill(device, arena, second, &prompt, &request)
+        .expect_err("a second seat past the budget");
+    eprintln!("the second prompt: {refusal}");
+    assert_eq!(
+        refusal.status(),
+        tenta_device::plugin::status::Status::BUSY,
+        "a short pool is the ordinary BUSY"
+    );
+    let x = noise(&shape, 7, 0);
+    let first_patch = engine
+        .step(
+            device,
+            arena,
+            &[VoxRow {
+                seat: first,
+                noise: &x,
+            }],
+        )
+        .expect("a round")
+        .remove(0)
+        .expect("the first seat's row");
+    engine.retire(first).expect("a retire");
+    engine
+        .prefill(device, arena, second, &prompt, &request)
+        .expect("the second prompt once the first seat retired");
+    let second_patch = engine
+        .step(
+            device,
+            arena,
+            &[VoxRow {
+                seat: second,
+                noise: &x,
+            }],
+        )
+        .expect("a round")
+        .remove(0)
+        .expect("the second seat's row");
+    assert_eq!(
+        first_patch.samples, second_patch.samples,
+        "the same prompt and noise in another slot, the same bits"
     );
 }

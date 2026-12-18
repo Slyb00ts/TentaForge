@@ -3912,7 +3912,10 @@ fn paged_flash_split_built(
             // one product a row of the warp, each over the values that row's own block holds (a position it leaves out
             // zero, as a block of that row alone zero-fills it) and kept only in that row's accumulators; a row that sees no
             // position of the tile adds zero products, so its accumulators are what they were. Every other tile is the one
-            // product.
+            // product. Under a selection the block looks through a tile's values once, its warps sharing the pieces, and a
+            // warp keeps its Q fragments in registers unless a value is not finite (2026-12-18: every warp looking through
+            // every ragged tile, nearly every selected one, with its fragments stashed first, had cost Qwen4-35B-A3B's
+            // one-card 32K and 128K prompts 6 and 9 % on the 3090).
             if guarded {
                 let lbase = r(&mut k);
                 let (ragged, bad, any, inside, more_rows, short, sel0, sel1) = (
@@ -3954,6 +3957,41 @@ fn paged_flash_split_built(
                 k.line(format!(
                     "vote.sync.any.pred {ragged}, {ragged}, 0xffffffff;"
                 ));
+                // under a selection nearly every tile is ragged (a row's selection leaves out blocks another's takes), so
+                // the block looks through the tile's values once: its warps share the pieces (the tile's values are one
+                // stage every warp reads) and one barrier ORs what they found into `any`, every warp's, ragged or not. A
+                // warp's road is then 627fc3fac's: ragged and a value of the tile not finite, its rows' own products
+                let shared_look = selection.is_some();
+                if shared_look {
+                    // a selected build widens no codes in registers ([`codes_widened_in_registers`]'s road takes no
+                    // selection): its values are halves in the stage, 16 columns a piece
+                    debug_assert!(codes_in_registers.is_none());
+                    let (me, skip) = (r(&mut k), p(&mut k));
+                    k.line(format!("mov.u32 {me}, %tid.x;"));
+                    k.line(format!("shr.u32 {me}, {me}, 5;"));
+                    // `e` sums every half of the thread's pieces times zero: a finite half adds a zero, an infinite or
+                    // NaN one a NaN, so it ends a NaN in a lane exactly where a piece held a value that is not finite
+                    k.line(format!("mov.b32 {part}, 0;"));
+                    k.line(format!("mov.b32 {e}, 0;"));
+                    let pieces: Vec<(usize, u32)> = (0..pfr.len())
+                        .flat_map(|kk| (0..columns / 16).map(move |j| (kk, j)))
+                        .collect();
+                    let warps = threads / 32;
+                    for w in 0..warps {
+                        k.line(format!("setp.ne.u32 {skip}, {me}, {w};"));
+                        k.line(format!("@{skip} bra PV_LOOKED_{w};"));
+                        for &(kk, j) in pieces.iter().skip(w as usize).step_by(warps as usize) {
+                            load_values(&mut k, kk, j);
+                            for b in bfr {
+                                k.line(format!("fma.rn.f16x2 {e}, {b}, {part}, {e};"));
+                            }
+                        }
+                        k.label(&format!("PV_LOOKED_{w}"))?;
+                    }
+                    k.line(format!("and.b32 {e}, {e}, 0x7FFF7FFF;"));
+                    k.line(format!("setp.ne.u32 {bad}, {e}, 0;"));
+                    k.line(format!("bar.red.or.pred {any}, 0, {bad};"));
+                }
                 k.line(format!("@!{ragged} bra PV_PLAIN;"));
                 if let Some(fill) = next_scores {
                     scores(&mut k, fill, &[], &s_next)?;
@@ -3974,43 +4012,53 @@ fn paged_flash_split_built(
                         }
                     }
                 };
-                stash(&mut k, false);
-                k.line(format!("setp.ne.u32 {bad}, 0, 0;"));
-                if let Some(regs) = codes_in_registers {
-                    // the codes themselves: a widened code is not finite exactly where it is E4M3's NaN (magnitude
-                    // 0x7f; no code times its power passes half's largest), and a byte's magnitude plus one reaches its
-                    // bit 7 there alone
-                    for kk in 0..pfr.len() {
-                        for group in 0..columns / 64 {
-                            value_codes(&mut k, regs, kk, group);
-                            for word in regs.words {
-                                k.line(format!("and.b32 {e}, {word}, 0x7F7F7F7F;"));
-                                k.line(format!("add.u32 {e}, {e}, 0x01010101;"));
-                                k.line(format!("and.b32 {e}, {e}, 0x80808080;"));
-                                k.line(format!("setp.ne.or.u32 {bad}, {e}, 0, {bad};"));
+                if !shared_look {
+                    stash(&mut k, false);
+                    k.line(format!("setp.ne.u32 {bad}, 0, 0;"));
+                    if let Some(regs) = codes_in_registers {
+                        // the codes themselves: a widened code is not finite exactly where it is E4M3's NaN (magnitude
+                        // 0x7f; no code times its power passes half's largest), and a byte's magnitude plus one reaches its
+                        // bit 7 there alone
+                        for kk in 0..pfr.len() {
+                            for group in 0..columns / 64 {
+                                value_codes(&mut k, regs, kk, group);
+                                for word in regs.words {
+                                    k.line(format!("and.b32 {e}, {word}, 0x7F7F7F7F;"));
+                                    k.line(format!("add.u32 {e}, {e}, 0x01010101;"));
+                                    k.line(format!("and.b32 {e}, {e}, 0x80808080;"));
+                                    k.line(format!("setp.ne.or.u32 {bad}, {e}, 0, {bad};"));
+                                }
+                            }
+                        }
+                    } else {
+                        for kk in 0..pfr.len() {
+                            for ndp in 0..columns / 16 {
+                                load_values(&mut k, kk, ndp);
+                                for b in bfr {
+                                    k.line(format!("and.b32 {e}, {b}, 0x7C007C00;"));
+                                    k.line(format!("and.b32 {part}, {e}, 0xFFFF;"));
+                                    k.line(format!("setp.eq.or.u32 {bad}, {part}, 0x7C00, {bad};"));
+                                    k.line(format!("and.b32 {part}, {e}, 0xFFFF0000;"));
+                                    k.line(format!(
+                                        "setp.eq.or.u32 {bad}, {part}, 0x7C000000, {bad};"
+                                    ));
+                                }
                             }
                         }
                     }
-                } else {
-                    for kk in 0..pfr.len() {
-                        for ndp in 0..columns / 16 {
-                            load_values(&mut k, kk, ndp);
-                            for b in bfr {
-                                k.line(format!("and.b32 {e}, {b}, 0x7C007C00;"));
-                                k.line(format!("and.b32 {part}, {e}, 0xFFFF;"));
-                                k.line(format!("setp.eq.or.u32 {bad}, {part}, 0x7C00, {bad};"));
-                                k.line(format!("and.b32 {part}, {e}, 0xFFFF0000;"));
-                                k.line(format!("setp.eq.or.u32 {bad}, {part}, 0x7C000000, {bad};"));
-                            }
-                        }
-                    }
+                    k.line(format!("vote.sync.any.pred {any}, {bad}, 0xffffffff;"));
                 }
-                k.line(format!("vote.sync.any.pred {any}, {bad}, 0xffffffff;"));
                 k.line(format!("@{any} bra PV_ROWS;"));
-                stash(&mut k, true);
+                // a selected build keeps its Q fragments in registers unless the look found a value that is not finite
+                if !shared_look {
+                    stash(&mut k, true);
+                }
                 plain(&mut k)?;
                 k.line("bra PV_DONE;");
                 k.label("PV_ROWS")?;
+                if shared_look {
+                    stash(&mut k, false);
+                }
                 k.line(format!("mov.u32 {lbase}, %laneid;"));
                 k.line(format!("shr.u32 {lbase}, {lbase}, 2;"));
                 k.line(format!("sub.u32 {lbase}, {lr0}, {lbase};"));

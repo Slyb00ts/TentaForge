@@ -2113,6 +2113,40 @@ pub trait ModelStepExecutor: fmt::Debug {
         })
     }
 
+    /// **Runs a speech seat's prompt (ABI 87, group 51 `prefill_speech`)** on `slot`. The plugin's refusal is answered
+    /// as it came, so the caller reads a `BUSY` (the pool's: the seat holds nothing) apart from every other.
+    ///
+    /// # Errors
+    ///
+    /// The plugin's refusal; the default answers that this executor speaks no patches.
+    fn prefill_speech(
+        &mut self,
+        _slot: RequestSlotId,
+        _prefill: &tenta_device::plugin::repr::SpeechPrefillInput<'_>,
+    ) -> Result<(), PluginRefusal> {
+        Err(PluginRefusal::LateUnsupported {
+            group: tenta_device::plugin::groups::FunctionGroup::SpeechPatches,
+            function: tenta_device::plugin::groups::GroupFunction::PrefillSpeech,
+        })
+    }
+
+    /// **Every named speech seat's next patch (ABI 87, group 51 `step_speech_rows`)**, row `i`'s samples into
+    /// `destinations[i]`, one answer a row.
+    ///
+    /// # Errors
+    ///
+    /// The plugin's refusal of the call; the default answers that this executor speaks no patches.
+    fn step_speech_rows(
+        &mut self,
+        _rows: &[tenta_device::plugin::repr::SpeechStepInput<'_>],
+        _destinations: &mut [&mut [f32]],
+    ) -> Result<Vec<tenta_device::plugin::repr::SpeechStepAnswerRepr>, PluginRefusal> {
+        Err(PluginRefusal::LateUnsupported {
+            group: tenta_device::plugin::groups::FunctionGroup::SpeechPatches,
+            function: tenta_device::plugin::groups::GroupFunction::StepSpeechRows,
+        })
+    }
+
     /// **Encodes one image's patch rows on a vision tower's `slot`** (ABI 31 `encode_features` with
     /// `FLAG_IMAGE_PATCHES`, ADR-0065 §5), answering the merged rows written into the seat's cross
     /// region. `values` is `grid_width * grid_height` patches of `bins` values, patch-major. The
@@ -12481,6 +12515,46 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 subject: "a speech feature window",
                 reason: refusal.to_string(),
             })
+    }
+
+    fn prefill_speech(
+        &mut self,
+        slot: RequestSlotId,
+        prefill: &tenta_device::plugin::repr::SpeechPrefillInput<'_>,
+    ) -> Result<(), PluginRefusal> {
+        self.flush_commits();
+        let seat = self
+            .seat_context(slot)
+            .map_err(|_| PluginRefusal::LateUnsupported {
+                group: tenta_device::plugin::groups::FunctionGroup::SpeechPatches,
+                function: tenta_device::plugin::groups::GroupFunction::PrefillSpeech,
+            })?;
+        self.capacity.replace(None);
+        self.resources
+            .execution()
+            .prefill_speech(self.resources.executable(), &seat, prefill)
+    }
+
+    fn step_speech_rows(
+        &mut self,
+        rows: &[tenta_device::plugin::repr::SpeechStepInput<'_>],
+        destinations: &mut [&mut [f32]],
+    ) -> Result<Vec<tenta_device::plugin::repr::SpeechStepAnswerRepr>, PluginRefusal> {
+        self.flush_commits();
+        // the call names the workspace; its slot is only the call's
+        let workspace = self.seat_context(RequestSlotId::new(0)).map_err(|_| {
+            PluginRefusal::LateUnsupported {
+                group: tenta_device::plugin::groups::FunctionGroup::SpeechPatches,
+                function: tenta_device::plugin::groups::GroupFunction::StepSpeechRows,
+            }
+        })?;
+        self.capacity.replace(None);
+        self.resources.execution().step_speech_rows(
+            self.resources.executable(),
+            &workspace,
+            rows,
+            destinations,
+        )
     }
 
     fn encode_image(

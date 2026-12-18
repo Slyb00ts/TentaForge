@@ -169,6 +169,7 @@ pub mod multipart;
 mod no_number_rows;
 pub mod ocr;
 pub(crate) mod osfs;
+pub mod patch_model;
 pub mod piper_artifact;
 pub mod placement;
 pub mod ports;
@@ -207,6 +208,7 @@ pub mod tool_calls;
 pub mod transport;
 pub mod vision_artifact;
 pub mod voice_model;
+pub mod voxcpm2_artifact;
 pub mod whisper_artifact;
 pub mod wire;
 
@@ -272,6 +274,10 @@ pub mod plugin {
     pub use tenta_device::plugin::repr::{
         PRECISION_PLAN_MAX_ROLES, PrecisionCapabilityRepr, PrecisionRoleRepr, admit_effective_plan,
         admit_precision_plan, precision_role,
+    };
+    pub use tenta_device::plugin::repr::{
+        SPEECH_STEP_MAX_ROWS, SpeechPatchesInfoRepr, SpeechPrefillInput, SpeechStepAnswerRepr,
+        SpeechStepInput,
     };
     pub use tenta_device::plugin::repr::{
         SYNTHESIS_ROWS_MAX, SynthesisAnswerRepr, SynthesisInput, VoiceInfoRepr,

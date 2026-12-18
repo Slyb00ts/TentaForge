@@ -501,6 +501,10 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // ABI 35 group 34 (ADR-0013 amendment of 2026-11-01): a Piper voice sealed as a `piper-vits`
     // model speaks through `get_voice` and `synthesize` (TF-P02-082).
     capabilities.speech_synthesis = facts.unified_memory;
+    // ABI 87 group 51 (ADR-0013 amendment of 2026-12-17, ADR-0071): a sealed VoxCPM2 speaks a patch a row through
+    // `get_speech_patches`, `encode_reference`, `prefill_speech` and `step_speech_rows`, its seats' keys, values and
+    // stream state records of `P` (`crate::voxcpm2`, `executor::patch_words`).
+    capabilities.speech_patches = facts.unified_memory;
     // ABI 36 group 35 (ADR-0064): tickets for the batched step and the encoder, one in flight per
     // executable (`executor::async_words`).
     capabilities.async_step = true;

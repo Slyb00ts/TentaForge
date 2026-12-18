@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # File: pack_profile_bodies.py
-# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block, the post-norm encoder block and the Gemma 4 text block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
+# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block, the post-norm encoder block, the Gemma 4 text block and the VoxCPM2 block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
 # Example: python3 pack_profile_bodies.py --write
 # =============================================================================
 
@@ -40,6 +40,7 @@ PROFILE_KINDS = {
     "qwen4-exp": 14,
     "post-norm-encoder": 15,
     "gemma4-text": 16,
+    "voxcpm2": 17,
 }
 
 MASK64 = (1 << 64) - 1
@@ -158,6 +159,31 @@ def gemma4_block(gemma: dict) -> bytes:
         block += struct.pack(
             "<6I", 0 if sliding else 1, producer, gemma["feed_forward"][layer], width, heads, values
         )
+    return block
+
+
+def vox_block(vox: dict) -> bytes:
+    """Metadata version 11's VoxCPM2 block: four stacks of eight words, the model's scalars (three as `f32` bits), the
+    VAE (its widths, the depthwise flag, then each rate list behind its count), the two sample rates, the rate
+    condition's boundaries behind their count, and the four special tokens."""
+    block = b""
+    for stack in vox["stacks"]:
+        block += struct.pack("<8I", *stack)
+    vocab, frames, width, fsq, fsq_scale, max_length, theta, cfg = vox["scalars"]
+    block += struct.pack("<4I", vocab, frames, width, fsq)
+    block += struct.pack("<I", f32_bits(fsq_scale))
+    block += struct.pack("<I", max_length)
+    block += struct.pack("<2I", f32_bits(theta), f32_bits(cfg))
+    vae = vox["vae"]
+    block += struct.pack(
+        "<4I", vae["latent_dim"], vae["decoder_dim"], vae["depthwise"], vae["encoder_dim"]
+    )
+    for rates in (vae["decoder_rates"], vae["encoder_rates"]):
+        block += struct.pack("<I", len(rates)) + struct.pack(f"<{len(rates)}I", *rates)
+    block += struct.pack("<2I", *vox["rates"])
+    boundaries = vox["sr_boundaries"]
+    block += struct.pack("<I", len(boundaries)) + struct.pack(f"<{len(boundaries)}I", *boundaries)
+    block += struct.pack("<4I", *vox["special"])
     return block
 
 
@@ -372,6 +398,22 @@ def main() -> None:
     elif golden.read_bytes() != block:
         raise SystemExit("gemma4-text-v10.bin differs from the packed block")
     print(f"gemma4-text-v10 bytes={len(block)} sha256={digest}")
+    vox = data["voxcpm2_v11"]
+    block = vox_block(vox)
+    digest = hashlib.sha256(block).hexdigest()
+    if "body_sha256" not in vox:
+        if not arguments.write:
+            raise SystemExit("the VoxCPM2 block has no recorded digest; run with --write")
+        vox["body_bytes"] = len(block)
+        vox["body_sha256"] = digest
+    if len(block) != vox["body_bytes"] or digest != vox["body_sha256"]:
+        raise SystemExit("the VoxCPM2 block differs from the recorded one")
+    golden = here / "voxcpm2-v11.bin"
+    if arguments.write:
+        golden.write_bytes(block)
+    elif golden.read_bytes() != block:
+        raise SystemExit("voxcpm2-v11.bin differs from the packed block")
+    print(f"voxcpm2-v11 bytes={len(block)} sha256={digest}")
     if arguments.write:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 

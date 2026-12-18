@@ -6657,3 +6657,160 @@ fn the_fused_gdn_prework_is_the_convolution_and_the_norms_bit_for_bit() {
         );
     }
 }
+
+/// **The Q8 step's decode tile at VoxCPM2's shapes and row counts** (a diagnostic, never a gate): the base LM's
+/// matrices at one row, the local DiT's and encoder's at the 11 to 32 rows a guided pass of one to sixteen streams
+/// gives, over a working set past the system cache (`decode_tile_dram_speed`'s rotation). Median of `PASSES` rotations.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn vox_q8step_tile_scan() {
+    const SET_BYTES: usize = 1_200_000_000;
+    const PASSES: usize = 5;
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    if !kernels.nax_decode_serves(BlockFormat::Q8Step, 1_024) {
+        eprintln!("the matrix-unit kernels did not compile on this device: skipped");
+        return;
+    }
+    let mut numbers = Numbers(0x5eed_7c0c);
+    let format = BlockFormat::Q8Step;
+    for (rows, columns) in [
+        (2_048_u32, 2_048_u32),
+        (6_144, 2_048),
+        (2_048, 6_144),
+        (1_024, 1_024),
+        (4_096, 1_024),
+        (1_024, 4_096),
+    ] {
+        let shape = GemvShape::new(format, rows, columns).expect("a shape");
+        let mut bytes = vec![0_u8; rows as usize * (columns / 256) as usize * format.block_bytes()];
+        numbers.bytes(&mut bytes);
+        let copies = (SET_BYTES / bytes.len()).max(4);
+        let layers: Vec<_> = (0..copies).map(|_| filled(device, &bytes)).collect();
+        let mut line = format!(
+            "Q8Step {rows}x{columns} ({:.1} MB):",
+            bytes.len() as f64 / 1e6
+        );
+        for tokens in [1_u32, 2, 8, 11, 16, 17, 22, 32, 44] {
+            let input: Vec<f32> = (0..tokens * columns)
+                .map(|_| numbers.signed_unit())
+                .collect();
+            let source = filled(device, &f32_bytes(&input));
+            let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+            device
+                .run(&[kernels
+                    .convert_f16(tokens * columns, &source, &mut half)
+                    .expect("a conversion")])
+                .expect("it converts");
+            let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
+            let mut times = Vec::new();
+            for pass in 0..=PASSES {
+                for weights in &layers {
+                    let report = device
+                        .run(&[kernels
+                            .gemv_nax_decode(shape, tokens, weights, &half, &mut output)
+                            .expect("a dispatch")])
+                        .expect("it runs");
+                    if pass > 0 {
+                        times.push(report.gpu_seconds);
+                    }
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            let median = times[times.len() / 2];
+            line.push_str(&format!(
+                " {tokens}:{:.1}us/{:.0}GB/s",
+                median * 1e6,
+                bytes.len() as f64 / median / 1e9
+            ));
+        }
+        eprintln!("{line}");
+    }
+}
+
+/// **The Q8 step's prompt product at VoxCPM2's local shapes and the rows of two to sixteen guided streams** (a
+/// diagnostic): both token tiles, over a working set past the system cache. Median microseconds and TFLOPS.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn vox_q8step_gemm_scan() {
+    const SET_BYTES: usize = 600_000_000;
+    const PASSES: usize = 3;
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_7c0d);
+    let format = BlockFormat::Q8Step;
+    for (rows, columns) in [
+        (1_280_u32, 1_024_u32),
+        (1_024, 1_024),
+        (8_192, 1_024),
+        (1_024, 4_096),
+        (2_560, 2_048),
+        (2_048, 2_048),
+        (12_288, 2_048),
+        (2_048, 6_144),
+    ] {
+        let mut bytes = vec![0_u8; rows as usize * (columns / 256) as usize * format.block_bytes()];
+        numbers.bytes(&mut bytes);
+        let copies = (SET_BYTES / bytes.len()).max(4);
+        let layers: Vec<_> = (0..copies).map(|_| filled(device, &bytes)).collect();
+        let mut line = format!("Q8Step {rows}x{columns}:");
+        for tokens in [44_u32, 64, 88, 132, 176, 264, 352] {
+            let input: Vec<f32> = (0..tokens * columns)
+                .map(|_| numbers.signed_unit())
+                .collect();
+            let source = filled(device, &f32_bytes(&input));
+            let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+            device
+                .run(&[kernels
+                    .convert_f16(tokens * columns, &source, &mut half)
+                    .expect("a conversion")])
+                .expect("it converts");
+            let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
+            let shape = GemmShape::new(format, tokens, rows, columns).expect("a shape");
+            let chosen = kernels.token_tile_of(shape);
+            line.push_str(&format!(" {tokens}[{chosen}]:"));
+            for tile in [128_usize, 64] {
+                let mut times = Vec::new();
+                for pass in 0..=PASSES {
+                    for weights in &layers {
+                        let report = device
+                            .run(&[kernels
+                                .gemm_mpp_f16_tiled(shape, tile, weights, &half, &mut output)
+                                .expect("a dispatch")])
+                            .expect("it runs");
+                        if pass > 0 {
+                            times.push(report.gpu_seconds);
+                        }
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                let median = times[times.len() / 2];
+                let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
+                line.push_str(&format!(
+                    " {:.1}us/{:.1}TF",
+                    median * 1e6,
+                    flops / median / 1e12
+                ));
+            }
+            let gemv = GemvShape::new(format, rows, columns).expect("a shape");
+            let mut times = Vec::new();
+            for pass in 0..=PASSES {
+                for weights in &layers {
+                    let report = device
+                        .run(&[kernels
+                            .gemv_nax_decode(gemv, tokens, weights, &half, &mut output)
+                            .expect("a dispatch")])
+                        .expect("it runs");
+                    if pass > 0 {
+                        times.push(report.gpu_seconds);
+                    }
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            line.push_str(&format!(" tile {:.1}us", times[times.len() / 2] * 1e6));
+        }
+        eprintln!("{line}");
+    }
+}

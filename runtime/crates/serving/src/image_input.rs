@@ -59,7 +59,7 @@ pub fn bytes_of_image_url(url: &str) -> ServingResult<Vec<u8>> {
 }
 
 /// Standard base64 with padding, nothing else: no whitespace, no URL alphabet, no stray bits.
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     fn sextet(byte: u8) -> Option<u32> {
         match byte {
             b'A'..=b'Z' => Some(u32::from(byte - b'A')),

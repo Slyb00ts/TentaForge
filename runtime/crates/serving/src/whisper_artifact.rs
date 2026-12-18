@@ -521,7 +521,11 @@ pub(crate) fn resident_chunks(
         let tensor = manifest
             .tensors
             .iter()
-            .find(|tensor| tensor.name == source.name && tensor.role == 0)
+            // the codec's rule: an `F32` source's tensor is of role 1, in whichever span it lies (VoxCPM2's vectors lie in
+            // the weights span)
+            .find(|tensor| {
+                tensor.name == source.name && tensor.role == u32::from(source.source_encoding == 0)
+            })
             .ok_or_else(|| refusal(&format!("no manifest tensor for {}", source.name)))?;
         let file_bytes = bytes_of(source)?;
         if source.source_encoding == tenta_execution_artifact::VISION_Q8_ENCODING

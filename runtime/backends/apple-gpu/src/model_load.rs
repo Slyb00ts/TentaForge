@@ -174,6 +174,8 @@ fn kernel_for_profile(profile: &str, code: u32) -> bool {
         || (profile == QWEN3_DENSE_PROFILE
             && code == tenta_core_types::encoding_code::BF16_RESIDENT)
         || (profile == TOWER_PROFILE && code == tenta_execution_artifact::VISION_PLANE_ENCODING)
+        || (profile == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
+            && VOX_DESTINATIONS.contains(&code))
         || computes(code)
         || (FP_PROFILES.contains(&profile) && has_kernel_for(code))
 }
@@ -209,7 +211,7 @@ fn fp_profile_bits(
 /// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
 /// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
 /// a profile of that kind is refused by name until a run of it is recorded here.
-pub(crate) const RUN_PROFILES: [(&str, &str); 14] = [
+pub(crate) const RUN_PROFILES: [(&str, &str); 15] = [
     (
         tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME,
         "device_tests::stream_engine::qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program",
@@ -266,6 +268,10 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 14] = [
         tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
         "gemma4_engine::gemma4_e2b_answers_the_oracle_within_twice_its_drift",
     ),
+    (
+        tenta_execution_artifact::VOXCPM2_PROFILE_NAME,
+        "voxcpm2_tests::voxcpm2_follows_the_oracle_on_the_station_sentence",
+    ),
 ];
 
 /// **The destinations Gemma 4's text profile stores** (ADR-0016 amendment of 2026-12-02, slice 7), each as its file
@@ -280,6 +286,16 @@ pub(crate) const GEMMA4_DESTINATIONS: [u32; 6] = [
     tenta_execution_artifact::GEMMA4_F16,
     tenta_execution_artifact::GEMMA4_Q6_K,
     tenta_execution_artifact::GEMMA4_Q4_0,
+];
+
+/// **The destinations VoxCPM2's profile stores** (ADR-0016 amendment of 2026-12-18), read by its engine
+/// (`crate::voxcpm2`): the F32 vectors and convolutions, the F16 planes, the Q8 step products and the release's own
+/// `Q8_0` blocks. Only that profile may name the F16 and `Q8_0` codes.
+pub(crate) const VOX_DESTINATIONS: [u32; 4] = [
+    tenta_execution_artifact::VOX_F32,
+    tenta_execution_artifact::VOX_F16,
+    tenta_execution_artifact::VOX_Q8_STEP,
+    tenta_execution_artifact::VOX_Q8_0,
 ];
 
 /// The schedule classes whose arena this backend cuts an engine for: the dense decoder (class 0)
@@ -377,6 +393,8 @@ pub(crate) fn computed_profile(
                 && !(profile.name == TOWER_PROFILE
                     && format.destination_encoding
                         == tenta_execution_artifact::VISION_PLANE_ENCODING)
+                && !(profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
+                    && VOX_DESTINATIONS.contains(&format.destination_encoding))
             {
                 return Err(AppleRefusal::NotComputed(format!(
                     "profile {} stores destination encoding {}, which no Metal kernel of this \
@@ -389,9 +407,11 @@ pub(crate) fn computed_profile(
     let speech = profile.name == SPEECH_PROFILE;
     let voice = profile.name == VOICE_PROFILE;
     let vision = profile.name == TOWER_PROFILE;
+    let patches = profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
     if !speech
         && !voice
         && !vision
+        && !patches
         && (1_u64 << body.profile_kind.schedule_class()) & COMPUTED_SCHEDULE_CLASSES == 0
     {
         return Err(AppleRefusal::NotComputed(format!(
@@ -435,6 +455,8 @@ pub(crate) fn capability_row(
     // the routed stream (kind 14, class 5) lists every code its releases store; the Stream program's plan refuses by
     // tensor what it does not read
     let stream = profile.name == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME;
+    // VoxCPM2 (kind 17, class 6) stores each plane in a row of its own four: the row names exactly those
+    let patches = profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
     Ok(ModelArtifactLoadCapabilityRepr {
         struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
         profile: *reference,
@@ -451,7 +473,7 @@ pub(crate) fn capability_row(
             } else {
                 (1 << 0) | (1 << 6)
             }
-        } else if fp4_profile || gemma4 || stream {
+        } else if fp4_profile || gemma4 || stream || patches {
             fp_profile_bits(profile)?.0
         } else if qwen3 {
             (1 << 0) | (1 << 6) | (1 << 8)
@@ -468,6 +490,8 @@ pub(crate) fn capability_row(
             1 << tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS
         } else if stream {
             1 << tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+        } else if patches {
+            1 << tenta_execution_artifact::VOX_SCHEDULE_CLASS
         } else {
             COMPUTED_SCHEDULE_CLASSES
         },
@@ -480,7 +504,7 @@ pub(crate) fn capability_row(
             words
         } else if encoder || speech || voice || post_norm {
             [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
-        } else if fp4_profile || gemma4 || stream {
+        } else if fp4_profile || gemma4 || stream || patches {
             fp_profile_bits(profile)?.1
         } else if qwen3 {
             // the dense `qwen3` encoder reads a release kept as released: BF16 resident planes

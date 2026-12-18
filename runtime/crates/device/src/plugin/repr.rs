@@ -367,9 +367,11 @@ impl ModelArtifactLoadCapabilityRepr {
     /// The schedule classes a capability row may name: 0 the dense engine, 1 the mixed engine and
     /// 2 the encoder-decoder speech schedule (ADR-0016 amendment of 2026-10-27), 3 the voice
     /// schedule (ADR-0016 amendment of 2026-11-01), 4 the routed-experts schedule (ADR-0016
-    /// amendment of 2026-11-05) and 5 the routed-stream schedule, with NVIDIA's `Stream` engine, the
-    /// first that computes it (ADR-0068 amendment of 2026-12-08, TF-P02-140).
-    pub const KNOWN_SCHEDULE_CLASSES: u64 = 0b11_1111;
+    /// amendment of 2026-11-05), 5 the routed-stream schedule, with NVIDIA's `Stream` engine, the
+    /// first that computes it (ADR-0068 amendment of 2026-12-08, TF-P02-140), and 6 VoxCPM2's
+    /// speech-patches schedule, with the Apple GPU's engine the first (ADR-0016 amendment of 2026-12-18,
+    /// ADR-0071).
+    pub const KNOWN_SCHEDULE_CLASSES: u64 = 0b111_1111;
     /// The most tickets any backend may keep live on one executable (ABI 36).
     pub const MAX_IN_FLIGHT_LIMIT: u32 = 64;
 

@@ -892,6 +892,9 @@ impl MetalDevice {
 /// never outlives a resource it was handed. Dropping an unfinished batch commits it and waits.
 pub struct MetalBatch<'s> {
     set: &'s mut [MetalBuffer],
+    /// **A buffer read beside the set** ([`MetalDevice::batch_beside`]): a sealed weights arena the engine does not own,
+    /// lent to each dispatch builder ([`BatchSet::external`]).
+    external: Option<&'s MetalBuffer>,
     batch: ffi::MtlBatch,
     /// Dropped after `batch`, whose drop waits for the device.
     busy: Option<crate::keep_warm::Busy>,
@@ -1128,6 +1131,17 @@ impl MetalDevice {
         self.batch_with(set, false)
     }
 
+    /// [`Self::batch`] with `external` read beside the set (a sealed arena the engine reads in place; `None` none).
+    pub fn batch_beside<'s>(
+        &'s self,
+        set: &'s mut [MetalBuffer],
+        external: Option<&'s MetalBuffer>,
+    ) -> Result<MetalBatch<'s>, MetalError> {
+        let mut batch = self.batch_with(set, false)?;
+        batch.external = external;
+        Ok(batch)
+    }
+
     /// [`Self::batch`] over a concurrent encoder, when the batch has independent dispatches to
     /// run side by side ([`MetalBatch::encode_unordered`]); a serial one otherwise.
     pub fn batch_with<'s>(
@@ -1142,6 +1156,7 @@ impl MetalDevice {
             .map_err(MetalError::Execution)?;
         Ok(MetalBatch {
             set,
+            external: None,
             batch,
             busy: self.busy(),
             dispatches: 0,
@@ -1188,6 +1203,7 @@ impl<'s> MetalBatch<'s> {
     {
         let dispatch = build(BatchSet {
             buffers: self.set,
+            external: self.external,
             _scope: std::marker::PhantomData,
         })?;
         let name = self.profiled.is_some().then(|| {
@@ -1247,6 +1263,7 @@ impl<'s> MetalBatch<'s> {
     {
         let dispatch = build(BatchSet {
             buffers: self.set,
+            external: self.external,
             _scope: std::marker::PhantomData,
         })?;
         let name = self.profiled.is_some().then(|| {
@@ -1450,10 +1467,16 @@ fn report(
 /// captured for the batch's life.
 pub struct BatchSet<'c, 's> {
     buffers: &'c mut [MetalBuffer],
+    external: Option<&'s MetalBuffer>,
     _scope: std::marker::PhantomData<&'c &'s ()>,
 }
 
-impl<'c> BatchSet<'c, '_> {
+impl<'c, 's> BatchSet<'c, 's> {
+    /// The buffer the batch reads beside its set ([`MetalDevice::batch_beside`]), `None` none.
+    pub const fn external(&self) -> Option<&'s MetalBuffer> {
+        self.external
+    }
+
     /// `reads` shared and `writes` exclusively. See [`slots`].
     pub fn slots<const R: usize, const W: usize>(
         self,

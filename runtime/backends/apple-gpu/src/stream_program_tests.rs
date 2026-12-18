@@ -199,6 +199,7 @@ fn image_of(shape: ModelShape) -> ResidentMetadata {
         routed_stream: None,
         post_norm: None,
         gemma4: None,
+        vox: None,
         sources,
         layers: Vec::new(),
         head_source_index: 0,

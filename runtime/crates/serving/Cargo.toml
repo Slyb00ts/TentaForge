@@ -99,6 +99,9 @@ tenta-audio = { path = "../audio" }
 miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
 tenta-whisper = { path = "../whisper" }
 tenta-tts = { path = "../tts" }
+# VoxCPM2's host reader (ADR-0071): the shape its own keys give and the resident arena's one layout, which the
+# `voxcpm2` artifact is built from. Host only: no backend depends on it.
+tenta-voxcpm2 = { path = "../voxcpm2" }
 # Step 5 itself. Already inside this crate's closure through `tenta-structured-output`, so naming it
 # here changes no reachability the measured-path rule reads — it only lets the core install the real
 # encoder behind its own `PromptEncoder` port instead of driving a step with nothing behind it.

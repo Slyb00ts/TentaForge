@@ -21,6 +21,7 @@ mod reference;
 mod serve;
 mod supertonic_road;
 mod ui_companion;
+mod voxcpm2_road;
 mod whisper_road;
 
 use std::io;
@@ -1789,6 +1790,7 @@ fn resolve_declared_window(
             || whisper_road::is_whisper_model(&declared.path)
             || piper_road::is_piper_voice(&declared.path)
             || supertonic_road::is_supertonic_bundle(&declared.path)
+            || voxcpm2_road::is_voxcpm2_model(&declared.path)
         {
             declared.positions = named;
             continue;
@@ -20439,6 +20441,7 @@ fn execute(
             piper_road::is_piper_voice(&declared.path)
                 || is_graph_model(&declared.path)
                 || whisper_road::is_whisper_model(&declared.path)
+                || voxcpm2_road::is_voxcpm2_model(&declared.path)
         })
     {
         return Err(io::Error::new(
@@ -20464,6 +20467,15 @@ fn execute(
             "--voice and --voice-language are a Supertonic voice's (`--model <name>=<bundle directory>`); \
              a Piper voice is its own file and language, and the other models speak with none",
         ));
+    }
+    // **A VoxCPM2 GGUF speaks a patch a row through group 51, and takes its own speech road** (ADR-0071, TF-P02-082),
+    // chosen by the file's family before any text declaration is read.
+    if arguments
+        .models
+        .iter()
+        .any(|declared| voxcpm2_road::is_voxcpm2_model(&declared.path))
+    {
+        return voxcpm2_road::execute_voxcpm2(arguments, opening);
     }
     // **A Piper voice is an ONNX file with its phoneme config beside it, and takes the speech road**
     // (TF-P02-082), ahead of the graph one.

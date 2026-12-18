@@ -62,8 +62,10 @@ pub fn metadata_named_by(
     }
     Ok(())
 }
-const WEIGHTS_SPAN_KIND: u32 = 0;
-const CONSTANTS_SPAN_KIND: u32 = 1;
+/// **The kinds of a manifest's two spans** (ADR-0016): the weights span and the constants span, which a resident
+/// record's `destination_span` names.
+pub const WEIGHTS_SPAN_KIND: u32 = 0;
+pub const CONSTANTS_SPAN_KIND: u32 = 1;
 /// A layer's `layer_kind` (ADR-0016): full attention under a causal mask, every query over the
 /// keys up to its own position.
 const CAUSAL_ATTENTION_LAYER: u32 = 0;
@@ -103,6 +105,11 @@ pub use post_norm::*;
 #[path = "gemma4.rs"]
 mod gemma4;
 pub use gemma4::*;
+
+/// VoxCPM2's metadata version 11 (ADR-0016 amendment of 2026-12-18).
+#[path = "voxcpm2.rs"]
+mod voxcpm2;
+pub use voxcpm2::*;
 
 /// The Qwen3-ASR profile's metadata version 7 (ADR-0016 amendment of 2026-11-05, TF-P02-104).
 #[path = "asr.rs"]
@@ -262,6 +269,8 @@ pub struct ResidentMetadata {
     pub post_norm: Option<PostNormMetadata>,
     /// Metadata version 10's Gemma 4 text block: present exactly under `gemma4-text`.
     pub gemma4: Option<Gemma4Metadata>,
+    /// Metadata version 11's VoxCPM2 block: present exactly under `voxcpm2`.
+    pub vox: Option<VoxMetadata>,
     pub sources: Vec<ResidentMetadataSource>,
     pub layers: Vec<ResidentLayerMetadata>,
     pub head_source_index: u32,
@@ -286,6 +295,7 @@ impl ResidentMetadata {
         let mut writer = Writer::with_capacity(encoded_len)?;
         writer.bytes(match self.metadata_version {
             10 => GEMMA4_METADATA_DOMAIN,
+            11 => VOX_METADATA_DOMAIN,
             2 => GEMMA_METADATA_DOMAIN,
             3 => SPEECH_METADATA_DOMAIN,
             4 => VOICE_METADATA_DOMAIN,
@@ -375,6 +385,12 @@ impl ResidentMetadata {
             self.gemma4
                 .as_ref()
                 .ok_or_else(|| refusal("metadata version 10 carries the Gemma 4 text block"))?
+                .encode(&mut writer);
+        }
+        if self.metadata_version == 11 {
+            self.vox
+                .as_ref()
+                .ok_or_else(|| refusal("metadata version 11 carries the VoxCPM2 block"))?
                 .encode(&mut writer);
         }
         writer.u32(self.sources.len() as u32);
@@ -486,6 +502,14 @@ impl ResidentMetadata {
                 reader.take(1)?;
                 10
             }
+            // version 11's likewise: the digit `1`, which version 1's version word never begins with
+            domain
+                if domain == RESIDENT_METADATA_DOMAIN
+                    && reader.bytes.get(reader.pos) == VOX_METADATA_DOMAIN.last() =>
+            {
+                reader.take(1)?;
+                11
+            }
             domain if domain == RESIDENT_METADATA_DOMAIN => 1,
             domain if domain == GEMMA_METADATA_DOMAIN => 2,
             domain if domain == SPEECH_METADATA_DOMAIN => 3,
@@ -587,6 +611,11 @@ impl ResidentMetadata {
         } else {
             None
         };
+        let vox = if metadata_version == 11 {
+            Some(VoxMetadata::decode(&mut reader)?)
+        } else {
+            None
+        };
         let source_count = bounded_count(&mut reader, MAX_SOURCES, 152, "source")?;
         let mut sources = try_vec_with_capacity(source_count, "source allocation failed")?;
         for _ in 0..source_count {
@@ -663,6 +692,7 @@ impl ResidentMetadata {
             routed_stream,
             post_norm,
             gemma4,
+            vox,
             sources,
             layers,
             head_source_index: reader.u32()?,
@@ -729,6 +759,16 @@ impl ResidentMetadata {
         if self.gemma4.is_some() {
             return Err(refusal(
                 "the Gemma 4 text block is not admitted under this profile",
+            ));
+        }
+        // **VoxCPM2 is held to its own table** (ADR-0016 amendment of 2026-12-18): its block and the one placement rule
+        // decide its sources and its layout; it has no layer records and no regions. Its block belongs to it alone.
+        if profile_kind == ResidentProfileKind::VoxCpm2 {
+            return voxcpm2::validate_structure(self, context, formats);
+        }
+        if self.vox.is_some() {
+            return Err(refusal(
+                "the VoxCPM2 block is not admitted under this profile",
             ));
         }
         // **Whisper is held to its own table** (ADR-0016 amendment of 2026-10-27): the speech block
@@ -1272,6 +1312,7 @@ fn validate_shape(
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
+        | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own shape rule"));
         }
@@ -1709,6 +1750,7 @@ fn expected_source(
             | ResidentProfileKind::RoutedStream
             | ResidentProfileKind::PostNormEncoder
             | ResidentProfileKind::Gemma4Text
+            | ResidentProfileKind::VoxCpm2
             | ResidentProfileKind::Qwen3Asr => false,
         } {
         4
@@ -1825,6 +1867,7 @@ fn expected_source(
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
+        | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own source rule"));
         }
@@ -2335,6 +2378,7 @@ fn expected_destination_encoding(
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
+        | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::Qwen3Asr => {
             Err(refusal("source encoding is invalid for the profile"))
         }
@@ -2443,6 +2487,7 @@ fn expected_layer_kind(profile: ResidentProfileKind, ordinal: u32) -> u32 {
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
+        | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::Qwen3Asr => u32::MAX,
     }
 }
@@ -2673,6 +2718,7 @@ fn validate_regions(
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
+        | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own region rule"));
         }
@@ -3129,6 +3175,7 @@ fn expected_roles(profile: ResidentProfileKind, kind: u32) -> (&'static [u32], &
             | ResidentProfileKind::RoutedStream
             | ResidentProfileKind::PostNormEncoder
             | ResidentProfileKind::Gemma4Text
+            | ResidentProfileKind::VoxCpm2
             | ResidentProfileKind::Qwen3Asr,
             _,
         ) => (&[], &[]),
@@ -3274,6 +3321,14 @@ fn encoded_metadata_len(metadata: &ResidentMetadata) -> ExecutionArtifactResult<
         .filter(|_| metadata.metadata_version == 10)
     {
         // version 10's domain is one byte longer than the others
+        checked_add(&mut length, 1 + block.encoded_len())?;
+    }
+    if let Some(block) = metadata
+        .vox
+        .as_ref()
+        .filter(|_| metadata.metadata_version == 11)
+    {
+        // and so is version 11's
         checked_add(&mut length, 1 + block.encoded_len())?;
     }
     if metadata.audio.is_some() && metadata.metadata_version == 7 {
@@ -3918,6 +3973,9 @@ mod tests {
             ResidentProfileKind::Gemma4Text => {
                 panic!("Gemma 4 text has its own fixture (gemma4_tests)")
             }
+            ResidentProfileKind::VoxCpm2 => {
+                panic!("VoxCPM2 has its own fixture (voxcpm2_tests)")
+            }
         };
         let converted = converted_qwen3.is_some();
         let form = if converted && converted_encoding == 1 {
@@ -4043,6 +4101,7 @@ mod tests {
             routed_stream: None,
             post_norm: None,
             gemma4: None,
+            vox: None,
             moe: None,
             model_snapshot_hash: model_snapshot_hash.clone(),
             architecture_name,
@@ -4413,6 +4472,7 @@ mod tests {
             routed_stream: None,
             post_norm: None,
             gemma4: None,
+            vox: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 43),
             architecture_name: String::new(),

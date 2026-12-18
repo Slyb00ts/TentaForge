@@ -1095,6 +1095,7 @@ dependencies = [
  "tenta-tokenizer",
  "tenta-transport",
  "tenta-tts",
+ "tenta-voxcpm2",
  "tenta-w4a8",
  "tenta-whisper",
  "zeroize",

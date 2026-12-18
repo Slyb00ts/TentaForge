@@ -452,6 +452,9 @@ pub struct HttpResponse {
     license: Option<&'static str>,
     /// The seed and the audio length of a voice answer, written as `X-Tenta-Seed` and `X-Tenta-Audio-Seconds` (numbers, so nothing a request holds can become header text).
     voice_notes: (Option<u64>, Option<u64>),
+    /// **An answer whose body is still being made** (a voice's patches as they are spoken): no `Content-Length`, and
+    /// `Connection: close` ends the body, as an event stream's does.
+    open_length: bool,
 }
 
 impl HttpResponse {
@@ -466,6 +469,7 @@ impl HttpResponse {
             persistent: false,
             license: None,
             voice_notes: (None, None),
+            open_length: false,
         }
     }
 
@@ -481,6 +485,7 @@ impl HttpResponse {
             persistent: false,
             license: None,
             voice_notes: (None, None),
+            open_length: false,
         }
     }
 
@@ -496,6 +501,7 @@ impl HttpResponse {
             persistent: false,
             license: None,
             voice_notes: (None, None),
+            open_length: false,
         }
     }
 
@@ -510,6 +516,16 @@ impl HttpResponse {
     #[must_use]
     pub const fn with_voice_notes(mut self, seed: Option<u64>, audio_millis: Option<u64>) -> Self {
         self.voice_notes = (seed, audio_millis);
+        self
+    }
+
+    /// **The same answer as the head of a body still being made**: `write_to` writes no `Content-Length` and
+    /// `Connection: close`, and what this answer holds is the body's first part; the rest is written after it as it is
+    /// made, and closing the connection ends it.
+    #[must_use]
+    pub const fn open_length(mut self) -> Self {
+        self.open_length = true;
+        self.persistent = false;
         self
     }
 
@@ -550,36 +566,26 @@ impl HttpResponse {
             .retry_after
             .map_or_else(String::new, |seconds| format!("Retry-After: {seconds}\r\n"));
         let license = self.license.map_or_else(String::new, |notice| {
-            format!(
-                "X-Tenta-Model-License: {notice}
-"
-            )
+            format!("X-Tenta-Model-License: {notice}\r\n")
         });
         let notes = {
             let (seed, millis) = self.voice_notes;
-            let seed = seed.map_or_else(String::new, |n| {
-                format!(
-                    "X-Tenta-Seed: {n}
-"
-                )
-            });
+            let seed = seed.map_or_else(String::new, |n| format!("X-Tenta-Seed: {n}\r\n"));
             let seconds = millis.map_or_else(String::new, |ms| {
-                format!(
-                    "X-Tenta-Audio-Seconds: {}.{:03}
-",
-                    ms / 1000,
-                    ms % 1000
-                )
+                format!("X-Tenta-Audio-Seconds: {}.{:03}\r\n", ms / 1000, ms % 1000)
             });
             format!("{seed}{seconds}")
         };
+        let length = if self.open_length {
+            String::new()
+        } else {
+            format!("Content-Length: {}\r\n", self.body.len())
+        };
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{retry_after}{license}{notes}Connection: \
-             {}\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{length}{retry_after}{license}{notes}Connection: {}\r\n\r\n",
             self.status,
             self.reason,
             self.content_type,
-            self.body.len(),
             connection_token(self.persistent)
         );
         // **Head and body in one vectored write** (TF-P02-080 HTTP overhead, 2026-10-13): two
@@ -1106,11 +1112,7 @@ mod write_tests {
             .write_to(&mut noticed)
             .expect("written");
         let text = String::from_utf8(noticed.bytes).expect("text");
-        assert!(text.contains(
-            "
-X-Tenta-Model-License: OpenRAIL-M
-Connection: "
-        ));
+        assert!(text.contains("\r\nX-Tenta-Model-License: OpenRAIL-M\r\nConnection: "));
         assert_eq!(text.matches("X-Tenta-Model-License").count(), 1);
     }
 
@@ -1125,18 +1127,31 @@ Connection: "
             .write_to(&mut sink)
             .expect("written");
         let text = String::from_utf8(sink.bytes).expect("text");
-        assert!(text.contains(
-            "
-X-Tenta-Seed: 7
-X-Tenta-Audio-Seconds: 8.140
-Connection: "
-        ));
+        assert!(
+            text.contains("\r\nX-Tenta-Seed: 7\r\nX-Tenta-Audio-Seconds: 8.140\r\nConnection: ")
+        );
         let mut bare = Sink::new(usize::MAX);
         answer()
             .with_voice_notes(None, None)
             .write_to(&mut bare)
             .expect("written");
         assert_eq!(bare.bytes, whole());
+    }
+
+    /// **An answer still being made names no length and closes its connection**, its first part after the head.
+    ///
+    /// **Mutation caught:** a `Content-Length` of the first part (the client would stop after it), or keep-alive.
+    #[test]
+    fn an_open_length_answer_names_no_length_and_closes() {
+        let mut sink = Sink::new(usize::MAX);
+        HttpResponse::bytes("audio/wav", b"RIFF".to_vec())
+            .keeping_alive(true)
+            .open_length()
+            .write_to(&mut sink)
+            .expect("written");
+        let text = String::from_utf8(sink.bytes).expect("text");
+        assert!(!text.contains("Content-Length"));
+        assert!(text.ends_with("Connection: close\r\n\r\nRIFF"));
     }
 
     #[test]

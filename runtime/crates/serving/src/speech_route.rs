@@ -31,11 +31,12 @@ pub const TRANSCRIPTIONS_ROUTE: (&str, &str) = ("POST", "/v1/audio/transcription
 pub const TRANSLATIONS_ROUTE: (&str, &str) = ("POST", "/v1/audio/translations");
 
 /// **The text-to-speech route** (`TF-P02-082`): a JSON body `{"model", "input" | "phonemes",
-/// "response_format", "speed"}`, answered with audio.
+/// "response_format", "speed", "reference_audio", "stream"}`, answered with audio.
 pub const SPEECH_ROUTE: (&str, &str) = ("POST", "/v1/audio/speech");
 
-/// The most bytes a `/v1/audio/speech` body may have.
-pub const SPEECH_REQUEST_BYTES: u64 = 1 << 20;
+/// **The most bytes a `/v1/audio/speech` body may have**: 16 MiB, a minute's reference recording of 48 kHz stereo
+/// 16-bit samples sent base64 (`reference_audio`) beside its text.
+pub const SPEECH_REQUEST_BYTES: u64 = 16 << 20;
 
 /// The default bound on an upload's `Content-Length`: 64 MiB, a little over half an hour of 16 kHz
 /// 16-bit mono. A deployment lowers it; a server without speech models does not serve the route.
@@ -119,6 +120,9 @@ pub struct VoiceRequest<'a> {
     pub language: Option<&'a str>,
     /// The `steps` field: the voice's refinement steps (a voice with steps; others ignore it).
     pub steps: Option<u32>,
+    /// **The `reference_audio` field**, a recording's file bytes (a WAVE file, sent base64 or as a `data:` URL): the
+    /// voice a voice that clones speaks in (others ignore it).
+    pub reference: Option<&'a [u8]>,
 }
 
 /// **A [`VoiceRequest`] that owns its fields**, for a request that is read on the loop and spoken while others are read (a voice that
@@ -141,6 +145,11 @@ pub struct OwnedVoiceRequest {
     pub steps: Option<u32>,
     /// The `phonemes` field: the voice's own alphabet, which a voice that is given phonemes (Piper) takes in place of text.
     pub phonemes: Option<String>,
+    /// The `reference_audio` field's recording, decoded.
+    pub reference: Option<Vec<u8>>,
+    /// **The `stream` field** (`true`): the client takes the audio as it is spoken, the head and the first part as soon
+    /// as there is one, the connection's close its end. A voice that speaks a request whole answers it whole.
+    pub stream: bool,
 }
 
 impl OwnedVoiceRequest {
@@ -156,6 +165,7 @@ impl OwnedVoiceRequest {
             voice: self.voice.as_deref(),
             language: self.language.as_deref(),
             steps: self.steps,
+            reference: self.reference.as_deref(),
         }
     }
 }
@@ -227,6 +237,28 @@ pub trait SpeechModel {
             finish(tag, answer);
         }
         Ok(())
+    }
+
+    /// **[`Self::synthesize_stream`] for clients that take their audio as it is spoken**: `part(tag, answer)` hands a
+    /// request that asked to stream ([`OwnedVoiceRequest::stream`]) a part of its audio as soon as it is made, the first
+    /// part carrying the answer's head (its content type, licence and seed) and its bytes the start of the body, every
+    /// later part only bytes; such a request's `finish` then carries its length and no body. A request that was handed no
+    /// part is answered whole by `finish`. `part` answers whether the part reached its client: a part that did not (the
+    /// client went away, or a write timed out part way through) ends its request, its seat given back, and `finish` is
+    /// handed `ClientDeparted`, never a later part (a missing piece would misalign every sample after it). The
+    /// default hands no part.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::synthesize_stream`].
+    fn synthesize_stream_parts(
+        &mut self,
+        intake: &mut dyn FnMut(bool) -> Option<(OwnedVoiceRequest, usize)>,
+        part: &mut dyn FnMut(usize, VoiceAnswer) -> bool,
+        finish: &mut dyn FnMut(usize, ServingResult<VoiceAnswer>),
+    ) -> ServingResult<()> {
+        let _ = part;
+        self.synthesize_stream(intake, finish)
     }
 
     /// Transcribes `request` end to end.
@@ -363,8 +395,34 @@ pub fn read_voice_text(body: &[u8], names: &[&str]) -> ServingResult<(usize, Own
                 .filter(|n| n.is_finite() && *n >= 1.0)
                 .map(|n| n as u32),
             phonemes,
+            reference: json_reference(text)?,
+            stream: json_bool(text, "stream").unwrap_or(false),
         },
     ))
+}
+
+/// **The `reference_audio` member's recording**: its base64 text, or a `data:` URL whose payload is base64, decoded.
+///
+/// # Errors
+///
+/// `input_invalid` for a member that is not base64.
+fn json_reference(body: &str) -> ServingResult<Option<Vec<u8>>> {
+    let Some(text) = json_string(body, "reference_audio").filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let payload = match text.strip_prefix("data:") {
+        Some(url) => url
+            .split_once(";base64,")
+            .map(|(_, payload)| payload)
+            .unwrap_or_default(),
+        None => &text,
+    };
+    crate::image_input::base64_decode(payload)
+        .filter(|bytes| !bytes.is_empty())
+        .map(Some)
+        .ok_or(ServingRefusal::Speech {
+            code: SpeechCode::InputInvalid,
+        })
 }
 
 /// **The phonemes of `text` for a voice of `language`** (the host's, so every backend speaks the same ids; ADR-0013, group 34): English, Polish and German, `None` for any other.
@@ -499,6 +557,24 @@ fn json_string(body: &str, key: &str) -> Option<String> {
     None
 }
 
+/// The boolean member `key` of a flat JSON object.
+fn json_bool(body: &str, key: &str) -> Option<bool> {
+    let pattern = format!("\"{key}\"");
+    let after = body.find(&pattern)? + pattern.len();
+    let rest = body
+        .get(after..)?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The number member `key` of a flat JSON object.
 fn json_number(body: &str, key: &str) -> Option<f64> {
     let pattern = format!("\"{key}\"");
@@ -557,6 +633,7 @@ pub fn answer_voice(
     let mut phonemes = phonemes.filter(|s| !s.is_empty());
     let voice = json_string(text, "voice");
     let spoken_language = json_string(text, "language");
+    let reference = json_reference(text)?;
     let extras = (
         json_number(text, "seed")
             .filter(|n| n.is_finite() && *n >= 0.0)
@@ -581,6 +658,7 @@ pub fn answer_voice(
             voice: voice.as_deref(),
             language: spoken_language.as_deref(),
             steps: extras.1,
+            reference: reference.as_deref(),
         });
     }
     if phonemes.is_none() {
@@ -604,6 +682,7 @@ pub fn answer_voice(
         voice: voice.as_deref(),
         language: spoken_language.as_deref(),
         steps: extras.1,
+        reference: reference.as_deref(),
     })
 }
 

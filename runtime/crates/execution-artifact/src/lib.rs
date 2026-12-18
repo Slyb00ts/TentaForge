@@ -75,8 +75,8 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 2;
 /// The schedule classes a manifest may name: 0 the dense engine, 1 the mixed engine, 2 the
 /// encoder-decoder speech schedule (ADR-0016 amendment of 2026-10-27), 3 the voice schedule (ADR-0016 amendment of
 /// 2026-11-01), 4 the routed-experts schedule (ADR-0016 amendment of 2026-11-05), 5 the routed-stream
-/// schedule (ADR-0016 amendment of 2026-11-12).
-pub const MAX_SCHEDULE_CLASS: u32 = 5;
+/// schedule (ADR-0016 amendment of 2026-11-12), 6 the speech-patch schedule (ADR-0016 amendment of 2026-12-18, VoxCPM2).
+pub const MAX_SCHEDULE_CLASS: u32 = 6;
 /// The state roles a region may name: up to 3 as before, and 4 the cross region of an
 /// encoder-decoder (ADR-0016 amendment of 2026-10-27).
 pub const MAX_STATE_ROLE: u32 = 4;
@@ -1001,6 +1001,9 @@ pub const ROUTED_STREAM_PROFILE_NAME: &str = "qwen4-exp";
 pub const POST_NORM_PROFILE_NAME: &str = "post-norm-encoder";
 /// Gemma 4's text decoder's profile (ADR-0016 amendment of 2026-12-02): kind 16, every tensor in its file's encoding.
 pub const GEMMA4_TEXT_PROFILE_NAME: &str = "gemma4-text";
+/// VoxCPM2's profile (ADR-0016 amendment of 2026-12-18, ADR-0071): kind 17, every 256-wide `Q8_0` matrix in the Q8 step,
+/// every other tensor kept as stored.
+pub const VOXCPM2_PROFILE_NAME: &str = "voxcpm2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentProfileKind {
@@ -1081,6 +1084,13 @@ pub enum ResidentProfileKind {
     /// version 10 carries the per-layer table and the model's constants. The mixed engine's schedule (class 1) with no
     /// recurrence. Kind 16.
     Gemma4Text,
+    /// **VoxCPM2** (ADR-0016 amendment of 2026-12-18, ADR-0071): a seated speech model of two MiniCPM-4 language
+    /// models, a local encoder and a local DiT, an FSQ and an AudioVAE, stepped a patch at a time through group 51.
+    /// Every `Q8_0` matrix whose rows are whole 256-value steps is resident in ADR-0016's Q8 step, rows interleaved by
+    /// 32 and padded to 32; every other tensor (`Q8_0`, `F16`, `F32`) is kept as stored; all of them lie in the weights
+    /// span, each on a 256-byte boundary. Metadata version 11 carries the VoxCPM2 block. Schedule class 6, a class of
+    /// its own. Kind 17.
+    VoxCpm2,
 }
 
 impl ResidentProfileKind {
@@ -1102,6 +1112,7 @@ impl ResidentProfileKind {
             Self::RoutedStream => 14,
             Self::PostNormEncoder => 15,
             Self::Gemma4Text => 16,
+            Self::VoxCpm2 => 17,
         }
     }
 
@@ -1123,6 +1134,7 @@ impl ResidentProfileKind {
             14 => Ok(Self::RoutedStream),
             15 => Ok(Self::PostNormEncoder),
             16 => Ok(Self::Gemma4Text),
+            17 => Ok(Self::VoxCpm2),
             _ => Err(refusal("resident profile kind is unknown")),
         }
     }
@@ -1143,7 +1155,8 @@ impl ResidentProfileKind {
             | Self::Qwen3Asr
             | Self::RoutedStream
             | Self::PostNormEncoder
-            | Self::Gemma4Text => false,
+            | Self::Gemma4Text
+            | Self::VoxCpm2 => false,
             Self::Qwen38Mixed | Self::Qwen36Nvfp4Mixed | Self::Qwen35Hybrid | Self::Qwen38Mxfp4 => {
                 true
             }
@@ -1165,6 +1178,7 @@ impl ResidentProfileKind {
                 | Self::RoutedStream
                 | Self::PostNormEncoder
                 | Self::Gemma4Text
+                | Self::VoxCpm2
         )
     }
 
@@ -1194,6 +1208,8 @@ impl ResidentProfileKind {
             Self::RoutedExperts => 4,
             // The routed-stream schedule (ADR-0016 amendment of 2026-11-12).
             Self::RoutedStream => 5,
+            // The speech-patch schedule (ADR-0016 amendment of 2026-12-18).
+            Self::VoxCpm2 => 6,
         }
     }
 }
@@ -1422,8 +1438,8 @@ impl ResidentProfile {
     }
 }
 
-pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 18]> {
-    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 18]>> =
+pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 19]> {
+    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 19]>> =
         std::sync::OnceLock::new();
     PROFILES
         .get_or_init(|| {
@@ -1642,6 +1658,16 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
+                // ADR-0016 amendment of 2026-12-18: VoxCPM2, the Q8 step and three rows kept as stored.
+                ResidentProfile {
+                    name: VOXCPM2_PROFILE_NAME,
+                    version: 1,
+                    body: fixed_profile_body(ResidentProfileKind::VoxCpm2)?,
+                    body_hash: profile_hash(
+                        "65e93a8f568c77f2dc44860cd0cad8600f62c8963514616718a64d101f728710",
+                    )?,
+                    schema_ref: profile_schema_ref()?,
+                },
             ])
         })
         .as_ref()
@@ -1667,6 +1693,7 @@ fn profile_recipe(profile_kind: ResidentProfileKind) -> (u32, Vec<ResidentFormat
         ResidentProfileKind::RoutedStream => (14, stream_format_recipes()),
         ResidentProfileKind::PostNormEncoder => (15, post_norm_format_recipes()),
         ResidentProfileKind::Gemma4Text => (16, gemma4_format_recipes()),
+        ResidentProfileKind::VoxCpm2 => (17, vox_format_recipes()),
     }
 }
 
@@ -2097,6 +2124,39 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
     // version 4 (the owner's order of 2026-12-11, NVIDIA's ModelOpt NVFP4 release served in its own encoding): every
     // feed-forward matrix NVFP4 resident, the row `amd-qwen36-nvfp4` carries
     rows.push(nvfp4_resident_recipe());
+    rows
+}
+
+/// **VoxCPM2's four rows** (ADR-0016 amendment of 2026-12-18), by increasing source code, then destination code:
+///
+/// - **`0 → 0`**, **`2 → 2`**: `F32` and `F16` kept row-major as stored, one value a block.
+/// - **`9 → 6`**: a `Q8_0` matrix whose rows are whole 256-value steps, in ADR-0016's Q8 step (eight blocks' half
+///   scales, then their 256 codes biased by `0x80`), rows interleaved by 32 and padded to 32, not the mixed profile's
+///   128: a VoxCPM2 matrix is read by the Q8 step's 32-row tile alone.
+/// - **`9 → 9`**: any other `Q8_0` matrix kept row-major as stored, ggml's 34-byte block of 32 values.
+pub(crate) fn vox_format_recipes() -> Vec<ResidentFormatRecipe> {
+    let kept = |code: u32, elements: u32, bytes: u32| ResidentFormatRecipe {
+        source_encoding: code,
+        destination_encoding: code,
+        block_elements: elements,
+        block_bytes: bytes,
+        interleave_rows: 1,
+        row_padding_multiple: 1,
+        scale_prefix_bytes: 0,
+        value_bytes: bytes,
+        padding_byte: 0,
+        group_shift: 0,
+    };
+    let step = mixed_format_recipes()
+        .into_iter()
+        .find(|row| row.source_encoding == 9)
+        .map(|row| ResidentFormatRecipe {
+            row_padding_multiple: INTERLEAVE_ROWS as u32,
+            ..row
+        });
+    let mut rows = vec![kept(0, 1, 4), kept(2, 1, 2)];
+    rows.extend(step);
+    rows.push(kept(9, 32, 34));
     rows
 }
 
@@ -2660,7 +2720,7 @@ mod tests {
     #[test]
     fn resident_profile_goldens_decode_with_all_fixed_fields() {
         let profiles = resident_profiles().expect("fixed profile registry");
-        assert_eq!(profiles.len(), 18);
+        assert_eq!(profiles.len(), 19);
         let expected = [
             (
                 "amd-dense-native",
@@ -2752,10 +2812,15 @@ mod tests {
                 include_bytes!("../goldens/gemma4-text-v4.bin").as_slice(),
                 "e64c6b118890f25012499a3a81ef9f0068a7ce11681a5853c34a8af2902d1668",
             ),
+            (
+                "voxcpm2",
+                include_bytes!("../goldens/voxcpm2-v1.bin").as_slice(),
+                "65e93a8f568c77f2dc44860cd0cad8600f62c8963514616718a64d101f728710",
+            ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2,
         // the routed stream's its version 3 (a stored member, ADR-0068 amendment of 2026-12-09); the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4];
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 1];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {

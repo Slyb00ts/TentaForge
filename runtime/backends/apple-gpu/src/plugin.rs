@@ -1842,6 +1842,142 @@ extern "C" fn synthesize(
     })
 }
 
+/// **ABI 87 group 51 `get_speech_patches`** (ADR-0071): what the resident speech model is.
+extern "C" fn get_speech_patches(
+    model: ModelHandle,
+    context: *const ModelLoadContextRepr,
+    out: *mut tenta_device::plugin::repr::SpeechPatchesInfoRepr,
+) -> Status {
+    guard(|| {
+        let Ok(context) = read(context) else {
+            return Status::INVALID;
+        };
+        answering(out, || {
+            executor::backend().get_speech_patches(model, &context)
+        })
+    })
+}
+
+/// **ABI 87 group 51 `encode_reference`**: a reference's samples to latent patches, frame-major; complete on return.
+extern "C" fn encode_reference(
+    model: ModelHandle,
+    context: *const ModelLoadContextRepr,
+    samples: SliceRepr<f32>,
+    latents: MutSliceRepr<f32>,
+    out: *mut u64,
+) -> Status {
+    guard(|| {
+        let Ok(context) = read(context) else {
+            return Status::INVALID;
+        };
+        if !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let info = match executor::backend().get_speech_patches(model, &context) {
+            Ok(info) => info,
+            Err(refusal) => return refusal.refused(),
+        };
+        if info.admit_reference(samples.len, latents.len).is_err() {
+            return Status::INVALID;
+        }
+        let Ok(samples) = core_ffi::read_slice(GroupFunction::EncodeReference, samples) else {
+            return Status::INVALID;
+        };
+        match ffi::with_out_rows(&[latents], |rows| match rows {
+            [latents] => executor::backend().encode_reference(model, &context, &samples, latents),
+            _ => Err(AppleRefusal::OutOfRange),
+        }) {
+            Some(result) => finish(out, result),
+            None => Status::INVALID,
+        }
+    })
+}
+
+/// **ABI 87 group 51 `prefill_speech`**: a seat's prompt through both LMs into its blocks of `P`; complete on return.
+extern "C" fn prefill_speech(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    prefill: *const tenta_device::plugin::repr::SpeechPrefillRepr,
+) -> Status {
+    guard(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        let info =
+            match executor::backend().speech_patches_of_seat(&seat, GroupFunction::PrefillSpeech) {
+                Ok(info) => info,
+                Err(refusal) => return refusal.refused(),
+            };
+        let Some(prefill) = ffi::read_speech_prefill(prefill, &info) else {
+            return Status::INVALID;
+        };
+        finish_unit(executor::backend().prefill_speech(executable, &seat, &prefill))
+    })
+}
+
+/// **ABI 87 group 51 `step_speech_rows`**: one round of seats' next patches, each row's answer its own; complete on
+/// return.
+extern "C" fn step_speech_rows(
+    executable: ExecutableHandle,
+    workspace: *const SeatContextRepr,
+    rows: SliceRepr<tenta_device::plugin::repr::SpeechStepRowRepr>,
+    destinations: SliceRepr<MutSliceRepr<f32>>,
+    answers: MutSliceRepr<tenta_device::plugin::repr::SpeechStepAnswerRepr>,
+) -> Status {
+    guard(|| {
+        let function = GroupFunction::StepSpeechRows;
+        let Ok(workspace) = read(workspace) else {
+            return Status::INVALID;
+        };
+        let info = match executor::backend().speech_patches_of_seat(&workspace, function) {
+            Ok(info) => info,
+            Err(refusal) => return refusal.refused(),
+        };
+        let Ok(rows) = core_ffi::read_speech_rows(rows, &info) else {
+            return Status::INVALID;
+        };
+        let Ok(destinations) = core_ffi::read_slice(function, destinations) else {
+            return Status::INVALID;
+        };
+        let inputs: Vec<_> = rows
+            .iter()
+            .map(tenta_device::plugin::repr::SpeechStepRow::input)
+            .collect();
+        let lengths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
+        if answers.len != rows.len()
+            || tenta_device::plugin::repr::admit_speech_rows(&info, &inputs, &lengths).is_err()
+        {
+            return Status::INVALID;
+        }
+        let Some(result) = ffi::with_out_rows(&destinations, |words| {
+            executor::backend().step_speech_rows(executable, &workspace, &rows, words)
+        }) else {
+            return Status::INVALID;
+        };
+        match result {
+            Ok(written) => {
+                if ffi::write_answers(function, answers, &written) {
+                    Status::OK
+                } else {
+                    Status::INVALID
+                }
+            }
+            Err(failure) => failure.refused(),
+        }
+    })
+}
+
+/// The speech patches group (ABI 87 group 51, ADR-0071): VoxCPM2's engine.
+fn speech_patches_table() -> tenta_device::plugin::api::SpeechPatchesApi {
+    tenta_device::plugin::api::SpeechPatchesApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::SpeechPatchesApi>(),
+        get_speech_patches: Some(get_speech_patches),
+        encode_reference: Some(encode_reference),
+        prefill_speech: Some(prefill_speech),
+        step_speech_rows: Some(step_speech_rows),
+    }
+}
+
 /// **ABI 20 group 22 `verify_rows`** (TF-P02-096): every run's rows bit for bit what a single step
 /// answers, each into its destination, complete on return.
 extern "C" fn verify_rows(
@@ -3741,6 +3877,7 @@ pub fn tables() -> PluginTables {
         prefix_transfer_async: OptionalApiTable::present(prefix_transfer_async_table()),
         disk_directory: OptionalApiTable::present(disk_directory_table()),
         step_side_rows: OptionalApiTable::present(step_side_rows_table()),
+        speech_patches: OptionalApiTable::present(speech_patches_table()),
         ..PluginTables::minimal(core_table(), telemetry_table())
     }
 }

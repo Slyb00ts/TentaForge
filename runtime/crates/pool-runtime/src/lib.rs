@@ -101,6 +101,7 @@ pub mod room_road;
 pub mod seat_lanes;
 pub mod seat_pool;
 pub mod side_rows;
+pub mod speech_seats;
 pub mod spill_jobs;
 pub mod spill_order;
 pub mod spill_roads;

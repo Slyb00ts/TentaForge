@@ -635,6 +635,11 @@ impl PoolBudget {
         self.ledger.free()
     }
 
+    /// Bytes one pool block takes over every cache buffer.
+    pub(crate) const fn block_bytes(&self) -> u64 {
+        self.block_bytes
+    }
+
     /// **The bytes the cache buffers may reach now**: what they hold plus what the device's budget leaves free (an idle
     /// workspace's unmapped room among it); the records' bytes are the pool's but not the caches'.
     fn cache_reach(&self) -> u64 {
