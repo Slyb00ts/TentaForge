@@ -779,11 +779,11 @@ pub(crate) trait StepEngine {
     fn speech_seat(&self, _slot: usize) -> Option<speech_patches::SpeechSeat> {
         None
     }
-    /// **Seat `slot`'s prompt** (`prefill_speech`) over the positions its row maps.
+    /// **The prompts of one or more seats in one pass** (`prefill_speech`, `(seat, prompt)` in row order), each over the
+    /// positions its row maps, each seat's state bit for bit its prompt's alone.
     fn prefill_speech(
         &mut self,
-        _slot: usize,
-        _prefill: &tenta_device::plugin::repr::SpeechPrefill,
+        _rows: &[(usize, &tenta_device::plugin::repr::SpeechPrefill)],
     ) -> Result<(), EngineError> {
         Err(EngineError(
             "a speech prompt is not built for this engine".into(),

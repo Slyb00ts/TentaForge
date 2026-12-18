@@ -43,6 +43,18 @@ pub(crate) struct VoxRow<'a> {
     pub noise: &'a [f32],
 }
 
+/// **One seat's prompt of a packed pass** ([`VoxEngine::prefill`]): its positions and latent patches, its flow schedule
+/// and guidance, and its least and most patches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VoxPrompt<'a> {
+    pub slot: usize,
+    pub positions: &'a [Position],
+    pub latents: &'a [f32],
+    pub steps: &'a [EulerStep],
+    pub cfg: f32,
+    pub patches: (u32, u32),
+}
+
 /// **A row's answer**: its samples and whether its seat steps no more.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VoxPatch {
@@ -540,9 +552,9 @@ impl VoxEngine {
     }
 
     /// **The slot of `steps`' time rows**, computed once a schedule: a schedule held is reused, a new one takes a free
-    /// slot or one no live seat walks (its recorded patches dropped with it); past [`SCHEDULE_SLOTS`] schedules walked at
-    /// once it is refused by name.
-    fn schedule(&mut self, steps: &[EulerStep]) -> R<usize> {
+    /// slot or one no live seat walks and `kept` does not name (its recorded patches dropped with it); past
+    /// [`SCHEDULE_SLOTS`] schedules walked at once it is refused by name.
+    fn schedule(&mut self, steps: &[EulerStep], kept: &[usize]) -> R<usize> {
         let key = schedule_key(steps);
         if let Some(at) = self
             .schedules
@@ -562,7 +574,7 @@ impl VoxEngine {
         };
         let at = (0..self.schedules.len())
             .find(|&at| self.schedules[at].is_none())
-            .or_else(|| (0..self.schedules.len()).find(|&at| !walked(at)))
+            .or_else(|| (0..self.schedules.len()).find(|&at| !walked(at) && !kept.contains(&at)))
             .ok_or_else(|| invalid("every schedule slot is walked by a live seat: the engine holds 32 schedules at once"))?;
         self.schedules[at] = None;
         let mut freed = 0;
@@ -583,102 +595,147 @@ impl VoxEngine {
         Ok(at)
     }
 
-    /// **The prompt of seat `slot`** (its positions over the rows the host mapped): both LMs in chunks of
-    /// [`PROMPT_CHUNK`] rows, the seat's record written, its request kept at patch 0.
+    /// **The prompts of one or more seats in one pass** (each over the rows the host mapped): every prompt's positions
+    /// laid end to end in the call's order and run through both LMs in passes of [`PROMPT_CHUNK`] rows, each row its own
+    /// seat's (its position, cache place, table and causal bound), so a seat's state is bit for bit its prompt's alone.
+    /// A pass's audio positions name its own patches in order of first use; a seat's record is written in the pass its
+    /// prompt ends in, and its request is kept at patch 0.
+    ///
+    /// Every prompt is admitted before any effect: a seat named twice, a seat that holds a request or no record, a
+    /// prompt and its patches past the positions, a request of no patch or step, or more schedules than the engine holds
+    /// refuse the call whole.
     ///
     /// # Errors
-    /// A seat that holds a request, a prompt and its patches past the positions, a position past the row the host
-    /// mapped, a malformed prompt, or the card's refusal.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prefill(
-        &mut self,
-        slot: usize,
-        (positions, latents): (&[Position], &[f32]),
-        steps: &[EulerStep],
-        cfg: f32,
-        (min_patches, max_patches): (u32, u32),
-    ) -> R<()> {
-        self.check_seat(slot)?;
-        if self.holds(slot) {
-            return Err(invalid(format!("seat {slot} holds a request")));
+    /// What is refused above, a position past the row the host mapped, a malformed prompt, or the card's refusal.
+    pub fn prefill(&mut self, prompts: &[VoxPrompt<'_>]) -> R<()> {
+        if prompts.is_empty() {
+            return Err(invalid("a prompt pass of no seat"));
         }
         let d = &self.model.dims;
-        let patch = d.patch_values();
-        if positions.is_empty()
-            || positions.len() + max_patches as usize > d.rope_positions
-            || max_patches == 0
-            || min_patches > max_patches
-            || steps.is_empty()
-            || !cfg.is_finite()
-        {
+        let (patch, window) = (d.patch_values(), d.rope_positions);
+        let mut pages = Vec::with_capacity(prompts.len());
+        for (at, prompt) in prompts.iter().enumerate() {
+            self.check_seat(prompt.slot)?;
+            if prompts[..at].iter().any(|seen| seen.slot == prompt.slot) {
+                return Err(invalid(format!("seat {} named twice", prompt.slot)));
+            }
+            if self.holds(prompt.slot) {
+                return Err(invalid(format!("seat {} holds a request", prompt.slot)));
+            }
+            let (min_patches, max_patches) = prompt.patches;
+            if prompt.positions.is_empty()
+                || prompt.positions.len() + max_patches as usize > window
+                || max_patches == 0
+                || min_patches > max_patches
+                || prompt.steps.is_empty()
+                || !prompt.cfg.is_finite()
+                || !prompt.latents.len().is_multiple_of(patch)
+            {
+                return Err(invalid(
+                    "a prompt and its patches past the positions, or a request of no patch or step",
+                ));
+            }
+            pages.push(self.page(prompt.slot)? as usize);
+        }
+        let mut keys: Vec<ScheduleKey> = prompts
+            .iter()
+            .map(|prompt| schedule_key(prompt.steps))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() > self.schedules.len() {
             return Err(invalid(
-                "a prompt and its patches past the positions, or a request of no patch or step",
+                "a prompt pass of more schedules than the engine holds",
             ));
         }
-        let page = self.page(slot)? as usize;
-        // **the record starts from zeros at every prompt** (the decoder's left contexts, the LMs' last rows, the last patch):
-        // a seat lent again with its page kept begins as a fresh one, never from the last request's tail
+        // **every record starts from zeros at its prompt** (the decoder's left contexts, the LMs' last rows, the last
+        // patch): a seat lent again with its page kept begins as a fresh one, never from the last request's tail
         self.stream.synchronize().map_err(fail)?;
-        self.records().memory.zero(page)?;
-        let schedule = self.schedule(steps)?;
-        for (start, chunk) in positions
-            .chunks(PROMPT_CHUNK)
+        for page in &pages {
+            self.records().memory.zero(*page)?;
+        }
+        // the call's schedules are taken together: one taken for an earlier prompt is never the one a later prompt evicts
+        let mut schedules: Vec<usize> = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let at = self.schedule(prompt.steps, &schedules)?;
+            schedules.push(at);
+        }
+        let flat: Vec<(usize, usize)> = prompts
+            .iter()
             .enumerate()
-            .map(|(at, chunk)| (at * PROMPT_CHUNK, chunk))
-        {
-            // the chunk's audio positions name its own patches, in order of first use
-            let mut taken: Vec<u32> = Vec::new();
-            let local: Vec<Position> = chunk
-                .iter()
-                .map(|position| match *position {
+            .flat_map(|(at, prompt)| {
+                (0..prompt.positions.len()).map(move |position| (at, position))
+            })
+            .collect();
+        for chunk in flat.chunks(PROMPT_CHUNK) {
+            // the pass's audio positions name its own patches, in order of first use
+            let mut taken: Vec<(usize, u32)> = Vec::new();
+            let mut local = Vec::with_capacity(chunk.len());
+            let mut ends = Vec::new();
+            for (row, &(at, position)) in chunk.iter().enumerate() {
+                let prompt = &prompts[at];
+                let named = match prompt.positions[position] {
                     Position::Text(id) => Position::Text(id),
-                    Position::Audio(at) => {
-                        let index =
-                            taken
-                                .iter()
-                                .position(|seen| *seen == at)
-                                .unwrap_or_else(|| {
-                                    taken.push(at);
-                                    taken.len() - 1
-                                });
-                        Position::Audio(index as u32)
+                    Position::Audio(own) => {
+                        let index = taken
+                            .iter()
+                            .position(|seen| *seen == (at, own))
+                            .unwrap_or_else(|| {
+                                taken.push((at, own));
+                                taken.len() - 1
+                            });
+                        Position::Audio(word(index)?)
                     }
-                })
-                .collect();
+                };
+                if position + 1 == prompt.positions.len() {
+                    ends.push(PromptEnd {
+                        row,
+                        record: pages[at],
+                        patch: match named {
+                            Position::Audio(index) => Some(index),
+                            Position::Text(_) => None,
+                        },
+                    });
+                }
+                local.push(named);
+            }
             let mut own = Vec::with_capacity(taken.len() * patch);
-            for at in &taken {
-                let from = *at as usize * patch;
+            for &(at, index) in &taken {
+                let from = index as usize * patch;
                 own.extend_from_slice(
-                    latents
-                        .get(from..from + patch)
-                        .ok_or_else(|| invalid(format!("audio patch {at} is past the latents")))?,
+                    prompts[at].latents.get(from..from + patch).ok_or_else(|| {
+                        invalid(format!("audio patch {index} is past the latents"))
+                    })?,
                 );
             }
             let prompt = self.model.prompt_rows(&local, &own)?;
-            let rows = (start..start + chunk.len())
-                .map(|position| self.lm_row(slot, position))
+            let rows = chunk
+                .iter()
+                .map(|&(at, position)| self.lm_row(prompts[at].slot, position))
                 .collect::<R<Vec<_>>>()?;
             let pass = self.model.pass_rows(&rows)?;
             self.model.prefill(
                 &self.stream,
                 &self.scratch,
-                (&self.states, page),
+                (&self.states, &ends),
                 &prompt,
                 &pass,
                 &self.pool,
             )?;
-            // the chunk's buffers are dropped here: what reads them lands first
+            // the pass's buffers are dropped here: what reads them lands first
             self.stream.synchronize().map_err(fail)?;
         }
-        self.requests[slot] = Some(SeatRequest {
-            schedule,
-            cfg,
-            min_patches,
-            max_patches,
-            next: 0,
-            held: positions.len(),
-            stopped: false,
-        });
+        for (prompt, schedule) in prompts.iter().zip(schedules) {
+            self.requests[prompt.slot] = Some(SeatRequest {
+                schedule,
+                cfg: prompt.cfg,
+                min_patches: prompt.patches.0,
+                max_patches: prompt.patches.1,
+                next: 0,
+                held: prompt.positions.len(),
+                stopped: false,
+            });
+        }
         Ok(())
     }
 

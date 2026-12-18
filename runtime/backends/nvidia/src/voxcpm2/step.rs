@@ -6,7 +6,7 @@
 // Example: let served = ServedModel::new(NvidiaResidentEngine::VoxCpm2(Box::new(engine)), &shape, &limits)?;
 // =============================================================================
 
-use super::{VoxEngine, VoxRow};
+use super::{VoxEngine, VoxPrompt, VoxRow};
 use crate::engine::{EngineError, SpeculativeRun, StepRow};
 use crate::plugin::SpeechSeat;
 use crate::plugin::StepEngine;
@@ -145,35 +145,47 @@ impl StepEngine for VoxEngine {
             })
     }
 
-    /// The wire's prompt (its positions, latents and flow) mapped onto [`VoxEngine::prefill`].
-    fn prefill_speech(&mut self, slot: usize, prefill: &SpeechPrefill) -> Result<(), EngineError> {
-        let positions: Vec<Position> = prefill
-            .positions
+    /// The wire's prompts (each its positions, latents and flow) mapped onto one [`VoxEngine::prefill`].
+    fn prefill_speech(&mut self, rows: &[(usize, &SpeechPrefill)]) -> Result<(), EngineError> {
+        let wire: Vec<(Vec<Position>, Vec<EulerStep>)> = rows
             .iter()
-            .map(|position| {
-                if position.kind == SPEECH_POSITION_TEXT {
-                    Position::Text(position.value)
-                } else {
-                    Position::Audio(position.value)
-                }
+            .map(|(_, prefill)| {
+                let positions = prefill
+                    .positions
+                    .iter()
+                    .map(|position| {
+                        if position.kind == SPEECH_POSITION_TEXT {
+                            Position::Text(position.value)
+                        } else {
+                            Position::Audio(position.value)
+                        }
+                    })
+                    .collect();
+                let steps = prefill
+                    .flow
+                    .iter()
+                    .map(|step| EulerStep {
+                        t: step.t,
+                        dt: step.dt,
+                        guided: step.guided != 0,
+                    })
+                    .collect();
+                (positions, steps)
             })
             .collect();
-        let steps: Vec<EulerStep> = prefill
-            .flow
+        let prompts: Vec<VoxPrompt<'_>> = rows
             .iter()
-            .map(|step| EulerStep {
-                t: step.t,
-                dt: step.dt,
-                guided: step.guided != 0,
+            .zip(&wire)
+            .map(|(&(slot, prefill), (positions, steps))| VoxPrompt {
+                slot,
+                positions,
+                latents: &prefill.latents,
+                steps,
+                cfg: prefill.cfg,
+                patches: (prefill.min_patches, prefill.max_patches),
             })
             .collect();
-        self.prefill(
-            slot,
-            (&positions, &prefill.latents),
-            &steps,
-            prefill.cfg,
-            (prefill.min_patches, prefill.max_patches),
-        )
+        self.prefill(&prompts)
     }
 
     fn step_speech(

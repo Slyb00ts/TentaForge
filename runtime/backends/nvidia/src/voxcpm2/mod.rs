@@ -41,7 +41,7 @@ mod price;
 mod step;
 #[cfg(test)]
 use engine::VoxPatch;
-pub(crate) use engine::{VoxEngine, VoxRow};
+pub(crate) use engine::{VoxEngine, VoxPrompt, VoxRow};
 pub(crate) use price::{GRAPH_NODES, PROMPT_CHUNK, VoxPrice, graph_budget_bytes};
 
 #[cfg(test)]
@@ -82,12 +82,19 @@ const fn small_step(n: u32, m: u32) -> bool {
 /// 67.7; an LM's o at 176 61.3 -> 52.5 (the prompt pass); at 352 the wide tile wins the DiT's qkv and gate|up again (59.5
 /// and 149.4 against the pairs tile's 65.3 and 192.4). Every tile answers the same bits.
 const fn pairs_step(n: u32, m: u32) -> Option<bool> {
-    if m > PAIRS_MOST_TOKENS || n > 8192 {
-        None
-    } else {
+    if m <= PAIRS_MOST_TOKENS && n <= 8192 {
         Some(n <= 2560)
+    } else if m <= PAIRS_HALF_MOST_TOKENS && n <= 1024 {
+        Some(true)
+    } else {
+        None
     }
 }
+
+/// The most tokens a step product of at most 1,024 rows runs the half pairs tile at ([`pairs_step`]): 16 seats' DiT
+/// (352 tokens), where its o and down planes ran the narrow tile (51.3 and 97.9 us a layer against 48.6 and 94.6), short
+/// of the 512 where the wide tile wins them (55.4 and 106.3 against 94.6 and 150.3).
+const PAIRS_HALF_MOST_TOKENS: u32 = 384;
 
 /// The most tokens a step product runs a pairs tile at ([`pairs_step`]): between the 176 they win at and the 352 they
 /// lose at.
@@ -1234,8 +1241,16 @@ pub(crate) struct PromptRows {
     audio_rows: Option<DeviceBuffer>,
     audio_patches: Option<DeviceBuffer>,
     audio: usize,
-    last_patch: Option<u32>,
     m: usize,
+}
+
+/// **A seat whose prompt ends in a pass** ([`VoxModel::prefill`]): the pass's row of its last position, its record, and
+/// the pass's patch its last position names (`None` after text).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PromptEnd {
+    pub row: usize,
+    pub record: usize,
+    pub patch: Option<u32>,
 }
 
 /// **Work recorded as one graph** ([`VoxModel::record`]): a round's patch or its walk, replayed over the contents the
@@ -2321,10 +2336,6 @@ impl VoxModel {
             audio: audio_rows.len(),
             audio_rows: some(words_bytes(&audio_rows))?,
             audio_patches: some(words_bytes(&audio_patches))?,
-            last_patch: match positions.last() {
-                Some(Position::Audio(patch)) => Some(*patch),
-                _ => None,
-            },
             m: positions.len(),
         })
     }
@@ -2449,33 +2460,42 @@ impl VoxModel {
         )
     }
 
-    /// **The prompt's pass of one seat** (`prompt`, `rows` its pass) into its record `slot` of `states`: a text
-    /// position its token's row, an audio position its patch through LocEnc; the base LM, FSQ of its audio positions'
-    /// rows; the fusion `[lm | embed]` (a text position's embed half zero) and the residual LM. The record takes both
-    /// LMs' last rows, its previous patch (the last position's, zeros after text) and a fresh decoder (every context
-    /// zero).
+    /// **A prompt pass of one or more seats** (`prompt`, `rows` its pass; each row names its own seat's position, cache
+    /// place, table and causal bound, so a row's bits are its own whatever stands beside it): a text position its token's
+    /// row, an audio position its patch through LocEnc; the base LM, FSQ of its audio positions' rows; the fusion
+    /// `[lm | embed]` (a text position's embed half zero) and the residual LM. Each seat whose prompt ends in the pass
+    /// (`ends`) has its record of `states` take both LMs' rows of its last position, its previous patch (the last
+    /// position's, zeros after text) and a fresh decoder (every context zero).
     ///
     /// # Errors
-    /// A prompt past the scratch, a slot past the records, or the card's refusal.
+    /// A prompt past the scratch, an end past the pass or the records, or the card's refusal.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill(
         &self,
         stream: &Stream,
         scratch: &VoxScratch,
-        (states, slot): (&SeatStates, usize),
+        (states, ends): (&SeatStates, &[PromptEnd]),
         prompt: &PromptRows,
         rows: &PassRows,
         pool: &CachePool,
     ) -> R<()> {
         let (m, width, patch) = (rows.m, self.dims.base.width, self.dims.patch_values());
-        if m != prompt.m || m > scratch.rows || slot >= states.slots {
+        if m != prompt.m
+            || m > scratch.rows
+            || ends.iter().any(|end| {
+                end.row >= m
+                    || end.record >= states.slots
+                    || end.patch.is_some_and(|at| at as usize >= prompt.patches)
+            })
+        {
             return Err(invalid(
-                "a prompt of another length, past its scratch, or a slot past the records",
+                "a prompt of another length, past its scratch, or an end past the pass or the records",
             ));
         }
         let parts = self.state_parts();
-        let record =
-            |part: usize| states.buffer.address() + ((slot * parts.floats + part) * 4) as u64;
+        let record = |slot: usize, part: usize| {
+            states.buffer.address() + ((slot * parts.floats + part) * 4) as u64
+        };
         let address =
             |buffer: &Option<DeviceBuffer>| buffer.as_ref().map_or(0, DeviceBuffer::address);
         let (h, fused) = (scratch.hidden.address(), scratch.fused_in.address());
@@ -2550,15 +2570,17 @@ impl VoxModel {
                 false,
             )?;
         }
-        let last = ((m - 1) * width * 4) as u64;
-        self.move_rows(
-            stream,
-            (lm + last, 0, width),
-            (record(parts.lm), 0, width),
-            width,
-            1,
-            false,
-        )?;
+        let last = |end: &PromptEnd| (end.row * width * 4) as u64;
+        for end in ends {
+            self.move_rows(
+                stream,
+                (lm + last(end), 0, width),
+                (record(end.record, parts.lm), 0, width),
+                width,
+                1,
+                false,
+            )?;
+        }
         self.bias_act(
             stream,
             (lm, width),
@@ -2582,40 +2604,43 @@ impl VoxModel {
             },
             (out, 0),
         )?;
-        self.move_rows(
-            stream,
-            (out + last, 0, width),
-            (record(parts.residual), 0, width),
-            width,
-            1,
-            false,
-        )?;
-        let at = slot * parts.floats * 4;
-        states
-            .buffer
-            .view(at, self.vae.record * 4)
-            .map_err(fail)?
-            .fill_async(0, stream)
-            .map_err(fail)?;
-        match prompt.last_patch {
-            Some(from) => {
-                let source = address(&prompt.latents) + (from as usize * patch * 4) as u64;
-                self.move_rows(
-                    stream,
-                    (source, 0, patch),
-                    (record(parts.previous), 0, patch),
-                    patch,
-                    1,
-                    false,
-                )
-            }
-            None => states
+        for end in ends {
+            self.move_rows(
+                stream,
+                (out + last(end), 0, width),
+                (record(end.record, parts.residual), 0, width),
+                width,
+                1,
+                false,
+            )?;
+            let at = end.record * parts.floats * 4;
+            states
                 .buffer
-                .view(at + parts.previous * 4, patch * 4)
+                .view(at, self.vae.record * 4)
                 .map_err(fail)?
                 .fill_async(0, stream)
-                .map_err(fail),
+                .map_err(fail)?;
+            match end.patch {
+                Some(from) => {
+                    let source = address(&prompt.latents) + (from as usize * patch * 4) as u64;
+                    self.move_rows(
+                        stream,
+                        (source, 0, patch),
+                        (record(end.record, parts.previous), 0, patch),
+                        patch,
+                        1,
+                        false,
+                    )?;
+                }
+                None => states
+                    .buffer
+                    .view(at + parts.previous * 4, patch * 4)
+                    .map_err(fail)?
+                    .fill_async(0, stream)
+                    .map_err(fail)?,
+            }
         }
+        Ok(())
     }
 
     /// **The LMs' step of `m` seats** (seat `s` row `s` of `rows`), each fed its patch's embedding (`scratch.embed`,

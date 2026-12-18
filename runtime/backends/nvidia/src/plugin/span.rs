@@ -3681,11 +3681,10 @@ impl StepEngine for NvidiaResidentEngine {
 
     fn prefill_speech(
         &mut self,
-        slot: usize,
-        prefill: &tenta_device::plugin::repr::SpeechPrefill,
+        rows: &[(usize, &tenta_device::plugin::repr::SpeechPrefill)],
     ) -> Result<(), EngineError> {
         match self {
-            Self::VoxCpm2(engine) => StepEngine::prefill_speech(&mut **engine, slot, prefill),
+            Self::VoxCpm2(engine) => StepEngine::prefill_speech(&mut **engine, rows),
             _ => Err(EngineError(
                 "a speech prompt is not built for this engine".into(),
             )),

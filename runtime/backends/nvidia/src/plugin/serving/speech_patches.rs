@@ -91,12 +91,13 @@ impl<E: StepEngine> ServedModel<E> {
         })
     }
 
-    /// **`prefill_speech`** (ABI 88): each row's seat run over its prompt, in row order, each row answered with its own
-    /// status. The call's shape is admitted whole first (`admit_speech_prefill_rows`); the seats are then promised and run
-    /// one after the other ([`Self::prefill_seat`], each its own one-seat pass, so a seat's state is its row's alone): a
-    /// row the pool cannot promise now answers `BUSY` and so does every row after it, untried; a row's own refusal
-    /// (`INVALID`, a seat that holds positions among them) is the row's. A device failure after the rows began is the
-    /// call's `PARTIAL`, and the host releases every seat the call named.
+    /// **`prefill_speech`** (ABI 88): the rows' prompts in one pass, each row answered with its own status. The call's
+    /// shape is admitted whole first (`admit_speech_prefill_rows`); each row's seat is then admitted and promised in row
+    /// order ([`Self::seat_speech_prompt`]): a row the pool cannot promise now answers `BUSY` and so does every row after
+    /// it, untried; a row's own refusal (`INVALID`, a seat that holds positions among them) is the row's. The promised
+    /// rows run as one engine pass (each row its own seat's, so a seat's state is bit for bit its row's alone, check
+    /// 71). A device failure after the rows began is the call's `PARTIAL`, and the host releases every seat the call
+    /// named.
     pub(crate) fn prefill_speech(
         &mut self,
         rows: &[SpeechPrefillRow],
@@ -112,14 +113,18 @@ impl<E: StepEngine> ServedModel<E> {
             reserved: 0,
         };
         let mut answers = Vec::with_capacity(rows.len());
+        let mut seated: Vec<(usize, bool, &SpeechPrefillRow)> = Vec::with_capacity(rows.len());
         let mut busy = false;
         for row in rows {
             if busy {
                 answers.push(answer(Status::BUSY));
                 continue;
             }
-            match self.prefill_seat(row.slot, &row.prompt) {
-                Ok(()) => answers.push(answer(Status::OK)),
+            match self.seat_speech_prompt(row.slot, &row.prompt) {
+                Ok((seat, took)) => {
+                    seated.push((seat, took, row));
+                    answers.push(answer(Status::OK));
+                }
                 Err(refusal) => {
                     let status = refusal.status();
                     crate::plugin::reason::note(&refusal);
@@ -134,14 +139,43 @@ impl<E: StepEngine> ServedModel<E> {
                 }
             }
         }
+        if seated.is_empty() {
+            return Ok(answers);
+        }
+        let pass: Vec<(usize, &SpeechPrefill)> = seated
+            .iter()
+            .map(|(seat, _, row)| (*seat, &row.prompt))
+            .collect();
+        if let Err(error) = self.engine.prefill_speech(&pass) {
+            // nothing of any prompt stands: every promised seat's blocks, promise and the records this call took go back
+            for &(seat, took, row) in &seated {
+                let _ = self.seats.release(seat);
+                let _ = self.reserve_seat(row.slot, 0);
+                if took {
+                    let _ = self.engine.release_slot(seat);
+                }
+            }
+            let refusal = engine_failed("engine-prefill-speech")(error);
+            return Err(NvidiaRefusal::PrefillRowsPartial(format!(
+                "prefill_speech: the device failed after the rows began ({refusal})"
+            )));
+        }
+        for &(seat, _, row) in &seated {
+            self.seats.set_held(seat, row.prompt.positions.len());
+        }
         Ok(answers)
     }
 
-    /// **One row of `prefill_speech`**: seat `slot`'s prompt through both LMs into its blocks, its request kept at patch
-    /// 0. The seat holds no position (one that does is `INVALID`, never `BUSY`); its record (zeroed as it is taken) is the
-    /// one its acquire took, or one taken here for a seat lent again without an acquire; its prompt and one quantum of
-    /// patches are promised first.
-    fn prefill_seat(&mut self, slot: u32, prefill: &SpeechPrefill) -> NvidiaResult<()> {
+    /// **One row of `prefill_speech` seated**: seat `slot` admitted for its prompt, its record taken, its prompt and one
+    /// quantum of patches promised and its blocks mapped, nothing run; the seat and whether this call took its record. The
+    /// seat holds no position (one that does is `INVALID`, never `BUSY`); its record (zeroed at the pass) is the one its
+    /// acquire took, or one taken here for a seat lent again without an acquire, given back again where the row is
+    /// refused, so a row the pool answers `BUSY` holds no record it did not hold before.
+    fn seat_speech_prompt(
+        &mut self,
+        slot: u32,
+        prefill: &SpeechPrefill,
+    ) -> NvidiaResult<(usize, bool)> {
         let seat = self.seat_admitted(slot)?;
         self.not_pending(seat)?;
         let info = self.speech_patches_info()?;
@@ -154,9 +188,8 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // a seat lent again without its acquire (the executor keeps its anchor across requests, its retire on the host's
         // side) takes its record here, as an acquire does; a pool short of the page's room is the ordinary shortage
-        if self.engine.state_pages_missing(&[seat]) > 0
-            && let Err(error) = self.engine.acquire_state(seat)
-        {
+        let took = self.engine.state_pages_missing(&[seat]) > 0;
+        if took && let Err(error) = self.engine.acquire_state(seat) {
             let map = self.engine.next_state_page_map_bytes();
             return Err(
                 if error.0.starts_with(crate::engine::NO_STATE_PAGE_ROOM) && map > 0 {
@@ -170,24 +203,26 @@ impl<E: StepEngine> ServedModel<E> {
             );
         }
         let positions = prefill.positions.len();
-        self.promise_speech(
+        let mut mapped = self.promise_speech(
             slot,
             seat,
             speech_promise(positions, 0, prefill.max_patches as usize),
-        )?;
-        let ran = self.prepare(seat, positions, true).and_then(|()| {
-            self.engine
-                .prefill_speech(seat, prefill)
-                .map_err(engine_failed("engine-prefill-speech"))
-        });
-        if let Err(refusal) = ran {
-            // nothing of the prompt stands: its blocks and its promise go back
-            let _ = self.seats.release(seat);
-            let _ = self.reserve_seat(slot, 0);
+        );
+        if mapped.is_ok() {
+            mapped = self.prepare(seat, positions, true);
+            if mapped.is_err() {
+                // nothing of the prompt stands: its blocks and its promise go back
+                let _ = self.seats.release(seat);
+                let _ = self.reserve_seat(slot, 0);
+            }
+        }
+        if let Err(refusal) = mapped {
+            if took {
+                let _ = self.engine.release_slot(seat);
+            }
             return Err(refusal);
         }
-        self.seats.set_held(seat, positions);
-        Ok(())
+        Ok((seat, took))
     }
 
     /// **`step_speech_rows`**: each admitted row's samples written into its destination and answered with its stop flag;

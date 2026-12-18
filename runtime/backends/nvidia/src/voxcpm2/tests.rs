@@ -179,7 +179,24 @@ fn prefill_seat(
         .prompt_rows(positions, latents)
         .expect("the prompt's rows");
     model
-        .prefill(&bench.stream, scratch, (states, slot), &prompt, &pass, pool)
+        .prefill(
+            &bench.stream,
+            scratch,
+            (
+                states,
+                &[PromptEnd {
+                    row: positions.len() - 1,
+                    record: slot,
+                    patch: match positions.last() {
+                        Some(Position::Audio(patch)) => Some(*patch),
+                        _ => None,
+                    },
+                }],
+            ),
+            &prompt,
+            &pass,
+            pool,
+        )
         .expect("the prompt");
     bench.stream.synchronize().expect("the prompt");
     CardSeat {
@@ -1005,7 +1022,7 @@ fn the_step_tiles_answer_the_same_bits() {
             })
             .collect();
         let weights = upload(&card, &steps).expect("weights");
-        let m = 176usize;
+        let m = 352usize;
         let x: Vec<u8> = (0..m * k)
             .flat_map(|i| f16_bits(noise(i, 9)).to_le_bytes())
             .collect();
@@ -1043,7 +1060,7 @@ fn the_step_tiles_answer_the_same_bits() {
             m,
         );
         assert!(same(&reference, &wide), "wide k {k} n {n}");
-        for rows in [1usize, 7, 16, 22, 32, 39, 44, 64, 65, 88, 130, 176] {
+        for rows in [1usize, 7, 16, 22, 32, 39, 44, 64, 65, 88, 130, 176, 352] {
             for (tile, function, config) in [
                 (
                     "pairs",
@@ -1074,19 +1091,18 @@ fn the_step_tiles_answer_the_same_bits() {
                     "tiny k {k} n {n} m {rows}"
                 );
             }
-            let small = run(
-                &kernels.step_small,
-                q8_gemm_f16::f16_small_launch_config(k32, n32, rows as u32),
-                rows,
-            );
+            // the small tile runs to F16_SMALL_LIMIT tokens
+            if let Some(config) = q8_gemm_f16::f16_small_launch_config(k32, n32, rows as u32) {
+                let small = run(&kernels.step_small, Some(config), rows);
+                assert!(
+                    same(&small, &reference[..rows * n]),
+                    "small k {k} n {n} m {rows}"
+                );
+            }
             let narrow = run(
                 &kernels.step,
                 q8_gemm_f16::f16_launch_config(k32, n32, rows as u32),
                 rows,
-            );
-            assert!(
-                same(&small, &reference[..rows * n]),
-                "small k {k} n {n} m {rows}"
             );
             assert!(
                 same(&narrow, &reference[..rows * n]),
@@ -1367,7 +1383,7 @@ fn the_step_tiles_timed_on_the_release() {
                 pick(&stack.layers[0], part).k(),
             );
             let bytes = (n * kk) as f64 * 272.0 / 256.0;
-            for m in [1usize, 8, 16, 22, 32, 44, 88, 176, 352, 704] {
+            for m in [1usize, 8, 16, 22, 32, 44, 88, 176, 352, 512, 704] {
                 let x = model.card().alloc(m * kk * 2).expect("x");
                 x.fill(0x3c).expect("x");
                 let out = model.card().alloc(m * n * 4).expect("out");
@@ -1507,7 +1523,14 @@ fn the_served_engine_answers_a_row_alone_as_in_any_call() {
             };
             engine.acquire_state(q).expect("a record");
             engine
-                .prefill(q, (&positions, &[]), &steps, cfg, (2, 40))
+                .prefill(&[VoxPrompt {
+                    slot: q,
+                    positions: &positions,
+                    latents: &[],
+                    steps: &steps,
+                    cfg,
+                    patches: (2, 40),
+                }])
                 .expect("the prompt");
         }
         let mut answers = Vec::new();
@@ -1558,6 +1581,150 @@ fn the_served_engine_answers_a_row_alone_as_in_any_call() {
         );
     }
     eprintln!("seat 3 as the sixth row of eight: four patches bit for bit its own");
+}
+
+/// **A packed prompt pass is each seat's own** (ABI 88, check 71 on the card): four prompts (the station sentence over
+/// and over past a pass, so the pass's 128-row cut falls inside a seat; a voice prompt of six latent patches; two shorter texts at
+/// other CFG weights) prefilled one call a seat, and in one call in another order. Each seat's first two patches, stepped
+/// alone, are bit for bit the same; a call naming a seat twice or a seat that holds a request is refused whole.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
+fn a_packed_prompt_is_each_seats_own() {
+    const SEATS: usize = 4;
+    const BLOCKS: usize = 32;
+    let run = |packed: bool| -> Vec<Vec<VoxPatch>> {
+        let bench = bench();
+        let (case, latent, frames, patch) = (
+            &bench.case,
+            bench.model.dims.latent,
+            bench.model.dims.patch_frames,
+            bench.model.dims.patch_values(),
+        );
+        let shape = &bench.oracle.shape;
+        let station = SpeechPrompt::build(&case.ids(), &Voice::None, shape.special, patch);
+        let mut source = bench
+            .oracle
+            .prefill(&station, &request_of(case))
+            .expect("a seat");
+        let made: Vec<f32> = (0..6)
+            .flat_map(|_| bench.oracle.step(&mut source).expect("a patch").latents)
+            .collect();
+        let voice = Voice::Both {
+            reference: made[..3 * patch].to_vec(),
+            prompt: made[3 * patch..].to_vec(),
+        };
+        let voiced = SpeechPrompt::build(&case.ids(), &voice, shape.special, patch);
+        let ids = case.ids();
+        let long: Vec<u32> = (0..PROMPT_CHUNK / ids.len() + 2)
+            .flat_map(|_| ids.clone())
+            .collect();
+        let long = SpeechPrompt::build(&long, &Voice::None, shape.special, patch);
+        let texts: Vec<Position> = station.positions[3..].to_vec();
+        let shorter: Vec<Position> = station.positions[5..].to_vec();
+        let mut engine =
+            VoxEngine::new(bench.model, SEATS, (SEATS * BLOCKS, BLOCKS), true).expect("the engine");
+        for q in 0..SEATS {
+            let row: Vec<u32> = (0..BLOCKS)
+                .map(|b| (SEATS * BLOCKS - 1 - (q * BLOCKS + b)) as u32)
+                .collect();
+            engine.set_table_row(q, &row).expect("a row");
+            engine.acquire_state(q).expect("a record");
+        }
+        let steps = flow::schedule(flow::DEFAULT_STEPS);
+        let prompts = [
+            VoxPrompt {
+                slot: 0,
+                positions: &long.positions,
+                latents: &[],
+                steps: &steps,
+                cfg: flow::DEFAULT_CFG,
+                patches: (2, 40),
+            },
+            VoxPrompt {
+                slot: 1,
+                positions: &voiced.positions,
+                latents: &voiced.latents,
+                steps: &steps,
+                cfg: flow::DEFAULT_CFG,
+                patches: (2, 40),
+            },
+            VoxPrompt {
+                slot: 2,
+                positions: &texts,
+                latents: &[],
+                steps: &steps,
+                cfg: 1.7,
+                patches: (2, 40),
+            },
+            VoxPrompt {
+                slot: 3,
+                positions: &shorter,
+                latents: &[],
+                steps: &steps,
+                cfg: 2.3,
+                patches: (2, 40),
+            },
+        ];
+        assert!(
+            long.positions.len() > PROMPT_CHUNK,
+            "the long prompt crosses a pass"
+        );
+        if packed {
+            assert!(
+                engine.prefill(&[prompts[2], prompts[2]]).is_err(),
+                "a seat named twice"
+            );
+            engine
+                .prefill(&[prompts[2], prompts[0], prompts[3], prompts[1]])
+                .expect("the packed prompts");
+            assert!(
+                engine.prefill(&[prompts[1]]).is_err(),
+                "a seat that holds a request"
+            );
+        } else {
+            for prompt in &prompts {
+                engine
+                    .prefill(std::slice::from_ref(prompt))
+                    .expect("a prompt alone");
+            }
+        }
+        (0..SEATS)
+            .map(|q| {
+                (0..2_u32)
+                    .map(|p| {
+                        let mut noise = vec![0.0f32; latent * frames];
+                        flow::patch_noise(case.seed + 17 * q as u64, p, &mut noise);
+                        engine
+                            .step(&[VoxRow {
+                                slot: q,
+                                patch: p,
+                                noise: &noise,
+                            }])
+                            .expect("the call")
+                            .remove(0)
+                            .expect("the patch")
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let alone = run(false);
+    let packed = run(true);
+    for (q, (a, b)) in alone.iter().zip(&packed).enumerate() {
+        for (p, (a, b)) in a.iter().zip(b).enumerate() {
+            assert_eq!(a.stop, b.stop, "seat {q} p{p}'s stop");
+            assert!(
+                a.samples
+                    .iter()
+                    .zip(&b.samples)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "seat {q} p{p}: packed against alone"
+            );
+        }
+    }
+    eprintln!(
+        "four prompts packed in one call: each seat's two patches bit for bit its prompt's alone"
+    );
 }
 
 /// **The price holds what the engine takes of the card** (ADR-0069's one budget): the model and its engine built from
