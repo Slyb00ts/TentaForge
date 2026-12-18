@@ -60,7 +60,8 @@ fn emit_global_index(k: &mut KernelBuilder, gid: Reg) {
 
 /// Builds the row product over `f32` weights `w` (row-major `[n][k]`). Parameters: `x`, `w`, `bias` (0: none),
 /// `residual` (0: none; may be `out`), `out`, then `k` (a multiple of 32), `n`, `m`, `x_stride` and `out_stride` (floats
-/// between rows of `x`, and of `out` and `residual`). Launch: [`rows_launch`].
+/// between rows of `x`, and of `out` and `residual`) and `rows_first` (the grid's order, [`rows_first`]). Launch:
+/// [`rows_launch`].
 ///
 /// # Errors
 /// Only a builder error.
@@ -72,9 +73,10 @@ pub fn vox_rows(target: Target) -> Result<PtxKernel, EmitError> {
     for name in ["x", "w", "bias", "residual", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["k", "n", "m", "x_stride", "out_stride"] {
+    for name in ["k", "n", "m", "x_stride", "out_stride", "rows_first"] {
         k.param(name, ArgKind::U32)?;
     }
+    let rows_first = k.ld_param("rows_first")?;
     let (x, w, bias, residual, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -103,14 +105,18 @@ pub fn vox_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {warp}, {tid}, 5;"));
-    k.line(format!("mov.u32 {row0}, %ctaid.y;"));
+    // the grid's fast dimension: the token tiles, or the row tiles where `rows_first` ([`rows_first`])
+    k.line(format!("setp.ne.u32 {more}, {rows_first}, 0;"));
+    k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
+    k.line(format!("mov.u32 {e}, %ctaid.y;"));
+    k.line(format!("selp.u32 {row0}, {tmp}, {e}, {more};"));
+    k.line(format!("selp.u32 {tok0}, {e}, {tmp}, {more};"));
     k.line(format!(
         "mad.lo.u32 {row0}, {row0}, {PRODUCT_WARPS}, {warp};"
     ));
     k.line(format!("mul.lo.u32 {row0}, {row0}, {R};"));
     k.line(format!("setp.ge.u32 {p}, {row0}, {n};"));
     k.line(format!("@{p} ret;"));
-    k.line(format!("mov.u32 {tok0}, %ctaid.x;"));
     k.line(format!("mul.lo.u32 {tok0}, {tok0}, {T};"));
     // Row and token addresses, clamped to the last row and token (their sums are never stored).
     let wrow = regs(&mut k, RegClass::B64, R);
@@ -180,18 +186,44 @@ pub fn vox_rows(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("add.u32 {e}, {e}, 128;"));
     k.line("bra step;");
     k.label("reduce")?;
-    // **A reduce-scatter over the lanes**: at the level of lane bit `b` (offset `1 << b`, 16 first) every accumulator of
-    // one half of the outputs is sent and every one of the other half kept, `kept + peer`; the halves split on the output
-    // bit lane bit `b` names (bits 0 to 2 the row, bits 3 and 4 the token's low two). Each output's value is the same
-    // tree of the same pairs as the butterfly that summed every accumulator on every lane (lane `l` with lane `l ^ 16`,
-    // then `l ^ 8`, ...: an add's operands commute), at a fifth of its shuffles; lane `l` ends holding row `l & 7` of
-    // tokens `l >> 3` and `(l >> 3) + 4`.
-    const {
-        assert!(
-            R == 8 && T == 8,
-            "the reduce-scatter is written for 8 rows by 8 tokens"
-        )
-    };
+    emit_reduce_store(
+        &mut k,
+        &acc,
+        T,
+        (lane, row0, tok0),
+        (n, m, out_stride),
+        (bias, residual, out),
+    )?;
+    k.line("ret;");
+    k.finish()
+}
+
+/// **The row product's reduce-scatter and store** of a warp's `8 × t_per_warp` accumulators (`acc[r * t_per_warp + t]`,
+/// rows from `row0`, tokens from `tok0`): at the level of lane bit `b` (offset `1 << b`, 16 first) every accumulator of
+/// one half of the outputs is sent and every one of the other half kept, `kept + peer`; the halves split on the output
+/// bit lane bit `b` names (bits 0 to 2 the row, bits 3 and 4 the token's low two). Each output's value is the same tree
+/// of the same pairs as the butterfly that summed every accumulator on every lane (lane `l` with lane `l ^ 16`, then
+/// `l ^ 8`, ...: an add's operands commute), at a fifth of its shuffles; lane `l` ends holding row `l & 7` of tokens
+/// `(l >> 3) + 4 i`. The bias is added to a sum, then the residual to that, and the outputs in range are stored.
+#[allow(non_snake_case)]
+fn emit_reduce_store(
+    k: &mut KernelBuilder,
+    acc: &[Reg],
+    T: usize,
+    (lane, row0, tok0): (Reg, Reg, Reg),
+    (n, m, out_stride): (Reg, Reg, Reg),
+    (bias, residual, out): (Reg, Reg, Reg),
+) -> Result<(), EmitError> {
+    const R: usize = ROWS_PER_WARP as usize;
+    assert!(
+        acc.len() == R * T && T >= 4 && T.is_power_of_two(),
+        "the reduce-scatter is written for 8 rows by a power of two of tokens from 4"
+    );
+    let (tmp, p, addr) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::B64),
+    );
     let (bits, other) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
     let (peer, send) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
     let side = k.reg(RegClass::Pred);
@@ -236,7 +268,7 @@ pub fn vox_rows(target: Target) -> Result<PtxKernel, EmitError> {
         }
         live = kept;
     }
-    debug_assert_eq!(live.len(), 2);
+    debug_assert_eq!(live.len(), T / 4);
     let value = k.reg(RegClass::F32);
     let (row, tok) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
     let addend = k.reg(RegClass::F32);
@@ -247,8 +279,8 @@ pub fn vox_rows(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mov.b32 {value}, {held};"));
         k.line(format!("shr.u32 {tok}, {lane}, 3;"));
         k.line(format!("add.u32 {tok}, {tok}, {tok0};"));
-        if part == 1 {
-            k.line(format!("add.u32 {tok}, {tok}, 4;"));
+        if part > 0 {
+            k.line(format!("add.u32 {tok}, {tok}, {};", 4 * part));
         }
         k.line(format!("setp.ge.u32 {p}, {row}, {n};"));
         k.line(format!("@{p} bra stored_{part};"));
@@ -271,20 +303,321 @@ pub fn vox_rows(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("st.global.f32 [{addr}], {value};"));
         k.label(&format!("stored_{part}"))?;
     }
+    Ok(())
+}
+
+/// Weight rows and tokens a block of [`vox_rows_tiled`] answers.
+pub const TILED_ROWS: u32 = 32;
+/// Tokens a block of [`vox_rows_tiled`] answers.
+pub const TILED_TOKENS: u32 = 32;
+/// Tokens a warp of [`vox_rows_tiled`] answers (its 8 rows by these).
+const TILED_WARP_TOKENS: u32 = 16;
+/// Row groups of 8 a block of [`vox_rows_tiled`] holds.
+const TILED_ROW_GROUPS: u32 = TILED_ROWS / ROWS_PER_WARP;
+/// Warps a block of [`vox_rows_tiled`]: its row groups of 8 by its token groups of 16.
+const TILED_WARPS: u32 = TILED_ROW_GROUPS * (TILED_TOKENS / TILED_WARP_TOKENS);
+/// One stage of [`vox_rows_tiled`]: a 128-element step of its 32 weight rows and of its 32 tokens, `f32`.
+const TILED_STAGE_BYTES: u32 = (TILED_ROWS + TILED_TOKENS) * 128 * 4;
+/// The stages of [`vox_rows_tiled`]: a step's copies are issued a step ahead of its arithmetic (three, two ahead, ran
+/// the GB10's 16-seat round's tiled products in 3.76 ms against two's 3.50).
+const TILED_STAGES: u32 = 2;
+/// The dynamic shared memory of [`vox_rows_tiled`]: its stages.
+pub const TILED_SHARED_BYTES: u32 = TILED_STAGES * TILED_STAGE_BYTES;
+/// The depth from which a row product runs [`vox_rows_tiled`]: the VAE's mixes of 512 and 1,024 channels and its
+/// transposed convolutions' rows. Below it the 8-token kernel wins (the GB10's 16-seat round: at 256, three products
+/// 1,223 against 1,454 us; at 128, 877 against 1,155).
+pub const TILED_FROM_K: u32 = 512;
+
+/// Builds `vox_rows_tiled`: [`vox_rows`] on blocks of [`TILED_ROWS`] weight rows by [`TILED_TOKENS`] tokens, each
+/// 128-element step of both staged in shared memory once (`cp.async`, [`TILED_STAGES`] stages) and read by the block's 8
+/// warps, each warp 8 rows by 16 tokens, so a weight row is read from L2 once a 32-token tile where [`vox_rows`] reads
+/// it once an 8-token one. Its 128 accumulators a lane hold 254 registers, one block a multiprocessor: the block's tile
+/// is as large as the lane order lets it be, and its steps wait on L2 (16 rows by 32 tokens, four warps, two blocks a
+/// multiprocessor: 3.82 against 3.50 ms of the 16-seat round's tiled products). Every output's sum is [`vox_rows`]' to the bit: lane `l` accumulates the same elements `128 s + 4 l ..
+/// 128 s + 4 l + 3` of the steps in ascending order by `fma.rn` (a lane past `k` in the last step adds nothing, as there),
+/// and the same reduce-scatter ([`emit_reduce_store`]) folds the lanes. The same parameters as [`vox_rows`], `rows_first`
+/// last ([`rows_first`]); launch [`rows_tiled_launch`].
+///
+/// # Errors
+/// Only a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn vox_rows_tiled(target: Target) -> Result<PtxKernel, EmitError> {
+    const R: usize = ROWS_PER_WARP as usize;
+    const T: usize = TILED_WARP_TOKENS as usize;
+    let mut k = KernelBuilder::new(target, "vox_rows_tiled")?;
+    k.exact_block([32 * TILED_WARPS, 1, 1])?;
+    k.shared(0, TILED_SHARED_BYTES);
+    for name in ["x", "w", "bias", "residual", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["k", "n", "m", "x_stride", "out_stride", "rows_first"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (x, w, bias, residual, out) = (
+        k.ld_param("x")?,
+        k.ld_param("w")?,
+        k.ld_param("bias")?,
+        k.ld_param("residual")?,
+        k.ld_param("out")?,
+    );
+    let (kk, n, m, x_stride, out_stride) = (
+        k.ld_param("k")?,
+        k.ld_param("n")?,
+        k.ld_param("m")?,
+        k.ld_param("x_stride")?,
+        k.ld_param("out_stride")?,
+    );
+    let rows_first = k.ld_param("rows_first")?;
+    let b32 = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let (tid, lane, warp, block_row, block_tok, row0, tok0) = (
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+    );
+    let (tmp, e, steps, step, sbase) = (
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+    );
+    let (more, idle) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
+    // the grid's fast dimension: the token tiles, or the row tiles where `rows_first` (rows_tiled_launch)
+    k.line(format!("setp.ne.u32 {more}, {rows_first}, 0;"));
+    k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
+    k.line(format!("mov.u32 {e}, %ctaid.y;"));
+    k.line(format!("selp.u32 {block_row}, {tmp}, {e}, {more};"));
+    k.line(format!(
+        "mul.lo.u32 {block_row}, {block_row}, {TILED_ROWS};"
+    ));
+    k.line(format!("selp.u32 {block_tok}, {e}, {tmp}, {more};"));
+    k.line(format!(
+        "mul.lo.u32 {block_tok}, {block_tok}, {TILED_TOKENS};"
+    ));
+    // warp w: row group w % groups, token group w / groups
+    const { assert!(TILED_ROW_GROUPS.is_power_of_two()) };
+    k.line(format!("and.b32 {tmp}, {warp}, {};", TILED_ROW_GROUPS - 1));
+    k.line(format!("mad.lo.u32 {row0}, {tmp}, {R}, {block_row};"));
+    k.line(format!(
+        "shr.u32 {tmp}, {warp}, {};",
+        TILED_ROW_GROUPS.trailing_zeros()
+    ));
+    k.line(format!("mad.lo.u32 {tok0}, {tmp}, {T}, {block_tok};"));
+    k.line(format!("add.u32 {steps}, {kk}, 127;"));
+    k.line(format!("shr.u32 {steps}, {steps}, 7;"));
+    k.line(format!("mov.u32 {sbase}, smem;"));
+
+    // The copies of one stage: piece `p = tid + threads × j` is 16 bytes, the first `32 × TILED_ROWS` the weight rows'
+    // (row `p >> 5`, its column `4 (p & 31)` of the step), the rest the tokens'; a row or token past the product's is
+    // clamped to its last (never stored), a column past `k` copies nothing (no lane reads it).
+    let pieces = TILED_STAGE_BYTES / 16 / (32 * TILED_WARPS);
+    let (piece, unit, col, dst, size, last) = (
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+        b32(&mut k),
+    );
+    let (inside, src) = (k.reg(RegClass::Pred), k.reg(RegClass::B64));
+    let x_bytes = b32(&mut k);
+    k.line(format!("shl.b32 {x_bytes}, {x_stride}, 2;"));
+    let row_bytes = b32(&mut k);
+    k.line(format!("shl.b32 {row_bytes}, {kk}, 2;"));
+    let copy = |k: &mut KernelBuilder, stage_step: Reg, stage: Reg| {
+        for j in 0..pieces {
+            k.line(format!("add.u32 {piece}, {tid}, {};", 32 * TILED_WARPS * j));
+            let weights = j * 32 * TILED_WARPS < TILED_ROWS * 32;
+            // the piece's unit (row or token) and column
+            k.line(format!("shr.u32 {unit}, {piece}, 5;"));
+            k.line(format!("and.b32 {col}, {piece}, 31;"));
+            k.line(format!("shl.b32 {col}, {col}, 2;"));
+            k.line(format!("mad.lo.u32 {col}, {stage_step}, 128, {col};"));
+            k.line(format!("setp.lt.u32 {inside}, {col}, {kk};"));
+            k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+            k.line(format!("sub.u32 {last}, {kk}, 4;"));
+            k.line(format!("min.u32 {col}, {col}, {last};"));
+            if weights {
+                k.line(format!("add.u32 {tmp}, {unit}, {block_row};"));
+                k.line(format!("sub.u32 {last}, {n}, 1;"));
+                k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
+                k.line(format!("mad.wide.u32 {src}, {tmp}, {row_bytes}, {w};"));
+            } else {
+                k.line(format!("sub.u32 {unit}, {unit}, {TILED_ROWS};"));
+                k.line(format!("add.u32 {tmp}, {unit}, {block_tok};"));
+                k.line(format!("sub.u32 {last}, {m}, 1;"));
+                k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
+                k.line(format!("mad.wide.u32 {src}, {tmp}, {x_bytes}, {x};"));
+            }
+            k.line(format!("mad.wide.u32 {src}, {col}, 4, {src};"));
+            // the stage's byte: piece * 16 (units of 512 bytes, weights then tokens)
+            k.line(format!(
+                "mad.lo.u32 {dst}, {stage}, {TILED_STAGE_BYTES}, {sbase};"
+            ));
+            k.line(format!("mad.lo.u32 {dst}, {piece}, 16, {dst};"));
+            k.line(format!(
+                "cp.async.cg.shared.global [{dst}], [{src}], 16, {size};"
+            ));
+        }
+    };
+    // the first steps' copies (a step past `k` copies nothing), each its own group
+    let (next, buffer, other) = (b32(&mut k), b32(&mut k), b32(&mut k));
+    for first in 0..TILED_STAGES - 1 {
+        k.line(format!("mov.u32 {next}, {first};"));
+        copy(&mut k, next, next);
+        k.line("cp.async.commit_group;");
+    }
+    k.line(format!("mov.u32 {buffer}, 0;"));
+
+    let acc = regs(&mut k, RegClass::F32, R * T);
+    for a in &acc {
+        k.line(format!("mov.b32 {a}, 0f00000000;"));
+    }
+    let ws = regs(&mut k, RegClass::F32, 4 * R);
+    let xs = regs(&mut k, RegClass::F32, 4);
+    let (wread, xread) = (b32(&mut k), b32(&mut k));
+    k.line(format!("mov.u32 {step}, 0;"));
+    k.label("step")?;
+    k.line(format!("setp.ge.u32 {more}, {step}, {steps};"));
+    k.line(format!("@{more} bra reduce;"));
+    // the copies of the step the stages run ahead into the stage the step before left (every warp passed its last
+    // barrier), one group a step (empty past the last), so waiting for all but the newest lands this step's
+    k.line(format!("add.u32 {next}, {step}, {};", TILED_STAGES - 1));
+    k.line(format!("setp.lt.u32 {more}, {next}, {steps};"));
+    k.line(format!("@!{more} bra no_copy;"));
+    k.line(format!("add.u32 {other}, {buffer}, {};", TILED_STAGES - 1));
+    k.line(format!("setp.ge.u32 {idle}, {other}, {TILED_STAGES};"));
+    k.line(format!("@{idle} sub.u32 {other}, {other}, {TILED_STAGES};"));
+    copy(&mut k, next, other);
+    k.label("no_copy")?;
+    k.line("cp.async.commit_group;");
+    k.line(format!("cp.async.wait_group {};", TILED_STAGES - 1));
+    k.line("bar.sync 0;");
+    // a lane whose elements of this step are past `k` adds nothing
+    k.line(format!("shl.b32 {e}, {lane}, 2;"));
+    k.line(format!("mad.lo.u32 {e}, {step}, 128, {e};"));
+    k.line(format!("setp.ge.u32 {idle}, {e}, {kk};"));
+    k.line(format!("@{idle} bra computed;"));
+    // this lane's weights: rows row0 - block_row .. + 8 of the stage, its 16 bytes of each
+    k.line(format!(
+        "mad.lo.u32 {wread}, {buffer}, {TILED_STAGE_BYTES}, {sbase};"
+    ));
+    k.line(format!("sub.u32 {tmp}, {row0}, {block_row};"));
+    k.line(format!("mad.lo.u32 {wread}, {tmp}, 512, {wread};"));
+    k.line(format!("mad.lo.u32 {wread}, {lane}, 16, {wread};"));
+    for r in 0..R {
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{wread}+{}];",
+            ws[4 * r],
+            ws[4 * r + 1],
+            ws[4 * r + 2],
+            ws[4 * r + 3],
+            512 * r
+        ));
+    }
+    k.line(format!("sub.u32 {tmp}, {tok0}, {block_tok};"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {TILED_ROWS};"));
+    k.line(format!(
+        "mad.lo.u32 {xread}, {buffer}, {TILED_STAGE_BYTES}, {sbase};"
+    ));
+    k.line(format!("mad.lo.u32 {xread}, {tmp}, 512, {xread};"));
+    k.line(format!("mad.lo.u32 {xread}, {lane}, 16, {xread};"));
+    for t in 0..T {
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{xread}+{}];",
+            xs[0],
+            xs[1],
+            xs[2],
+            xs[3],
+            512 * t
+        ));
+        for r in 0..R {
+            let a = acc[r * T + t];
+            for c in 0..4 {
+                k.line(format!(
+                    "fma.rn.f32 {a}, {}, {}, {a};",
+                    xs[c],
+                    ws[4 * r + c]
+                ));
+            }
+        }
+    }
+    k.label("computed")?;
+    // every warp has read the stage: the next step's copies may land in it
+    k.line("bar.sync 0;");
+    k.line(format!("add.u32 {step}, {step}, 1;"));
+    k.line(format!("add.u32 {buffer}, {buffer}, 1;"));
+    k.line(format!("setp.ge.u32 {idle}, {buffer}, {TILED_STAGES};"));
+    k.line(format!("@{idle} mov.u32 {buffer}, 0;"));
+    k.line("bra step;");
+    k.label("reduce")?;
+    emit_reduce_store(
+        &mut k,
+        &acc,
+        T,
+        (lane, row0, tok0),
+        (n, m, out_stride),
+        (bias, residual, out),
+    )?;
     k.line("ret;");
     k.finish()
 }
 
-/// The launch of the row product for `n` weight rows and `m` tokens.
+/// The activations from which a row product's grid runs a token tile's row tiles side by side ([`rows_first`]).
+pub const ROWS_FIRST_FROM_ACTIVATIONS: u64 = 16 << 20;
+/// The weights below which a row product's grid may run a token tile's row tiles side by side ([`rows_first`]).
+pub const ROWS_FIRST_BELOW_WEIGHTS: u64 = 8 << 20;
+
+/// **Whether a row product's grid runs a token tile's row tiles side by side** (the kernels' `rows_first` word), for `n`
+/// rows of `k` `f32` weights over `m` tokens: where the activations pass what L2 keeps ([`ROWS_FIRST_FROM_ACTIVATIONS`])
+/// and the weights stay in it ([`ROWS_FIRST_BELOW_WEIGHTS`]), so each activation is read from memory once and the weights
+/// from L2; elsewhere a row tile's token tiles run side by side, its weights read from memory once. Measured on the
+/// GB10's 16-seat round: the tiled mix of 256 rows over 15,360 tokens 1,066 us token tiles first, 466 rows first; the
+/// tiled ones of 512 to 1,280 rows over 512 to 3,072 tokens 4 to 10 % slower rows first; the 8-token kernel's products of
+/// 64 to 256 rows, two groups of four, 1,479 and 1,155 us to 1,218 and 1,070 with the one over 31 MB of each rows
+/// first, and its ones over 15 MiB 50 to 60 % slower rows first (a bound of 8 MiB, rejected). The order moves no bit.
 #[must_use]
-pub fn rows_launch(n: u32, m: u32) -> Option<LaunchConfig> {
+pub const fn rows_first(n: u32, k: u32, m: u32) -> bool {
+    (m as u64) * (k as u64) * 4 >= ROWS_FIRST_FROM_ACTIVATIONS
+        && (n as u64) * (k as u64) * 4 < ROWS_FIRST_BELOW_WEIGHTS
+}
+
+/// The launch of [`vox_rows_tiled`] for `n` weight rows of `k` and `m` tokens, its dynamic shared memory named, the
+/// grid's fast dimension [`rows_first`]'s.
+#[must_use]
+pub fn rows_tiled_launch(n: u32, k: u32, m: u32) -> Option<LaunchConfig> {
+    let (rows, tokens) = (n.div_ceil(TILED_ROWS), m.div_ceil(TILED_TOKENS));
     (n > 0 && m > 0).then(|| LaunchConfig {
-        // a row tile's token groups are neighbours, so its weights are read from memory once and from L2 after
-        grid: [
-            m.div_ceil(TOKENS_PER_WARP),
-            n.div_ceil(ROWS_PER_WARP * PRODUCT_WARPS),
-            1,
-        ],
+        grid: if rows_first(n, k, m) {
+            [rows, tokens, 1]
+        } else {
+            [tokens, rows, 1]
+        },
+        block: [32 * TILED_WARPS, 1, 1],
+        dynamic_shared_bytes: TILED_SHARED_BYTES,
+    })
+}
+
+/// The launch of the row product for `n` weight rows of `k` and `m` tokens, the grid's fast dimension [`rows_first`]'s.
+#[must_use]
+pub fn rows_launch(n: u32, k: u32, m: u32) -> Option<LaunchConfig> {
+    let (rows, tokens) = (
+        n.div_ceil(ROWS_PER_WARP * PRODUCT_WARPS),
+        m.div_ceil(TOKENS_PER_WARP),
+    );
+    (n > 0 && m > 0).then(|| LaunchConfig {
+        grid: if rows_first(n, k, m) {
+            [rows, tokens, 1]
+        } else {
+            [tokens, rows, 1]
+        },
         block: [32 * PRODUCT_WARPS, 1, 1],
         dynamic_shared_bytes: 0,
     })
@@ -2288,6 +2621,7 @@ mod tests {
             vox_up_rows(target).unwrap(),
             vox_last(target).unwrap(),
             vox_rows(target).unwrap(),
+            vox_rows_tiled(target).unwrap(),
         ];
         for kernel in all {
             println!("=== {}\n{}", kernel.descriptor.name, kernel.image.text());

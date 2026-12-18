@@ -470,6 +470,8 @@ impl ReferenceScratch {
 /// The kernels the model launches.
 struct Kernels {
     rows: Function,
+    /// The row product of a depth from [`vk::TILED_FROM_K`] ([`vk::vox_rows_tiled`], the same bits).
+    rows_tiled: Function,
     step: Function,
     step_tiny: Function,
     step_small: Function,
@@ -510,6 +512,7 @@ impl Kernels {
         let e = |r: Result<crate::emitter::PtxKernel, crate::emitter::EmitError>| r.map_err(fail);
         Ok(Self {
             rows: load_kernel(card, e(vk::vox_rows(target))?, &mut keep)?,
+            rows_tiled: load_kernel(card, e(vk::vox_rows_tiled(target))?, &mut keep)?,
             step: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(target))?, &mut keep)?,
             step_tiny: load_kernel(
                 card,
@@ -1884,10 +1887,8 @@ impl VoxModel {
                     )
                 }
             }
-            Product::Rows { values, .. } => launch(
-                &self.kernels.rows,
-                vk::rows_launch(n, m32),
-                &[
+            Product::Rows { values, .. } => {
+                let args = [
                     Arg::U64(x),
                     Arg::Ptr(values),
                     Arg::U64(product.bias()),
@@ -1898,9 +1899,25 @@ impl VoxModel {
                     Arg::U32(m32),
                     Arg::U32(word(x_stride)?),
                     Arg::U32(word(out_stride)?),
-                ],
-                stream,
-            ),
+                    Arg::U32(u32::from(vk::rows_first(n, k, m32))),
+                ];
+                // a deep product on the block-tiled kernel, the same bits
+                if k >= vk::TILED_FROM_K {
+                    launch(
+                        &self.kernels.rows_tiled,
+                        vk::rows_tiled_launch(n, k, m32),
+                        &args,
+                        stream,
+                    )
+                } else {
+                    launch(
+                        &self.kernels.rows,
+                        vk::rows_launch(n, k, m32),
+                        &args,
+                        stream,
+                    )
+                }
+            }
         }
     }
 

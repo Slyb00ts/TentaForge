@@ -928,6 +928,15 @@ fn the_row_product_answers_its_definition() {
         (64, 1024, 3),
         (1024, 2, 9),
         (64, 1024, 32),
+        // the block-tiled kernel's depths: a last step of a quarter of the lanes, tiles past both edges
+        (544, 72, 45),
+        (512, 512, 96),
+        (4096, 40, 3),
+        // weights past the rows-first bound: the token tiles side by side
+        (4096, 520, 37),
+        // activations past the rows-first bound (16 MiB): the row tiles side by side, both kernels
+        (256, 72, 16_400),
+        (512, 40, 8_200),
     ] {
         let x: Vec<f32> = (0..m * k).map(|i| noise(i, 1)).collect();
         let w: Vec<f32> = (0..n * k).map(|i| noise(i, 2)).collect();
@@ -937,10 +946,18 @@ fn the_row_product_answers_its_definition() {
             let bias_buffer = upload(&card, &floats_bytes(&bias)).expect("bias");
             let xb = upload(&card, &floats_bytes(&x)).expect("x");
             let out = card.alloc(m * n * 4).expect("out");
-            let run = |rows: usize, from: usize| {
+            let run = |rows: usize, from: usize, tiled: bool| {
                 launch(
-                    &kernels.rows,
-                    vk::rows_launch(n as u32, rows as u32),
+                    if tiled {
+                        &kernels.rows_tiled
+                    } else {
+                        &kernels.rows
+                    },
+                    if tiled {
+                        vk::rows_tiled_launch(n as u32, k as u32, rows as u32)
+                    } else {
+                        vk::rows_launch(n as u32, k as u32, rows as u32)
+                    },
                     &[
                         Arg::U64(xb.address() + (from * k * 4) as u64),
                         Arg::Ptr(&values),
@@ -952,6 +969,7 @@ fn the_row_product_answers_its_definition() {
                         Arg::U32(rows as u32),
                         Arg::U32(k as u32),
                         Arg::U32(n as u32),
+                        Arg::U32(u32::from(vk::rows_first(n as u32, k as u32, rows as u32))),
                     ],
                     &stream,
                 )
@@ -959,21 +977,28 @@ fn the_row_product_answers_its_definition() {
                 stream.synchronize().expect("sync");
                 read_at(&out, 0, m * n)
             };
-            let all = run(m, 0);
             let want = vk::rows_reference(&x, m, k, &want_w, n, Some(&bias));
-            let bad = all
-                .iter()
-                .zip(&want)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            assert_eq!(bad, 0, "{form} k {k} n {n} m {m}");
-            for t in 0..m {
-                let one = run(1, t);
-                assert_eq!(
-                    one[t * n..(t + 1) * n],
-                    all[t * n..(t + 1) * n],
-                    "{form} row {t} alone"
-                );
+            // the 8-token kernel at every depth, the block-tiled one from its own
+            for tiled in [false, true]
+                .into_iter()
+                .filter(|t| !t || k >= vk::TILED_FROM_K as usize)
+            {
+                let all = run(m, 0, tiled);
+                let bad = all
+                    .iter()
+                    .zip(&want)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(bad, 0, "{form} k {k} n {n} m {m} tiled {tiled}");
+                // every row of a short product alone, every few of a long one
+                for t in (0..m).step_by((m / 48).max(1)) {
+                    let one = run(1, t, tiled);
+                    assert_eq!(
+                        one[t * n..(t + 1) * n],
+                        all[t * n..(t + 1) * n],
+                        "{form} row {t} alone, tiled {tiled}"
+                    );
+                }
             }
         }
     }
