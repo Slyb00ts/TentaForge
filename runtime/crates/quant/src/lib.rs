@@ -55,6 +55,7 @@ numeric_module!(block);
 numeric_module!(codebook);
 numeric_module!(grid_facts);
 numeric_module!(encode);
+numeric_module!(ggml_blocks);
 numeric_module!(affine);
 
 pub use contract::{
@@ -92,6 +93,8 @@ pub use scalar::{
 };
 
 pub use encode::{encode_q8_0_block, f32_to_fp16};
+
+pub use ggml_blocks::{Q4_0_ELEMENTS, decode_q4_0_block, decode_q4_k_block};
 
 pub use block::BlockGridMultiplier;
 pub use block::BlockIntegerParameters;

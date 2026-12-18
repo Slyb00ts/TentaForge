@@ -16,15 +16,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::OnceLock;
 
+use tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES;
 use tenta_model_formats::{
     GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput, QuantizationType, TensorDescriptor,
 };
 use tenta_quant::{
-    BlockDecodeBudget, BlockDecodeLimits, BlockInput, K_QUANT_ELEMENTS, NumericRegistry,
-    Q4_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, Q8_0_ELEMENTS, RegisteredSemanticRef, ScalarByteOrder,
-    decode_block, fp16_to_f32, standard_alias,
+    K_QUANT_ELEMENTS, Q4_0_ELEMENTS, Q4_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, Q8_0_ELEMENTS,
+    decode_q4_0_block, decode_q4_k_block, fp16_to_f32,
 };
 
 use tenta_tts::TtsRefusal;
@@ -47,8 +46,9 @@ pub enum WeightValues {
 
 /// **ggml's 4-bit blocks a release stores matrices in**: `Q4_K` (144 bytes of 256 values: the `d` and `dmin` halves,
 /// twelve bytes of six-bit scales and minima, 128 bytes of codes) and `Q4_0` (18 bytes of 32 values: the `d` half, 16
-/// bytes of codes). Both are decoded by the one definition the `tenta-quant` registry holds (`gguf-q4-k`, `gguf-q4-0`,
-/// [`tenta_quant::decode_block`]): ggml's `d · sc · q − dmin · m` and `d · (q − 8)`, each value exact in `f32`.
+/// bytes of codes). Both are decoded by `tenta-quant`'s one place for them ([`tenta_quant::decode_q4_k_block`],
+/// [`tenta_quant::decode_q4_0_block`], held there to the registry's `gguf-q4-k` and `gguf-q4-0` bit for bit): ggml's
+/// `d · sc · q − dmin · m` and `d · (q − 8)`, each value exact in `f32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Q4Blocks {
     Q4K,
@@ -70,51 +70,16 @@ impl Q4Blocks {
     pub const fn bytes(self) -> usize {
         match self {
             Self::Q4K => Q4_K_BLOCK_BYTES,
-            Self::Q4_0 => tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES,
+            Self::Q4_0 => Q4_0_BLOCK_BYTES,
         }
     }
-}
-
-/// `Q4_0`'s values a block.
-const Q4_0_ELEMENTS: usize = 32;
-
-/// The registry and the two block storages it defines, built once a process.
-struct Q4Decoder {
-    registry: NumericRegistry,
-    q4_k: RegisteredSemanticRef,
-    q4_0: RegisteredSemanticRef,
-}
-
-fn q4_decoder() -> Result<&'static Q4Decoder, TtsRefusal> {
-    static DECODER: OnceLock<Result<Q4Decoder, String>> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let registry = NumericRegistry::with_standard_formats().map_err(|e| e.to_string())?;
-            let storage = |name: &str| -> Result<RegisteredSemanticRef, String> {
-                let alias = standard_alias(&registry, name).map_err(|e| e.to_string())?;
-                let resolved = registry.resolve(&alias).map_err(|e| e.to_string())?;
-                let reference = RegisteredSemanticRef::of(resolved).map_err(|e| e.to_string())?;
-                registry
-                    .require_standard_block_storage(&reference, name)
-                    .map_err(|e| e.to_string())?;
-                Ok(reference)
-            };
-            let (q4_k, q4_0) = (storage("gguf-q4-k")?, storage("gguf-q4-0")?);
-            Ok(Q4Decoder {
-                registry,
-                q4_k,
-                q4_0,
-            })
-        })
-        .as_ref()
-        .map_err(|error| refused(format!("the registry's 4-bit blocks: {error}")))
 }
 
 /// **Whole blocks of `format` decoded** into `out`: `bytes` exactly the blocks of `out`'s values.
 ///
 /// # Errors
 ///
-/// Bytes that are not whole blocks of `out`'s values, or a block the registry refuses.
+/// Bytes that are not whole blocks of `out`'s values.
 pub(crate) fn decode_q4_blocks(
     format: Q4Blocks,
     bytes: &[u8],
@@ -129,114 +94,47 @@ pub(crate) fn decode_q4_blocks(
             out.len()
         )));
     }
-    let decoder = q4_decoder()?;
-    let storage = match format {
-        Q4Blocks::Q4K => &decoder.q4_k,
-        Q4Blocks::Q4_0 => &decoder.q4_0,
-    };
-    let blocks = (bytes.len() / block_bytes) as u64;
-    let mut budget = BlockDecodeBudget::new(BlockDecodeLimits {
-        blocks,
-        input_bytes: bytes.len() as u64,
-        output_elements: blocks * elements as u64,
-    });
-    let mut bits = [0_u32; K_QUANT_ELEMENTS];
-    let bits = bits
-        .get_mut(..elements)
-        .ok_or_else(|| refused("a block wider than a K-quant's"))?;
-    for (values, block) in out
-        .chunks_exact_mut(elements)
-        .zip(bytes.chunks_exact(block_bytes))
-    {
-        decode_block(
-            &decoder.registry,
-            storage,
-            BlockInput {
-                bytes: block,
-                offset: 0,
-                order: ScalarByteOrder::Little,
-            },
-            bits,
-            &mut budget,
-        )
-        .map_err(|error| refused(format!("a {format:?} block is refused: {error}")))?;
-        for (value, word) in values.iter_mut().zip(bits.iter()) {
-            *value = f32::from_bits(*word);
+    match format {
+        Q4Blocks::Q4K => {
+            for (values, block) in out
+                .as_chunks_mut::<K_QUANT_ELEMENTS>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q4_K_BLOCK_BYTES>().0)
+            {
+                decode_q4_k_block(block, values);
+            }
+        }
+        Q4Blocks::Q4_0 => {
+            for (values, block) in out
+                .as_chunks_mut::<Q4_0_ELEMENTS>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<Q4_0_BLOCK_BYTES>().0)
+            {
+                decode_q4_0_block(block, values);
+            }
         }
     }
     Ok(())
 }
 
-/// **One whole block of `format` decoded in place**, the oracle's row reader: the registry's definition
-/// ([`decode_q4_blocks`]) written out for speed, held to it bit for bit over random blocks
-/// (`a_blocks_direct_decode_is_the_registrys`). ggml's `Q4_K`: sub-block `j`'s six-bit scale and minimum
-/// (`get_scale_min_k4`), `d · sc` and `dmin · m` in `f32`, a value `d · sc · q − dmin · m` (unfused), the low nibbles
-/// of codes `32c..32c + 32` sub-block `2c` and the high ones `2c + 1`; `Q4_0`: `d · (q − 8)`, the low nibbles values
-/// 0 to 15 and the high ones 16 to 31.
+/// **One block of `format` decoded in place**, the oracle's row reader ([`decode_q4_blocks`]'s decoders); a block
+/// shorter than its format (none a load admits: its length is held to whole blocks) holds no number.
 fn decode_q4_block(format: Q4Blocks, block: &[u8], values: &mut [f32]) {
-    if decode_whole_q4_block(format, block, values).is_none() {
-        // a block shorter than its format (none a load admits: its length is held to whole blocks) holds no number
+    let whole = match format {
+        Q4Blocks::Q4K => <&[u8; Q4_K_BLOCK_BYTES]>::try_from(block)
+            .ok()
+            .zip(<&mut [f32; K_QUANT_ELEMENTS]>::try_from(&mut *values).ok())
+            .map(|(block, values)| decode_q4_k_block(block, values)),
+        Q4Blocks::Q4_0 => <&[u8; Q4_0_BLOCK_BYTES]>::try_from(block)
+            .ok()
+            .zip(<&mut [f32; Q4_0_ELEMENTS]>::try_from(&mut *values).ok())
+            .map(|(block, values)| decode_q4_0_block(block, values)),
+    };
+    if whole.is_none() {
         values.fill(f32::NAN);
     }
-}
-
-fn decode_whole_q4_block(format: Q4Blocks, block: &[u8], values: &mut [f32]) -> Option<()> {
-    let half = |at: usize| -> Option<f32> {
-        Some(fp16_to_f32(u16::from_le_bytes([
-            *block.get(at)?,
-            *block.get(at + 1)?,
-        ])))
-    };
-    match format {
-        Q4Blocks::Q4K => {
-            let (d, dmin) = (half(0)?, half(2)?);
-            let scales = block.get(4..16)?;
-            let byte = |j: usize| scales.get(j).copied();
-            let scale_min = |j: usize| -> Option<(u8, u8)> {
-                Some(if j < 4 {
-                    (byte(j)? & 63, byte(j + 4)? & 63)
-                } else {
-                    (
-                        (byte(j + 4)? & 0xF) | ((byte(j - 4)? >> 6) << 4),
-                        (byte(j + 4)? >> 4) | ((byte(j)? >> 6) << 4),
-                    )
-                })
-            };
-            let codes = block.get(16..16 + 128)?;
-            if values.len() != 256 {
-                return None;
-            }
-            for (c, (codes, out)) in codes
-                .as_chunks::<32>()
-                .0
-                .iter()
-                .zip(values.as_chunks_mut::<64>().0.iter_mut())
-                .enumerate()
-            {
-                let (sc1, m1) = scale_min(2 * c)?;
-                let (sc2, m2) = scale_min(2 * c + 1)?;
-                let (d1, m1) = (d * f32::from(sc1), dmin * f32::from(m1));
-                let (d2, m2) = (d * f32::from(sc2), dmin * f32::from(m2));
-                let (low, high) = out.split_at_mut_checked(32)?;
-                for ((l, h), code) in low.iter_mut().zip(high.iter_mut()).zip(codes) {
-                    *l = d1 * f32::from(code & 0xF) - m1;
-                    *h = d2 * f32::from(code >> 4) - m2;
-                }
-            }
-        }
-        Q4Blocks::Q4_0 => {
-            let d = half(0)?;
-            if values.len() != 32 {
-                return None;
-            }
-            let (low, high) = values.split_at_mut_checked(16)?;
-            for ((l, h), code) in low.iter_mut().zip(high.iter_mut()).zip(block.get(2..18)?) {
-                *l = d * f32::from(i16::from(code & 0xF) - 8);
-                *h = d * f32::from(i16::from(code >> 4) - 8);
-            }
-        }
-    }
-    Some(())
 }
 
 /// Row `row` of a `cols`-wide matrix of `format` blocks written into `out`, a block at a time ([`decode_q4_block`]).
@@ -639,39 +537,6 @@ mod tests {
             decode_q4_blocks(Q4Blocks::Q4_0, &q4_0[..17], &mut values).is_err(),
             "a part of a block"
         );
-    }
-
-    /// **The oracle's direct decode is the registry's, bit for bit**, over random blocks of both formats (finite
-    /// halves). Mutation caught: a scale's high bits from the wrong byte, a fused `d · sc · q − dmin · m`.
-    #[test]
-    fn a_blocks_direct_decode_is_the_registrys() {
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for format in [Q4Blocks::Q4K, Q4Blocks::Q4_0] {
-            for _ in 0..2_000 {
-                let mut block: Vec<u8> = (0..format.bytes()).map(|_| next() as u8).collect();
-                // finite halves: exponent below 31
-                let halves: &[usize] = if format == Q4Blocks::Q4K {
-                    &[1, 3]
-                } else {
-                    &[1]
-                };
-                for &at in halves {
-                    block[at] &= 0b1011_1111;
-                }
-                let mut registry = vec![0.0; format.elements()];
-                decode_q4_blocks(format, &block, &mut registry).expect("a block");
-                let mut direct = vec![0.0; format.elements()];
-                super::decode_q4_block(format, &block, &mut direct);
-                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                assert_eq!(bits(&direct), bits(&registry), "{format:?} {block:02x?}");
-            }
-        }
     }
 
     #[test]
