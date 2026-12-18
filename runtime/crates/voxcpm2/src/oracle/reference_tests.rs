@@ -45,7 +45,9 @@ fn oracle_follows_upstream_on_the_station_sentence() {
 }
 
 /// **The oracle over the `Q4_K` release follows upstream's `f32` run within the release's rounding** (ADR-0071
-/// amendment of 2026-12-18): bounds MEASURED_Q4K.
+/// amendment of 2026-12-18): measured on the GB10 at prompt 9.6e-2, encoded 1.0e-1, the guided passes up to 0.40,
+/// mu 5.8e-2, the first patch 0.14 and 36 patches against upstream's 31; the bounds are about 1.5 times those
+/// figures and six patches (`evidence/TF-P02-082/gb10-voxcpm2-q4k-20261218.md`).
 #[test]
 #[ignore = "reads the voxcpm2 Q4_K release and upstream's dump from the test models' directory"]
 fn oracle_follows_upstream_on_the_station_sentence_over_the_q4k_release() {

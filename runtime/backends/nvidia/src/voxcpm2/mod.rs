@@ -67,7 +67,7 @@ fn invalid(reason: impl Into<String>) -> EngineError {
 /// (`the_step_tiles_answer_the_same_bits`), so a row is speed alone; the bounds are a function of a product's own token
 /// count, never of who asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TinyRows {
+pub(crate) struct TinyRows {
     from: u32,
     to: u32,
     large_to: u32,
@@ -126,7 +126,7 @@ const fn small_step(n: u32, m: u32) -> bool {
 /// `half_narrow_to`. Every tile answers the same bits (`the_step_tiles_answer_the_same_bits`), so a row is speed alone;
 /// the bounds are a function of a product's own shape and token count, never of who asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PairsRows {
+pub(crate) struct PairsRows {
     short_to: u32,
     short_narrow_to: u32,
     large_to: u32,
@@ -206,6 +206,52 @@ const fn pairs_rows(target: Target) -> PairsRows {
             most_rows: 8192,
             half_to: 0,
             half_narrow_to: 384,
+        },
+    }
+}
+
+/// **The `Q4_K` step tiles' tiny rows by target** (the `Q4_K` form of [`tiny_rows`];
+/// `the_q4k_step_tiles_timed_on_the_release`, the release's layers, L2 cold).
+///
+/// The GB10 (sm_121a, 2026-12-18): one token on every plane and to 16 on a large plane. A `Q4_K` step is half a Q8 step's
+/// bytes, so the small tile's fewer blocks read the narrow planes as fast: the LMs' qkv at 8 tokens 23.7 us on the tiny
+/// tile against 21.4 on the small, their down 55.5 against 48.6, while the gate|ups keep the tiny tile (the LMs' at 16
+/// 85.3 against 105.9, the DiT's 32.8 against 36.3) and at one token every large plane does (the LMs' down 50.4 against
+/// 56.6). sm_89 keeps the GB10's row; the 3090 keeps the Q8 row until it times its own.
+const fn q4k_tiny_rows(target: Target) -> TinyRows {
+    match target {
+        Target::Sm86 => tiny_rows(target),
+        Target::Sm89 | Target::Sm121a => TinyRows {
+            from: 1,
+            to: 1,
+            large_to: 16,
+        },
+    }
+}
+
+/// **The `Q4_K` step tiles' pairs rows by target** (the `Q4_K` form of [`pairs_rows`];
+/// `the_q4k_step_tiles_timed_on_the_release`, the release's layers, L2 cold).
+///
+/// The GB10 (sm_121a, 2026-12-18): the pairs tiles to 704 tokens on every plane, the short half tile on a plane of at most
+/// 2,560 rows to 128 tokens and of at most 1,024 to 256, never the half tile. A `Q4_K` step's dequantisation costs more
+/// arithmetic a byte than a Q8 step's, so the wide tile's 128 tokens a block no longer pay: at 176 tokens (eight seats'
+/// DiT) the DiT's gate|up 80.8 us on the pairs tile against the wide's 116.1, its o and down 31.2 and 54.3 on the short
+/// half tile against the half tile's 47.4 and 121.8; at 385 (a prompt) the LMs' qkv, o, gate|up and down 115.8, 116.6,
+/// 538.6 and 318.7 on the pairs tile against the wide's 150.5, 147.2, 607.2 and 440.5. Summed over every timed shape and
+/// token count the row costs 20.05 ms against 19.83 for the fastest tile of each cell, where the Q8 rows cost 22.52.
+/// sm_89 keeps the GB10's row; the 3090 keeps the Q8 row until it times its own.
+const fn q4k_pairs_rows(target: Target) -> PairsRows {
+    match target {
+        Target::Sm86 => pairs_rows(target),
+        Target::Sm89 | Target::Sm121a => PairsRows {
+            short_to: 128,
+            short_narrow_to: 256,
+            large_to: 704,
+            square_to: 0,
+            to: 704,
+            most_rows: u32::MAX,
+            half_to: 0,
+            half_narrow_to: 0,
         },
     }
 }
@@ -303,7 +349,7 @@ impl CardSpan {
     pub(crate) fn of(planes: &BTreeMap<String, PlaneAt>) -> Self {
         let mut steps: Vec<(usize, usize)> = planes
             .values()
-            .filter(|plane| plane.form == VoxPlaneForm::Q8Step)
+            .filter(|plane| is_step(plane.form))
             .map(|plane| (plane.offset, plane.bytes))
             .collect();
         steps.sort_unstable();
@@ -353,6 +399,20 @@ impl CardSpan {
         (span_at == end).then_some(card)
     }
 }
+
+/// Whether a plane of `form` is a step plane the card's span holds and a step product reads in place: the Q8 step or the
+/// `Q4_K` step.
+const fn is_step(form: VoxPlaneForm) -> bool {
+    matches!(form, VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep)
+}
+
+/// **The product forms this engine computes**: the Q8 and `Q4_K` steps and the half planes. The shared load refuses any
+/// other product plane by its name and type ([`VoxResident::of_planes`]).
+pub(crate) const PRODUCTS: &[VoxPlaneForm] = &[
+    VoxPlaneForm::Q8Step,
+    VoxPlaneForm::Q4kStep,
+    VoxPlaneForm::F16,
+];
 
 /// **What the engine runs, read off the shared load's metadata** before anything is allocated: the shape its VoxCPM2
 /// block states, every plane by name and the card's span of them.
@@ -596,6 +656,8 @@ struct Kernels {
     pairs: PairsRows,
     /// The target's graph budget ([`graph_budget`]).
     graphs: GraphBudget,
+    /// The `Q4_K` step tiles, where the release's step planes are `Q4_K`.
+    q4k: Option<Q4kTiles>,
     rope_store: Function,
     cache_attend: Function,
     /// A prompt pass's attention on the matrix unit ([`paged_flash::paged_flash_prompt_tiles_f16`]).
@@ -604,6 +666,7 @@ struct Kernels {
     silu_gate: Function,
     add_rms: Function,
     bias_act: Function,
+    /// The token table's gather, in the table's form ([`vk::vox_embed_step`], [`vk::vox_embed_q4k`]).
     embed: Function,
     dit_tokens: Function,
     regroup: Function,
@@ -621,8 +684,18 @@ struct Kernels {
     _modules: Vec<Arc<LoadedModule>>,
 }
 
+/// **The `Q4_K` step tiles** ([`q8_gemm_f16::q4k_step_gemm_f16`]) of a release whose step planes are `Q4_K`, in
+/// [`StepTile::ALL`]'s order, and the target's rows that pick one ([`q4k_tiny_rows`], [`q4k_pairs_rows`]). Every tile
+/// answers the Q8 form's order of a row's blocks, so the same bits at any row count.
+struct Q4kTiles {
+    tiles: Vec<Function>,
+    tiny: TinyRows,
+    pairs: PairsRows,
+}
+
 impl Kernels {
-    fn load(card: &Arc<Card>, target: Target) -> R<Self> {
+    /// The kernels of a release whose step planes are `Q4_K` where `q4k`, and whose token table is of `embed`'s form.
+    fn load(card: &Arc<Card>, target: Target, q4k: bool, embed: VoxPlaneForm) -> R<Self> {
         let mut keep = Vec::new();
         let e = |r: Result<crate::emitter::PtxKernel, crate::emitter::EmitError>| r.map_err(fail);
         Ok(Self {
@@ -697,6 +770,24 @@ impl Kernels {
             tiny: tiny_rows(target),
             pairs: pairs_rows(target),
             graphs: graph_budget(Some(target)),
+            q4k: if q4k {
+                Some(Q4kTiles {
+                    tiles: StepTile::ALL
+                        .iter()
+                        .map(|&tile| {
+                            load_kernel(
+                                card,
+                                e(q8_gemm_f16::q4k_step_gemm_f16(target, tile))?,
+                                &mut keep,
+                            )
+                        })
+                        .collect::<R<Vec<_>>>()?,
+                    tiny: q4k_tiny_rows(target),
+                    pairs: q4k_pairs_rows(target),
+                })
+            } else {
+                None
+            },
             rope_store: load_kernel(card, e(vk::vox_rope_store(target))?, &mut keep)?,
             cache_attend: load_kernel(card, e(vk::vox_cache_attend(target))?, &mut keep)?,
             prompt_attend: load_kernel(
@@ -711,7 +802,12 @@ impl Kernels {
             silu_gate: load_kernel(card, e(vk::vox_silu_gate(target))?, &mut keep)?,
             add_rms: load_kernel(card, e(vk::vox_add_rms(target))?, &mut keep)?,
             bias_act: load_kernel(card, e(vk::vox_bias_act(target))?, &mut keep)?,
-            embed: load_kernel(card, e(vk::vox_embed_step(target))?, &mut keep)?,
+            embed: match embed {
+                VoxPlaneForm::Q4kStep => {
+                    load_kernel(card, e(vk::vox_embed_q4k(target))?, &mut keep)?
+                }
+                _ => load_kernel(card, e(vk::vox_embed_step(target))?, &mut keep)?,
+            },
             dit_tokens: load_kernel(card, e(vk::vox_dit_tokens(target))?, &mut keep)?,
             regroup: load_kernel(card, e(vk::vox_regroup(target))?, &mut keep)?,
             move_rows: load_kernel(card, e(vk::vox_move_rows(target))?, &mut keep)?,
@@ -739,12 +835,12 @@ impl Kernels {
     /// **The step tile a product of `m` tokens against `n` rows of `k` runs**: the tiny tile within its target's row, the
     /// small one, a pairs tile within its target's row, the wide tile where its grid fills the card, else the narrow
     /// one. Every tile answers a row's bits whatever its launch holds.
-    fn step_tile(&self, n: u32, k: u32, m: u32) -> StepTile {
-        if tiny_step(self.tiny, n, k, m) && q8_gemm_f16::f16_tiny_launch_config(k, n, m).is_some() {
+    fn step_tile(&self, (tiny, pairs): (TinyRows, PairsRows), n: u32, k: u32, m: u32) -> StepTile {
+        if tiny_step(tiny, n, k, m) && q8_gemm_f16::f16_tiny_launch_config(k, n, m).is_some() {
             StepTile::Tiny
         } else if small_step(n, m) && q8_gemm_f16::f16_small_launch_config(k, n, m).is_some() {
             StepTile::Small
-        } else if let Some(tile) = pairs_step(self.pairs, n, k, m) {
+        } else if let Some(tile) = pairs_step(pairs, n, k, m) {
             match tile {
                 PairsTile::Pairs => StepTile::Pairs,
                 PairsTile::Half => StepTile::PairsHalf,
@@ -755,6 +851,22 @@ impl Kernels {
         } else {
             StepTile::Narrow
         }
+    }
+
+    /// The rows that pick a step tile ([`Kernels::step_tile`]): the `Q4_K` form's where `q4k`, else the Q8 form's.
+    fn step_rows(&self, q4k: bool) -> R<(TinyRows, PairsRows)> {
+        if q4k {
+            let tiles = self.q4k_tiles()?;
+            Ok((tiles.tiny, tiles.pairs))
+        } else {
+            Ok((self.tiny, self.pairs))
+        }
+    }
+
+    fn q4k_tiles(&self) -> R<&Q4kTiles> {
+        self.q4k
+            .as_ref()
+            .ok_or_else(|| invalid("a Q4_K step product with no Q4_K tiles loaded"))
     }
 
     /// The kernel of step tile `tile` with `epilogue`.
@@ -822,14 +934,16 @@ fn word(value: usize) -> R<u32> {
 
 /// **The step plane a fused epilogue reads**: `product`'s where it is a step plane of exactly `n` rows, a multiple of
 /// `unit` (a head of a `[q | k | v]` plane, or twice a group of a gate and up plane: the up rows start a group), with no
-/// bias left to add; `None` runs the product and its element-wise kernel apart (a half plane).
+/// bias left to add; `None` runs the product and its element-wise kernel apart (a half plane, and a `Q4_K` step plane,
+/// whose tiles have no fused epilogue yet).
 fn fused_step(product: &Product, n: usize, unit: usize) -> Option<u64> {
     match product {
-        Product::Step { at, n: rows, .. }
-            if *rows == n && n.is_multiple_of(unit) && product.bias_left() == 0 =>
-        {
-            Some(*at)
-        }
+        Product::Step {
+            at,
+            n: rows,
+            q4k: false,
+            ..
+        } if *rows == n && n.is_multiple_of(unit) && product.bias_left() == 0 => Some(*at),
         _ => None,
     }
 }
@@ -894,12 +1008,13 @@ impl StepWrite {
 
 /// **A product on the card.**
 enum Product {
-    /// A resident Q8 step plane (or several side by side): half operands, `f32` out `[m][n]`, `n` the padded rows; the
-    /// bias is the caller's ([`VoxModel::bias_act`]).
+    /// A resident Q8 or `Q4_K` step plane (or several side by side, `q4k` naming the form): half operands, `f32` out
+    /// `[m][n]`, `n` the padded rows; the bias is the caller's ([`VoxModel::bias_act`]).
     Step {
         at: u64,
         n: usize,
         k: usize,
+        q4k: bool,
         bias: Option<DeviceBuffer>,
     },
     /// An `F16` plane in the half product's tile-major copy: half operands, `f32` out `[m][n]`, the bias in the product.
@@ -1018,12 +1133,12 @@ impl Reader<'_> {
         upload(self.card, &floats_bytes(&self.floats(floats)?))
     }
 
-    /// A product plane with `bias`: a Q8 step plane read in the card's span, a half plane in the half product's
+    /// A product plane with `bias`: a Q8 or `Q4_K` step plane read in the card's span, a half plane in the half product's
     /// tile-major copy.
     fn product(&self, product: VoxProduct, bias: Option<Floats>) -> R<Product> {
         let bias = bias.map(|bias| self.put(bias)).transpose()?;
         match product.form {
-            VoxPlaneForm::Q8Step => {
+            VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep => {
                 if product.group_shift != INTERLEAVE_ROWS.trailing_zeros() {
                     return Err(invalid(format!(
                         "a step plane interleaved by {} rows, not {INTERLEAVE_ROWS}",
@@ -1039,6 +1154,7 @@ impl Reader<'_> {
                     at: self.arena.buffer.address() + at as u64,
                     n: product.rows.next_multiple_of(INTERLEAVE_ROWS),
                     k: product.cols,
+                    q4k: product.form == VoxPlaneForm::Q4kStep,
                     bias,
                 })
             }
@@ -1697,7 +1813,7 @@ impl VoxModel {
         Ok(EngineCut::new(fill, move |fill| {
             let host = planes
                 .iter()
-                .filter(|(_, plane)| plane.form != VoxPlaneForm::Q8Step)
+                .filter(|(_, plane)| !is_step(plane.form))
                 .map(|(name, plane)| {
                     fill.take_host(name)
                         .map(|bytes| (plane.offset, bytes))
@@ -1764,19 +1880,17 @@ impl VoxModel {
         planes: &BTreeMap<String, PlaneAt>,
         arena: Arena,
     ) -> R<Self> {
-        let resident = VoxResident::of_planes(
-            shape,
-            planes,
-            &arena.host,
-            tenta_voxcpm2::served::Q8_PRODUCTS,
-        )
-        .map_err(refused)?;
+        let resident =
+            VoxResident::of_planes(shape, planes, &arena.host, PRODUCTS).map_err(refused)?;
         let parts = StateParts::of(&resident);
         // every product laid again, the rotation table and the reference encoder's scratch are counted on the card's
         // ledger (the span already was, at the cut)
         let weights_held = Held::open(card, HeldKind::Weights);
         let steps_held = Held::open(card, HeldKind::Steps);
-        let kernels = Kernels::load(card, target)?;
+        let q4k = planes
+            .values()
+            .any(|plane| plane.form == VoxPlaneForm::Q4kStep);
+        let kernels = Kernels::load(card, target, q4k, resident.planes.embed.form)?;
         let p = &resident.planes;
         let read = Reader {
             card,
@@ -1787,9 +1901,7 @@ impl VoxModel {
             .span
             .at(p.embed.offset, p.embed.bytes)
             .filter(|_| p.embed.group_shift == INTERLEAVE_ROWS.trailing_zeros())
-            .ok_or_else(|| {
-                invalid("the token table is not a Q8 step table the card's span holds")
-            })?;
+            .ok_or_else(|| invalid("the token table is not a step table the card's span holds"))?;
         let base = Stack::load(&read, &p.base)?;
         let residual = Stack::load(&read, &p.residual)?;
         let encoder = Stack::load(&read, &p.encoder)?;
@@ -2082,30 +2194,42 @@ impl VoxModel {
     fn step_product(
         &self,
         stream: &Stream,
-        (at, k, n): (u64, u32, u32),
+        (at, k, n, q4k): (u64, u32, u32, bool),
         x: u64,
         m: u32,
         out: u64,
         write: &StepWrite,
     ) -> R<()> {
-        if let Some(main) =
-            wide_before_a_tail(self.kernels.pairs, n, k, m, self.kernels.multiprocessors)
-        {
+        let rows = self.kernels.step_rows(q4k)?;
+        if let Some(main) = wide_before_a_tail(rows.1, n, k, m, self.kernels.multiprocessors) {
             // the whole 128s wide, then the tail's rows (`f16` in) on their own tile
-            self.step_product(stream, (at, k, n), x, main, out, write)?;
+            self.step_product(stream, (at, k, n, q4k), x, main, out, write)?;
             let rows = u64::from(main);
             return self.step_product(
                 stream,
-                (at, k, n),
+                (at, k, n, q4k),
                 x + rows * u64::from(k) * 2,
                 m - main,
                 out + rows * write.row_bytes(n),
                 &write.past(rows),
             );
         }
-        let tile = self.kernels.step_tile(n, k, m);
-        let config = tile.launch_config(k, n, m);
-        let function = self.kernels.step_function(tile, write.epilogue());
+        let tile = self.kernels.step_tile(rows, n, k, m);
+        let (config, function) = if q4k {
+            if write.epilogue() != StepEpilogue::Store {
+                return Err(invalid("no fused epilogue reads a Q4_K step plane"));
+            }
+            let at = StepTile::ALL.iter().position(|&t| t == tile).unwrap_or(0);
+            (
+                tile.q4k_launch_config(k, n, m),
+                &self.kernels.q4k_tiles()?.tiles[at],
+            )
+        } else {
+            (
+                tile.launch_config(k, n, m),
+                self.kernels.step_function(tile, write.epilogue()),
+            )
+        };
         let mut args = vec![Arg::U64(at), Arg::U64(x), Arg::U64(out)];
         if let StepWrite::RopeStore(rope) = write {
             args.extend([
@@ -2141,11 +2265,11 @@ impl VoxModel {
     ) -> R<()> {
         let (k, n, m32) = (word(product.k())?, word(product.n())?, word(m)?);
         match product {
-            Product::Step { at, .. } => {
+            Product::Step { at, q4k, .. } => {
                 if residual.is_some() || out_stride != product.n() {
                     return Err(invalid("a step product writes dense rows of its own"));
                 }
-                self.step_product(stream, (*at, k, n), x, m32, out, &StepWrite::Store)
+                self.step_product(stream, (*at, k, n, *q4k), x, m32, out, &StepWrite::Store)
             }
             Product::Half { tiles, bias, .. } => {
                 if residual.is_some() || out_stride != product.n() {
@@ -2365,7 +2489,7 @@ impl VoxModel {
                 let (k, n) = (word(layer.qkv.k())?, word(qkv_width)?);
                 self.step_product(
                     stream,
-                    (at, k, n),
+                    (at, k, n, false),
                     half,
                     word(m)?,
                     scratch.qkv.address(),
@@ -2478,7 +2602,7 @@ impl VoxModel {
                 let gated = scratch.gate_up.address();
                 self.step_product(
                     stream,
-                    (at, k, n),
+                    (at, k, n, false),
                     half,
                     word(m)?,
                     gated,

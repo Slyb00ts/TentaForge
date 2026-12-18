@@ -1249,6 +1249,134 @@ pub fn vox_embed_step(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
+/// Bytes of one `Q4_K` step (ggml's block of 256 values).
+const Q4K_STEP_BYTES: u32 = 144;
+
+/// Builds `vox_embed_q4k`: `out[t][i]` = the value of row `ids[t]` of a resident `Q4_K` step table (rows in groups of 32,
+/// a group's 256-column steps, a row's step ggml's 144-byte block as stored) at column `i`: with `j = (i % 256) / 32`
+/// its sub-block, `d sc_j q - dmin m_j` (ggml's `dequantize_row_q4_K`: `d1 = d sc`, `m1 = dmin m` and `d1 q - m1`, the
+/// product exact), the scale and minimum ggml's `get_scale_min_k4`, the code the low nibble of byte `32 (j / 2) + i % 32`
+/// of the codes for an even `j` and its high nibble for an odd one. Parameters, block and grid as [`vox_embed_step`]'s.
+///
+/// # Errors
+/// Only a builder error.
+pub fn vox_embed_q4k(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "vox_embed_q4k")?;
+    k.exact_block([256, 1, 1])?;
+    for name in ["ids", "table", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["width", "m"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (ids, table, out, width, m) = (
+        k.ld_param("ids")?,
+        k.ld_param("table")?,
+        k.ld_param("out")?,
+        k.ld_param("width")?,
+        k.ld_param("m")?,
+    );
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let (gid, total, row, col, id, steps, step, within, at) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (sub, low, a, b, c, sc, mn, code) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (p, high) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    let (addr, base) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let (d, dmin, scf, mnf, q) = (
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+    );
+    let hs = k.reg(RegClass::B16);
+    emit_global_index(&mut k, gid);
+    k.line(format!("mul.lo.u32 {total}, {width}, {m};"));
+    k.line(format!("setp.ge.u32 {p}, {gid}, {total};"));
+    k.line(format!("@{p} ret;"));
+    k.line(format!("div.u32 {row}, {gid}, {width};"));
+    k.line(format!("rem.u32 {col}, {gid}, {width};"));
+    k.line(format!("mad.wide.u32 {addr}, {row}, 4, {ids};"));
+    k.line(format!("ld.global.u32 {id}, [{addr}];"));
+    k.line(format!("shr.u32 {steps}, {width}, 8;"));
+    k.line(format!("shr.u32 {step}, {col}, 8;"));
+    k.line(format!("and.b32 {within}, {col}, 255;"));
+    // (id / 32) * steps * 32 + step * 32 + id % 32, in steps of 144 bytes
+    k.line(format!("shr.u32 {at}, {id}, 5;"));
+    k.line(format!("mad.lo.u32 {at}, {at}, {steps}, {step};"));
+    k.line(format!("shl.b32 {at}, {at}, 5;"));
+    k.line(format!("and.b32 {code}, {id}, 31;"));
+    k.line(format!("add.u32 {at}, {at}, {code};"));
+    k.line(format!("mul.wide.u32 {base}, {at}, {Q4K_STEP_BYTES};"));
+    k.line(format!("add.u64 {base}, {base}, {table};"));
+    // the sub-block `j`, its byte `j % 4` of the scale bytes 0..3, 4..7 and 8..11 (`a`, `b`, `c`)
+    k.line(format!("shr.u32 {sub}, {within}, 5;"));
+    k.line(format!("setp.ge.u32 {high}, {sub}, 4;"));
+    k.line(format!("and.b32 {low}, {sub}, 3;"));
+    k.line(format!("cvt.u64.u32 {addr}, {low};"));
+    k.line(format!("add.u64 {addr}, {addr}, {base};"));
+    k.line(format!("ld.global.u8 {a}, [{addr}+4];"));
+    k.line(format!("ld.global.u8 {b}, [{addr}+8];"));
+    k.line(format!("ld.global.u8 {c}, [{addr}+12];"));
+    k.line(format!("shr.b32 {sc}, {a}, 6;"));
+    k.line(format!("shl.b32 {sc}, {sc}, 4;"));
+    k.line(format!("and.b32 {mn}, {c}, 15;"));
+    k.line(format!("or.b32 {sc}, {sc}, {mn};"));
+    k.line(format!("shr.b32 {mn}, {b}, 6;"));
+    k.line(format!("shl.b32 {mn}, {mn}, 4;"));
+    k.line(format!("shr.b32 {c}, {c}, 4;"));
+    k.line(format!("or.b32 {mn}, {mn}, {c};"));
+    k.line(format!("and.b32 {a}, {a}, 63;"));
+    k.line(format!("and.b32 {b}, {b}, 63;"));
+    k.line(format!("selp.b32 {sc}, {sc}, {a}, {high};"));
+    k.line(format!("selp.b32 {mn}, {mn}, {b}, {high};"));
+    k.line(format!("ld.global.b16 {hs}, [{base}];"));
+    k.line(format!("cvt.f32.f16 {d}, {hs};"));
+    k.line(format!("ld.global.b16 {hs}, [{base}+2];"));
+    k.line(format!("cvt.f32.f16 {dmin}, {hs};"));
+    k.line(format!("cvt.rn.f32.u32 {scf}, {sc};"));
+    k.line(format!("cvt.rn.f32.u32 {mnf}, {mn};"));
+    k.line(format!("mul.rn.f32 {d}, {d}, {scf};"));
+    k.line(format!("mul.rn.f32 {dmin}, {dmin}, {mnf};"));
+    // the code: byte 16 + 32 (j / 2) + i % 32, its nibble j % 2
+    k.line(format!("shr.u32 {low}, {sub}, 1;"));
+    k.line(format!("shl.b32 {low}, {low}, 5;"));
+    k.line(format!("and.b32 {code}, {within}, 31;"));
+    k.line(format!("add.u32 {low}, {low}, {code};"));
+    k.line(format!("cvt.u64.u32 {addr}, {low};"));
+    k.line(format!("add.u64 {addr}, {addr}, {base};"));
+    k.line(format!("ld.global.u8 {code}, [{addr}+16];"));
+    k.line(format!("and.b32 {sub}, {sub}, 1;"));
+    k.line(format!("shl.b32 {sub}, {sub}, 2;"));
+    k.line(format!("shr.b32 {code}, {code}, {sub};"));
+    k.line(format!("and.b32 {code}, {code}, 15;"));
+    k.line(format!("cvt.rn.f32.u32 {q}, {code};"));
+    k.line(format!("neg.f32 {dmin}, {dmin};"));
+    k.line(format!("fma.rn.f32 {q}, {d}, {q}, {dmin};"));
+    k.line(format!("mad.wide.u32 {addr}, {gid}, 4, {out};"));
+    k.line(format!("st.global.f32 [{addr}], {q};"));
+    k.line("ret;");
+    k.finish()
+}
+
 /// Emits `tanh(x)` as `sign(x) (1 - e) / (1 + e)`, `e = exp(-2 |x|)` ([`emit_exp`]'s), returning its register.
 pub(crate) fn emit_tanh(k: &mut KernelBuilder, x: Reg) -> Reg {
     let (a, n, d, t) = (

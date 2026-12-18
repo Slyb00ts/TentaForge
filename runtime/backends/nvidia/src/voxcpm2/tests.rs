@@ -23,6 +23,8 @@ use tenta_voxcpm2::served::frame_major as frame_major_of;
 use tenta_voxcpm2::weights::GgufTensors;
 
 const RELEASE: &str = "voxcpm2/voxcpm2-q8_0.gguf";
+/// The `Q4_K` release (ADR-0071 amendment of 2026-12-18).
+const Q4K_RELEASE: &str = "voxcpm2/voxcpm2-q4_k.gguf";
 const STATION: &str = "voxcpm2/reference/cuda-sm121-float32/text.pl03-station.s1234.json";
 
 /// The card, the model, the oracle and the station sentence's dump.
@@ -40,7 +42,12 @@ fn open_card() -> (Arc<Card>, Target) {
 }
 
 fn bench() -> Bench {
-    let path = tenta_test_models::cached(RELEASE);
+    bench_of(RELEASE)
+}
+
+/// The bench over `release` (a file of the test models' cache).
+fn bench_of(release: &str) -> Bench {
+    let path = tenta_test_models::cached(release);
     let oracle = Oracle::load(Path::new(&path)).expect("the release");
     let case = ReferenceCase::read(Path::new(&tenta_test_models::path(STATION))).expect("the dump");
     let mut file = GgufTensors::open(Path::new(&path)).expect("the release");
@@ -439,7 +446,18 @@ fn the_first_patches_follow_upstream() {
 #[test]
 #[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn the_guard_holds_against_the_oracle() {
-    let bench = bench();
+    guard_holds(RELEASE);
+}
+
+/// **The guard holds on the `Q4_K` release** against the oracle over the same file, within the Q8 release's bounds.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 Q4_K release and upstream's dump from the test models' directory"]
+fn the_guard_holds_against_the_oracle_on_the_q4k_release() {
+    guard_holds(Q4K_RELEASE);
+}
+
+fn guard_holds(release: &str) {
+    let bench = bench_of(release);
     let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
     let d = &model.shape;
     let (width, latent, frames, parts) = (
@@ -626,7 +644,18 @@ fn a_prompt_with_audio_follows_the_oracle() {
 #[test]
 #[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn a_seats_patches_are_the_same_alone_and_in_any_round() {
-    let bench = bench();
+    patches_alone_as_in_any_round(RELEASE);
+}
+
+/// **A seat's patches on the `Q4_K` release are the same alone and in any round**, bit for bit.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 Q4_K release and upstream's dump from the test models' directory"]
+fn a_seats_patches_are_the_same_alone_and_in_any_round_on_the_q4k_release() {
+    patches_alone_as_in_any_round(Q4K_RELEASE);
+}
+
+fn patches_alone_as_in_any_round(release: &str) {
+    let bench = bench_of(release);
     let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
     let d = &model.shape;
     let (width, latent, frames, parts) = (
@@ -919,7 +948,7 @@ fn q8_values(values: &[f32]) -> Vec<f32> {
 #[ignore = "a card test"]
 fn the_row_product_answers_its_definition() {
     let (card, target) = open_card();
-    let kernels = Kernels::load(&card, target).expect("kernels");
+    let kernels = Kernels::load(&card, target, false, VoxPlaneForm::Q8Step).expect("kernels");
     let stream = card
         .create_stream(StreamKind::blocking())
         .expect("a stream");
@@ -1013,7 +1042,7 @@ fn the_row_product_answers_its_definition() {
 #[ignore = "needs an NVIDIA card"]
 fn the_fused_unit_answers_the_four_launches() {
     let (card, target) = open_card();
-    let kernels = Kernels::load(&card, target).expect("kernels");
+    let kernels = Kernels::load(&card, target, false, VoxPlaneForm::Q8Step).expect("kernels");
     let stream = card
         .create_stream(StreamKind::blocking())
         .expect("a stream");
@@ -1224,14 +1253,84 @@ fn the_fused_unit_answers_the_four_launches() {
     eprintln!("{cases} windows: the fused unit is the four launches bit for bit");
 }
 
-/// **The shared step product's four tiles answer the same bits** (`q8_step_gemm_f16_tiny`, `q8_step_gemm_f16_small`,
-/// `q8_step_gemm_f16`, `q8_step_gemm_f16_wide`) on VoxCPM2's shapes, so a row's answer is its own whatever rows its launch holds and
-/// whichever tile its row count picks.
+/// **A `Q4_K` step table's bytes** of `n` rows of `k` (rows in groups of 32, a group's 256-column steps, each a 144-byte
+/// block): `d` and `dmin` small halves that vary by block, the packed scales and minima and the codes spread over their
+/// bits.
+fn q4k_steps(n: usize, k: usize) -> Vec<u8> {
+    let blocks = n * k / 256;
+    (0..blocks * 144)
+        .map(|i| {
+            let block = i / 144;
+            match i % 144 {
+                // d: 2^-10 to 2^-7 by block, dmin: 2^-11 to 2^-8
+                0 => 0x00,
+                1 => [0x14, 0x18, 0x1c, 0x20][block % 4],
+                2 => 0x00,
+                3 => [0x10, 0x14, 0x18, 0x1c][(block / 4) % 4],
+                _ => (i * 7 % 251) as u8,
+            }
+        })
+        .collect()
+}
+
+/// **One weight of a `Q4_K` step table** ([`q4k_steps`]'s layout): ggml's `dequantize_row_q4_K`, `d sc q - dmin m`.
+fn q4k_weight(steps: &[u8], k: usize, row: usize, col: usize) -> f32 {
+    let step_count = k / 256;
+    let at = ((row / 32) * step_count + col / 256) * 32 + row % 32;
+    let block = &steps[at * 144..at * 144 + 144];
+    let half = |lo: u8, hi: u8| crate::loader::f16_value(u16::from_le_bytes([lo, hi]));
+    let (d, dmin) = (half(block[0], block[1]), half(block[2], block[3]));
+    let q = &block[4..16];
+    let j = (col % 256) / 32;
+    let (sc, m) = if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    };
+    let byte = block[16 + 32 * (j / 2) + col % 32];
+    let code = if j.is_multiple_of(2) {
+        byte & 15
+    } else {
+        byte >> 4
+    };
+    let (d1, m1) = (d * f32::from(sc), dmin * f32::from(m));
+    d1 * f32::from(code) - m1
+}
+
+/// A step tile's kernel of the Q8 form, or of the `Q4_K` form where `q4k`, its sums stored.
+fn tile_of(kernels: &Kernels, q4k: bool, tile: StepTile) -> &Function {
+    if q4k {
+        let at = StepTile::ALL
+            .iter()
+            .position(|&t| t == tile)
+            .expect("a tile");
+        &kernels.q4k.as_ref().expect("the Q4_K tiles").tiles[at]
+    } else {
+        kernels.step_function(tile, StepEpilogue::Store)
+    }
+}
+
+/// A step tile's launch in the Q8 form, or in the `Q4_K` form where `q4k`.
+fn launch_of(q4k: bool, tile: StepTile, k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    if q4k {
+        tile.q4k_launch_config(k, n, m)
+    } else {
+        tile.launch_config(k, n, m)
+    }
+}
+
+/// **Each weight form's step tiles answer the same bits** (the Q8 step product's and its `Q4_K` form's `tiny`, `small`,
+/// narrow, `wide`, `pairs`, `pairs half` and `pairs half short` tiles) on VoxCPM2's shapes, so a row's answer is its own
+/// whatever rows its launch holds and whichever tile its row count picks; the `Q4_K` form's answers are its weights'
+/// (`q4k_weight`) against the half activations, within `2^-12` of the sum of the terms' magnitudes.
 #[test]
 #[ignore = "a card test"]
 fn the_step_tiles_answer_the_same_bits() {
     let (card, target) = open_card();
-    let kernels = Kernels::load(&card, target).expect("kernels");
+    let kernels = Kernels::load(&card, target, true, VoxPlaneForm::Q8Step).expect("kernels");
     let stream = card
         .create_stream(StreamKind::blocking())
         .expect("a stream");
@@ -1244,109 +1343,144 @@ fn the_step_tiles_answer_the_same_bits() {
         (1024, 64),
         (2048, 32),
     ] {
-        // scales 0x1c00 (2^-8) and 0, codes spread over the byte
-        let steps: Vec<u8> = (0..n * k / 256 * 272)
-            .map(|i| match i % 272 {
-                s if s < 16 => [0x00, 0x1c][s % 2],
-                _ => (i * 7 % 251) as u8,
-            })
-            .collect();
-        let weights = upload(&card, &steps).expect("weights");
         let m = 704usize;
-        let x: Vec<u8> = (0..m * k)
-            .flat_map(|i| f16_bits(noise(i, 9)).to_le_bytes())
+        let x_values: Vec<f32> = (0..m * k).map(|i| noise(i, 9)).collect();
+        let x: Vec<u8> = x_values
+            .iter()
+            .flat_map(|v| f16_bits(*v).to_le_bytes())
             .collect();
         let x = upload(&card, &x).expect("x");
         let out = card.alloc(m * n * 4).expect("out");
-        let run = |function: &Function, config: Option<LaunchConfig>, rows: usize| -> Vec<f32> {
-            out.fill(0).expect("zero");
-            launch(
-                function,
-                config,
-                &[
-                    Arg::Ptr(&weights),
-                    Arg::Ptr(&x),
-                    Arg::Ptr(&out),
-                    Arg::U32(k as u32),
-                    Arg::U32(n as u32),
-                    Arg::U32(rows as u32),
-                ],
-                &stream,
-            )
-            .expect("launch");
-            stream.synchronize().expect("sync");
-            read_at(&out, 0, rows * n)
-        };
-        let (k32, n32) = (k as u32, n as u32);
-        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        let reference = run(
-            &kernels.step,
-            q8_gemm_f16::f16_launch_config(k32, n32, m as u32),
-            m,
-        );
-        let wide = run(
-            &kernels.step_wide,
-            q8_gemm_f16::f16_step_wide_launch_config(k32, n32, m as u32),
-            m,
-        );
-        assert!(same(&reference, &wide), "wide k {k} n {n}");
-        for rows in [
-            1usize, 7, 16, 22, 32, 39, 44, 64, 65, 88, 130, 176, 257, 352, 385, 513, 641, 704,
-        ] {
-            for (tile, function, config) in [
-                (
-                    "pairs",
-                    &kernels.step_pairs,
-                    q8_gemm_f16::f16_step_pairs_launch_config(k32, n32, rows as u32),
-                ),
-                (
-                    "pairs half",
-                    &kernels.step_pairs_half,
-                    q8_gemm_f16::f16_step_pairs_half_launch_config(k32, n32, rows as u32),
-                ),
-                (
-                    "pairs half short",
-                    &kernels.step_pairs_half_short,
-                    q8_gemm_f16::f16_step_pairs_half_short_launch_config(k32, n32, rows as u32),
-                ),
-                (
-                    "wide",
-                    &kernels.step_wide,
-                    q8_gemm_f16::f16_step_wide_launch_config(k32, n32, rows as u32),
-                ),
+        for (form, q4k) in [("q8", false), ("q4k", true)] {
+            let steps: Vec<u8> = if q4k {
+                q4k_steps(n, k)
+            } else {
+                // scales 0x1c00 (2^-8) and 0, codes spread over the byte
+                (0..n * k / 256 * 272)
+                    .map(|i| match i % 272 {
+                        s if s < 16 => [0x00, 0x1c][s % 2],
+                        _ => (i * 7 % 251) as u8,
+                    })
+                    .collect()
+            };
+            let weights = upload(&card, &steps).expect("weights");
+            let run =
+                |function: &Function, config: Option<LaunchConfig>, rows: usize| -> Vec<f32> {
+                    out.fill(0).expect("zero");
+                    launch(
+                        function,
+                        config,
+                        &[
+                            Arg::Ptr(&weights),
+                            Arg::Ptr(&x),
+                            Arg::Ptr(&out),
+                            Arg::U32(k as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(rows as u32),
+                        ],
+                        &stream,
+                    )
+                    .expect("launch");
+                    stream.synchronize().expect("sync");
+                    read_at(&out, 0, rows * n)
+                };
+            let (k32, n32) = (k as u32, n as u32);
+            let same =
+                |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            let reference = run(
+                tile_of(&kernels, q4k, StepTile::Narrow),
+                q8_gemm_f16::f16_launch_config(k32, n32, m as u32),
+                m,
+            );
+            if q4k {
+                // the definition, on a sample of tokens and rows
+                let mut worst = 0.0f64;
+                for token in [0usize, 1, 37, 300, m - 1] {
+                    for row in (0..n).step_by(97).chain([n - 1]) {
+                        let (mut want, mut size) = (0.0f64, 0.0f64);
+                        for col in 0..k {
+                            let term = f64::from(q4k_weight(&steps, k, row, col))
+                                * f64::from(crate::loader::f16_value(f16_bits(
+                                    x_values[token * k + col],
+                                )));
+                            want += term;
+                            size += term.abs();
+                        }
+                        let got = f64::from(reference[token * n + row]);
+                        let error = (got - want).abs() / size.max(f64::MIN_POSITIVE);
+                        worst = worst.max(error);
+                        assert!(
+                            error <= 1.0 / 4096.0,
+                            "q4k k {k} n {n}: token {token} row {row} {got} against {want} (size {size})"
+                        );
+                    }
+                }
+                eprintln!("q4k k {k} n {n}: within {worst:.2e} of the terms' size");
+            }
+            let wide = run(
+                tile_of(&kernels, q4k, StepTile::Wide),
+                launch_of(q4k, StepTile::Wide, k32, n32, m as u32),
+                m,
+            );
+            assert!(same(&reference, &wide), "{form} wide k {k} n {n}");
+            for rows in [
+                1usize, 7, 16, 22, 32, 39, 44, 64, 65, 88, 130, 176, 257, 352, 385, 513, 641, 704,
             ] {
-                let answer = run(function, config, rows);
+                for (tile, function, config) in [
+                    (
+                        "pairs",
+                        tile_of(&kernels, q4k, StepTile::Pairs),
+                        q8_gemm_f16::f16_step_pairs_launch_config(k32, n32, rows as u32),
+                    ),
+                    (
+                        "pairs half",
+                        tile_of(&kernels, q4k, StepTile::PairsHalf),
+                        q8_gemm_f16::f16_step_pairs_half_launch_config(k32, n32, rows as u32),
+                    ),
+                    (
+                        "pairs half short",
+                        tile_of(&kernels, q4k, StepTile::PairsHalfShort),
+                        q8_gemm_f16::f16_step_pairs_half_short_launch_config(k32, n32, rows as u32),
+                    ),
+                    (
+                        "wide",
+                        tile_of(&kernels, q4k, StepTile::Wide),
+                        launch_of(q4k, StepTile::Wide, k32, n32, rows as u32),
+                    ),
+                ] {
+                    let answer = run(function, config, rows);
+                    assert!(
+                        same(&answer, &reference[..rows * n]),
+                        "{form} {tile} k {k} n {n} m {rows}"
+                    );
+                }
+                if let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k32, n32, rows as u32) {
+                    let tiny = run(tile_of(&kernels, q4k, StepTile::Tiny), Some(config), rows);
+                    assert!(
+                        same(&tiny, &reference[..rows * n]),
+                        "{form} tiny k {k} n {n} m {rows}"
+                    );
+                }
+                // the small tile runs to F16_SMALL_LIMIT tokens
+                if let Some(config) = q8_gemm_f16::f16_small_launch_config(k32, n32, rows as u32) {
+                    let small = run(tile_of(&kernels, q4k, StepTile::Small), Some(config), rows);
+                    assert!(
+                        same(&small, &reference[..rows * n]),
+                        "{form} small k {k} n {n} m {rows}"
+                    );
+                }
+                let narrow = run(
+                    tile_of(&kernels, q4k, StepTile::Narrow),
+                    q8_gemm_f16::f16_launch_config(k32, n32, rows as u32),
+                    rows,
+                );
                 assert!(
-                    same(&answer, &reference[..rows * n]),
-                    "{tile} k {k} n {n} m {rows}"
+                    same(&narrow, &reference[..rows * n]),
+                    "{form} narrow k {k} n {n} m {rows}"
                 );
             }
-            if let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k32, n32, rows as u32) {
-                let tiny = run(&kernels.step_tiny, Some(config), rows);
-                assert!(
-                    same(&tiny, &reference[..rows * n]),
-                    "tiny k {k} n {n} m {rows}"
-                );
-            }
-            // the small tile runs to F16_SMALL_LIMIT tokens
-            if let Some(config) = q8_gemm_f16::f16_small_launch_config(k32, n32, rows as u32) {
-                let small = run(&kernels.step_small, Some(config), rows);
-                assert!(
-                    same(&small, &reference[..rows * n]),
-                    "small k {k} n {n} m {rows}"
-                );
-            }
-            let narrow = run(
-                &kernels.step,
-                q8_gemm_f16::f16_launch_config(k32, n32, rows as u32),
-                rows,
-            );
-            assert!(
-                same(&narrow, &reference[..rows * n]),
-                "narrow k {k} n {n} m {rows}"
-            );
+            eprintln!("{form} k {k} n {n}: the seven tiles agree bit for bit at every row count");
         }
-        eprintln!("k {k} n {n}: the six tiles agree bit for bit at every row count");
     }
 }
 
@@ -1359,7 +1493,7 @@ fn the_step_tiles_answer_the_same_bits() {
 fn the_fused_epilogues_answer_the_product_and_its_kernel() {
     const ROWS: usize = 704;
     let (card, target) = open_card();
-    let kernels = Kernels::load(&card, target).expect("kernels");
+    let kernels = Kernels::load(&card, target, false, VoxPlaneForm::Q8Step).expect("kernels");
     let stream = card
         .create_stream(StreamKind::blocking())
         .expect("a stream");
@@ -1829,9 +1963,21 @@ fn a_round_for_the_profiler() {
 #[test]
 #[ignore = "a card test (diagnostic timing)"]
 fn the_step_tiles_timed_on_the_release() {
-    let bench = bench();
+    step_tiles_timed(RELEASE);
+}
+
+/// The step tiles timed on the `Q4_K` release's own layers (diagnostic), as [`the_step_tiles_timed_on_the_release`].
+#[test]
+#[ignore = "a card test (diagnostic timing)"]
+fn the_q4k_step_tiles_timed_on_the_release() {
+    step_tiles_timed(Q4K_RELEASE);
+}
+
+fn step_tiles_timed(release: &str) {
+    let bench = bench_of(release);
     let (model, stream) = (&bench.model, &bench.stream);
-    let k = &model.kernels;
+    let (kernels, q4k) = (&model.kernels, model.kernels.q4k.is_some());
+    let step_bytes = if q4k { 144.0 } else { 272.0 };
     for (stack, what) in [(&model.base, "LM"), (&model.dit, "DiT")] {
         for (part, name) in [(0usize, "qkv"), (1, "o"), (2, "gate|up"), (3, "down")] {
             fn pick(layer: &Layer, part: usize) -> &Product {
@@ -1846,7 +1992,7 @@ fn the_step_tiles_timed_on_the_release() {
                 pick(&stack.layers[0], part).n(),
                 pick(&stack.layers[0], part).k(),
             );
-            let bytes = (n * kk) as f64 * 272.0 / 256.0;
+            let bytes = (n * kk) as f64 * step_bytes / 256.0;
             for m in [
                 1usize, 2, 3, 4, 5, 6, 8, 12, 16, 22, 32, 44, 88, 128, 129, 176, 256, 257, 352,
                 384, 385, 512, 640, 641, 704,
@@ -1858,39 +2004,39 @@ fn the_step_tiles_timed_on_the_release() {
                 for (tile, function, config) in [
                     (
                         "tiny",
-                        &k.step_tiny,
+                        tile_of(kernels, q4k, StepTile::Tiny),
                         q8_gemm_f16::f16_tiny_launch_config(kk as u32, n as u32, m as u32),
                     ),
                     (
                         "small",
-                        &k.step_small,
+                        tile_of(kernels, q4k, StepTile::Small),
                         q8_gemm_f16::f16_small_launch_config(kk as u32, n as u32, m as u32),
                     ),
                     (
                         "narrow",
-                        &k.step,
+                        tile_of(kernels, q4k, StepTile::Narrow),
                         q8_gemm_f16::f16_launch_config(kk as u32, n as u32, m as u32),
                     ),
                     (
                         "wide",
-                        &k.step_wide,
-                        q8_gemm_f16::f16_step_wide_launch_config(kk as u32, n as u32, m as u32),
+                        tile_of(kernels, q4k, StepTile::Wide),
+                        launch_of(q4k, StepTile::Wide, kk as u32, n as u32, m as u32),
                     ),
                     (
                         "pairs",
-                        &k.step_pairs,
+                        tile_of(kernels, q4k, StepTile::Pairs),
                         q8_gemm_f16::f16_step_pairs_launch_config(kk as u32, n as u32, m as u32),
                     ),
                     (
                         "half32",
-                        &k.step_pairs_half_short,
+                        tile_of(kernels, q4k, StepTile::PairsHalfShort),
                         q8_gemm_f16::f16_step_pairs_half_short_launch_config(
                             kk as u32, n as u32, m as u32,
                         ),
                     ),
                     (
                         "half",
-                        &k.step_pairs_half,
+                        tile_of(kernels, q4k, StepTile::PairsHalf),
                         q8_gemm_f16::f16_step_pairs_half_launch_config(
                             kk as u32, n as u32, m as u32,
                         ),
@@ -1943,10 +2089,21 @@ fn the_step_tiles_timed_on_the_release() {
 #[test]
 #[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn the_served_engine_answers_a_row_alone_as_in_any_call() {
+    served_row_alone_as_in_any_call(RELEASE);
+}
+
+/// **The served engine answers a row alone as in any call on the `Q4_K` release**, bit for bit.
+#[test]
+#[ignore = "a card test: reads the voxcpm2 Q4_K release and upstream's dump from the test models' directory"]
+fn the_served_engine_answers_a_row_alone_as_in_any_call_on_the_q4k_release() {
+    served_row_alone_as_in_any_call(Q4K_RELEASE);
+}
+
+fn served_row_alone_as_in_any_call(release: &str) {
     const SEATS: usize = 8;
     const BLOCKS: usize = 32;
     let run = |count: usize| -> (Vec<VoxPatch>, Vec<f32>) {
-        let bench = bench();
+        let bench = bench_of(release);
         let (case, latent, frames) = (
             &bench.case,
             bench.model.shape.latent_width,

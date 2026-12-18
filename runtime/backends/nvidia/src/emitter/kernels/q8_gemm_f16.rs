@@ -133,6 +133,15 @@ impl Geometry {
         frags: 1,
         paired: false,
     };
+    /// The geometry's `Q4_K` form: a stage of two blocks of `k` at least ([`StageLayout::of`]), so the four-warp pairs
+    /// tile keeps three stages (the same `k` in flight as its Q8 form's four, within the 48 KB of a static array).
+    const fn for_q4(self) -> Self {
+        if self.paired && self.warps == 4 {
+            Self { stages: 3, ..self }
+        } else {
+            self
+        }
+    }
     const fn threads(self) -> u32 {
         32 * self.warps
     }
@@ -170,20 +179,23 @@ struct StageLayout {
 }
 
 impl StageLayout {
-    const fn of(affine: bool, shape: Geometry) -> Self {
-        let bps = if affine {
-            shape.affine_blocks
-        } else {
-            shape.q8_blocks
+    /// The stage of `weights` on `shape`. A `Q4_K` stage holds whole runs, two blocks of `k` at least, and in place of
+    /// the block scales each row's 16-byte step header (`d`, `dmin`, the packed scales and minima), decoded at its use.
+    const fn of(weights: Weights, shape: Geometry) -> Self {
+        let bps = match weights {
+            Weights::Affine => shape.affine_blocks,
+            Weights::Q4kSteps if shape.q8_blocks < 2 => 2,
+            _ => shape.q8_blocks,
         };
+        let q4 = matches!(weights, Weights::Q4kSteps);
         let b_row_bytes = if shape.paired {
             bps * 64
         } else {
             bps * 64 + 16
         };
-        let a_bytes = shape.a_block() * bps;
+        let a_bytes = shape.a_block() * if q4 { bps / 2 } else { bps };
         let b_bytes = shape.tokens * b_row_bytes;
-        let sa_bytes = shape.rows() * 4 * bps;
+        let sa_bytes = shape.rows() * if q4 { 16 } else { 4 * bps };
         let sa_off = a_bytes + b_bytes;
         let sb_off = sa_off + sa_bytes;
         let sx_off = sb_off + sa_bytes;
@@ -194,7 +206,7 @@ impl StageLayout {
             sa_off,
             sb_off,
             sx_off,
-            bytes: if affine {
+            bytes: if matches!(weights, Weights::Affine) {
                 sx_off + shape.tokens * bps * 4
             } else {
                 sb_off
@@ -366,7 +378,7 @@ pub fn f16_step_pairs_half_short_launch_config(k: u32, n: u32, m: u32) -> Option
 pub const STEP_WIDE_TOKENS: u32 = 128;
 /// The dynamic shared memory of [`q8_step_gemm_f16_wide`]: its two stages, past the 48 KB a static array may take.
 pub const STEP_WIDE_SHARED_BYTES: u32 =
-    Geometry::STEPS_WIDE.stages * StageLayout::of(false, Geometry::STEPS_WIDE).bytes;
+    Geometry::STEPS_WIDE.stages * StageLayout::of(Weights::Steps, Geometry::STEPS_WIDE).bytes;
 
 /// Builds `q8_step_gemm_f16_wide`: [`q8_step_gemm_f16`] on blocks of 128 weight rows by [`STEP_WIDE_TOKENS`] tokens with two
 /// blocks of 32 elements of `k` a stage (two stages, [`STEP_WIDE_SHARED_BYTES`] of dynamic shared memory; launch
@@ -382,6 +394,33 @@ pub fn q8_step_gemm_f16_wide(target: Target) -> Result<PtxKernel, EmitError> {
         target,
         Weights::Steps,
         Geometry::STEPS_WIDE,
+        StepEpilogue::Store,
+    )
+}
+
+/// Builds `q4k_step_gemm_f16` on step tile `tile`: the step product over a `Q4_K` plane in the resident interleaved layout (ADR-0016's
+/// code 7 at VoxCPM2's padding of 32 rows: rows in groups of 32, each row's 256-column steps ggml's 144-byte block as
+/// stored), against `f16` activations, the sums in `f32`. A weight of sub-block `j` is `d sc_j q - dmin m_j` with the code
+/// `q` in `0..=15`, so a block's term is `scale (sum q x) + bias (sum x)`: `scale = d sc_j` and `bias = -(dmin m_j)`, both
+/// exact in `f32` (an `f16` by a six-bit integer), decoded from the row's step header at their use (ggml's
+/// `get_scale_min_k4`). A copy unit of a stage is a 32-byte run of the step's codes, the low nibbles sub-block `2c` and the
+/// high ones `2c + 1`, so a lane's word gives four codes of each, at the places a Q8 word gives four: the activations,
+/// their staging and the token fragments are the Q8 step product's. A nibble is turned into an `f16` by the magic constant
+/// (`1024 + q`, or `1024 + 16 q` scaled by `1/16` and less 64), exact. The block's sum of activations is an `mma` of a
+/// fragment of ones against the block's token fragments, in the tile, so no launch computes it and every tile reads it in
+/// the same order: `out = sum over blocks, ascending, of fma(bias, sum, fma(dot, scale, running))`. Every step tile of the
+/// Q8 step product ([`StepTile`]) has its `Q4_K` form (named the tile's Q8 kernel with `q4k` for `q8`), the same bits
+/// at any row count; no fused epilogue reads a `Q4_K` plane yet. Parameters as [`q8_step_gemm_f16`]'s; `K` a multiple of
+/// 256, `N` of 16. Launch [`StepTile::q4k_launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+pub(crate) fn q4k_step_gemm_f16(target: Target, tile: StepTile) -> Result<PtxKernel, EmitError> {
+    build(
+        target,
+        Weights::Q4kSteps,
+        tile.geometry(),
         StepEpilogue::Store,
     )
 }
@@ -495,13 +534,89 @@ pub fn block_sums_launch_config(total: u32) -> Option<LaunchConfig> {
     })
 }
 
-/// **The weights a product reads**: `Q8_0` codes tile-major and `f32` scales, MLX affine codes with scales and biases, or
-/// a drafter image's 256-column steps ([`q8_step_gemm_f16`]).
+/// **The weights a product reads**: `Q8_0` codes tile-major and `f32` scales, MLX affine codes with scales and biases, a
+/// drafter image's 256-column steps ([`q8_step_gemm_f16`]), or `Q4_K` steps ([`q4k_step_gemm_f16`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Weights {
     TileMajor,
     Affine,
     Steps,
+    Q4kSteps,
+}
+
+impl Weights {
+    /// Bytes of one row's 256-column step: a Q8 step's eight `f16` scales and 256 biased codes, or ggml's `Q4_K` block.
+    const fn step_bytes(self) -> u32 {
+        if matches!(self, Self::Q4kSteps) {
+            Q4K_STEP_BYTES
+        } else {
+            STEP_BYTES
+        }
+    }
+
+    /// The 32-byte runs of codes a row's step holds, each a copy unit of a stage: eight blocks of 32 codes, or four
+    /// pairs of `Q4_K` sub-blocks (the low nibbles of a run sub-block `2c`, the high ones `2c + 1`).
+    const fn runs_a_step(self) -> u32 {
+        if matches!(self, Self::Q4kSteps) { 4 } else { 8 }
+    }
+}
+
+/// **A `Q4_K` product's registers**: the block's place in its step (`place`, `0..8`), its field's bit offset in a
+/// header word (`shift`) and whether it is past the fourth (`high`); a row's header, its fields and halves and floats;
+/// two token tiles' block sums in flight, and the pairs tiles' block sums of every token tile.
+struct Q4Regs {
+    place: Reg,
+    shift: Reg,
+    high: Reg,
+    header: [Reg; 4],
+    fields: [Reg; 5],
+    halves: [Reg; 2],
+    floats: [Reg; 4],
+    sums: [[Reg; 4]; 2],
+    tile_sums: Vec<[Reg; 2]>,
+}
+
+impl Q4Regs {
+    /// **The scale and bias of the block at `place`** of the row whose step header lies at `[at + offset]`: ggml's
+    /// `get_scale_min_k4` (sub-block `j < 4`: the scale `q[j] & 63`, the minimum `q[j + 4] & 63`; else the scale
+    /// `(q[j + 4] & 15) | (q[j - 4] >> 6) << 4`, the minimum `(q[j + 4] >> 4) | (q[j] >> 6) << 4`), then
+    /// `scale = d sc` and `bias = -(dmin m)`, each exact in `f32`.
+    fn scale_and_bias(&self, k: &mut KernelBuilder, at: Reg, offset: u32, scale: Reg, bias: Reg) {
+        let [h0, h1, h2, h3] = self.header;
+        let [a, b, c, sc, mn] = self.fields;
+        let [d_half, dmin_half] = self.halves;
+        let [d, dmin, sc_f, mn_f] = self.floats;
+        let (shift, high) = (self.shift, self.high);
+        k.line(format!(
+            "ld.shared.v4.b32 {{{h0},{h1},{h2},{h3}}}, [{at}+{offset}];"
+        ));
+        // bytes `j % 4` of the scale words 0, 1, 2 (`q[j % 4]`, `q[4 + j % 4]`, `q[8 + j % 4]`)
+        k.line(format!("bfe.u32 {a}, {h1}, {shift}, 8;"));
+        k.line(format!("bfe.u32 {b}, {h2}, {shift}, 8;"));
+        k.line(format!("bfe.u32 {c}, {h3}, {shift}, 8;"));
+        // the high sub-blocks' fields: four bits of `c`, two of `a` (`b`) above them
+        k.line(format!("shr.b32 {sc}, {a}, 6;"));
+        k.line(format!("shl.b32 {sc}, {sc}, 4;"));
+        k.line(format!("and.b32 {mn}, {c}, 15;"));
+        k.line(format!("or.b32 {sc}, {sc}, {mn};"));
+        k.line(format!("shr.b32 {mn}, {b}, 6;"));
+        k.line(format!("shl.b32 {mn}, {mn}, 4;"));
+        k.line(format!("shr.b32 {c}, {c}, 4;"));
+        k.line(format!("or.b32 {mn}, {mn}, {c};"));
+        // the low sub-blocks' six bits
+        k.line(format!("and.b32 {a}, {a}, 63;"));
+        k.line(format!("and.b32 {b}, {b}, 63;"));
+        k.line(format!("selp.b32 {sc}, {sc}, {a}, {high};"));
+        k.line(format!("selp.b32 {mn}, {mn}, {b}, {high};"));
+        k.line(format!("mov.b32 {{{d_half}, {dmin_half}}}, {h0};"));
+        k.line(format!("cvt.f32.f16 {d}, {d_half};"));
+        k.line(format!("cvt.f32.f16 {dmin}, {dmin_half};"));
+        k.line(format!("cvt.rn.f32.u32 {sc_f}, {sc};"));
+        k.line(format!("cvt.rn.f32.u32 {mn_f}, {mn};"));
+        k.line(format!("mul.rn.f32 {scale}, {d}, {sc_f};"));
+        k.line(format!("mul.rn.f32 {bias}, {dmin}, {mn_f};"));
+        k.line(format!("neg.f32 {bias}, {bias};"));
+    }
 }
 
 /// **What a step product does with its sums.** The fused epilogues run, on the sums in registers, the instructions of the
@@ -582,6 +697,16 @@ impl StepTile {
             Self::Wide => f16_step_wide_launch_config(k, n, m),
             Self::Narrow => f16_launch_config(k, n, m),
             tile => launch_config(tile.geometry(), k, n, m),
+        }
+    }
+
+    /// The `Q4_K` form's launch ([`q4k_step_gemm_f16`]): the Q8 form's, but the wide tile's two stages of one run are a
+    /// static array (48 KB), so it names no dynamic shared memory.
+    #[must_use]
+    pub(crate) fn q4k_launch_config(self, k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+        match self {
+            Self::Wide => launch_config(Geometry::STEPS_WIDE, k, n, m),
+            tile => tile.launch_config(k, n, m),
         }
     }
 }
@@ -825,6 +950,9 @@ fn emit_plane_row(k: &mut KernelBuilder, epilogue: StepEpilogue, row: Reg, half_
 /// Bytes of one 256-column step of a drafter image row (`tenta_execution_artifact::DFLASH_Q8_STEP_BYTES`): eight `f16`
 /// scales, then the codes.
 const STEP_BYTES: u32 = 272;
+/// Bytes of one `Q4_K` step (ggml's block of 256 values): `d` and `dmin` (`f16`), twelve bytes of six-bit scales and
+/// minima, then 128 bytes of codes. Its codes start 16 bytes in, as a Q8 step's do.
+const Q4K_STEP_BYTES: u32 = 144;
 /// Rows of one interleaved group of a drafter image (`tenta_execution_artifact::INTERLEAVE_ROWS`).
 const STEP_GROUP_ROWS: u32 = 32;
 
@@ -836,10 +964,12 @@ fn build(
     epilogue: StepEpilogue,
 ) -> Result<PtxKernel, EmitError> {
     let affine = weights == Weights::Affine;
-    let steps_layout = weights == Weights::Steps;
+    let q4 = weights == Weights::Q4kSteps;
+    let steps_layout = matches!(weights, Weights::Steps | Weights::Q4kSteps);
+    let shape = if q4 { shape.for_q4() } else { shape };
     let fused = epilogue != StepEpilogue::Store;
-    // a fused epilogue reads a step plane ([`q8_step_gemm_f16_fused`])
-    debug_assert!(!fused || steps_layout);
+    // a fused epilogue reads a Q8 step plane ([`q8_step_gemm_f16_fused`])
+    debug_assert!(!fused || (steps_layout && !q4));
     let StageLayout {
         bps,
         b_row_bytes,
@@ -848,28 +978,46 @@ fn build(
         sb_off,
         sx_off,
         bytes: stage_bytes,
-    } = StageLayout::of(affine, shape);
+    } = StageLayout::of(weights, shape);
     let (threads, tile_rows, tile_tokens, a_block) =
         (shape.threads(), shape.rows(), shape.tokens, shape.a_block());
     let (small, stages) = (shape.small, shape.stages);
-    let name = match (weights, small) {
-        (Weights::Affine, false) => "affine_gemm_f16_tiled",
-        (Weights::TileMajor, false) => "q8_gemm_f16_tiled",
-        (Weights::Affine, true) => "affine_gemm_f16_small",
-        (Weights::TileMajor, true) => "q8_gemm_f16_small",
-        (Weights::Steps, _)
+    let (step_bytes, runs_a_step) = (weights.step_bytes(), weights.runs_a_step());
+    // the copy units of a stage's weights: its blocks, or its runs of two `Q4_K` sub-blocks
+    let units = if q4 { bps / 2 } else { bps };
+    let step_name = |tile: &str| -> String {
+        let family = if q4 {
+            "q4k_step_gemm_f16"
+        } else {
+            "q8_step_gemm_f16"
+        };
+        if tile.is_empty() {
+            family.to_owned()
+        } else {
+            format!("{family}_{tile}")
+        }
+    };
+    let name: String = match (weights, small) {
+        (Weights::Affine, false) => "affine_gemm_f16_tiled".to_owned(),
+        (Weights::TileMajor, false) => "q8_gemm_f16_tiled".to_owned(),
+        (Weights::Affine, true) => "affine_gemm_f16_small".to_owned(),
+        (Weights::TileMajor, true) => "q8_gemm_f16_small".to_owned(),
+        (Weights::Steps | Weights::Q4kSteps, _)
             if shape.frags == 2 && shape.warps == 2 && shape.tokens == STEP_PAIRS_SHORT_TOKENS =>
         {
-            "q8_step_gemm_f16_pairs_half_short"
+            step_name("pairs_half_short")
         }
-        (Weights::Steps, _) if shape.frags == 2 && shape.warps == 2 => {
-            "q8_step_gemm_f16_pairs_half"
+        (Weights::Steps | Weights::Q4kSteps, _) if shape.frags == 2 && shape.warps == 2 => {
+            step_name("pairs_half")
         }
-        (Weights::Steps, _) if shape.frags == 2 => "q8_step_gemm_f16_pairs",
-        (Weights::Steps, _) if shape.tokens == STEP_WIDE_TOKENS => "q8_step_gemm_f16_wide",
-        (Weights::Steps, _) if shape.warps == 1 => "q8_step_gemm_f16_tiny",
-        (Weights::Steps, _) => "q8_step_gemm_f16",
+        (Weights::Steps | Weights::Q4kSteps, _) if shape.frags == 2 => step_name("pairs"),
+        (Weights::Steps | Weights::Q4kSteps, _) if shape.tokens == STEP_WIDE_TOKENS => {
+            step_name("wide")
+        }
+        (Weights::Steps | Weights::Q4kSteps, _) if shape.warps == 1 => step_name("tiny"),
+        (Weights::Steps | Weights::Q4kSteps, _) => step_name(""),
     };
+    let name = name.as_str();
     let frags = shape.frags as usize;
     let name = format!("{name}{}", epilogue.suffix());
     let mut k = KernelBuilder::new(target, &name)?;
@@ -882,7 +1030,7 @@ fn build(
     let pointers: &[&str] = match weights {
         Weights::Affine => &["w_codes", "w_scale", "w_bias", "x", "x_sum", "out"],
         Weights::TileMajor => &["w_codes", "w_scale", "x", "out"],
-        Weights::Steps => &["w_codes", "x", "out"],
+        Weights::Steps | Weights::Q4kSteps => &["w_codes", "x", "out"],
     };
     let rope_pointers: &[&str] = if epilogue == StepEpilogue::RopeStore {
         &["rope", "positions", "places", "keys", "values"]
@@ -1008,7 +1156,7 @@ fn build(
         k.line(format!("shr.u32 {step_stride}, {kk}, 8;"));
         k.line(format!(
             "mul.lo.u32 {step_stride}, {step_stride}, {};",
-            STEP_GROUP_ROWS * STEP_BYTES
+            STEP_GROUP_ROWS * step_bytes
         ));
         if fused {
             // a lane's second row of a fused plane: the up row `n / 2` rows on, or the pair's `i + 64` two groups on
@@ -1052,7 +1200,7 @@ fn build(
                 k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
                 k.line(format!("add.u64 {ga}, {w_codes}, {wide};"));
                 k.line(format!("and.b32 {tmp}, {row}, {};", STEP_GROUP_ROWS - 1));
-                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {STEP_BYTES};"));
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {step_bytes};"));
                 k.line(format!("and.b32 {lane_p}, {lane_p}, 1;"));
                 k.line(format!("mad.lo.u32 {tmp}, {lane_p}, 16, {tmp};"));
                 k.line(format!("add.u32 {tmp}, {tmp}, 16;"));
@@ -1073,7 +1221,7 @@ fn build(
             k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
             k.line(format!("add.u64 {ga}, {w_codes}, {wide};"));
             k.line(format!("and.b32 {tmp}, {row}, {};", STEP_GROUP_ROWS - 1));
-            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {STEP_BYTES};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {step_bytes};"));
             k.line(format!("and.b32 {lane_p}, {lane_p}, 3;"));
             k.line(format!("mad.lo.u32 {tmp}, {lane_p}, 4, {tmp};"));
             k.line(format!("add.u32 {tmp}, {tmp}, 16;"));
@@ -1136,12 +1284,19 @@ fn build(
             k.line(format!("add.u64 {gb}, {gb}, {wide};"));
             k.line(format!("mad.lo.u32 {db}, {token}, {b_row_bytes}, {b_off};"));
             if shape.paired {
-                // piece `q` of one block (bps 1): half `q / 4`, lane `q % 4`, laid at `16 (q % 4) + 8 (q / 4)`
+                // piece `q` of block `q / 8`: half `(q / 4) % 2`, lane `q % 4`, laid at `64 (q / 8) + 16 (q % 4) + 8 ((q / 4) % 2)`
                 let lane_q = r(&mut k);
                 k.line(format!("and.b32 {lane_q}, {part}, 3;"));
                 k.line(format!("mad.lo.u32 {db}, {lane_q}, 16, {db};"));
                 k.line(format!("shr.u32 {lane_q}, {part}, 2;"));
+                if bps > 1 {
+                    k.line(format!("and.b32 {lane_q}, {lane_q}, 1;"));
+                }
                 k.line(format!("mad.lo.u32 {db}, {lane_q}, 8, {db};"));
+                if bps > 1 {
+                    k.line(format!("shr.u32 {lane_q}, {part}, 3;"));
+                    k.line(format!("mad.lo.u32 {db}, {lane_q}, 64, {db};"));
+                }
             } else {
                 k.line(format!("mad.lo.u32 {db}, {part}, 16, {db};"));
             }
@@ -1165,10 +1320,14 @@ fn build(
             k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
             k.line(format!("add.u64 {gs}, {w_codes}, {wide};"));
             k.line(format!("and.b32 {tmp}, {row}, {};", STEP_GROUP_ROWS - 1));
-            k.line(format!("mul.wide.u32 {wide}, {tmp}, {STEP_BYTES};"));
+            k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_bytes};"));
             k.line(format!("add.u64 {gs}, {gs}, {wide};"));
         }
-        k.line(format!("mul.lo.u32 {ds}, {tid}, {};", 4 * bps));
+        // a Q8 row's `bps` scale words, or a `Q4_K` row's 16-byte step header
+        k.line(format!(
+            "mul.lo.u32 {ds}, {tid}, {};",
+            if q4 { 16 } else { 4 * bps }
+        ));
         k.line(format!("add.u32 {ds}, {ds}, {sa_off};"));
     }
     // affine: the rows' block biases the same way, and the tokens' block sums (one thread a token, bps words each)
@@ -1193,19 +1352,31 @@ fn build(
     let pair_at = rd(&mut k);
     let issue = |k: &mut KernelBuilder, stage: Reg, dst: Reg| {
         for (&ga, &da) in gas.iter().zip(&das) {
-            for block in 0..bps {
+            for block in 0..units {
                 k.line(format!("add.u32 {dst}, {da}, {stage};"));
                 k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
                 k.line(format!("add.u32 {dst}, {dst}, {};", a_block * block));
                 if steps_layout {
-                    // the block's step and its place in it: the lane's words of rows g and g + 8 at columns 4t and 16 + 4t
-                    k.line(format!("add.u32 {step_tmp}, {next_block}, {block};"));
-                    k.line(format!("shr.u32 {step_off}, {step_tmp}, 3;"));
+                    // the unit's step and its place in it: the lane's words of rows g and g + 8 at columns 4t and 16 + 4t
+                    // (a `Q4_K` run is the stage's first block over two, plus `block`)
+                    if q4 {
+                        k.line(format!("shr.u32 {step_tmp}, {next_block}, 1;"));
+                        k.line(format!("add.u32 {step_tmp}, {step_tmp}, {block};"));
+                    } else {
+                        k.line(format!("add.u32 {step_tmp}, {next_block}, {block};"));
+                    }
+                    k.line(format!(
+                        "shr.u32 {step_off}, {step_tmp}, {};",
+                        runs_a_step.trailing_zeros()
+                    ));
                     k.line(format!(
                         "mul.lo.u32 {step_off}, {step_off}, {};",
-                        STEP_GROUP_ROWS * STEP_BYTES
+                        STEP_GROUP_ROWS * step_bytes
                     ));
-                    k.line(format!("and.b32 {step_tmp}, {step_tmp}, 7;"));
+                    k.line(format!(
+                        "and.b32 {step_tmp}, {step_tmp}, {};",
+                        runs_a_step - 1
+                    ));
                     k.line(format!(
                         "mad.lo.u32 {step_off}, {step_tmp}, 32, {step_off};"
                     ));
@@ -1232,7 +1403,7 @@ fn build(
                         }
                         continue;
                     }
-                    for (word, at) in [0, 8 * STEP_BYTES, 16, 8 * STEP_BYTES + 16]
+                    for (word, at) in [0, 8 * step_bytes, 16, 8 * step_bytes + 16]
                         .into_iter()
                         .enumerate()
                     {
@@ -1275,7 +1446,22 @@ fn build(
         for gb in &gbs {
             k.line(format!("add.u64 {gb}, {gb}, {};", 64 * bps));
         }
-        for block in 0..bps {
+        if q4 {
+            // the rows' step header (`d`, `dmin`, the packed scales and minima) of the step the stage's blocks lie in
+            k.line(format!("add.u32 {dst}, {ds}, {stage};"));
+            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+            k.line(format!("shr.u32 {step_off}, {next_block}, 3;"));
+            k.line(format!(
+                "mul.lo.u32 {step_off}, {step_off}, {};",
+                STEP_GROUP_ROWS * step_bytes
+            ));
+            k.line(format!("cvt.u64.u32 {step_at}, {step_off};"));
+            k.line(format!("add.u64 {step_at}, {step_at}, {gs};"));
+            k.line(format!(
+                "@{scale_duty} cp.async.cg.shared.global [{dst}], [{step_at}], 16;"
+            ));
+        }
+        for block in 0..if q4 { 0 } else { bps } {
             k.line(format!("add.u32 {dst}, {ds}, {stage};"));
             k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
             if steps_layout {
@@ -1284,7 +1470,7 @@ fn build(
                 k.line(format!("shr.u32 {step_off}, {step_tmp}, 3;"));
                 k.line(format!(
                     "mul.lo.u32 {step_off}, {step_off}, {};",
-                    STEP_GROUP_ROWS * STEP_BYTES
+                    STEP_GROUP_ROWS * step_bytes
                 ));
                 k.line(format!("and.b32 {step_tmp}, {step_tmp}, 6;"));
                 k.line(format!("mad.lo.u32 {step_off}, {step_tmp}, 2, {step_off};"));
@@ -1361,8 +1547,23 @@ fn build(
     // signed codes are biased by 128 (xor 0x80) and read as 1024 + (code + 128); unsigned ones as 1024 + q
     k.line(format!(
         "mov.b32 {c1152}, {};",
-        if affine { "0x64006400" } else { "0x64806480" }
+        if affine || q4 {
+            "0x64006400"
+        } else {
+            "0x64806480"
+        }
     ));
+    // `Q4_K`: a high nibble read as 1024 + 16 q is scaled by 1/16 and less 64; a fragment of ones sums a block's
+    // activations on the matrix unit
+    let (sixteenth, less64) = (r(&mut k), r(&mut k));
+    let ones = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+    if q4 {
+        k.line(format!("mov.b32 {sixteenth}, 0x2C002C00;"));
+        k.line(format!("mov.b32 {less64}, 0xD400D400;"));
+        for reg in ones {
+            k.line(format!("mov.b32 {reg}, 0x3C003C00;"));
+        }
+    }
     // this thread's addresses inside a stage
     let (fa, fsa, fb) = (r(&mut k), r(&mut k), r(&mut k));
     if shape.paired {
@@ -1390,11 +1591,13 @@ fn build(
         k.line(format!("mad.lo.u32 {tmp}, {lane}, 16, 0;"));
         k.line(format!("add.u32 {fa}, {fa}, {tmp};"));
     }
+    // a row's scale words in a stage: `bps` words, or a `Q4_K` row's 16-byte header
+    let row_scale_bytes = if q4 { 16 } else { 4 * bps };
     k.line(format!(
         "mad.lo.u32 {fsa}, {wid}, {}, {sbase};",
-        16 * 4 * bps * shape.frags
+        16 * row_scale_bytes * shape.frags
     ));
-    k.line(format!("mad.lo.u32 {fsa}, {g}, {}, {fsa};", 4 * bps));
+    k.line(format!("mad.lo.u32 {fsa}, {g}, {row_scale_bytes}, {fsa};"));
     k.line(format!("add.u32 {fsa}, {fsa}, {sa_off};"));
     k.line(format!("mad.lo.u32 {fb}, {g}, {b_row_bytes}, {sbase};"));
     k.line(format!(
@@ -1442,6 +1645,26 @@ fn build(
     } else {
         Vec::new()
     };
+    // `Q4_K`: the block's place in its step, the header's words and their fields, the block sums of two token tiles
+    // in flight (one-fragment tiles) or of every token tile's two tokens (the pairs tiles)
+    let q4_regs = q4.then(|| Q4Regs {
+        place: r(&mut k),
+        shift: r(&mut k),
+        high: pr(&mut k),
+        header: [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
+        fields: [r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
+        halves: [k.reg(RegClass::B16), k.reg(RegClass::B16)],
+        floats: [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)],
+        sums: [
+            [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)],
+            [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)],
+        ],
+        tile_sums: if shape.paired {
+            (0..tiles).map(|_| [fr(&mut k), fr(&mut k)]).collect()
+        } else {
+            Vec::new()
+        },
+    });
 
     k.label("LOOP")?;
     k.line(format!("cp.async.wait_group {};", stages - 2));
@@ -1455,6 +1678,156 @@ fn build(
     k.label("DONEL")?;
     k.line(format!("add.u32 {issued}, {issued}, 1;"));
     for block in 0..bps {
+        if let Some(q) = &q4_regs {
+            // `Q4_K`: the block is nibble `block % 2` of run `block / 2`; its place in the step picks its scale and minimum
+            let (run, nibble) = (block / 2, block % 2);
+            k.line(format!("mad.lo.u32 {}, {cnt}, {bps}, {block};", q.place));
+            k.line(format!("and.b32 {}, {}, 7;", q.place, q.place));
+            k.line(format!("setp.ge.u32 {}, {}, 4;", q.high, q.place));
+            k.line(format!("and.b32 {}, {}, 3;", q.shift, q.place));
+            k.line(format!("shl.b32 {}, {}, 3;", q.shift, q.shift));
+            let convert = |k: &mut KernelBuilder, words: &[Reg; 4]| {
+                for half in 0..2usize {
+                    let (w_row_g, w_row_g8) = (words[2 * half], words[2 * half + 1]);
+                    for (slot, (word, selector)) in [
+                        (w_row_g, 0x5140u32),
+                        (w_row_g8, 0x5140),
+                        (w_row_g, 0x5342),
+                        (w_row_g8, 0x5342),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let a = afr[half][slot];
+                        k.line(format!("prmt.b32 {pair}, {word}, {magic}, 0x{selector:x};"));
+                        if nibble == 0 {
+                            k.line(format!("and.b32 {pair}, {pair}, 0xFF0FFF0F;"));
+                            k.line(format!("sub.rn.f16x2 {a}, {pair}, {c1152};"));
+                        } else {
+                            k.line(format!("and.b32 {pair}, {pair}, 0xFFF0FFF0;"));
+                            k.line(format!("fma.rn.f16x2 {a}, {pair}, {sixteenth}, {less64};"));
+                        }
+                    }
+                }
+            };
+            if shape.paired {
+                // the block's token fragments and their sums once, then each of the warp's fragments
+                k.line(format!("add.u32 {tmp}, {fb}, {read_off};"));
+                for (j, b) in bq.iter().enumerate() {
+                    k.line(format!(
+                        "ld.shared.v4.b32 {{{},{},{},{}}}, [{tmp}+{}];",
+                        b[0],
+                        b[1],
+                        b[2],
+                        b[3],
+                        j as u32 * 8 * b_row_bytes + 64 * block
+                    ));
+                    let s = q.sums[j % 2];
+                    k.mma_f16_m16n8k16_to(s, ones, [b[0], b[1]], zero)?;
+                    k.mma_f16_m16n8k16_to(s, ones, [b[2], b[3]], s)?;
+                    k.line(format!("mov.b32 {}, {};", q.tile_sums[j][0], s[0]));
+                    k.line(format!("mov.b32 {}, {};", q.tile_sums[j][1], s[1]));
+                }
+                for f in 0..frags {
+                    k.line(format!("add.u32 {tmp}, {fa}, {read_off};"));
+                    k.line(format!(
+                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{tmp}+{}];",
+                        words[0],
+                        words[1],
+                        words[2],
+                        words[3],
+                        a_block * run + 16 * PAIRED_ROW_BYTES * f as u32
+                    ));
+                    convert(&mut k, &words);
+                    k.line(format!("add.u32 {tmp}, {fsa}, {read_off};"));
+                    let rows_at = 16 * 16 * f as u32;
+                    q.scale_and_bias(&mut k, tmp, rows_at, s_lo, b_lo);
+                    q.scale_and_bias(&mut k, tmp, rows_at + 8 * 16, s_hi, b_hi);
+                    for half in 0..2usize {
+                        for (j, b) in bq.iter().enumerate() {
+                            let operand = [b[2 * half], b[2 * half + 1]];
+                            if half == 0 {
+                                k.mma_f16_m16n8k16_to(dd[j], afr[0], operand, zero)?;
+                            } else {
+                                k.mma_f16_m16n8k16_to(dd[j], afr[1], operand, dd[j])?;
+                            }
+                        }
+                    }
+                    for j in 0..tiles {
+                        let c = acc[f * tiles + j];
+                        let sums = q.tile_sums[j];
+                        for (i, (scale, bias, sum)) in [
+                            (s_lo, b_lo, sums[0]),
+                            (s_lo, b_lo, sums[1]),
+                            (s_hi, b_hi, sums[0]),
+                            (s_hi, b_hi, sums[1]),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            k.line(format!(
+                                "fma.rn.f32 {}, {}, {scale}, {};",
+                                c[i], dd[j][i], c[i]
+                            ));
+                            k.line(format!("fma.rn.f32 {}, {bias}, {sum}, {};", c[i], c[i]));
+                        }
+                    }
+                }
+                continue;
+            }
+            // one fragment a warp: the run's words once (the low nibbles' block reads them, the high one keeps them)
+            if nibble == 0 {
+                k.line(format!("add.u32 {tmp}, {fa}, {read_off};"));
+                k.line(format!(
+                    "ld.shared.v4.u32 {{{},{},{},{}}}, [{tmp}+{}];",
+                    words[0],
+                    words[1],
+                    words[2],
+                    words[3],
+                    a_block * run
+                ));
+            }
+            convert(&mut k, &words);
+            k.line(format!("add.u32 {tmp}, {fsa}, {read_off};"));
+            q.scale_and_bias(&mut k, tmp, 0, s_lo, b_lo);
+            q.scale_and_bias(&mut k, tmp, 8 * 16, s_hi, b_hi);
+            k.line(format!("add.u32 {tmp}, {fb}, {read_off};"));
+            // each token tile's two `mma` of codes and two of ones, then its scaled sums, the sums alternating
+            for (j, c) in acc.iter().enumerate() {
+                let s = q.sums[j % 2];
+                for half in 0..2usize {
+                    k.line(format!(
+                        "ld.shared.v2.b32 {{{},{}}}, [{tmp}+{}];",
+                        bf[j % 2][0],
+                        bf[j % 2][1],
+                        j as u32 * 8 * b_row_bytes + 64 * block + 32 * half as u32
+                    ));
+                    if half == 0 {
+                        k.mma_f16_m16n8k16_to(dd[j], afr[0], bf[j % 2], zero)?;
+                        k.mma_f16_m16n8k16_to(s, ones, bf[j % 2], zero)?;
+                    } else {
+                        k.mma_f16_m16n8k16_to(dd[j], afr[1], bf[j % 2], dd[j])?;
+                        k.mma_f16_m16n8k16_to(s, ones, bf[j % 2], s)?;
+                    }
+                }
+                for (i, (scale, bias, sum)) in [
+                    (s_lo, b_lo, s[0]),
+                    (s_lo, b_lo, s[1]),
+                    (s_hi, b_hi, s[0]),
+                    (s_hi, b_hi, s[1]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    k.line(format!(
+                        "fma.rn.f32 {}, {}, {scale}, {};",
+                        c[i], dd[j][i], c[i]
+                    ));
+                    k.line(format!("fma.rn.f32 {}, {bias}, {sum}, {};", c[i], c[i]));
+                }
+            }
+            continue;
+        }
         if shape.paired {
             // the block's token fragments once, then each of the warp's fragments: the same `mma` and `fma` as the
             // one-fragment tiles, each output's blocks in the same order

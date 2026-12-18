@@ -161,11 +161,11 @@ impl VoxPrice {
     }
 }
 
-/// **The card buffers a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0` or
-/// `Q4_0` plane (a 64-wide in-projection) as the `f32` rows the shared load dequantises it to, an `f32` plane once more (its
-/// weight-norm gain folded away, a sample-rate condition's table cut to its bucket, the class row as it is); a Q8 step
-/// plane, read in the card's span, and the planes the host alone reads (a weight norm's gains, the rotation's factors)
-/// none.
+/// **The card buffers a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0`
+/// or `Q4_0` plane (a 64-wide in-projection) as the `f32` rows the shared load dequantises it to, an `f32` plane once
+/// more (its weight-norm gain folded away, a sample-rate condition's table cut to its bucket, the class row as it is); a
+/// Q8 or `Q4_K` step plane, read in the card's span, and the planes the host alone reads (a weight norm's gains, the
+/// rotation's factors) none.
 fn laid_again_buffers(
     name: &str,
     form: VoxPlaneForm,
