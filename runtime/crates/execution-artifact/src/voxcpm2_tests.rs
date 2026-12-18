@@ -118,8 +118,23 @@ fn sources(artifact: &ContentHash) -> (Vec<ResidentMetadataSource>, u64) {
         file += length;
         cursor = offset + placement.length;
     }
+    // placed in the file's order (the release's own case: `tslm` lies before `locdit`); the metadata lists them by name
     (out, file)
 }
+
+/// The index of the source named `name`.
+fn named(metadata: &ResidentMetadata, name: &str) -> usize {
+    metadata
+        .sources
+        .iter()
+        .position(|source| source.name == name)
+        .expect(name)
+}
+
+const STEP: &str = "tslm.blk.0.attn_q.weight";
+const NORM: &str = "tslm.blk.0.attn_norm.weight";
+const TIME: &str = "locdit.time_mlp.weight";
+const KEPT: &str = "vae.decoder.weight";
 
 struct Fixture {
     metadata: ResidentMetadata,
@@ -239,7 +254,7 @@ fn a_small_release_round_trips_through_the_codec_and_its_manifest() {
     let bytes = fixture.encode(&fixture.metadata).expect("bytes");
     assert_eq!(&bytes[..28], VOX_METADATA_DOMAIN);
     // the step matrix pads 40 rows to 64, one step each; the vector follows on the next boundary
-    let step = &decoded.sources[0];
+    let step = &decoded.sources[named(&decoded, STEP)];
     assert_eq!(
         (
             step.destination_encoding,
@@ -249,13 +264,16 @@ fn a_small_release_round_trips_through_the_codec_and_its_manifest() {
         (VOX_Q8_STEP, 64, 24)
     );
     assert_eq!(step.destination_length, 64 * 272);
-    assert_eq!(decoded.sources[1].destination_offset, 64 * 272);
     assert_eq!(
-        decoded.sources[2].destination_offset,
+        decoded.sources[named(&decoded, NORM)].destination_offset,
+        64 * 272
+    );
+    assert_eq!(
+        decoded.sources[named(&decoded, TIME)].destination_offset,
         (64 * 272 + 1024_u64).next_multiple_of(256)
     );
     // a `Q8_0` matrix of no whole step is kept as stored
-    let kept = &decoded.sources[3];
+    let kept = &decoded.sources[named(&decoded, KEPT)];
     assert_eq!(
         (kept.destination_encoding, kept.destination_length),
         (VOX_Q8_0, 3 * 2 * 34)
@@ -339,23 +357,28 @@ fn the_block_refuses_what_the_amendment_refuses() {
 #[test]
 fn the_structure_refuses_a_moved_plane_a_kept_step_and_a_constant() {
     let fixture = fixture();
+    let (step, norm, kept_at) = (
+        named(&fixture.metadata, STEP),
+        named(&fixture.metadata, NORM),
+        named(&fixture.metadata, KEPT),
+    );
     let mut moved = fixture.metadata.clone();
-    moved.sources[1].destination_offset += 256;
+    moved.sources[norm].destination_offset += 256;
     assert!(reason(fixture.encode(&moved)).contains("layout is invalid"));
     let mut kept = fixture.metadata.clone();
-    kept.sources[0].destination_encoding = VOX_Q8_0;
+    kept.sources[step].destination_encoding = VOX_Q8_0;
     assert!(reason(fixture.encode(&kept)).contains("layout is invalid"));
     let mut constant = fixture.metadata.clone();
-    constant.sources[1].destination_span = CONSTANTS_SPAN_KIND;
+    constant.sources[norm].destination_span = CONSTANTS_SPAN_KIND;
     assert!(reason(fixture.encode(&constant)).contains("layout is invalid"));
     let mut twice = fixture.metadata.clone();
     twice.sources[3].name = twice.sources[2].name.clone();
-    assert!(reason(fixture.encode(&twice)).contains("not unique"));
+    assert!(reason(fixture.encode(&twice)).contains("a name repeats"));
     let mut past = fixture.metadata.clone();
-    past.sources[3].source_byte_offset = fixture.admitted.length;
+    past.sources[kept_at].source_byte_offset = fixture.admitted.length;
     assert!(reason(fixture.encode(&past)).contains("bounds are invalid"));
     let mut overlapping = fixture.metadata.clone();
-    overlapping.sources[1].source_byte_offset = 0;
+    overlapping.sources[norm].source_byte_offset = 0;
     assert!(reason(fixture.encode(&overlapping)).contains("overlap"));
     let mut seated = fixture.metadata.clone();
     seated
@@ -371,6 +394,29 @@ fn the_structure_refuses_a_moved_plane_a_kept_step_and_a_constant() {
     let mut reshaped = fixture.metadata.clone();
     reshaped.shape.layers = 28;
     assert!(reason(fixture.encode(&reshaped)).contains("header is not canonical"));
+}
+
+/// **The sources are listed by name and checked in placement order**: the fixture's list is by name while its planes
+/// lie in the file's order, and the same sources in the file's order are refused.
+///
+/// **Mutation caught.** The layout walked in list order (the fixture is refused), or the name order not held (the
+/// file's order admitted).
+#[test]
+fn the_sources_are_listed_by_name_and_placed_in_file_order() {
+    let fixture = fixture();
+    let names: Vec<&str> = fixture
+        .metadata
+        .sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
+    assert_eq!(names, [TIME, NORM, STEP, KEPT]);
+    assert!(fixture.encode(&fixture.metadata).is_ok());
+    let mut in_file_order = fixture.metadata.clone();
+    in_file_order
+        .sources
+        .sort_by_key(|source| source.destination_offset);
+    assert!(reason(fixture.encode(&in_file_order)).contains("not listed by name"));
 }
 
 /// **The block and version 11 are VoxCPM2's alone**, and VoxCPM2's profile takes no other block.

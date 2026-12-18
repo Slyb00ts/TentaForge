@@ -561,21 +561,21 @@ pub(super) fn validate_structure(
     if metadata.sources.is_empty() || metadata.sources.len() > MAX_SOURCES {
         return Err(refusal("the VoxCPM2 source count is invalid"));
     }
-    let mut names: Vec<&str> = metadata
+    if metadata
         .sources
-        .iter()
-        .map(|source| source.name.as_str())
-        .collect();
-    names.sort_unstable();
-    if names
         .windows(2)
-        .any(|pair| matches!(pair, [left, right] if left == right))
+        .any(|pair| matches!(pair, [left, right] if left.name >= right.name))
     {
-        return Err(refusal("the VoxCPM2 source names are not unique"));
+        return Err(refusal(
+            "the VoxCPM2 sources are not listed by name, or a name repeats",
+        ));
     }
+    // the sources are listed by name and placed in the file's order: the layout is checked in placement order
+    let mut placed: Vec<&ResidentMetadataSource> = metadata.sources.iter().collect();
+    placed.sort_by_key(|source| source.destination_offset);
     let mut cursor = 0_u64;
     let mut ranges = Vec::with_capacity(metadata.sources.len());
-    for source in &metadata.sources {
+    for source in placed {
         let end = source
             .source_byte_offset
             .checked_add(source.source_byte_length)
@@ -628,8 +628,9 @@ pub(super) fn validate_structure(
     })
 }
 
-/// **The resident metadata of a VoxCPM2 file**: `block`, and `sources` exactly as the arena's builder laid them (every
-/// one in the weights span). The result still passes through [`ResidentMetadata::encode`], which checks every rule again.
+/// **The resident metadata of a VoxCPM2 file**: `block`, and `sources` as the arena's builder laid them (every one in
+/// the weights span, placed in the file's order), listed by name as every profile lists them. The result still passes
+/// through [`ResidentMetadata::encode`], which checks every rule again.
 ///
 /// # Errors
 ///
@@ -637,8 +638,9 @@ pub(super) fn validate_structure(
 pub fn vox_resident_metadata(
     block: VoxMetadata,
     model_snapshot_hash: ContentHash,
-    sources: Vec<ResidentMetadataSource>,
+    mut sources: Vec<ResidentMetadataSource>,
 ) -> ExecutionArtifactResult<ResidentMetadata> {
+    sources.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(ResidentMetadata {
         metadata_version: 11,
         model_snapshot_hash,
