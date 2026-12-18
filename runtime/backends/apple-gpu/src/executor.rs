@@ -1222,6 +1222,34 @@ impl AppleBackend {
                 .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
             working = placement::post_norm_working_set(shape, seats, positions, page)?;
         }
+        // **VoxCPM2's working set is its engine's own** (schedule class 6, `crate::voxcpm2_price`): the set's step buffers,
+        // the reference encoder's one window and the derived values its load lays out beside the arena, the list its load
+        // allocates; the generic engine's estimate of its base LM's shape is not what it holds. Read off the manifest's
+        // profile the word is asked beside.
+        if let Some((manifest, metadata)) = model
+            && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
+            && manifest.profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
+        {
+            let page = self
+                .figures(self.record(device)?)
+                .page
+                .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
+            let arena = manifest
+                .spans
+                .iter()
+                .try_fold(0_u64, |sum, span| sum.checked_add(span.length))
+                .ok_or(AppleRefusal::OutOfRange)?;
+            let priced =
+                tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
+                    .and_then(|metadata| {
+                        crate::voxcpm2_price::voxcpm2_working_set(&metadata, arena, seats, page)
+                    });
+            match priced {
+                Ok(priced) => working = priced,
+                Err(refusal) => return Ok(Err(refusal.to_string())),
+            }
+        }
         // **The key/value disk tier's stream window and its own seals** (`kv-disk-store`, ADR-0050 amendment of
         // 2026-11-22): priced where the plan names the tier, in the one memory beside the pass scratch; the seals and the
         // copy thread's scratch are the crate's figure (`KvDiskGeometry::resident_bytes`).

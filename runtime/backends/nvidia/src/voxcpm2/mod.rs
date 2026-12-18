@@ -50,6 +50,7 @@ mod step;
 use engine::VoxPatch;
 pub(crate) use engine::{VoxEngine, VoxPrompt, VoxRow};
 pub(crate) use price::{GRAPH_NODES, PROMPT_CHUNK, VoxPrice, graph_budget_bytes};
+pub(crate) use tenta_voxcpm2::served::REFERENCE_WINDOW_PATCHES;
 
 #[cfg(test)]
 mod tests;
@@ -365,10 +366,6 @@ impl VoxSizes for VoxShape {
         }
     }
 }
-
-/// The patches of a reference the encoder runs at once: a longer reference runs in windows of these, each convolution's
-/// left context carried from the window before, so its buffers are the load's whatever its length.
-pub(crate) const REFERENCE_WINDOW_PATCHES: usize = 16;
 
 /// **Where a reference window runs** ([`VoxSizes::reference_layout`]), in floats.
 pub(crate) struct ReferenceLayout {

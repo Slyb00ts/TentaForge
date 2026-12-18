@@ -210,6 +210,13 @@ pub(crate) fn execute_voxcpm2(
         }
         let pool = pool_under_the_ceiling(arguments, &host, &artifact, seats)?;
         let session = host.load_voxcpm2(row, &artifact, &file, seats, pool)?;
+        // **the pool the sealed load maps on its card** (the text road's reading, group 15's placement report): bytes of
+        // `P`, taken off the post-load figure so the `vram_parts` line reads the fixed parts alone (the Apple GPU's pool
+        // maps its first blocks at the load)
+        crate::memory_ceiling::note_pool_held(
+            host.loading_card(),
+            session.capacity()?.1.cache_bytes,
+        );
         let info = session.speech_patches_info()?;
         println!(
             "tenta voxcpm2 model={} path={} backend={}{} read_ms={read_ms} load_ms={} seats={seats} out_rate={} \

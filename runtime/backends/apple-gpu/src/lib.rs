@@ -52,7 +52,10 @@ pub mod refusal;
     target_arch = "aarch64"
 ))]
 mod selftest;
+// VoxCPM2's buffers and their price: the price is asked on every build, the Metal engine allocates them on Apple's
 pub mod shape;
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+mod voxcpm2_price;
 // the Stream program's host half is read by the Metal platform's cut, which a non-Apple build does not compile
 #[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
 mod stream_program;

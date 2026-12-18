@@ -30,6 +30,7 @@ use tenta_tts::voxcpm2::flow::{self, EulerStep};
 use tenta_tts::voxcpm2::layout::{Position, SpeechPrompt};
 use tenta_tts::voxcpm2::stream_state::KERNEL;
 use tenta_tts::voxcpm2::tables;
+pub(crate) use tenta_voxcpm2::served::REFERENCE_WINDOW_PATCHES;
 use tenta_voxcpm2::served::{
     Conv, Floats, FloatsIn, Linear, SmallLinear, StackPlanes, VoxProduct, VoxRequest, VoxResident,
     WeightBytes,
@@ -61,9 +62,6 @@ const SMALL_COLUMNS: usize = 64;
 const DENSE_COLUMNS: usize = 8;
 /// The bytes a call's uploads take past its time rows (records, row lists, a prompt's latents).
 const UPLOADS_BESIDE_TIME_ROWS: usize = 4 << 20;
-/// The patches of a reference the encoder runs at once: a longer reference runs in windows of these, each convolution's
-/// left context carried from the window before, so its buffers are the load's whatever its length.
-pub(crate) const REFERENCE_WINDOW_PATCHES: usize = 16;
 /// The rows a product's plane is padded to: the products' groups of rows.
 const PRODUCT_ROW_GROUP: usize = 128;
 /// The extra buffer's base until it is placed: a `Mat` of the extra planes carries it ([`CardPlanes::point_extra`]).

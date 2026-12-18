@@ -843,6 +843,26 @@ fn voxcpm2_encodes_a_reference_as_the_oracle() {
             .all(|(a, b)| a.to_bits() == b.to_bits()),
         "a function of the samples"
     );
+    // **a window is a window**: the reference in windows of one and four patches, each convolution's context carried
+    // from the window before, is the load's windows' bits
+    for window in [1, 4] {
+        let windowed = engine
+            .encode_reference_in(device, &arena, &samples, window)
+            .expect("the reference in windows");
+        assert!(
+            windowed
+                .iter()
+                .zip(&latents)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+                && windowed.len() == latents.len(),
+            "windows of {window} patches"
+        );
+    }
+    eprintln!(
+        "{} patches in windows of 1, 4 and {} patches: bit for bit",
+        samples.len() / unit,
+        tenta_voxcpm2::served::REFERENCE_WINDOW_PATCHES
+    );
 }
 
 /// **A short pool waits, then serves** (ADR-0071 §4, `OneBudget(P)`): under a budget that holds one seat's stream state

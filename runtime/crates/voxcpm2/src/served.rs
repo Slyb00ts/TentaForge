@@ -33,6 +33,11 @@ fn refused(text: impl Into<String>) -> TtsRefusal {
 /// NVIDIA's VoxCPM2 attention): a model of other heads is refused at the load, by name.
 pub const VOX_HEAD_WIDTH: usize = 128;
 
+/// **The patches of a reference every engine's encoder runs at once** (`encode_reference`): a longer reference runs in
+/// windows of these, each convolution's left context carried from the window before, so the encoder's buffers are the
+/// load's whatever the reference's length, and the latents are the same bits at every window.
+pub const REFERENCE_WINDOW_PATCHES: usize = 16;
+
 /// **Where a plane lies in the weights span**, its form and its matrix shape (`rows × cols`; a vector is one row).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaneAt {
@@ -256,6 +261,18 @@ impl WeightBytes for HostWeights<'_> {
                     "{bytes} bytes at {offset} lie past the weights span"
                 ))
             })
+    }
+}
+
+/// **A weights span of zeros**: the load's layout without the model's values ([`VoxResident::of_resident`] over it
+/// answers the shape, the planes, the derived values' length and the record a load of the real span answers), for a
+/// price asked from the metadata before any weight is read (a backend's `plan_working_set_bytes`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZeroWeights;
+
+impl WeightBytes for ZeroWeights {
+    fn read(&self, _offset: usize, bytes: usize) -> Result<Vec<u8>, TtsRefusal> {
+        Ok(vec![0; bytes])
     }
 }
 

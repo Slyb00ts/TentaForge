@@ -721,14 +721,16 @@ VOX_GEMM_INSTANCE("vox_gemm_ha", half)
 
 // ---------------------------------------------------------------------------------------------------------------
 // vox_im2col: a strided causal convolution's input rows, the VAE encoder's: `out[t][i kernel + tap]` is
-// `pre(x[t stride + tap - pad][i])`, zero where that frame lies in the left padding, and zero past `inputs kernel` up
-// to the row's width (a product's K, a multiple of 32). pre: Snake by `alpha` where w[6]. A thread an element.
-// w: 0 inputs, 1 frames in, 2 kernel, 3 stride, 4 pad, 5 frames out, 6 snake, 7 row width.
+// `pre(x[t stride + tap - pad][i])`, where that frame lies in the left padding the window before's frame `kept` holds
+// (`pad` frames of `inputs` from float w[8], pre already taken; zeros before a reference's first window), and zero past
+// `inputs kernel` up to the row's width (a product's K, a multiple of 32). pre: Snake by `alpha` where w[6]. A thread an
+// element. w: 0 inputs, 1 frames in, 2 kernel, 3 stride, 4 pad, 5 frames out, 6 snake, 7 row width, 8 kept's float.
 // ---------------------------------------------------------------------------------------------------------------
 kernel void vox_im2col(device const float *x [[buffer(0)]],
                        device const float *alpha [[buffer(1)]],
                        device float *out [[buffer(2)]],
-                       constant P16 &p [[buffer(3)]],
+                       device const float *kept [[buffer(3)]],
+                       constant P16 &p [[buffer(4)]],
                        uint2 at [[thread_position_in_grid]]) {
     const uint inputs = p.w[0], kernel_width = p.w[2], width = p.w[7];
     const uint t = at.y, column = at.x;
@@ -744,6 +746,9 @@ kernel void vox_im2col(device const float *x [[buffer(0)]],
             if (p.w[6] != 0) {
                 v = snake(v, alpha[i]);
             }
+        } else {
+            // the window before's last frames, kept as this convolution read them (Snake already taken)
+            v = kept[ulong(p.w[8]) + ulong(e) * inputs + i];
         }
     }
     out[ulong(t) * width + column] = v;
