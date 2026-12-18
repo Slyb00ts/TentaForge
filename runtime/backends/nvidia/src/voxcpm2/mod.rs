@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
 use crate::emitter::kernels::voxcpm2::{self as vk, Activation};
-use crate::emitter::kernels::{f16_gemm, q8_gemm_f16};
+use crate::emitter::kernels::{f16_gemm, paged_flash, q8_gemm_f16};
 use crate::engine::held::{self, Held, HeldKind};
 use crate::engine::{EngineError, f, fail, load_kernel};
 use crate::kernel::{LaunchConfig, Target};
@@ -123,12 +123,46 @@ const fn small_step(n: u32, m: u32) -> bool {
 /// GB10 over the release's layers, L2 cold, against the tiles chosen before: at 176 tokens (eight seats' DiT) its o 42.1
 /// -> 28.9 us, down 81.7 -> 57.3, gate|up 123.5 -> 95.8, qkv 39.4 -> 38.7; at 88 its qkv 31.2 -> 24.1, gate|up 79.1 ->
 /// 67.7; an LM's o at 176 61.3 -> 52.5 (the prompt pass); at 352 the wide tile wins the DiT's qkv and gate|up again (59.5
-/// and 149.4 against the pairs tile's 65.3 and 192.4). Every tile answers the same bits.
-const fn pairs_step(n: u32, m: u32) -> Option<bool> {
-    if m <= PAIRS_MOST_TOKENS && n <= 8192 {
+/// and 149.4 against the pairs tile's 65.3 and 192.4). A plane of at least 2,048 rows over at least 2,048 columns (the
+/// LMs' qkv, o and down) runs it to 128 tokens only: at 256 the wide tile wins all three (66.2, 60.4 and 168.9 us against
+/// 81.8, 90.5 and 232.0, the prompt pass). Every tile answers the same bits.
+const fn pairs_step(n: u32, k: u32, m: u32) -> Option<bool> {
+    if m > 128 && n >= 2048 && k >= 2048 {
+        None
+    } else if m <= PAIRS_MOST_TOKENS && n <= 8192 {
         Some(n <= 2560)
     } else if m <= PAIRS_HALF_MOST_TOKENS && n <= 1024 {
         Some(true)
+    } else {
+        None
+    }
+}
+
+/// **The tokens a step product runs wide before a short tail** ([`q8_gemm_f16::q8_step_gemm_f16_wide`], one block an
+/// SM): where `m` passes a multiple of 128 by at most 64 tokens and that tail's block row would add a wave of wide
+/// blocks on a card of `multiprocessors`, the whole 128s run wide and the tail its own tile (at most 64 tokens: the small
+/// or tiny tile), so a prompt pass of 385 rows pays no second wave on the LMs' o and down (16 blocks a row of 128 tokens,
+/// 48 SMs on the GB10). `None` where the product runs another tile or the tail adds no wave. Every tile answers a row's
+/// bits whatever its launch holds.
+fn wide_before_a_tail(n: u32, k: u32, m: u32, multiprocessors: u32) -> Option<u32> {
+    let tail = m % q8_gemm_f16::STEP_WIDE_TOKENS;
+    let main = m - tail;
+    if tail == 0
+        || tail > 64
+        || main == 0
+        || multiprocessors == 0
+        || small_step(n, m)
+        || pairs_step(n, k, m).is_some()
+        || !q8_gemm_f16::step_wide(n, m, multiprocessors)
+    {
+        return None;
+    }
+    let row = n.div_ceil(q8_gemm_f16::F16_TILE_ROWS);
+    let waves = |tokens: u32| {
+        (row * tokens.div_ceil(q8_gemm_f16::STEP_WIDE_TOKENS)).div_ceil(multiprocessors)
+    };
+    if waves(main) < waves(m) {
+        Some(main)
     } else {
         None
     }
@@ -449,6 +483,8 @@ struct Kernels {
     tiny: TinyRows,
     rope_store: Function,
     cache_attend: Function,
+    /// A prompt pass's attention on the matrix unit ([`paged_flash::paged_flash_prompt_tiles_f16`]).
+    prompt_attend: Function,
     segment_attend: Function,
     silu_gate: Function,
     add_rms: Function,
@@ -510,6 +546,14 @@ impl Kernels {
             tiny: tiny_rows(target),
             rope_store: load_kernel(card, e(vk::vox_rope_store(target))?, &mut keep)?,
             cache_attend: load_kernel(card, e(vk::vox_cache_attend(target))?, &mut keep)?,
+            prompt_attend: load_kernel(
+                card,
+                e(paged_flash::paged_flash_prompt_tiles_f16(
+                    target,
+                    vk::HEAD_WIDTH,
+                ))?,
+                &mut keep,
+            )?,
             segment_attend: load_kernel(card, e(vk::vox_segment_attend(target))?, &mut keep)?,
             silu_gate: load_kernel(card, e(vk::vox_silu_gate(target))?, &mut keep)?,
             add_rms: load_kernel(card, e(vk::vox_add_rms(target))?, &mut keep)?,
@@ -1054,12 +1098,14 @@ pub(crate) struct VoxModel {
 }
 
 /// **Rows of one pass of an LM**: each row's position, its cache place, its table's first entry and its length (the
-/// positions it attends), on the card.
+/// positions it attends), on the card; a prompt pass's also its tiles of one seat's rows
+/// ([`paged_flash::paged_flash_tiles`]) and their count, which its attention runs on the matrix unit.
 pub(crate) struct PassRows {
     positions: DeviceBuffer,
     places: DeviceBuffer,
     firsts: DeviceBuffer,
     lens: DeviceBuffer,
+    tiles: Option<(DeviceBuffer, u32)>,
     pub(crate) m: usize,
 }
 
@@ -1663,8 +1709,28 @@ impl VoxModel {
             places: column(|r| r.1)?,
             firsts: column(|r| r.2)?,
             lens: column(|r| r.3)?,
+            tiles: None,
             m: rows.len(),
         })
+    }
+
+    /// **The rows of a prompt pass** ([`Self::pass_rows`]): each seat's rows consecutive and in ascending positions, its
+    /// attention the tiles' ([`paged_flash::paged_flash_prompt_tiles_f16`]: half queries and probabilities on the matrix
+    /// unit; a row's bits its own query's and its seat's keys', whatever tile or pass it sits in).
+    ///
+    /// # Errors
+    /// A seat whose rows are not consecutive, or the card's refusal.
+    pub(crate) fn prompt_pass_rows(&self, rows: &[(u32, u32, u32, u32)]) -> R<PassRows> {
+        let firsts: Vec<u32> = rows.iter().map(|r| r.2).collect();
+        let tiles = paged_flash::paged_flash_tiles(&firsts)
+            .ok_or_else(|| invalid("a prompt pass whose seat's rows are not consecutive"))?;
+        let words: Vec<u32> = tiles.iter().flatten().copied().collect();
+        let mut pass = self.pass_rows(rows)?;
+        pass.tiles = Some((
+            upload(&self.card, &words_bytes(&words))?,
+            word(tiles.len())?,
+        ));
+        Ok(pass)
     }
 
     /// **A product over `m` rows with its bias added once, whatever its encoding**: [`Self::product_leaving_bias`], then
@@ -1719,6 +1785,23 @@ impl VoxModel {
                 if residual.is_some() || out_stride != product.n() {
                     return Err(invalid("a step product writes dense rows of its own"));
                 }
+                if let Some(main) = wide_before_a_tail(n, k, m32, self.kernels.multiprocessors) {
+                    // the whole 128s wide, then the tail's rows (`f16` in, `f32` out) on their own tile
+                    let main = main as usize;
+                    self.product_leaving_bias(
+                        stream, product, x, x_stride, main, None, out, out_stride,
+                    )?;
+                    return self.product_leaving_bias(
+                        stream,
+                        product,
+                        x + (main * product.k() * 2) as u64,
+                        x_stride,
+                        m - main,
+                        None,
+                        out + (main * out_stride * 4) as u64,
+                        out_stride,
+                    );
+                }
                 let (function, config) = if tiny_step(self.kernels.tiny, n, k, m32)
                     && let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k, n, m32)
                 {
@@ -1727,7 +1810,7 @@ impl VoxModel {
                     && let Some(config) = q8_gemm_f16::f16_small_launch_config(k, n, m32)
                 {
                     (&self.kernels.step_small, Some(config))
-                } else if let Some(half) = pairs_step(n, m32) {
+                } else if let Some(half) = pairs_step(n, k, m32) {
                     if half {
                         (
                             &self.kernels.step_pairs_half,
@@ -1981,24 +2064,45 @@ impl VoxModel {
                 stream,
             )?;
             match mixing {
-                Mixing::Cache { rows, pool, .. } => launch(
-                    &self.kernels.cache_attend,
-                    vk::cache_attend_launch(word(m)?, word(d.heads)?),
-                    &[
-                        Arg::Ptr(&scratch.qkv),
-                        Arg::U64(keys),
-                        Arg::U64(values),
-                        Arg::Ptr(&pool.table),
-                        Arg::Ptr(&rows.firsts),
-                        Arg::Ptr(&rows.lens),
-                        Arg::U64(half),
-                        Arg::U32(word(d.heads)?),
-                        Arg::U32(word(d.kv_heads)?),
-                        Arg::U32(word(qkv_width)?),
-                        f(scale),
-                    ],
-                    stream,
-                )?,
+                Mixing::Cache { rows, pool, .. } => match &rows.tiles {
+                    Some((tiles, count)) => launch(
+                        &self.kernels.prompt_attend,
+                        paged_flash::paged_flash_tiles_launch_config(*count, word(d.heads)?),
+                        &[
+                            Arg::Ptr(&scratch.qkv),
+                            Arg::U64(keys),
+                            Arg::U64(values),
+                            Arg::Ptr(&pool.table),
+                            Arg::Ptr(&rows.lens),
+                            Arg::U64(half),
+                            Arg::Ptr(&rows.firsts),
+                            Arg::Ptr(tiles),
+                            Arg::U32(word(d.heads)?),
+                            Arg::U32(word(d.kv_heads)?),
+                            Arg::U32(word(qkv_width)?),
+                            f(scale),
+                        ],
+                        stream,
+                    )?,
+                    None => launch(
+                        &self.kernels.cache_attend,
+                        vk::cache_attend_launch(word(m)?, word(d.heads)?),
+                        &[
+                            Arg::Ptr(&scratch.qkv),
+                            Arg::U64(keys),
+                            Arg::U64(values),
+                            Arg::Ptr(&pool.table),
+                            Arg::Ptr(&rows.firsts),
+                            Arg::Ptr(&rows.lens),
+                            Arg::U64(half),
+                            Arg::U32(word(d.heads)?),
+                            Arg::U32(word(d.kv_heads)?),
+                            Arg::U32(word(qkv_width)?),
+                            f(scale),
+                        ],
+                        stream,
+                    )?,
+                },
                 Mixing::Segments { length, .. } => launch(
                     &self.kernels.segment_attend,
                     Some(LaunchConfig {

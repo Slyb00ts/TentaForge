@@ -162,7 +162,7 @@ fn prefill_seat(
     let rows: Vec<(u32, u32, u32, u32)> = (0..positions.len() as u32)
         .map(|i| (i, first * vk::CACHE_BLOCK + i, first, i + 1))
         .collect();
-    let pass = model.pass_rows(&rows).expect("rows");
+    let pass = model.prompt_pass_rows(&rows).expect("rows");
     let prompt = model
         .prompt_rows(positions, latents)
         .expect("the prompt's rows");
@@ -1450,8 +1450,8 @@ fn the_step_tiles_timed_on_the_release() {
 
 /// **The served engine answers a row alone as in any call** ([`VoxEngine`], the plugin's road): a one-budget pool mapped
 /// as the host's rows name blocks, the station sentence in seat 3 stepped four patches alone and as the sixth row of a
-/// call of eight seats (other prompts, seeds and CFG weights), its samples and stop flags bit for bit, the walks left in
-/// flight behind each answer; its first patch within the guard's bounds of the oracle.
+/// call of eight seats (other prompts, seeds and CFG weights), its samples and stop flags bit for bit, each walk the
+/// first work of its seat's next call; its first patch within the guard's bounds of the oracle.
 #[test]
 #[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn the_served_engine_answers_a_row_alone_as_in_any_call() {
@@ -1577,7 +1577,7 @@ fn the_served_engine_answers_a_row_alone_as_in_any_call() {
 #[ignore = "a card test: reads the voxcpm2 release and upstream's dump from the test models' directory"]
 fn a_packed_prompt_is_each_seats_own() {
     const SEATS: usize = 4;
-    const BLOCKS: usize = 32;
+    const BLOCKS: usize = 64;
     let run = |packed: bool| -> Vec<Vec<VoxPatch>> {
         let bench = bench();
         let (case, latent, frames, patch) = (
@@ -1742,10 +1742,113 @@ fn the_price_holds_the_engines_card_bytes() {
         engine.held_bytes(),
         card.ledger().backed()
     );
-    crate::engine::held::check_count_against_the_card(&card, before, price.weights + price.steps);
+    // the build records the default schedule's graphs for every round of 1 to its seats: those graphs are counted
+    crate::engine::held::check_count_against_the_card(
+        &card,
+        before,
+        price.weights + price.steps + super::price::graph_bytes(engine.graph_nodes()),
+    );
     assert!(
         engine.held_bytes() <= price.weights + price.steps,
         "the ledger holds no more than the price"
     );
     drop(engine);
+}
+
+/// **A prompt timed** (diagnostic): one seat's text prompt of 32 to 640 positions through the served engine's prompt
+/// pass, then its first patch, each the wall time of its call (the pass synchronises).
+#[test]
+#[ignore = "a card test (diagnostic timing)"]
+fn a_prompt_timed() {
+    const SEATS: usize = 4;
+    const BLOCKS: usize = 64;
+    let bench = bench();
+    let (case, latent, frames, patch) = (
+        &bench.case,
+        bench.model.shape.latent_width,
+        bench.model.shape.patch_frames,
+        bench.model.shape.patch_values(),
+    );
+    let special = bench.oracle.shape.special;
+    let ids = case.ids();
+    let built = std::time::Instant::now();
+    let mut engine =
+        VoxEngine::new(bench.model, SEATS, (SEATS * BLOCKS, BLOCKS), true).expect("the engine");
+    eprintln!(
+        "the engine of {SEATS} seats built in {:.0} ms (its default graphs recorded)",
+        built.elapsed().as_secs_f64() * 1e3
+    );
+    for q in 0..SEATS {
+        let row: Vec<u32> = (0..BLOCKS).map(|b| (q * BLOCKS + b) as u32).collect();
+        engine.set_table_row(q, &row).expect("a row");
+    }
+    let steps = flow::schedule(flow::DEFAULT_STEPS);
+    let mut noise = vec![0.0f32; latent * frames];
+    flow::patch_noise(case.seed, 0, &mut noise);
+    for want in [32usize, 128, 192, 256, 384, 512, 640] {
+        let long: Vec<u32> = ids.iter().copied().cycle().take(want).collect();
+        let prompt = SpeechPrompt::build(&long, &Voice::None, special, patch);
+        let (mut pass, mut first) = (Vec::new(), Vec::new());
+        for rep in 0..6 {
+            let q = rep % SEATS;
+            engine.acquire_state(q).expect("a record");
+            let begin = std::time::Instant::now();
+            engine
+                .prefill(&[VoxPrompt {
+                    slot: q,
+                    positions: &prompt.positions,
+                    latents: &[],
+                    steps: &steps,
+                    cfg: flow::DEFAULT_CFG,
+                    patches: (2, 40),
+                }])
+                .expect("the prompt");
+            let prompted = begin.elapsed().as_secs_f64() * 1e3;
+            engine
+                .step(&[VoxRow {
+                    slot: q,
+                    patch: 0,
+                    noise: &noise,
+                }])
+                .expect("the call")
+                .remove(0)
+                .expect("the patch");
+            let stepped = begin.elapsed().as_secs_f64() * 1e3 - prompted;
+            engine.release(q).expect("the release");
+            if rep > 0 {
+                pass.push(prompted);
+                first.push(stepped);
+            }
+        }
+        let span = |v: &[f64]| {
+            let (lo, hi) = v
+                .iter()
+                .fold((f64::MAX, 0.0f64), |(a, b), x| (a.min(*x), b.max(*x)));
+            format!("{lo:.2}-{hi:.2}")
+        };
+        eprintln!(
+            "{:4} positions: the prompt {} ms, its first patch {} ms",
+            prompt.positions.len(),
+            span(&pass),
+            span(&first)
+        );
+    }
+}
+
+/// A prompt pass past a multiple of 128 rows by a short tail runs the whole 128s wide and the tail alone, only where the
+/// tail would add a wave (the GB10's 48 multiprocessors).
+#[test]
+fn a_short_tail_runs_beside_the_wide_tile_where_it_saves_a_wave() {
+    use super::wide_before_a_tail;
+    // the LMs' o (2,048 x 2,048) and down (2,048 x 6,144): 64 blocks against 48
+    assert_eq!(wide_before_a_tail(2048, 2048, 385, 48), Some(384));
+    assert_eq!(wide_before_a_tail(2048, 6144, 400, 48), Some(384));
+    // gate|up (12,288 rows): 8 waves against 6
+    assert_eq!(wide_before_a_tail(12_288, 2048, 385, 48), Some(384));
+    // qkv (2,560 rows): two waves either way
+    assert_eq!(wide_before_a_tail(2560, 2048, 385, 48), None);
+    // a tail past 64 tokens, a whole 128, the pairs tile's reach
+    assert_eq!(wide_before_a_tail(2048, 2048, 449, 48), None);
+    assert_eq!(wide_before_a_tail(2048, 2048, 512, 48), None);
+    assert_eq!(wide_before_a_tail(2048, 2048, 128, 48), None);
 }

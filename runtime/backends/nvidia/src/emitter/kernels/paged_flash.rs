@@ -24,6 +24,12 @@
 //! **Layout.** Pool `[block][kv_head][position_in_block (16)][head_dim]` `f16`, a seat's table row `table[seat_row *
 //! max_blocks ..]` (the row of the seat's first pass row); row `r` attends to positions `0 .. lens[r]`. Rows are grouped
 //! by seat, `per_seat` consecutive each. `q`, `out` `f32` `[row][q_heads * head_dim]`.
+//!
+//! **The tiles' layout** ([`paged_flash_prompt_tiles_f16`], a packed pass of seats of any row counts): a block's rows are
+//! the descriptor `tiles[block] = (first row, rows)` ([`paged_flash_tiles`]: one seat's consecutive rows, at most 64),
+//! their seat's table entries from `table[firsts[first row]]`; `q` `f32` rows of `q_stride` floats, the heads first;
+//! `out` `f16` `[row][q_heads * head_dim]`. The arithmetic and the invariances are the same: a row's bits do not depend
+//! on the tile it sits in.
 
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -506,6 +512,51 @@ pub fn paged_flash_launch_config(m: u32, per_seat: u32, q_heads: u32) -> Option<
     })
 }
 
+/// **The tiles of a packed prompt pass** for [`paged_flash_prompt_tiles_f16`]: rows whose table's first entries are
+/// `firsts` (one seat's rows consecutive and in ascending positions), cut where the seat changes and at 64 rows, each
+/// `(first row, rows)`. `None` where a seat's rows are not consecutive (its first entry seen again after another's).
+#[must_use]
+pub fn paged_flash_tiles(firsts: &[u32]) -> Option<Vec<[u32; 2]>> {
+    let mut tiles: Vec<[u32; 2]> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (row, first) in firsts.iter().enumerate() {
+        let row = u32::try_from(row).ok()?;
+        match tiles.last_mut() {
+            Some(tile) if firsts[tile[0] as usize] == *first && tile[1] < PAGED_FLASH_ROWS => {
+                tile[1] += 1;
+            }
+            Some(tile) if firsts[tile[0] as usize] == *first => tiles.push([row, 1]),
+            _ => {
+                if !seen.insert(*first) {
+                    return None;
+                }
+                tiles.push([row, 1]);
+            }
+        }
+    }
+    Some(tiles)
+}
+
+/// The launch of [`paged_flash_prompt_tiles_f16`] over `tiles` descriptors and `q_heads` heads: grid `(q_heads, tiles)`,
+/// block `(128, 1, 1)`.
+#[must_use]
+pub fn paged_flash_tiles_launch_config(tiles: u32, q_heads: u32) -> Option<LaunchConfig> {
+    (tiles > 0 && tiles <= 65_535 && q_heads > 0).then_some(LaunchConfig {
+        grid: [q_heads, tiles, 1],
+        block: [128, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// How a prompt kernel finds its rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptRows {
+    /// `per_seat` consecutive rows a seat, `f32` queries and outputs packed by head, a table row a seat.
+    Seats,
+    /// The descriptors of [`paged_flash_tiles`], queries of `q_stride` floats a row, `f16` outputs.
+    Tiles,
+}
+
 /// The registers the E4M3 staging of one piece (eight codes of one row) uses.
 #[derive(Clone, Copy)]
 pub(super) struct E4m3Stage {
@@ -711,7 +762,17 @@ impl E4m3TileStage {
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
 pub fn paged_flash_prompt_f16(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
-    paged_flash_prompt(target, head_dim, false)
+    paged_flash_prompt(target, head_dim, false, PromptRows::Seats)
+}
+
+/// Builds `paged_flash_prompt_tiles_f16_d{head_dim}`: the same kernel over the tiles of a packed pass (the module's
+/// tiles' layout). Parameters `q, k_pool, v_pool, table, lens, out, firsts, tiles`, `q_heads`, `kv_heads`, `q_stride`,
+/// `scale` (`f32`); launch [`paged_flash_tiles_launch_config`].
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width [`paged_flash_supports`] refuses, or a builder error.
+pub fn paged_flash_prompt_tiles_f16(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
+    paged_flash_prompt(target, head_dim, false, PromptRows::Tiles)
 }
 
 /// Builds `paged_flash_prompt_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim` code
@@ -722,11 +783,17 @@ pub fn paged_flash_prompt_f16(target: Target, head_dim: u32) -> Result<PtxKernel
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
 pub fn paged_flash_prompt_e4m3(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
-    paged_flash_prompt(target, head_dim, true)
+    paged_flash_prompt(target, head_dim, true, PromptRows::Seats)
 }
 
 #[allow(clippy::too_many_lines)]
-fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKernel, EmitError> {
+fn paged_flash_prompt(
+    target: Target,
+    head_dim: u32,
+    e4m3: bool,
+    rows: PromptRows,
+) -> Result<PtxKernel, EmitError> {
+    let tiled = rows == PromptRows::Tiles;
     if !paged_flash_supports(head_dim) {
         return Err(EmitError::BadOperand(
             "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
@@ -743,7 +810,8 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_prompt_{}_d{d}",
+            "paged_flash_prompt_{}{}_d{d}",
+            if tiled { "tiles_" } else { "" },
             if e4m3 { "e4m3" } else { "f16" }
         ),
     )?;
@@ -752,7 +820,16 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
     for name in ["q", "k_pool", "v_pool", "table", "lens", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["q_heads", "kv_heads", "max_blocks", "per_seat"] {
+    if tiled {
+        k.param("firsts", ArgKind::Ptr)?;
+        k.param("tiles", ArgKind::Ptr)?;
+    }
+    let words: &[&str] = if tiled {
+        &["q_heads", "kv_heads", "q_stride"]
+    } else {
+        &["q_heads", "kv_heads", "max_blocks", "per_seat"]
+    };
+    for name in words {
         k.param(name, ArgKind::U32)?;
     }
     k.param("scale", ArgKind::F32)?;
@@ -768,12 +845,18 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
         k.ld_param("lens")?,
         k.ld_param("out")?,
     );
-    let (q_heads, kv_heads, max_blocks, per_seat) = (
-        k.ld_param("q_heads")?,
-        k.ld_param("kv_heads")?,
-        k.ld_param("max_blocks")?,
-        k.ld_param("per_seat")?,
-    );
+    let (q_heads, kv_heads) = (k.ld_param("q_heads")?, k.ld_param("kv_heads")?);
+    // the seats' words, or the tiles' (`max_blocks` and `per_seat`, or `q_stride`, `firsts` and `tiles`)
+    let layout = if tiled {
+        [
+            k.ld_param("q_stride")?,
+            k.ld_param("firsts")?,
+            k.ld_param("tiles")?,
+        ]
+    } else {
+        let max_blocks = k.ld_param("max_blocks")?;
+        [max_blocks, k.ld_param("per_seat")?, max_blocks]
+    };
     let scale = k.ld_param("scale")?;
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
@@ -799,19 +882,29 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
     k.line(format!("and.b32 {t}, {lane}, 3;"));
     k.line(format!("mov.u32 {head}, %ctaid.x;"));
     k.line(format!("mov.u32 {tile}, %ctaid.y;"));
-    k.line(format!(
-        "add.u32 {tps}, {per_seat}, {};",
-        PAGED_FLASH_ROWS - 1
-    ));
-    k.line(format!("shr.u32 {tps}, {tps}, 6;"));
-    k.line(format!("div.u32 {seat}, {tile}, {tps};"));
-    k.line(format!("mul.lo.u32 {tmp}, {seat}, {tps};"));
-    k.line(format!("sub.u32 {first}, {tile}, {tmp};"));
-    k.line(format!("shl.b32 {first}, {first}, 6;"));
-    k.line(format!("sub.u32 {valid}, {per_seat}, {first};"));
-    k.line(format!("min.u32 {valid}, {valid}, {PAGED_FLASH_ROWS};"));
-    k.line(format!("mul.lo.u32 {seat_row}, {seat}, {per_seat};"));
-    k.line(format!("add.u32 {base_row}, {seat_row}, {first};"));
+    if tiled {
+        // the block's descriptor: its first row and its rows
+        let at = rd(&mut k);
+        k.line(format!("mad.wide.u32 {at}, {tile}, 8, {};", layout[2]));
+        k.line(format!(
+            "ld.global.nc.v2.u32 {{{base_row},{valid}}}, [{at}];"
+        ));
+    } else {
+        let per_seat = layout[1];
+        k.line(format!(
+            "add.u32 {tps}, {per_seat}, {};",
+            PAGED_FLASH_ROWS - 1
+        ));
+        k.line(format!("shr.u32 {tps}, {tps}, 6;"));
+        k.line(format!("div.u32 {seat}, {tile}, {tps};"));
+        k.line(format!("mul.lo.u32 {tmp}, {seat}, {tps};"));
+        k.line(format!("sub.u32 {first}, {tile}, {tmp};"));
+        k.line(format!("shl.b32 {first}, {first}, 6;"));
+        k.line(format!("sub.u32 {valid}, {per_seat}, {first};"));
+        k.line(format!("min.u32 {valid}, {valid}, {PAGED_FLASH_ROWS};"));
+        k.line(format!("mul.lo.u32 {seat_row}, {seat}, {per_seat};"));
+        k.line(format!("add.u32 {base_row}, {seat_row}, {first};"));
+    }
     k.line(format!("div.u32 {group}, {q_heads}, {kv_heads};"));
     k.line(format!("div.u32 {kvh}, {head}, {group};"));
 
@@ -854,8 +947,13 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
         let (a0, a1) = (rd(&mut k), rd(&mut k));
         let (lo, hi) = (fr(&mut k), fr(&mut k));
         for (gr, a) in [(gr0, a0), (gr1, a1)] {
-            k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
-            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            if tiled {
+                k.line(format!("mul.lo.u32 {tmp}, {head}, {d};"));
+                k.line(format!("mad.lo.u32 {tmp}, {gr}, {}, {tmp};", layout[0]));
+            } else {
+                k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            }
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
             k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {q};"));
         }
@@ -875,7 +973,12 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
     }
     // the table row of the seat
     let tbase = rd(&mut k);
-    k.line(format!("mul.lo.u32 {tmp}, {seat_row}, {max_blocks};"));
+    if tiled {
+        k.line(format!("mad.wide.u32 {la}, {base_row}, 4, {};", layout[1]));
+        k.line(format!("ld.global.nc.u32 {tmp}, [{la}];"));
+    } else {
+        k.line(format!("mul.lo.u32 {tmp}, {seat_row}, {};", layout[0]));
+    }
     k.line(format!("mad.wide.u32 {tbase}, {tmp}, 4, {table};"));
 
     // state
@@ -1222,22 +1325,30 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
             k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
-            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {out};"));
+            // an `f32` output, or the tiles' `f16` one
+            k.line(format!(
+                "mad.wide.u32 {a}, {tmp}, {}, {out};",
+                if tiled { 2 } else { 4 }
+            ));
         }
+        let pair = tiled.then(|| r(&mut k));
         for (nd, c) in o.iter().enumerate() {
-            let off = nd as u32 * 32;
             k.line(format!("mul.rn.f32 {}, {}, {inv0};", c[0], c[0]));
             k.line(format!("mul.rn.f32 {}, {}, {inv0};", c[1], c[1]));
             k.line(format!("mul.rn.f32 {}, {}, {inv1};", c[2], c[2]));
             k.line(format!("mul.rn.f32 {}, {}, {inv1};", c[3], c[3]));
-            k.line(format!(
-                "@{ok0} st.global.v2.f32 [{a0}+{off}], {{{},{}}};",
-                c[0], c[1]
-            ));
-            k.line(format!(
-                "@{ok1} st.global.v2.f32 [{a1}+{off}], {{{},{}}};",
-                c[2], c[3]
-            ));
+            for (ok, a, lo, hi) in [(ok0, a0, c[0], c[1]), (ok1, a1, c[2], c[3])] {
+                if let Some(pair) = pair {
+                    let off = nd as u32 * 16;
+                    k.line(format!("cvt.rn.f16x2.f32 {pair}, {hi}, {lo};"));
+                    k.line(format!("@{ok} st.global.b32 [{a}+{off}], {pair};"));
+                } else {
+                    let off = nd as u32 * 32;
+                    k.line(format!(
+                        "@{ok} st.global.v2.f32 [{a}+{off}], {{{lo},{hi}}};"
+                    ));
+                }
+            }
         }
     }
     k.line("ret;");
@@ -1346,5 +1457,32 @@ mod tests {
             [8, 3, 1]
         );
         assert!(paged_flash_launch_config(10, 4, 8).is_none());
+    }
+
+    #[test]
+    fn a_packed_pass_is_cut_in_tiles_of_one_seat() {
+        // three seats of 3, 130 and 1 rows: cut where the seat changes and at 64 rows
+        let mut firsts = vec![0u32; 3];
+        firsts.extend(std::iter::repeat_n(40, 130));
+        firsts.push(80);
+        assert_eq!(
+            paged_flash_tiles(&firsts).expect("tiles"),
+            vec![[0, 3], [3, 64], [67, 64], [131, 2], [133, 1]]
+        );
+        // a seat's rows seen again after another's are refused
+        assert!(paged_flash_tiles(&[0, 0, 40, 0]).is_none());
+        assert_eq!(
+            paged_flash_tiles_launch_config(5, 16)
+                .expect("a launch")
+                .grid,
+            [16, 5, 1]
+        );
+        assert!(paged_flash_tiles_launch_config(0, 16).is_none());
+        for target in [Target::Sm86, Target::Sm121a] {
+            let tiles = paged_flash_prompt_tiles_f16(target, 128).expect("builds");
+            let text = tiles.image.text();
+            assert!(text.contains("paged_flash_prompt_tiles_f16_d128"));
+            assert!(text.contains("st.global.b32") && !text.contains("st.global.v2.f32"));
+        }
     }
 }

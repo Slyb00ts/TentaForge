@@ -266,7 +266,7 @@ impl VoxEngine {
             .card()
             .create_stream(crate::driver::StreamKind::blocking())
             .map_err(fail)?;
-        Ok(Self {
+        let mut engine = Self {
             model,
             stream,
             scratch,
@@ -287,7 +287,71 @@ impl VoxEngine {
             steps_held,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
-        })
+        };
+        engine.record_default_graphs()?;
+        Ok(engine)
+    }
+
+    /// The nodes the recorded graphs hold.
+    #[cfg(test)]
+    pub(crate) fn graph_nodes(&self) -> usize {
+        self.graph_nodes
+    }
+
+    /// **The default schedule's graphs recorded at the build**: a patch graph at the default flow steps and a walk graph
+    /// for every round of 1 to [`SPEECH_STEP_MAX_ROWS`] seats (at most the engine's seats), the whole of the graphs'
+    /// budget the price charges ([`GRAPH_NODES`]), so the card holds what the price names from the start and no round of
+    /// a new size records inside a request. Another schedule records at its first use, the least recently replayed
+    /// graphs dropped to make room.
+    ///
+    /// # Errors
+    /// The card's refusal.
+    fn record_default_graphs(&mut self) -> R<()> {
+        let steps = flow::schedule(flow::DEFAULT_STEPS);
+        let schedule = self.schedule(&steps, &[])?;
+        for count in 1..=SPEECH_STEP_MAX_ROWS.min(self.seats()) {
+            let pages: Vec<u32> = (0..word(count)?).collect();
+            let mut patch = PatchCall {
+                slots: self.model.slots(&self.states, &pages)?,
+                graph: None,
+                used: 0,
+            };
+            let rows = &self.schedules[schedule]
+                .as_ref()
+                .ok_or_else(|| invalid("a schedule slot holds no schedule"))?
+                .1;
+            let (model, stream, scratch, vae, states) = (
+                &self.model,
+                &self.stream,
+                &self.scratch,
+                &self.vae,
+                &self.states,
+            );
+            let recorded = VoxModel::record(stream, || {
+                model.patch(stream, (scratch, vae), states, &patch.slots, rows)
+            })?;
+            patch.graph = self.keep_graph(recorded);
+            self.patches.insert((schedule, count), patch);
+            let mut walk = WalkCall {
+                slots: self.model.slots(&self.states, &pages)?,
+                rows: self.model.pass_rows(&vec![(0, 0, 0, 1); count])?,
+                graph: None,
+                used: 0,
+            };
+            let (model, stream, scratch, states, pool) = (
+                &self.model,
+                &self.stream,
+                &self.scratch,
+                &self.states,
+                &self.pool,
+            );
+            let recorded = VoxModel::record(stream, || {
+                model.walk(stream, scratch, states, &walk.slots, &walk.rows, pool)
+            })?;
+            walk.graph = self.keep_graph(recorded);
+            self.walks.insert(count, walk);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -572,7 +636,8 @@ impl VoxEngine {
     }
 
     /// **The prompts of one or more seats in one pass** (each over the rows the host mapped): every prompt's positions
-    /// laid end to end in the call's order and run through both LMs in passes of [`PROMPT_CHUNK`] rows, each row its own
+    /// laid end to end in the call's order and run through both LMs in passes of at most [`PROMPT_CHUNK`] rows (a pass
+    /// cut short where its audio patches would pass the local encoder's rows), each row its own
     /// seat's (its position, cache place, table and causal bound), so a seat's state is bit for bit its prompt's alone.
     /// A pass's audio positions name its own patches in order of first use; a seat's record is written in the pass its
     /// prompt ends in, and its request is kept at patch 0.
@@ -643,7 +708,27 @@ impl VoxEngine {
                 (0..prompt.positions.len()).map(move |position| (at, position))
             })
             .collect();
-        for chunk in flat.chunks(PROMPT_CHUNK) {
+        // **the passes**: at most the scratch's rows each, and at most the patches the local encoder's rows hold
+        let width = PROMPT_CHUNK.min(self.scratch.rows);
+        let most_patches = self.scratch.rows / self.model.shape.encoder_segment().max(1);
+        let mut passes: Vec<&[(usize, usize)]> = Vec::new();
+        let (mut from, mut patches) = (0, Vec::<(usize, u32)>::new());
+        for (at, &(prompt, position)) in flat.iter().enumerate() {
+            let patch = match prompts[prompt].positions[position] {
+                Position::Audio(own) if !patches.contains(&(prompt, own)) => Some((prompt, own)),
+                _ => None,
+            };
+            if at - from == width || (patch.is_some() && patches.len() == most_patches) {
+                passes.push(&flat[from..at]);
+                from = at;
+                patches.clear();
+            }
+            if let Some(patch) = patch {
+                patches.push(patch);
+            }
+        }
+        passes.push(&flat[from..]);
+        for chunk in passes {
             // the pass's audio positions name its own patches, in order of first use
             let mut taken: Vec<(usize, u32)> = Vec::new();
             let mut local = Vec::with_capacity(chunk.len());
@@ -689,7 +774,7 @@ impl VoxEngine {
                 .iter()
                 .map(|&(at, position)| self.lm_row(prompts[at].slot, position))
                 .collect::<R<Vec<_>>>()?;
-            let pass = self.model.pass_rows(&rows)?;
+            let pass = self.model.prompt_pass_rows(&rows)?;
             self.model.prefill(
                 &self.stream,
                 &self.scratch,

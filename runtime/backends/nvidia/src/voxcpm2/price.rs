@@ -14,17 +14,22 @@ use tenta_execution_artifact::{ResidentMetadata, VoxPlaneForm};
 use tenta_tts::voxcpm2::stream_state::decoder_contexts;
 use tenta_voxcpm2::shape::VoxShape;
 
-/// The rows of a prompt pass.
-pub(crate) const PROMPT_CHUNK: usize = 128;
+/// **The most rows of a prompt pass**: a round's DiT rows (32 seats, the CFG pair of an 11-row segment each), so the pass
+/// takes no buffer the round does not. A prompt runs whole in a pass where it fits: the step products' wide tile costs a
+/// 384-row pass of the base LM what it costs a 128-row one (the GB10, L2 cold: o 59.3 against 59.2 us, down 166.7 against
+/// 167.3), and every tile, the norms and the attention answer a row's bits whatever the pass holds.
+pub(crate) const PROMPT_CHUNK: usize = 704;
 
 /// **The nodes the engine's recorded graphs hold at once** (patch and walk graphs together, the least recently replayed
 /// dropped past it): a patch graph at the default 10 flow steps for every round of 1 to 32 seats and a walk graph for
 /// each, as the GB10 counted them (`the_graphs_card_memory`: 1,187 nodes a patch graph at 10 steps and 3,739 at 32,
-/// 27 + 116 a step, at any seat count; 452 a walk graph), 32 x (1,187 + 452) = 52,448, rounded up.
-pub(crate) const GRAPH_NODES: usize = 53_248;
-/// **The card bytes a recorded graph's node is priced at**: the GB10's first patch graph took 4,587,520 B for 1,187 nodes
-/// (3,865 B a node; NVML's count of the process, `the_graphs_card_memory`), rounded up to 4 KiB.
-pub(crate) const GRAPH_NODE_BYTES: u64 = 4_096;
+/// 27 + 116 a step, at any seat count; 452 a walk graph), 32 x (1,187 + 452) = 52,448: what the build records.
+pub(crate) const GRAPH_NODES: usize = 52_448;
+/// **The card bytes a recorded graph's node is priced at**: a served start on the GB10 that recorded the default
+/// schedule's 32 patch graphs and 32 walk graphs at its build held 139,124,736 B for their 52,448 nodes (2,652.6 B a node;
+/// the `vram_parts` line's holding past every other part), rounded up to 16 B. (A lone first graph takes more a node,
+/// 3,865 B: the graphs' first pieces of the card.)
+pub(crate) const GRAPH_NODE_BYTES: u64 = 2_656;
 /// What the graphs' price is rounded up to: graphs recorded on fresh memory took whole 2 MiB pieces of it.
 const GRAPH_CHUNK_BYTES: u64 = 2 << 20;
 
@@ -90,7 +95,12 @@ impl VoxPrice {
 
 /// The card bytes the engine's graph budget is priced and charged at.
 pub(crate) const fn graph_budget_bytes() -> u64 {
-    (GRAPH_NODES as u64 * GRAPH_NODE_BYTES).div_ceil(GRAPH_CHUNK_BYTES) * GRAPH_CHUNK_BYTES
+    graph_bytes(GRAPH_NODES)
+}
+
+/// The card bytes graphs of `nodes` nodes are priced at ([`GRAPH_NODE_BYTES`] a node, whole 2 MiB pieces).
+pub(crate) const fn graph_bytes(nodes: usize) -> u64 {
+    (nodes as u64 * GRAPH_NODE_BYTES).div_ceil(GRAPH_CHUNK_BYTES) * GRAPH_CHUNK_BYTES
 }
 
 /// **The card buffers a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0`
