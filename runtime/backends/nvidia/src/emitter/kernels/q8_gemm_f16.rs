@@ -209,7 +209,12 @@ impl StageLayout {
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
 pub fn q8_gemm_f16_tiled(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::TileMajor, Geometry::LARGE)
+    build(
+        target,
+        Weights::TileMajor,
+        Geometry::LARGE,
+        StepEpilogue::Store,
+    )
 }
 
 /// Builds `q8_step_gemm_f16`: [`q8_gemm_f16_tiled`] over a resident drafter matrix in its image's own layout
@@ -223,7 +228,7 @@ pub fn q8_gemm_f16_tiled(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn q8_step_gemm_f16(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Steps, Geometry::LARGE)
+    build(target, Weights::Steps, Geometry::LARGE, StepEpilogue::Store)
 }
 
 /// Builds `q8_step_gemm_f16_small`: [`q8_step_gemm_f16`] on the small-token blocks of [`q8_gemm_f16_small`] (launch
@@ -233,7 +238,7 @@ pub fn q8_step_gemm_f16(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn q8_step_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Steps, Geometry::SMALL)
+    build(target, Weights::Steps, Geometry::SMALL, StepEpilogue::Store)
 }
 
 /// The most tokens [`q8_step_gemm_f16_tiny`] takes ([`f16_tiny_launch_config`]): past 32 its blocks read a plane at 31 to
@@ -248,7 +253,12 @@ pub const F16_TINY_LIMIT: u32 = 32;
 /// # Errors
 /// Only a builder error.
 pub fn q8_step_gemm_f16_tiny(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Steps, Geometry::STEPS_TINY)
+    build(
+        target,
+        Weights::Steps,
+        Geometry::STEPS_TINY,
+        StepEpilogue::Store,
+    )
 }
 
 /// The launch of [`q8_step_gemm_f16_tiny`] for `m` tokens, within [`F16_TINY_LIMIT`].
@@ -294,7 +304,12 @@ const _: () = {
 /// # Errors
 /// Only a builder error.
 pub fn q8_step_gemm_f16_pairs(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Steps, Geometry::STEPS_PAIRS)
+    build(
+        target,
+        Weights::Steps,
+        Geometry::STEPS_PAIRS,
+        StepEpilogue::Store,
+    )
 }
 
 /// The launch of [`q8_step_gemm_f16_pairs`] for `m` tokens against `n` rows of `k` elements.
@@ -309,7 +324,12 @@ pub fn f16_step_pairs_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConf
 /// # Errors
 /// Only a builder error.
 pub fn q8_step_gemm_f16_pairs_half(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Steps, Geometry::STEPS_PAIRS_HALF)
+    build(
+        target,
+        Weights::Steps,
+        Geometry::STEPS_PAIRS_HALF,
+        StepEpilogue::Store,
+    )
 }
 
 /// The launch of [`q8_step_gemm_f16_pairs_half`] for `m` tokens against `n` rows of `k` elements.
@@ -328,7 +348,12 @@ pub const STEP_PAIRS_SHORT_TOKENS: u32 = 32;
 /// # Errors
 /// Only a builder error.
 pub fn q8_step_gemm_f16_pairs_half_short(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Steps, Geometry::STEPS_PAIRS_HALF_SHORT)
+    build(
+        target,
+        Weights::Steps,
+        Geometry::STEPS_PAIRS_HALF_SHORT,
+        StepEpilogue::Store,
+    )
 }
 
 /// The launch of [`q8_step_gemm_f16_pairs_half_short`] for `m` tokens against `n` rows of `k` elements.
@@ -353,7 +378,12 @@ pub const STEP_WIDE_SHARED_BYTES: u32 =
 /// # Errors
 /// Only a builder error.
 pub fn q8_step_gemm_f16_wide(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Steps, Geometry::STEPS_WIDE)
+    build(
+        target,
+        Weights::Steps,
+        Geometry::STEPS_WIDE,
+        StepEpilogue::Store,
+    )
 }
 
 /// **Whether a step product of `m` tokens against `n` rows runs [`q8_step_gemm_f16_wide`]** on a card of
@@ -371,7 +401,12 @@ pub const fn step_wide(n: u32, m: u32, multiprocessors: u32) -> bool {
 /// # Errors
 /// Only a builder error.
 pub fn q8_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::TileMajor, Geometry::SMALL)
+    build(
+        target,
+        Weights::TileMajor,
+        Geometry::SMALL,
+        StepEpilogue::Store,
+    )
 }
 
 /// Builds `affine_gemm_f16_small`: [`affine_gemm_f16_tiled`] on the small-token blocks.
@@ -379,7 +414,12 @@ pub fn q8_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn affine_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Affine, Geometry::SMALL)
+    build(
+        target,
+        Weights::Affine,
+        Geometry::SMALL,
+        StepEpilogue::Store,
+    )
 }
 
 /// Builds `affine_gemm_f16_tiled`: the same product over MLX affine weights. A weight is `scale * q + bias` with
@@ -393,7 +433,12 @@ pub fn affine_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn affine_gemm_f16_tiled(target: Target) -> Result<PtxKernel, EmitError> {
-    build(target, Weights::Affine, Geometry::LARGE)
+    build(
+        target,
+        Weights::Affine,
+        Geometry::LARGE,
+        StepEpilogue::Store,
+    )
 }
 
 /// Builds `block_sums_f16`: `out[row][block] = sum of the 32 f16 values x[row][32 block ..]` as `f32` (added in
@@ -459,6 +504,321 @@ enum Weights {
     Steps,
 }
 
+/// **What a step product does with its sums.** The fused epilogues run, on the sums in registers, the instructions of the
+/// element-wise kernel that followed the product, so a row's bits are those of the product and that kernel, and two
+/// launches and the `f32` plane between them go. A fused plane's rows are read in another order (the logical rows of a
+/// tile's fragment, `g` and `g + 8`, are the two values the epilogue joins), and every row's sum is its own blocks in the
+/// same ascending order, so the order moves no bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepEpilogue {
+    /// `out[token][row]` in `f32`.
+    Store,
+    /// A fused gate and up plane (`n = 2 width`: the gate rows, then the up rows): `out[token][j] = silu(gate_j) up_j`
+    /// in `f16`, `width` a row (the instructions of [`super::voxcpm2::vox_silu_gate`]). Logical row `16 T + w` reads gate
+    /// row `8 T + w` for `w < 8` and up row `8 T + w - 8` for the others; `width` a multiple of 32.
+    SiluGate,
+    /// A fused `[q | k | v]` plane of heads of [`super::voxcpm2::HEAD_WIDTH`]: [`super::voxcpm2::vox_rope_store`]'s
+    /// rotation by the row's position and its stores (the query rotated in place in `out`; the key rotated and the value
+    /// to the cache at the row's place, or in place where `keys` is 0), and every key and value also in place unrotated,
+    /// as the product left them. Logical row `16 T + w` of head `h = T / 8` reads its pair `i = 8 (T % 8) + w % 8`:
+    /// row `128 h + i` for `w < 8`, `128 h + i + 64` for the others.
+    RopeStore,
+}
+
+impl StepEpilogue {
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::Store => "",
+            Self::SiluGate => "_silu_gate",
+            Self::RopeStore => "_rope_store",
+        }
+    }
+}
+
+/// **The step tiles** ([`q8_step_gemm_f16`] and its six other blocks): one order, the same bits whatever a launch holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepTile {
+    Narrow,
+    Small,
+    Tiny,
+    Pairs,
+    PairsHalf,
+    PairsHalfShort,
+    Wide,
+}
+
+impl StepTile {
+    /// Every tile.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Narrow,
+        Self::Small,
+        Self::Tiny,
+        Self::Pairs,
+        Self::PairsHalf,
+        Self::PairsHalfShort,
+        Self::Wide,
+    ];
+
+    const fn geometry(self) -> Geometry {
+        match self {
+            Self::Narrow => Geometry::LARGE,
+            Self::Small => Geometry::SMALL,
+            Self::Tiny => Geometry::STEPS_TINY,
+            Self::Pairs => Geometry::STEPS_PAIRS,
+            Self::PairsHalf => Geometry::STEPS_PAIRS_HALF,
+            Self::PairsHalfShort => Geometry::STEPS_PAIRS_HALF_SHORT,
+            Self::Wide => Geometry::STEPS_WIDE,
+        }
+    }
+
+    /// The tile's launch for `m` tokens against `n` rows of `k` elements (`None`: none, or past the tile's tokens).
+    #[must_use]
+    pub(crate) fn launch_config(self, k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+        match self {
+            Self::Tiny => f16_tiny_launch_config(k, n, m),
+            Self::Small => f16_small_launch_config(k, n, m),
+            Self::Wide => f16_step_wide_launch_config(k, n, m),
+            Self::Narrow => f16_launch_config(k, n, m),
+            tile => launch_config(tile.geometry(), k, n, m),
+        }
+    }
+}
+
+/// Builds the step tile `tile` with the epilogue `epilogue` (named the tile's kernel and the epilogue's suffix). Parameters
+/// `w`, `x`, `out`, then for [`StepEpilogue::RopeStore`] `rope`, `positions`, `places`, `keys`, `values`; then `k`, `n`,
+/// `m`, and for [`StepEpilogue::RopeStore`] `q_heads`, `kv_heads`. Launch [`StepTile::launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub(crate) fn q8_step_gemm_f16_fused(
+    target: Target,
+    tile: StepTile,
+    epilogue: StepEpilogue,
+) -> Result<PtxKernel, EmitError> {
+    build(target, Weights::Steps, tile.geometry(), epilogue)
+}
+
+/// **The operands of [`StepEpilogue::RopeStore`]'s stores**, loaded once a thread.
+struct RopeOperands {
+    rope: Reg,
+    positions: Reg,
+    places: Reg,
+    keys: Reg,
+    values: Reg,
+    q_heads: Reg,
+    kv_heads: Reg,
+    /// `q_heads + kv_heads`: the heads rotated.
+    rotated: Reg,
+    /// Whether the plane has a table (`rope` not 0), and whether its keys and values go to the cache (`keys` not 0).
+    table: Reg,
+    cached: Reg,
+}
+
+/// **One of a thread's tokens** for [`StepEpilogue::RopeStore`]: its row, whether it is below `m`, and its position and
+/// place (`0` where the pass has no cache), read before any frame's rotation.
+struct RopeToken {
+    token: Reg,
+    live: Reg,
+    position: Reg,
+    place: Reg,
+}
+
+impl RopeOperands {
+    fn load(k: &mut KernelBuilder) -> Self {
+        let p = |k: &mut KernelBuilder, name: &str| k.ld_param(name).expect("a declared parameter");
+        let (rope, positions, places, keys, values) = (
+            p(k, "rope"),
+            p(k, "positions"),
+            p(k, "places"),
+            p(k, "keys"),
+            p(k, "values"),
+        );
+        let (q_heads, kv_heads) = (p(k, "q_heads"), p(k, "kv_heads"));
+        let rotated = k.reg(RegClass::B32);
+        k.line(format!("add.u32 {rotated}, {q_heads}, {kv_heads};"));
+        let (table, cached) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+        k.line(format!("setp.ne.u64 {table}, {rope}, 0;"));
+        k.line(format!("setp.ne.u64 {cached}, {keys}, 0;"));
+        Self {
+            rope,
+            positions,
+            places,
+            keys,
+            values,
+            q_heads,
+            kv_heads,
+            rotated,
+            table,
+            cached,
+        }
+    }
+
+    /// **The thread's tokens** (`first + 8 j + q` for the `tiles` token tiles and the lane's two tokens of each): every
+    /// position and place read at once, so their latencies overlap (a token past `m` reads row `m - 1` and stores nothing).
+    fn tokens(&self, k: &mut KernelBuilder, first: Reg, tiles: usize, m: Reg) -> Vec<RopeToken> {
+        let (m_less, row) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+        let at = k.reg(RegClass::B64);
+        k.line(format!("sub.u32 {m_less}, {m}, 1;"));
+        let mut tokens = Vec::with_capacity(2 * tiles);
+        for j in 0..tiles {
+            for q in 0..2 {
+                let (token, position, place) = (
+                    k.reg(RegClass::B32),
+                    k.reg(RegClass::B32),
+                    k.reg(RegClass::B32),
+                );
+                let live = k.reg(RegClass::Pred);
+                k.line(format!("add.u32 {token}, {first}, {};", 8 * j + q));
+                k.line(format!("setp.lt.u32 {live}, {token}, {m};"));
+                k.line(format!("min.u32 {row}, {token}, {m_less};"));
+                k.line(format!("mul.wide.u32 {at}, {row}, 4;"));
+                k.line(format!("add.u64 {at}, {at}, {};", self.positions));
+                k.line(format!("ld.global.u32 {position}, [{at}];"));
+                k.line(format!("mov.u32 {place}, 0;"));
+                k.line(format!("mul.wide.u32 {at}, {row}, 4;"));
+                k.line(format!("add.u64 {at}, {at}, {};", self.places));
+                k.line(format!("@{} ld.global.u32 {place}, [{at}];", self.cached));
+                tokens.push(RopeToken {
+                    token,
+                    live,
+                    position,
+                    place,
+                });
+            }
+        }
+        tokens
+    }
+
+    /// **One fragment's pairs for every token** (`sums[j]` the token tile `j`'s sums: `[lo, lo, hi, hi]` of the lane's
+    /// two tokens; elements `i` and `i + 64` of head `head`; `okr` the fragment's row below `n`), as
+    /// [`super::voxcpm2::vox_rope_store`] answers them: a query rotated in place; a key rotated and a value to the cache at
+    /// the row's place, or both in place where `keys` is 0; and in the cache's pass every key and value also in place as
+    /// the product left it. The table's words of every token are read first, then rotated (`a = lo c - hi s`,
+    /// `b = hi c + lo s`, its products unfused; a value or a pass without a table keeps its sums) and stored under
+    /// predicates.
+    #[allow(clippy::too_many_lines)]
+    fn emit_fragment(
+        &self,
+        k: &mut KernelBuilder,
+        sums: &[[Reg; 4]],
+        tokens: &[RopeToken],
+        (i, head, okr): (Reg, Reg, Reg),
+        (n, out): (Reg, Reg),
+    ) {
+        const HALF: u32 = super::voxcpm2::HEAD_WIDTH / 2;
+        let width = super::voxcpm2::HEAD_WIDTH;
+        let pred = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+        let (rot, query, kv, ok, store) = (pred(k), pred(k), pred(k), pred(k), pred(k));
+        k.line(format!("setp.lt.u32 {rot}, {head}, {};", self.rotated));
+        k.line(format!("and.pred {rot}, {rot}, {};", self.table));
+        k.line(format!("setp.lt.u32 {query}, {head}, {};", self.q_heads));
+        k.line(format!("not.pred {kv}, {query};"));
+        // the key head `head - q_heads` of the keys, or the value head `- kv_heads` of the values
+        let (kh, dest, row, cell) = (
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B64),
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+        );
+        let past = pred(k);
+        k.line(format!("sub.u32 {kh}, {head}, {};", self.q_heads));
+        k.line(format!("mov.u64 {dest}, {};", self.keys));
+        k.line(format!("setp.ge.u32 {past}, {kh}, {};", self.kv_heads));
+        k.line(format!("@{past} sub.u32 {kh}, {kh}, {};", self.kv_heads));
+        k.line(format!("@{past} mov.u64 {dest}, {};", self.values));
+        // the table's words of every token
+        let at = k.reg(RegClass::B64);
+        let words: Vec<(Reg, Reg)> = tokens
+            .iter()
+            .map(|t| {
+                let (c, s) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+                k.line(format!("mov.b32 {c}, 0f00000000;"));
+                k.line(format!("mov.b32 {s}, 0f00000000;"));
+                k.line(format!("mad.lo.u32 {row}, {}, {width}, {i};", t.position));
+                k.line(format!("mad.wide.u32 {at}, {row}, 4, {};", self.rope));
+                k.line(format!("@{rot} ld.global.f32 {c}, [{at}];"));
+                k.line(format!("@{rot} ld.global.f32 {s}, [{at}+{}];", 4 * HALF));
+                (c, s)
+            })
+            .collect();
+        let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+        let (a, b, t) = (f(k), f(k), f(k));
+        let (hl, hh) = (k.reg(RegClass::B16), k.reg(RegClass::B16));
+        for (j, tile) in sums.iter().enumerate() {
+            for q in 0..2 {
+                let token = &tokens[2 * j + q];
+                let (c, s) = words[2 * j + q];
+                let (lo, hi) = (tile[q], tile[2 + q]);
+                k.line(format!("and.pred {ok}, {okr}, {};", token.live));
+                k.line(format!("mul.rn.f32 {a}, {lo}, {c};"));
+                k.line(format!("mul.rn.f32 {t}, {hi}, {s};"));
+                k.line(format!("sub.rn.f32 {a}, {a}, {t};"));
+                k.line(format!("mul.rn.f32 {b}, {hi}, {c};"));
+                k.line(format!("mul.rn.f32 {t}, {lo}, {s};"));
+                k.line(format!("add.rn.f32 {b}, {b}, {t};"));
+                k.line(format!("selp.f32 {a}, {a}, {lo}, {rot};"));
+                k.line(format!("selp.f32 {b}, {b}, {hi}, {rot};"));
+                // elements 128 head + i and + 64 of the token's row
+                k.line(format!("mad.lo.u32 {row}, {head}, {width}, {i};"));
+                k.line(format!("mad.lo.u32 {row}, {}, {n}, {row};", token.token));
+                k.line(format!("mad.wide.u32 {at}, {row}, 4, {out};"));
+                // a query rotated, or (a segment's pass) a key rotated and a value as it is, in place
+                k.line(format!("and.pred {store}, {ok}, {query};"));
+                k.line(format!("@!{} or.pred {store}, {store}, {ok};", self.cached));
+                k.line(format!("@{store} st.global.f32 [{at}], {a};"));
+                k.line(format!("@{store} st.global.f32 [{at}+{}], {b};", 4 * HALF));
+                // the cache's pass: the key or value as the product left it, in place, then to the cache
+                k.line(format!("and.pred {store}, {ok}, {kv};"));
+                k.line(format!("and.pred {store}, {store}, {};", self.cached));
+                k.line(format!("@{store} st.global.f32 [{at}], {lo};"));
+                k.line(format!("@{store} st.global.f32 [{at}+{}], {hi};", 4 * HALF));
+                // element ((block * kv_heads + kh) * 16 + slot) * 128 + i of the place's block and slot
+                k.line(format!("shr.u32 {row}, {}, 4;", token.place));
+                k.line(format!("and.b32 {cell}, {}, 15;", token.place));
+                k.line(format!("mad.lo.u32 {row}, {row}, {}, {kh};", self.kv_heads));
+                k.line(format!(
+                    "mad.lo.u32 {row}, {row}, {}, {cell};",
+                    super::voxcpm2::CACHE_BLOCK
+                ));
+                k.line(format!("mad.lo.u32 {row}, {row}, {width}, {i};"));
+                k.line(format!("mad.wide.u32 {at}, {row}, 2, {dest};"));
+                k.line(format!("cvt.rn.f16.f32 {hl}, {a};"));
+                k.line(format!("cvt.rn.f16.f32 {hh}, {b};"));
+                k.line(format!("@{store} st.global.b16 [{at}], {hl};"));
+                k.line(format!("@{store} st.global.b16 [{at}+{}], {hh};", 2 * HALF));
+            }
+        }
+    }
+}
+
+/// **The plane row a fused epilogue's logical row `row` reads**, in place ([`StepEpilogue`]'s orders; `half_n` the gate
+/// rows of [`StepEpilogue::SiluGate`]); nothing for [`StepEpilogue::Store`].
+fn emit_plane_row(k: &mut KernelBuilder, epilogue: StepEpilogue, row: Reg, half_n: Reg) {
+    if epilogue == StepEpilogue::Store {
+        return;
+    }
+    let (w, tile, low) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    // logical row 16 T + w: 8 T + w % 8, and the second half of the fragment's rows (w / 8) on
+    k.line(format!("and.b32 {w}, {row}, 15;"));
+    k.line(format!("shr.u32 {tile}, {row}, 4;"));
+    k.line(format!("shl.b32 {row}, {tile}, 3;"));
+    k.line(format!("and.b32 {low}, {w}, 7;"));
+    k.line(format!("add.u32 {row}, {row}, {low};"));
+    k.line(format!("shr.u32 {w}, {w}, 3;"));
+    if epilogue == StepEpilogue::SiluGate {
+        k.line(format!("mad.lo.u32 {row}, {w}, {half_n}, {row};"));
+    } else {
+        // head T / 8 of 128 rows: 8 T + 64 (T / 8) = 128 (T / 8) + 8 (T % 8), then the pair's half 64 rows on
+        k.line(format!("shr.u32 {tile}, {tile}, 3;"));
+        k.line(format!("mad.lo.u32 {row}, {tile}, 64, {row};"));
+        k.line(format!("mad.lo.u32 {row}, {w}, 64, {row};"));
+    }
+}
+
 /// Bytes of one 256-column step of a drafter image row (`tenta_execution_artifact::DFLASH_Q8_STEP_BYTES`): eight `f16`
 /// scales, then the codes.
 const STEP_BYTES: u32 = 272;
@@ -466,9 +826,17 @@ const STEP_BYTES: u32 = 272;
 const STEP_GROUP_ROWS: u32 = 32;
 
 #[allow(clippy::too_many_lines)]
-fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel, EmitError> {
+fn build(
+    target: Target,
+    weights: Weights,
+    shape: Geometry,
+    epilogue: StepEpilogue,
+) -> Result<PtxKernel, EmitError> {
     let affine = weights == Weights::Affine;
     let steps_layout = weights == Weights::Steps;
+    let fused = epilogue != StepEpilogue::Store;
+    // a fused epilogue reads a step plane ([`q8_step_gemm_f16_fused`])
+    debug_assert!(!fused || steps_layout);
     let StageLayout {
         bps,
         b_row_bytes,
@@ -500,7 +868,8 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         (Weights::Steps, _) => "q8_step_gemm_f16",
     };
     let frags = shape.frags as usize;
-    let mut k = KernelBuilder::new(target, name)?;
+    let name = format!("{name}{}", epilogue.suffix());
+    let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([threads, 1, 1])?;
     if stages * stage_bytes > 48 * 1024 {
         k.shared(0, stages * stage_bytes);
@@ -512,11 +881,21 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         Weights::TileMajor => &["w_codes", "w_scale", "x", "out"],
         Weights::Steps => &["w_codes", "x", "out"],
     };
-    for name in pointers {
+    let rope_pointers: &[&str] = if epilogue == StepEpilogue::RopeStore {
+        &["rope", "positions", "places", "keys", "values"]
+    } else {
+        &[]
+    };
+    for name in pointers.iter().chain(rope_pointers) {
         k.param(name, ArgKind::Ptr)?;
     }
     for name in ["k", "n", "m"] {
         k.param(name, ArgKind::U32)?;
+    }
+    if epilogue == StepEpilogue::RopeStore {
+        for name in ["q_heads", "kv_heads"] {
+            k.param(name, ArgKind::U32)?;
+        }
     }
     let (w_codes, x, out) = (k.ld_param("w_codes")?, k.ld_param("x")?, k.ld_param("out")?);
     let w_scale = if steps_layout {
@@ -619,6 +998,8 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
     // a drafter image's steps: the step row of the lane's row `g` of its warp's tile (its word at column `4t` folded in),
     // the rows' group stride, and the next block a copy issues
     let (step_stride, next_block) = (r(&mut k), r(&mut k));
+    // a fused plane's gate rows, and the bytes from a lane's row to its second
+    let (half_n, pair_off) = (r(&mut k), rd(&mut k));
     if steps_layout {
         let (tile, lane_p, row, wide) = (r(&mut k), r(&mut k), r(&mut k), rd(&mut k));
         k.line(format!("shr.u32 {step_stride}, {kk}, 8;"));
@@ -626,6 +1007,20 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             "mul.lo.u32 {step_stride}, {step_stride}, {};",
             STEP_GROUP_ROWS * STEP_BYTES
         ));
+        if fused {
+            // a lane's second row of a fused plane: the up row `n / 2` rows on, or the pair's `i + 64` two groups on
+            k.line(format!("shr.u32 {half_n}, {n}, 1;"));
+            let groups = r(&mut k);
+            if epilogue == StepEpilogue::SiluGate {
+                k.line(format!(
+                    "shr.u32 {groups}, {half_n}, {};",
+                    STEP_GROUP_ROWS.trailing_zeros()
+                ));
+            } else {
+                k.line(format!("mov.u32 {groups}, {};", 64 / STEP_GROUP_ROWS));
+            }
+            k.line(format!("mul.wide.u32 {pair_off}, {groups}, {step_stride};"));
+        }
         for f in 0..frags {
             let (ga, da) = (gas[f], das[f]);
             k.line(format!("shr.u32 {tile}, {tid}, 5;"));
@@ -649,6 +1044,7 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
                 k.line(format!("shl.b32 {row}, {tile}, 4;"));
                 k.line(format!("shr.u32 {tmp}, {lane_p}, 1;"));
                 k.line(format!("add.u32 {row}, {row}, {tmp};"));
+                emit_plane_row(&mut k, epilogue, row, half_n);
                 k.line(format!("shr.u32 {tmp}, {row}, 5;"));
                 k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
                 k.line(format!("add.u64 {ga}, {w_codes}, {wide};"));
@@ -669,6 +1065,7 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             k.line(format!("shl.b32 {row}, {tile}, 4;"));
             k.line(format!("shr.u32 {tmp}, {lane_p}, 2;"));
             k.line(format!("add.u32 {row}, {row}, {tmp};"));
+            emit_plane_row(&mut k, epilogue, row, half_n);
             k.line(format!("shr.u32 {tmp}, {row}, 5;"));
             k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
             k.line(format!("add.u64 {ga}, {w_codes}, {wide};"));
@@ -759,6 +1156,7 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
             k.line(format!("mad.wide.u32 {gs}, {row}, 4, {w_scale};"));
         } else {
             // the row's first step: its scales are the step's first 16 bytes
+            emit_plane_row(&mut k, epilogue, row, half_n);
             let wide = rd(&mut k);
             k.line(format!("shr.u32 {tmp}, {row}, 5;"));
             k.line(format!("mul.wide.u32 {wide}, {tmp}, {step_stride};"));
@@ -789,6 +1187,7 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         k.line(format!("add.u32 {dxs}, {dxs}, {sx_off};"));
     }
     let (step_at, step_off, step_tmp) = (rd(&mut k), r(&mut k), r(&mut k));
+    let pair_at = rd(&mut k);
     let issue = |k: &mut KernelBuilder, stage: Reg, dst: Reg| {
         for (&ga, &da) in gas.iter().zip(&das) {
             for block in 0..bps {
@@ -813,6 +1212,21 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
                         k.line(format!(
                             "cp.async.cg.shared.global [{dst}], [{step_at}], 16;"
                         ));
+                        continue;
+                    }
+                    if fused {
+                        // the second row `pair_off` bytes on (another group of the plane)
+                        k.line(format!("add.u64 {pair_at}, {step_at}, {pair_off};"));
+                        for (word, (from, at)) in
+                            [(step_at, 0), (pair_at, 0), (step_at, 16), (pair_at, 16)]
+                                .into_iter()
+                                .enumerate()
+                        {
+                            k.line(format!(
+                                "cp.async.ca.shared.global [{dst}+{}], [{from}+{at}], 4;",
+                                4 * word
+                            ));
+                        }
                         continue;
                     }
                     for (word, at) in [0, 8 * STEP_BYTES, 16, 8 * STEP_BYTES + 16]
@@ -1260,8 +1674,13 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
     let (row0, row1, tok0, tok1, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     let (okr0, okr1, okt0, okt1, ok) = (pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k));
     let addr = rd(&mut k);
+    let rope = (epilogue == StepEpilogue::RopeStore).then(|| RopeOperands::load(&mut k));
     k.line(format!("add.u32 {tmp}, {t}, {t};"));
     k.line(format!("add.u32 {tmp}, {tmp}, {tok_base};"));
+    let rope_tokens = rope
+        .as_ref()
+        .map(|rope| rope.tokens(&mut k, tmp, tiles, m))
+        .unwrap_or_default();
     for f in 0..frags {
         k.line(format!(
             "mad.lo.u32 {row0}, {wid}, {}, {row_base};",
@@ -1272,21 +1691,70 @@ fn build(target: Target, weights: Weights, shape: Geometry) -> Result<PtxKernel,
         k.line(format!("add.u32 {row1}, {row0}, 8;"));
         k.line(format!("setp.lt.u32 {okr0}, {row0}, {n};"));
         k.line(format!("setp.lt.u32 {okr1}, {row1}, {n};"));
-        for (j, c) in acc[f * tiles..(f + 1) * tiles].iter().enumerate() {
-            k.line(format!("add.u32 {tok0}, {tmp}, {};", 8 * j));
+        // a fused plane's two rows of the thread: gate j and up j, or a head's pair i and i + 64 (logical row0 < n holds both)
+        let pair = if fused {
+            let (j, head) = (r(&mut k), r(&mut k));
+            k.line(format!("shr.u32 {head}, {row0}, 4;"));
+            k.line(format!("and.b32 {idx}, {row0}, 7;"));
+            if epilogue == StepEpilogue::SiluGate {
+                k.line(format!("mad.lo.u32 {j}, {head}, 8, {idx};"));
+            } else {
+                // the pair's i = 8 (T % 8) + g of head T / 8
+                k.line(format!("and.b32 {j}, {head}, 7;"));
+                k.line(format!("mad.lo.u32 {j}, {j}, 8, {idx};"));
+                k.line(format!("shr.u32 {head}, {head}, 3;"));
+            }
+            Some((j, head))
+        } else {
+            None
+        };
+        if let (Some(rope), Some((i, head))) = (rope.as_ref(), pair)
+            && epilogue == StepEpilogue::RopeStore
+        {
+            rope.emit_fragment(
+                &mut k,
+                &acc[f * tiles..(f + 1) * tiles],
+                &rope_tokens,
+                (i, head, okr0),
+                (n, out),
+            );
+            continue;
+        }
+        for (jt, c) in acc[f * tiles..(f + 1) * tiles].iter().enumerate() {
+            k.line(format!("add.u32 {tok0}, {tmp}, {};", 8 * jt));
             k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
             k.line(format!("setp.lt.u32 {okt0}, {tok0}, {m};"));
             k.line(format!("setp.lt.u32 {okt1}, {tok1}, {m};"));
-            for (value, token, row, okr, okt) in [
-                (c[0], tok0, row0, okr0, okt0),
-                (c[1], tok1, row0, okr0, okt1),
-                (c[2], tok0, row1, okr1, okt0),
-                (c[3], tok1, row1, okr1, okt1),
-            ] {
-                k.line(format!("and.pred {ok}, {okr}, {okt};"));
-                k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
-                k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-                k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+            match (epilogue, pair) {
+                (StepEpilogue::SiluGate, Some((j, _))) => {
+                    // out[token][j] = silu(gate) up, `f16`, n / 2 a row (`vox_silu_gate`'s instructions)
+                    for (gate, up, token, okt) in
+                        [(c[0], c[2], tok0, okt0), (c[1], c[3], tok1, okt1)]
+                    {
+                        k.line(format!("and.pred {ok}, {okr0}, {okt};"));
+                        let res = super::elementwise::emit_silu_gate(&mut k, gate, up);
+                        let h = k.reg(RegClass::B16);
+                        k.line(format!("cvt.rn.f16.f32 {h}, {res};"));
+                        k.line(format!("mad.lo.u32 {idx}, {token}, {half_n}, {j};"));
+                        k.line(format!("mad.wide.u32 {addr}, {idx}, 2, {out};"));
+                        k.line(format!("@{ok} st.global.b16 [{addr}], {h};"));
+                    }
+                }
+                // stored by `emit_fragment` above
+                (StepEpilogue::RopeStore, Some(_)) => {}
+                _ => {
+                    for (value, token, row, okr, okt) in [
+                        (c[0], tok0, row0, okr0, okt0),
+                        (c[1], tok1, row0, okr0, okt1),
+                        (c[2], tok0, row1, okr1, okt0),
+                        (c[3], tok1, row1, okr1, okt1),
+                    ] {
+                        k.line(format!("and.pred {ok}, {okr}, {okt};"));
+                        k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
+                        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+                        k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+                    }
+                }
             }
         }
     }

@@ -1350,6 +1350,233 @@ fn the_step_tiles_answer_the_same_bits() {
     }
 }
 
+/// **Every step tile's fused epilogues answer the product and the kernel that followed it, bit for bit**: the gate and
+/// up plane's `silu(gate) up` (`vox_silu_gate` over the narrow tile's sums) and the `[q | k | v]` plane's rotation and
+/// stores (`vox_rope_store` over them: the cache's blocks, a segment's pass in place, and a pass without a table), on
+/// VoxCPM2's planes at every row count a tile takes.
+#[test]
+#[ignore = "a card test"]
+fn the_fused_epilogues_answer_the_product_and_its_kernel() {
+    const ROWS: usize = 704;
+    let (card, target) = open_card();
+    let kernels = Kernels::load(&card, target).expect("kernels");
+    let stream = card
+        .create_stream(StreamKind::blocking())
+        .expect("a stream");
+    let bytes_of = |buffer: &DeviceBuffer, bytes: usize| -> Vec<u8> {
+        let mut out = vec![0u8; bytes];
+        buffer
+            .view(0, bytes)
+            .expect("a view")
+            .read(&mut out)
+            .expect("the read");
+        out
+    };
+    let weights_of = |k: usize, n: usize| {
+        let steps: Vec<u8> = (0..n * k / 256 * 272)
+            .map(|i| match i % 272 {
+                s if s < 16 => [0x00, 0x1c][s % 2],
+                _ => (i * 7 % 251) as u8,
+            })
+            .collect();
+        upload(&card, &steps).expect("weights")
+    };
+    let x_of = |k: usize| {
+        let x: Vec<u8> = (0..ROWS * k)
+            .flat_map(|i| f16_bits(noise(i, 9)).to_le_bytes())
+            .collect();
+        upload(&card, &x).expect("x")
+    };
+    let rows_counts = [1usize, 7, 22, 44, 88, 130, 176, 257, 385, 704];
+    let narrow = |weights: &DeviceBuffer,
+                  x: &DeviceBuffer,
+                  out: &DeviceBuffer,
+                  k: usize,
+                  n: usize,
+                  rows: usize| {
+        launch(
+            &kernels.step,
+            q8_gemm_f16::f16_launch_config(k as u32, n as u32, rows as u32),
+            &[
+                Arg::Ptr(weights),
+                Arg::Ptr(x),
+                Arg::Ptr(out),
+                Arg::U32(k as u32),
+                Arg::U32(n as u32),
+                Arg::U32(rows as u32),
+            ],
+            &stream,
+        )
+        .expect("the product");
+    };
+    // the gate and up planes: the LMs' and the DiT's
+    for (k, ffn) in [(2048usize, 6144usize), (1024, 4096)] {
+        let n = 2 * ffn;
+        let (weights, x) = (weights_of(k, n), x_of(k));
+        let sums = card.alloc(ROWS * n * 4).expect("sums");
+        let (gated, fused) = (
+            card.alloc(ROWS * ffn * 2).expect("gated"),
+            card.alloc(ROWS * ffn * 2).expect("fused"),
+        );
+        for rows in rows_counts {
+            narrow(&weights, &x, &sums, k, n, rows);
+            gated.fill(0).expect("zero");
+            launch(
+                &kernels.silu_gate,
+                vk::flat_launch((rows * ffn) as u32),
+                &[
+                    Arg::Ptr(&sums),
+                    Arg::Ptr(&gated),
+                    Arg::U32(ffn as u32),
+                    Arg::U32(rows as u32),
+                ],
+                &stream,
+            )
+            .expect("silu");
+            stream.synchronize().expect("sync");
+            let expected = bytes_of(&gated, rows * ffn * 2);
+            for tile in StepTile::ALL {
+                let Some(config) = tile.launch_config(k as u32, n as u32, rows as u32) else {
+                    continue;
+                };
+                fused.fill(0xff).expect("poison");
+                launch(
+                    kernels.step_function(tile, StepEpilogue::SiluGate),
+                    Some(config),
+                    &[
+                        Arg::Ptr(&weights),
+                        Arg::Ptr(&x),
+                        Arg::Ptr(&fused),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(rows as u32),
+                    ],
+                    &stream,
+                )
+                .expect("the fused product");
+                stream.synchronize().expect("sync");
+                assert!(
+                    bytes_of(&fused, rows * ffn * 2) == expected,
+                    "silu {tile:?} k {k} ffn {ffn} m {rows}"
+                );
+            }
+        }
+        eprintln!("k {k} ffn {ffn}: every tile's gate epilogue answers vox_silu_gate's bits");
+    }
+    // the [q | k | v] planes: sixteen query heads and two key and value heads of 128
+    let (q_heads, kv_heads) = (16usize, 2usize);
+    let n = (q_heads + 2 * kv_heads) * 128;
+    let positions_count = 2048usize;
+    let table: Vec<f32> = (0..positions_count * 128).map(|i| noise(i, 31)).collect();
+    let table = upload(&card, &floats_bytes(&table)).expect("the table");
+    let positions: Vec<u8> = (0..ROWS)
+        .flat_map(|r| (((r * 37) % positions_count) as u32).to_le_bytes())
+        .collect();
+    let positions = upload(&card, &positions).expect("positions");
+    // each row's place: block r / 16 reversed, its slot r % 16
+    let blocks = ROWS.div_ceil(16);
+    let places: Vec<u8> = (0..ROWS)
+        .flat_map(|r| (((blocks - 1 - r / 16) * 16 + r % 16) as u32).to_le_bytes())
+        .collect();
+    let places = upload(&card, &places).expect("places");
+    let cache_bytes = blocks * kv_heads * 16 * 128 * 2;
+    for k in [2048usize, 1024] {
+        let (weights, x) = (weights_of(k, n), x_of(k));
+        let (expected_qkv, fused_qkv) = (
+            card.alloc(ROWS * n * 4).expect("qkv"),
+            card.alloc(ROWS * n * 4).expect("qkv"),
+        );
+        let caches: Vec<DeviceBuffer> = (0..4)
+            .map(|_| card.alloc(cache_bytes).expect("a cache"))
+            .collect();
+        for rows in rows_counts {
+            for (mode, rope, cached) in [
+                ("cache", true, true),
+                ("segments", true, false),
+                ("no table", false, false),
+            ] {
+                let rope = if rope { table.address() } else { 0 };
+                let (keys, values) = if cached {
+                    (caches[0].address(), caches[1].address())
+                } else {
+                    (0, 0)
+                };
+                let places = if cached { places.address() } else { 0 };
+                for cache in &caches {
+                    cache.fill(0).expect("zero");
+                }
+                narrow(&weights, &x, &expected_qkv, k, n, rows);
+                launch(
+                    &kernels.rope_store,
+                    vk::rope_store_launch(rows as u32, q_heads as u32, kv_heads as u32),
+                    &[
+                        Arg::Ptr(&expected_qkv),
+                        Arg::U64(rope),
+                        Arg::Ptr(&positions),
+                        Arg::U64(places),
+                        Arg::U64(keys),
+                        Arg::U64(values),
+                        Arg::U32(q_heads as u32),
+                        Arg::U32(kv_heads as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(rows as u32),
+                    ],
+                    &stream,
+                )
+                .expect("the rotation");
+                stream.synchronize().expect("sync");
+                let expected = (
+                    bytes_of(&expected_qkv, rows * n * 4),
+                    bytes_of(&caches[0], cache_bytes),
+                    bytes_of(&caches[1], cache_bytes),
+                );
+                let (fused_keys, fused_values) = if cached {
+                    (caches[2].address(), caches[3].address())
+                } else {
+                    (0, 0)
+                };
+                for tile in StepTile::ALL {
+                    let Some(config) = tile.launch_config(k as u32, n as u32, rows as u32) else {
+                        continue;
+                    };
+                    fused_qkv.fill(0xff).expect("poison");
+                    caches[2].fill(0).expect("zero");
+                    caches[3].fill(0).expect("zero");
+                    launch(
+                        kernels.step_function(tile, StepEpilogue::RopeStore),
+                        Some(config),
+                        &[
+                            Arg::Ptr(&weights),
+                            Arg::Ptr(&x),
+                            Arg::Ptr(&fused_qkv),
+                            Arg::U64(rope),
+                            Arg::U64(positions.address()),
+                            Arg::U64(places),
+                            Arg::U64(fused_keys),
+                            Arg::U64(fused_values),
+                            Arg::U32(k as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(rows as u32),
+                            Arg::U32(q_heads as u32),
+                            Arg::U32(kv_heads as u32),
+                        ],
+                        &stream,
+                    )
+                    .expect("the fused product");
+                    stream.synchronize().expect("sync");
+                    let answer = (
+                        bytes_of(&fused_qkv, rows * n * 4),
+                        bytes_of(&caches[2], cache_bytes),
+                        bytes_of(&caches[3], cache_bytes),
+                    );
+                    assert!(answer == expected, "rope {mode} {tile:?} k {k} m {rows}");
+                }
+            }
+        }
+        eprintln!("k {k} n {n}: every tile's rope epilogue answers vox_rope_store's bits");
+    }
+}
+
 /// **A round timed** (diagnostic): the walk of 1 to 16 seats back into the LMs, their patch and its samples, launched one by one
 /// and replayed as one recorded graph, the replay's answers the launches' bit for bit.
 #[test]

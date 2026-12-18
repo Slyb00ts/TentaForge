@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
+use crate::emitter::kernels::q8_gemm_f16::{StepEpilogue, StepTile};
 use crate::emitter::kernels::voxcpm2::{self as vk, Activation};
 use crate::emitter::kernels::{f16_gemm, paged_flash, q8_gemm_f16};
 use crate::engine::held::{self, Held, HeldKind};
@@ -582,6 +583,10 @@ struct Kernels {
     step_pairs: Function,
     step_pairs_half: Function,
     step_pairs_half_short: Function,
+    /// The step tiles with the fused gate's activation and with the fused rotation and cache stores
+    /// ([`q8_gemm_f16::StepEpilogue`]), in [`q8_gemm_f16::StepTile::ALL`]'s order.
+    step_silu_gate: Vec<Function>,
+    step_rope_store: Vec<Function>,
     half: Function,
     half_matvec: [Function; 3],
     multiprocessors: u32,
@@ -652,6 +657,34 @@ impl Kernels {
                 e(q8_gemm_f16::q8_step_gemm_f16_wide(target))?,
                 &mut keep,
             )?,
+            step_silu_gate: StepTile::ALL
+                .iter()
+                .map(|&tile| {
+                    load_kernel(
+                        card,
+                        e(q8_gemm_f16::q8_step_gemm_f16_fused(
+                            target,
+                            tile,
+                            StepEpilogue::SiluGate,
+                        ))?,
+                        &mut keep,
+                    )
+                })
+                .collect::<R<Vec<_>>>()?,
+            step_rope_store: StepTile::ALL
+                .iter()
+                .map(|&tile| {
+                    load_kernel(
+                        card,
+                        e(q8_gemm_f16::q8_step_gemm_f16_fused(
+                            target,
+                            tile,
+                            StepEpilogue::RopeStore,
+                        ))?,
+                        &mut keep,
+                    )
+                })
+                .collect::<R<Vec<_>>>()?,
             half: load_kernel(card, e(f16_gemm::f16_gemm_tiled(target))?, &mut keep)?,
             half_matvec: [
                 load_kernel(card, e(f16_gemm::f16_matvec_tiled(target, 1))?, &mut keep)?,
@@ -700,6 +733,45 @@ impl Kernels {
         })
     }
 
+    /// **The step tile a product of `m` tokens against `n` rows of `k` runs**: the tiny tile within its target's row, the
+    /// small one, a pairs tile within its target's row, the wide tile where its grid fills the card, else the narrow
+    /// one. Every tile answers a row's bits whatever its launch holds.
+    fn step_tile(&self, n: u32, k: u32, m: u32) -> StepTile {
+        if tiny_step(self.tiny, n, k, m) && q8_gemm_f16::f16_tiny_launch_config(k, n, m).is_some() {
+            StepTile::Tiny
+        } else if small_step(n, m) && q8_gemm_f16::f16_small_launch_config(k, n, m).is_some() {
+            StepTile::Small
+        } else if let Some(tile) = pairs_step(self.pairs, n, k, m) {
+            match tile {
+                PairsTile::Pairs => StepTile::Pairs,
+                PairsTile::Half => StepTile::PairsHalf,
+                PairsTile::HalfShort => StepTile::PairsHalfShort,
+            }
+        } else if q8_gemm_f16::step_wide(n, m, self.multiprocessors) {
+            StepTile::Wide
+        } else {
+            StepTile::Narrow
+        }
+    }
+
+    /// The kernel of step tile `tile` with `epilogue`.
+    fn step_function(&self, tile: StepTile, epilogue: StepEpilogue) -> &Function {
+        let at = StepTile::ALL.iter().position(|&t| t == tile).unwrap_or(0);
+        match epilogue {
+            StepEpilogue::SiluGate => &self.step_silu_gate[at],
+            StepEpilogue::RopeStore => &self.step_rope_store[at],
+            StepEpilogue::Store => match tile {
+                StepTile::Narrow => &self.step,
+                StepTile::Small => &self.step_small,
+                StepTile::Tiny => &self.step_tiny,
+                StepTile::Pairs => &self.step_pairs,
+                StepTile::PairsHalf => &self.step_pairs_half,
+                StepTile::PairsHalfShort => &self.step_pairs_half_short,
+                StepTile::Wide => &self.step_wide,
+            },
+        }
+    }
+
     /// The fused residual unit of `channels` channels, where one is built.
     fn unit(&self, channels: usize) -> Option<&Function> {
         self.units
@@ -743,6 +815,78 @@ fn words_bytes(values: &[u32]) -> Vec<u8> {
 
 fn word(value: usize) -> R<u32> {
     u32::try_from(value).map_err(|_| invalid(format!("{value} does not fit a kernel word")))
+}
+
+/// **The step plane a fused epilogue reads**: `product`'s where it is a step plane of exactly `n` rows, a multiple of
+/// `unit` (a head of a `[q | k | v]` plane, or twice a group of a gate and up plane: the up rows start a group), with no
+/// bias left to add; `None` runs the product and its element-wise kernel apart (a half plane).
+fn fused_step(product: &Product, n: usize, unit: usize) -> Option<u64> {
+    match product {
+        Product::Step { at, n: rows, .. }
+            if *rows == n && n.is_multiple_of(unit) && product.bias_left() == 0 =>
+        {
+            Some(*at)
+        }
+        _ => None,
+    }
+}
+
+/// **What a step product's epilogue writes** ([`StepEpilogue`]).
+enum StepWrite {
+    /// Its sums, `f32`, `n` a row.
+    Store,
+    /// A gate and up plane's `silu(gate) up`, `f16`, `n / 2` a row.
+    SiluGate,
+    /// A `[q | k | v]` plane rotated and stored ([`vk::vox_rope_store`]'s work).
+    RopeStore(RopeWrite),
+}
+
+/// The operands of [`StepWrite::RopeStore`]: the rotation table (0: none), the rows' positions and places (`u32` a row),
+/// the layer's key and value blocks (0: a segment's pass, stored in place) and the heads.
+#[derive(Clone, Copy)]
+struct RopeWrite {
+    rope: u64,
+    positions: u64,
+    places: u64,
+    keys: u64,
+    values: u64,
+    q_heads: u32,
+    kv_heads: u32,
+}
+
+impl StepWrite {
+    const fn epilogue(&self) -> StepEpilogue {
+        match self {
+            Self::Store => StepEpilogue::Store,
+            Self::SiluGate => StepEpilogue::SiluGate,
+            Self::RopeStore(_) => StepEpilogue::RopeStore,
+        }
+    }
+
+    /// The bytes of a row of `out` for a plane of `n` rows.
+    fn row_bytes(&self, n: u32) -> u64 {
+        match self {
+            Self::SiluGate => u64::from(n / 2) * 2,
+            Self::Store | Self::RopeStore(_) => u64::from(n) * 4,
+        }
+    }
+
+    /// The write of the rows past the first `rows` (their positions and places).
+    fn past(&self, rows: u64) -> Self {
+        match self {
+            Self::Store => Self::Store,
+            Self::SiluGate => Self::SiluGate,
+            Self::RopeStore(rope) => Self::RopeStore(RopeWrite {
+                positions: rope.positions + rows * 4,
+                places: if rope.places == 0 {
+                    0
+                } else {
+                    rope.places + rows * 4
+                },
+                ..*rope
+            }),
+        }
+    }
 }
 
 /// **A product on the card.**
@@ -1923,6 +2067,53 @@ impl VoxModel {
         )
     }
 
+    /// **A step product** of the plane at `at` (`k` columns, `n` rows) over `m` half rows of `x` into `out`, its sums
+    /// written by `write`'s epilogue ([`StepWrite`]): the tile [`Kernels::step_tile`] picks, or the whole 128s wide and the
+    /// tail on its own tile ([`wide_before_a_tail`]). Every tile and epilogue answers a row's bits whatever its launch holds.
+    fn step_product(
+        &self,
+        stream: &Stream,
+        (at, k, n): (u64, u32, u32),
+        x: u64,
+        m: u32,
+        out: u64,
+        write: &StepWrite,
+    ) -> R<()> {
+        if let Some(main) =
+            wide_before_a_tail(self.kernels.pairs, n, k, m, self.kernels.multiprocessors)
+        {
+            // the whole 128s wide, then the tail's rows (`f16` in) on their own tile
+            self.step_product(stream, (at, k, n), x, main, out, write)?;
+            let rows = u64::from(main);
+            return self.step_product(
+                stream,
+                (at, k, n),
+                x + rows * u64::from(k) * 2,
+                m - main,
+                out + rows * write.row_bytes(n),
+                &write.past(rows),
+            );
+        }
+        let tile = self.kernels.step_tile(n, k, m);
+        let config = tile.launch_config(k, n, m);
+        let function = self.kernels.step_function(tile, write.epilogue());
+        let mut args = vec![Arg::U64(at), Arg::U64(x), Arg::U64(out)];
+        if let StepWrite::RopeStore(rope) = write {
+            args.extend([
+                Arg::U64(rope.rope),
+                Arg::U64(rope.positions),
+                Arg::U64(rope.places),
+                Arg::U64(rope.keys),
+                Arg::U64(rope.values),
+            ]);
+        }
+        args.extend([Arg::U32(k), Arg::U32(n), Arg::U32(m)]);
+        if let StepWrite::RopeStore(rope) = write {
+            args.extend([Arg::U32(rope.q_heads), Arg::U32(rope.kv_heads)]);
+        }
+        launch(function, config, &args, stream)
+    }
+
     /// **A product over `m` rows**: `x` half rows of `k` (a step or half product) or `f32` rows `x_stride` apart (the row
     /// product), into `out` (`f32`; `out_stride` floats a row for the row product, `n` for the others). The row product
     /// adds its bias and `residual`; the half product its bias; a step product's bias is left to the caller
@@ -1945,72 +2136,7 @@ impl VoxModel {
                 if residual.is_some() || out_stride != product.n() {
                     return Err(invalid("a step product writes dense rows of its own"));
                 }
-                if let Some(main) =
-                    wide_before_a_tail(self.kernels.pairs, n, k, m32, self.kernels.multiprocessors)
-                {
-                    // the whole 128s wide, then the tail's rows (`f16` in, `f32` out) on their own tile
-                    let main = main as usize;
-                    self.product_leaving_bias(
-                        stream, product, x, x_stride, main, None, out, out_stride,
-                    )?;
-                    return self.product_leaving_bias(
-                        stream,
-                        product,
-                        x + (main * product.k() * 2) as u64,
-                        x_stride,
-                        m - main,
-                        None,
-                        out + (main * out_stride * 4) as u64,
-                        out_stride,
-                    );
-                }
-                let (function, config) = if tiny_step(self.kernels.tiny, n, k, m32)
-                    && let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k, n, m32)
-                {
-                    (&self.kernels.step_tiny, Some(config))
-                } else if small_step(n, m32)
-                    && let Some(config) = q8_gemm_f16::f16_small_launch_config(k, n, m32)
-                {
-                    (&self.kernels.step_small, Some(config))
-                } else if let Some(tile) = pairs_step(self.kernels.pairs, n, k, m32) {
-                    match tile {
-                        PairsTile::Pairs => (
-                            &self.kernels.step_pairs,
-                            q8_gemm_f16::f16_step_pairs_launch_config(k, n, m32),
-                        ),
-                        PairsTile::Half => (
-                            &self.kernels.step_pairs_half,
-                            q8_gemm_f16::f16_step_pairs_half_launch_config(k, n, m32),
-                        ),
-                        PairsTile::HalfShort => (
-                            &self.kernels.step_pairs_half_short,
-                            q8_gemm_f16::f16_step_pairs_half_short_launch_config(k, n, m32),
-                        ),
-                    }
-                } else if q8_gemm_f16::step_wide(n, m32, self.kernels.multiprocessors) {
-                    (
-                        &self.kernels.step_wide,
-                        q8_gemm_f16::f16_step_wide_launch_config(k, n, m32),
-                    )
-                } else {
-                    (
-                        &self.kernels.step,
-                        q8_gemm_f16::f16_launch_config(k, n, m32),
-                    )
-                };
-                launch(
-                    function,
-                    config,
-                    &[
-                        Arg::U64(*at),
-                        Arg::U64(x),
-                        Arg::U64(out),
-                        Arg::U32(k),
-                        Arg::U32(n),
-                        Arg::U32(m32),
-                    ],
-                    stream,
-                )
+                self.step_product(stream, (*at, k, n), x, m32, out, &StepWrite::Store)
             }
             Product::Half { tiles, bias, .. } => {
                 if residual.is_some() || out_stride != product.n() {
@@ -2202,16 +2328,6 @@ impl VoxModel {
         for (index, layer) in stack.layers.iter().enumerate() {
             let add = if index == 0 { 0 } else { branch };
             self.add_rms(stream, h, add, &layer.attn_norm, (0, half), m, width, d.eps)?;
-            self.product(
-                stream,
-                &layer.qkv,
-                half,
-                width,
-                m,
-                None,
-                scratch.qkv.address(),
-                qkv_width,
-            )?;
             let (rope, positions, places, keys, values) = match mixing {
                 Mixing::Cache { rows, pool, which } => {
                     let [keys, values] = &pool.layers[*which][index];
@@ -2225,23 +2341,56 @@ impl VoxModel {
                 }
                 Mixing::Segments { positions, .. } => (d.rope, *positions, 0, 0, 0),
             };
-            launch(
-                &self.kernels.rope_store,
-                vk::rope_store_launch(word(m)?, word(d.heads)?, word(d.kv_heads)?),
-                &[
-                    Arg::Ptr(&scratch.qkv),
-                    Arg::U64(if rope { self.rope.address() } else { 0 }),
-                    Arg::Ptr(positions),
-                    Arg::U64(places),
-                    Arg::U64(keys),
-                    Arg::U64(values),
-                    Arg::U32(word(d.heads)?),
-                    Arg::U32(word(d.kv_heads)?),
-                    Arg::U32(word(qkv_width)?),
-                    Arg::U32(word(m)?),
-                ],
-                stream,
-            )?;
+            let rope = if rope { self.rope.address() } else { 0 };
+            if let Some(at) = fused_step(&layer.qkv, qkv_width, vk::HEAD_WIDTH as usize) {
+                // the product's epilogue rotates and stores (`vox_rope_store`'s instructions, its bits)
+                let write = StepWrite::RopeStore(RopeWrite {
+                    rope,
+                    positions: positions.address(),
+                    places,
+                    keys,
+                    values,
+                    q_heads: word(d.heads)?,
+                    kv_heads: word(d.kv_heads)?,
+                });
+                let (k, n) = (word(layer.qkv.k())?, word(qkv_width)?);
+                self.step_product(
+                    stream,
+                    (at, k, n),
+                    half,
+                    word(m)?,
+                    scratch.qkv.address(),
+                    &write,
+                )?;
+            } else {
+                self.product(
+                    stream,
+                    &layer.qkv,
+                    half,
+                    width,
+                    m,
+                    None,
+                    scratch.qkv.address(),
+                    qkv_width,
+                )?;
+                launch(
+                    &self.kernels.rope_store,
+                    vk::rope_store_launch(word(m)?, word(d.heads)?, word(d.kv_heads)?),
+                    &[
+                        Arg::Ptr(&scratch.qkv),
+                        Arg::U64(rope),
+                        Arg::Ptr(positions),
+                        Arg::U64(places),
+                        Arg::U64(keys),
+                        Arg::U64(values),
+                        Arg::U32(word(d.heads)?),
+                        Arg::U32(word(d.kv_heads)?),
+                        Arg::U32(word(qkv_width)?),
+                        Arg::U32(word(m)?),
+                    ],
+                    stream,
+                )?;
+            }
             match mixing {
                 Mixing::Cache { rows, pool, .. } => match &rows.tiles {
                     Some((tiles, count)) => launch(
@@ -2313,28 +2462,45 @@ impl VoxModel {
                 width,
                 d.eps,
             )?;
-            self.product(
-                stream,
-                &layer.gate_up,
-                half,
-                width,
-                m,
-                None,
-                scratch.gate_up.address(),
-                2 * d.ffn,
-            )?;
-            launch(
-                &self.kernels.silu_gate,
-                vk::flat_launch(word(m * d.ffn)?),
-                &[
-                    Arg::Ptr(&scratch.gate_up),
-                    Arg::U64(half),
-                    Arg::U32(word(d.ffn)?),
-                    Arg::U32(word(m)?),
-                ],
-                stream,
-            )?;
-            self.product(stream, &layer.down, half, d.ffn, m, None, branch, width)?;
+            let down_in = if let Some(at) = fused_step(&layer.gate_up, 2 * d.ffn, 64) {
+                // the product's epilogue writes silu(gate) up as the down product's half operand (`vox_silu_gate`'s
+                // bits), beside the operand it reads
+                let (k, n) = (word(layer.gate_up.k())?, word(2 * d.ffn)?);
+                let gated = scratch.gate_up.address();
+                self.step_product(
+                    stream,
+                    (at, k, n),
+                    half,
+                    word(m)?,
+                    gated,
+                    &StepWrite::SiluGate,
+                )?;
+                gated
+            } else {
+                self.product(
+                    stream,
+                    &layer.gate_up,
+                    half,
+                    width,
+                    m,
+                    None,
+                    scratch.gate_up.address(),
+                    2 * d.ffn,
+                )?;
+                launch(
+                    &self.kernels.silu_gate,
+                    vk::flat_launch(word(m * d.ffn)?),
+                    &[
+                        Arg::Ptr(&scratch.gate_up),
+                        Arg::U64(half),
+                        Arg::U32(word(d.ffn)?),
+                        Arg::U32(word(m)?),
+                    ],
+                    stream,
+                )?;
+                half
+            };
+            self.product(stream, &layer.down, down_in, d.ffn, m, None, branch, width)?;
         }
         self.add_rms(
             stream,
