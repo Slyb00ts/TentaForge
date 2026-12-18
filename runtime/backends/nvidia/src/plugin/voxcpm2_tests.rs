@@ -214,7 +214,7 @@ fn voxcpm2_served_through_the_speech_words() {
 
     let floats = (info.latent_width * info.patch_frames) as usize;
     let samples = info.patch_samples as usize;
-    let (mut first, mut other_first) = (Vec::new(), Vec::new());
+    let (mut first, mut other_cold) = (Vec::new(), Vec::new());
     for patch in 0..4_u32 {
         let noises: Vec<Vec<f32>> = [case.seed, case.seed + 17]
             .iter()
@@ -253,7 +253,9 @@ fn voxcpm2_served_through_the_speech_words() {
         assert_eq!(stop, 0);
         if patch == 0 {
             first.clone_from(&out[1]);
-            other_first.clone_from(&out[0]);
+        }
+        if patch < 3 {
+            other_cold.push(out[0].clone());
         }
         if patch == 3 {
             assert_eq!(
@@ -269,33 +271,36 @@ fn voxcpm2_served_through_the_speech_words() {
     eprintln!("the station sentence's first patch {distance:.3e} from the oracle");
     assert!(distance < 5e-2);
 
-    // **a seat lent again without its acquire** (the executor's anchor): released, prefilled again, its record taken at
-    // the prompt and zeroed, its first patch a fresh seat's bits
-    served.release_seat(other).expect("released");
+    // **a seat lent again without its acquire** (the executor's anchor): the station seat, its record dirty with the
+    // station sentence's four patches, is released and prefilled with the other request without acquire_seat; its
+    // record is zeroed at the prompt, so its first three patches are the other request's on a cold seat, bit for bit
+    served.release_seat(station).expect("released");
     served
-        .prefill_speech(other, &prefill(positions[3..].to_vec(), 1.7))
+        .prefill_speech(station, &prefill(positions[3..].to_vec(), 1.7))
         .expect("the prompt of a seat lent again");
-    let mut noise = vec![0.0_f32; floats];
-    flow::patch_noise(case.seed + 17, 0, &mut noise);
-    let mut again = vec![0.0_f32; samples];
-    let answers = served
-        .step_speech_rows(
-            &[SpeechStepInput {
-                slot: other,
-                patch: 0,
-                noise: &noise,
-            }],
-            &mut [again.as_mut_slice()],
-        )
-        .expect("its first patch");
-    assert_eq!(answers[0].status, Status::OK.0);
-    assert!(
-        again
-            .iter()
-            .zip(&other_first)
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "a seat lent again speaks a fresh seat's bits"
-    );
+    for (patch, cold) in other_cold.iter().enumerate() {
+        let mut noise = vec![0.0_f32; floats];
+        flow::patch_noise(case.seed + 17, patch as u32, &mut noise);
+        let mut again = vec![0.0_f32; samples];
+        let answers = served
+            .step_speech_rows(
+                &[SpeechStepInput {
+                    slot: station,
+                    patch: patch as u32,
+                    noise: &noise,
+                }],
+                &mut [again.as_mut_slice()],
+            )
+            .expect("a patch of the seat lent again");
+        assert_eq!(answers[0].status, Status::OK.0);
+        assert!(
+            again
+                .iter()
+                .zip(cold)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "patch {patch} of a request on a seat lent again is the same request's on a cold seat"
+        );
+    }
     // the host releases a seat's positions and blocks before its retire
     for seat in [station, other] {
         served.release_seat(seat).expect("released");

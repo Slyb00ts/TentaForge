@@ -679,7 +679,7 @@ fn a_seats_patches_are_the_same_alone_and_in_any_round() {
                 row * latent * frames,
                 latent * frames,
             ));
-            answers.push(read_at(&scratch.logits, row * 32, 2));
+            answers.push(read_at(&scratch.logits, row * model.stop_stride(), 2));
             answers.push(read_at(&vae.samples, row * 7680, 7680));
             let record = 1 % count;
             answers.push(record_read(model, &states, record, parts.lm, width));
@@ -1184,6 +1184,139 @@ fn a_round_timed() {
                 .zip(&answers[1])
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "{count} seats: the replay"
+        );
+    }
+}
+
+/// **What a round's graphs take on the card** (diagnostic): the patch graph at 1 and 32 seats under 10 and 32 flow
+/// steps and the walk graph at 1 and 32 seats, each recorded alone, its nodes and the process's card memory it took
+/// (NVML's count, the card's only process).
+#[test]
+#[ignore = "a card test (diagnostic memory)"]
+fn the_graphs_card_memory() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let station = prompt_ids(&bench.oracle, &case.ids());
+    let card = model.card();
+    let taken = |before: Option<u64>| -> String {
+        stream.synchronize().expect("the stream");
+        match (before, card.process_memory()) {
+            (Some(before), Some(after)) => format!("{}", after as i128 - before as i128),
+            _ => "unread".into(),
+        }
+    };
+    for count in [1usize, 32] {
+        let prompts = vec![station.clone(); count];
+        let pool = pool_for(model, count, 32);
+        let scratch = model.scratch(station.len(), count).expect("scratch");
+        let vae = model.vae_scratch(count).expect("the decoder");
+        let states = model.seat_states(count).expect("the records");
+        let mut seats = prefill_all(&bench, &pool, (&scratch, &states), &prompts, 32);
+        let slots = model
+            .slots(&states, &(0..count as u32).collect::<Vec<_>>())
+            .expect("the slots");
+        let rows = step_rows(model, &mut seats);
+        let mut held = Vec::new();
+        for steps in [10u32, 32] {
+            let schedule = model
+                .schedule_rows(
+                    stream,
+                    &scratch,
+                    &flow::schedule(steps),
+                    model.time_rows().expect("the time rows"),
+                )
+                .expect("the schedule");
+            stream.synchronize().expect("the schedule");
+            let before = card.process_memory();
+            let patch = VoxModel::record(stream, || {
+                model.patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+            })
+            .expect("a record")
+            .expect("the gate");
+            eprintln!(
+                "{count:2} seats, {steps:2} steps: the patch graph {} nodes, {} B",
+                patch.nodes(),
+                taken(before)
+            );
+            held.push((patch, schedule));
+        }
+        let before = card.process_memory();
+        let walk = VoxModel::record(stream, || {
+            model.walk(stream, &scratch, &states, &slots, &rows, &pool)
+        })
+        .expect("a record")
+        .expect("the gate");
+        eprintln!(
+            "{count:2} seats: the walk graph {} nodes, {} B",
+            walk.nodes(),
+            taken(before)
+        );
+        drop((walk, held));
+    }
+}
+
+/// **A round's kernels for a profiler** (diagnostic, run under `nsys`): 40 launched rounds at 1 and at 8 seats, each set
+/// after a second of idle card, so a profile's kernels split into the two sets at the last two gaps of a second.
+#[test]
+#[ignore = "a card test (diagnostic profile)"]
+fn a_round_for_the_profiler() {
+    let bench = bench();
+    let (model, case, stream) = (&bench.model, &bench.case, &bench.stream);
+    let station = prompt_ids(&bench.oracle, &case.ids());
+    let steps = flow::schedule(flow::DEFAULT_STEPS);
+    let (latent, frames) = (model.dims.latent, model.dims.patch_frames);
+    for count in [1usize, 8] {
+        let prompts = vec![station.clone(); count];
+        let pool = pool_for(model, count, 64);
+        let scratch = model.scratch(station.len(), count).expect("scratch");
+        let vae = model.vae_scratch(count).expect("the decoder");
+        let states = model.seat_states(count).expect("the records");
+        let mut seats = prefill_all(&bench, &pool, (&scratch, &states), &prompts, 64);
+        let slots = model
+            .slots(&states, &(0..count as u32).collect::<Vec<_>>())
+            .expect("the slots");
+        let schedule = model
+            .schedule_rows(
+                stream,
+                &scratch,
+                &steps,
+                model.time_rows().expect("the time rows"),
+            )
+            .expect("the schedule");
+        write_at(&scratch.cfg, 0, &vec![2.0; count]);
+        let rows = step_rows(model, &mut seats);
+        let mut noise = vec![0.0f32; count * latent * frames];
+        stream.synchronize().expect("the prompts");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let rounds = 40;
+        let begin = std::time::Instant::now();
+        for round in 0..rounds {
+            for (s, seat_noise) in noise.chunks_exact_mut(latent * frames).enumerate() {
+                flow::patch_noise(case.seed + s as u64, round, seat_noise);
+            }
+            write_at(&scratch.noise, 0, &noise);
+            if round > 0 {
+                let next: Vec<(u32, u32, u32, u32)> = seats
+                    .iter_mut()
+                    .map(|seat| {
+                        let p = seat.position;
+                        seat.position += 1;
+                        (p, seat.first * vk::CACHE_BLOCK + p, seat.first, p + 1)
+                    })
+                    .collect();
+                rows.rewrite(&next).expect("the rows");
+            }
+            model
+                .patch(stream, (&scratch, &vae), &states, &slots, &schedule)
+                .expect("the patch");
+            model
+                .walk(stream, &scratch, &states, &slots, &rows, &pool)
+                .expect("the walk");
+            stream.synchronize().expect("the round");
+        }
+        eprintln!(
+            "{count} seats: {rounds} launched rounds, {:.2} ms a round",
+            begin.elapsed().as_secs_f64() * 1e3 / f64::from(rounds)
         );
     }
 }

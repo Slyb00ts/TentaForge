@@ -22,6 +22,9 @@ use tenta_tts::voxcpm2::flow::{self, EulerStep};
 
 /// **The most positions a prompt holds** (the Apple GPU's figure: one answer of the model's facts on every backend).
 const MOST_PROMPT: usize = 2_048;
+/// **The most patches a request makes**: upstream's `max_len` of a generation (the release's contract), below the
+/// window's positions.
+const MOST_PATCHES: u32 = 2_000;
 /// One seat's request.
 #[derive(Clone, Copy, Debug)]
 struct SeatRequest {
@@ -55,6 +58,8 @@ pub(crate) struct VoxPatch {
 struct PatchCall {
     slots: Slots,
     graph: Option<RecordedGraph>,
+    /// The engine's tick at its last replay (the least recent graph is dropped first past [`GRAPH_NODES`]).
+    used: u64,
 }
 
 /// A walk's recorded call: its slots, its LM rows and its graph once recorded.
@@ -62,6 +67,8 @@ struct WalkCall {
     slots: Slots,
     rows: PassRows,
     graph: Option<RecordedGraph>,
+    /// The engine's tick at its last replay.
+    used: u64,
 }
 
 /// **The record arena**: reserved and mapped from page zero up to a frontier under the one budget, else whole.
@@ -173,6 +180,9 @@ pub(crate) struct VoxEngine {
     time_rows: DeviceBuffer,
     patches: HashMap<(usize, usize), PatchCall>,
     walks: HashMap<usize, WalkCall>,
+    /// The nodes the recorded graphs hold, at most [`GRAPH_NODES`], and the replays' clock.
+    graph_nodes: usize,
+    tick: u64,
     /// The bytes the round's step buffers (scratch, the VAE's scratch, the time rows) take on the card, an account of
     /// its ledger; declared last, so every buffer that lies in the reservation drops first.
     #[cfg(test)]
@@ -210,7 +220,9 @@ impl VoxEngine {
         let vae = model.vae_scratch(round)?;
         let time_rows = model.time_rows()?;
         let (steps_held, small_steps) = count.close();
-        let class_accounts = crate::engine::held::class_accounts(model.card(), 0, steps_held);
+        // the graphs' budget is charged at the build beside the round's step buffers, whatever is recorded
+        let class_accounts =
+            crate::engine::held::class_accounts(model.card(), 0, steps_held + graph_budget_bytes());
         let record = model.state_parts().floats * 4;
         let (states, arena) = if one_budget {
             let arena = model
@@ -256,6 +268,8 @@ impl VoxEngine {
             time_rows,
             patches: HashMap::new(),
             walks: HashMap::new(),
+            graph_nodes: 0,
+            tick: 0,
             #[cfg(test)]
             steps_held,
             _small_steps: small_steps,
@@ -296,7 +310,8 @@ impl VoxEngine {
         let positions = d.rope_positions.min(MOST_PROMPT);
         let patches = u32::try_from(d.rope_positions.saturating_sub(1))
             .unwrap_or(u32::MAX)
-            .min(SPEECH_MAX_PATCHES);
+            .min(SPEECH_MAX_PATCHES)
+            .min(MOST_PATCHES);
         let info = SpeechPatchesInfoRepr {
             struct_size: std::mem::size_of::<SpeechPatchesInfoRepr>(),
             out_sample_rate: block.out_rate,
@@ -553,7 +568,15 @@ impl VoxEngine {
             .or_else(|| (0..self.schedules.len()).find(|&at| !walked(at)))
             .ok_or_else(|| invalid("every schedule slot is walked by a live seat: the engine holds 32 schedules at once"))?;
         self.schedules[at] = None;
-        self.patches.retain(|(schedule, _), _| *schedule != at);
+        let mut freed = 0;
+        self.patches.retain(|(schedule, _), call| {
+            let keep = *schedule != at;
+            if !keep {
+                freed += call.graph.as_ref().map_or(0, RecordedGraph::nodes);
+            }
+            keep
+        });
+        self.graph_nodes -= freed;
         let slot = self.model.dims.time_slot_bytes();
         let rows = self.time_rows.alias(at * slot, slot).map_err(fail)?;
         let rows = self
@@ -739,10 +762,11 @@ impl VoxEngine {
                 .map_err(fail)?;
             self.run_patch(*schedule, &slots)?;
             self.stream.synchronize().map_err(fail)?;
-            let logits = read_floats(&self.scratch.logits, 0, count * 32)?;
+            let stride = self.model.stop_stride();
+            let logits = read_floats(&self.scratch.logits, 0, count * stride)?;
             let audio = read_floats(&self.vae.samples, 0, count * samples)?;
             for (index, (at, request)) in members.iter().enumerate() {
-                let chosen = logits[index * 32 + 1] > logits[index * 32];
+                let chosen = logits[index * stride + 1] > logits[index * stride];
                 let stop = flow::stops(
                     request.next,
                     chosen,
@@ -783,8 +807,11 @@ impl VoxEngine {
             None => PatchCall {
                 slots: self.model.slots(&self.states, slots)?,
                 graph: None,
+                used: 0,
             },
         };
+        self.tick += 1;
+        call.used = self.tick;
         let rows = &self.schedules[schedule]
             .as_ref()
             .ok_or_else(|| invalid("a schedule slot holds no schedule"))?
@@ -796,11 +823,27 @@ impl VoxEngine {
             &self.vae,
             &self.states,
         );
-        if call.graph.is_none() {
-            call.graph = VoxModel::record(stream, || {
+        let recorded = if call.graph.is_none() {
+            VoxModel::record(stream, || {
                 model.patch(stream, (scratch, vae), states, &call.slots, rows)
-            })?;
+            })?
+        } else {
+            None
+        };
+        if recorded.is_some() {
+            call.graph = self.keep_graph(recorded);
         }
+        let (model, stream, scratch, vae, states) = (
+            &self.model,
+            &self.stream,
+            &self.scratch,
+            &self.vae,
+            &self.states,
+        );
+        let rows = &self.schedules[schedule]
+            .as_ref()
+            .ok_or_else(|| invalid("a schedule slot holds no schedule"))?
+            .1;
         let ran = match &call.graph {
             Some(graph) => graph.launch(stream),
             None => model.patch(stream, (scratch, vae), states, &call.slots, rows),
@@ -809,7 +852,8 @@ impl VoxEngine {
         ran
     }
 
-    /// The walk of `seats` back into the LMs, left on the stream; each seat's held positions moved on.
+    /// **The walk of `seats` back into the LMs**, landed before the call answers (a failure of it is the call's, as the
+    /// patch's is); each seat's held positions moved on only then.
     fn run_walk(&mut self, seats: &[usize]) -> R<()> {
         let slots: Vec<u32> = seats
             .iter()
@@ -829,8 +873,11 @@ impl VoxEngine {
                 slots: self.model.slots(&self.states, &slots)?,
                 rows: self.model.pass_rows(&lm_rows)?,
                 graph: None,
+                used: 0,
             },
         };
+        self.tick += 1;
+        call.used = self.tick;
         let (model, stream, scratch, states, pool) = (
             &self.model,
             &self.stream,
@@ -838,23 +885,78 @@ impl VoxEngine {
             &self.states,
             &self.pool,
         );
-        if call.graph.is_none() {
-            call.graph = VoxModel::record(stream, || {
+        let recorded = if call.graph.is_none() {
+            VoxModel::record(stream, || {
                 model.walk(stream, scratch, states, &call.slots, &call.rows, pool)
-            })?;
+            })?
+        } else {
+            None
+        };
+        if recorded.is_some() {
+            call.graph = self.keep_graph(recorded);
         }
+        let (model, stream, scratch, states, pool) = (
+            &self.model,
+            &self.stream,
+            &self.scratch,
+            &self.states,
+            &self.pool,
+        );
         let ran = match &call.graph {
             Some(graph) => graph.launch(stream),
             None => model.walk(stream, scratch, states, &call.slots, &call.rows, pool),
         };
         self.walks.insert(seats.len(), call);
         ran?;
+        self.stream.synchronize().map_err(fail)?;
         for &seat in seats {
             if let Some(request) = self.requests[seat].as_mut() {
                 request.held += 1;
             }
         }
         Ok(())
+    }
+
+    /// **A graph just recorded, kept within the graphs' budget**: the least recently replayed graphs of the other calls
+    /// are dropped until it fits [`GRAPH_NODES`] (their calls launch again, and record again at their next use); a graph
+    /// larger than the whole budget is dropped, and its call launches. The call being run is out of the caches meanwhile,
+    /// so it never drops its own.
+    fn keep_graph(&mut self, recorded: Option<RecordedGraph>) -> Option<RecordedGraph> {
+        let graph = recorded?;
+        let nodes = graph.nodes();
+        if nodes > GRAPH_NODES {
+            return None;
+        }
+        while self.graph_nodes + nodes > GRAPH_NODES {
+            let patch = self
+                .patches
+                .iter()
+                .filter(|(_, call)| call.graph.is_some())
+                .min_by_key(|(_, call)| call.used)
+                .map(|(key, call)| (*key, call.used));
+            let walk = self
+                .walks
+                .iter()
+                .filter(|(_, call)| call.graph.is_some())
+                .min_by_key(|(_, call)| call.used)
+                .map(|(key, call)| (*key, call.used));
+            let dropped = match (patch, walk) {
+                (Some((key, at)), Some((_, walk_at))) if at <= walk_at => self
+                    .patches
+                    .get_mut(&key)
+                    .and_then(|call| call.graph.take()),
+                (_, Some((key, _))) => self.walks.get_mut(&key).and_then(|call| call.graph.take()),
+                (Some((key, _)), None) => self
+                    .patches
+                    .get_mut(&key)
+                    .and_then(|call| call.graph.take()),
+                (None, None) => None,
+            };
+            // nothing left to drop: the new graph is the one that does not fit
+            self.graph_nodes -= dropped?.nodes();
+        }
+        self.graph_nodes += nodes;
+        Some(graph)
     }
 
     /// **A reference recording** to its latent frames (`encode_reference`).

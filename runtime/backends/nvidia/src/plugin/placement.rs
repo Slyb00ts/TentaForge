@@ -1814,8 +1814,9 @@ fn card_working_parts(
             parts.graphs = Vec::new();
         }
         // **VoxCPM2 prices its own engine** from its metadata's block ([`crate::voxcpm2::VoxPrice`]): the weights span and
-        // the products laid out again from it, and the step buffers of a prompt pass and a round; its seats' keys, values
-        // and stream records are records of P, and it keeps no dense decoder's buffers or graphs
+        // the products laid out again from it, the step buffers of a prompt pass and a round, and its recorded graphs'
+        // budget (the engine holds its graphs to it); its seats' keys, values and stream records are records of P, and it
+        // keeps no dense decoder's buffers or graphs
         if manifest.profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE
             && let Some(metadata) = &beside.metadata
         {
@@ -1823,7 +1824,7 @@ fn card_working_parts(
                 .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
             parts.device_weights = price.weights;
             parts.pass_scratch = vec![price.steps];
-            parts.graphs = Vec::new();
+            parts.graphs = vec![price.graphs];
         }
     }
     // **the embedding the host keeps is registered too** (pinned pages mapped into the card, the review of 022d03e41,

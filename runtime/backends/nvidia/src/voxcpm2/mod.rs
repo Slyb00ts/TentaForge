@@ -42,7 +42,7 @@ mod step;
 #[cfg(test)]
 use engine::VoxPatch;
 pub(crate) use engine::{VoxEngine, VoxRow};
-pub(crate) use price::{PROMPT_CHUNK, VoxPrice};
+pub(crate) use price::{GRAPH_NODES, PROMPT_CHUNK, VoxPrice, graph_budget_bytes};
 
 #[cfg(test)]
 mod tests;
@@ -185,8 +185,9 @@ impl VoxDims {
     /// from the base LM's short factors (`factors`) and its theta.
     ///
     /// # Errors
-    /// A block this engine does not run: heads of another width, a patch whose DiT segment passes [`vk::SEGMENT_MAX`],
-    /// a decoder that is not per-channel, or a scale that is not a whole level count.
+    /// A block this engine does not run: heads of another width, a patch whose DiT segment passes [`vk::SEGMENT_MAX`] or
+    /// whose values are not [`vk::PATCH_ELEMENTS`], a decoder that is not per-channel, or a scale that is not a whole
+    /// level count.
     pub fn of_block(block: &VoxMetadata, factors: &[f32]) -> R<Self> {
         if !block.vae_depthwise {
             return Err(invalid("a VAE whose convolutions are not per-channel"));
@@ -199,6 +200,16 @@ impl VoxDims {
                 "a patch of {} frames makes a DiT segment of {segment} rows, past the {} the segment attention takes",
                 block.patch_frames,
                 vk::SEGMENT_MAX
+            )));
+        }
+        // the guided Euler step takes one seat's patch a block of PATCH_ELEMENTS threads
+        let patch = block.patch_frames as usize * block.latent_width as usize;
+        if patch != vk::PATCH_ELEMENTS as usize {
+            return Err(invalid(format!(
+                "a patch of {} frames of {} latents ({patch} values): the guided step takes {} a seat",
+                block.patch_frames,
+                block.latent_width,
+                vk::PATCH_ELEMENTS
             )));
         }
         let positions = block.max_length as usize;
@@ -553,6 +564,15 @@ impl Product {
             Self::Step { bias, .. } | Self::Half { bias, .. } | Self::Rows { bias, .. } => {
                 bias.as_ref().map_or(0, DeviceBuffer::address)
             }
+        }
+    }
+
+    /// **The bias a caller of [`VoxModel::product_leaving_bias`] adds**: a step product's (its kernel adds none), zero
+    /// for a half or row product, whose kernel adds its own. So a projection's bias is added once in every encoding.
+    fn bias_left(&self) -> u64 {
+        match self {
+            Self::Step { .. } => self.bias(),
+            Self::Half { .. } | Self::Rows { .. } => 0,
         }
     }
 }
@@ -1143,7 +1163,16 @@ pub(crate) struct RecordedGraph {
     graph: crate::driver::ffi::CapturedGraph,
 }
 
+/// **The most rows a stop head writes a seat** (a step product's two rows padded to its 32): a seat's logits lie
+/// [`VoxModel::stop_stride`] apart within a slot of this many.
+pub(crate) const STOP_LOGITS: usize = 32;
+
 impl RecordedGraph {
+    /// The nodes the capture recorded: what the graph's card memory grows with.
+    pub(crate) const fn nodes(&self) -> usize {
+        self.graph.nodes()
+    }
+
     /// Replays the work on `stream`.
     ///
     /// # Errors
@@ -1482,6 +1511,13 @@ impl VoxModel {
         model._class_accounts = held::class_accounts(card, model.weights_held, steps);
         model._small_weights = small_weights;
         model._small_steps = small_steps;
+        // the stop head's logits lie `stop_head.n()` apart a seat in a slot of [`STOP_LOGITS`]: go and stop first
+        if !(2..=STOP_LOGITS).contains(&model.stop_head.n()) {
+            return Err(invalid(format!(
+                "a stop head of {} rows: its logits are go and stop within {STOP_LOGITS}",
+                model.stop_head.n()
+            )));
+        }
         for (product, takes_half) in [
             (&model.fsq_in, true),
             (&model.fsq_out, true),
@@ -1638,7 +1674,7 @@ impl VoxModel {
             flow_rows: a(seats * d.patch_frames * local, 4)?,
             velocity: a(2 * seats * patch, 4)?,
             cfg: a(seats, 4)?,
-            logits: a(seats * 32, 4)?,
+            logits: a(seats * STOP_LOGITS, 4)?,
             embed: a(seats * lm, 4)?,
         })
     }
@@ -1660,11 +1696,42 @@ impl VoxModel {
         })
     }
 
-    /// **A product over `m` rows**: `x` half rows of `k` (a step or half product) or `f32` rows `x_stride` apart (the row
-    /// product), into `out` (`f32`; `out_stride` floats a row for the row product, `n` for the others). The row product
-    /// adds its bias and `residual`; the half product its bias; a step product's bias is the caller's.
+    /// **A product over `m` rows with its bias added once, whatever its encoding**: [`Self::product_leaving_bias`], then
+    /// a step product's bias (which its kernel does not add) in place.
     #[allow(clippy::too_many_arguments)]
     fn product(
+        &self,
+        stream: &Stream,
+        product: &Product,
+        x: u64,
+        x_stride: usize,
+        m: usize,
+        residual: Option<u64>,
+        out: u64,
+        out_stride: usize,
+    ) -> R<()> {
+        self.product_leaving_bias(stream, product, x, x_stride, m, residual, out, out_stride)?;
+        let left = product.bias_left();
+        if left == 0 {
+            return Ok(());
+        }
+        self.bias_act(
+            stream,
+            (out, out_stride),
+            left,
+            Activation::None,
+            (out, 0, out_stride),
+            product.n(),
+            m,
+        )
+    }
+
+    /// **A product over `m` rows**: `x` half rows of `k` (a step or half product) or `f32` rows `x_stride` apart (the row
+    /// product), into `out` (`f32`; `out_stride` floats a row for the row product, `n` for the others). The row product
+    /// adds its bias and `residual`; the half product its bias; a step product's bias is left to the caller
+    /// ([`Product::bias_left`]), who adds it in its own activation.
+    #[allow(clippy::too_many_arguments)]
+    fn product_leaving_bias(
         &self,
         stream: &Stream,
         product: &Product,
@@ -2055,7 +2122,7 @@ impl VoxModel {
         fused: u64,
     ) -> R<()> {
         let (latent, width) = (self.fsq_in.n(), self.dims.base.width);
-        self.product(
+        self.product_leaving_bias(
             stream,
             &self.fsq_in,
             x_half,
@@ -2069,13 +2136,13 @@ impl VoxModel {
         self.bias_act(
             stream,
             (scratch.small.address(), latent),
-            self.fsq_in.bias(),
+            self.fsq_in.bias_left(),
             Activation::Fsq,
             (0, codes, latent),
             latent,
             m,
         )?;
-        self.product(
+        self.product_leaving_bias(
             stream,
             &self.fsq_out,
             codes,
@@ -2088,7 +2155,7 @@ impl VoxModel {
         self.bias_act(
             stream,
             (scratch.out.address(), width),
-            self.fsq_out.bias(),
+            self.fsq_out.bias_left(),
             Activation::None,
             (lm_out, 0, width),
             width,
@@ -2559,17 +2626,17 @@ impl VoxModel {
         let mlp = |pair: &[Product; 2], at: usize, m: usize| -> R<()> {
             let x = half + (at * local * 2) as u64;
             let out = rows.address() + (at * local * 4) as u64;
-            self.product(stream, &pair[0], x, local, m, None, small, pair[0].n())?;
+            self.product_leaving_bias(stream, &pair[0], x, local, m, None, small, pair[0].n())?;
             self.bias_act(
                 stream,
                 (small, pair[0].n()),
-                pair[0].bias(),
+                pair[0].bias_left(),
                 Activation::Silu,
                 (0, hidden_half, pair[0].n()),
                 pair[0].n(),
                 m,
             )?;
-            self.product(
+            self.product_leaving_bias(
                 stream,
                 &pair[1],
                 hidden_half,
@@ -2582,7 +2649,7 @@ impl VoxModel {
             self.bias_act(
                 stream,
                 (out, local),
-                pair[1].bias(),
+                pair[1].bias_left(),
                 Activation::None,
                 (out, 0, local),
                 local,
@@ -2678,11 +2745,11 @@ impl VoxModel {
         )?;
         // the stop head on the row that conditions this patch
         let small = scratch.small.address();
-        self.product(stream, &self.stop_proj, lm_half, lm, seats, None, small, lm)?;
+        self.product_leaving_bias(stream, &self.stop_proj, lm_half, lm, seats, None, small, lm)?;
         self.bias_act(
             stream,
             (small, lm),
-            self.stop_proj.bias(),
+            self.stop_proj.bias_left(),
             Activation::Silu,
             (0, scratch.half.address(), lm),
             lm,
@@ -2772,7 +2839,7 @@ impl VoxModel {
                 x_rows,
             )?;
             let velocity = scratch.velocity.address();
-            self.product(
+            self.product_leaving_bias(
                 stream,
                 &self.dit_out,
                 scratch.out_half.address(),
@@ -2785,7 +2852,7 @@ impl VoxModel {
             self.bias_act(
                 stream,
                 (velocity, latent),
-                self.dit_out.bias(),
+                self.dit_out.bias_left(),
                 Activation::None,
                 (velocity, 0, latent),
                 latent,
@@ -3575,6 +3642,11 @@ impl VoxModel {
 
     /// The card.
     #[must_use]
+    /// **How far apart the stop head writes a seat's logits**: its product's rows (two, or 32 as a step product pads them).
+    pub(crate) fn stop_stride(&self) -> usize {
+        self.stop_head.n()
+    }
+
     pub fn card(&self) -> &Arc<Card> {
         &self.card
     }

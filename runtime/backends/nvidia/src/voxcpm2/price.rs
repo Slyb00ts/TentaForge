@@ -1,8 +1,9 @@
 // =============================================================================
 // File: price.rs
 // Description: What VoxCPM2's engine holds on the card beside P, priced from its resident metadata alone (ADR-0069's
-//              one budget, the working-set words): the weights span and the products laid out again from its planes, and
-//              the step buffers of a prompt pass and a round. The seal's count is held to it on the card.
+//              one budget, the working-set words): the weights span and the products laid out again from its planes, the
+//              step buffers of a prompt pass and a round, and the recorded graphs' budget. The seal's count is held to it
+//              on the card.
 // Example: let price = VoxPrice::of(&metadata)?;
 // =============================================================================
 
@@ -15,6 +16,17 @@ use tenta_tts::voxcpm2::stream_state::decoder_contexts;
 /// The rows of a prompt pass.
 pub(crate) const PROMPT_CHUNK: usize = 128;
 
+/// **The nodes the engine's recorded graphs hold at once** (patch and walk graphs together, the least recently replayed
+/// dropped past it): a patch graph at the default 10 flow steps for every round of 1 to 32 seats and a walk graph for
+/// each, as the GB10 counted them (`the_graphs_card_memory`: 1,187 nodes a patch graph at 10 steps and 3,739 at 32,
+/// 27 + 116 a step, at any seat count; 452 a walk graph), 32 x (1,187 + 452) = 52,448, rounded up.
+pub(crate) const GRAPH_NODES: usize = 53_248;
+/// **The card bytes a recorded graph's node is priced at**: the GB10's first patch graph took 4,587,520 B for 1,187 nodes
+/// (3,865 B a node; NVML's count of the process, `the_graphs_card_memory`), rounded up to 4 KiB.
+pub(crate) const GRAPH_NODE_BYTES: u64 = 4_096;
+/// What the graphs' price is rounded up to: graphs recorded on fresh memory took whole 2 MiB pieces of it.
+const GRAPH_CHUNK_BYTES: u64 = 2 << 20;
+
 /// **The card bytes of a VoxCPM2 engine beside P**: its weights (the span and the products laid out again from it) and
 /// its step buffers (a prompt pass of [`PROMPT_CHUNK`] rows, a round of `SPEECH_STEP_MAX_ROWS` seats, the decoder's
 /// scratch, the schedules' time rows and the reference encoder's window). Seats' keys, values and stream records are records of P and priced by the pool.
@@ -22,6 +34,8 @@ pub(crate) const PROMPT_CHUNK: usize = 128;
 pub(crate) struct VoxPrice {
     pub weights: u64,
     pub steps: u64,
+    /// The recorded graphs' budget ([`GRAPH_NODES`] at [`GRAPH_NODE_BYTES`]), charged at the build whatever is recorded.
+    pub graphs: u64,
 }
 
 impl VoxPrice {
@@ -60,8 +74,14 @@ impl VoxPrice {
                     .iter()
                     .map(|floats| floats.max(&1) * 4)
                     .sum::<usize>()) as u64,
+            graphs: graph_budget_bytes(),
         })
     }
+}
+
+/// The card bytes the engine's graph budget is priced and charged at.
+pub(crate) const fn graph_budget_bytes() -> u64 {
+    (GRAPH_NODES as u64 * GRAPH_NODE_BYTES).div_ceil(GRAPH_CHUNK_BYTES) * GRAPH_CHUNK_BYTES
 }
 
 /// **The card bytes a plane is laid out in again** beside the span: a half plane in the tile-major product, a `Q8_0`

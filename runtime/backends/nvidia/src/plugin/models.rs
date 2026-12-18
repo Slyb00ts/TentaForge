@@ -540,7 +540,50 @@ pub(crate) fn on_served<R, T>(
     resolve: impl FnOnce(&mut Models) -> NvidiaResult<(SharedServed, R)>,
     body: impl FnOnce(&mut ServedModel<NvidiaResidentEngine>, R) -> NvidiaResult<T>,
 ) -> NvidiaResult<T> {
-    on_model(state(), word_settle(function), resolve, body)
+    on_model(
+        state(),
+        word_settle(function),
+        resolve,
+        |served, resolved| {
+            // a speech model speaks group 51 alone: a text road's word is refused before it touches a seat
+            if matches!(served.engine(), NvidiaResidentEngine::VoxCpm2(_))
+                && takes_text_steps(function)
+            {
+                return Err(NvidiaRefusal::InvalidCall(
+                    "a speech model takes no text step, prompt, verification or draft: group 51 speaks it",
+                ));
+            }
+            body(served, resolved)
+        },
+    )
+}
+
+/// **The words of the text road** (groups 17, 22, 31, 33, 35, 41, 42, 48 and 50): what a speech model refuses as
+/// `INVALID` before any effect, where its engine would answer a lost device.
+pub(crate) const fn takes_text_steps(function: GroupFunction) -> bool {
+    matches!(
+        function,
+        GroupFunction::Execute
+            | GroupFunction::DecodeBatched
+            | GroupFunction::StepRows
+            | GroupFunction::PrefillRows
+            | GroupFunction::VerifyRows
+            | GroupFunction::AttachDrafter
+            | GroupFunction::Draft
+            | GroupFunction::StepGreedy
+            | GroupFunction::PrefillGreedy
+            | GroupFunction::VerifyGreedy
+            | GroupFunction::EnqueueStepRows
+            | GroupFunction::EnqueueStepGreedy
+            | GroupFunction::EnqueueStepPicks
+            | GroupFunction::StepSampled
+            | GroupFunction::VerifySampled
+            | GroupFunction::VerifySpeculative
+            | GroupFunction::DraftSampled
+            | GroupFunction::PrefillChunkRun
+            | GroupFunction::StageSideRows
+            | GroupFunction::StageSideRowsBehind
+    )
 }
 
 /// A well-formed call this backend refuses for what it carries: `INVALID`.
@@ -3405,6 +3448,34 @@ mod tests {
 
     use super::*;
     use crate::engine::{EngineError, SpeculativeRun, StepRow};
+
+    /// **A speech model takes no text step**: group 17, 22, 41, 42, 48 and 50 calls are refused before any effect, the
+    /// words of group 51 and the seat words are not.
+    ///
+    /// **Mutation.** Leave `StepRows` out of the list: a speech seat steps on the text road and reads its record as a
+    /// key/value pool.
+    #[test]
+    fn a_speech_model_takes_no_text_step() {
+        for function in [
+            GroupFunction::Execute,
+            GroupFunction::StepRows,
+            GroupFunction::PrefillRows,
+            GroupFunction::VerifyRows,
+            GroupFunction::StepGreedy,
+            GroupFunction::EnqueueStepPicks,
+            GroupFunction::PrefillChunkRun,
+            GroupFunction::StageSideRowsBehind,
+        ] {
+            assert!(takes_text_steps(function), "{function:?}");
+        }
+        for function in [
+            GroupFunction::GetSpeechPatches,
+            GroupFunction::PrefillSpeech,
+            GroupFunction::StepSpeechRows,
+        ] {
+            assert!(!takes_text_steps(function), "{function:?}");
+        }
+    }
 
     /// **A workspace's window is held to what its sealed encoder takes**: a bidirectional encoder's one pass, a causal
     /// encoder's pool bound, the window itself for a model that does not encode or encodes past it.

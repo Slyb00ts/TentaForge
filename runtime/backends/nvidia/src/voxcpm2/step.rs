@@ -75,7 +75,7 @@ impl StepEngine for VoxEngine {
         }
     }
 
-    /// None: the engine defers no step; a round's walk left on its stream is waited for by its next word.
+    /// None: the engine defers no step; a round's walk lands before its call answers.
     fn card_steps(&self) -> Option<&crate::driver::CardSteps> {
         None
     }
