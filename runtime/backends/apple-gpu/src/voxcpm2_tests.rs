@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::open;
 use crate::placement::{CacheKind, SeatPlan};
-use crate::voxcpm2::{VoxEngine, VoxRow};
+use crate::voxcpm2::{VoxEngine, VoxRow, WalkFault};
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::vox_resident_metadata;
 use tenta_model_formats::GgufMetadata;
@@ -453,6 +453,120 @@ fn a_rows_patch_is_its_own(model: &Path) {
         }
         engine.retire(between).expect("a retire");
         engine.release(seat).expect("a release");
+    }
+}
+
+/// **A failed walk loses no seat's step unseen** (the review of `85eba47eb`, its High): seats A and B both speak their
+/// first patch, so both LMs' steps are left to the next call, and that call names A alone and its walk fails.
+/// - Before the device took the walk, the steps stay pending: B's next patches, in a call without A, are B's alone,
+///   bit for bit.
+/// - Once the device may have taken it, B's rows are unknown: B's next row is refused, never answered with audio.
+///
+/// **Mutation caught.** A walk that takes the pending steps and drops them on any failure (B's next patch spoken from
+/// rows its step never wrote), or one that keeps them after the device took them (a step run twice).
+#[test]
+#[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
+fn voxcpm2_a_failed_walk_loses_no_seats_step() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut engine, arena) = engine(device, release(), 4);
+    let ids = station().ids();
+    let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
+    let (_, request) = request(&shape, ids.len());
+    let request = VoxRequest {
+        min_patches: 4,
+        ..request
+    };
+    let speak = |engine: &mut VoxEngine, seat: usize, seed: u64, patch: u32| {
+        let x = noise(&shape, seed, patch);
+        engine
+            .step(device, &arena, &[VoxRow { seat, noise: &x }])
+            .map(|mut answers| answers.remove(0))
+    };
+    // B alone: its first three patches
+    let alone = engine.acquire(device).expect("a seat").expect("a free id");
+    engine
+        .prefill_one(device, &arena, alone, &prompt, &request)
+        .expect("a prompt");
+    let solo: Vec<Vec<f32>> = (0..3)
+        .map(|patch| {
+            speak(&mut engine, alone, 7, patch)
+                .expect("a round")
+                .expect("the row")
+                .samples
+        })
+        .collect();
+    engine.retire(alone).expect("a retire");
+    for fault in [WalkFault::BeforeCommit, WalkFault::AfterCommit] {
+        let a = engine.acquire(device).expect("a seat").expect("a free id");
+        let b = engine.acquire(device).expect("a seat").expect("a free id");
+        for seat in [a, b] {
+            engine
+                .prefill_one(device, &arena, seat, &prompt, &request)
+                .expect("a prompt");
+        }
+        let (xa, xb) = (noise(&shape, 100, 0), noise(&shape, 7, 0));
+        let first = engine
+            .step(
+                device,
+                &arena,
+                &[
+                    VoxRow {
+                        seat: a,
+                        noise: &xa,
+                    },
+                    VoxRow {
+                        seat: b,
+                        noise: &xb,
+                    },
+                ],
+            )
+            .expect("a round");
+        let first_b = first[1].as_ref().expect("B's first patch");
+        assert!(
+            first_b
+                .samples
+                .iter()
+                .zip(&solo[0])
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "B's first patch beside A"
+        );
+        engine.fail_next_walk(fault);
+        assert!(
+            speak(&mut engine, a, 100, 1).is_err(),
+            "a call whose walk fails is the call's own failure"
+        );
+        // the host gives back the seat the failed call named, and B steps on in a call of its own
+        engine.retire(a).expect("a retire");
+        match fault {
+            WalkFault::BeforeCommit => {
+                for (patch, expected) in solo.iter().enumerate().skip(1) {
+                    let again = speak(&mut engine, b, 7, patch as u32)
+                        .expect("a round")
+                        .expect("B's row");
+                    assert!(
+                        again
+                            .samples
+                            .iter()
+                            .zip(expected)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "patch {patch}: B's step, kept through a walk refused before the device took it, is B's own"
+                    );
+                }
+            }
+            WalkFault::AfterCommit => {
+                assert!(
+                    speak(&mut engine, b, 7, 1).expect("a round").is_err(),
+                    "B, whose step the device may have half run, is answered with audio"
+                );
+                assert_eq!(
+                    engine.next_patch(b),
+                    None,
+                    "a lost seat speaks no next patch"
+                );
+            }
+        }
+        engine.retire(b).expect("a retire");
     }
 }
 

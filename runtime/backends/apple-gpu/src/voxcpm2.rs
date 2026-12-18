@@ -305,6 +305,9 @@ struct VoxSeatState {
     /// **The stop head's logits on the row that conditions its next patch** (`[go, stop]`), read where that row was
     /// written: at its prefill and at each LMs' step, so a round knows which seats go on before it runs.
     stop_logits: [f32; 2],
+    /// **A seat whose LMs' step failed once the device had taken it** ([`VoxEngine::walk_pending`]): its rows may be
+    /// half written, so its next row is refused for good, never answered from them.
+    lost: bool,
 }
 
 impl VoxSeatState {
@@ -320,6 +323,7 @@ impl VoxSeatState {
             max_patches: 0,
             done: false,
             stop_logits: [0.0; 2],
+            lost: false,
         }
     }
 }
@@ -359,6 +363,19 @@ pub(crate) struct VoxEngine {
     /// **The LMs' steps a round of a seat's first patch left to the next round** ([`PendingWalk`]): that round answers
     /// as its VAE lands, and the next [`Self::step`] walks them before any of its own work ([`Self::walk_pending`]).
     pending: Vec<PendingWalk>,
+    /// Tests: the failure the next [`Self::walk_pending`] is made to answer, once.
+    #[cfg(test)]
+    walk_fault: Option<WalkFault>,
+}
+
+/// Tests: where [`VoxEngine::walk_pending`] is made to fail.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum WalkFault {
+    /// Before the device takes the walk (its command buffer refused).
+    BeforeCommit,
+    /// After the device ran it (its completion refused).
+    AfterCommit,
 }
 
 /// **A seat's LMs' step not yet run**: a round that holds some seat's first patch answers as its VAE lands, so the first
@@ -516,6 +533,8 @@ impl VoxEngine {
             seats: vec![None; plan.seats],
             state_stride,
             pending: Vec::new(),
+            #[cfg(test)]
+            walk_fault: None,
         };
         engine.compute_time_delta(device, arena)?;
         Ok(engine)
@@ -652,7 +671,7 @@ impl VoxEngine {
         self.seats
             .get(slot)
             .and_then(Option::as_ref)
-            .filter(|seat| seat.positions != 0 && !seat.done)
+            .filter(|seat| seat.positions != 0 && !seat.done && !seat.lost)
             .map(|seat| seat.patch)
     }
 
@@ -1566,6 +1585,11 @@ impl VoxEngine {
             .get(row.seat)
             .and_then(Option::as_ref)
             .ok_or_else(|| invalid("no such seat"))?;
+        if seat.lost {
+            return Err(
+                invalid("a seat whose LMs' step failed on the device: its rows are lost").into(),
+            );
+        }
         if seat.done || seat.positions == 0 || row.noise.len() != values {
             return Err(
                 invalid("a seat that ended or holds no prompt, or noise of another width").into(),
@@ -2000,6 +2024,12 @@ impl VoxEngine {
     /// back where the flow wrote them, the step and its copy into the records, and each seat's stop logits read. Nothing is
     /// left in flight.
     ///
+    /// **No seat loses its step unseen.** A failure before the device took the walk keeps every step pending, so the next
+    /// call runs it first, as this one would have. A failure once it took it (its commit, its run, its completion or the
+    /// logits' read) leaves the seats' rows unknown: every seat of the walk is marked lost and its next row refused for
+    /// good ([`VoxSeatState::lost`]), never answered from them. The call names its own rows, so a host that releases only
+    /// those still meets the others' refusal.
+    ///
     /// # Errors
     ///
     /// The device's or the pool's refusal: the call's own failure.
@@ -2008,6 +2038,32 @@ impl VoxEngine {
             return Ok(());
         }
         let pending = std::mem::take(&mut self.pending);
+        let mut taken = false;
+        match self.run_pending(device, arena, &pending, &mut taken) {
+            Ok(()) => Ok(()),
+            Err(error) if !taken => {
+                self.pending = pending;
+                Err(error)
+            }
+            Err(error) => {
+                for walk in &pending {
+                    if let Some(seat) = self.seats.get_mut(walk.seat).and_then(Option::as_mut) {
+                        seat.lost = true;
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The walk of [`Self::walk_pending`]; `taken` is set once the device may have taken any of it.
+    fn run_pending(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        pending: &[PendingWalk],
+        taken: &mut bool,
+    ) -> AppleResult<()> {
         let values = self.dims.patch_values();
         for (index, walk) in pending.iter().enumerate() {
             self.floats_into(XLAT, index * values, &walk.latents)?;
@@ -2020,6 +2076,8 @@ impl VoxEngine {
         let mut uploads = Uploads::default();
         let at = self.walk_records(device, &mut uploads, &going)?;
         self.upload(&uploads)?;
+        #[cfg(test)]
+        let fault = self.walk_fault.take();
         {
             let dims = &self.dims;
             let planes = &self.planes;
@@ -2031,10 +2089,19 @@ impl VoxEngine {
             } = self;
             let g = Gpu { kernels, pipes };
             let mut batch = device.batch_beside(set, Some(arena))?;
+            #[cfg(test)]
+            if matches!(fault, Some(WalkFault::BeforeCommit)) {
+                return Err(invalid("a walk's command buffer refused (injected)").into());
+            }
             g.walk(&mut batch, planes, dims, &at)?;
+            *taken = true;
             batch.flush()?;
             g.settle(&mut batch, dims, &at)?;
             batch.finish()?;
+        }
+        #[cfg(test)]
+        if matches!(fault, Some(WalkFault::AfterCommit)) {
+            return Err(invalid("a walk's completion refused (injected)").into());
         }
         let next = self.floats_from(LOGITS, 0, 2 * pending.len())?;
         for (index, walk) in pending.iter().enumerate() {
@@ -2046,6 +2113,12 @@ impl VoxEngine {
             seat.stop_logits = [next[2 * index], next[2 * index + 1]];
         }
         Ok(())
+    }
+
+    /// Tests: the next [`Self::walk_pending`] answers `fault`, once.
+    #[cfg(test)]
+    pub(crate) fn fail_next_walk(&mut self, fault: WalkFault) {
+        self.walk_fault = Some(fault);
     }
 
     /// **The records of the LMs' step** of a round's seats that go on (`going`: the round's row, the seat, the position
