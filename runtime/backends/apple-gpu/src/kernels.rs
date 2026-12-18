@@ -617,6 +617,18 @@ const NAXD_SPLIT_SMALL_AFFINE: usize = 8;
 const NAXD_SPLIT_SMALL_FP4: usize = 8;
 const NAXD_SMALL_BYTES: usize = 36_000_000;
 
+/// The least threadgroups (32-row tiles by 16-row token tiles) a word gives a Q8 step matrix split sixteen ways for
+/// its decode tile to run eight SIMD groups of two K groups each ([`KernelSet::decode_simd_groups`]). On the M5 Max,
+/// 2026-12-18, dispatches one after another in one command buffer over 800 MB of weight copies
+/// (`q8_step_spread_speed`, diagnostic), sixteen groups against eight in us: VoxCPM2's local words of eight streams
+/// 12288x2048 62.5 against 56.8, 2048x6144 30.3 against 28.9, 2560x2048 17.7 against 15.8, 2048x2048 11.5 against 11.2;
+/// its guided local words of 176 rows 1024x4096 52.0 against 47.9, 1024x2048 32.7 against 24.7, of 22 rows 1024x4096
+/// 14.6 against 13.8; one row 4096x4096 42.6 against 40.4, 8192x2048 44.1 against 37.7, 1536x4096 18.9 against 17.3;
+/// 64 threadgroups 1024x4096 at 17 rows 14.7 against 13.7. Below the bound eight lose: 1024x4096 at 8 rows (32
+/// threadgroups) 11.2 against 13.0, 1024x3072 9.1 against 11.3; a K of 1,024 (four blocks of sixteen groups) is level
+/// either way (8192x1024 at 22 rows 27.9 against 28.2).
+const Q8_STEP_SPREAD_THREADGROUPS: usize = 48;
+
 /// The least weight bytes of a `Q4_0` matrix whose decode tile runs half its split's SIMD groups
 /// ([`KernelSet::decode_simd_groups`]).
 const Q40_SPREAD_BYTES: usize = 4_000_000;
@@ -3457,7 +3469,7 @@ impl KernelSet {
         if let BlockFormat::Affine(setting) = shape.format() {
             return self.gemv_nax_decode_affine(shape, setting, tokens, weights, input, output);
         }
-        let simd_groups = self.decode_simd_groups(shape);
+        let simd_groups = self.decode_simd_groups(shape, tokens);
         self.gemv_nax_decode_spread(shape, tokens, simd_groups, weights, input, output)
     }
 
@@ -3725,7 +3737,9 @@ impl KernelSet {
 
     /// **The SIMD groups of the decode tile of a matrix**: SIMD group `w` computes the K groups `w`,
     /// `w + simd_groups`, ... of the split (`nax_decode_*`), so the count, a divisor of the split, moves no bit
-    /// (`the_decode_tile_spread_moves_no_bit`). A property of the matrix alone, never of the row count. A Q4_K or
+    /// (`the_decode_tile_spread_moves_no_bit`). A property of the matrix alone, never of the row count, except a Q8
+    /// step matrix split sixteen ways, whose count follows the threadgroups a word of `tokens` rows gives it
+    /// ([`Q8_STEP_SPREAD_THREADGROUPS`]; the same test holds both sides of the bound). A Q4_K or
     /// Q6_K matrix split eight ways with 64 to 288 tiles of 32 rows and a K of at least 2,048 runs four SIMD groups
     /// of two K groups each, which halves the fixed cost of a dependent dispatch: on the M5 Max, one-row dependent
     /// dispatches in DRAM mode (`decode_tile_spread_speed`), Q4_K 9216x2560 34.7 us against 38.3 at eight,
@@ -3736,7 +3750,7 @@ impl KernelSet {
     /// Q5_K gains at 96 to 192 tiles (4096x2560 24.5 against 30.0, 6144x1024 13.4 against 16.0) and not beside
     /// them (2560x4096 27.2 against 26.5, 8192x2560 50.9 against 46.8). A device without the hand layout keeps a
     /// SIMD group a K group, and so does a `Q4_0` matrix there (its rule below is measured on the M5 Max only). Evidence: `evidence/TF-P02-104/small-product-bandwidth-20261105.md`.
-    pub(crate) fn decode_simd_groups(&self, shape: GemvShape) -> usize {
+    pub(crate) fn decode_simd_groups(&self, shape: GemvShape, tokens: u32) -> usize {
         if self.step_order(shape.format()) {
             return STEP_ORDER_GROUPS;
         }
@@ -3758,7 +3772,13 @@ impl KernelSet {
             || (self.mpp.as_ref().is_some_and(|mpp| mpp.hand_layout)
                 && shape.format() == BlockFormat::Q40
                 && split == NAXD_SPLIT_SMALL
-                && shape.weight_bytes() >= Q40_SPREAD_BYTES);
+                && shape.weight_bytes() >= Q40_SPREAD_BYTES)
+            // a Q8 step matrix split sixteen ways runs eight SIMD groups of two K groups each where a word gives it
+            // at least `Q8_STEP_SPREAD_THREADGROUPS` threadgroups (row tiles by 16-row token tiles)
+            || (self.mpp.as_ref().is_some_and(|mpp| mpp.hand_layout)
+                && shape.format() == BlockFormat::Q8Step
+                && split == NAXD_SPLIT_SMALL
+                && tiles as usize * tokens.div_ceil(16) as usize >= Q8_STEP_SPREAD_THREADGROUPS);
         if spreads { split / 2 } else { split }
     }
 
@@ -3925,7 +3945,7 @@ impl KernelSet {
                 ),
             });
         }
-        let simd_groups = self.decode_simd_groups(shape);
+        let simd_groups = self.decode_simd_groups(shape, tokens);
         self.gemv_nax_decode_tile(shape, tokens, simd_groups, true, weights, input, output)
     }
 

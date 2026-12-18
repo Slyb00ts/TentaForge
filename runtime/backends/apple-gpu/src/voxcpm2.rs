@@ -51,12 +51,14 @@ const DECODE_TILE_ROWS: usize = 32;
 /// count** (the same bits as the prompt product, `the_affine_decode_tile_writes_the_bits_of_the_prompt_product` (the Q8 step at 191 to 194 rows) and
 /// `the_prompt_product_and_the_decode_tile_sum_in_one_order_for_the_resident_formats` hold them): VoxCPM2's local planes
 /// are short and wide (1,024 to 8,192 rows), so the prompt product's grid of 64-row tiles leaves most of the M5 Max's 40
-/// cores idle and each walks the whole of K alone, where the decode tile splits K. Measured on the M5 Max at the local
-/// and LM shapes from 44 to 352 rows (`vox_q8step_gemm_scan`, a working set past the system cache, diagnostic): the
-/// tile ran 1,024 x 4,096 at 176 rows in 55.9 against 88.0 us, 1,280 x 1,024 in 22.1 against 27.9, 2,560 x 2,048 at
-/// 88 rows in 43.5 against 62.8, and stopped winning between 270K and 340K values (2,048 x 2,048 at 176 rows 59.5
-/// against 54.5, 8,192 x 1,024 at 64 rows 45.3 against 40.0).
-const DECODE_TILE_VALUES: usize = 294_912;
+/// cores idle and each walks the whole of K alone, where the decode tile splits K. Measured on the M5 Max, 2026-12-18,
+/// the tile at the SIMD groups `decode_simd_groups` gives it (eight for these words), dispatches one after another over
+/// 800 MB of weight copies (`vox_q8step_gemm_scan`, diagnostic), the tile against the prompt product's better token tile in us: it wins at 360K
+/// values (1,024 x 4,096 at 352 rows 92.9 against 99.1, 1,024 x 2,048 at 352 47.9 against 51.9, 2,048 x 2,048 at 176
+/// 48.2 against 52.9, 8,192 x 1,024 at 44 35.9 against 37.1), ties at 338K (2,560 x 1,024 at 132 rows 29.3 against
+/// 29.2) and loses from 450K (2,560 x 1,024 at 176 rows 34.7 against 29.5, 2,560 x 2,048 at 176 60.2 against 58.1,
+/// 1,280 x 1,024 at 352 35.6 against 32.4, 8,192 x 1,024 at 64 43.1 against 37.5).
+const DECODE_TILE_VALUES: usize = 393_216;
 /// The frames of one seat a threadgroup of `vox_depthwise` convolves (its `DEPTHWISE_FRAMES`), and the widest dilation
 /// its staged rows hold (`DEPTHWISE_MOST_DILATION`).
 const DEPTHWISE_FRAMES: usize = 32;

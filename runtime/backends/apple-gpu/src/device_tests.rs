@@ -4466,6 +4466,21 @@ kernel void layout_dump(device int *out [[buffer(0)]], uint lane [[thread_index_
     }
 }
 
+/// A resident Q8 step matrix, row after row: each 256-wide step eight valid half scales and 256 values stored XOR 0x80.
+fn q8_step_matrix(numbers: &mut Numbers, rows: u32, columns: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for _ in 0..rows as usize * columns as usize / 256 {
+        for _ in 0..8 {
+            let scale = 0x2400_u16 + ((numbers.next() as u32) % 0x300) as u16;
+            bytes.extend(scale.to_le_bytes());
+        }
+        for _ in 0..256 {
+            bytes.push(((numbers.next() as u32) & 0xff) as u8);
+        }
+    }
+    bytes
+}
+
 /// A row-major K-quant matrix in ADR-0016's block interleave of 32 rows (`group_shift` 5, `block_offset`), the last
 /// group padded with zero rows.
 fn interleaved_rows(matrix: &[u8], rows: u32, columns: u32) -> Vec<u8> {
@@ -4484,7 +4499,9 @@ fn interleaved_rows(matrix: &[u8], rows: u32, columns: u32) -> Vec<u8> {
 /// **The decode tile's SIMD-group spread moves no bit** (`decode_simd_groups`): every count of SIMD groups dividing the
 /// matrix's K groups (8, 4, 2, 1) gives every output row of the one-group-a-SIMD-group tile bit for bit, for the K-quant formats
 /// and `Q4_0` (Gemma 4's K of 6,144, 1,536 and 12,288: 24, 6 and 48 steps over sixteen groups, the last 4.4 MB, past
-/// the rule's 4 MB), one, three and seventeen token rows, row after row and block-interleaved (`group_shift` 5, a resident model's
+/// the rule's 4 MB) and the Q8 step (sixteen groups; 48 and 32 row tiles, so the engine's count, which follows a word's
+/// threadgroups, is eight at one row on the first and sixteen at one and three rows and eight at seventeen on the
+/// second), one, three and seventeen token rows, row after row and block-interleaved (`group_shift` 5, a resident model's
 /// layout), on the Qwen3.5 4B widths (K of 2,560 and 9,216: ten and thirty-six blocks over eight groups, uneven) and
 /// on 4,096. The spread the engine picks is one of these counts, so its rows are the prompt product's
 /// (`the_prompt_product_and_the_decode_tile_sum_in_one_order`).
@@ -4513,8 +4530,15 @@ fn the_decode_tile_spread_moves_no_bit() {
         (BlockFormat::Q40, 64, 6_144),
         (BlockFormat::Q40, 40, 1_536),
         (BlockFormat::Q40, 640, 12_288),
+        // the Q8 step: 48 row tiles (eight SIMD groups at one row), 32 (sixteen at one and three rows, eight at 17)
+        (BlockFormat::Q8Step, 1_536, 2_048),
+        (BlockFormat::Q8Step, 1_000, 3_072),
     ] {
-        let matrix = block_matrix(&mut numbers, format, rows, columns);
+        let matrix = if format == BlockFormat::Q8Step {
+            q8_step_matrix(&mut numbers, rows, columns)
+        } else {
+            block_matrix(&mut numbers, format, rows, columns)
+        };
         let interleaved = interleaved_rows(&matrix, rows, columns);
         let split =
             kernels.product_split_of(GemvShape::new(format, rows, columns).expect("a shape"));
@@ -4701,7 +4725,7 @@ fn decode_tile_spread_speed() {
             }
         }
         let bytes = matrix.len() as f64;
-        let chosen = kernels.decode_simd_groups(shape);
+        let chosen = kernels.decode_simd_groups(shape, tokens);
         for (c, count) in counts.iter().enumerate() {
             let median = |times: &mut Vec<f64>| {
                 times.sort_by(f64::total_cmp);
@@ -4750,7 +4774,7 @@ fn decode_tile_big_matrix_speed() {
             .run(&[kernels.convert_f16(columns, &source, &mut half).expect("c")])
             .expect("c");
         let mut output = filled(device, &f32_bytes(&vec![0.0; rows as usize]));
-        let groups_list: Vec<usize> = match kernels.decode_simd_groups(shape) {
+        let groups_list: Vec<usize> = match kernels.decode_simd_groups(shape, 1) {
             4 => vec![1, 2, 4],
             8 => vec![2, 4, 8],
             other => vec![other],
@@ -4957,7 +4981,7 @@ fn decode_chain_spread(label: &str, seed: u64, shapes: &[(BlockFormat, u32, u32)
         let mut outputs: Vec<_> = (0..LAYERS)
             .map(|_| filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize])))
             .collect();
-        let default_groups = kernels.decode_simd_groups(shape);
+        let default_groups = kernels.decode_simd_groups(shape, tokens);
         let mut groups_list: Vec<usize> = (0..=4)
             .map(|p| 1usize << p)
             .filter(|g| *g <= split && split % g == 0)
@@ -6729,33 +6753,32 @@ fn vox_q8step_tile_scan() {
     }
 }
 
-/// **The Q8 step's prompt product at VoxCPM2's local shapes and the rows of two to sixteen guided streams** (a
-/// diagnostic): both token tiles, over a working set past the system cache. Median microseconds and TFLOPS.
+/// **The Q8 step's decode tile against its prompt product at VoxCPM2's local shapes** (`DECODE_TILE_VALUES`, a
+/// diagnostic): at the rows of two to sixteen guided streams, the tile at the engine's SIMD groups and the prompt
+/// product's 64- and 128-token tiles, dispatches one after another in one command buffer, each over its own copy of the
+/// weights (800 MB in all, past the system cache), four warm runs and eight timed, the median a dispatch in us.
 #[test]
 #[ignore = "a timing, not a check: run alone with --nocapture"]
 fn vox_q8step_gemm_scan() {
-    const SET_BYTES: usize = 600_000_000;
-    const PASSES: usize = 3;
+    const SET_BYTES: usize = 800_000_000;
     let Opened {
         device, kernels, ..
     } = &open!();
     let mut numbers = Numbers(0x5eed_7c0d);
     let format = BlockFormat::Q8Step;
     for (rows, columns) in [
-        (1_280_u32, 1_024_u32),
-        (1_024, 1_024),
-        (8_192, 1_024),
+        (8_192_u32, 1_024_u32),
+        (2_560, 1_024),
         (1_024, 4_096),
-        (2_560, 2_048),
+        (1_024, 2_048),
         (2_048, 2_048),
-        (12_288, 2_048),
-        (2_048, 6_144),
+        (2_560, 2_048),
+        (1_280, 1_024),
     ] {
         let mut bytes = vec![0_u8; rows as usize * (columns / 256) as usize * format.block_bytes()];
         numbers.bytes(&mut bytes);
-        let copies = (SET_BYTES / bytes.len()).max(4);
+        let copies = (SET_BYTES / bytes.len()).clamp(4, 256);
         let layers: Vec<_> = (0..copies).map(|_| filled(device, &bytes)).collect();
-        let mut line = format!("Q8Step {rows}x{columns}:");
         for tokens in [44_u32, 64, 88, 132, 176, 264, 352] {
             let input: Vec<f32> = (0..tokens * columns)
                 .map(|_| numbers.signed_unit())
@@ -6767,49 +6790,132 @@ fn vox_q8step_gemm_scan() {
                     .convert_f16(tokens * columns, &source, &mut half)
                     .expect("a conversion")])
                 .expect("it converts");
-            let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
+            let mut outputs: Vec<_> = (0..copies)
+                .map(|_| filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize])))
+                .collect();
+            let gemv = GemvShape::new(format, rows, columns).expect("a shape");
             let shape = GemmShape::new(format, tokens, rows, columns).expect("a shape");
-            let chosen = kernels.token_tile_of(shape);
-            line.push_str(&format!(" {tokens}[{chosen}]:"));
-            for tile in [128_usize, 64] {
+            let mut line = format!(
+                "Q8Step {rows}x{columns} at {tokens} rows ({} values): tile, prompt 64, prompt 128:",
+                tokens * rows
+            );
+            for road in 0..3 {
                 let mut times = Vec::new();
-                for pass in 0..=PASSES {
-                    for weights in &layers {
-                        let report = device
-                            .run(&[kernels
-                                .gemm_mpp_f16_tiled(shape, tile, weights, &half, &mut output)
-                                .expect("a dispatch")])
-                            .expect("it runs");
-                        if pass > 0 {
-                            times.push(report.gpu_seconds);
-                        }
+                for pass in 0..12 {
+                    let dispatches: Vec<_> = layers
+                        .iter()
+                        .zip(outputs.iter_mut())
+                        .map(|(weights, output)| {
+                            match road {
+                                0 => kernels.gemv_nax_decode(gemv, tokens, weights, &half, output),
+                                1 => kernels.gemm_mpp_f16_tiled(shape, 64, weights, &half, output),
+                                _ => kernels.gemm_mpp_f16_tiled(shape, 128, weights, &half, output),
+                            }
+                            .expect("a dispatch")
+                        })
+                        .collect();
+                    let report = device.run(&dispatches).expect("it runs");
+                    if pass > 3 {
+                        times.push(report.gpu_seconds / copies as f64);
                     }
                 }
                 times.sort_by(f64::total_cmp);
-                let median = times[times.len() / 2];
-                let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
-                line.push_str(&format!(
-                    " {:.1}us/{:.1}TF",
-                    median * 1e6,
-                    flops / median / 1e12
-                ));
+                line.push_str(&format!(" {:.1}", times[times.len() / 2] * 1e6));
             }
-            let gemv = GemvShape::new(format, rows, columns).expect("a shape");
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// **Prices the Q8 step decode tile's spread** (`Q8_STEP_SPREAD_THREADGROUPS`, `decode_simd_groups`), the source of the
+/// bound: each matrix split sixteen ways at the row counts of VoxCPM2's local words (eight streams' eight rows, one and
+/// eight streams' guided 22 and 176 rows) and of a small text model's decode, sixteen and eight SIMD groups, a run of
+/// dispatches one after another in one command buffer, each over its own copy of the weights (800 MB in all, past the
+/// system cache), four warm runs and eight timed, the median a dispatch. A timing, not a check: run alone, with
+/// `--nocapture`.
+#[test]
+#[ignore = "a timing, not a check: run alone, with --nocapture"]
+fn q8_step_spread_speed() {
+    const SET_BYTES: usize = 800_000_000;
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    if !kernels.nax_decode_serves(BlockFormat::Q8Step, 1_024) {
+        eprintln!("the matrix-unit kernels did not compile on this device: SKIPPED");
+        return;
+    }
+    let mut numbers = Numbers(0x5eed_7c0d);
+    let format = BlockFormat::Q8Step;
+    for (rows, columns, tokens) in [
+        (12_288_u32, 2_048_u32, 8_u32),
+        (2_048, 6_144, 8),
+        (2_560, 2_048, 8),
+        (2_048, 2_048, 8),
+        (8_192, 1_024, 22),
+        (1_024, 4_096, 22),
+        (1_024, 2_048, 22),
+        (1_024, 4_096, 176),
+        (1_024, 2_048, 176),
+        (4_096, 4_096, 1),
+        (8_192, 2_048, 1),
+        (1_536, 4_096, 1),
+        (1_024, 4_096, 17),
+        (1_024, 4_096, 8),
+        (1_024, 3_072, 8),
+        (1_024, 1_024, 8),
+    ] {
+        let bytes_len = rows as usize * (columns / 256) as usize * format.block_bytes();
+        let mut bytes = vec![0_u8; bytes_len];
+        numbers.bytes(&mut bytes);
+        let copies = (SET_BYTES / bytes.len()).clamp(4, 256);
+        let layers: Vec<_> = (0..copies).map(|_| filled(device, &bytes)).collect();
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|_| numbers.signed_unit())
+            .collect();
+        let source = filled(device, &f32_bytes(&input));
+        let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(tokens * columns, &source, &mut half)
+                .expect("a conversion")])
+            .expect("it converts");
+        let mut outputs: Vec<_> = (0..copies)
+            .map(|_| filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize])))
+            .collect();
+        let gemv = GemvShape::new(format, rows, columns).expect("a shape");
+        let chosen = kernels.decode_simd_groups(gemv, tokens);
+        let mut line = format!("Q8Step {rows}x{columns} at {tokens} rows (chosen {chosen}):");
+        for simd_groups in [16_usize, 8] {
             let mut times = Vec::new();
-            for pass in 0..=PASSES {
-                for weights in &layers {
-                    let report = device
-                        .run(&[kernels
-                            .gemv_nax_decode(gemv, tokens, weights, &half, &mut output)
-                            .expect("a dispatch")])
-                        .expect("it runs");
-                    if pass > 0 {
-                        times.push(report.gpu_seconds);
-                    }
+            for pass in 0..12 {
+                let dispatches: Vec<_> = layers
+                    .iter()
+                    .zip(outputs.iter_mut())
+                    .map(|(weights, output)| {
+                        kernels
+                            .gemv_nax_decode_spread(
+                                gemv,
+                                tokens,
+                                simd_groups,
+                                weights,
+                                &half,
+                                output,
+                            )
+                            .expect("a dispatch")
+                    })
+                    .collect();
+                let report = device.run(&dispatches).expect("it runs");
+                if pass > 3 {
+                    times.push(report.gpu_seconds / copies as f64);
                 }
             }
             times.sort_by(f64::total_cmp);
-            line.push_str(&format!(" tile {:.1}us", times[times.len() / 2] * 1e6));
+            let median = times[times.len() / 2];
+            line.push_str(&format!(
+                " {simd_groups}: {:.1} us ({:.0} GB/s)",
+                median * 1e6,
+                bytes_len as f64 / median / 1e9
+            ));
         }
         eprintln!("{line}");
     }
