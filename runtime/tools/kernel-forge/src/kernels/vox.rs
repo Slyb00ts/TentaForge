@@ -1,6 +1,6 @@
 // =============================================================================
 // File: vox.rs
-// Description: VoxCPM2's operations around its products (ADR-0071) as one gfx1201 program chosen by an operation word: the add and norm, the rotation and the cache append, the row gathers and scatters, the bias and activation (SiLU, the scalar quantizer), the gated SiLU, CFG-Zero* and Euler, the 64-wide in-projection, and the AudioVAE's depthwise convolution, context keeping, transposed convolution's gather, last convolution and the encoder's gather.
+// Description: VoxCPM2's operations around its products (ADR-0071) as one gfx1201 program chosen by an operation word: the add and norm, the rotation and the cache append, the row gathers and scatters, the bias and activation (SiLU, the scalar quantizer), the gated SiLU, CFG-Zero* and Euler, the 64-wide in-projection, and the AudioVAE's depthwise convolution, context keeping, transposed convolution's gather, last convolution and the encoder's gather, and the `f32` dense product of the narrow convolutions.
 // Example: kernel-forge vox-ops backends/amd/asm/vox_ops_gfx1201_v1.s
 // =============================================================================
 
@@ -66,6 +66,8 @@ pub const OP_UP_GATHER: u32 = 10;
 pub const OP_LAST: u32 = 11;
 /// A strided causal convolution's input rows (the VAE encoder's).
 pub const OP_IM2COL: u32 = 12;
+/// The `f32` dense product of a row: `out = Σ_k x[k] W[n][k] + b[n mod period]`, added into the output where asked.
+pub const OP_DENSE: u32 = 13;
 
 /// The widest row [`OP_ADD_NORM`] normalizes: eight values a thread.
 pub const NORM_MOST_WIDTH: usize = 8 * THREADS;
@@ -79,6 +81,8 @@ pub const BLOCK_POSITIONS: usize = 16;
 pub const SMALL_COLUMNS: usize = 64;
 /// The depthwise convolution's and the last convolution's kernel.
 pub const CONV_TAPS: usize = 7;
+/// The columns [`OP_DENSE`] takes at once: its contraction is a whole number of them.
+pub const DENSE_COLUMNS: usize = 8;
 
 /// The highest vector register the program writes: the divisions' scratch above the tanh's block.
 const HIGHEST_VGPR: u32 = 79;
@@ -323,6 +327,7 @@ pub fn write() -> String {
         (OP_UP_GATHER, "up_gather"),
         (OP_LAST, "last"),
         (OP_IM2COL, "im2col"),
+        (OP_DENSE, "dense"),
     ] {
         out.line(&format!("s_cmp_eq_u32 s4, {op}"));
         out.line(&format!("s_cbranch_scc1 .L{name}"));
@@ -341,6 +346,7 @@ pub fn write() -> String {
     up_gather(&mut out);
     last(&mut out);
     im2col(&mut out);
+    dense(&mut out);
     out.label(".Lend");
     out.line("s_endpgm");
     out.finish()
@@ -1109,6 +1115,63 @@ fn im2col(out: &mut Source) {
     out.line("v_mov_b32 v8, s25");
     out.line("s_lshl_b32 s29, s6, 5");
     store_tile(out, 5, 8, 1, "s29", &address(2), [9, 10]);
+    out.line("s_branch .Lend");
+}
+
+/// **[`OP_DENSE`]**: `out[row][n] = (Σ_k x[row][k] W[n][k]) + b[n mod period]`, `k` ascending in fused steps, a thread an
+/// output `n < width`, added into what the output holds where asked (the sum first, then the bias, then the output's
+/// value): a0 the input (`f32`), a1 the weights (`f32`, row-major, `w0` a row), a2 the bias, a3 the output; w0 the
+/// contraction (a whole number of [`DENSE_COLUMNS`]), w1 the input's row stride, w2 the output's, w3 the bias's period
+/// (zero: the width), w4 flags (bit 0 add into the output).
+fn dense(out: &mut Source) {
+    out.label(".Ldense");
+    element_lanes(out);
+    out.comment("the bias's index: n mod period");
+    out.line("v_mov_b32 v62, v1");
+    out.line(&format!("s_cmp_eq_u32 {}, 0", word(3)));
+    out.line("s_cbranch_scc1 .Lde_whole");
+    out.divide("v1", &word(3), 63, 62, 64);
+    out.label(".Lde_whole");
+    out.line("v_lshlrev_b32 v62, 2, v62");
+    out.line(&format!("global_load_dword v66, v62, {}", address(2)));
+    out.comment("s[30:31] the input row, v2 the weights' row (bytes), s32 the columns taken");
+    out.line(&format!("s_mul_i32 s29, s25, {}", word(1)));
+    out.line("s_lshl_b32 s29, s29, 2");
+    out.line("s_add_u32 s30, s8, s29");
+    out.line("s_addc_u32 s31, s9, 0");
+    out.line(&format!("v_mul_lo_u32 v2, v1, {}", word(0)));
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("v_mov_b32 v40, 0");
+    out.line("s_mov_b32 s32, 0");
+    out.label(".Lde_loop");
+    out.line("s_load_dwordx8 s[36:43], s[30:31], 0x0");
+    out.line(&format!("global_load_dwordx4 v[4:7], v2, {}", address(1)));
+    out.line(&format!(
+        "global_load_dwordx4 v[8:11], v2, {} offset:16",
+        address(1)
+    ));
+    out.line("s_waitcnt vmcnt(0) lgkmcnt(0)");
+    for index in 0..DENSE_COLUMNS {
+        out.line(&format!("v_fmac_f32 v40, s{}, v{}", 36 + index, 4 + index));
+    }
+    out.line(&format!("s_add_u32 s30, s30, {}", DENSE_COLUMNS * 4));
+    out.line("s_addc_u32 s31, s31, 0");
+    out.line(&format!("v_add_nc_u32 v2, {}, v2", DENSE_COLUMNS * 4));
+    out.line(&format!("s_add_u32 s32, s32, {DENSE_COLUMNS}"));
+    out.line(&format!("s_cmp_lt_u32 s32, {}", word(0)));
+    out.line("s_cbranch_scc1 .Lde_loop");
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("v_add_f32 v40, v40, v66");
+    out.line(&format!("s_mul_i32 s29, s25, {}", word(2)));
+    out.line("v_add_nc_u32 v63, s29, v1");
+    out.line("v_lshlrev_b32 v63, 2, v63");
+    out.line(&format!("s_bitcmp1_b32 {}, 0", word(4)));
+    out.line("s_cbranch_scc0 .Lde_store");
+    out.line(&format!("global_load_dword v66, v63, {}", address(3)));
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("v_add_f32 v40, v66, v40");
+    out.label(".Lde_store");
+    out.line(&format!("global_store_dword v63, v40, {}", address(3)));
     out.line("s_branch .Lend");
 }
 

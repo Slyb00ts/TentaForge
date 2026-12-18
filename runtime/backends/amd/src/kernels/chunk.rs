@@ -394,6 +394,7 @@ pub(crate) mod gemma4_pass_scratch;
 pub(crate) mod gemma4_program;
 mod pipeline;
 mod tensor;
+pub(crate) mod vox_program;
 pub(crate) use super::group::keep_mapped;
 pub use super::group::{TensorMeeting, TensorPeer};
 pub use pipeline::{PIPELINE_SLOTS, PipelineLink, PipelinePeer, PipelineRole};
@@ -2328,6 +2329,8 @@ pub(crate) enum ProgramPart {
     Bielik(Box<BielikPart>),
     /// Gemma 4's text program (profile kind 16, [`gemma4_program`]): one card, its own step over the engine's seats.
     Gemma4(Box<gemma4_program::Gemma4Part>),
+    /// VoxCPM2 (profile kind 17, schedule class 6, [`vox_program`]): one card, its seats spoken through group 51.
+    Vox(Box<vox_program::VoxPart>),
 }
 
 /// **The refusal of a Bielik-plan road on a Gemma 4 program**: a road of the dense engine its program has not been
@@ -2343,6 +2346,7 @@ impl ProgramPart {
                 io::ErrorKind::Unsupported,
                 GEMMA4_ROAD_NOT_WRITTEN,
             )),
+            Self::Vox(_) => Err(vox_program::vox_road_not_written()),
         }
     }
 
@@ -2354,6 +2358,7 @@ impl ProgramPart {
                 io::ErrorKind::Unsupported,
                 GEMMA4_ROAD_NOT_WRITTEN,
             )),
+            Self::Vox(_) => Err(vox_program::vox_road_not_written()),
         }
     }
 
@@ -2363,6 +2368,7 @@ impl ProgramPart {
         match self {
             Self::Bielik(program) => &program.weights,
             Self::Gemma4(program) => &program.weights,
+            Self::Vox(program) => &program.weights,
         }
     }
 
@@ -2371,6 +2377,7 @@ impl ProgramPart {
         match self {
             Self::Bielik(program) => &mut program.weights,
             Self::Gemma4(program) => &mut program.weights,
+            Self::Vox(program) => &mut program.weights,
         }
     }
 
@@ -2388,6 +2395,7 @@ impl ProgramPart {
                 .as_ref()
                 .map(|resident| resident.layers.len()),
             Self::Gemma4(program) => program.engine.as_ref().map(|_| program.layers()),
+            Self::Vox(program) => program.resident().then(|| program.layers()),
         }
     }
 
@@ -2399,6 +2407,7 @@ impl ProgramPart {
                 .as_ref()
                 .map(|resident| resident.vocabulary),
             Self::Gemma4(program) => program.engine.as_ref().map(|_| program.vocabulary()),
+            Self::Vox(program) => program.resident().then(|| program.vocabulary()),
         }
     }
 
@@ -2407,7 +2416,7 @@ impl ProgramPart {
         match self {
             Self::Bielik(program) => program.resident.is_some(),
             // (Gemma 4 packs its seats in its own step, never through the Bielik plan's packed pass)
-            Self::Gemma4(_) => false,
+            Self::Gemma4(_) | Self::Vox(_) => false,
         }
     }
 }
@@ -4237,6 +4246,13 @@ impl NativePrefillEngine {
                 "Gemma 4's weights are written before its program is made: its planes are laid out then",
             ));
         }
+        if matches!(&self.program, ProgramPart::Vox(part) if part.resident()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "VoxCPM2's weights are written before its program is made",
+            ));
+        }
+        self.vox_keep(offset, bytes);
         self.program.weights_mut().write(offset, bytes)
     }
 

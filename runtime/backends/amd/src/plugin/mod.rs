@@ -53,6 +53,7 @@ pub mod resident;
 pub(crate) mod seat_cards;
 pub(crate) mod seat_images;
 pub(crate) mod snapshot_cards;
+pub(crate) mod speech_patches;
 pub(crate) mod store_cards;
 pub mod tables;
 mod tensor;

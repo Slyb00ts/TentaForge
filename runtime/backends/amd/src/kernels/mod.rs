@@ -151,8 +151,11 @@ pub mod vision_model;
 pub(crate) mod vision_tower;
 #[cfg(test)]
 mod vision_tower_device_tests;
+pub(crate) mod voxcpm2;
 #[cfg(test)]
 mod voxcpm2_device_tests;
+#[cfg(test)]
+mod voxcpm2_engine_tests;
 #[cfg(test)]
 mod w4a8_decode_device_tests;
 #[cfg(test)]

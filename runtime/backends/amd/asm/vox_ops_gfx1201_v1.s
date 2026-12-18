@@ -47,6 +47,8 @@
         s_cbranch_scc1 .Llast
         s_cmp_eq_u32 s4, 12
         s_cbranch_scc1 .Lim2col
+        s_cmp_eq_u32 s4, 13
+        s_cbranch_scc1 .Ldense
         s_branch .Lend
 .Ladd_norm:
         s_mul_i32 s29, s25, s6
@@ -4777,6 +4779,79 @@
         v_lshl_add_u32 v9, v10, 1, v9
         v_cvt_f16_f32 v5, v5
         global_store_short v9, v5, s[12:13]
+        s_branch .Lend
+.Ldense:
+        v_cmp_gt_u32 vcc_lo, s6, v1
+        s_and_saveexec_b32 s27, vcc_lo
+        s_cbranch_execz .Lend
+        // the bias's index: n mod period
+        v_mov_b32 v62, v1
+        s_cmp_eq_u32 s75, 0
+        s_cbranch_scc1 .Lde_whole
+        v_mov_b32 v64, v1
+        v_cvt_f32_u32 v63, s75
+        v_rcp_iflag_f32 v63, v63
+        s_nop 1
+        v_mul_f32 v63, 0x3f7ffffc, v63
+        v_cvt_f32_u32 v62, v64
+        v_mul_f32 v63, v62, v63
+        v_trunc_f32 v63, v63
+        v_cvt_u32_f32 v63, v63
+        v_mul_lo_u32 v62, s75, v63
+        v_sub_u32 v62, v64, v62
+        v_cmp_ge_u32 vcc_lo, v62, s75
+        v_mov_b32 v64, s75
+        v_cndmask_b32 v64, 0, v64, vcc_lo
+        v_sub_u32 v62, v62, v64
+        v_mov_b32 v64, 1
+        v_cndmask_b32 v64, 0, v64, vcc_lo
+        v_add_u32 v63, v63, v64
+.Lde_whole:
+        v_lshlrev_b32 v62, 2, v62
+        global_load_dword v66, v62, s[12:13]
+        // s[30:31] the input row, v2 the weights' row (bytes), s32 the columns taken
+        s_mul_i32 s29, s25, s73
+        s_lshl_b32 s29, s29, 2
+        s_add_u32 s30, s8, s29
+        s_addc_u32 s31, s9, 0
+        v_mul_lo_u32 v2, v1, s72
+        v_lshlrev_b32 v2, 2, v2
+        v_mov_b32 v40, 0
+        s_mov_b32 s32, 0
+.Lde_loop:
+        s_load_dwordx8 s[36:43], s[30:31], 0x0
+        global_load_dwordx4 v[4:7], v2, s[10:11]
+        global_load_dwordx4 v[8:11], v2, s[10:11] offset:16
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+        v_fmac_f32 v40, s36, v4
+        v_fmac_f32 v40, s37, v5
+        v_fmac_f32 v40, s38, v6
+        v_fmac_f32 v40, s39, v7
+        v_fmac_f32 v40, s40, v8
+        v_fmac_f32 v40, s41, v9
+        v_fmac_f32 v40, s42, v10
+        v_fmac_f32 v40, s43, v11
+        s_add_u32 s30, s30, 32
+        s_addc_u32 s31, s31, 0
+        v_add_nc_u32 v2, 32, v2
+        s_add_u32 s32, s32, 8
+        s_cmp_lt_u32 s32, s72
+        s_cbranch_scc1 .Lde_loop
+        s_wait_loadcnt 0x0
+        v_add_f32 v40, v40, v66
+        s_mul_i32 s29, s25, s74
+        v_add_nc_u32 v63, s29, v1
+        v_lshlrev_b32 v63, 2, v63
+        s_bitcmp1_b32 s76, 0
+        s_cbranch_scc0 .Lde_store
+        global_load_dword v66, v63, s[14:15]
+        s_wait_loadcnt 0x0
+        v_add_f32 v40, v66, v40
+.Lde_store:
+        global_store_dword v63, v40, s[14:15]
         s_branch .Lend
 .Lend:
         s_endpgm

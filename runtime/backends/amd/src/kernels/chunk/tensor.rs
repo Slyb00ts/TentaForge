@@ -783,7 +783,9 @@ impl NativePrefillEngine {
                         .map(|shares| (shares, block.vocabulary as usize)),
                 )
             }
-            ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),
+            ProgramPart::Bielik(_) | ProgramPart::Vox(_) => {
+                return Err(refused("no Gemma 4 program is resident"));
+            }
         };
         let slot_bytes = crate::kernels::gemma4::gemma4_exchange_slot_bytes(hidden, group.ranks());
         // (a split head's exchange is the bank's one past the layers')
@@ -1256,7 +1258,7 @@ impl NativePrefillEngine {
                 .gemma4
                 .as_ref()
                 .and_then(|block| block.kv_layout().ok()),
-            ProgramPart::Bielik(_) => None,
+            ProgramPart::Bielik(_) | ProgramPart::Vox(_) => None,
         };
         layered_output_splits(
             &dense_facts(self.resident_layers(), self.query_heads, layer_kinds),

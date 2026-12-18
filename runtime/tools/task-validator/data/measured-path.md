@@ -261,6 +261,18 @@ reach is argued and not the crate.
     tokenizes, samples or executes.
     conduit tenta-backend-amd -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
     on the same road as that line and calls none of it.
+    conduit tenta-backend-amd -> tenta-voxcpm2 = VoxCPM2's shared served load (`tenta_voxcpm2::served`, ADR-0071):
+    the shape, the planes by name, the host's folds and the wire's request every backend's group 51 reads, one
+    definition instead of a copy a backend, as on the `tenta-backend-nvidia` and `tenta-backend-apple-gpu` lines.
+    `tenta-serving` reaches it for the model's front end; the backend calls only the load.
+    conduit tenta-backend-amd -> tenta-audio = reached only through `tenta-voxcpm2`, whose reference reader it is; the
+    backend calls none of it.
+    conduit tenta-backend-amd -> tenta-tokenizer = reached only through `tenta-voxcpm2`, whose text front end it is;
+    the backend calls none of it.
+    conduit tenta-backend-amd -> tenta-model-formats = reached only through `tenta-voxcpm2` and its `tenta-tokenizer`,
+    whose GGUF reader they read the release with; the backend's own code outside its tests names none of it (the
+    sealed arena's planes are read from the arena, never from a file). `tenta-serving` reaches the reader for the same
+    files. No step of `ARCH-REQUEST-FLOW`.
     conduit tenta-catalog -> tenta-core-types = the workspace's identity vocabulary: the catalogue points at a `ReleasePin` for the length and SHA-256 of every
     served file and does not copy them. Every crate reaches it and it holds no step of the request flow (TF-P02-137).
     conduit tenta-fetch -> tenta-core-types = the same vocabulary, reached through `tenta-catalog` (TF-P02-137); the downloader names none of it.

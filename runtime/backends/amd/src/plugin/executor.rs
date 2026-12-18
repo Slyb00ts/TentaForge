@@ -2558,7 +2558,9 @@ impl AmdBackend {
     /// the voice schedule (class 3, a Piper voice through group 34, TF-P02-082), and the
     /// routed-experts schedule (class 4, ADR-0066: the mixed engine with the routed block).
     /// The routed stream (class 5, ADR-0068: a `qwen4exp` GGUF in the mixed engine with its stream) since 2026-12-09.
-    pub const AMD_SUPPORTED_SCHEDULE_CLASSES: u64 = 0b11_1111;
+    /// The speech-patch schedule (class 6, ADR-0071: VoxCPM2 on the dense engine, spoken through group 51) since
+    /// 2026-12-18.
+    pub const AMD_SUPPORTED_SCHEDULE_CLASSES: u64 = 0b111_1111;
 
     /// Reads a model-load context and checks it names this device's own envelope and incarnation.
     fn model_context(
@@ -2677,6 +2679,18 @@ impl AmdBackend {
                     | (1 << STREAM_GGUF_BF16)
                     | (1 << STREAM_GGUF_Q4_K)
                     | (1 << STREAM_GGUF_Q8_0),
+                [0_u64; 8],
+            )
+        } else if profile
+            .name()
+            .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
+            == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
+        {
+            // **VoxCPM2** (profile kind 17, schedule class 6, ADR-0071): `F32` and `F16` planes as stored, the Q8 step the
+            // products read in place, and `Q8_0` rows kept as stored, which the load dequantises on the host
+            use tenta_execution_artifact::{VOX_F16, VOX_F32, VOX_Q8_0, VOX_Q8_STEP};
+            (
+                (1 << VOX_F32) | (1 << VOX_F16) | (1 << VOX_Q8_STEP) | (1 << VOX_Q8_0),
                 [0_u64; 8],
             )
         } else {
@@ -3291,6 +3305,30 @@ impl AmdBackend {
                 0
             };
             return Ok(Ok(working));
+        }
+        // **VoxCPM2** (profile kind 17) is priced from its block as its program lays it out (`kernels::voxcpm2`'s
+        // `vox_working_set`): the dense runner, the scratch of its widest passes, the transfer banks and table, and its
+        // weights with the planes it folds; its plan's refusals are the load's
+        if let Some(metadata) = metadata
+            && metadata.vox.is_some()
+        {
+            if let Some(why) = crate::plugin::precision::voxcpm2_plan_refusal(plan) {
+                return Ok(Err(why.to_owned()));
+            }
+            let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
+            let unanswered = |error: &dyn std::fmt::Display| {
+                AmdPluginRefusal::PlacementUnanswered(error.to_string())
+            };
+            let window = usize::try_from(positions).map_err(|error| unanswered(&error))?;
+            let seats_count = usize::try_from(seats).map_err(|error| unanswered(&error))?;
+            return crate::kernels::voxcpm2::vox_working_set(
+                metadata,
+                seats_count,
+                window,
+                cwsr_size,
+            )
+            .map(Ok)
+            .map_err(|error| unanswered(&error));
         }
         if let Some(metadata) = metadata
             && metadata.post_norm.is_some()
@@ -4621,6 +4659,48 @@ impl AmdBackend {
     ) -> AmdPluginResult<()> {
         let model_raw = self.admit_seat(seat, function)?;
         self.admit_step_executable(executable, model_raw, seat.workspace.0.raw)
+    }
+
+    /// **A group 51 seat word's admission** (`prefill_speech`, `step_speech_rows`): the seat context and the executable
+    /// bound to its pair, as every step word's.
+    pub(crate) fn admit_speech_seat(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        function: GroupFunction,
+    ) -> AmdPluginResult<()> {
+        self.admit_step(executable, seat, function)
+    }
+
+    /// **A group 51 model word's admission** (`get_speech_patches`, `encode_reference`): the load context, held to the
+    /// envelope of the device the model was sealed on, and a resident model.
+    pub(crate) fn admit_speech_model(
+        &mut self,
+        model: ModelHandle,
+        context: &ModelLoadContextRepr,
+        function: GroupFunction,
+    ) -> AmdPluginResult<()> {
+        self.admit_call(function)?;
+        context
+            .admit(function)
+            .map_err(|_| AmdPluginRefusal::MalformedStruct("ModelLoadContextRepr"))?;
+        self.fence(model.generation())?;
+        let device = self
+            .models
+            .get(&model.0.raw)
+            .map(|loaded| loaded.device)
+            .ok_or(AmdPluginRefusal::UnknownHandle(AmdHandleKind::Executable))?;
+        let opened = self
+            .devices
+            .get(&device)
+            .ok_or(AmdPluginRefusal::UnknownHandle(AmdHandleKind::Device))?;
+        if opened.security != context.security {
+            return Err(AmdPluginRefusal::CrossContext {
+                open: opened.security.security_context,
+                asked: context.security.security_context,
+            });
+        }
+        Ok(())
     }
 
     /// `prefill_rows` on the admitted model. See [`prefill_rows_unlocked`].

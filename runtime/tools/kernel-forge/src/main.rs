@@ -5799,6 +5799,113 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/kernels/qwen.rs",
             constant: "SAMPLING_STATUS_NOT_A_NUMBER",
         },
+        // **VoxCPM2's operations program** (ADR-0071): each operation's number, the widths its column-cut operations
+        // take, the cache block, the widest norm and the attention's heads, which the backend's plans name.
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_ADD_NORM),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_ADD_NORM",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_ROPE_KV),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_ROPE_KV",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_TOKENS),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_TOKENS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_SCATTER),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_SCATTER",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_BIAS_ACT),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_BIAS_ACT",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_SILU_MUL),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_SILU_MUL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_CFG_EULER),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_CFG_EULER",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_SMALL),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_SMALL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_DEPTHWISE),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_DEPTHWISE",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_KEEP),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_KEEP",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_UP_GATHER),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_UP_GATHER",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_LAST),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_LAST",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_IM2COL),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_IM2COL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::vox::OP_DENSE),
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "OP_DENSE",
+        },
+        HostConstant {
+            generated: kernels::vox::BLOCK_POSITIONS as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "BLOCK_POSITIONS",
+        },
+        HostConstant {
+            generated: kernels::vox::SMALL_COLUMNS as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "SMALL_COLUMNS",
+        },
+        HostConstant {
+            generated: kernels::vox::DENSE_COLUMNS as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "DENSE_COLUMNS",
+        },
+        HostConstant {
+            generated: kernels::vox::NORM_MOST_WIDTH as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "NORM_MOST_WIDTH",
+        },
+        HostConstant {
+            generated: kernels::vox::ROPE_HEADS as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "HEADS",
+        },
+        HostConstant {
+            generated: kernels::vox::ROPE_KV_HEADS as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "KV_HEADS",
+        },
+        HostConstant {
+            generated: kernels::vox::ROPE_HEAD_DIM as u64,
+            host: "backends/amd/src/kernels/voxcpm2.rs",
+            constant: "ATTENTION_HEAD_WIDTH",
+        },
     ]
 }
 

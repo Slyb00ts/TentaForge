@@ -210,6 +210,63 @@ pub(crate) fn pool_mode_of(
     }
 }
 
+/// **What VoxCPM2 refuses of a plan**, by name and before any effect (ADR-0050 amendment of 2026-12-18, ADR-0071): the
+/// exact road (`--precision exact`, a required native prompt-activation entry), since its products take half operands
+/// with `f32` sums and its exact road is the CPU oracle; a required E4M3 cache, since its attention reads half keys and
+/// values; and a pool outside the one byte budget, since its seats' keys, values and stream records are records of P.
+#[must_use]
+pub(crate) fn voxcpm2_plan_refusal(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> Option<&'static str> {
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    if plan.iter().any(|entry| {
+        entry.role == role::PROMPT_ACTIVATION
+            && entry.encoding == Role::NATIVE
+            && entry.requirement == Role::REQUIRED
+            && entry.parameters == [0; 4]
+    }) {
+        return Some(
+            "VoxCPM2's GPU products take half operands with f32 sums (ADR-0050 amendment of 2026-12-18): its exact \
+             road is the CPU oracle",
+        );
+    }
+    if plan
+        .iter()
+        .any(|entry| vox_cache_entry_not_half(entry) && entry.requirement == Role::REQUIRED)
+    {
+        return Some(
+            "VoxCPM2's keys and values are half precision: its kernels read no E4M3 cache",
+        );
+    }
+    if pool_mode_of(plan) != tenta_cache::one_budget::PoolMode::OneBudget {
+        return Some(
+            "VoxCPM2's seats are records of P: its pool runs under the one byte budget (pool-accounting) alone",
+        );
+    }
+    None
+}
+
+/// Whether `entry` names a key or value cache other than half precision.
+fn vox_cache_entry_not_half(entry: &tenta_device::plugin::repr::PrecisionRoleRepr) -> bool {
+    use tenta_device::plugin::repr::precision_role as role;
+    matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE)
+        && cache_name(entry.encoding) != Some("fp16")
+}
+
+/// **VoxCPM2's cache falls back to half precision**: a preferred cache of another encoding is answered native, not
+/// computed (a required one is refused by [`voxcpm2_plan_refusal`]), so no E4M3 pool reaches its kernels.
+pub(crate) fn voxcpm2_cache_falls_back(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    answers: &mut [tenta_device::plugin::repr::PrecisionRoleRepr],
+) {
+    use tenta_device::plugin::repr::PrecisionRoleRepr as Role;
+    for (entry, answer) in plan.iter().zip(answers) {
+        if vox_cache_entry_not_half(entry) {
+            *answer = Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
+        }
+    }
+}
+
 /// The cache's catalogue name a plan code names: native and `fp16` the half-precision stream, FP8
 /// E4M3 the eight-bit one; `None` for any other code.
 fn cache_name(code: u32) -> Option<&'static str> {

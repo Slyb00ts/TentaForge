@@ -28,6 +28,7 @@ const OP_KEEP: u32 = 9;
 const OP_UP_GATHER: u32 = 10;
 const OP_LAST: u32 = 11;
 const OP_IM2COL: u32 = 12;
+const OP_DENSE: u32 = 13;
 
 fn card() -> NativeContext {
     NativeContext::open(Device::First).expect("card 0")
@@ -881,6 +882,114 @@ fn the_vae_operations_answer_the_hosts_rows() {
     close("im2col", &read(&out, out_frames * width), &want, 2e-6);
 }
 
+/// **A row's product is the same bits at every pass width**: VoxCPM2 runs every product over the lane-major tile at its
+/// pass's width rounded to a power of two of at least 16 (`voxcpm2::token_pad`), so a row's answer must not depend on
+/// which tile program that width chooses. A Q8 step plane (the LMs', the DiT's and the encoder's) and an F16 plane (the
+/// VAE's half copies), each over 16 to 256 tokens: the first sixteen rows bit for bit those of the 16-token product.
+#[test]
+#[ignore = "needs the first card"]
+fn a_rows_product_is_the_same_bits_at_every_pass_width() {
+    use crate::kernels::product::{Product, matrix_product};
+    use crate::kernels::resident::{Kind, Plane};
+    let context = card();
+    let (rows, columns) = (256_usize, 1024_usize);
+    let steps = columns / 256;
+    // the Q8 step: groups of 32 rows, a step of eight half scales then 256 codes a row of the group
+    let mut q8 = vec![0_u8; rows * steps * 272];
+    let codes = values(q8.len(), 70, 1.0);
+    let scales = values(rows * steps * 8, 71, 1.0);
+    for (index, step) in q8.chunks_mut(272).enumerate() {
+        for scale in 0..8 {
+            let value = 0.002 + 0.001 * scales[index * 8 + scale].abs();
+            step[2 * scale..2 * scale + 2].copy_from_slice(&half_bits(value).to_le_bytes());
+        }
+        for (at, byte) in step[16..].iter_mut().enumerate() {
+            *byte = (codes[index * 272 + at] * 127.0) as i8 as u8;
+        }
+    }
+    let f16: Vec<u8> = values(rows * columns, 72, 0.05)
+        .iter()
+        .flat_map(|v| half_bits(*v).to_le_bytes())
+        .collect();
+    let activation: Vec<f32> = values(256 * columns, 73, 1.0);
+    let mut tile_bytes = vec![0_u8; 256 * columns * 2];
+    for t in 0..256 {
+        for c in 0..columns {
+            let at = tile_at(t, c, columns);
+            tile_bytes[at..at + 2]
+                .copy_from_slice(&half_bits(activation[t * columns + c]).to_le_bytes());
+        }
+    }
+    let upload = |bytes: &[u8]| {
+        let mut buffer = MemoryBuffer::allocate(
+            &context,
+            (bytes.len() as u64).next_multiple_of(4096),
+            MemoryKind::DeviceData,
+        )
+        .expect("a buffer");
+        buffer.write(0, bytes).expect("written");
+        buffer
+    };
+    let tile = upload(&tile_bytes);
+    for (kind, bytes, block_bytes, group_shift) in
+        [(Kind::Q8, &q8, 272, 5), (Kind::F16, &f16, 512, 0)]
+    {
+        let weights = upload(bytes);
+        let plane = Plane {
+            offset: 0,
+            scales: 0,
+            rows,
+            groups: rows / 32,
+            columns,
+            kind,
+            bytes: bytes.len(),
+            block_bytes,
+            group_shift,
+            tensor_scale: 1.0,
+        };
+        let widths = [16_usize, 32, 64, 128, 256];
+        let outputs: Vec<MemoryBuffer> = widths
+            .iter()
+            .map(|&tokens| buffer(&context, tokens * rows * 4, &[]))
+            .collect();
+        let plan: Vec<Dispatch> = widths
+            .iter()
+            .zip(&outputs)
+            .map(|(&tokens, output)| {
+                matrix_product(Product {
+                    plane,
+                    weights: weights.va(),
+                    scales: 0,
+                    output: output.va(),
+                    activation: tile.va(),
+                    tokens,
+                    residual: 0,
+                    accumulate: false,
+                    narrow_long: false,
+                })
+                .expect("a product")
+            })
+            .collect();
+        run(&context, &plan);
+        let first = read(&outputs[0], 16 * rows);
+        assert!(first.iter().all(|v| v.is_finite()), "{kind:?} finite");
+        assert!(first.iter().any(|v| *v != 0.0), "{kind:?} not all zero");
+        for (tokens, output) in widths.iter().zip(&outputs).skip(1) {
+            let got = read(output, 16 * rows);
+            let differing = got
+                .iter()
+                .zip(&first)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                differing, 0,
+                "{kind:?} at {tokens} tokens: {differing} values differ"
+            );
+        }
+        println!("{kind:?}: the first 16 rows the same bits at 16 to 256 tokens");
+    }
+}
+
 /// One attention record: its first position, its rows and its seat.
 struct Record {
     first: usize,
@@ -892,6 +1001,75 @@ const HEADS: usize = 16;
 const KV_HEADS: usize = 2;
 const HEAD: usize = 128;
 const BLOCK_BYTES: usize = 16 * KV_HEADS * HEAD * 2;
+
+/// **The dense product of the narrow convolutions**: each output the host's fused sum over its contraction ascending,
+/// then the bias at its period, then added into what the output held; bit for bit.
+#[test]
+#[ignore = "needs the first card"]
+fn the_dense_product_answers_the_hosts_rows() {
+    let context = card();
+    let (rows, width, columns, period) = (3_usize, 96_usize, 40_usize, 32_usize);
+    let (in_stride, out_stride) = (50_usize, 100_usize);
+    let input = values(rows * in_stride, 60, 1.5);
+    let weights = values(width * columns, 61, 0.3);
+    let bias = values(period, 62, 0.2);
+    let start = values(rows * out_stride, 63, 1.0);
+    let (i, w, b) = (
+        buffer(&context, 0, &input),
+        buffer(&context, 0, &weights),
+        buffer(&context, 0, &bias),
+    );
+    let out = buffer(&context, 0, &start);
+    let fresh = buffer(&context, rows * out_stride * 4, &[]);
+    let words = |flags: u32| {
+        [
+            columns as u32,
+            in_stride as u32,
+            out_stride as u32,
+            period as u32,
+            flags,
+        ]
+    };
+    run(
+        &context,
+        &[
+            vox(
+                OP_DENSE,
+                rows,
+                width,
+                shift_of(width),
+                [i.va(), w.va(), b.va(), out.va(), 0, 0, 0, 0],
+                &words(1),
+            ),
+            vox(
+                OP_DENSE,
+                rows,
+                width,
+                shift_of(width),
+                [i.va(), w.va(), b.va(), fresh.va(), 0, 0, 0, 0],
+                &words(0),
+            ),
+        ],
+    );
+    let (added, alone) = (
+        read(&out, rows * out_stride),
+        read(&fresh, rows * out_stride),
+    );
+    for row in 0..rows {
+        for n in 0..width {
+            let sum = (0..columns).fold(0.0_f32, |acc, k| {
+                input[row * in_stride + k].mul_add(weights[n * columns + k], acc)
+            }) + bias[n % period];
+            let at = row * out_stride + n;
+            assert_eq!(alone[at], sum, "dense {row} {n}");
+            assert_eq!(added[at], start[at] + sum, "dense added {row} {n}");
+        }
+        for n in width..out_stride {
+            let at = row * out_stride + n;
+            assert_eq!(added[at], start[at], "dense past the width {row} {n}");
+        }
+    }
+}
 
 /// **Both attentions over three records of two seats in one dispatch**, against a binary64 softmax over the cache's
 /// halves; then the last record dispatched alone answers the same bits as inside the batch.

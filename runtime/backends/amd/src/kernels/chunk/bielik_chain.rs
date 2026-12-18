@@ -53,7 +53,7 @@ impl NativePrefillEngine {
     pub(crate) fn bielik_chained_in_flight(&self) -> usize {
         match &self.program {
             ProgramPart::Bielik(part) => part.chained.len(),
-            ProgramPart::Gemma4(_) => 0,
+            ProgramPart::Gemma4(_) | ProgramPart::Vox(_) => 0,
         }
     }
 
@@ -303,7 +303,7 @@ impl NativePrefillEngine {
                 }
                 _ => Ok(true),
             },
-            ProgramPart::Gemma4(_) => Ok(true),
+            ProgramPart::Gemma4(_) | ProgramPart::Vox(_) => Ok(true),
         }
     }
 

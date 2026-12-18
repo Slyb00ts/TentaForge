@@ -5081,6 +5081,10 @@ pub fn tables() -> PluginTables {
         // ABI 66 group 46: the directory a load makes its own unnamed disk files in (the
         // key/value disk tier's, plan role 21).
         disk_directory: OptionalApiTable::present(disk_directory_table()),
+        // ABI 87/88 group 51 (ADR-0071): a sealed VoxCPM2 speaks a patch a row.
+        speech_patches: OptionalApiTable::present(
+            crate::plugin::speech_patches::speech_patches_table(),
+        ),
         ..PluginTables::minimal(core_table(), telemetry_table())
     }
 }

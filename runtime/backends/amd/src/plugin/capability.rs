@@ -776,6 +776,12 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // speaks phoneme ids (`kernels::piper`, `plugin::voice`), held to the CPU voice bit for bit on
     // the card. Offered together with `speech_synthesis_table` in `plugin::tables::tables`.
     capabilities.speech_synthesis = true;
+    // ABI 87 group 51 (ADR-0013 amendments of 2026-12-17 and 2026-12-18, ADR-0071): a sealed VoxCPM2 speaks a patch a row
+    // through `get_speech_patches`, `encode_reference`, `prefill_speech` (a call of rows, ABI 88) and `step_speech_rows`,
+    // its seats' keys and values blocks of the dense engine's pool and its stream state a record of `P`
+    // (`kernels::chunk::vox_program`, `plugin::speech_patches`). Offered together with `speech_patches_table` in
+    // `plugin::tables::tables`.
+    capabilities.speech_patches = true;
     // ABI 36 group 35 (ADR-0064): tickets for the batched step and the encoder (one in flight an
     // executable, one a seat). The mixed engine of one whole card leaves its step on the card at
     // enqueue (`LoadedModel::defers_steps`); every other engine runs it inside `enqueue_*`.

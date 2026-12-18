@@ -3056,8 +3056,15 @@ fn the_declared_model_encodings_are_the_ones_the_plan_builder_places() {
         "code 1 is the vision tower planes"
     );
     // Class 3 is the voice schedule: a Piper voice through group 34 (TF-P02-082); class 4 the
-    // routed-experts schedule (ADR-0066); class 5 the routed stream (ADR-0068, a `qwen4exp` GGUF).
-    assert_eq!(AmdBackend::AMD_SUPPORTED_SCHEDULE_CLASSES, 0b11_1111);
+    // routed-experts schedule (ADR-0066); class 5 the routed stream (ADR-0068, a `qwen4exp` GGUF); class 6 the
+    // speech-patch schedule (ADR-0071, VoxCPM2 through group 51).
+    assert_eq!(AmdBackend::AMD_SUPPORTED_SCHEDULE_CLASSES, 0b111_1111);
+    assert_ne!(
+        AmdBackend::AMD_SUPPORTED_SCHEDULE_CLASSES
+            & (1 << tenta_execution_artifact::VOX_SCHEDULE_CLASS),
+        0
+    );
+    assert!(crate::plugin::capability::amd_capabilities().speech_patches);
     assert_eq!(
         AmdBackend::AMD_SUPPORTED_ENCODINGS
             & !tenta_device::plugin::repr::ModelArtifactLoadCapabilityRepr::KNOWN_ENCODINGS,

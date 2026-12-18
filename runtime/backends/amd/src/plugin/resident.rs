@@ -2010,6 +2010,14 @@ impl LoadedModel {
                 ));
             }
             ResidentEngine::Whisper(_) => true,
+            // **VoxCPM2 answers patches through group 51, never a logits row** (ADR-0071): a text word on its seat
+            // is `INVALID` before any effect.
+            ResidentEngine::Dense(engine) if engine.vox_info().is_some() => {
+                return Err(AmdPluginRefusal::SpeechRefused(
+                    "a speech model has no vocabulary head: VoxCPM2 speaks through group 51 alone"
+                        .to_owned(),
+                ));
+            }
             ResidentEngine::Dense(_) => true,
             ResidentEngine::Mixed(engine) => engine.has_vocabulary_head(),
         };
@@ -3639,8 +3647,12 @@ impl LoadedModel {
             ResidentEngine::Vision(model) => model
                 .drop_region(slot as usize)
                 .map_err(vision_word_refusal)?,
-            ResidentEngine::PostNorm(_) => {}
-            ResidentEngine::Dense(_) | ResidentEngine::Mixed(_) => {}
+            ResidentEngine::PostNorm(_) | ResidentEngine::Mixed(_) => {}
+            // a released VoxCPM2 seat gives its request and its stream state record back (a dense engine running
+            // another program holds neither)
+            ResidentEngine::Dense(engine) => engine
+                .vox_release(slot as usize)
+                .map_err(|error| device_refusal(&error))?,
         }
         // the promise goes first, so the cut to nothing finds none to keep (a seat of ring lanes asks no promise again)
         let released = self.reserve_seat(slot, 0).map(|_| ());
@@ -9852,6 +9864,13 @@ enum WeightsDestination {
         shape: ModelShape,
         arena_bytes: u64,
     },
+    /// **The dense engine running VoxCPM2** (profile kind 17, schedule class 6, ADR-0071), cut and written straight into
+    /// as Gemma 4's is; the program is made resident at the seal over the planes the load kept on the host.
+    Vox {
+        engine: Box<NativePrefillEngine>,
+        shape: ModelShape,
+        arena_bytes: u64,
+    },
     /// **The ranks of a Gemma 4 tensor group** (ADR-0049 amendment of 2026-12-06): one dense engine running Gemma 4's
     /// program a rank, each cut on its card over the rank's packed window of the arena; a write lands in every rank
     /// whose window it touches, as a span's stages' do.
@@ -10376,11 +10395,20 @@ impl PendingLoad {
         {
             return Err(AmdPluginRefusal::MalformedStruct("PrecisionRoleRepr"));
         }
+        // **VoxCPM2's one road** (ADR-0050 amendment of 2026-12-18): the exact road, a required E4M3 cache and a pool
+        // outside the one byte budget refused by name, with no effect
+        let vox = self.manifest.profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
+        if vox && let Some(why) = super::precision::voxcpm2_plan_refusal(plan) {
+            return Ok(Err(why.to_owned()));
+        }
         let shape = super::placement::plan_shape(&self.snapshot.shape)?;
         let (planned, mut answers) = match super::precision::resolve_plan(plan, Some(&shape)) {
             Ok(value) => value,
             Err(why) => return Ok(Err(why)),
         };
+        if vox {
+            super::precision::voxcpm2_cache_falls_back(plan, &mut answers);
+        }
         if let Err(why) = super::precision::group_attention_answers(
             plan,
             &shape,
@@ -10449,8 +10477,11 @@ impl PendingLoad {
                 "tenta-backend-amd one_budget refused: {mismatch}"
             )));
         }
-        let precision = crate::kernels::precision::ModelPrecision::resolve(planned)
+        let mut precision = crate::kernels::precision::ModelPrecision::resolve(planned)
             .map_err(|error| load_refusal(&error))?;
+        if vox {
+            precision.cache = crate::kernels::catalogue::CacheStreams::HALF;
+        }
         // **ADR-0050 decision 8**: the model's pass is at least the host's cut, which the policy
         // declared at begin; a plan for a shorter one is refused, with nothing changed.
         if (precision.pass as u64) < self.policy.prefill_chunk_tokens {
@@ -11278,6 +11309,62 @@ impl PendingLoad {
         })
     }
 
+    /// **VoxCPM2 on the dense engine** (ADR-0071): one whole card (a span, a group, an emulated rank or a weight tier
+    /// refused by name), under the one byte budget alone (`voxcpm2_plan_refusal`), its pool cut over both LMs' key/value
+    /// layers in half precision and its weights whole on the card.
+    fn cut_voxcpm2(&mut self, metadata: ResidentMetadata) -> AmdPluginResult<WeightsDestination> {
+        if !self.span.is_empty()
+            || self.member.is_some()
+            || self.emulated.is_some()
+            || self.tiers.is_some()
+        {
+            return Err(AmdPluginRefusal::ModelManifest(
+                "VoxCPM2 runs whole on one card: no span, group or weight tier".to_owned(),
+            ));
+        }
+        if self.pool_mode() != tenta_cache::one_budget::PoolMode::OneBudget {
+            return Err(AmdPluginRefusal::ModelManifest(
+                "VoxCPM2's seats are records of P: its pool runs under the one byte budget (pool-accounting) alone"
+                    .to_owned(),
+            ));
+        }
+        let block = metadata.vox.as_ref().ok_or_else(|| {
+            AmdPluginRefusal::ModelManifest("a VoxCPM2 load carries no VoxCPM2 block".to_owned())
+        })?;
+        let vox = tenta_voxcpm2::shape::VoxShape::of_metadata(block)
+            .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+        let layers = vox.base_lm.layers + vox.residual_lm.layers;
+        let arena_bytes = metadata
+            .sources
+            .iter()
+            .filter(|source| source.destination_span == 0)
+            .map(|source| source.destination_offset + source.destination_length)
+            .max()
+            .unwrap_or(0);
+        self.promise_move_pool();
+        let (extent, budget) = self.dense_budget_extent(
+            self.extent()?,
+            &[layers],
+            crate::kernels::voxcpm2::KV_ROW,
+            crate::kernels::catalogue::CacheStreams::HALF,
+        )?;
+        let shape = metadata.shape;
+        let engine = NativePrefillEngine::with_voxcpm2(
+            metadata,
+            extent,
+            self.weights_on_card()?,
+            self.policy.kv_in_host,
+            self.card.clone(),
+            budget,
+        )
+        .map_err(|error| load_refusal(&error))?;
+        Ok(WeightsDestination::Vox {
+            engine: Box::new(engine),
+            shape,
+            arena_bytes,
+        })
+    }
+
     /// **The ranks of a Gemma 4 tensor group** (ADR-0049 amendment of 2026-12-06, a layer's own cut): one dense engine
     /// a rank on its card (each emulated rank on the load's one card), each holding its window of the arena
     /// (`gemma4_rank_window` over the residency's model of this load's manifest, the reading the host's placement
@@ -11408,6 +11495,7 @@ impl PendingLoad {
             WeightsDestination::Released => return Err(AmdPluginRefusal::ModelLoadPoisoned),
             WeightsDestination::Dense { .. }
             | WeightsDestination::Gemma4 { .. }
+            | WeightsDestination::Vox { .. }
             | WeightsDestination::Gemma4Ranks { .. }
             | WeightsDestination::Mixed { .. }
             | WeightsDestination::DenseStages { .. }
@@ -11565,6 +11653,11 @@ impl PendingLoad {
             // host memory
             tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS if metadata.gemma4.is_some() => {
                 self.cut_gemma4(metadata)?
+            }
+            // **VoxCPM2 runs on AMD's dense engine** (profile kind 17, schedule class 6, ADR-0071): one card, its pool
+            // cut over both LMs' key/value layers under the one byte budget, its weights whole on the card
+            tenta_execution_artifact::VOX_SCHEDULE_CLASS if metadata.vox.is_some() => {
+                self.cut_voxcpm2(metadata)?
             }
             // **The post-norm cross-encoder runs on one card** (profile kind 15, ADR-0043 amendment of
             // 2026-12-01), on the mixed engine's schedule number under its own profile, told apart by
@@ -12617,7 +12710,8 @@ impl PendingLoad {
     pub fn abort(mut self) -> u64 {
         let released = match &self.weights {
             WeightsDestination::Dense { plan, .. } => plan.arena_bytes,
-            WeightsDestination::Gemma4 { arena_bytes, .. } => *arena_bytes,
+            WeightsDestination::Gemma4 { arena_bytes, .. }
+            | WeightsDestination::Vox { arena_bytes, .. } => *arena_bytes,
             WeightsDestination::Mixed { plan, .. } => plan.arena_bytes,
             WeightsDestination::DenseStages { engines, .. }
             | WeightsDestination::Gemma4Ranks { engines, .. } => {
@@ -12757,7 +12851,8 @@ impl PendingLoad {
             )),
             WeightsDestination::Released => Err(AmdPluginRefusal::ModelLoadPoisoned),
             WeightsDestination::Dense { engine, .. }
-            | WeightsDestination::Gemma4 { engine, .. } => engine
+            | WeightsDestination::Gemma4 { engine, .. }
+            | WeightsDestination::Vox { engine, .. } => engine
                 .load_weights(offset, bytes)
                 .map_err(|error| load_refusal(&error)),
             WeightsDestination::Mixed { arena, .. } => arena
@@ -12912,7 +13007,9 @@ impl PendingLoad {
         // **Gemma 4's weights records** (the weights span, `destination_span` 0): every one must have been written, as a
         // dense plan's `arena_sources` must (the review of `eb021eace`, L4); a rank's window is a part of them
         let gemma4_sources = match &self.weights {
-            WeightsDestination::Gemma4 { .. } | WeightsDestination::Gemma4Ranks { .. } => self
+            WeightsDestination::Gemma4 { .. }
+            | WeightsDestination::Gemma4Ranks { .. }
+            | WeightsDestination::Vox { .. } => self
                 .decode_metadata()?
                 .sources
                 .iter()
@@ -12971,7 +13068,9 @@ impl PendingLoad {
             WeightsDestination::Released => Err(AmdPluginRefusal::ModelLoadPoisoned),
             // **the dense engine, whichever program it runs**: the Bielik plan made resident over its layout, or
             // Gemma 4's program over the constants span; one sealed model either way
-            dense @ (WeightsDestination::Dense { .. } | WeightsDestination::Gemma4 { .. }) => {
+            dense @ (WeightsDestination::Dense { .. }
+            | WeightsDestination::Gemma4 { .. }
+            | WeightsDestination::Vox { .. }) => {
                 let (engine, vocabulary, shape) = match dense {
                     WeightsDestination::Dense {
                         plan,
@@ -13000,6 +13099,16 @@ impl PendingLoad {
                         covered(&gemma4_sources)?;
                         engine
                             .make_gemma4_resident(&constants.bytes)
+                            .map_err(|error| load_refusal(&error))?;
+                        let vocabulary = engine.vocabulary();
+                        (engine, vocabulary, shape)
+                    }
+                    WeightsDestination::Vox {
+                        mut engine, shape, ..
+                    } => {
+                        covered(&gemma4_sources)?;
+                        engine
+                            .make_vox_resident()
                             .map_err(|error| load_refusal(&error))?;
                         let vocabulary = engine.vocabulary();
                         (engine, vocabulary, shape)
