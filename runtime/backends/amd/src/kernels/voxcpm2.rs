@@ -306,7 +306,11 @@ impl Mat {
             tokens: token_pad(rows),
             residual: 0,
             accumulate: false,
-            narrow_long: false,
+            // a narrow plane with a long contraction takes the 32-token tile however wide the pass
+            // (`product::prefers_narrow_q8_tile`): the DiT's out- and down-projections over a round of 8 seats' 176 rows,
+            // 30.43 to 28.45 ms a round (evidence/TF-P02-082/amd-voxcpm2-narrow-long-20261218.md); every tile answers a
+            // row the same bits
+            narrow_long: true,
         })
     }
 

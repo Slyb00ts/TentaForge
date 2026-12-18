@@ -20667,8 +20667,8 @@ impl ScheduleEngine {
             ));
         }
         // **An encode pass lets a narrow plane with a long contraction take the 32-token tile**
-        // ([`crate::kernels::product::prefers_narrow_q8_tile`]): measured there, and only there, so
-        // a generation prompt keeps the tile it had (TF-P02-079 speed review, M-2). Every product
+        // ([`crate::kernels::product::prefers_narrow_q8_tile`]): measured there (TF-P02-079 speed
+        // review, M-2) and not on a generation prompt, which keeps the tile it had. Every product
         // of this pass goes through these two.
         let narrow_long = encode.is_some();
         let gemm = |plane: &Plane, output: u64, activation: u64, base: u64, tokens: usize| {

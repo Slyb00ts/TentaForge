@@ -60,8 +60,9 @@ pub struct Product {
     /// where that is visible.
     pub accumulate: bool,
     /// **Whether a narrow plane with a long contraction takes the 32-token tile**
-    /// ([`prefers_narrow_q8_tile`]). Set by the encode pass only, where it was measured; a
-    /// generation prompt keeps the tile it had (TF-P02-079 speed review, M-2).
+    /// ([`prefers_narrow_q8_tile`]). Set where it was measured: the encode pass (TF-P02-079 speed
+    /// review, M-2) and VoxCPM2's products (`evidence/TF-P02-082/amd-voxcpm2-narrow-long-20261218.md`);
+    /// a generation prompt keeps the tile it had.
     pub narrow_long: bool,
 }
 
