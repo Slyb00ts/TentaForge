@@ -3456,14 +3456,14 @@ impl ExecutionFront {
         })
     }
 
-    /// **Runs a speech seat's prompt (ABI 87, group 51)**: see
+    /// **Runs each named speech seat's prompt (ABI 88, group 51)**: see
     /// [`crate::plugin::hosting::TrustedModelTransport::prefill_speech`].
     pub fn prefill_speech(
         &self,
         executable: &ExecutableFront,
-        seat: &crate::plugin::repr::SeatContextRepr,
-        prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
-    ) -> PluginResult<()> {
+        workspace: &crate::plugin::repr::SeatContextRepr,
+        rows: &[crate::plugin::repr::SpeechPrefillRowInput<'_>],
+    ) -> PluginResult<Vec<crate::plugin::repr::SpeechPrefillAnswerRepr>> {
         same_session(
             &self.session,
             &executable.session,
@@ -3471,7 +3471,7 @@ impl ExecutionFront {
         )?;
         executable.check(GroupFunction::PrefillSpeech)?;
         self.session.call(GroupFunction::PrefillSpeech, |adapter| {
-            adapter.prefill_speech(executable.handle, seat, prefill)
+            adapter.prefill_speech(executable.handle, workspace, rows)
         })
     }
 

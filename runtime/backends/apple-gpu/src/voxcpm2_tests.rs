@@ -1,6 +1,6 @@
 // =============================================================================
 // File: voxcpm2_tests.rs
-// Description: The Metal VoxCPM2 engine against the CPU oracle on the Polish station sentence, a row's patch alone and beside others, and the round's time.
+// Description: The Metal VoxCPM2 engine against the CPU oracle on the Polish station sentence, a row's patch alone and beside others, a seat prefilled alone and in a packed call, and the round's time.
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu voxcpm2 -- --ignored --nocapture --test-threads 1
 // =============================================================================
 
@@ -34,6 +34,32 @@ fn station() -> ReferenceCase {
         "voxcpm2/reference/cpu-float32/text.pl03-station.s1234.json",
     )))
     .expect("upstream's dump of the station sentence")
+}
+
+/// **One seat's prompt**, the call of its row alone (`prefill_rows` of one row), its row's refusal the answer.
+trait PrefillOne {
+    fn prefill_one(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        slot: usize,
+        prompt: &SpeechPrompt,
+        request: &VoxRequest,
+    ) -> crate::refusal::AppleResult<()>;
+}
+
+impl PrefillOne for VoxEngine {
+    fn prefill_one(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        slot: usize,
+        prompt: &SpeechPrompt,
+        request: &VoxRequest,
+    ) -> crate::refusal::AppleResult<()> {
+        self.prefill_rows(device, arena, &[(slot, prompt, request)])?
+            .remove(0)
+    }
 }
 
 /// **A plan of `seats` seat ids** over a pool that holds every seat's whole window, no budget (the caches grow with use).
@@ -137,7 +163,7 @@ fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
     let slot = engine.acquire(device).expect("a seat").expect("a free id");
     let started = Instant::now();
     engine
-        .prefill(device, &arena, slot, &prompt, &request)
+        .prefill_one(device, &arena, slot, &prompt, &request)
         .expect("the prompt's pass");
     eprintln!(
         "prompt of {} positions in {:.1} ms",
@@ -240,7 +266,7 @@ fn voxcpm2_a_rows_patch_is_its_own() {
     };
     let alone = engine.acquire(device).expect("a seat").expect("a free id");
     engine
-        .prefill(device, &arena, alone, &prompt, &request)
+        .prefill_one(device, &arena, alone, &prompt, &request)
         .expect("a prompt");
     let mut solo = Vec::new();
     for patch in 0..3 {
@@ -267,7 +293,7 @@ fn voxcpm2_a_rows_patch_is_its_own() {
     for (index, seat) in seats.iter().enumerate() {
         let which = if index == 2 { &prompt } else { &short };
         engine
-            .prefill(device, &arena, *seat, which, &request)
+            .prefill_one(device, &arena, *seat, which, &request)
             .expect("a prompt");
     }
     for (patch, expected) in solo.iter().enumerate() {
@@ -311,7 +337,7 @@ fn voxcpm2_a_rows_patch_is_its_own() {
     let lent = seats[0];
     engine.release(lent).expect("a release");
     engine
-        .prefill(device, &arena, lent, &prompt, &request)
+        .prefill_one(device, &arena, lent, &prompt, &request)
         .expect("a prompt on a seat lent again");
     for (patch, expected) in solo.iter().enumerate() {
         let x = noise(&shape, 7, patch as u32);
@@ -338,6 +364,107 @@ fn voxcpm2_a_rows_patch_is_its_own() {
     }
 }
 
+/// **A seat prefilled in a packed call is the seat prefilled alone** (ABI 88, check 71's card test): four prompts of
+/// other lengths (the station sentence, its first half, a reference voice of three latent patches before a short text,
+/// and the station sentence again) prefilled in one call leave each seat's two hidden rows, and its first two patches
+/// stepped alone, bit for bit what a call of its row alone leaves; a row whose seat already holds positions is that
+/// row's refusal, the row beside it seated.
+///
+/// **Mutation caught.** A row reading another row's blocks, ids, patches or last row (its causal records, its text or
+/// patch offset, its state row), or a packed product whose bits depend on the rows beside it.
+#[test]
+#[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
+fn voxcpm2_a_packed_prompt_is_each_seats_own() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let (shape, mut engine, arena) = engine(device, 8);
+    let ids = station().ids();
+    let values = shape.patch_values();
+    let reference: Vec<f32> = (0..3 * values)
+        .map(|index| ((index * 37 % 101) as f32 - 50.0) * 0.02)
+        .collect();
+    let prompts = [
+        SpeechPrompt::build(&ids, &Voice::None, shape.special, values),
+        SpeechPrompt::build(&ids[..ids.len() / 2], &Voice::None, shape.special, values),
+        SpeechPrompt::build(
+            &ids[..ids.len() / 3],
+            &Voice::Reference(reference),
+            shape.special,
+            values,
+        ),
+        SpeechPrompt::build(&ids, &Voice::None, shape.special, values),
+    ];
+    let (_, request) = request(&shape, ids.len());
+    let request = VoxRequest {
+        min_patches: 4,
+        ..request
+    };
+    type Seated = ((Vec<u32>, Vec<u32>), Vec<Vec<u32>>);
+    let bits = |values: &[f32]| {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    // a seat's hidden rows, then its first two patches' samples stepped alone
+    let read = |engine: &mut VoxEngine, seat: usize, index: usize| -> Seated {
+        let (lm, residual) = engine.hidden_rows(seat).expect("the rows");
+        let patches = (0..2)
+            .map(|patch| {
+                let x = noise(&shape, 50 + index as u64, patch);
+                let answer = engine
+                    .step(device, &arena, &[VoxRow { seat, noise: &x }])
+                    .expect("a round")
+                    .remove(0)
+                    .expect("the row");
+                bits(&answer.samples)
+            })
+            .collect();
+        ((bits(&lm), bits(&residual)), patches)
+    };
+    let mut alone = Vec::new();
+    for (index, prompt) in prompts.iter().enumerate() {
+        let seat = engine.acquire(device).expect("a seat").expect("a free id");
+        engine
+            .prefill_one(device, &arena, seat, prompt, &request)
+            .expect("a prompt alone");
+        alone.push(read(&mut engine, seat, index));
+        engine.retire(seat).expect("a retire");
+    }
+    let seats: Vec<usize> = (0..prompts.len())
+        .map(|_| engine.acquire(device).expect("a seat").expect("a free id"))
+        .collect();
+    let rows: Vec<(usize, &SpeechPrompt, &VoxRequest)> = seats
+        .iter()
+        .zip(&prompts)
+        .map(|(seat, prompt)| (*seat, prompt, &request))
+        .collect();
+    let answers = engine
+        .prefill_rows(device, &arena, &rows)
+        .expect("the packed call");
+    assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+    for (index, seat) in seats.iter().enumerate() {
+        assert!(
+            read(&mut engine, *seat, index) == alone[index],
+            "seat {index} prefilled in the packed call is not the seat prefilled alone"
+        );
+    }
+    // a seat holding positions refuses its row; the fresh seat beside it is seated
+    let fresh = engine.acquire(device).expect("a seat").expect("a free id");
+    let answers = engine
+        .prefill_rows(
+            device,
+            &arena,
+            &[
+                (seats[0], &prompts[1], &request),
+                (fresh, &prompts[1], &request),
+            ],
+        )
+        .expect("the call");
+    assert!(answers[0].is_err() && answers[1].is_ok(), "{answers:?}");
+    assert_eq!(read(&mut engine, fresh, 1), alone[1]);
+}
+
 #[test]
 #[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
 fn voxcpm2_round_time() {
@@ -359,7 +486,7 @@ fn voxcpm2_round_time() {
         let started = Instant::now();
         for seat in &seats {
             engine
-                .prefill(device, &arena, *seat, &prompt, &request)
+                .prefill_one(device, &arena, *seat, &prompt, &request)
                 .expect("a prompt");
         }
         let prompt_time = started.elapsed().as_secs_f64();
@@ -431,7 +558,7 @@ fn voxcpm2_round_profile_by_kernel() {
             .collect();
         for seat in &seats {
             engine
-                .prefill(device, &arena, *seat, &prompt, &request)
+                .prefill_one(device, &arena, *seat, &prompt, &request)
                 .expect("a prompt");
         }
         for patch in 0..14_u32 {
@@ -512,7 +639,7 @@ fn voxcpm2_round_ablation() {
                 .collect();
             for seat in &seats {
                 engine
-                    .prefill(device, &arena, *seat, &prompt, &request)
+                    .prefill_one(device, &arena, *seat, &prompt, &request)
                     .expect("a prompt");
             }
             let mut times = Vec::new();
@@ -579,7 +706,7 @@ fn voxcpm2_f32_dit_round_against_the_shipped_round() {
     for (road, engine) in [("half", &mut half), ("f32", &mut full)] {
         let seat = engine.acquire(device).expect("a seat").expect("a free id");
         engine
-            .prefill(device, &arena, seat, &prompt, &request)
+            .prefill_one(device, &arena, seat, &prompt, &request)
             .expect("a prompt");
         let x = noise(&shape, seat as u64, 0);
         let patch = engine
@@ -615,7 +742,7 @@ fn voxcpm2_f32_dit_round_against_the_shipped_round() {
                     .collect();
                 for seat in &seats {
                     engine
-                        .prefill(device, &arena, *seat, &prompt, &request)
+                        .prefill_one(device, &arena, *seat, &prompt, &request)
                         .expect("a prompt");
                 }
                 let mut times = Vec::new();
@@ -741,10 +868,10 @@ fn voxcpm2_a_short_pool_waits_then_serves() {
     let first = engine.acquire(device).expect("a seat").expect("a free id");
     let second = engine.acquire(device).expect("a seat").expect("a free id");
     engine
-        .prefill(device, arena, first, &prompt, &request)
+        .prefill_one(device, arena, first, &prompt, &request)
         .expect("the first prompt");
     let refusal = engine
-        .prefill(device, arena, second, &prompt, &request)
+        .prefill_one(device, arena, second, &prompt, &request)
         .expect_err("a second seat past the budget");
     eprintln!("the second prompt: {refusal}");
     assert_eq!(
@@ -767,7 +894,7 @@ fn voxcpm2_a_short_pool_waits_then_serves() {
         .expect("the first seat's row");
     engine.retire(first).expect("a retire");
     engine
-        .prefill(device, arena, second, &prompt, &request)
+        .prefill_one(device, arena, second, &prompt, &request)
         .expect("the second prompt once the first seat retired");
     let second_patch = engine
         .step(

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: repr_speech.rs
-// Description: Group 51 `SpeechPatches` (ABI 87): what a seated speech model is, its prompt, its rows and their
-//              answers, each admitted by one rule on both sides of the boundary.
+// Description: Group 51 `SpeechPatches` (ABI 87, the packed prompt of ABI 88): what a seated speech model is, its
+//              prompt rows, its step rows and their answers, each admitted by one rule on both sides of the boundary.
 // =============================================================================
 
 //! The representations of group 51 (ADR-0013 amendment of 2026-12-17 on speech patches, ADR-0071). Re-exported by
@@ -11,7 +11,7 @@ use super::SliceRepr;
 use crate::plugin::error::{PluginRefusal, PluginResult};
 use crate::plugin::groups::GroupFunction;
 
-/// The most rows one `step_speech_rows` call carries (ABI 87): the pass ceiling for patches.
+/// The most rows one `step_speech_rows` or `prefill_speech` call carries (ABI 87, ABI 88): the pass ceiling for patches.
 pub const SPEECH_STEP_MAX_ROWS: usize = 32;
 /// The most positions a model may admit to one prompt (`max_positions`'s own bound).
 pub const SPEECH_MAX_POSITIONS: u32 = 65_536;
@@ -35,7 +35,7 @@ fn malformed(function: GroupFunction) -> PluginRefusal {
     PluginRefusal::MalformedBuffer { function }
 }
 
-/// **What a loaded speech model is (ABI 87, group 51, `get_speech_patches`).**
+/// **What a loaded speech model is (ABI 87, group 51, `get_speech_patches`; `max_prompt_positions` since ABI 88).**
 ///
 /// ```text
 /// offset  width  field
@@ -47,7 +47,7 @@ fn malformed(function: GroupFunction) -> PluginRefusal {
 /// 24      4      reference_sample_rate    (Hz of encode_reference's input)
 /// 28      4      reference_patch_samples  (input samples one latent patch reads)
 /// 32      4      max_patches
-/// 36      4      max_positions
+/// 36      4      max_positions            (a seat's window: its prompt and its patches)
 /// 40      4      max_steps                (the most flow steps a schedule may have)
 /// 44      4      default_steps
 /// 48      4      default_cfg              (f32)
@@ -57,7 +57,7 @@ fn malformed(function: GroupFunction) -> PluginRefusal {
 /// 64      4      audio_end
 /// 68      4      ref_start
 /// 72      4      ref_end
-/// 76      4      reserved (zero)
+/// 76      4      max_prompt_positions     (the most positions one prefill_speech call takes, all rows together)
 /// 80      8      stream_state_bytes       (a seat's state beside its keys and values)
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,8 +81,7 @@ pub struct SpeechPatchesInfoRepr {
     pub audio_end: u32,
     pub ref_start: u32,
     pub ref_end: u32,
-    /// Zero.
-    pub reserved: u32,
+    pub max_prompt_positions: u32,
     pub stream_state_bytes: u64,
 }
 
@@ -107,7 +106,7 @@ impl SpeechPatchesInfoRepr {
         audio_end: u32::MAX,
         ref_start: u32::MAX,
         ref_end: u32::MAX,
-        reserved: 0,
+        max_prompt_positions: u32::MAX,
         stream_state_bytes: u64::MAX,
     };
 
@@ -117,9 +116,10 @@ impl SpeechPatchesInfoRepr {
         (self.patch_frames as usize).saturating_mul(self.latent_width as usize)
     }
 
-    /// **The answer's own admission, on both sides of the boundary**: its size, a zero reserved word and every field
-    /// written and inside its bound (rates of 8 to 192 kHz, a patch of at most [`SPEECH_MAX_PATCH_SAMPLES`] samples and
-    /// [`SPEECH_MAX_PATCH_FLOATS`] latents, the default steps within `max_steps`, a finite non-negative CFG, the default
+    /// **The answer's own admission, on both sides of the boundary**: its size and every field written and inside its
+    /// bound (rates of 8 to 192 kHz, a patch of at most [`SPEECH_MAX_PATCH_SAMPLES`] samples and
+    /// [`SPEECH_MAX_PATCH_FLOATS`] latents, a window of `max_positions` positions with `max_patches` and a prompt call's `max_prompt_positions` below it, the default steps within
+    /// `max_steps`, a finite non-negative CFG, the default
     /// least patches below `max_patches`, the four markers inside the vocabulary and a stream state that is not
     /// [`Self::UNWRITTEN`]'s).
     pub fn admit(&self) -> PluginResult<()> {
@@ -132,8 +132,7 @@ impl SpeechPatchesInfoRepr {
         .map_err(|_| malformed(function))?;
         let rates = 8_000..=192_000;
         let floats = u64::from(self.patch_frames) * u64::from(self.latent_width);
-        let sound = self.reserved == 0
-            && rates.contains(&self.out_sample_rate)
+        let sound = rates.contains(&self.out_sample_rate)
             && rates.contains(&self.reference_sample_rate)
             && (1..=SPEECH_MAX_PATCH_SAMPLES).contains(&self.patch_samples)
             && (1..=SPEECH_MAX_PATCH_SAMPLES).contains(&self.reference_patch_samples)
@@ -142,6 +141,8 @@ impl SpeechPatchesInfoRepr {
             && floats <= u64::from(SPEECH_MAX_PATCH_FLOATS)
             && (1..=SPEECH_MAX_PATCHES).contains(&self.max_patches)
             && (1..=SPEECH_MAX_POSITIONS).contains(&self.max_positions)
+            && self.max_patches < self.max_positions
+            && (1..self.max_positions).contains(&self.max_prompt_positions)
             && (1..=SPEECH_MAX_FLOW_STEPS).contains(&self.max_steps)
             && (1..=self.max_steps).contains(&self.default_steps)
             && self.default_cfg.is_finite()
@@ -203,7 +204,7 @@ pub struct SpeechFlowStepRepr {
     pub reserved: u32,
 }
 
-/// **A seat's prompt (ABI 87, `prefill_speech`).**
+/// **A seat's prompt (ABI 87; one row's of `prefill_speech` since ABI 88).**
 ///
 /// ```text
 /// offset  width  field
@@ -232,7 +233,7 @@ pub struct SpeechPrefillRepr {
 
 impl SpeechPrefillRepr {
     /// **What can be admitted without following a pointer**, on both sides: the size, a zero reserved word, one to
-    /// `max_positions` positions and one to `max_steps` flow steps behind non-null pointers, whole latent patches, a
+    /// `max_prompt_positions` positions (ABI 88) and one to `max_steps` flow steps behind non-null pointers, whole latent patches, a
     /// finite CFG and `min_patches <= max_patches`, `max_patches` from one to the model's. The entries themselves are
     /// admitted by [`admit_speech_prefill`].
     pub fn admit(&self, info: &SpeechPatchesInfoRepr) -> PluginResult<()> {
@@ -245,13 +246,13 @@ impl SpeechPrefillRepr {
         .map_err(|_| malformed(function))?;
         let floats = info.patch_floats();
         let sound = self.reserved == 0
-            && (1..=info.max_positions as usize).contains(&self.positions.len)
+            && (1..=info.max_prompt_positions as usize).contains(&self.positions.len)
             && !self.positions.ptr.is_null()
             && (1..=info.max_steps as usize).contains(&self.flow.len)
             && !self.flow.ptr.is_null()
             && floats != 0
             && self.latents.len.is_multiple_of(floats)
-            && self.latents.len / floats <= info.max_positions as usize
+            && self.latents.len / floats <= info.max_prompt_positions as usize
             && (self.latents.len == 0 || !self.latents.ptr.is_null())
             && self.cfg.is_finite()
             && self.min_patches <= self.max_patches
@@ -354,6 +355,135 @@ pub fn admit_speech_prefill(
         Ok(())
     } else {
         Err(malformed(function))
+    }
+}
+
+/// **One row of `prefill_speech` (ABI 88)**: the seat `slot`'s prompt.
+///
+/// ```text
+/// offset  width  field
+/// 0       4      slot
+/// 4       4      reserved (zero)
+/// 8       72     prompt: SpeechPrefillRepr
+/// ```
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct SpeechPrefillRowRepr {
+    pub slot: u32,
+    /// Zero.
+    pub reserved: u32,
+    pub prompt: SpeechPrefillRepr,
+}
+
+/// **One prompt row, borrowed**: the host's spelling of a [`SpeechPrefillRowRepr`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechPrefillRowInput<'a> {
+    pub slot: u32,
+    pub prompt: SpeechPrefillInput<'a>,
+}
+
+impl SpeechPrefillRowInput<'_> {
+    /// The representation of this row, pointing into the storage its prompt borrows.
+    #[must_use]
+    pub fn repr(&self) -> SpeechPrefillRowRepr {
+        SpeechPrefillRowRepr {
+            slot: self.slot,
+            reserved: 0,
+            prompt: self.prompt.repr(),
+        }
+    }
+}
+
+/// **One prompt row, owned**: what a backend reads out of a [`SpeechPrefillRowRepr`] (`ffi::read_speech_prefill_rows`)
+/// and the worker bridge decodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeechPrefillRow {
+    pub slot: u32,
+    pub prompt: SpeechPrefill,
+}
+
+impl SpeechPrefillRow {
+    /// The borrowed spelling of this row.
+    #[must_use]
+    pub fn input(&self) -> SpeechPrefillRowInput<'_> {
+        SpeechPrefillRowInput {
+            slot: self.slot,
+            prompt: self.prompt.input(),
+        }
+    }
+}
+
+/// **A `prefill_speech` call held to the model, whole** (ABI 88), on both sides before any effect: one to
+/// [`SPEECH_STEP_MAX_ROWS`] rows, each row's prompt admitted ([`admit_speech_prefill`]), no slot named twice, and the
+/// rows' positions together at most `max_prompt_positions`.
+pub fn admit_speech_prefill_rows(
+    info: &SpeechPatchesInfoRepr,
+    rows: &[SpeechPrefillRowInput<'_>],
+) -> PluginResult<()> {
+    let function = GroupFunction::PrefillSpeech;
+    if !(1..=SPEECH_STEP_MAX_ROWS).contains(&rows.len()) {
+        return Err(malformed(function));
+    }
+    let mut positions = 0_usize;
+    for (index, row) in rows.iter().enumerate() {
+        admit_speech_prefill(info, &row.prompt)?;
+        positions = positions.saturating_add(row.prompt.positions.len());
+        if rows
+            .get(..index)
+            .is_none_or(|earlier| earlier.iter().any(|seen| seen.slot == row.slot))
+        {
+            return Err(malformed(function));
+        }
+    }
+    if positions > info.max_prompt_positions as usize {
+        return Err(malformed(function));
+    }
+    Ok(())
+}
+
+/// **One row's answer of `prefill_speech` (ABI 88).**
+///
+/// ```text
+/// offset  width  field
+/// 0       4      status   (OK, BUSY where the pool cannot promise the seat now, or the row's own refusal)
+/// 4       4      reserved (zero)
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct SpeechPrefillAnswerRepr {
+    pub status: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+impl SpeechPrefillAnswerRepr {
+    /// What the host writes before the call, so a row the backend never answered is refused.
+    pub const UNWRITTEN: Self = Self {
+        status: u32::MAX,
+        reserved: 0,
+    };
+
+    /// **A call's answers held to their rules**: one a row, each written with a zero reserved word, and from the first
+    /// `BUSY` row on every row `BUSY` (the seats are promised in row order, and a row behind one the pool could not
+    /// promise is not tried).
+    pub fn admit_all(answers: &[Self], rows: usize) -> PluginResult<()> {
+        let busy = crate::plugin::status::Status::BUSY.0;
+        let first_busy = answers
+            .iter()
+            .position(|answer| answer.status == busy)
+            .unwrap_or(answers.len());
+        let sound = answers.len() == rows
+            && answers
+                .iter()
+                .all(|answer| answer.status != u32::MAX && answer.reserved == 0)
+            && answers
+                .get(first_busy..)
+                .is_some_and(|rest| rest.iter().all(|answer| answer.status == busy));
+        if sound {
+            Ok(())
+        } else {
+            Err(malformed(GroupFunction::PrefillSpeech))
+        }
     }
 }
 

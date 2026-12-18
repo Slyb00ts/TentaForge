@@ -185,8 +185,9 @@ pub fn q8_step_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
     build(target, Weights::Steps, Geometry::SMALL)
 }
 
-/// The most tokens [`q8_step_gemm_f16_tiny`] takes ([`f16_tiny_launch_config`]).
-pub const F16_TINY_LIMIT: u32 = 16;
+/// The most tokens [`q8_step_gemm_f16_tiny`] takes ([`f16_tiny_launch_config`]): past 32 its blocks read a plane at 31 to
+/// 100 GB/s on the GB10, where the small tile reads 46 to 167 (VoxCPM2's layers at 44 to 176 tokens).
+pub const F16_TINY_LIMIT: u32 = 32;
 
 /// Builds `q8_step_gemm_f16_tiny`: [`q8_step_gemm_f16`] on blocks of one warp (16 weight rows by 8 tokens, eight stages
 /// of four blocks of `k`), so a product of a few tokens is read by many more blocks: on the GB10 its weights read at

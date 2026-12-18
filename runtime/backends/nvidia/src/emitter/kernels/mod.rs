@@ -67,5 +67,6 @@ pub mod stream_routed;
 pub mod top_candidates;
 pub mod vision_kernels;
 pub mod vits_kernels;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod voxcpm2;
 pub mod whisper_kernels;

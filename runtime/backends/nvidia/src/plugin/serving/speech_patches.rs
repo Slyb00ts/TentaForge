@@ -1,9 +1,9 @@
 // =============================================================================
 // File: speech_patches.rs
 // Description: ABI 87 group 51 `SpeechPatches` on a served model (ADR-0071): a seated speech model's facts, a reference's
-//              latents, a seat's prompt and a round of rows, its keys and values promised from the pool by the shared
-//              speech rule and its stream state a record of `P` taken at its acquire.
-// Example: served.prefill_speech(slot, &prefill)?; let answers = served.step_speech_rows(&rows, &mut destinations)?;
+//              latents, a call of seats' prompts (ABI 88) and a round of rows, its keys and values promised from the pool
+//              by the shared speech rule and its stream state a record of `P` taken at its acquire.
+// Example: let prompts = served.prefill_speech(&rows)?; let answers = served.step_speech_rows(&steps, &mut destinations)?;
 // =============================================================================
 
 //! **The pool is the shared rule's** (`tenta_pool_runtime::speech_seats::speech_promise`): a prompt is promised its
@@ -12,11 +12,12 @@
 //! prompt's with nothing written, a row's alone with the others run. Every rule is admitted before any work, and a row
 //! that names a seat which does not speak that patch is its own `INVALID`.
 
-use crate::plugin::error::{NvidiaHandleKind, NvidiaRefusal, NvidiaResult};
+use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::serving::{ServedModel, StepEngine, engine_failed, index};
 use tenta_device::plugin::repr::{
-    SpeechPatchesInfoRepr, SpeechPrefill, SpeechStepAnswerRepr, SpeechStepInput,
-    admit_speech_prefill, admit_speech_rows,
+    SpeechPatchesInfoRepr, SpeechPrefill, SpeechPrefillAnswerRepr, SpeechPrefillRow,
+    SpeechPrefillRowInput, SpeechStepAnswerRepr, SpeechStepInput, admit_speech_prefill,
+    admit_speech_prefill_rows, admit_speech_rows,
 };
 use tenta_device::plugin::status::Status;
 use tenta_pool_runtime::speech_seats::speech_promise;
@@ -90,21 +91,66 @@ impl<E: StepEngine> ServedModel<E> {
         })
     }
 
-    /// **`prefill_speech`**: seat `slot`'s prompt through both LMs into its blocks, its request kept at patch 0. The seat
-    /// holds no position; its record (zeroed as it is taken) is the one its acquire took, or one taken here for a seat
-    /// lent again without an acquire; its prompt and one quantum of patches are promised first.
+    /// **`prefill_speech`** (ABI 88): each row's seat run over its prompt, in row order, each row answered with its own
+    /// status. The call's shape is admitted whole first (`admit_speech_prefill_rows`); the seats are then promised and run
+    /// one after the other ([`Self::prefill_seat`], each its own one-seat pass, so a seat's state is its row's alone): a
+    /// row the pool cannot promise now answers `BUSY` and so does every row after it, untried; a row's own refusal
+    /// (`INVALID`, a seat that holds positions among them) is the row's. A device failure after the rows began is the
+    /// call's `PARTIAL`, and the host releases every seat the call named.
     pub(crate) fn prefill_speech(
         &mut self,
-        slot: u32,
-        prefill: &SpeechPrefill,
-    ) -> NvidiaResult<()> {
+        rows: &[SpeechPrefillRow],
+    ) -> NvidiaResult<Vec<SpeechPrefillAnswerRepr>> {
+        let info = self.speech_patches_info()?;
+        let inputs: Vec<SpeechPrefillRowInput<'_>> =
+            rows.iter().map(SpeechPrefillRow::input).collect();
+        admit_speech_prefill_rows(&info, &inputs).map_err(|_| {
+            NvidiaRefusal::InvalidCall("a call of prompts this model's facts refuse")
+        })?;
+        let answer = |status: Status| SpeechPrefillAnswerRepr {
+            status: status.0,
+            reserved: 0,
+        };
+        let mut answers = Vec::with_capacity(rows.len());
+        let mut busy = false;
+        for row in rows {
+            if busy {
+                answers.push(answer(Status::BUSY));
+                continue;
+            }
+            match self.prefill_seat(row.slot, &row.prompt) {
+                Ok(()) => answers.push(answer(Status::OK)),
+                Err(refusal) => {
+                    let status = refusal.status();
+                    crate::plugin::reason::note(&refusal);
+                    if status == Status::BUSY {
+                        busy = true;
+                    } else if status != Status::INVALID {
+                        return Err(NvidiaRefusal::PrefillRowsPartial(format!(
+                            "prefill_speech: the device failed after the rows began ({refusal})"
+                        )));
+                    }
+                    answers.push(answer(status));
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    /// **One row of `prefill_speech`**: seat `slot`'s prompt through both LMs into its blocks, its request kept at patch
+    /// 0. The seat holds no position (one that does is `INVALID`, never `BUSY`); its record (zeroed as it is taken) is the
+    /// one its acquire took, or one taken here for a seat lent again without an acquire; its prompt and one quantum of
+    /// patches are promised first.
+    fn prefill_seat(&mut self, slot: u32, prefill: &SpeechPrefill) -> NvidiaResult<()> {
         let seat = self.seat_admitted(slot)?;
         self.not_pending(seat)?;
         let info = self.speech_patches_info()?;
         admit_speech_prefill(&info, &prefill.input())
             .map_err(|_| NvidiaRefusal::InvalidCall("a speech prompt this model's facts refuse"))?;
         if self.seats.held(seat) != 0 || self.engine.speech_seat(seat).is_some() {
-            return Err(NvidiaRefusal::StillHeld(NvidiaHandleKind::Model));
+            return Err(NvidiaRefusal::InvalidCall(
+                "a speech seat that already holds positions",
+            ));
         }
         // a seat lent again without its acquire (the executor keeps its anchor across requests, its retire on the host's
         // side) takes its record here, as an acquire does; a pool short of the page's room is the ordinary shortage

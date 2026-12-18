@@ -2113,17 +2113,17 @@ pub trait ModelStepExecutor: fmt::Debug {
         })
     }
 
-    /// **Runs a speech seat's prompt (ABI 87, group 51 `prefill_speech`)** on `slot`. The plugin's refusal is answered
-    /// as it came, so the caller reads a `BUSY` (the pool's: the seat holds nothing) apart from every other.
+    /// **Runs each named speech seat's prompt in one call (ABI 88, group 51 `prefill_speech`)**, one answer a row: a
+    /// row's `BUSY` is the pool's (the seat holds nothing, and every row after it is `BUSY` too, untried).
     ///
     /// # Errors
     ///
-    /// The plugin's refusal; the default answers that this executor speaks no patches.
+    /// The plugin's refusal of the call (a `PARTIAL` one leaves every named seat to be given back); the default answers
+    /// that this executor speaks no patches.
     fn prefill_speech(
         &mut self,
-        _slot: RequestSlotId,
-        _prefill: &tenta_device::plugin::repr::SpeechPrefillInput<'_>,
-    ) -> Result<(), PluginRefusal> {
+        _rows: &[tenta_device::plugin::repr::SpeechPrefillRowInput<'_>],
+    ) -> Result<Vec<tenta_device::plugin::repr::SpeechPrefillAnswerRepr>, PluginRefusal> {
         Err(PluginRefusal::LateUnsupported {
             group: tenta_device::plugin::groups::FunctionGroup::SpeechPatches,
             function: tenta_device::plugin::groups::GroupFunction::PrefillSpeech,
@@ -12519,20 +12519,20 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn prefill_speech(
         &mut self,
-        slot: RequestSlotId,
-        prefill: &tenta_device::plugin::repr::SpeechPrefillInput<'_>,
-    ) -> Result<(), PluginRefusal> {
+        rows: &[tenta_device::plugin::repr::SpeechPrefillRowInput<'_>],
+    ) -> Result<Vec<tenta_device::plugin::repr::SpeechPrefillAnswerRepr>, PluginRefusal> {
         self.flush_commits();
-        let seat = self
-            .seat_context(slot)
-            .map_err(|_| PluginRefusal::LateUnsupported {
+        // the call names the workspace; its slot is only the call's, each row names its seat
+        let workspace = self.seat_context(RequestSlotId::new(0)).map_err(|_| {
+            PluginRefusal::LateUnsupported {
                 group: tenta_device::plugin::groups::FunctionGroup::SpeechPatches,
                 function: tenta_device::plugin::groups::GroupFunction::PrefillSpeech,
-            })?;
+            }
+        })?;
         self.capacity.replace(None);
         self.resources
             .execution()
-            .prefill_speech(self.resources.executable(), &seat, prefill)
+            .prefill_speech(self.resources.executable(), &workspace, rows)
     }
 
     fn step_speech_rows(

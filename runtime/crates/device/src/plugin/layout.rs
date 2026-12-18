@@ -73,8 +73,8 @@ use crate::plugin::repr::{
     SourceOperationContext, SourceParentEndpoint, SourceParentReply, SourceParentRequest,
 };
 use crate::plugin::repr::{
-    SpeechFlowStepRepr, SpeechPatchesInfoRepr, SpeechPositionRepr, SpeechPrefillRepr,
-    SpeechStepAnswerRepr, SpeechStepRowRepr,
+    SpeechFlowStepRepr, SpeechPatchesInfoRepr, SpeechPositionRepr, SpeechPrefillAnswerRepr,
+    SpeechPrefillRepr, SpeechPrefillRowRepr, SpeechStepAnswerRepr, SpeechStepRowRepr,
 };
 use crate::plugin::repr::{StepStateRepr, SynthesisRequestRepr, VoiceInfoRepr};
 use crate::plugin::repr::{
@@ -328,6 +328,8 @@ abi_types!(
     SpeechPositionRepr,
     SpeechFlowStepRepr,
     SpeechPrefillRepr,
+    SpeechPrefillRowRepr,
+    SpeechPrefillAnswerRepr,
     SpeechStepRowRepr,
     SpeechStepAnswerRepr,
 );
@@ -341,7 +343,7 @@ const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout 
 /// A row here is the contract. Changing one is changing the ABI, which is why it takes an edit in
 /// this file and a version bump, and why the artifact reads this list rather than measuring
 /// independently.
-pub const PINNED_LAYOUT: [AbiTypeLayout; 220] = [
+pub const PINNED_LAYOUT: [AbiTypeLayout; 222] = [
     pinned("Status", 4, 4),
     pinned("OpaqueHandle", 16, 8),
     pinned("SliceRepr<u64>", 16, 8),
@@ -560,6 +562,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 220] = [
     pinned("SpeechPositionRepr", 8, 4),
     pinned("SpeechFlowStepRepr", 16, 4),
     pinned("SpeechPrefillRepr", 72, 8),
+    pinned("SpeechPrefillRowRepr", 80, 8),
+    pinned("SpeechPrefillAnswerRepr", 8, 4),
     pinned("SpeechStepRowRepr", 24, 8),
     pinned("SpeechStepAnswerRepr", 16, 8),
 ];
@@ -1051,7 +1055,7 @@ mod tests {
         assert_eq!(offset_of!(SpeechPatchesInfoRepr, audio_end), 64);
         assert_eq!(offset_of!(SpeechPatchesInfoRepr, ref_start), 68);
         assert_eq!(offset_of!(SpeechPatchesInfoRepr, ref_end), 72);
-        assert_eq!(offset_of!(SpeechPatchesInfoRepr, reserved), 76);
+        assert_eq!(offset_of!(SpeechPatchesInfoRepr, max_prompt_positions), 76);
         assert_eq!(offset_of!(SpeechPatchesInfoRepr, stream_state_bytes), 80);
         assert_eq!(size_of::<SpeechPositionRepr>(), 8);
         assert_eq!(offset_of!(SpeechPositionRepr, value), 4);
@@ -1067,6 +1071,11 @@ mod tests {
         assert_eq!(offset_of!(SpeechPrefillRepr, min_patches), 60);
         assert_eq!(offset_of!(SpeechPrefillRepr, max_patches), 64);
         assert_eq!(offset_of!(SpeechPrefillRepr, reserved), 68);
+        assert_eq!(size_of::<SpeechPrefillRowRepr>(), 80);
+        assert_eq!(offset_of!(SpeechPrefillRowRepr, reserved), 4);
+        assert_eq!(offset_of!(SpeechPrefillRowRepr, prompt), 8);
+        assert_eq!(size_of::<SpeechPrefillAnswerRepr>(), 8);
+        assert_eq!(offset_of!(SpeechPrefillAnswerRepr, reserved), 4);
         assert_eq!(size_of::<SpeechStepRowRepr>(), 24);
         assert_eq!(offset_of!(SpeechStepRowRepr, patch), 4);
         assert_eq!(offset_of!(SpeechStepRowRepr, noise), 8);

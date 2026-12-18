@@ -126,7 +126,9 @@ fn the_release_reads_as_a_backend_serves_it() {
         .speech_info(2_048, (model.record_floats * 4) as u64)
         .expect("the facts");
     assert_eq!(info.patch_samples, 7_680);
-    assert_eq!(info.max_positions, 2_048);
+    assert_eq!(info.max_positions as usize, shape.max_length);
+    assert_eq!(info.max_prompt_positions, 2_048);
+    assert_eq!(info.max_patches, 2_000);
     // a plane absent is refused by name
     let mut short = planes.clone();
     short.remove("stop.head.weight");

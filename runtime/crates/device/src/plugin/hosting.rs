@@ -1246,15 +1246,19 @@ pub trait TrustedModelTransport {
         latents: &mut [f32],
     ) -> PluginResult<u64>;
 
-    /// **Runs a seat's prompt** (`prefill_speech`): `seat` names the seat, which must hold no position. Everything
-    /// [`crate::plugin::repr::admit_speech_prefill`] refuses against the model's answer is `MalformedBuffer` before the
-    /// plugin is reached.
+    /// **Runs each named seat's prompt** (`prefill_speech`, ABI 88): `workspace` names the workspace (its slot only the
+    /// call's, as [`Self::step_speech_rows`]), each row's seat holds no position, and the answer is one
+    /// [`crate::plugin::repr::SpeechPrefillAnswerRepr`] a row. Everything
+    /// [`crate::plugin::repr::admit_speech_prefill_rows`] refuses against the model's answer is `MalformedBuffer` before
+    /// the plugin is reached; answers that break [`crate::plugin::repr::SpeechPrefillAnswerRepr::admit_all`] fence. A
+    /// `PARTIAL` refusal of the call is the backend's word that rows failed after they began to run: the caller releases
+    /// every seat the call named.
     fn prefill_speech(
         &mut self,
         executable: ExecutableHandle,
-        seat: &SeatContextRepr,
-        prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
-    ) -> PluginResult<()>;
+        workspace: &SeatContextRepr,
+        rows: &[crate::plugin::repr::SpeechPrefillRowInput<'_>],
+    ) -> PluginResult<Vec<crate::plugin::repr::SpeechPrefillAnswerRepr>>;
 
     /// **Makes each named seat's next patch** (`step_speech_rows`): `workspace` names the workspace (its slot only the
     /// call's, as [`Self::step_rows`]), `rows[i]`'s samples land in `destinations[i]`, and the answer is one
@@ -6762,6 +6766,7 @@ const fn names_seats_by_entries(function: GroupFunction) -> bool {
             | GroupFunction::Draft
             | GroupFunction::DraftSampled
             | GroupFunction::StepSpeechRows
+            | GroupFunction::PrefillSpeech
     )
 }
 
@@ -8943,23 +8948,42 @@ impl TrustedModelTransport for InProcessAdapter {
     fn prefill_speech(
         &mut self,
         executable: ExecutableHandle,
-        seat: &SeatContextRepr,
-        prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
-    ) -> PluginResult<()> {
+        workspace: &SeatContextRepr,
+        rows: &[crate::plugin::repr::SpeechPrefillRowInput<'_>],
+    ) -> PluginResult<Vec<crate::plugin::repr::SpeechPrefillAnswerRepr>> {
+        use crate::plugin::repr::{MutSliceRepr, SliceRepr, SpeechPrefillAnswerRepr};
         let function = GroupFunction::PrefillSpeech;
-        self.admit_seat_call(seat, function, false)?;
-        let info = self.speech_patches_of(seat, function)?;
-        crate::plugin::repr::admit_speech_prefill(&info, prefill)?;
+        self.admit_seat_call(workspace, function, false)?;
+        let info = self.speech_patches_of(workspace, function)?;
+        crate::plugin::repr::admit_speech_prefill_rows(&info, rows)?;
+        // the context names the workspace; each row's seat is held to every live ticket
+        self.refuse_live_slots(
+            workspace.workspace,
+            rows.iter().map(|row| row.slot),
+            function,
+        )?;
         let run = self
             .speech_patches_table()?
             .prefill_speech
             .ok_or(PluginRefusal::MissingOutput { function })?;
-        // Every pointer in the representation borrows `prefill`, which outlives the call.
-        let repr = prefill.repr();
-        match ffi::call(function, || run(executable, seat, &repr)) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.fenced_if_uncertain(error)),
+        // Every pointer in the representations borrows `rows`, which outlives the call.
+        let mut reprs: Vec<crate::plugin::repr::SpeechPrefillRowRepr> = Vec::new();
+        try_reserve_exact_vec(&mut reprs, rows.len(), function)?;
+        reprs.extend(rows.iter().map(|row| row.repr()));
+        let mut answers = vec![SpeechPrefillAnswerRepr::UNWRITTEN; rows.len()];
+        let answers_slice = MutSliceRepr::of(&mut answers);
+        match ffi::call(function, || {
+            run(executable, workspace, SliceRepr::of(&reprs), answers_slice)
+        }) {
+            Ok(()) => {}
+            Err(error) => return Err(self.fenced_if_uncertain(error)),
         }
+        // A row left unanswered, or a row tried behind one the pool refused, has left seats the host cannot account for.
+        if SpeechPrefillAnswerRepr::admit_all(&answers, rows.len()).is_err() {
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        Ok(answers)
     }
 
     fn step_speech_rows(
@@ -8975,6 +8999,12 @@ impl TrustedModelTransport for InProcessAdapter {
         let info = self.speech_patches_of(workspace, function)?;
         let lengths: Vec<usize> = destinations.iter().map(|d| d.len()).collect();
         crate::plugin::repr::admit_speech_rows(&info, rows, &lengths)?;
+        // the context names the workspace; each row's seat is held to every live ticket
+        self.refuse_live_slots(
+            workspace.workspace,
+            rows.iter().map(|row| row.slot),
+            function,
+        )?;
         let step = self
             .speech_patches_table()?
             .step_speech_rows

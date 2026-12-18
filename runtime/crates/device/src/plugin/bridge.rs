@@ -2952,7 +2952,7 @@ wire_struct!(crate::plugin::repr::SpeechPatchesInfoRepr {
     audio_end: u32,
     ref_start: u32,
     ref_end: u32,
-    reserved: u32,
+    max_prompt_positions: u32,
     stream_state_bytes: u64,
 });
 // ABI 87's prompt position, flow step and row answer, every word as it is laid out; each side admits them.
@@ -2970,6 +2970,11 @@ wire_struct!(crate::plugin::repr::SpeechStepAnswerRepr {
     samples: u64,
     stop: u32,
     status: u32,
+});
+// ABI 88's prompt row answer, every word as it is laid out; the client admits it.
+wire_struct!(crate::plugin::repr::SpeechPrefillAnswerRepr {
+    status: u32,
+    reserved: u32,
 });
 // ABI 43's row answer, every word as it is laid out; the client admits it.
 wire_struct!(crate::plugin::repr::SynthesisAnswerRepr {
@@ -3918,6 +3923,9 @@ const SPEECH_POSITION_BYTES: usize = 8;
 const SPEECH_FLOW_STEP_BYTES: usize = 16;
 /// The least bytes one speech row takes on the wire: its slot, patch, noise length prefix and capacity.
 const SPEECH_ROW_LEAST_BYTES: usize = 4 + 4 + 8 + 8;
+/// The least bytes one prompt row takes on the wire: its slot, three length prefixes, `cfg`, `min_patches` and
+/// `max_patches`.
+const SPEECH_PREFILL_ROW_LEAST_BYTES: usize = 4 + 8 + 8 + 8 + 12;
 
 /// **The bytes a request frame of these parts takes**, or `None` past the frame (ABI 87): the client asks it before it
 /// encodes anything, so a call whose frame could not fit is the word's own refusal and never a frame the worker is sent.
@@ -3928,7 +3936,7 @@ fn speech_frame_fits(parts: &[usize]) -> bool {
         .is_some_and(|frame| frame <= MAX_FRAME_PAYLOAD)
 }
 
-/// The prompt of one [`Opcode::PrefillSpeech`] request (ABI 87), owned. Counts past the model-independent bounds, or
+/// One prompt row's prompt of an [`Opcode::PrefillSpeech`] request (ABI 87), owned. Counts past the model-independent bounds, or
 /// past what the frame could hold, are refused before anything is allocated for them.
 fn decode_speech_prefill(
     decoder: &mut Decoder<'_>,
@@ -3970,6 +3978,66 @@ fn decode_speech_prefill(
         min_patches,
         max_patches,
     })
+}
+
+/// The rows of one [`Opcode::PrefillSpeech`] request (ABI 88), owned. A claim of no row, of more than
+/// [`crate::plugin::repr::SPEECH_STEP_MAX_ROWS`], or of more than the frame could hold, is refused before anything is
+/// allocated for it.
+fn decode_speech_prefill_rows(
+    decoder: &mut Decoder<'_>,
+) -> PluginResult<Vec<crate::plugin::repr::SpeechPrefillRow>> {
+    let count = decoder.usize()?;
+    ensure_count_fits(decoder, count, SPEECH_PREFILL_ROW_LEAST_BYTES)?;
+    if count == 0 || count > crate::plugin::repr::SPEECH_STEP_MAX_ROWS {
+        return Err(PluginRefusal::MalformedBuffer {
+            function: GroupFunction::PrefillSpeech,
+        });
+    }
+    let mut rows = Vec::new();
+    try_reserve_exact(&mut rows, count).map_err(|_| PluginRefusal::BridgeProtocol {
+        defect: BridgeDefect::LengthPastFrame,
+    })?;
+    for _ in 0..count {
+        let slot = decoder.u32()?;
+        let prompt = decode_speech_prefill(decoder)?;
+        rows.push(crate::plugin::repr::SpeechPrefillRow { slot, prompt });
+    }
+    Ok(rows)
+}
+
+/// The reply of one [`Opcode::PrefillSpeech`] (ABI 88): every row's answer.
+#[derive(Debug)]
+pub struct SpeechPrefillMessage {
+    pub answers: Vec<crate::plugin::repr::SpeechPrefillAnswerRepr>,
+}
+
+impl Wire for SpeechPrefillMessage {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.usize(self.answers.len());
+        for answer in &self.answers {
+            answer.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> PluginResult<Self> {
+        let count = decoder.usize()?;
+        ensure_count_fits(decoder, count, 8)?;
+        if count > crate::plugin::repr::SPEECH_STEP_MAX_ROWS {
+            return Err(PluginRefusal::MalformedBuffer {
+                function: GroupFunction::PrefillSpeech,
+            });
+        }
+        let mut answers = Vec::new();
+        try_reserve_exact(&mut answers, count).map_err(|_| PluginRefusal::BridgeProtocol {
+            defect: BridgeDefect::LengthPastFrame,
+        })?;
+        for _ in 0..count {
+            answers.push(crate::plugin::repr::SpeechPrefillAnswerRepr::decode(
+                decoder,
+            )?);
+        }
+        Ok(Self { answers })
+    }
 }
 
 /// The rows of one [`Opcode::StepSpeechRows`] request (ABI 87), owned, each with the capacity of the destination it
@@ -11295,55 +11363,66 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
     fn prefill_speech(
         &mut self,
         executable: ExecutableHandle,
-        seat: &SeatContextRepr,
-        prefill: &crate::plugin::repr::SpeechPrefillInput<'_>,
-    ) -> PluginResult<()> {
+        workspace: &SeatContextRepr,
+        rows: &[crate::plugin::repr::SpeechPrefillRowInput<'_>],
+    ) -> PluginResult<Vec<crate::plugin::repr::SpeechPrefillAnswerRepr>> {
         let function = GroupFunction::PrefillSpeech;
         self.admit_local(function)?;
-        seat.admit(function)?;
+        workspace.admit(function)?;
         if let Some(info) = self
             .speech_patches
-            .get(&(seat.model.0.raw, seat.model.0.generation))
+            .get(&(workspace.model.0.raw, workspace.model.0.generation))
         {
-            crate::plugin::repr::admit_speech_prefill(info, prefill)?;
+            crate::plugin::repr::admit_speech_prefill_rows(info, rows)?;
+        } else if rows.is_empty() || rows.len() > crate::plugin::repr::SPEECH_STEP_MAX_ROWS {
+            return Err(PluginRefusal::MalformedBuffer { function });
         }
         let mut head = Encoder::new();
         executable.encode(&mut head);
-        seat.encode(&mut head);
-        let parts = [
-            head.bytes.len(),
-            8,
-            prefill
-                .positions
-                .len()
-                .saturating_mul(SPEECH_POSITION_BYTES),
-            8,
-            prefill.latents.len().saturating_mul(4),
-            8,
-            prefill.flow.len().saturating_mul(SPEECH_FLOW_STEP_BYTES),
-            12,
-        ];
+        workspace.encode(&mut head);
+        let mut parts = vec![head.bytes.len(), 8];
+        for row in rows {
+            parts.extend([
+                SPEECH_PREFILL_ROW_LEAST_BYTES,
+                row.prompt
+                    .positions
+                    .len()
+                    .saturating_mul(SPEECH_POSITION_BYTES),
+                row.prompt.latents.len().saturating_mul(4),
+                row.prompt.flow.len().saturating_mul(SPEECH_FLOW_STEP_BYTES),
+            ]);
+        }
         if !speech_frame_fits(&parts) {
             return Err(PluginRefusal::MalformedBuffer { function });
         }
-        // the worker admits the seat's owner, as `let_go_drafting`'s
+        // the worker admits the workspace's owner, as `let_go_drafting`'s
         let mut encoder = Encoder::with_opcode(Opcode::PrefillSpeech);
         executable.encode(&mut encoder);
-        seat.encode(&mut encoder);
-        encoder.usize(prefill.positions.len());
-        for position in prefill.positions {
-            position.encode(&mut encoder);
+        workspace.encode(&mut encoder);
+        encoder.usize(rows.len());
+        for row in rows {
+            let prompt = &row.prompt;
+            encoder.u32(row.slot);
+            encoder.usize(prompt.positions.len());
+            for position in prompt.positions {
+                position.encode(&mut encoder);
+            }
+            encoder.slice_f32(prompt.latents);
+            encoder.usize(prompt.flow.len());
+            for step in prompt.flow {
+                step.encode(&mut encoder);
+            }
+            encoder.u32(prompt.cfg.to_bits());
+            encoder.u32(prompt.min_patches);
+            encoder.u32(prompt.max_patches);
         }
-        encoder.slice_f32(prefill.latents);
-        encoder.usize(prefill.flow.len());
-        for step in prefill.flow {
-            step.encode(&mut encoder);
+        let answer: SpeechPrefillMessage = self.call(Opcode::PrefillSpeech, encoder)?;
+        if crate::plugin::repr::SpeechPrefillAnswerRepr::admit_all(&answer.answers, rows.len())
+            .is_err()
+        {
+            return Err(self.lost(PluginRefusal::MalformedBuffer { function }));
         }
-        encoder.u32(prefill.cfg.to_bits());
-        encoder.u32(prefill.min_patches);
-        encoder.u32(prefill.max_patches);
-        let _: Unit = self.call(Opcode::PrefillSpeech, encoder)?;
-        Ok(())
+        Ok(answer.answers)
     }
 
     fn step_speech_rows(
@@ -13228,7 +13307,7 @@ fn validate_request(opcode: Opcode, decoder: &mut Decoder<'_>) -> PluginResult<(
         Opcode::PrefillSpeech => {
             ExecutableHandle::decode(decoder)?;
             SeatContextRepr::decode(decoder)?;
-            decode_speech_prefill(decoder)?;
+            decode_speech_prefill_rows(decoder)?;
         }
         Opcode::StepSpeechRows => {
             ExecutableHandle::decode(decoder)?;
@@ -15309,12 +15388,16 @@ fn dispatch(
         }
         Opcode::PrefillSpeech => {
             let executable = ExecutableHandle::decode(decoder)?;
-            let seat = SeatContextRepr::decode(decoder)?;
-            let prefill = decode_speech_prefill(decoder)?;
+            let workspace = SeatContextRepr::decode(decoder)?;
+            let rows = decode_speech_prefill_rows(decoder)?;
             decoder.expect_end()?;
+            let inputs: Vec<crate::plugin::repr::SpeechPrefillRowInput<'_>> = rows
+                .iter()
+                .map(crate::plugin::repr::SpeechPrefillRow::input)
+                .collect();
             adapter
-                .prefill_speech(executable, &seat, &prefill.input())
-                .and_then(|()| encode_reply_into(reply, &Unit))
+                .prefill_speech(executable, &workspace, &inputs)
+                .and_then(|answers| encode_reply_into(reply, &SpeechPrefillMessage { answers }))
         }
         Opcode::StepSpeechRows => {
             let function = GroupFunction::StepSpeechRows;

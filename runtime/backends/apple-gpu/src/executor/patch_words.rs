@@ -11,12 +11,12 @@
 //! whose promise the pool cannot top up now its `BUSY`, and the call is refused whole only for its shape. A device
 //! failure after the rows began answers `PARTIAL`.
 
-use super::seat_words::{PrefillRowsFailure, slot};
+use super::seat_words::PrefillRowsFailure;
 use super::{AppleBackend, AppleHandleKind, AppleRefusal, AppleResult};
 use tenta_device::plugin::groups::GroupFunction;
 use tenta_device::plugin::repr::{
     ExecutableHandle, ModelHandle, ModelLoadContextRepr, SeatContextRepr, SpeechPatchesInfoRepr,
-    SpeechPrefill, SpeechStepAnswerRepr, SpeechStepRow,
+    SpeechPrefillAnswerRepr, SpeechPrefillRow, SpeechStepAnswerRepr, SpeechStepRow,
 };
 
 impl AppleBackend {
@@ -65,19 +65,27 @@ impl AppleBackend {
         Ok(patches)
     }
 
-    /// **A seat's prompt** (`prefill_speech`): both LMs over the prompt into the seat's blocks, the seat's stream state
-    /// record charged and its promise made (`records-short` or `pool_room_short`, `BUSY`, where the pool cannot now).
+    /// **Each row's prompt in one packed pass** (`prefill_speech`, ABI 88): both LMs over the rows' prompts into their
+    /// seats' blocks, each seat's stream state record charged and its promise made in row order (`records-short` or
+    /// `pool_room_short`, `BUSY`, from the first row the pool cannot hold now on); every row answered with its own
+    /// status.
     pub(crate) fn prefill_speech(
         &mut self,
         executable: ExecutableHandle,
-        seat: &SeatContextRepr,
-        prefill: &SpeechPrefill,
-    ) -> AppleResult<()> {
-        let (model, _) = self.encode_model(executable, seat, GroupFunction::PrefillSpeech)?;
-        let index = slot(seat.slot)?;
+        workspace: &SeatContextRepr,
+        rows: &[SpeechPrefillRow],
+    ) -> Result<Vec<SpeechPrefillAnswerRepr>, PrefillRowsFailure> {
+        let (model, _) = self
+            .encode_model(executable, workspace, GroupFunction::PrefillSpeech)
+            .map_err(PrefillRowsFailure::Refused)?;
+        // a model that speaks no patches is refused before the rows run; only the rows' own run fails partly
+        self.engine_of(model)
+            .and_then(crate::platform::PlatformEngine::speech_patches_info)
+            .map_err(PrefillRowsFailure::Refused)?;
         self.with_patches(model, |engine, device, arena| {
-            engine.prefill_speech(device, arena, index, prefill)
+            engine.prefill_speech(device, arena, rows)
         })
+        .map_err(PrefillRowsFailure::Partial)
     }
 
     /// **One round of seats' next patches** (`step_speech_rows`): each admitted row's samples written into its

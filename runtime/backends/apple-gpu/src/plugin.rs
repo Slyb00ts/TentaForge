@@ -1893,25 +1893,39 @@ extern "C" fn encode_reference(
     })
 }
 
-/// **ABI 87 group 51 `prefill_speech`**: a seat's prompt through both LMs into its blocks of `P`; complete on return.
+/// **ABI 88 group 51 `prefill_speech`**: every row's prompt through both LMs into its seat's blocks of `P` in one packed
+/// pass, each row's answer its own; complete on return. The answers' destination is checked before any effect.
 extern "C" fn prefill_speech(
     executable: ExecutableHandle,
-    seat: *const SeatContextRepr,
-    prefill: *const tenta_device::plugin::repr::SpeechPrefillRepr,
+    workspace: *const SeatContextRepr,
+    rows: SliceRepr<tenta_device::plugin::repr::SpeechPrefillRowRepr>,
+    answers: MutSliceRepr<tenta_device::plugin::repr::SpeechPrefillAnswerRepr>,
 ) -> Status {
     guard(|| {
-        let Ok(seat) = read(seat) else {
+        let function = GroupFunction::PrefillSpeech;
+        let Ok(workspace) = read(workspace) else {
             return Status::INVALID;
         };
-        let info =
-            match executor::backend().speech_patches_of_seat(&seat, GroupFunction::PrefillSpeech) {
-                Ok(info) => info,
-                Err(refusal) => return refusal.refused(),
-            };
-        let Some(prefill) = ffi::read_speech_prefill(prefill, &info) else {
+        let info = match executor::backend().speech_patches_of_seat(&workspace, function) {
+            Ok(info) => info,
+            Err(refusal) => return refusal.refused(),
+        };
+        let Ok(rows) = core_ffi::read_speech_prefill_rows(rows, &info) else {
             return Status::INVALID;
         };
-        finish_unit(executor::backend().prefill_speech(executable, &seat, &prefill))
+        if !tenta_device::plugin::ffi::can_write_slice(answers, rows.len()) {
+            return Status::INVALID;
+        }
+        match executor::backend().prefill_speech(executable, &workspace, &rows) {
+            Ok(written) => {
+                if ffi::write_answers(function, answers, &written) {
+                    Status::OK
+                } else {
+                    Status::INVALID
+                }
+            }
+            Err(failure) => failure.refused(),
+        }
     })
 }
 
@@ -1944,7 +1958,8 @@ extern "C" fn step_speech_rows(
             .map(tenta_device::plugin::repr::SpeechStepRow::input)
             .collect();
         let lengths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
-        if answers.len != rows.len()
+        // the answers' destination is checked with the call's shape, before any seat moves
+        if !tenta_device::plugin::ffi::can_write_slice(answers, rows.len())
             || tenta_device::plugin::repr::admit_speech_rows(&info, &inputs, &lengths).is_err()
         {
             return Status::INVALID;

@@ -867,37 +867,52 @@ pub unsafe fn read_step_side_rows(
     crate::plugin::repr::StepSideRows::from_parts(&steps, repr.heads, repr.row_bytes, bytes)
 }
 
-/// **A speech prompt read from the word a backend was handed** (ABI 87, group 51 `prefill_speech`): the representation
-/// admitted against the model before any of its pointers is read ([`crate::plugin::repr::SpeechPrefillRepr::admit`]),
-/// then its three slices copied out and the whole prompt admitted
-/// ([`crate::plugin::repr::admit_speech_prefill`]). The one reader every backend calls.
-///
-/// # Safety
-///
-/// As [`read_in`]: `pointer` points to one initialised `SpeechPrefillRepr` valid for the call, and its three slices to
-/// initialised memory of their lengths valid for the call (their null and alignment are checked here).
+/// **A speech prompt call's rows read from the word a backend was handed** (ABI 88, group 51 `prefill_speech`): at
+/// most [`crate::plugin::repr::SPEECH_STEP_MAX_ROWS`] rows, each row's prompt admitted against the model before any of
+/// its pointers is read ([`crate::plugin::repr::SpeechPrefillRepr::admit`]) and its three slices copied out, then the
+/// whole call admitted ([`crate::plugin::repr::admit_speech_prefill_rows`]: every prompt, a slot once, the positions
+/// together). The one reader every backend calls.
 ///
 /// # Errors
 ///
-/// A null or misaligned pointer, or a prompt the two admissions refuse (`MalformedBuffer` of `prefill_speech`).
-pub unsafe fn read_speech_prefill(
-    pointer: *const crate::plugin::repr::SpeechPrefillRepr,
+/// A row count past the bound, a null or misaligned slice, a row whose reserved word is not zero, or a call the
+/// admissions refuse (`MalformedBuffer` of `prefill_speech`).
+pub fn read_speech_prefill_rows(
+    rows: SliceRepr<crate::plugin::repr::SpeechPrefillRowRepr>,
     info: &crate::plugin::repr::SpeechPatchesInfoRepr,
-) -> PluginResult<crate::plugin::repr::SpeechPrefill> {
+) -> PluginResult<Vec<crate::plugin::repr::SpeechPrefillRow>> {
     let function = GroupFunction::PrefillSpeech;
-    // SAFETY: the caller's obligation, written on this function.
-    let repr = unsafe { read_in(function, pointer) }?;
-    repr.admit(info)?;
-    let prefill = crate::plugin::repr::SpeechPrefill {
-        positions: read_slice(function, repr.positions)?,
-        latents: read_slice(function, repr.latents)?,
-        flow: read_slice(function, repr.flow)?,
-        cfg: repr.cfg,
-        min_patches: repr.min_patches,
-        max_patches: repr.max_patches,
-    };
-    crate::plugin::repr::admit_speech_prefill(info, &prefill.input())?;
-    Ok(prefill)
+    let reprs = with_slice_bounded(
+        function,
+        rows,
+        crate::plugin::repr::SPEECH_STEP_MAX_ROWS,
+        |borrowed| Ok(borrowed.to_vec()),
+    )?;
+    let mut read = Vec::with_capacity(reprs.len());
+    for row in &reprs {
+        if row.reserved != 0 {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        let repr = row.prompt;
+        repr.admit(info)?;
+        read.push(crate::plugin::repr::SpeechPrefillRow {
+            slot: row.slot,
+            prompt: crate::plugin::repr::SpeechPrefill {
+                positions: read_slice(function, repr.positions)?,
+                latents: read_slice(function, repr.latents)?,
+                flow: read_slice(function, repr.flow)?,
+                cfg: repr.cfg,
+                min_patches: repr.min_patches,
+                max_patches: repr.max_patches,
+            },
+        });
+    }
+    let inputs: Vec<crate::plugin::repr::SpeechPrefillRowInput<'_>> = read
+        .iter()
+        .map(crate::plugin::repr::SpeechPrefillRow::input)
+        .collect();
+    crate::plugin::repr::admit_speech_prefill_rows(info, &inputs)?;
+    Ok(read)
 }
 
 /// **A speech step's rows read from the word a backend was handed** (ABI 87, group 51 `step_speech_rows`): at most
@@ -1007,6 +1022,23 @@ pub unsafe fn write_slice<T: Copy>(
     Ok(())
 }
 
+/// **Whether a caller's destination takes exactly `len` values** (ABI 87 and 88's speech answers), asked before any
+/// effect so that a destination [`write_slice`] would refuse is refused while refusing still costs nothing: exactly
+/// `len` values, a non-null pointer aligned for `T`, a byte length within `isize` and an end that does not pass the
+/// address space. The one check every backend and the fixture make.
+#[must_use]
+pub fn can_write_slice<T>(slice: MutSliceRepr<T>, len: usize) -> bool {
+    let address = slice.ptr as usize;
+    slice.len == len
+        && !slice.ptr.is_null()
+        && address.is_multiple_of(std::mem::align_of::<T>())
+        && len
+            .checked_mul(std::mem::size_of::<T>())
+            .filter(|bytes| *bytes <= isize::MAX as usize)
+            .and_then(|bytes| address.checked_add(bytes))
+            .is_some()
+}
+
 /// [`read_in`], called from inside the call the pointer arrived in.
 ///
 /// The obligation `read_in` writes down — initialised, and valid for the duration of the call — is
@@ -1035,17 +1067,6 @@ pub(crate) fn read_step_side_rows_within_call(
     // SAFETY: as [`read_in_within_call`]: the caller is an `extern "C"` entry point of this ABI and `pointer` is an
     // argument of the call currently executing.
     unsafe { read_step_side_rows(pointer) }
-}
-
-/// [`read_speech_prefill`], called from inside the `prefill_speech` call the pointer arrived in (the fixture's word).
-#[cfg(any(test, feature = "fixture"))]
-pub(crate) fn read_speech_prefill_within_call(
-    pointer: *const crate::plugin::repr::SpeechPrefillRepr,
-    info: &crate::plugin::repr::SpeechPatchesInfoRepr,
-) -> PluginResult<crate::plugin::repr::SpeechPrefill> {
-    // SAFETY: as [`read_in_within_call`]: the caller is an `extern "C"` entry point of this ABI and `pointer` is an
-    // argument of the call currently executing.
-    unsafe { read_speech_prefill(pointer, info) }
 }
 
 /// [`write_out`], called from inside the call the out-parameter arrived in. See

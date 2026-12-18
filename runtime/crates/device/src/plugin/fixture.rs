@@ -9025,7 +9025,7 @@ pub fn staged_side_rows(model: ModelHandle) -> Option<crate::plugin::repr::StepS
 
 // ---- a seated speech model streamed a patch at a time (ABI 87, group 51) ----------------------------
 
-/// **A seat the fixture's `prefill_speech` left** (ABI 87): the prompt's digest, the next patch, the request's
+/// **A seat the fixture's `prefill_speech` left** (ABI 87, a row's since ABI 88): the prompt's digest, the next patch, the request's
 /// constants and whether it answered its stop.
 #[derive(Clone, Copy, Debug)]
 struct FixtureSpeechSeat {
@@ -9048,7 +9048,7 @@ pub fn fixture_speech_patches_info() -> crate::plugin::repr::SpeechPatchesInfoRe
         reference_sample_rate: 16_000,
         reference_patch_samples: 8,
         max_patches: 12,
-        max_positions: 64,
+        max_positions: 96,
         max_steps: 4,
         default_steps: 2,
         default_cfg: 2.0,
@@ -9058,7 +9058,7 @@ pub fn fixture_speech_patches_info() -> crate::plugin::repr::SpeechPatchesInfoRe
         audio_end: 102,
         ref_start: 103,
         ref_end: 104,
-        reserved: 0,
+        max_prompt_positions: 64,
         stream_state_bytes: 256,
     }
 }
@@ -9230,54 +9230,73 @@ fn speech_workspace(
     Ok(seats)
 }
 
-/// **ABI 87 `prefill_speech`**: keeps the prompt's digest and constants in the seat, at patch 0. A seat that holds a
-/// position refuses it.
+/// **ABI 88 `prefill_speech`**: keeps each row's prompt digest and constants in its seat, at patch 0. The call is
+/// refused whole only for its shape; a row whose seat is past the workspace or already holds a position is that row's
+/// `INVALID` (the fixture has no pool, so no row waits on it).
 extern "C" fn prefill_speech(
     executable: ExecutableHandle,
-    seat: *const SeatContextRepr,
-    prefill: *const crate::plugin::repr::SpeechPrefillRepr,
+    workspace: *const SeatContextRepr,
+    rows: SliceRepr<crate::plugin::repr::SpeechPrefillRowRepr>,
+    answers: MutSliceRepr<crate::plugin::repr::SpeechPrefillAnswerRepr>,
 ) -> Status {
     ffi::guard(|| {
+        use crate::plugin::repr::SpeechPrefillAnswerRepr;
         let function = GroupFunction::PrefillSpeech;
         if let Some(status) = refuses(function) {
             return status;
         }
-        let seat = match seat_context(seat, function) {
+        let workspace = match seat_context(workspace, function) {
             Ok(value) => value,
             Err(status) => return status,
         };
         let info = fixture_speech_patches_info();
-        let Ok(prefill) = ffi::read_speech_prefill_within_call(prefill, &info) else {
+        let Ok(rows) = ffi::read_speech_prefill_rows(rows, &info) else {
             return Status::INVALID;
         };
+        if !ffi::can_write_slice(answers, rows.len()) {
+            return Status::INVALID;
+        }
         let mut state = state();
-        let seats = match speech_workspace(&mut state, &seat, executable, function) {
+        let seats = match speech_workspace(&mut state, &workspace, executable, function) {
             Ok(value) => value,
             Err(status) => return status,
         };
-        if let Err(status) = admitted_slot(seats, seat.slot) {
-            return status;
+        let mut written = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let key = (
+                workspace.workspace.0.raw,
+                workspace.workspace.0.generation,
+                row.slot,
+            );
+            let holds = state.speech_seats.contains_key(&key)
+                || state
+                    .seats
+                    .get(&key)
+                    .is_some_and(|record| record.positions != 0);
+            let status = if admitted_slot(seats, row.slot).is_err() || holds {
+                Status::INVALID
+            } else {
+                state.speech_seats.insert(
+                    key,
+                    FixtureSpeechSeat {
+                        seed: speech_prompt_seed(&row.prompt),
+                        next_patch: 0,
+                        min_patches: row.prompt.min_patches,
+                        max_patches: row.prompt.max_patches,
+                        stopped: false,
+                    },
+                );
+                Status::OK
+            };
+            written.push(SpeechPrefillAnswerRepr {
+                status: status.0,
+                reserved: 0,
+            });
         }
-        let key = (seat.workspace.0.raw, seat.workspace.0.generation, seat.slot);
-        let holds = state.speech_seats.contains_key(&key)
-            || state
-                .seats
-                .get(&key)
-                .is_some_and(|record| record.positions != 0);
-        if holds {
-            return Status::INVALID;
+        match ffi::write_slice_within_call(function, answers, &written) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
         }
-        state.speech_seats.insert(
-            key,
-            FixtureSpeechSeat {
-                seed: speech_prompt_seed(&prefill),
-                next_patch: 0,
-                min_patches: prefill.min_patches,
-                max_patches: prefill.max_patches,
-                stopped: false,
-            },
-        );
-        Status::OK
     })
 }
 
@@ -9313,7 +9332,7 @@ extern "C" fn step_speech_rows(
             .map(crate::plugin::repr::SpeechStepRow::input)
             .collect();
         let lengths: Vec<usize> = destinations.iter().map(|d| d.len).collect();
-        if answers.len != rows.len()
+        if !ffi::can_write_slice(answers, rows.len())
             || crate::plugin::repr::admit_speech_rows(&info, &inputs, &lengths).is_err()
         {
             return Status::INVALID;

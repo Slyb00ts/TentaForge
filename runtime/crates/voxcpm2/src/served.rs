@@ -14,11 +14,10 @@
 
 use std::collections::BTreeMap;
 
-use tenta_device::plugin::repr::{
-    SPEECH_MAX_PATCHES, SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPrefill,
-};
+use tenta_device::plugin::repr::{SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPrefill};
 use tenta_execution_artifact::{ResidentMetadata, VoxMetadata, VoxPlaneForm, vox_planes};
 use tenta_tts::TtsRefusal;
+use tenta_tts::voxcpm2::MOST_PATCHES;
 use tenta_tts::voxcpm2::flow::{self, EulerStep};
 use tenta_tts::voxcpm2::layout::{Position, SpecialTokens, SpeechPrompt};
 use tenta_tts::voxcpm2::stream_state::{self, ContextOf, DILATIONS, KERNEL, VaeShape};
@@ -868,8 +867,9 @@ impl VoxResident {
     }
 
     /// **What the resident model is** (`get_speech_patches`): its rates, its patch, its bounds, its defaults, its markers
-    /// and `stream_state_bytes`, the bytes of a seat's record as the engine holds it; a prompt at most `most_prompt`
-    /// positions (the engine's own bound) and the model's window.
+    /// and `stream_state_bytes`, the bytes of a seat's record as the engine holds it; the model's window as
+    /// `max_positions`, one prompt call at most `most_prompt` positions (the engine's own bound, ABI 88's
+    /// `max_prompt_positions`) and a request at most [`MOST_PATCHES`] patches.
     ///
     /// # Errors
     ///
@@ -882,10 +882,11 @@ impl VoxResident {
         let shape = &self.shape;
         let narrow =
             |value: usize| u32::try_from(value).map_err(|_| refused("a figure past 32 bits"));
-        let positions = shape.max_length.min(most_prompt);
-        let patches = u32::try_from(shape.max_length.saturating_sub(1))
+        let positions = shape.max_length;
+        let prompt_positions = positions.min(most_prompt);
+        let patches = u32::try_from(positions.saturating_sub(1))
             .unwrap_or(u32::MAX)
-            .min(SPEECH_MAX_PATCHES);
+            .min(MOST_PATCHES);
         let info = SpeechPatchesInfoRepr {
             struct_size: std::mem::size_of::<SpeechPatchesInfoRepr>(),
             out_sample_rate: shape.out_rate,
@@ -905,7 +906,7 @@ impl VoxResident {
             audio_end: shape.audio_end,
             ref_start: shape.special.ref_start,
             ref_end: shape.special.ref_end,
-            reserved: 0,
+            max_prompt_positions: narrow(prompt_positions)?,
             stream_state_bytes,
         };
         info.admit()

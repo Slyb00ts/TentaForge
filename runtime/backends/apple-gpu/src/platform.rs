@@ -1173,6 +1173,11 @@ mod imp {
                 Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
                 )),
+                // a speech seat has no logits: group 17's `step_rows`, `prefill_rows` and `execute` are `INVALID` before
+                // any effect, and group 51's words step it (ADR-0013 amendment of 2026-12-17 on speech patches)
+                Self::Patches(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a speech model's seat has no logits: group 51's words step it",
+                )),
                 _ => Ok(()),
             }
         }
@@ -1507,20 +1512,17 @@ mod imp {
                 .map_err(Into::into)
         }
 
-        /// **A seat's prompt** (`prefill_speech`, group 51), read over `arena`.
+        /// **Each row's prompt in one packed pass** (`prefill_speech`, group 51, ABI 88), read over `arena`: each row
+        /// answered on its own; an error is a device failure after the rows began.
         pub(crate) fn prefill_speech(
             &mut self,
             device: &PlatformDevice,
             arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-            slot: usize,
-            prefill: &tenta_device::plugin::repr::SpeechPrefill,
-        ) -> crate::refusal::AppleResult<()> {
-            self.patches_mut()?.prefill_words(
-                device.metal(),
-                arena.resident().metal(),
-                slot,
-                prefill,
-            )
+            rows: &[tenta_device::plugin::repr::SpeechPrefillRow],
+        ) -> crate::refusal::AppleResult<Vec<tenta_device::plugin::repr::SpeechPrefillAnswerRepr>>
+        {
+            self.patches_mut()?
+                .prefill_words(device.metal(), arena.resident().metal(), rows)
         }
 
         /// **One round of seats' next patches** (`step_speech_rows`, group 51), read over `arena`: each row answered
@@ -4311,9 +4313,9 @@ mod imp {
             &mut self,
             _device: &PlatformDevice,
             _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-            _slot: usize,
-            _prefill: &tenta_device::plugin::repr::SpeechPrefill,
-        ) -> crate::refusal::AppleResult<()> {
+            _rows: &[tenta_device::plugin::repr::SpeechPrefillRow],
+        ) -> crate::refusal::AppleResult<Vec<tenta_device::plugin::repr::SpeechPrefillAnswerRepr>>
+        {
             match *self {}
         }
 

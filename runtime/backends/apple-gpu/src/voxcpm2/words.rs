@@ -8,13 +8,13 @@
 //! the facts the model answers, a prompt's positions and flow, and a round's rows (noise `(channel, frame)` on the wire,
 //! frame-major on the device), each row answered on its own.
 
-use super::{MOST_PROMPT, PlaneAt, PlaneForm, VoxDims, VoxEngine, VoxRequest, VoxRow, VoxStack};
+use super::{PlaneAt, PlaneForm, VoxDims, VoxEngine, VoxRequest, VoxRow, VoxStack};
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::refusal::{AppleRefusal, AppleResult};
 use std::collections::BTreeMap;
 use tenta_device::plugin::repr::{
-    SPEECH_MAX_PATCHES, SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPrefill,
-    SpeechStepAnswerRepr, SpeechStepRow,
+    SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPrefill, SpeechPrefillAnswerRepr,
+    SpeechPrefillRow, SpeechStepAnswerRepr, SpeechStepRow,
 };
 use tenta_device::plugin::status::Status;
 use tenta_execution_artifact::{
@@ -24,6 +24,7 @@ use tenta_tts::voxcpm2::flow::{self, EulerStep};
 use tenta_tts::voxcpm2::layout::SpecialTokens;
 use tenta_tts::voxcpm2::layout::{Position, SpeechPrompt};
 use tenta_tts::voxcpm2::stream_state::VaeShape;
+use tenta_tts::voxcpm2::{MOST_PATCHES, MOST_PROMPT};
 
 /// A word of the metadata as a host count.
 fn count(value: u32) -> AppleResult<usize> {
@@ -146,10 +147,12 @@ impl VoxEngine {
         let dims = &self.dims;
         let narrow = |value: usize| u32::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
         let hop: usize = dims.encoder_rates.iter().product();
-        let positions = dims.max_positions.min(MOST_PROMPT);
-        let patches = u32::try_from(dims.max_positions.saturating_sub(1))
+        // the seat's window is the release's; one prompt call takes at most the prompt scratch's positions
+        let positions = dims.max_positions;
+        let prompt_positions = positions.min(MOST_PROMPT);
+        let patches = u32::try_from(positions.saturating_sub(1))
             .unwrap_or(u32::MAX)
-            .min(SPEECH_MAX_PATCHES);
+            .min(MOST_PATCHES);
         let info = SpeechPatchesInfoRepr {
             struct_size: std::mem::size_of::<SpeechPatchesInfoRepr>(),
             out_sample_rate: dims.out_rate,
@@ -169,7 +172,7 @@ impl VoxEngine {
             audio_end: dims.audio_end,
             ref_start: dims.special.ref_start,
             ref_end: dims.special.ref_end,
-            reserved: 0,
+            max_prompt_positions: narrow(prompt_positions)?,
             stream_state_bytes: self.seat_record_bytes(),
         };
         info.admit()
@@ -177,48 +180,41 @@ impl VoxEngine {
         Ok(info)
     }
 
-    /// **A seat's prompt as the wire states it** (`prefill_speech`): its positions and its flow mapped onto
-    /// [`Self::prefill`].
+    /// **A call's prompts as the wire states them** (`prefill_speech`, ABI 88): each row's positions and flow mapped
+    /// onto [`Self::prefill_rows`], each row answered with its own status (a `BUSY` recorded with its room, group 39).
     ///
     /// # Errors
     ///
-    /// [`Self::prefill`]'s.
+    /// A device error after the rows began to run (`PARTIAL` to the caller).
     pub(crate) fn prefill_words(
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
-        slot: usize,
-        prefill: &SpeechPrefill,
-    ) -> AppleResult<()> {
-        let prompt = SpeechPrompt {
-            positions: prefill
-                .positions
-                .iter()
-                .map(|position| {
-                    if position.kind == SPEECH_POSITION_TEXT {
-                        Position::Text(position.value)
-                    } else {
-                        Position::Audio(position.value)
-                    }
-                })
-                .collect(),
-            latents: prefill.latents.clone(),
-        };
-        let request = VoxRequest {
-            walk: prefill
-                .flow
-                .iter()
-                .map(|step| EulerStep {
-                    t: step.t,
-                    dt: step.dt,
-                    guided: step.guided != 0,
-                })
-                .collect(),
-            cfg: prefill.cfg,
-            min_patches: prefill.min_patches,
-            max_patches: prefill.max_patches,
-        };
-        self.prefill(device, arena, slot, &prompt, &request)
+        rows: &[SpeechPrefillRow],
+    ) -> AppleResult<Vec<SpeechPrefillAnswerRepr>> {
+        let mapped: Vec<(usize, SpeechPrompt, VoxRequest)> = rows
+            .iter()
+            .map(|row| {
+                let slot = usize::try_from(row.slot).unwrap_or(usize::MAX);
+                (slot, prompt_of(&row.prompt), request_of(&row.prompt))
+            })
+            .collect();
+        // a slot past the engine's seats is that row's refusal, before any promise
+        let named: Vec<(usize, &SpeechPrompt, &VoxRequest)> = mapped
+            .iter()
+            .map(|(slot, prompt, request)| (*slot, prompt, request))
+            .collect();
+        let answers = self.prefill_rows(device, arena, &named)?;
+        Ok(answers
+            .iter()
+            .map(|answer| SpeechPrefillAnswerRepr {
+                status: match answer {
+                    Ok(()) => Status::OK.0,
+                    Err(refusal) => crate::reason::Refused::refused(refusal).0,
+                },
+                reserved: 0,
+            })
+            .collect())
     }
 
     /// **One round of rows as the wire states them** (`step_speech_rows`): each admitted row's samples written into its
@@ -290,5 +286,41 @@ impl VoxEngine {
             }
         }
         Ok(answers)
+    }
+}
+
+/// A wire prompt's positions and latents as the engine reads them.
+fn prompt_of(prefill: &SpeechPrefill) -> SpeechPrompt {
+    SpeechPrompt {
+        positions: prefill
+            .positions
+            .iter()
+            .map(|position| {
+                if position.kind == SPEECH_POSITION_TEXT {
+                    Position::Text(position.value)
+                } else {
+                    Position::Audio(position.value)
+                }
+            })
+            .collect(),
+        latents: prefill.latents.clone(),
+    }
+}
+
+/// A wire prompt's flow and constants as the engine reads them.
+fn request_of(prefill: &SpeechPrefill) -> VoxRequest {
+    VoxRequest {
+        walk: prefill
+            .flow
+            .iter()
+            .map(|step| EulerStep {
+                t: step.t,
+                dt: step.dt,
+                guided: step.guided != 0,
+            })
+            .collect(),
+        cfg: prefill.cfg,
+        min_patches: prefill.min_patches,
+        max_patches: prefill.max_patches,
     }
 }

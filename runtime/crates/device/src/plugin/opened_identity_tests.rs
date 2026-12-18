@@ -1756,7 +1756,7 @@ fn check_20_is_second_and_holds_for_every_in_process_fixture_run() {
         ConformanceCheck::ALL[1],
         ConformanceCheck::OpenedDeviceIdentityFollowsDeclaration
     );
-    assert_eq!(ConformanceCheck::ALL.len(), 70);
+    assert_eq!(ConformanceCheck::ALL.len(), 71);
     assert_eq!(
         ConformanceCheck::OpenedDeviceIdentityFollowsDeclaration.name(),
         "opened-device-identity-follows-declaration"

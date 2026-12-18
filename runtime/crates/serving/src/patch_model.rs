@@ -1,14 +1,18 @@
 // =============================================================================
 // File: patch_model.rs
-// Description: A resident speech model that speaks a patch a step (ABI 87 group 51, ADR-0071) behind the speech route: text to ids on the host, every live request's next patch one row of one step_speech_rows call, the samples to a WAVE file or raw PCM.
+// Description: A resident speech model that speaks a patch a step (ABI 87 group 51, ADR-0071) behind the speech route: text to ids on the host, every waiting prompt one row of one prefill_speech call (ABI 88), every live request's next patch one row of one step_speech_rows call, the samples to a WAVE file or raw PCM.
 // Example: let mut model = PatchSpeechModel::new("voxcpm2", speaker, Box::new(|text, _| ids_of(text)));
 // =============================================================================
 
-//! **The host half of a patch-speaking model**, the same for every backend. Requests are seated in arrival order: a
-//! request takes a seat id, its prompt is run (`prefill_speech`) and from then on its next patch is one row of the
-//! round, every live request's row in one call (`step_speech_rows`, at most [`SPEECH_STEP_MAX_ROWS`] rows). The seat's
-//! memory is the device's pool `P` (ADR-0071 §4): a prompt the pool cannot promise now is the ordinary `BUSY` and the
-//! request waits at the head of the queue, nothing held, until a request ends; a row whose top-up the pool cannot give
+//! **The host half of a patch-speaking model**, the same for every backend. Requests are seated in arrival order: every
+//! waiting request that takes a seat id and fits the call's positions (`max_prompt_positions`, all rows together) has
+//! its prompt run in one packed call between two rounds (`prefill_speech`, ABI 88: a seat's state bit for bit its row's
+//! alone), and from then on its next patch is one row of the round, every live request's row in one call
+//! (`step_speech_rows`, at most [`SPEECH_STEP_MAX_ROWS`] rows). A long prompt is not cut: one packed call holds at most
+//! one call's positions, the most a lone prompt ever held, and a round runs between two calls. The seat's memory is the
+//! device's pool `P` (ADR-0071 §4): the seats are promised in row order, and a prompt the pool cannot promise now is the
+//! ordinary `BUSY` (with every row behind it) and the request waits at the head of the queue, nothing held, until a
+//! request ends; a row whose top-up the pool cannot give
 //! now waits a round; a round in which every row waits gives the youngest request's seat back and seats it again later
 //! from its first patch, the same bits, since a request's patches are a function of its prompt, its seed and its own
 //! patch index alone. A request the pool cannot hold even alone is refused.
@@ -21,8 +25,8 @@ use tenta_device::plugin::Status;
 use tenta_device::plugin::error::PluginRefusal;
 use tenta_device::plugin::repr::{
     SPEECH_POSITION_AUDIO, SPEECH_POSITION_TEXT, SPEECH_STEP_MAX_ROWS, SpeechFlowStepRepr,
-    SpeechPatchesInfoRepr, SpeechPositionRepr, SpeechPrefillInput, SpeechStepAnswerRepr,
-    SpeechStepInput,
+    SpeechPatchesInfoRepr, SpeechPositionRepr, SpeechPrefillAnswerRepr, SpeechPrefillInput,
+    SpeechPrefillRowInput, SpeechStepAnswerRepr, SpeechStepInput,
 };
 use tenta_tts::voxcpm2::flow;
 
@@ -60,14 +64,16 @@ pub trait SpeakPatches {
     /// The backend's refusal.
     fn acquire(&mut self) -> ServingResult<Option<u32>>;
 
-    /// **Runs a seat's prompt** (`prefill_speech`). A refusal whose status is `BUSY` is the pool's: the seat holds
-    /// nothing and the same prompt may run later.
+    /// **Runs each row's prompt in one call** (`prefill_speech`, ABI 88), one answer a row. A row's `BUSY` is the
+    /// pool's: its seat holds nothing, every row after it is `BUSY` too, and the same prompts may run later.
     ///
     /// # Errors
     ///
-    /// The backend's refusal.
-    fn prefill(&mut self, slot: u32, prefill: &SpeechPrefillInput<'_>)
-    -> Result<(), PluginRefusal>;
+    /// The backend's refusal of the call; a `PARTIAL` one leaves every named seat to be given back.
+    fn prefill(
+        &mut self,
+        rows: &[SpeechPrefillRowInput<'_>],
+    ) -> Result<Vec<SpeechPrefillAnswerRepr>, PluginRefusal>;
 
     /// **Every row's next patch** (`step_speech_rows`), each row's samples into its destination.
     ///
@@ -151,11 +157,9 @@ impl<E: crate::execute::ModelStepExecutor> SpeakPatches for ExecutorPatches<'_, 
 
     fn prefill(
         &mut self,
-        slot: u32,
-        prefill: &SpeechPrefillInput<'_>,
-    ) -> Result<(), PluginRefusal> {
-        self.executor
-            .prefill_speech(tenta_executor::slot::RequestSlotId::new(slot), prefill)
+        rows: &[SpeechPrefillRowInput<'_>],
+    ) -> Result<Vec<SpeechPrefillAnswerRepr>, PluginRefusal> {
+        self.executor.prefill_speech(rows)
     }
 
     fn step(
@@ -208,6 +212,28 @@ struct Live {
     /// How many samples it has spoken.
     spoken: u64,
     prepared: Prepared,
+}
+
+/// **What one packed prompt call left** ([`SpeakPatches`]'s intake).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seating {
+    /// Nothing waits on the pool: every row named was seated or ended.
+    Done,
+    /// A row behind the head waits on the pool, with every row after it.
+    Waits,
+    /// The head waits on the pool beside other rows: it is offered again alone.
+    HeadWaitsInCompany,
+}
+
+impl Seating {
+    /// The head of a call of `rows` rows waits on the pool.
+    const fn waits(rows: usize) -> Self {
+        if rows > 1 {
+            Self::HeadWaitsInCompany
+        } else {
+            Self::Waits
+        }
+    }
 }
 
 /// A request waiting for a seat.
@@ -280,7 +306,11 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
             kind: SPEECH_POSITION_TEXT,
             value: info.audio_start,
         });
-        if ids.is_empty() || positions.len() >= info.max_positions as usize {
+        // the prompt fits one call and leaves the window at least one patch
+        if ids.is_empty()
+            || positions.len() > info.max_prompt_positions as usize
+            || positions.len() >= info.max_positions as usize
+        {
             return Err(invalid());
         }
         let steps = request
@@ -397,52 +427,128 @@ impl<P: SpeakPatches> PatchSpeechModel<P> {
         self.answer(prepared, body, None)
     }
 
-    /// **Seats the head of the queue while ids and the pool allow**: answers whether the head waits on the pool.
+    /// **Seats the heads of the queue in one packed call**: every head, in arrival order, that takes a seat id and
+    /// fits the call (at most [`SPEECH_STEP_MAX_ROWS`] rows, `max_prompt_positions` positions together). Answers
+    /// whether the head waits on the pool: the first row the pool could not promise and every row after it give their
+    /// ids back and stay at the head of the queue, in order. A head the pool could not promise beside other rows is
+    /// offered again alone: the seats acquired beside it may hold the room it needs (a device that charges a seat's
+    /// record at its acquire), and only a head refused alone waits on the pool.
     fn seat_waiting(
         &mut self,
         queue: &mut VecDeque<Waiting>,
         live: &mut Vec<Live>,
         finish: &mut dyn FnMut(usize, ServingResult<VoiceAnswer>),
     ) -> ServingResult<bool> {
-        while let Some(head) = queue.front() {
+        match self.seat_heads(queue, live, finish, SPEECH_STEP_MAX_ROWS)? {
+            Seating::HeadWaitsInCompany => {
+                Ok(self.seat_heads(queue, live, finish, 1)? != Seating::Done)
+            }
+            seating => Ok(seating != Seating::Done),
+        }
+    }
+
+    /// One packed call of at most `most_rows` heads (see [`Self::seat_waiting`]).
+    fn seat_heads(
+        &mut self,
+        queue: &mut VecDeque<Waiting>,
+        live: &mut Vec<Live>,
+        finish: &mut dyn FnMut(usize, ServingResult<VoiceAnswer>),
+        most_rows: usize,
+    ) -> ServingResult<Seating> {
+        let bound = self.speaker.info().max_prompt_positions as usize;
+        let mut slots: Vec<u32> = Vec::new();
+        let mut positions = 0_usize;
+        for head in queue.iter() {
+            let length = head.prepared.positions.len();
+            if slots.len() == most_rows || positions + length > bound {
+                break;
+            }
             let Some(slot) = self.speaker.acquire()? else {
-                return Ok(false);
+                break;
             };
-            let prepared = &head.prepared;
-            let input = SpeechPrefillInput {
-                positions: &prepared.positions,
-                latents: &prepared.latents,
-                flow: &prepared.flow,
-                cfg: prepared.cfg,
-                min_patches: prepared.min_patches,
-                max_patches: prepared.max_patches,
-            };
-            match self.speaker.prefill(slot, &input) {
-                Ok(()) => {
-                    let Some(head) = queue.pop_front() else {
-                        break;
-                    };
-                    live.push(Live {
-                        tag: head.tag,
-                        slot,
-                        patch: 0,
-                        samples: Vec::new(),
-                        spoken: 0,
-                        prepared: head.prepared,
-                    });
+            slots.push(slot);
+            positions += length;
+        }
+        if slots.is_empty() {
+            return Ok(Seating::Done);
+        }
+        let rows: Vec<SpeechPrefillRowInput<'_>> = queue
+            .iter()
+            .zip(&slots)
+            .map(|(head, &slot)| {
+                let prepared = &head.prepared;
+                SpeechPrefillRowInput {
+                    slot,
+                    prompt: SpeechPrefillInput {
+                        positions: &prepared.positions,
+                        latents: &prepared.latents,
+                        flow: &prepared.flow,
+                        cfg: prepared.cfg,
+                        min_patches: prepared.min_patches,
+                        max_patches: prepared.max_patches,
+                    },
                 }
-                Err(refusal) => {
-                    self.speaker.retire(slot)?;
-                    if refusal.status() == Status::BUSY {
-                        return Ok(true);
-                    }
+            })
+            .collect();
+        let answers = self.speaker.prefill(&rows);
+        drop(rows);
+        let answers = match answers {
+            Ok(answers) => answers,
+            Err(refusal) => {
+                // the call failed whole: every named seat goes back; a pool's `BUSY` leaves the requests waiting
+                for slot in &slots {
+                    self.speaker.retire(*slot)?;
+                }
+                if refusal.status() == Status::BUSY {
+                    return Ok(Seating::waits(slots.len()));
+                }
+                for _ in &slots {
                     if let Some(head) = queue.pop_front() {
-                        finish(head.tag, Err(refused(refusal)));
+                        finish(head.tag, Err(refused(refusal.clone())));
                     }
                 }
+                return Ok(Seating::Done);
+            }
+        };
+        for (index, (slot, answer)) in slots.iter().zip(&answers).enumerate() {
+            if answer.status == Status::BUSY.0 {
+                // this row and every row behind it hold nothing: their ids go back and they wait in order
+                for slot in slots.get(index..).unwrap_or_default() {
+                    self.speaker.retire(*slot)?;
+                }
+                return Ok(if index == 0 {
+                    Seating::waits(slots.len())
+                } else {
+                    Seating::Waits
+                });
+            }
+            let Some(head) = queue.pop_front() else {
+                break;
+            };
+            if answer.status == Status::OK.0 {
+                live.push(Live {
+                    tag: head.tag,
+                    slot: *slot,
+                    patch: 0,
+                    samples: Vec::new(),
+                    spoken: 0,
+                    prepared: head.prepared,
+                });
+            } else {
+                self.speaker.retire(*slot)?;
+                finish(
+                    head.tag,
+                    Err(ServingRefusal::ExecutorRefused {
+                        subject: "a speech request",
+                        reason: format!(
+                            "the backend refused its prompt with status {}",
+                            answer.status
+                        ),
+                    }),
+                );
             }
         }
-        Ok(false)
+        Ok(Seating::Done)
     }
 
     /// **One round**: every live request's next patch, the requests that stopped answered and their seats given back.
@@ -734,6 +840,12 @@ mod tests {
         stop_at: u32,
         steps: usize,
         retired: Vec<u32>,
+        /// Each prompt call's slots, in row order.
+        calls: Vec<Vec<u32>>,
+        /// The rows of a prompt call the pool promises; the rest answer `BUSY`.
+        prompts_room: usize,
+        /// Every row of a call of more than one row answers `BUSY` (the seats acquired beside the head hold its room).
+        busy_in_company: bool,
     }
 
     impl Fake {
@@ -747,6 +859,7 @@ mod tests {
                 reference_patch_samples: 4,
                 max_patches: 64,
                 max_positions: 256,
+                max_prompt_positions: 128,
                 max_steps: 10,
                 default_steps: 2,
                 default_cfg: 2.0,
@@ -760,11 +873,14 @@ mod tests {
             };
             Self {
                 info,
-                free: vec![1, 0],
+                free: (0..8).rev().collect(),
                 busy_from,
                 stop_at,
                 steps: 0,
                 retired: Vec::new(),
+                calls: Vec::new(),
+                prompts_room: usize::MAX,
+                busy_in_company: false,
             }
         }
     }
@@ -774,13 +890,30 @@ mod tests {
             &self.info
         }
         fn seats(&self) -> usize {
-            2
+            8
         }
         fn acquire(&mut self) -> ServingResult<Option<u32>> {
             Ok(self.free.pop())
         }
-        fn prefill(&mut self, _: u32, _: &SpeechPrefillInput<'_>) -> Result<(), PluginRefusal> {
-            Ok(())
+        fn prefill(
+            &mut self,
+            rows: &[SpeechPrefillRowInput<'_>],
+        ) -> Result<Vec<SpeechPrefillAnswerRepr>, PluginRefusal> {
+            self.calls.push(rows.iter().map(|row| row.slot).collect());
+            Ok(rows
+                .iter()
+                .enumerate()
+                .map(|(index, _)| SpeechPrefillAnswerRepr {
+                    status: if index >= self.prompts_room
+                        || (self.busy_in_company && rows.len() > 1)
+                    {
+                        Status::BUSY.0
+                    } else {
+                        Status::OK.0
+                    },
+                    reserved: 0,
+                })
+                .collect())
         }
         fn step(
             &mut self,
@@ -882,5 +1015,104 @@ mod tests {
         let fake = speech.speaker_mut();
         assert_eq!(fake.steps, 3);
         assert_eq!(fake.retired, vec![0]);
+    }
+
+    /// Requests `count`, all at once, then nothing more.
+    fn many(count: usize) -> impl FnMut(bool) -> Option<(OwnedVoiceRequest, usize)> {
+        let mut next = 0;
+        move |_| {
+            (next < count).then(|| {
+                next += 1;
+                (ask(false), next - 1)
+            })
+        }
+    }
+
+    /// **Every waiting prompt rides one packed call**: five requests that arrive together are seated by one
+    /// `prefill_speech` call of five rows, in arrival order, and each is answered.
+    ///
+    /// **Mutation caught.** A call a request (five calls), or rows out of arrival order.
+    #[test]
+    fn waiting_prompts_are_seated_by_one_packed_call_in_arrival_order() {
+        let mut speech = model(Fake::new(u32::MAX, 2));
+        let mut answers = Vec::new();
+        speech
+            .synthesize_stream(&mut many(5), &mut |tag, answer| {
+                answers.push((tag, answer.is_ok()));
+            })
+            .expect("the loop ends");
+        answers.sort_unstable();
+        assert_eq!(answers, (0..5).map(|tag| (tag, true)).collect::<Vec<_>>());
+        assert_eq!(speech.speaker_mut().calls, vec![vec![0, 1, 2, 3, 4]]);
+    }
+
+    /// **A packed call stops at the call's positions**: a request's prompt is five positions (three ids, the audio
+    /// start, and nothing else), so a bound of twelve positions packs two prompts a call.
+    ///
+    /// **Mutation caught.** The positions bound not held (one call of four rows).
+    #[test]
+    fn a_packed_call_holds_at_most_the_calls_positions() {
+        let mut fake = Fake::new(u32::MAX, 2);
+        fake.info.max_prompt_positions = 9;
+        let mut speech = model(fake);
+        let mut answered = 0;
+        speech
+            .synthesize_stream(&mut many(4), &mut |_, answer| {
+                assert!(answer.is_ok());
+                answered += 1;
+            })
+            .expect("the loop ends");
+        assert_eq!(answered, 4);
+        assert_eq!(speech.speaker_mut().calls, vec![vec![0, 1], vec![2, 3]]);
+    }
+
+    /// **The rows the pool could not promise wait in order**: of four prompts the pool promises two; the other two give
+    /// their ids back, wait at the head of the queue and ride the next call, in arrival order.
+    ///
+    /// **Mutation caught.** A `BUSY` row's request finished as refused, or its id kept.
+    #[test]
+    fn rows_the_pool_could_not_promise_wait_in_order() {
+        let mut fake = Fake::new(u32::MAX, 2);
+        fake.prompts_room = 2;
+        let mut speech = model(fake);
+        let mut answers = Vec::new();
+        speech
+            .synthesize_stream(&mut many(4), &mut |tag, answer| {
+                answers.push((tag, answer.is_ok()));
+            })
+            .expect("the loop ends");
+        answers.sort_unstable();
+        assert_eq!(answers, (0..4).map(|tag| (tag, true)).collect::<Vec<_>>());
+        let fake = speech.speaker_mut();
+        assert_eq!(fake.calls[0], vec![0, 1, 2, 3]);
+        // the fake hands its ids out as a stack: the two waiting requests ride the next call
+        assert_eq!(fake.calls[1].len(), 2);
+        assert!(fake.retired.starts_with(&[2, 3]), "{:?}", fake.retired);
+    }
+
+    /// A head the pool cannot promise beside other rows is offered again alone, never ended as one the pool could not
+    /// hold.
+    #[test]
+    fn a_head_refused_in_company_is_offered_alone() {
+        let mut fake = Fake::new(u32::MAX, 2);
+        fake.busy_in_company = true;
+        let mut speech = model(fake);
+        let mut answers = Vec::new();
+        speech
+            .synthesize_stream(&mut many(3), &mut |tag, answer| {
+                answers.push((tag, answer.is_ok()));
+            })
+            .expect("the loop ends");
+        answers.sort_unstable();
+        assert_eq!(answers, (0..3).map(|tag| (tag, true)).collect::<Vec<_>>());
+        let fake = speech.speaker_mut();
+        let rows: Vec<usize> = fake.calls.iter().map(Vec::len).collect();
+        assert_eq!(rows.first(), Some(&3), "{rows:?}");
+        assert_eq!(rows.get(1), Some(&1), "{rows:?}");
+        assert_eq!(
+            rows.iter().filter(|&&rows| rows == 1).count(),
+            3,
+            "{rows:?}"
+        );
     }
 }

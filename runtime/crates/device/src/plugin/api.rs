@@ -41,7 +41,8 @@ use crate::plugin::repr::{
 };
 use crate::plugin::repr::{SeatImageAnswerRepr, SeatImageLimitsRepr, SeatImageRepr};
 use crate::plugin::repr::{
-    SpeechPatchesInfoRepr, SpeechPrefillRepr, SpeechStepAnswerRepr, SpeechStepRowRepr,
+    SpeechPatchesInfoRepr, SpeechPrefillAnswerRepr, SpeechPrefillRowRepr, SpeechStepAnswerRepr,
+    SpeechStepRowRepr,
 };
 use crate::plugin::repr::{
     TensorCompositionRepr, TensorLinkRepr, TensorMemberRepr, TensorPlacementQueryRepr,
@@ -2008,8 +2009,14 @@ api_table! {
     ///   `reference_patch_samples` and at most `max_patches` patches, writes the VAE encoder's latents
     ///   (`patch_frames x latent_width` floats a patch, `(patch, frame, channel)` order) and answers the patch count. A
     ///   destination shorter than the input's patches is refused before any work.
-    /// * `prefill_speech` runs a seat that holds no position over [`SpeechPrefillRepr`]'s positions and leaves it at
-    ///   patch 0 with the request's constants; a seat holding positions is `INVALID`.
+    /// * `prefill_speech` (ABI 88) runs, for each [`SpeechPrefillRowRepr`] (at most 32, each slot once, their positions
+    ///   together at most `max_prompt_positions`; the context names the workspace, as `step_speech_rows`'), the seat, which
+    ///   holds no position, over the row's prompt and leaves it at patch 0 with the request's constants, answering
+    ///   [`SpeechPrefillAnswerRepr`]. The seats are promised in row order: a row the pool cannot promise now answers
+    ///   `BUSY`, and so does every row after it, untried, holding nothing. A row's other refusal is the row's (a seat
+    ///   holding positions is `INVALID`); the call is refused whole only for its own shape. A seat's state is bit for
+    ///   bit what the call naming its row alone leaves. A call whose rows failed after they began to run answers
+    ///   `PARTIAL`, and the host releases every seat the call named.
     /// * `step_speech_rows` makes, for each [`SpeechStepRowRepr`] (at most 32, each slot once; the context names the
     ///   workspace, as group 17's `step_rows`), the seat's next patch from the row's noise into the row's destination
     ///   and answers [`SpeechStepAnswerRepr`]. A row's refusal is the row's; the call is refused whole only for its own
@@ -2018,7 +2025,7 @@ api_table! {
     SpeechPatchesApi, "SpeechPatchesApi", FunctionGroup::SpeechPatches, {
         get_speech_patches: extern "C" fn(ModelHandle, *const ModelLoadContextRepr, *mut SpeechPatchesInfoRepr) -> Status => GroupFunction::GetSpeechPatches,
         encode_reference: extern "C" fn(ModelHandle, *const ModelLoadContextRepr, SliceRepr<f32>, MutSliceRepr<f32>, *mut u64) -> Status => GroupFunction::EncodeReference,
-        prefill_speech: extern "C" fn(ExecutableHandle, *const SeatContextRepr, *const SpeechPrefillRepr) -> Status => GroupFunction::PrefillSpeech,
+        prefill_speech: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<SpeechPrefillRowRepr>, MutSliceRepr<SpeechPrefillAnswerRepr>) -> Status => GroupFunction::PrefillSpeech,
         step_speech_rows: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<SpeechStepRowRepr>, SliceRepr<MutSliceRepr<f32>>, MutSliceRepr<SpeechStepAnswerRepr>) -> Status => GroupFunction::StepSpeechRows,
     }
 }

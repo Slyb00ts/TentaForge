@@ -3305,7 +3305,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(87),
+        supported: AbiVersion(88),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3490,7 +3490,9 @@ fn abi33_refuses_other_versions() {
         ("v85, 2456 bytes", with(85, 2456), mismatch(85)),
         ("v86, 2456 bytes", with(86, 2456), mismatch(86)),
         ("v86, 2464 bytes", with(86, 2464), mismatch(86)),
-        ("v87, 2464 bytes", with(87, 2464), size_mismatch(2464)),
+        ("v87, 2464 bytes", with(87, 2464), mismatch(87)),
+        ("v87, 2512 bytes", with(87, 2512), mismatch(87)),
+        ("v88, 2464 bytes", with(88, 2464), size_mismatch(2464)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3526,7 +3528,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(87, 2512).admit(), Ok(()));
+    assert_eq!(with(88, 2512).admit(), Ok(()));
 }
 
 #[test]
@@ -4932,8 +4934,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 87);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(87));
+    assert_eq!(PLUGIN_ABI_VERSION, 88);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(88));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -5154,11 +5156,13 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("SpeechPositionRepr", 8, 4),
         ("SpeechFlowStepRepr", 16, 4),
         ("SpeechPrefillRepr", 72, 8),
+        ("SpeechPrefillRowRepr", 80, 8),
+        ("SpeechPrefillAnswerRepr", 8, 4),
         ("SpeechStepRowRepr", 24, 8),
         ("SpeechStepAnswerRepr", 16, 8),
     ];
     assert_eq!(pinned.map(|row| (row.name, row.size, row.align)), expected);
-    assert_eq!(pinned.len(), 220);
+    assert_eq!(pinned.len(), 222);
     assert_eq!(crate::plugin::layout::measured_layout(), pinned.to_vec());
     let position = |name: &str| {
         pinned
@@ -16376,10 +16380,10 @@ impl TrustedModelTransport for OwnerScriptedAdapter {
     fn prefill_speech(
         &mut self,
         executable: ExecutableHandle,
-        seat: &SeatContextRepr,
-        prefill: &super::repr::SpeechPrefillInput<'_>,
-    ) -> Result<(), PluginRefusal> {
-        self.inner.prefill_speech(executable, seat, prefill)
+        workspace: &SeatContextRepr,
+        rows: &[super::repr::SpeechPrefillRowInput<'_>],
+    ) -> Result<Vec<super::repr::SpeechPrefillAnswerRepr>, PluginRefusal> {
+        self.inner.prefill_speech(executable, workspace, rows)
     }
 
     fn step_speech_rows(
@@ -24137,11 +24141,13 @@ fn a_seat_let_go_crosses_and_keeps_its_refusal_in_both_modes() {
     }
 }
 
-/// **The speech words on the conformance fixture, in both hosting modes** (ABI 87, check 70): a model of eight seats
-/// answers its description and a reference's latents, every row of calls of one, two and five rows is bit for bit the
-/// call naming it alone over two patches ([`conformance::speech_rows_alone_equal_batch`]), a seat that holds a prompt
-/// refuses a second, and a call naming a slot twice or a destination short of a patch is refused before it crosses. The
-/// modes' answers agree word for word.
+/// **The speech words on the conformance fixture, in both hosting modes** (ABI 87, checks 70 and 71): a model of eight
+/// seats answers its description and a reference's latents, every row of calls of one, two and five rows is bit for bit
+/// the call naming it alone over two patches ([`conformance::speech_rows_alone_equal_batch`]), seats prefilled in one
+/// packed call step as the seats prefilled alone ([`conformance::speech_prefill_packed_equals_alone`]), a seat that
+/// holds a prompt refuses a second in its own row while the row beside it runs, and a call naming a slot twice, past
+/// the positions together or a destination short of a patch is refused before it crosses. The modes' answers agree word
+/// for word.
 ///
 /// **Mutation caught:** a fixture or a bridge that answers a row from another row's seat or noise, keeps a seat's prompt
 /// across its release, or lets a shape the host refuses through.
@@ -24182,16 +24188,40 @@ fn speech_rows_alone_equal_the_batch_on_the_fixture_in_both_modes() {
         ));
         let outcome = conformance::speech_rows_alone_equal_batch(adapter, executable, &seat, &info);
         assert_eq!(outcome, CheckOutcome::Held);
+        let outcome =
+            conformance::speech_prefill_packed_equals_alone(adapter, executable, &seat, &info);
+        assert_eq!(outcome, CheckOutcome::Held);
         let prompt = conformance::ConformanceSpeechPrompt::of(&info);
-        adapter
-            .prefill_speech(executable, &seat, &prompt.input())
+        let answers = adapter
+            .prefill_speech(executable, &seat, &[prompt.row(0)])
             .expect("a fresh seat takes a prompt");
-        let twice = adapter.prefill_speech(executable, &seat, &prompt.input());
-        assert!(
-            matches!(&twice, Err(refusal) if refusal.status() == Status::INVALID),
-            "{twice:?}"
+        assert_eq!(answers[0].status, Status::OK.0);
+        // a seat that holds a prompt refuses a second in its own row, and the row beside it runs
+        let twice = adapter
+            .prefill_speech(executable, &seat, &[prompt.row(0), prompt.row(1)])
+            .expect("the call's shape is sound");
+        assert_eq!(
+            twice.iter().map(|answer| answer.status).collect::<Vec<_>>(),
+            [Status::INVALID.0, Status::OK.0]
         );
-        said.push(format!("{:?}", twice.map_err(|refusal| refusal.code())));
+        said.push(format!("{twice:?}"));
+        adapter
+            .release_seat(&SeatContextRepr { slot: 1, ..seat })
+            .expect("seat 1 released");
+        // a call naming a slot twice, or past the positions together, is refused before it crosses
+        let named_twice =
+            adapter.prefill_speech(executable, &seat, &[prompt.row(2), prompt.row(2)]);
+        assert!(
+            matches!(&named_twice, Err(PluginRefusal::MalformedBuffer { .. })),
+            "{named_twice:?}"
+        );
+        let mut wide = prompt.clone();
+        wide.0.positions = vec![wide.0.positions[0]; info.max_prompt_positions as usize / 2 + 1];
+        let past = adapter.prefill_speech(executable, &seat, &[wide.row(2), wide.row(3)]);
+        assert!(
+            matches!(&past, Err(PluginRefusal::MalformedBuffer { .. })),
+            "{past:?}"
+        );
         let noise = vec![0.0_f32; info.patch_floats()];
         let row = super::repr::SpeechStepInput {
             slot: 0,

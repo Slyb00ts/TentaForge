@@ -1043,7 +1043,7 @@ fn the_step_tiles_answer_the_same_bits() {
             m,
         );
         assert!(same(&reference, &wide), "wide k {k} n {n}");
-        for rows in [1usize, 7, 16, 22, 39, 64] {
+        for rows in [1usize, 7, 16, 22, 32, 39, 64] {
             if let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k32, n32, rows as u32) {
                 let tiny = run(&kernels.step_tiny, Some(config), rows);
                 assert!(

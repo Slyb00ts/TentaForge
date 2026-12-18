@@ -750,7 +750,18 @@ use std::fmt;
 /// 50's, so `PluginTables` grows 2464 -> 2512 and no earlier offset moves; the bridge carries the group (opcodes 140 to
 /// 143); conformance checks 69 `speech-patches-admitted` and 70 `speech-row-alone-equals-batch` (70 checks), 143
 /// opcodes; ABI 86 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 87;
+///
+/// Version 88 (ADR-0013 amendment of 2026-12-18 on a packed speech prompt, ADR-0071) makes two changes.
+/// `SpeechPatchesInfoRepr`'s reserved word at offset 76 is `max_prompt_positions`, the most positions one prompt call
+/// takes (one to `max_positions`, which stays the seat's window); and `prefill_speech` (id 672, opcode 142) is a call of
+/// rows: `(ExecutableHandle, the call's SeatContextRepr, SliceRepr<SpeechPrefillRowRepr>,
+/// MutSliceRepr<SpeechPrefillAnswerRepr>)`, at most 32 rows of 80 bytes (a slot, a zero word, a `SpeechPrefillRepr`),
+/// each slot once and their positions together at most `max_prompt_positions`, each answered by an 8-byte status. The seats
+/// are promised in row order, a row the pool cannot promise `BUSY` and every row after it `BUSY` untried, and a seat's
+/// state is bit for bit what the call naming its row alone leaves; no layout moves (`PluginTables` 2512 bytes) and no
+/// opcode is added (143); conformance check 71 `speech-prefill-packed-equals-alone` (71 checks); ABI 87 is refused by
+/// exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 88;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

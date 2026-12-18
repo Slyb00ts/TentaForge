@@ -17,14 +17,10 @@ use super::*;
 use crate::driver::GrowableBuffer;
 use crate::engine::pages::{PageMemory, PageTake, RecurrentPagePool};
 use std::sync::Mutex;
-use tenta_device::plugin::repr::{SPEECH_MAX_PATCHES, SPEECH_STEP_MAX_ROWS, SpeechPatchesInfoRepr};
+use tenta_device::plugin::repr::{SPEECH_STEP_MAX_ROWS, SpeechPatchesInfoRepr};
 use tenta_tts::voxcpm2::flow::{self, EulerStep};
+use tenta_tts::voxcpm2::{MOST_PATCHES, MOST_PROMPT};
 
-/// **The most positions a prompt holds** (the Apple GPU's figure: one answer of the model's facts on every backend).
-const MOST_PROMPT: usize = 2_048;
-/// **The most patches a request makes**: upstream's `max_len` of a generation (the release's contract), below the
-/// window's positions.
-const MOST_PATCHES: u32 = 2_000;
 /// One seat's request.
 #[derive(Clone, Copy, Debug)]
 struct SeatRequest {
@@ -307,10 +303,11 @@ impl VoxEngine {
         let block = &d.block;
         let narrow =
             |value: usize| u32::try_from(value).map_err(|_| invalid("a fact past its word"));
-        let positions = d.rope_positions.min(MOST_PROMPT);
-        let patches = u32::try_from(d.rope_positions.saturating_sub(1))
+        // the seat's window is the release's; one prompt call takes at most the prompt scratch's positions
+        let positions = d.rope_positions;
+        let prompt_positions = positions.min(MOST_PROMPT);
+        let patches = u32::try_from(positions.saturating_sub(1))
             .unwrap_or(u32::MAX)
-            .min(SPEECH_MAX_PATCHES)
             .min(MOST_PATCHES);
         let info = SpeechPatchesInfoRepr {
             struct_size: std::mem::size_of::<SpeechPatchesInfoRepr>(),
@@ -331,7 +328,7 @@ impl VoxEngine {
             audio_end: block.audio_end,
             ref_start: block.ref_start,
             ref_end: block.ref_end,
-            reserved: 0,
+            max_prompt_positions: narrow(prompt_positions)?,
             stream_state_bytes: self.record_bytes(),
         };
         info.admit()

@@ -39,8 +39,8 @@ pub use host_pages::HostAllocator;
 ))]
 pub(crate) use metal::*;
 pub(crate) use plugin_abi::{
-    HostRegion, can_write, read_in, read_speech_prefill, with_graph_requests, with_out_rows,
-    with_out_slice, with_out_tokens, with_out_values, write_answers, write_out,
+    HostRegion, can_write, read_in, with_graph_requests, with_out_rows, with_out_slice,
+    with_out_tokens, with_out_values, write_answers, write_out,
 };
 
 /// Typed Objective-C messages to Metal and Foundation.
@@ -1859,18 +1859,6 @@ mod plugin_abi {
         // because the caller is allowed to hand over an uninitialised slot.
         unsafe { pointer.write(value) };
         true
-    }
-
-    /// **A speech prompt a caller passed in** (ABI 87 `prefill_speech`), read and admitted against the model by the one
-    /// reader every backend calls (`tenta_device::plugin::ffi::read_speech_prefill`), or `None` where it cannot be.
-    pub(crate) fn read_speech_prefill(
-        pointer: *const tenta_device::plugin::repr::SpeechPrefillRepr,
-        info: &tenta_device::plugin::repr::SpeechPatchesInfoRepr,
-    ) -> Option<tenta_device::plugin::repr::SpeechPrefill> {
-        // SAFETY: the ABI's contract for `prefill_speech`'s prompt: one initialised representation and its three slices,
-        // valid for the duration of the call; this function is reachable only from inside such a call, and the reader
-        // checks null and alignment before it follows any of them.
-        unsafe { tenta_device::plugin::ffi::read_speech_prefill(pointer, info) }.ok()
     }
 
     /// **Copies a call's answers into a destination the caller lent** (`tenta_device::plugin::ffi::write_slice`):

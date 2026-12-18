@@ -18,7 +18,8 @@ use crate::driver::Driver;
 use std::path::Path;
 use tenta_device::plugin::repr::{
     ContentHashRepr, ProfileRefRepr, SPEECH_POSITION_TEXT, SeatAcquireRepr, SecurityEnvelope,
-    SpeechFlowStepRepr, SpeechPositionRepr, SpeechPrefill, SpeechStepAnswerRepr, SpeechStepInput,
+    SpeechFlowStepRepr, SpeechPositionRepr, SpeechPrefill, SpeechPrefillRow, SpeechStepAnswerRepr,
+    SpeechStepInput,
 };
 use tenta_device::plugin::status::Status;
 use tenta_tts::voxcpm2::flow;
@@ -205,12 +206,23 @@ fn voxcpm2_served_through_the_speech_words() {
         min_patches: flow::DEFAULT_MIN_PATCHES,
         max_patches: 40,
     };
-    served
-        .prefill_speech(station, &prefill(positions.clone(), flow::DEFAULT_CFG))
-        .expect("the station sentence's prompt");
-    served
-        .prefill_speech(other, &prefill(positions[3..].to_vec(), 1.7))
-        .expect("the other prompt");
+    // both prompts in one packed call (ABI 88), each answered on its own
+    let answers = served
+        .prefill_speech(&[
+            SpeechPrefillRow {
+                slot: station,
+                prompt: prefill(positions.clone(), flow::DEFAULT_CFG),
+            },
+            SpeechPrefillRow {
+                slot: other,
+                prompt: prefill(positions[3..].to_vec(), 1.7),
+            },
+        ])
+        .expect("the two prompts");
+    assert!(
+        answers.iter().all(|answer| answer.status == Status::OK.0),
+        "{answers:?}"
+    );
 
     let floats = (info.latent_width * info.patch_frames) as usize;
     let samples = info.patch_samples as usize;
@@ -275,9 +287,13 @@ fn voxcpm2_served_through_the_speech_words() {
     // station sentence's four patches, is released and prefilled with the other request without acquire_seat; its
     // record is zeroed at the prompt, so its first three patches are the other request's on a cold seat, bit for bit
     served.release_seat(station).expect("released");
-    served
-        .prefill_speech(station, &prefill(positions[3..].to_vec(), 1.7))
+    let answers = served
+        .prefill_speech(&[SpeechPrefillRow {
+            slot: station,
+            prompt: prefill(positions[3..].to_vec(), 1.7),
+        }])
         .expect("the prompt of a seat lent again");
+    assert_eq!(answers[0].status, Status::OK.0);
     for (patch, cold) in other_cold.iter().enumerate() {
         let mut noise = vec![0.0_f32; floats];
         flow::patch_noise(case.seed + 17, patch as u32, &mut noise);

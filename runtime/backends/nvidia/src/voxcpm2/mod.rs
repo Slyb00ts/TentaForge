@@ -53,9 +53,21 @@ fn invalid(reason: impl Into<String>) -> EngineError {
     EngineError(format!("voxcpm2: {}", reason.into()))
 }
 
-/// **Whether a step product of `n` rows over `m` tokens runs the small-token tile** (from
-/// [`q8_gemm_f16::F16_TINY_LIMIT`]; to it the tiny tile), else the narrow or the wide tile: all four answer the same
-/// bits, so the choice is speed alone. Measured on the GB10 over the release's layers, L2 cold: the small tile is the
+/// **Whether a step product of `n` rows of `k` over `m` tokens runs the tiny tile**: to 16 tokens always, and to
+/// [`q8_gemm_f16::F16_TINY_LIMIT`] where its plane holds at least [`TINY_PAST_16_VALUES`] weights. Its many one-warp
+/// blocks read such a plane faster than the small tile; a smaller plane's few blocks do not. Measured on the GB10 over the
+/// release's layers, L2 cold, at 22 tokens (the DiT's rows of one seat): the DiT's gate|up 53.3 against 57.6 us and its
+/// down 27.1 against 28.9, an LM's gate|up 151.2 against 198.2 and its down 77.7 against 93.9; the DiT's qkv (2.6M
+/// weights) 29.4 against 20.9 and its o (2.1M) 16.5 against 12.8. All four tiles answer the same bits.
+const fn tiny_step(n: u32, k: u32, m: u32) -> bool {
+    m <= 16 || (m <= q8_gemm_f16::F16_TINY_LIMIT && n as u64 * k as u64 >= TINY_PAST_16_VALUES)
+}
+
+/// The weights from which a plane runs the tiny tile past 16 tokens ([`tiny_step`]): 1,024 x 4,096.
+const TINY_PAST_16_VALUES: u64 = 4 << 20;
+
+/// **Whether a step product of `n` rows over `m` tokens runs the small-token tile** (past [`tiny_step`]), else the
+/// narrow or the wide tile: all four answer the same bits, so the choice is speed alone. Measured on the GB10 over the release's layers, L2 cold: the small tile is the
 /// fastest to 64 tokens, and further while the narrow and wide tiles' 128-row blocks are too few to fill the card (to 96
 /// tokens at 2,560 rows, to 192 at 1,024).
 const fn small_step(n: u32, m: u32) -> bool {
@@ -1794,24 +1806,25 @@ impl VoxModel {
                 if residual.is_some() || out_stride != product.n() {
                     return Err(invalid("a step product writes dense rows of its own"));
                 }
-                let (function, config) =
-                    if let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k, n, m32) {
-                        (&self.kernels.step_tiny, Some(config))
-                    } else if small_step(n, m32)
-                        && let Some(config) = q8_gemm_f16::f16_small_launch_config(k, n, m32)
-                    {
-                        (&self.kernels.step_small, Some(config))
-                    } else if q8_gemm_f16::step_wide(n, m32, self.kernels.multiprocessors) {
-                        (
-                            &self.kernels.step_wide,
-                            q8_gemm_f16::f16_step_wide_launch_config(k, n, m32),
-                        )
-                    } else {
-                        (
-                            &self.kernels.step,
-                            q8_gemm_f16::f16_launch_config(k, n, m32),
-                        )
-                    };
+                let (function, config) = if tiny_step(n, k, m32)
+                    && let Some(config) = q8_gemm_f16::f16_tiny_launch_config(k, n, m32)
+                {
+                    (&self.kernels.step_tiny, Some(config))
+                } else if small_step(n, m32)
+                    && let Some(config) = q8_gemm_f16::f16_small_launch_config(k, n, m32)
+                {
+                    (&self.kernels.step_small, Some(config))
+                } else if q8_gemm_f16::step_wide(n, m32, self.kernels.multiprocessors) {
+                    (
+                        &self.kernels.step_wide,
+                        q8_gemm_f16::f16_step_wide_launch_config(k, n, m32),
+                    )
+                } else {
+                    (
+                        &self.kernels.step,
+                        q8_gemm_f16::f16_launch_config(k, n, m32),
+                    )
+                };
                 launch(
                     function,
                     config,
