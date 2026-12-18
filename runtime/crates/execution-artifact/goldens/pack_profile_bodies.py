@@ -163,9 +163,10 @@ def gemma4_block(gemma: dict) -> bytes:
 
 
 def vox_block(vox: dict) -> bytes:
-    """Metadata version 11's VoxCPM2 block: four stacks of eight words, the model's scalars (three as `f32` bits), the
+    """Metadata version 12's VoxCPM2 block: four stacks of eight words, the model's scalars (three as `f32` bits), the
     VAE (its widths, the depthwise flag, then each rate list behind its count), the two sample rates, the rate
-    condition's boundaries behind their count, and the four special tokens."""
+    condition's boundaries behind their count, the four special tokens, and the rotation's short factors as `f32` bits
+    behind their count."""
     block = b""
     for stack in vox["stacks"]:
         block += struct.pack("<8I", *stack)
@@ -184,6 +185,8 @@ def vox_block(vox: dict) -> bytes:
     boundaries = vox["sr_boundaries"]
     block += struct.pack("<I", len(boundaries)) + struct.pack(f"<{len(boundaries)}I", *boundaries)
     block += struct.pack("<4I", *vox["special"])
+    factors = vox["rope_short_factors"]
+    block += struct.pack("<I", len(factors)) + b"".join(struct.pack("<I", f32_bits(v)) for v in factors)
     return block
 
 
@@ -398,7 +401,7 @@ def main() -> None:
     elif golden.read_bytes() != block:
         raise SystemExit("gemma4-text-v10.bin differs from the packed block")
     print(f"gemma4-text-v10 bytes={len(block)} sha256={digest}")
-    vox = data["voxcpm2_v11"]
+    vox = data["voxcpm2_v12"]
     block = vox_block(vox)
     digest = hashlib.sha256(block).hexdigest()
     if "body_sha256" not in vox:
@@ -408,12 +411,12 @@ def main() -> None:
         vox["body_sha256"] = digest
     if len(block) != vox["body_bytes"] or digest != vox["body_sha256"]:
         raise SystemExit("the VoxCPM2 block differs from the recorded one")
-    golden = here / "voxcpm2-v11.bin"
+    golden = here / "voxcpm2-v12.bin"
     if arguments.write:
         golden.write_bytes(block)
     elif golden.read_bytes() != block:
-        raise SystemExit("voxcpm2-v11.bin differs from the packed block")
-    print(f"voxcpm2-v11 bytes={len(block)} sha256={digest}")
+        raise SystemExit("voxcpm2-v12.bin differs from the packed block")
+    print(f"voxcpm2-v12 bytes={len(block)} sha256={digest}")
     if arguments.write:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 

@@ -1659,13 +1659,15 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     schema_ref: profile_schema_ref()?,
                 },
                 // ADR-0016 amendment of 2026-12-18: VoxCPM2, the Q8 step and three rows kept as stored. Version 2
-                // (2026-12-18, the `Q4_K` release): the `Q4_K` step, and `Q4_K` and `Q4_0` kept.
+                // (2026-12-18, the `Q4_K` release): the `Q4_K` step, and `Q4_K` and `Q4_0` kept. Version 3 (2026-12-18,
+                // the MLX int4 release): the affine layout at 4 bits and a group of 64 in half pairs, and an affine
+                // matrix's code words kept.
                 ResidentProfile {
                     name: VOXCPM2_PROFILE_NAME,
-                    version: 2,
+                    version: 3,
                     body: fixed_profile_body(ResidentProfileKind::VoxCpm2)?,
                     body_hash: profile_hash(
-                        "8c1c0b7d1f4ae5acc8bdf27880d5ec218271d7a669caee7781ea357f332757b1",
+                        "06c0d05d9fa353001fc2d82dcbc7e889ff437773e9f4d5d30f527652362ce5a6",
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
@@ -2128,8 +2130,8 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
     rows
 }
 
-/// **VoxCPM2's seven rows** (ADR-0016 amendment of 2026-12-18; version 2 adds the `Q4_K` release's three rows), by
-/// increasing source code, then destination code:
+/// **VoxCPM2's nine rows** (ADR-0016 amendment of 2026-12-18; version 2 adds the `Q4_K` release's three rows, version 3
+/// the MLX int4 release's two), by increasing source code, then destination code:
 ///
 /// - **`0 → 0`**, **`2 → 2`**: `F32` and `F16` kept row-major as stored, one value a block.
 /// - **`3 → 3`**: `Q4_K` kept row-major as stored, ggml's 144-byte block of 256 values. No tensor lands there (every
@@ -2143,6 +2145,11 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
 /// - **`9 → 9`**: any other `Q8_0` matrix kept row-major as stored, ggml's 34-byte block of 32 values.
 /// - **`108 → 108`**: `Q4_0` kept row-major as stored, ggml's 18-byte block of 32 values (the `Q4_K` release's 64-wide
 ///   in-projections).
+/// - **`184 → 184`**: an MLX affine matrix's code words kept as stored, one `u32` word a block (the int4 release's 64-wide
+///   in-projections, whose rows are no whole 128-value step), its `.scales` and `.biases` kept beside it by `2 → 2`.
+/// - **`184 → 185`**: an MLX affine matrix at 4 bits and a group of 64 whose rows are whole 128-value steps, in the affine
+///   layout of the ADR-0016 amendment of 2026-10-07 with its pairs in the release's own half width (an 8-byte header and
+///   64 bytes of codes a step), rows interleaved by 32 and padded to 128 ([`vox_affine_placement`]).
 pub(crate) fn vox_format_recipes() -> Vec<ResidentFormatRecipe> {
     let kept = |code: u32, elements: u32, bytes: u32| ResidentFormatRecipe {
         source_encoding: code,
@@ -2175,6 +2182,23 @@ pub(crate) fn vox_format_recipes() -> Vec<ResidentFormatRecipe> {
         32,
         tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES as u32,
     ));
+    rows.push(kept(VOX_AFFINE_CODES, 1, 4));
+    let affine = AffineResident::new(VOX_AFFINE_BITS, VOX_AFFINE_GROUP)
+        .map(|setting| setting.with_header(AffineScaleEncoding::F16));
+    if let Ok(layout) = affine {
+        rows.push(ResidentFormatRecipe {
+            source_encoding: VOX_AFFINE_CODES,
+            destination_encoding: VOX_AFFINE,
+            block_elements: AFFINE_STEP_COLUMNS as u32,
+            block_bytes: layout.step_bytes() as u32,
+            interleave_rows: INTERLEAVE_ROWS as u32,
+            row_padding_multiple: AFFINE_ROW_PADDING as u32,
+            scale_prefix_bytes: layout.header_bytes() as u32,
+            value_bytes: layout.code_bytes() as u32,
+            padding_byte: 0,
+            group_shift: 5,
+        });
+    }
     rows
 }
 
@@ -2832,14 +2856,14 @@ mod tests {
             ),
             (
                 "voxcpm2",
-                include_bytes!("../goldens/voxcpm2-v2.bin").as_slice(),
-                "8c1c0b7d1f4ae5acc8bdf27880d5ec218271d7a669caee7781ea357f332757b1",
+                include_bytes!("../goldens/voxcpm2-v3.bin").as_slice(),
+                "06c0d05d9fa353001fc2d82dcbc7e889ff437773e9f4d5d30f527652362ce5a6",
             ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2,
-        // the routed stream's its version 3 (a stored member, ADR-0068 amendment of 2026-12-09), VoxCPM2's its version 2
-        // (the `Q4_K` release); the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 2];
+        // the routed stream's its version 3 (a stored member, ADR-0068 amendment of 2026-12-09), VoxCPM2's its version 3
+        // (the MLX int4 release); the rest at 1.
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 3];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {

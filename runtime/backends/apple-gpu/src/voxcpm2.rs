@@ -4,10 +4,11 @@
 // Example: let mut engine = VoxEngine::new(&device, dims, arena, &planes, room)?; let seat = engine.acquire()?; engine.prefill_rows(&device, arena, &[(seat, &prompt, &request)])?; let patches = engine.step(&device, &rows)?;
 // =============================================================================
 
-//! **The weights** lie in one arena under the release's own names: every product whose columns are whole 256-wide
-//! steps reads the resident Q8 step (ADR-0016, rows interleaved by 32) or half plane through the shared decode tile or
-//! prompt product (`KernelSet::gemv_nax_decode`, `gemm_mpp_f16`, which give a row the same bits at any row count);
-//! the 64-wide in-projections are dequantised once to `f32`, the VAE's weight-normed planes folded once
+//! **The weights** lie in one arena under the release's own names: every product whose columns are whole steps reads
+//! the resident Q8 step (ADR-0016, rows interleaved by 32), the resident MLX affine layout (an int4 release's, rows
+//! interleaved by 32 and padded to 128) or a half plane through the shared decode tile or prompt product
+//! (`KernelSet::gemv_nax_decode`, `gemm_mpp_f16`, which give a row the same bits at any row count); the 64-wide
+//! in-projections are dequantised once to `f32`, the VAE's weight-normed planes folded once
 //! (`tenta_tts::voxcpm2::tables`). A layer's `q`, `k`, `v` planes and its `gate`, `up` planes lie side by side in the
 //! arena, so each triple or pair is one product.
 //!
@@ -85,6 +86,7 @@ struct Pipes {
     bias_act: MetalPipeline,
     small_linear: MetalPipeline,
     q8_rows: MetalPipeline,
+    half_rows: MetalPipeline,
     tokens: MetalPipeline,
     scatter: MetalPipeline,
     cfg_euler: MetalPipeline,
@@ -139,11 +141,16 @@ const fn floats_slot(f: Floats) -> usize {
         FloatsIn::Derived => DERIVED,
     }
 }
-/// The shared products' block format of a product plane (the shared load admits only the Q8 step and half planes).
-const fn format_of(p: &VoxProduct) -> BlockFormat {
+/// The shared products' block format of a product plane: the Q8 step, half and affine planes, the forms
+/// [`tenta_voxcpm2::served::affine_products`] admits (the shared load refuses every other by tensor and type).
+fn format_of(p: &VoxProduct) -> Result<BlockFormat, MetalError> {
     match p.form {
-        VoxPlaneForm::F16 => BlockFormat::F16,
-        _ => BlockFormat::Q8Step,
+        VoxPlaneForm::Q8Step => Ok(BlockFormat::Q8Step),
+        VoxPlaneForm::F16 => Ok(BlockFormat::F16),
+        VoxPlaneForm::Affine(setting) => Ok(BlockFormat::Affine(setting)),
+        other => Err(invalid(format!(
+            "a product plane kept {other:?} has no product"
+        ))),
     }
 }
 const fn records(offset: usize) -> Bind {
@@ -374,9 +381,19 @@ impl VoxEngine {
             dims,
             planes,
             &HostWeights(arena.as_bytes()),
-            tenta_voxcpm2::served::Q8_PRODUCTS,
+            &tenta_voxcpm2::served::affine_products().map_err(|refusal| invalid(refusal.0))?,
         )
         .map_err(|refusal| invalid(refusal.0))?;
+        if !matches!(
+            resident.planes.embed.form,
+            VoxPlaneForm::Q8Step | VoxPlaneForm::F16
+        ) {
+            return Err(invalid(format!(
+                "a text embedding kept {:?} has no row kernel",
+                resident.planes.embed.form
+            ))
+            .into());
+        }
         // the set's buffers, the list the working set's price counts (`crate::voxcpm2_price`)
         let sizes = set_bytes(&resident, plan.seats);
         let VoxResident {
@@ -400,6 +417,7 @@ impl VoxEngine {
             bias_act: pipe("vox_bias_act")?,
             small_linear: pipe("vox_small_linear")?,
             q8_rows: pipe("vox_q8_rows")?,
+            half_rows: pipe("vox_half_rows")?,
             tokens: pipe("vox_tokens")?,
             scatter: pipe("vox_scatter")?,
             cfg_euler: pipe("vox_cfg_euler")?,
@@ -519,18 +537,26 @@ impl VoxEngine {
             1,
         )?;
         g.product(&mut batch, dt[1].product, 1, (AUXH, 0), (DELTA, 0))?;
+        // the row lands in the scratch and is copied into the derived values on the host: a bias of the derived values
+        // (a release's half vector, widened) is read from the slot the row would be written to
         g.bias_act(
             &mut batch,
             (DELTA, 0),
             dt[1].bias,
             Act::None,
-            Some((DERIVED, delta.offset / 4, local)),
+            Some((AUX, 0, local)),
             None,
             local,
             1,
         )?;
         batch.finish()?;
-        Ok(())
+        let row = self
+            .set
+            .get(AUX)
+            .and_then(|buffer| buffer.as_bytes().get(..local * 4))
+            .map(floats_of)
+            .ok_or_else(|| invalid("no scratch for the time row"))?;
+        self.floats_into(DERIVED, delta.offset / 4, &row)
     }
 
     fn upload(&mut self, uploads: &Uploads) -> Result<(), MetalError> {
@@ -1340,9 +1366,20 @@ impl VoxEngine {
             )?;
         }
         if !text.is_empty() {
+            // the text embedding's rows, as the release keeps the table
+            let rows = match planes.embed.form {
+                VoxPlaneForm::Q8Step => &g.pipes.q8_rows,
+                VoxPlaneForm::F16 => &g.pipes.half_rows,
+                other => {
+                    return Err(invalid(format!(
+                        "a text embedding kept {other:?} has no row kernel"
+                    ))
+                    .into());
+                }
+            };
             dispatch(
                 &mut batch,
-                &g.pipes.q8_rows,
+                rows,
                 [
                     Bind::Read(ARENA, planes.embed.offset, planes.embed.bytes),
                     records(text_at),
@@ -2187,7 +2224,8 @@ impl<'a> Gpu<'a> {
         }
         let tile = tokens <= DECODE_TILE_ROWS
             || tokens * p.rows <= DECODE_TILE_VALUES
-            || !kernels.mpp_gemm_serves(format_of(&p), count, cols);
+            || !kernels.mpp_gemm_serves(format_of(&p)?, count, cols);
+        let format = format_of(&p)?;
         batch.encode(move |set| {
             let external = set.external();
             let ([weights, source], [destination]) = set.slots([ARENA, input.0], [output.0])?;
@@ -2195,12 +2233,11 @@ impl<'a> Gpu<'a> {
             let source = MetalView::new(source, input.1, in_bytes)?;
             let destination = MetalViewMut::new(destination, output.1, out_bytes)?;
             if tile {
-                let shape =
-                    GemvShape::new(format_of(&p), rows, cols)?.with_group_shift(p.group_shift)?;
+                let shape = GemvShape::new(format, rows, cols)?.with_group_shift(p.group_shift)?;
                 kernels.gemv_nax_decode(shape, count, weights, source, destination)
             } else {
-                let shape = GemmShape::new(format_of(&p), count, rows, cols)?
-                    .with_group_shift(p.group_shift)?;
+                let shape =
+                    GemmShape::new(format, count, rows, cols)?.with_group_shift(p.group_shift)?;
                 kernels.gemm_mpp_f16(shape, weights, source, destination)
             }
         })

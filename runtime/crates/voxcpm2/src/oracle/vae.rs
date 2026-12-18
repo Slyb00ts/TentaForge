@@ -35,7 +35,7 @@ impl Depthwise {
         Ok(Self {
             channels,
             dilation,
-            weight: file.weight_normed(stem, [channels, 1, KERNEL])?,
+            weight: file.weight_normed(stem, [channels, 1, KERNEL], false)?,
             bias: file.counted(&format!("{stem}.bias"), channels)?,
         })
     }
@@ -88,7 +88,7 @@ impl Dense {
         kernel: usize,
         stride: usize,
     ) -> Result<Self, TtsRefusal> {
-        let weight = file.weight_normed(stem, [outputs, inputs, kernel])?;
+        let weight = file.weight_normed(stem, [outputs, inputs, kernel], false)?;
         Ok(Self {
             inputs,
             kernel,
@@ -130,7 +130,7 @@ impl Pointwise {
         outputs: usize,
         inputs: usize,
     ) -> Result<Self, TtsRefusal> {
-        let weight = file.weight_normed(stem, [outputs, inputs, 1])?;
+        let weight = file.weight_normed(stem, [outputs, inputs, 1], false)?;
         Ok(Self {
             weight: WeightMatrix::of_f32(outputs, inputs, weight),
             bias: file.counted(&format!("{stem}.bias"), outputs)?,
@@ -300,7 +300,8 @@ impl VaeDecoder {
                     .to_vec())
             };
             let kernel = 2 * stride;
-            let weight = file.weight_normed(&format!("{stem}.1"), [inputs, outputs, kernel])?;
+            let weight =
+                file.weight_normed(&format!("{stem}.1"), [inputs, outputs, kernel], true)?;
             let taps = (0..kernel)
                 .map(|tap| {
                     let mut matrix = vec![0.0f32; outputs * inputs];

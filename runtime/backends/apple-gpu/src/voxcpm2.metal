@@ -377,6 +377,27 @@ kernel void vox_q8_rows(device const uchar *weights [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// vox_half_rows: rows of a half plane (row-major, as the release keeps it) as f32: the text embedding of a release that
+// keeps it in half. A threadgroup a token, a thread an element. w: 0 columns, 2 vocabulary.
+// ---------------------------------------------------------------------------------------------------------------
+kernel void vox_half_rows(device const half *weights [[buffer(0)]],
+                          device const uint *tokens [[buffer(1)]],
+                          device float *out [[buffer(2)]],
+                          constant P16 &p [[buffer(3)]],
+                          uint token [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint threads [[threads_per_threadgroup]]) {
+    const uint columns = p.w[0];
+    const uint row = tokens[token];
+    if (row >= p.w[2]) {
+        return;
+    }
+    for (uint c = tid; c < columns; c += threads) {
+        out[ulong(token) * columns + c] = float(weights[ulong(row) * columns + c]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // vox_tokens: rows assembled from up to four sources of `width`-wide rows by a record a row (uint2: x the source, 4 or
 // more zeros; y the row within it), written f32 (w[4] 0) or half (1) at `out[row stride + offset]`. A thread an
 // element. w: 0 width, 1 rows, 2 out stride, 3 out offset, 4 half out.

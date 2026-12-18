@@ -33,9 +33,9 @@ const MOST_SEATS: usize = tenta_serving::plugin::SPEECH_STEP_MAX_ROWS;
 /// The license the release is served under (the catalogue's `voxcpm2` entry).
 const LICENSE: &str = "Apache-2.0";
 
-/// **Whether `path` is a VoxCPM2 GGUF** (the file's own family).
+/// **Whether `path` is VoxCPM2**: a GGUF or an MLX release, by its own family.
 pub(crate) fn is_voxcpm2_model(path: &std::path::Path) -> bool {
-    tenta_serving::voxcpm2_artifact::is_voxcpm2_file(path)
+    tenta_serving::voxcpm2_artifact::is_voxcpm2_model(path)
 }
 
 fn refusal(message: impl std::fmt::Display) -> io::Error {

@@ -252,39 +252,65 @@ pub fn whisper_artifact<F: Read + Seek>(
 
 /// **The leaves of every source of `metadata`**, read from `file` (the same file the reader
 /// admitted, read again at every source's span and checked against the reader's SHA-256 of it, so a
-/// file changed underneath is refused), in source order. Shared by the Whisper and the vision
-/// tower artifacts; `subject` names the artifact in a refusal.
+/// file changed underneath is refused), in source order. Shared by the Whisper, the vision tower and
+/// the VoxCPM2 artifacts; `subject` names the artifact in a refusal. A resident affine matrix's
+/// sidecar (`is_affine_sidecar`) has no leaves of its own: it is read and checked with its codes,
+/// whose resident bytes it is written into.
 pub(crate) fn resident_leaves<F: Read + Seek>(
     subject: &'static str,
     metadata: &ResidentMetadata,
     file: &mut F,
 ) -> ServingResult<Vec<Vec<ChunkDigest>>> {
     let mut leaves: Vec<Vec<ChunkDigest>> = Vec::with_capacity(metadata.sources.len());
+    let mut read = |resident: &ResidentMetadataSource| -> ServingResult<Vec<u8>> {
+        let length = usize::try_from(resident.source_byte_length)
+            .map_err(|_| refusal_of(subject, "a payload length"))?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(length)
+            .map_err(|_| refusal_of(subject, "a payload buffer"))?;
+        payload.resize(length, 0);
+        file.seek(SeekFrom::Start(resident.source_byte_offset))
+            .and_then(|_| file.read_exact(&mut payload))
+            .map_err(|error| refusal_of(subject, format!("reading {}: {error}", resident.name)))?;
+        Ok(payload)
+    };
     // Tensors are read in batches (the file is read in order, once) and each batch is verified and
     // hashed on one thread a tensor: a payload's digest is one sequential hash, so the parallelism
     // is across tensors. A batch holds at most BATCH_BYTES of payloads, or one larger tensor.
     const BATCH_BYTES: usize = 256 << 20;
     let mut next = 0;
     while next < metadata.sources.len() {
-        let mut batch: Vec<(&tenta_execution_artifact::ResidentMetadataSource, Vec<u8>)> =
+        let mut batch: Vec<(&ResidentMetadataSource, Vec<u8>, Option<ReadSidecars<'_>>)> =
             Vec::new();
         let mut held = 0_usize;
         while let Some(resident) = metadata.sources.get(next) {
+            if tenta_execution_artifact::is_affine_sidecar(resident) {
+                next += 1;
+                continue;
+            }
             let length = usize::try_from(resident.source_byte_length)
                 .map_err(|_| refusal_of(subject, "a payload length"))?;
             if !batch.is_empty() && held + length > BATCH_BYTES {
                 break;
             }
-            let mut payload = Vec::new();
-            payload
-                .try_reserve_exact(length)
-                .map_err(|_| refusal_of(subject, "a payload buffer"))?;
-            payload.resize(length, 0);
-            file.seek(SeekFrom::Start(resident.source_byte_offset))
-                .and_then(|_| file.read_exact(&mut payload))
-                .map_err(|error| {
-                    refusal_of(subject, format!("reading {}: {error}", resident.name))
-                })?;
+            let payload = read(resident)?;
+            let sidecars = match affine_sidecars(&metadata.sources, resident) {
+                Some((scales, biases)) => {
+                    let (scale_bytes, bias_bytes) = (read(scales)?, read(biases)?);
+                    for (sidecar, bytes) in [(scales, &scale_bytes), (biases, &bias_bytes)] {
+                        if Sha256::digest(bytes).as_slice() != sidecar.source_content_hash.digest()
+                        {
+                            return Err(refusal_of(
+                                subject,
+                                format!("{} is not the bytes the reader admitted", sidecar.name),
+                            ));
+                        }
+                    }
+                    Some((scales, scale_bytes, bias_bytes))
+                }
+                None => None,
+            };
             if resident.source_encoding == tenta_execution_artifact::VISION_Q8_ENCODING
                 && !tenta_execution_artifact::vision_q8_scales_are_finite(&payload)
             {
@@ -297,18 +323,21 @@ pub(crate) fn resident_leaves<F: Read + Seek>(
                 ));
             }
             held += length;
-            batch.push((resident, payload));
+            batch.push((resident, payload, sidecars));
             next += 1;
         }
         let hashed: Vec<(bool, Option<Vec<ChunkDigest>>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .iter()
-                .map(|(resident, payload)| {
+                .map(|(resident, payload, sidecars)| {
                     scope.spawn(move || {
+                        let sidecars = sidecars
+                            .as_ref()
+                            .map(|(scales, s, b)| (*scales, s.as_slice(), b.as_slice()));
                         (
                             Sha256::digest(payload).as_slice()
                                 == resident.source_content_hash.digest(),
-                            resident_payload(resident, payload)
+                            resident_payload(resident, payload, sidecars)
                                 .ok()
                                 .map(|resident| chunk_leaves(&resident)),
                         )
@@ -320,7 +349,7 @@ pub(crate) fn resident_leaves<F: Read + Seek>(
                 .map(|handle| handle.join().unwrap_or((false, None)))
                 .collect()
         });
-        for ((resident, _), (matches, tensor_leaves)) in batch.iter().zip(hashed) {
+        for ((resident, _, _), (matches, tensor_leaves)) in batch.iter().zip(hashed) {
             if !matches {
                 return Err(refusal_of(
                     subject,
@@ -335,15 +364,63 @@ pub(crate) fn resident_leaves<F: Read + Seek>(
     Ok(leaves)
 }
 
+/// A resident affine matrix's sidecars as read: the scales' record, the scales' and the biases' bytes.
+type ReadSidecars<'a> = (&'a ResidentMetadataSource, Vec<u8>, Vec<u8>);
+
+/// A resident affine matrix's sidecars as a source's bytes lie: the scales' record, the scales' and the biases' bytes.
+type Sidecars<'a> = (&'a ResidentMetadataSource, &'a [u8], &'a [u8]);
+
+/// **The two sidecars of the resident affine matrix `codes`** among `sources` (listed by name), `None` for a source that
+/// is not one.
+fn affine_sidecars<'a>(
+    sources: &'a [ResidentMetadataSource],
+    codes: &ResidentMetadataSource,
+) -> Option<(&'a ResidentMetadataSource, &'a ResidentMetadataSource)> {
+    if codes.destination_encoding != tenta_execution_artifact::VOX_AFFINE
+        || codes.source_encoding != tenta_execution_artifact::VOX_AFFINE_CODES
+    {
+        return None;
+    }
+    let (scales, biases) = tenta_execution_artifact::affine_sidecar_names(&codes.name)?;
+    let find = |name: &str| {
+        sources
+            .binary_search_by(|source| source.name.as_str().cmp(name))
+            .ok()
+            .and_then(|at| sources.get(at))
+    };
+    Some((find(&scales)?, find(&biases)?))
+}
+
 /// **The bytes a source holds in the arena**: the file's payload copied unchanged, except a raw
 /// `Q8_0` matrix of the vision tower (source code 9, destination `F16`), which is widened here
-/// (`tenta_execution_artifact::vision_widen_q8_to_f16`), and an interleaved matrix (Qwen3-ASR's
+/// (`tenta_execution_artifact::vision_widen_q8_to_f16`), an interleaved matrix (Qwen3-ASR's
 /// decoder: `Q8_0` rows in groups of 32), which is laid out here as the shared resident writer
-/// lays it out, before the bytes are hashed and written.
+/// lays it out, and VoxCPM2's resident affine matrix, written with its `sidecars` by
+/// `tenta_execution_artifact::write_vox_affine`, before the bytes are hashed and written.
 fn resident_payload<'a>(
-    source: &tenta_execution_artifact::ResidentMetadataSource,
+    source: &ResidentMetadataSource,
     payload: &'a [u8],
+    sidecars: Option<Sidecars<'_>>,
 ) -> ServingResult<std::borrow::Cow<'a, [u8]>> {
+    if source.destination_encoding == tenta_execution_artifact::VOX_AFFINE {
+        let fail =
+            |reason: &str| refusal_of("resident payload", format!("{}: {reason}", source.name));
+        let (sidecar, scales, biases) = sidecars.ok_or_else(|| fail("no sidecars"))?;
+        let length = usize::try_from(source.destination_length)
+            .map_err(|_| fail("the resident length exceeds the host's width"))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(length)
+            .map_err(|_| fail("a resident buffer"))?;
+        out.resize(length, 0);
+        tenta_execution_artifact::write_vox_affine(
+            source,
+            sidecar,
+            (payload, scales, biases),
+            &mut out,
+        )
+        .map_err(|error| fail(&error.to_string()))?;
+        return Ok(std::borrow::Cow::Owned(out));
+    }
     if source.destination_group_shift != 0 {
         return interleaved_payload(source, payload).map(std::borrow::Cow::Owned);
     }
@@ -434,8 +511,9 @@ impl WhisperArtifact {
 /// **Every chunk of the model-load words of a resident artifact whose sources are its file's
 /// payloads copied unchanged**, in the order they are written: the metadata, the constants span
 /// (the `F32` sources laid at their destinations), then each weights source in windows that start
-/// at a leaf, each with the hash the receiver checks it against. Shared by the Whisper and the
-/// vision tower artifacts; `subject` names the artifact in a refusal.
+/// at a leaf, each with the hash the receiver checks it against. Shared by the Whisper, the vision
+/// tower and the VoxCPM2 artifacts; `subject` names the artifact in a refusal. A resident affine
+/// matrix's sidecar writes nothing of its own: its pairs are written in its codes' bytes.
 pub(crate) fn resident_chunks(
     subject: &'static str,
     metadata: &ResidentMetadata,
@@ -497,7 +575,11 @@ pub(crate) fn resident_chunks(
             hash_of(piece)?,
         )?;
     }
-    for source in metadata.sources.iter().filter(|s| s.destination_span == 0) {
+    for source in metadata
+        .sources
+        .iter()
+        .filter(|s| s.destination_span == 0 && !tenta_execution_artifact::is_affine_sidecar(s))
+    {
         let tensor = manifest
             .tensors
             .iter()
@@ -516,7 +598,11 @@ pub(crate) fn resident_chunks(
                 source.name
             )));
         }
-        let resident = resident_payload(source, file_bytes)?;
+        let sidecars = match affine_sidecars(&metadata.sources, source) {
+            Some((scales, biases)) => Some((scales, bytes_of(scales)?, bytes_of(biases)?)),
+            None => None,
+        };
+        let resident = resident_payload(source, file_bytes, sidecars)?;
         for (index, piece) in resident.chunks(window).enumerate() {
             let first = index * window / LEAF_BYTES;
             let leaves = tensor

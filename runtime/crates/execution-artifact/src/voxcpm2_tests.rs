@@ -1,6 +1,6 @@
 // =============================================================================
 // File: voxcpm2_tests.rs
-// Description: The VoxCPM2 profile's codec tests: the block against its independent golden, the one placement rule, a small release's metadata built, encoded, finalized into a manifest and decoded back, and the refusals of every rule the amendment adds.
+// Description: The VoxCPM2 profile's codec tests: the block against its independent golden, the one placement rule, a small release's metadata built, encoded, finalized into a manifest and decoded back, an MLX affine release's placement and sidecars, and the refusals of every rule the amendment adds.
 // Example: cargo test -p tenta-execution-artifact voxcpm2
 // =============================================================================
 
@@ -29,7 +29,19 @@ fn stack(layers: u32, width: u32, ffn: u32, rope: bool) -> VoxStackMetadata {
     }
 }
 
-/// The block of `cstr/voxcpm2-GGUF`'s `Q8_0` release, as `goldens/profile-bodies.json` (`voxcpm2_v11`) states it.
+/// The release's 64 LongRoPE short factors as `f32` bits (`goldens/profile-bodies.json`, `voxcpm2_v12`).
+const FACTORS: [u32; 64] = [
+    0x3f7f6fcd, 0x3f81e053, 0x3f8479d5, 0x3f879b61, 0x3f8b6078, 0x3f8fea0d, 0x3f955f81, 0x3f9befd7,
+    0x3fa3d304, 0x3fad4b81, 0x3fb8a7f7, 0x3fc64527, 0x3fd68fe1, 0x3fea0712, 0x40009eda, 0x400e6e3f,
+    0x401ed17e, 0x403233df, 0x40490b88, 0x4063d7d3, 0x40818f1c, 0x4093b2bf, 0x40a89767, 0x40c07648,
+    0x40db7b89, 0x40f9bfd8, 0x410da0d8, 0x411fefa3, 0x4133a907, 0x4148968f, 0x415e6fa6, 0x4174dcb7,
+    0x4185be22, 0x4190f4aa, 0x419be135, 0x41a657fa, 0x41b034ac, 0x41b95c11, 0x41c1bc87, 0x41c94d9b,
+    0x41d00eeb, 0x41d606a3, 0x41db3fcd, 0x41dfc8b6, 0x41e3b183, 0x41e70b0c, 0x41e9e601, 0x41ec524d,
+    0x41ee5eb5, 0x41f018a2, 0x41f18c0c, 0x41f2c37f, 0x41f3c82b, 0x41f4a1fe, 0x41f557c5, 0x41f5ef4d,
+    0x41f66d80, 0x41f6d685, 0x41f72ddc, 0x41f77675, 0x41f7b2c7, 0x41f7e4e0, 0x41f80e78, 0x41f830ff,
+];
+
+/// The block of `cstr/voxcpm2-GGUF`'s `Q8_0` release, as `goldens/profile-bodies.json` (`voxcpm2_v12`) states it.
 fn release_block() -> VoxMetadata {
     VoxMetadata {
         base_lm: stack(28, 2048, 6144, true),
@@ -57,6 +69,7 @@ fn release_block() -> VoxMetadata {
         audio_end: 102,
         ref_start: 103,
         ref_end: 104,
+        rope_short_factors: FACTORS.to_vec(),
     }
 }
 
@@ -185,9 +198,10 @@ impl Fixture {
         let leaves = metadata
             .sources
             .iter()
+            .filter(|source| !is_affine_sidecar(source))
             .map(|source| chunk_leaves(&vec![0_u8; source.destination_length as usize]))
             .collect();
-        let manifest = vox_manifest(metadata, &bytes, profile(), &self.binding, leaves)?;
+        let manifest = vox_manifest(metadata, &bytes, profile(), &self.binding, leaves, "gguf")?;
         let encoded = manifest.encode()?;
         let manifest = crate::ExecutionManifest::decode(&encoded)?;
         ResidentMetadata::decode(&bytes, &self.context(Some(&manifest)))
@@ -198,7 +212,7 @@ fn reason(result: ExecutionArtifactResult<impl std::fmt::Debug>) -> String {
     format!("{:?}", result.expect_err("a refusal"))
 }
 
-/// **The block's bytes are the independent packer's.** `goldens/pack_profile_bodies.py` builds `voxcpm2-v11.bin` from
+/// **The block's bytes are the independent packer's.** `goldens/pack_profile_bodies.py` builds `voxcpm2-v12.bin` from
 /// `profile-bodies.json` without calling this codec.
 ///
 /// **Mutation caught.** A field moved, a list without its count or a scale stored as an integer.
@@ -208,7 +222,7 @@ fn the_vox_block_is_the_golden_the_python_packer_wrote() {
     release_block().encode(&mut writer);
     assert_eq!(
         writer.bytes,
-        include_bytes!("../goldens/voxcpm2-v11.bin").as_slice()
+        include_bytes!("../goldens/voxcpm2-v12.bin").as_slice()
     );
     assert_eq!(release_block().to_bytes(), writer.bytes);
     assert_eq!(release_block().encoded_len(), writer.bytes.len());
@@ -333,7 +347,7 @@ fn the_q4_k_release_places_its_steps_and_keeps_its_q4_0() {
         (VOX_Q4K_STEP, 32, 30, 8, 5, 144, 32 * 8 * 144)
     );
     assert_eq!(
-        VoxPlaneForm::of(step.encoding, VOX_Q4_K),
+        VoxPlaneForm::of(step.encoding, VOX_Q4_K, None),
         VoxPlaneForm::Q4kStep
     );
     assert!(
@@ -353,7 +367,7 @@ fn the_q4_k_release_places_its_steps_and_keeps_its_q4_0() {
         (VOX_Q4_0, 1024, 64, 0, 0, 1024 * 2 * 18)
     );
     assert_eq!(
-        VoxPlaneForm::of(kept.encoding, VOX_Q4_0),
+        VoxPlaneForm::of(kept.encoding, VOX_Q4_0, None),
         VoxPlaneForm::Q4_0
     );
     // the shared transcode writes the step: each row's blocks whole at their interleaved place, the padding rows zero
@@ -405,11 +419,11 @@ fn the_q4_k_release_places_its_steps_and_keeps_its_q4_0() {
 }
 
 #[test]
-fn the_profile_is_seven_rows_on_its_own_schedule() {
+fn the_profile_is_nine_rows_on_its_own_schedule() {
     let body = profile().decode_body().expect("body");
     assert_eq!(body.profile_kind, crate::ResidentProfileKind::VoxCpm2);
     assert_eq!(body.recipes[0].formats, crate::vox_format_recipes());
-    assert_eq!(body.recipes[0].formats.len(), 7);
+    assert_eq!(body.recipes[0].formats.len(), 9);
     assert_eq!(body.profile_kind.schedule_class(), VOX_SCHEDULE_CLASS);
     assert!(!body.profile_kind.is_mixed() && !body.profile_kind.interleaves());
 }
@@ -420,7 +434,7 @@ fn the_profile_is_seven_rows_on_its_own_schedule() {
 #[test]
 fn the_block_refuses_what_the_amendment_refuses() {
     type Break = (&'static str, fn(&mut VoxMetadata));
-    let broken: [Break; 13] = [
+    let broken: [Break; 16] = [
         ("no layer", |v| v.base_lm.layers = 0),
         ("heads not a multiple of the key heads", |v| {
             v.dit.kv_heads = 3;
@@ -439,6 +453,13 @@ fn the_block_refuses_what_the_amendment_refuses() {
         ("two tokens alike", |v| v.audio_end = v.audio_start),
         ("a decoder of another latent width", |v| {
             v.vae_latent_dim = 128
+        }),
+        ("a factor short", |v| {
+            v.rope_short_factors.pop();
+        }),
+        ("a zero factor", |v| v.rope_short_factors[3] = 0),
+        ("an infinite factor", |v| {
+            v.rope_short_factors[0] = f32::INFINITY.to_bits();
         }),
     ];
     for (name, mutate) in broken {
@@ -514,7 +535,7 @@ fn the_sources_are_listed_by_name_and_placed_in_file_order() {
     assert!(reason(fixture.encode(&in_file_order)).contains("not listed by name"));
 }
 
-/// **The block and version 11 are VoxCPM2's alone**, and VoxCPM2's profile takes no other block.
+/// **The block and version 12 are VoxCPM2's alone**, and VoxCPM2's profile takes no other block.
 #[test]
 fn a_vox_block_is_refused_under_another_profile() {
     let fixture = fixture();
@@ -534,4 +555,209 @@ fn a_vox_block_is_refused_under_another_profile() {
     let mut bare = fixture.metadata.clone();
     bare.vox = None;
     assert!(reason(fixture.encode(&bare)).contains("carries the VoxCPM2 block"));
+}
+
+/// An MLX int4 release in small, laid as the arena's builder lays it: a resident affine matrix whose 40 rows pad to 128
+/// (its `.scales` and `.biases` owning no bytes, at its offset), a 64-wide one kept as code words with its sidecars kept
+/// as half planes, and a half vector; their file ranges back to back.
+fn affine_sources(artifact: &ContentHash) -> (Vec<ResidentMetadataSource>, u64) {
+    let tensors: [(&str, u32, Vec<u64>); 7] = [
+        (AFFINE, VOX_AFFINE_CODES, vec![256, 40]),
+        ("tslm.blk.0.attn_q.scales", VOX_F16, vec![32, 40]),
+        ("tslm.blk.0.attn_q.biases", VOX_F16, vec![32, 40]),
+        (SMALL, VOX_AFFINE_CODES, vec![8, 1024]),
+        ("locenc.in_proj.scales", VOX_F16, vec![1, 1024]),
+        ("locenc.in_proj.biases", VOX_F16, vec![1, 1024]),
+        ("tslm.output_norm.weight", VOX_F16, vec![256]),
+    ];
+    let (mut file, mut cursor) = (0_u64, 0_u64);
+    let mut resident_at: Option<(String, u64)> = None;
+    let mut out = Vec::new();
+    for (index, (name, encoding, dimensions)) in tensors.into_iter().enumerate() {
+        let width = if encoding == VOX_AFFINE_CODES { 4 } else { 2 };
+        let length = dimensions.iter().product::<u64>() * width;
+        let base = name.rsplit_once('.').map(|(base, _)| base.to_owned());
+        let (placement, offset) = match (&resident_at, encoding) {
+            (Some((codes, at)), VOX_F16) if base.as_deref() == Some(codes.as_str()) => {
+                (vox_sidecar_placement(), *at)
+            }
+            (_, VOX_AFFINE_CODES) => {
+                let groups = dimensions[0] * 32 / 4 / 64;
+                let offset = vox_plane_offset(cursor).expect("offset");
+                match vox_affine_placement(&dimensions, length, &[groups, dimensions[1]], VOX_F16)
+                    .expect("an affine placement")
+                {
+                    Some(placement) => {
+                        resident_at = Some((base.clone().expect("a base"), offset));
+                        (placement, offset)
+                    }
+                    None => {
+                        resident_at = None;
+                        (
+                            vox_placement(encoding, &dimensions, length).expect("kept codes"),
+                            offset,
+                        )
+                    }
+                }
+            }
+            _ => (
+                vox_placement(encoding, &dimensions, length).expect("placement"),
+                vox_plane_offset(cursor).expect("offset"),
+            ),
+        };
+        out.push(ResidentMetadataSource {
+            name: name.to_owned(),
+            source_artifact_hash: artifact.clone(),
+            source_byte_offset: file,
+            source_byte_length: length,
+            source_dimensions: dimensions,
+            source_encoding: encoding,
+            source_content_hash: hash("tentaforge-model-source", index as u8 + 1),
+            destination_span: WEIGHTS_SPAN_KIND,
+            destination_offset: offset,
+            destination_length: placement.length,
+            destination_rows: placement.rows,
+            destination_columns: placement.columns,
+            destination_groups: placement.groups,
+            destination_encoding: placement.encoding,
+            destination_group_shift: placement.group_shift,
+            destination_row_padding: placement.row_padding,
+            destination_block_bytes: placement.block_bytes,
+            destination_alignment: VOX_PLANE_ALIGNMENT,
+        });
+        file += length;
+        if placement.length > 0 {
+            cursor = offset + placement.length;
+        }
+    }
+    (out, file)
+}
+
+const AFFINE: &str = "tslm.blk.0.attn_q.weight";
+const SMALL: &str = "locenc.in_proj.weight";
+
+fn affine_fixture() -> Fixture {
+    let identity = hash("gguf-artifact", 5);
+    let (sources, length) = affine_sources(&identity);
+    let snapshot = hash("model-snapshot", 6);
+    let metadata =
+        vox_resident_metadata(release_block(), snapshot.clone(), sources).expect("the metadata");
+    Fixture {
+        metadata,
+        admitted: AdmittedSourceDescriptor { identity, length },
+        snapshot,
+        binding: BindingSchemaExpectation {
+            id: "decode-v1".to_owned(),
+            version: 1,
+            hash: hash("binding-schema", 7),
+        },
+    }
+}
+
+/// **The MLX int4 release places** (profile version 3): a 4-bit group-64 matrix of whole 128-value steps lands in the
+/// affine layout with half pairs, its rows padded to 128 and its sidecars owning nothing at its offset; a 64-wide one is
+/// kept as code words, its sidecars kept beside it; the planes name each form and the manifest no sidecar.
+///
+/// **Mutation caught.** A matrix of whole steps kept, a 64-wide one stepped, a sidecar given bytes or a tensor, the pairs
+/// widened to `f32` (the row's 72-byte step missed), or a form read without its setting.
+#[test]
+fn the_mlx_int4_release_places_its_affine_matrices_and_their_sidecars() {
+    let fixture = affine_fixture();
+    let decoded = fixture.round_trip(&fixture.metadata).expect("round trip");
+    assert_eq!(decoded, fixture.metadata);
+    let codes = &decoded.sources[named(&decoded, AFFINE)];
+    assert_eq!(
+        (
+            codes.destination_encoding,
+            codes.destination_rows,
+            codes.destination_row_padding,
+            codes.destination_columns,
+            codes.destination_groups,
+            codes.destination_block_bytes,
+            codes.destination_length
+        ),
+        (VOX_AFFINE, 128, 88, 2048, 16, 72, 128 * 16 * 72)
+    );
+    for sidecar in ["tslm.blk.0.attn_q.scales", "tslm.blk.0.attn_q.biases"] {
+        let sidecar = &decoded.sources[named(&decoded, sidecar)];
+        assert!(is_affine_sidecar(sidecar));
+        assert_eq!(
+            (sidecar.destination_offset, sidecar.destination_length),
+            (codes.destination_offset, 0)
+        );
+    }
+    let planes: Vec<VoxPlane<'_>> = vox_planes(&decoded).collect();
+    assert_eq!(planes.len(), 5, "the resident sidecars are no planes");
+    let plane = |name: &str| {
+        *planes
+            .iter()
+            .find(|plane| plane.name == name)
+            .expect("a plane")
+    };
+    let setting = AffineResident::new(4, 64)
+        .expect("a setting")
+        .with_header(AffineScaleEncoding::F16);
+    assert_eq!(plane(AFFINE).form, VoxPlaneForm::Affine(setting));
+    assert_eq!((plane(AFFINE).rows, plane(AFFINE).cols), (40, 2048));
+    assert_eq!(plane(SMALL).form, VoxPlaneForm::AffineCodes);
+    assert_eq!(plane(SMALL).bytes, 8 * 1024 * 4);
+    assert_eq!(plane("locenc.in_proj.scales").form, VoxPlaneForm::F16);
+    assert!(
+        VoxPlaneForm::Affine(setting.with_header(AffineScaleEncoding::Bf16))
+            .is_kind_of(VoxPlaneForm::Affine(setting))
+    );
+    assert!(!VoxPlaneForm::AffineCodes.is_kind_of(VoxPlaneForm::Affine(setting)));
+    let bytes = fixture.encode(&fixture.metadata).expect("bytes");
+    let leaves = (0..5).map(|_| chunk_leaves(&[0_u8; 4])).collect();
+    let manifest = vox_manifest(&decoded, &bytes, profile(), &fixture.binding, leaves, "mlx")
+        .expect("the manifest");
+    assert_eq!(manifest.tensors.len(), 5);
+    assert!(
+        manifest
+            .tensors
+            .iter()
+            .all(|tensor| tensor.provenance == "mlx")
+    );
+}
+
+/// **The affine placement refuses what the profile does not lay out**, and the structure holds every sidecar to its
+/// codes.
+///
+/// **Mutation caught.** `F32` pairs or another setting admitted, a sidecar moved off its codes, a resident matrix's
+/// sidecar missing, or a matrix of whole steps kept as code words.
+#[test]
+fn the_affine_placement_and_its_sidecars_are_held() {
+    assert!(vox_affine_placement(&[256, 40], 256 * 40 * 4, &[32, 40], VOX_F32).is_err());
+    assert!(
+        vox_affine_placement(&[512, 40], 512 * 40 * 4, &[32, 40], VOX_F16).is_err(),
+        "8 bits at a group of 128"
+    );
+    assert!(vox_affine_placement(&[256, 40], 256 * 40 * 4 + 4, &[32, 40], VOX_F16).is_err());
+    assert!(vox_affine_placement(&[256, 40], 256 * 40 * 4, &[32, 41], VOX_F16).is_err());
+    let fixture = affine_fixture();
+    let scales = named(&fixture.metadata, "tslm.blk.0.attn_q.scales");
+    let mut moved = fixture.metadata.clone();
+    moved.sources[scales].destination_offset += 256;
+    assert!(reason(fixture.encode(&moved)).contains("sidecar's encoding or layout"));
+    let mut missing = fixture.metadata.clone();
+    missing
+        .sources
+        .retain(|source| source.name != "tslm.blk.0.attn_q.biases");
+    assert!(reason(fixture.encode(&missing)).contains("scales and biases"));
+    let mut kept = fixture.metadata.clone();
+    let codes = named(&kept, AFFINE);
+    let as_stored = vox_placement(VOX_AFFINE_CODES, &[256, 40], 256 * 40 * 4).expect("words");
+    let source = &mut kept.sources[codes];
+    source.destination_encoding = as_stored.encoding;
+    source.destination_rows = as_stored.rows;
+    source.destination_columns = as_stored.columns;
+    source.destination_groups = 0;
+    source.destination_group_shift = 0;
+    source.destination_row_padding = 0;
+    source.destination_block_bytes = as_stored.block_bytes;
+    source.destination_length = as_stored.length;
+    assert!(
+        fixture.encode(&kept).is_err(),
+        "a matrix of whole steps kept"
+    );
 }

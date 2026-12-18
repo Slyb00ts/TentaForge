@@ -757,6 +757,15 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
         (8, 64, 2_050, 4_096, 8),
         (8, 64, 4_100, 1_920, 8),
         (4, 64, 4_100, 2_048, 8),
+        // VoxCPM2's MLX int4 planes (ADR-0071): the local stacks' joined q, k, v, their gate and up and their down, the
+        // LMs' gate and up and their down, the stop head's two rows and the DiT's out-projection
+        (4, 64, 2_560, 1_024, 8),
+        (4, 64, 8_192, 1_024, 8),
+        (4, 64, 1_024, 4_096, 8),
+        (4, 64, 12_288, 2_048, 8),
+        (4, 64, 2_048, 6_144, 8),
+        (4, 64, 2, 2_048, 8),
+        (4, 64, 64, 1_024, 8),
     ] {
         let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
         let bytes = affine_resident(bits, group, rows, columns);

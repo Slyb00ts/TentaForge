@@ -851,3 +851,60 @@ fn the_qwen4_exp_gguf_profile_row_is_admitted() {
     let row = capability_row(&reference).expect("its row");
     row.validate(&reference).expect("a row the host admits");
 }
+
+/// **VoxCPM2's profile lists an MLX release's affine planes that this backend does not compute** (ADR-0071 amendment
+/// of 2026-12-18): its row advertises the kept `Q8_0` and `Q4_0` codes and neither affine code (184 the codes, 185 the
+/// resident form), and a VoxCPM2 manifest that stores a 185 plane is refused at admission by tensor and code, before
+/// anything is allocated, where the same manifest with that plane in `Q8_0` passes the encoding check.
+///
+/// **Mutation caught:** VoxCPM2 left out of `lists_more_than_computed` (the row advertises 185), or 185 admitted by
+/// `computes_in` for VoxCPM2 (the manifest is admitted).
+#[test]
+fn voxcpm2_s_affine_planes_are_refused() {
+    use tenta_execution_artifact::{
+        VOX_AFFINE, VOX_AFFINE_CODES, VOX_Q4_0, VOX_Q8_0, VOX_SCHEDULE_CLASS, VOXCPM2_PROFILE_NAME,
+    };
+    let voxcpm2 = reference(VOXCPM2_PROFILE_NAME);
+    let row = capability_row(&voxcpm2).expect("its row");
+    row.validate(&voxcpm2).expect("a row the host admits");
+    assert!(row.advertises(VOX_Q8_0) && row.advertises(VOX_Q4_0));
+    assert!(!row.advertises(VOX_AFFINE) && !row.advertises(VOX_AFFINE_CODES));
+    assert!(!super::computes_in(VOXCPM2_PROFILE_NAME, VOX_AFFINE));
+
+    let stored = |encoding: u32| {
+        let mut manifest = an_artifact().manifest;
+        manifest.profile = resident_profiles()
+            .expect("the registry")
+            .iter()
+            .find(|profile| profile.name == VOXCPM2_PROFILE_NAME)
+            .expect("the VoxCPM2 profile")
+            .descriptor();
+        manifest.schedule_class = VOX_SCHEDULE_CLASS;
+        for tensor in &mut manifest.tensors {
+            tensor.encoding = 0;
+        }
+        manifest.tensors[0].encoding = encoding;
+        let manifest = manifest.with_derived_hashes().expect("derived hashes");
+        let bytes = manifest.encode().expect("encoded");
+        let address = repr(&manifest.content_address().expect("an address"));
+        let mut snapshot = a_snapshot(&manifest, VOXCPM2_PROFILE_NAME);
+        snapshot.shape.recurrence_present = 0;
+        (
+            manifest.tensors[0].name.clone(),
+            admit_manifest(&bytes, address, &snapshot),
+        )
+    };
+    let (_, kept) = stored(VOX_Q8_0);
+    assert!(
+        !matches!(&kept, Err(NvidiaRefusal::NotComputed(message)) if message.contains("destination encoding")),
+        "{:?}",
+        kept.err()
+    );
+    let (name, affine) = stored(VOX_AFFINE);
+    assert!(
+        matches!(&affine, Err(NvidiaRefusal::NotComputed(message))
+            if *message == format!("tensor {name} names destination encoding {VOX_AFFINE}, which no kernel of this backend reads")),
+        "{:?}",
+        affine.err()
+    );
+}

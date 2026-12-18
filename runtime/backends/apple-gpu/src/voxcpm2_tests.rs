@@ -30,6 +30,11 @@ fn release() -> &'static Path {
     Path::new(tenta_test_models::cached("voxcpm2/voxcpm2-q8_0.gguf"))
 }
 
+/// The MLX int4 release's directory (`aufklarer/VoxCPM2-MLX-int4`), read through the release door.
+fn int4() -> std::path::PathBuf {
+    std::path::PathBuf::from(tenta_test_models::path("voxcpm2/mlx-int4"))
+}
+
 fn station() -> ReferenceCase {
     ReferenceCase::read(Path::new(tenta_test_models::path(
         "voxcpm2/reference/cpu-float32/text.pl03-station.s1234.json",
@@ -83,8 +88,8 @@ fn plan(seats: usize, window: usize) -> SeatPlan {
 }
 
 /// The engine over the release's resident arena, and the arena it reads.
-fn engine(device: &MetalDevice, seats: usize) -> (VoxShape, VoxEngine, MetalBuffer) {
-    engine_under(device, seats, None)
+fn engine(device: &MetalDevice, model: &Path, seats: usize) -> (VoxShape, VoxEngine, MetalBuffer) {
+    engine_under(device, model, seats, None)
 }
 
 /// **The engine as a served load cuts it** (`VoxEngine::of_resident`): the release's resident metadata (its VoxCPM2
@@ -92,11 +97,12 @@ fn engine(device: &MetalDevice, seats: usize) -> (VoxShape, VoxEngine, MetalBuff
 /// pool under one budget of `budget` bytes where one is named.
 fn engine_under(
     device: &MetalDevice,
+    model: &Path,
     seats: usize,
     budget: Option<u64>,
 ) -> (VoxShape, VoxEngine, MetalBuffer) {
-    let mut file = GgufTensors::open(release()).expect("the release");
-    let shape = VoxShape::of_gguf(file.header()).expect("its shape");
+    let mut file = GgufTensors::open(model).expect("the release");
+    let shape = VoxShape::of_tensors(&mut file).expect("its shape");
     let hash = ContentHash::new(
         SchemaId::new("voxcpm2-resident-plane", 1).expect("a schema"),
         [0; 32],
@@ -160,10 +166,20 @@ fn request(shape: &VoxShape, ids: usize) -> (FlowRequest, VoxRequest) {
 #[test]
 #[ignore = "reads the voxcpm2 release and upstream's dump; runs on the Apple GPU"]
 fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
+    follows_the_oracle(release());
+}
+
+#[test]
+#[ignore = "reads the voxcpm2 MLX int4 release and upstream's dump; runs on the Apple GPU"]
+fn voxcpm2_int4_follows_the_oracle_on_the_station_sentence() {
+    follows_the_oracle(&int4());
+}
+
+fn follows_the_oracle(model: &Path) {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 4);
-    let oracle = Oracle::load(release()).expect("the oracle");
+    let (shape, mut engine, arena) = engine(device, model, 4);
+    let oracle = Oracle::load(model).expect("the oracle");
     let case = station();
     let ids = case.ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
@@ -259,9 +275,19 @@ fn voxcpm2_follows_the_oracle_on_the_station_sentence() {
 #[test]
 #[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
 fn voxcpm2_a_rows_patch_is_its_own() {
+    a_rows_patch_is_its_own(release());
+}
+
+#[test]
+#[ignore = "reads the voxcpm2 MLX int4 release; runs on the Apple GPU"]
+fn voxcpm2_int4_a_rows_patch_is_its_own() {
+    a_rows_patch_is_its_own(&int4());
+}
+
+fn a_rows_patch_is_its_own(model: &Path) {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 8);
+    let (shape, mut engine, arena) = engine(device, model, 8);
     let ids = station().ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
     let short = SpeechPrompt::build(
@@ -386,9 +412,19 @@ fn voxcpm2_a_rows_patch_is_its_own() {
 #[test]
 #[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
 fn voxcpm2_a_packed_prompt_is_each_seats_own() {
+    a_packed_prompt_is_each_seats_own(release());
+}
+
+#[test]
+#[ignore = "reads the voxcpm2 MLX int4 release; runs on the Apple GPU"]
+fn voxcpm2_int4_a_packed_prompt_is_each_seats_own() {
+    a_packed_prompt_is_each_seats_own(&int4());
+}
+
+fn a_packed_prompt_is_each_seats_own(model: &Path) {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 8);
+    let (shape, mut engine, arena) = engine(device, model, 8);
     let ids = station().ids();
     let values = shape.patch_values();
     let reference: Vec<f32> = (0..3 * values)
@@ -479,9 +515,19 @@ fn voxcpm2_a_packed_prompt_is_each_seats_own() {
 #[test]
 #[ignore = "reads the voxcpm2 release; runs on the Apple GPU"]
 fn voxcpm2_round_time() {
+    round_time(release());
+}
+
+#[test]
+#[ignore = "reads the voxcpm2 MLX int4 release; runs on the Apple GPU"]
+fn voxcpm2_int4_round_time() {
+    round_time(&int4());
+}
+
+fn round_time(model: &Path) {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 16);
+    let (shape, mut engine, arena) = engine(device, model, 16);
     let ids = station().ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
     let (_, request) = request(&shape, ids.len());
@@ -554,7 +600,7 @@ fn voxcpm2_round_profile_by_kernel() {
     }
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 8);
+    let (shape, mut engine, arena) = engine(device, release(), 8);
     let ids = station().ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
     let (_, request) = request(&shape, ids.len());
@@ -607,7 +653,7 @@ fn voxcpm2_round_profile_by_kernel() {
 fn voxcpm2_round_ablation() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 8);
+    let (shape, mut engine, arena) = engine(device, release(), 8);
     let ids = station().ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
     let (_, request) = request(&shape, ids.len());
@@ -703,8 +749,8 @@ fn voxcpm2_round_ablation() {
 fn voxcpm2_f32_dit_round_against_the_shipped_round() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut half, arena) = engine(device, 16);
-    let (_, mut full, _) = engine(device, 16);
+    let (shape, mut half, arena) = engine(device, release(), 16);
+    let (_, mut full, _) = engine(device, release(), 16);
     full.with_f32_dit(device, &arena)
         .expect("the f32 DiT planes");
     let ids = station().ids();
@@ -798,7 +844,7 @@ fn voxcpm2_f32_dit_round_against_the_shipped_round() {
 fn voxcpm2_encodes_a_reference_as_the_oracle() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 1);
+    let (shape, mut engine, arena) = engine(device, release(), 1);
     let oracle = Oracle::load(release()).expect("the oracle");
     // a recording: upstream's patches of the station sentence decoded, every third sample of 48 kHz (16 kHz)
     let case = station();
@@ -878,7 +924,7 @@ fn voxcpm2_a_short_pool_waits_then_serves() {
     let case = station();
     let ids = case.ids();
     // the bytes of one seat: its record, and its promise's blocks over both LMs' layers
-    let (shape, probe, _) = engine(device, 1);
+    let (shape, probe, _) = engine(device, release(), 1);
     let record = probe.seat_record_bytes();
     drop(probe);
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
@@ -896,7 +942,7 @@ fn voxcpm2_a_short_pool_waits_then_serves() {
         "a seat: record {record} B, {positions} positions promised, {one_seat} B; budget {budget} B"
     );
     // over a sealed arena, read in place as a served load reads it
-    let (_, mut engine, arena) = engine_under(device, 2, Some(budget));
+    let (_, mut engine, arena) = engine_under(device, release(), 2, Some(budget));
     let arena = &arena;
     let first = engine.acquire(device).expect("a seat").expect("a free id");
     let second = engine.acquire(device).expect("a seat").expect("a free id");
@@ -957,7 +1003,7 @@ fn voxcpm2_a_long_reference_encodes_in_chunks_bit_for_bit() {
     use tenta_tts::voxcpm2::layout::Position;
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine(device, 2);
+    let (shape, mut engine, arena) = engine(device, release(), 2);
     let ids = station().ids();
     let values = shape.patch_values();
     const PATCHES: usize = 500;
@@ -1022,7 +1068,7 @@ fn voxcpm2_a_long_reference_encodes_in_chunks_bit_for_bit() {
 fn voxcpm2_the_state_buffer_is_held_as_long_as_it_stands() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let (shape, mut engine, arena) = engine_under(device, 4, Some(4 << 30));
+    let (shape, mut engine, arena) = engine_under(device, release(), 4, Some(4 << 30));
     let ids = station().ids();
     let prompt = SpeechPrompt::build(&ids, &Voice::None, shape.special, shape.patch_values());
     let (_, request) = request(&shape, ids.len());

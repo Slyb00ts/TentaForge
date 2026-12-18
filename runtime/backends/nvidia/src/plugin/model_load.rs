@@ -79,15 +79,16 @@ pub(crate) const ENCODER_PROFILE_NAMES: [&str; 3] = [
 ];
 
 /// **The profiles that list more formats than this backend computes**: the encoders' (every format the family is
-/// stored in) and Gemma 4's (version 2 adds a safetensors release's `BF16` vectors and MLX affine rows; its program reads
+/// stored in), Gemma 4's (version 2 adds a safetensors release's `BF16` vectors and MLX affine rows; its program reads
 /// the `BF16` vectors and the affine matrices of 4 and 8 bits in groups of 64, and refuses any other affine setting at its
-/// cut by name). Their row advertises what this backend computes, and a manifest that stores another is refused at
-/// admission.
+/// cut by name) and VoxCPM2's (version 3 adds an MLX int4 release's affine rows, which no product here reads). Their row
+/// advertises what this backend computes, and a manifest that stores another is refused at admission.
 fn lists_more_than_computed(name: &str) -> bool {
     // (`qwen4-exp` version 3 lists an MLX release's affine codes too, which the Stream engine refuses by tensor)
     ENCODER_PROFILE_NAMES.contains(&name)
         || name == NVIDIA_GEMMA4_PROFILE
         || name == NVIDIA_STREAM_PROFILE
+        || name == NVIDIA_VOXCPM2_PROFILE
 }
 
 /// The resident profile of the Whisper engine (ADR-0016 amendment of 2026-10-27): half-precision planes (destination code 2)

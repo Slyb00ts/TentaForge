@@ -12,6 +12,7 @@
 //! the weights span ([`PlaneAt`], [`VoxProduct`]) and a run of `f32` values either in that span or in the host's derived
 //! values ([`Floats`], [`VoxResident::derived`]), which a backend uploads beside its weights.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use tenta_device::plugin::repr::{SPEECH_POSITION_TEXT, SpeechPatchesInfoRepr, SpeechPrefill};
@@ -23,6 +24,7 @@ use tenta_tts::voxcpm2::layout::{Position, SpecialTokens, SpeechPrompt};
 use tenta_tts::voxcpm2::stream_state::{self, ContextOf, DILATIONS, KERNEL, VaeShape};
 use tenta_tts::voxcpm2::tables;
 
+use crate::mlx::{channels_last_to_torch, transposed_channels_last_to_torch};
 use crate::shape::{StackShape, VoxShape};
 use crate::weights::{Q4Blocks, decode_q4_blocks};
 
@@ -52,11 +54,31 @@ pub struct PlaneAt {
 }
 
 /// **The `Q8_0` release's product forms**: the Q8 step and half planes. What a backend that computes no 4-bit product
-/// passes to [`VoxResident::of_resident`], so the `Q4_K` release is refused at its load by tensor and type.
+/// passes to [`VoxResident::of_resident`], so the `Q4_K` and MLX int4 releases are refused at its load by tensor and type.
 pub const Q8_PRODUCTS: &[VoxPlaneForm] = &[VoxPlaneForm::Q8Step, VoxPlaneForm::F16];
 
-/// **A matrix a product reads**: a resident Q8 step plane, a `Q4_K` step plane or a half one, whole 256-wide steps,
-/// several side-by-side planes of one encoding joined into one (a layer's q, k and v; its gate and up).
+/// **The `Q8_0` and MLX int4 releases' product forms**: the Q8 step, half planes and affine planes (any setting: a form
+/// is matched by its kind, [`VoxPlaneForm::is_kind_of`]). What a backend with the affine products passes.
+///
+/// # Errors
+///
+/// None in practice: the profile's own setting is MLX's.
+pub fn affine_products() -> Result<[VoxPlaneForm; 3], TtsRefusal> {
+    let setting = tenta_execution_artifact::AffineResident::new(
+        tenta_execution_artifact::VOX_AFFINE_BITS,
+        tenta_execution_artifact::VOX_AFFINE_GROUP,
+    )
+    .map_err(|error| refused(error.to_string()))?;
+    Ok([
+        VoxPlaneForm::Q8Step,
+        VoxPlaneForm::F16,
+        VoxPlaneForm::Affine(setting),
+    ])
+}
+
+/// **A matrix a product reads**: a resident Q8 step plane, a `Q4_K` step plane, an affine plane or a half one, whole
+/// steps of its form, several side-by-side planes of one encoding joined into one (a layer's q, k and v; its gate and
+/// up).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoxProduct {
     pub offset: usize,
@@ -292,11 +314,21 @@ pub fn floats_of(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// The planes by name and the span's bytes, for the host-side folds, and the product forms the backend computes.
+/// The planes by name and the span's bytes, for the host-side folds, the product forms the backend computes, and the
+/// host's derived values as they are made.
 struct Lookup<'a> {
     planes: &'a BTreeMap<String, PlaneAt>,
     weights: &'a dyn WeightBytes,
     products: &'a [VoxPlaneForm],
+    derived: RefCell<Derived>,
+}
+
+/// **How a convolution's weight lies** in PyTorch's layout (`first × rest` values): a convolution's `outputs × inputs ×
+/// kernel` or a transposed one's `inputs × outputs × kernel`, each of `kernel` taps.
+#[derive(Clone, Copy, Debug)]
+enum ConvLayout {
+    Conv { kernel: usize },
+    Transposed { kernel: usize },
 }
 
 impl Lookup<'_> {
@@ -307,22 +339,29 @@ impl Lookup<'_> {
             .ok_or_else(|| refused(format!("the arena holds no `{name}`")))
     }
 
+    fn push(&self, values: &[f32]) -> Floats {
+        self.derived.borrow_mut().push(values)
+    }
+
     fn product(&self, name: &str) -> Result<VoxProduct, TtsRefusal> {
         let at = self.at(name)?;
-        if !matches!(
-            at.form,
-            VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep | VoxPlaneForm::F16
-        ) {
-            return Err(refused(format!("`{name}` is no resident product plane")));
-        }
-        if !self.products.contains(&at.form) {
+        let step = match at.form {
+            VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep | VoxPlaneForm::F16 => 256,
+            VoxPlaneForm::Affine(_) => tenta_execution_artifact::AFFINE_STEP_COLUMNS,
+            _ => return Err(refused(format!("`{name}` is no resident product plane"))),
+        };
+        if !self
+            .products
+            .iter()
+            .any(|computed| computed.is_kind_of(at.form))
+        {
             return Err(refused(format!(
                 "`{name}` is {}, which this backend computes no product of",
                 at.form.type_name()
             )));
         }
-        if !at.cols.is_multiple_of(256) {
-            return Err(refused(format!("`{name}` is not whole 256-wide steps")));
+        if !at.cols.is_multiple_of(step) {
+            return Err(refused(format!("`{name}` is not whole {step}-wide steps")));
         }
         Ok(VoxProduct {
             offset: at.offset,
@@ -338,30 +377,49 @@ impl Lookup<'_> {
         self.weights.read(at.offset, at.bytes)
     }
 
+    /// `count` values of the plane `name`: an `f32` plane where it lies, a half one widened into the derived values.
     fn floats(&self, name: &str, count: usize) -> Result<Floats, TtsRefusal> {
         let at = self.at(name)?;
-        if at.form != VoxPlaneForm::F32 || at.bytes != count * 4 {
-            return Err(refused(format!(
-                "`{name}` is {:?} of {} bytes, not {count} f32 values",
+        match at.form {
+            VoxPlaneForm::F32 if at.bytes == count * 4 => Ok(Floats {
+                of: FloatsIn::Weights,
+                offset: at.offset,
+                count,
+            }),
+            VoxPlaneForm::F16 if at.bytes == count * 2 => {
+                Ok(self.push(&self.host_floats(name, count)?))
+            }
+            _ => Err(refused(format!(
+                "`{name}` is {:?} of {} bytes, not {count} f32 or half values",
                 at.form, at.bytes
-            )));
+            ))),
         }
-        Ok(Floats {
-            of: FloatsIn::Weights,
-            offset: at.offset,
-            count,
-        })
     }
 
+    /// `count` values of the plane `name` on the host: an `f32` plane's, a half one's widened (exactly).
     fn host_floats(&self, name: &str, count: usize) -> Result<Vec<f32>, TtsRefusal> {
-        self.floats(name, count)?;
-        Ok(floats_of(&self.bytes(&self.at(name)?)?))
+        let at = self.at(name)?;
+        match at.form {
+            VoxPlaneForm::F32 if at.bytes == count * 4 => Ok(floats_of(&self.bytes(&at)?)),
+            VoxPlaneForm::F16 if at.bytes == count * 2 => Ok(self
+                .bytes(&at)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|half| tenta_quant::fp16_to_f32(u16::from_le_bytes(*half)))
+                .collect()),
+            _ => Err(refused(format!(
+                "`{name}` is {:?} of {} bytes, not {count} f32 or half values",
+                at.form, at.bytes
+            ))),
+        }
     }
 
-    /// A `Q8_0`, `Q4_0` or `f32` plane as `f32` rows.
+    /// A `Q8_0`, `Q4_0`, MLX affine code words' or `f32` plane as `f32` rows.
     fn dequantised(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>, TtsRefusal> {
         let at = self.at(name)?;
         match at.form {
+            VoxPlaneForm::AffineCodes => self.affine_rows(name, &at, rows, cols),
             VoxPlaneForm::F32 if at.bytes == rows * cols * 4 => Ok(floats_of(&self.bytes(&at)?)),
             VoxPlaneForm::Q8_0 if at.bytes == rows * cols / 32 * 34 => {
                 let bytes = self.bytes(&at)?;
@@ -385,12 +443,54 @@ impl Lookup<'_> {
         }
     }
 
-    /// A weight-normed convolution (`{stem}.weight_g`, `.weight_v`, PyTorch's `first × rest`), folded.
-    fn folded(&self, stem: &str, first: usize, rest: usize) -> Result<Vec<f32>, TtsRefusal> {
-        let gain = self.host_floats(&format!("{stem}.weight_g"), first)?;
-        let mut direction = self.host_floats(&format!("{stem}.weight_v"), first * rest)?;
-        tables::fold_weight_norm(&gain, &mut direction, rest);
-        Ok(direction)
+    /// **An MLX affine matrix kept as its code words** (`name`, `rows × cols`), its `.scales` and `.biases` planes beside
+    /// it: its values MLX's ([`crate::weights::affine_values`]).
+    fn affine_rows(
+        &self,
+        name: &str,
+        at: &PlaneAt,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, TtsRefusal> {
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        let groups = self.at(&format!("{stem}.scales"))?.cols;
+        if at.rows != rows {
+            return Err(refused(format!(
+                "`{name}` has {} rows, not {rows}",
+                at.rows
+            )));
+        }
+        let scales = self.host_floats(&format!("{stem}.scales"), rows * groups)?;
+        let biases = self.host_floats(&format!("{stem}.biases"), rows * groups)?;
+        crate::weights::affine_values(name, &self.bytes(at)?, (rows, cols), &scales, &biases)
+    }
+
+    /// **A convolution's weight in PyTorch's layout** (`first × rest` values, `layout` naming which): a weight-normed
+    /// one's (`{stem}.weight_g`, `.weight_v`, the GGUF's) folded, or a release's folded weight (`{stem}.weight`,
+    /// channels-last as MLX stores it) turned back ([`crate::mlx`]).
+    fn folded(
+        &self,
+        stem: &str,
+        first: usize,
+        rest: usize,
+        layout: ConvLayout,
+    ) -> Result<Vec<f32>, TtsRefusal> {
+        let gain_name = format!("{stem}.weight_g");
+        if self.planes.contains_key(&gain_name) {
+            let gain = self.host_floats(&gain_name, first)?;
+            let mut direction = self.host_floats(&format!("{stem}.weight_v"), first * rest)?;
+            tables::fold_weight_norm(&gain, &mut direction, rest);
+            return Ok(direction);
+        }
+        let stored = self.host_floats(&format!("{stem}.weight"), first * rest)?;
+        match layout {
+            ConvLayout::Conv { kernel } => {
+                channels_last_to_torch(&stored, (first, kernel, rest / kernel))
+            }
+            ConvLayout::Transposed { kernel } => {
+                transposed_channels_last_to_torch(&stored, (rest / kernel, kernel, first))
+            }
+        }
     }
 }
 
@@ -430,7 +530,7 @@ fn stack_planes(look: &Lookup<'_>, shape: &StackShape) -> Result<StackPlanes, Tt
                     || part.form != first.form
                     || part.group_shift != first.group_shift
                     || part.cols != first.cols
-                    || !part.rows.is_multiple_of(32)
+                    || !part.rows.is_multiple_of(part.form.row_padding())
                 {
                     return Err(refused(format!(
                         "{} layer {layer}'s {what} planes are not side by side in one encoding",
@@ -488,13 +588,12 @@ fn linear(look: &Lookup<'_>, stem: &str, rows: usize) -> Result<Linear, TtsRefus
 
 fn small_linear(
     look: &Lookup<'_>,
-    derived: &mut Derived,
     stem: &str,
     rows: usize,
     cols: usize,
 ) -> Result<SmallLinear, TtsRefusal> {
     Ok(SmallLinear {
-        weight: derived.push(&look.dequantised(&format!("{stem}.weight"), rows, cols)?),
+        weight: look.push(&look.dequantised(&format!("{stem}.weight"), rows, cols)?),
         bias: look.floats(&format!("{stem}.bias"), rows)?,
         rows,
         cols,
@@ -515,7 +614,6 @@ fn context_offsets(shape: &VoxShape) -> (BTreeMap<ContextOf, usize>, usize) {
 
 fn vae_planes(
     look: &Lookup<'_>,
-    derived: &mut Derived,
     shape: &VoxShape,
     offsets: &BTreeMap<ContextOf, usize>,
 ) -> Result<VaePlanes, TtsRefusal> {
@@ -530,8 +628,18 @@ fn vae_planes(
     let width = vae.decoder_dim;
     let bucket = shape.sr_bucket();
     let buckets = shape.sr_boundaries.len() + 1;
-    let first = derived.push(&look.folded("vae.dec.layer.0", latent, KERNEL)?);
-    let widen = derived.push(&look.folded("vae.dec.layer.1", width, latent)?);
+    let first = look.push(&look.folded(
+        "vae.dec.layer.0",
+        latent,
+        KERNEL,
+        ConvLayout::Conv { kernel: KERNEL },
+    )?);
+    let widen = look.push(&look.folded(
+        "vae.dec.layer.1",
+        width,
+        latent,
+        ConvLayout::Conv { kernel: 1 },
+    )?);
     let mut blocks = Vec::new();
     let mut inputs = width;
     for (index, stride) in vae.decoder_rates.iter().copied().enumerate() {
@@ -543,17 +651,32 @@ fn vae_planes(
                 look.floats(&format!("vae.dec.sr_cond.{layer}.{part}"), buckets * inputs)?;
             Ok(table.slice(bucket * inputs, inputs))
         };
-        let weight = look.folded(&format!("{stem}.1"), inputs, outputs * 2 * stride)?;
-        let up = derived.push(&tables::up_phase_matrix(&weight, inputs, outputs, stride));
+        let weight = look.folded(
+            &format!("{stem}.1"),
+            inputs,
+            outputs * 2 * stride,
+            ConvLayout::Transposed { kernel: 2 * stride },
+        )?;
+        let up = look.push(&tables::up_phase_matrix(&weight, inputs, outputs, stride));
         let mut units = Vec::new();
         for (unit, dilation) in DILATIONS.iter().copied().enumerate() {
             let u = format!("{stem}.{}", unit + 2);
             units.push(UnitPlanes {
                 alpha_in: look.floats(&format!("{u}.0.alpha"), outputs)?,
-                dw: derived.push(&look.folded(&format!("{u}.1"), outputs, KERNEL)?),
+                dw: look.push(&look.folded(
+                    &format!("{u}.1"),
+                    outputs,
+                    KERNEL,
+                    ConvLayout::Conv { kernel: KERNEL },
+                )?),
                 dw_bias: look.floats(&format!("{u}.1.bias"), outputs)?,
                 alpha_mid: look.floats(&format!("{u}.2.alpha"), outputs)?,
-                mix: derived.push(&look.folded(&format!("{u}.3"), outputs, outputs)?),
+                mix: look.push(&look.folded(
+                    &format!("{u}.3"),
+                    outputs,
+                    outputs,
+                    ConvLayout::Conv { kernel: 1 },
+                )?),
                 mix_bias: look.floats(&format!("{u}.3.bias"), outputs)?,
                 dilation,
                 context: context(ContextOf::Residual { block: index, unit })?,
@@ -583,10 +706,11 @@ fn vae_planes(
         widen_bias: look.floats("vae.dec.layer.1.bias", width)?,
         blocks,
         last_alpha: look.floats(&format!("vae.dec.layer.{last_layer}.alpha"), inputs)?,
-        last: derived.push(&look.folded(
+        last: look.push(&look.folded(
             &format!("vae.dec.layer.{}", last_layer + 1),
             1,
             inputs * KERNEL,
+            ConvLayout::Conv { kernel: KERNEL },
         )?),
         last_bias: last_bias.first().copied().unwrap_or(0.0),
         last_context: context(ContextOf::Last)?,
@@ -598,14 +722,13 @@ fn vae_planes(
 /// zeros to whole 32-wide steps.
 fn conv(
     look: &Lookup<'_>,
-    derived: &mut Derived,
     stem: &str,
     (outputs, inputs, kernel): (usize, usize, usize),
     (stride, pad): (usize, usize),
 ) -> Result<Conv, TtsRefusal> {
     let taps = inputs * kernel;
     let row = taps.next_multiple_of(32);
-    let folded = look.folded(stem, outputs, taps)?;
+    let folded = look.folded(stem, outputs, taps, ConvLayout::Conv { kernel })?;
     let mut padded = vec![0.0; outputs * row];
     for (to, from) in padded.chunks_exact_mut(row).zip(folded.chunks_exact(taps)) {
         if let Some(to) = to.get_mut(..taps) {
@@ -613,7 +736,7 @@ fn conv(
         }
     }
     Ok(Conv {
-        weight: derived.push(&padded),
+        weight: look.push(&padded),
         bias: look.floats(&format!("{stem}.bias"), outputs)?,
         inputs,
         outputs,
@@ -624,15 +747,10 @@ fn conv(
     })
 }
 
-fn reference_planes(
-    look: &Lookup<'_>,
-    derived: &mut Derived,
-    shape: &VoxShape,
-) -> Result<ReferencePlanes, TtsRefusal> {
+fn reference_planes(look: &Lookup<'_>, shape: &VoxShape) -> Result<ReferencePlanes, TtsRefusal> {
     let mut channels = shape.vae_encoder_dim;
     let first = conv(
         look,
-        derived,
         "vae.enc.conv0",
         (channels, 1, KERNEL),
         (1, KERNEL - 1),
@@ -645,10 +763,20 @@ fn reference_planes(
             let u = format!("{stem}.res.{unit}");
             units.push(UnitPlanes {
                 alpha_in: look.floats(&format!("{u}.0.alpha"), channels)?,
-                dw: derived.push(&look.folded(&format!("{u}.1"), channels, KERNEL)?),
+                dw: look.push(&look.folded(
+                    &format!("{u}.1"),
+                    channels,
+                    KERNEL,
+                    ConvLayout::Conv { kernel: KERNEL },
+                )?),
                 dw_bias: look.floats(&format!("{u}.1.bias"), channels)?,
                 alpha_mid: look.floats(&format!("{u}.2.alpha"), channels)?,
-                mix: derived.push(&look.folded(&format!("{u}.3"), channels, channels)?),
+                mix: look.push(&look.folded(
+                    &format!("{u}.3"),
+                    channels,
+                    channels,
+                    ConvLayout::Conv { kernel: 1 },
+                )?),
                 mix_bias: look.floats(&format!("{u}.3.bias"), channels)?,
                 dilation,
                 context: 0,
@@ -660,7 +788,6 @@ fn reference_planes(
             alpha: look.floats(&format!("{stem}.sub.3.alpha"), channels)?,
             down: conv(
                 look,
-                derived,
                 &format!("{stem}.sub.4"),
                 (2 * channels, channels, 2 * stride),
                 (stride, stride),
@@ -670,7 +797,6 @@ fn reference_planes(
     }
     let mu = conv(
         look,
-        derived,
         "vae.enc.fc_mu",
         (shape.vae.latent_dim, channels, 3),
         (1, 2),
@@ -838,28 +964,29 @@ impl VoxResident {
             planes,
             weights,
             products,
+            derived: RefCell::default(),
         };
-        let mut derived = Derived::default();
-        let factors = look.host_floats("tslm.rope_short_factors", shape.base_lm.head_dim / 2)?;
-        let rope = derived.push(&tables::rope_table(
+        let rope = look.push(&tables::rope_table(
             shape.max_length,
             shape.rope_theta,
-            &factors,
+            &shape.rope_short_factors,
         ));
         let lm = shape.base_lm.width;
         let local = shape.dit.width;
         let enc = shape.encoder.width;
         let (contexts, record_floats) = context_offsets(&shape);
-        let vae = vae_planes(&look, &mut derived, &shape, &contexts)?;
-        let time_delta = derived.push(&vec![0.0; local]);
-        let reference = reference_planes(&look, &mut derived, &shape)?;
+        let vae = vae_planes(&look, &shape, &contexts)?;
+        let time_delta = look.push(&vec![0.0; local]);
+        let reference = reference_planes(&look, &shape)?;
         let embed = look.product("tslm.token_embd.weight")?;
-        if !matches!(embed.form, VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep)
-            || embed.cols != lm
+        if !matches!(
+            embed.form,
+            VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep | VoxPlaneForm::F16
+        ) || embed.cols != lm
             || embed.rows < shape.vocab
         {
             return Err(refused(format!(
-                "the text embedding is {:?} {} x {}: an engine reads a step, {} x {lm}",
+                "the text embedding is {:?} {} x {}: an engine reads a step or half rows, {} x {lm}",
                 embed.form, embed.rows, embed.cols, shape.vocab
             )));
         }
@@ -870,13 +997,7 @@ impl VoxResident {
             encoder: stack_planes(&look, &shape.encoder)?,
             dit: stack_planes(&look, &shape.dit)?,
             rope,
-            enc_in: small_linear(
-                &look,
-                &mut derived,
-                "locenc.in_proj",
-                enc,
-                shape.latent_width,
-            )?,
+            enc_in: small_linear(&look, "locenc.in_proj", enc, shape.latent_width)?,
             cls: look.floats("locenc.cls_token", enc)?,
             enc_to_lm: linear(&look, "proj.enc_to_lm", lm)?,
             lm_to_dit: linear(&look, "proj.lm_to_dit", local)?,
@@ -886,20 +1007,8 @@ impl VoxResident {
             fsq_out: linear(&look, "fsq.out_proj", lm)?,
             stop_proj: linear(&look, "stop.proj", lm)?,
             stop_head: look.product("stop.head.weight")?,
-            dit_in: small_linear(
-                &look,
-                &mut derived,
-                "locdit.in_proj",
-                local,
-                shape.latent_width,
-            )?,
-            dit_cond: small_linear(
-                &look,
-                &mut derived,
-                "locdit.cond_proj",
-                local,
-                shape.latent_width,
-            )?,
+            dit_in: small_linear(&look, "locdit.in_proj", local, shape.latent_width)?,
+            dit_cond: small_linear(&look, "locdit.cond_proj", local, shape.latent_width)?,
             dit_out: linear(&look, "locdit.out_proj", shape.latent_width)?,
             time: [
                 linear(&look, "locdit.time_mlp.0", local)?,
@@ -915,7 +1024,7 @@ impl VoxResident {
         Ok(Self {
             shape,
             planes,
-            derived: derived.values,
+            derived: look.derived.into_inner().values,
             time_delta,
             record_floats,
             contexts,
@@ -1042,6 +1151,11 @@ impl VoxShape {
             audio_end: vox.audio_end,
             inference_cfg: f32::from_bits(vox.inference_cfg_bits),
             rope_theta: f32::from_bits(vox.rope_theta_bits),
+            rope_short_factors: vox
+                .rope_short_factors
+                .iter()
+                .map(|bits| f32::from_bits(*bits))
+                .collect(),
         })
     }
 }

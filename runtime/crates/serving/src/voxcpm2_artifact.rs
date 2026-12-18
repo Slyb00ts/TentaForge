@@ -1,18 +1,20 @@
 // =============================================================================
 // File: voxcpm2_artifact.rs
-// Description: The VoxCPM2 resident artifact (ADR-0016 amendment of 2026-12-18, ADR-0071): the VoxCPM2 block, the sources and the manifest of `voxcpm2`, built from the workspace's one GGUF reader over a `voxcpm2` GGUF and the file's own payload bytes, after the file is recognised by its own keys and tensors (ADR-0070).
+// Description: The VoxCPM2 resident artifact (ADR-0016 amendment of 2026-12-18, ADR-0071): the VoxCPM2 block, the sources and the manifest of `voxcpm2`, built from the workspace's one GGUF reader over a `voxcpm2` GGUF (or the release door over an MLX release directory) and the file's own payload bytes, after the model is recognised by its own keys and tensors (ADR-0070).
 // Example: let (artifact, bytes) = tenta_serving::voxcpm2_artifact::artifact_from_path(path)?;
 // =============================================================================
 
 //! **What this is.** The host half of loading VoxCPM2 through the one path, beside `whisper_artifact.rs` and
-//! `qwen3_asr_artifact.rs`. The GGUF reader admits the file; `tenta_voxcpm2` recognises it by its own keys
+//! `qwen3_asr_artifact.rs`. The GGUF reader admits the file, or the release door (`tenta_model_formats::read_release`)
+//! an MLX release directory as a document of the GGUF's names over its byte stream; `tenta_voxcpm2` recognises it by its
+//! own keys
 //! (`general.architecture = voxcpm2`, every stack checked against its tensors; never a checksum) and states the
 //! profile's block, and its resident arena lays every tensor out by the profile's one placement rule; this module names
 //! the file's identity and each tensor's digest, and finalizes the manifest over the leaves of the resident bytes (the
 //! 256-wide `Q8_0` matrices in the Q8 step by the shared resident writer, every other tensor the file's own). Nothing
 //! about the layout is described a second time here.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use sha2::{Digest, Sha256};
 use tenta_core_types::ContentHash;
@@ -84,23 +86,55 @@ fn snapshot_hash(
     content_hash("model-snapshot", hasher.finalize().into())
 }
 
+/// **The rotation's factors** of `document`: its `F32` tensor [`tenta_voxcpm2::shape::FACTORS`], read from `file`.
+fn rope_short_factors<F: Read + Seek>(
+    document: &GgufDocument,
+    file: &mut F,
+) -> ServingResult<Vec<f32>> {
+    let name = tenta_voxcpm2::shape::FACTORS;
+    let tensor = document
+        .tensors()
+        .iter()
+        .find(|tensor| tensor.name == name)
+        .filter(|tensor| tensor.quantization == tenta_model_formats::QuantizationType::F32)
+        .ok_or_else(|| refusal(format!("the file holds no f32 `{name}`")))?;
+    let mut bytes = vec![
+        0_u8;
+        usize::try_from(tensor.byte_len)
+            .map_err(|_| refusal(format!("`{name}` is past this host")))?
+    ];
+    file.seek(SeekFrom::Start(
+        document.data_offset() + tensor.relative_offset,
+    ))
+    .and_then(|_| file.read_exact(&mut bytes))
+    .map_err(|error| refusal(format!("reading `{name}`: {error}")))?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect())
+}
+
 /// **The resident artifact of a read document**, its leaves read from `file` (the file the reader admitted, read again
-/// at every source's span and checked against the reader's SHA-256 of it, so a file changed underneath is refused). The
-/// file is recognised by its own keys and tensors, never by a pin.
+/// at every source's span and checked against the reader's SHA-256 of it, so a file changed underneath is refused), the
+/// manifest naming `provenance` (`gguf` or `mlx`). The model is recognised by its own keys and tensors, never by a pin.
 ///
 /// # Errors
 ///
-/// A document that is not a `voxcpm2` file the shape reader admits, a tensor no plane keeps, a read that fails, or bytes
-/// that are not the ones the reader admitted.
+/// A document that is not a `voxcpm2` model the shape reader admits, a tensor no plane keeps, a read that fails, or
+/// bytes that are not the ones the reader admitted.
 pub fn vox_artifact<F: Read + Seek>(
     document: &GgufDocument,
     file: &mut F,
     binding: &BindingSchemaExpectation,
+    provenance: &str,
 ) -> ServingResult<VoxArtifact> {
     if document.byte_order() != GgufByteOrder::Little {
         return Err(refusal("the file is not little-endian"));
     }
-    let shape = VoxShape::of_gguf(document).map_err(|error| refusal(error.0))?;
+    let factors = rope_short_factors(document, file)?;
+    let shape = VoxShape::of_gguf(document, factors).map_err(|error| refusal(error.0))?;
     let block = shape.metadata_block().map_err(|error| refusal(error.0))?;
     let profile = vox_profile()?;
     let admitted = AdmittedSourceDescriptor {
@@ -138,8 +172,15 @@ pub fn vox_artifact<F: Read + Seek>(
         .encode(&context)
         .map_err(|error| refusal(error.to_string()))?;
     let leaves = resident_leaves(SUBJECT, &metadata, file)?;
-    let manifest = vox_manifest(&metadata, &metadata_bytes, profile, binding, leaves)
-        .map_err(|error| refusal(error.to_string()))?;
+    let manifest = vox_manifest(
+        &metadata,
+        &metadata_bytes,
+        profile,
+        binding,
+        leaves,
+        provenance,
+    )
+    .map_err(|error| refusal(error.to_string()))?;
     // the manifest's own decode admits it as a backend's will
     let encoded = manifest
         .encode()
@@ -234,13 +275,40 @@ impl VoxArtifact {
     }
 }
 
-/// **The resident artifact of the `voxcpm2` GGUF at `path`, and the bytes its sources lie in**: the GGUF reader's
-/// admission, then [`vox_artifact`] under the `decode-v1` binding.
+/// **The resident artifact of the `voxcpm2` model at `path`, and the bytes its sources lie in**: a GGUF by the GGUF
+/// reader's admission, an MLX release directory by the release door's (its sources lying in the door's byte stream),
+/// then [`vox_artifact`] under the `decode-v1` binding.
 ///
 /// # Errors
 ///
-/// A file the reader does not admit, or any refusal of [`vox_artifact`].
+/// A file or release the reader does not admit, or any refusal of [`vox_artifact`].
 pub fn artifact_from_path(path: &std::path::Path) -> ServingResult<(VoxArtifact, Vec<u8>)> {
+    let binding = decode_binding()?;
+    if path.is_dir() {
+        let (document, files) = tenta_model_formats::read_release(path).map_err(|error| {
+            refusal(format!(
+                "{} is not a release the door admits: {error}",
+                path.display()
+            ))
+        })?;
+        let length = usize::try_from(document.file_len())
+            .map_err(|_| refusal("the release is past this host"))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| refusal("the release's bytes do not fit in memory"))?;
+        bytes.resize(length, 0);
+        files
+            .read_exact_at(&mut bytes, 0)
+            .map_err(|error| refusal(format!("reading {}: {error}", path.display())))?;
+        let artifact = vox_artifact(
+            &document,
+            &mut std::io::Cursor::new(bytes.as_slice()),
+            &binding,
+            "mlx",
+        )?;
+        return Ok((artifact, bytes));
+    }
     let mut read = tenta_model_formats::GgufReadConstruction::<std::io::Empty>::holding(
         tenta_model_formats::GgufReadInput::Path {
             path: path.to_path_buf(),
@@ -256,6 +324,14 @@ pub fn artifact_from_path(path: &std::path::Path) -> ServingResult<(VoxArtifact,
     let tenta_model_formats::GgufReadOutcome::Ready(ready) = read.into_ready() else {
         return Err(refusal("the GGUF reader did not complete"));
     };
+    let mut file = std::fs::File::open(path).map_err(|e| refusal(e.to_string()))?;
+    let artifact = vox_artifact(ready.document(), &mut file, &binding, "gguf")?;
+    let bytes = std::fs::read(path).map_err(|e| refusal(e.to_string()))?;
+    Ok((artifact, bytes))
+}
+
+/// The `decode-v1` binding every VoxCPM2 artifact is made under.
+fn decode_binding() -> ServingResult<BindingSchemaExpectation> {
     let schema = tenta_plan::BindingSchema::seal(
         tenta_plan::BindingSchemaId::new("decode-v1").map_err(|e| refusal(e.to_string()))?,
         tenta_plan::BindingSchemaVersion::new(1),
@@ -263,15 +339,11 @@ pub fn artifact_from_path(path: &std::path::Path) -> ServingResult<(VoxArtifact,
         Vec::new(),
     )
     .map_err(|e| refusal(e.to_string()))?;
-    let binding = BindingSchemaExpectation {
+    Ok(BindingSchemaExpectation {
         id: "decode-v1".to_owned(),
         version: 1,
         hash: schema.canonical_hash().clone(),
-    };
-    let mut file = std::fs::File::open(path).map_err(|e| refusal(e.to_string()))?;
-    let artifact = vox_artifact(ready.document(), &mut file, &binding)?;
-    let bytes = std::fs::read(path).map_err(|e| refusal(e.to_string()))?;
-    Ok((artifact, bytes))
+    })
 }
 
 /// **Whether `path` is a VoxCPM2 GGUF**: the GGUF magic, then the header's `general.architecture` (ADR-0070). The road
@@ -287,22 +359,60 @@ pub fn is_voxcpm2_file(path: &std::path::Path) -> bool {
             .is_ok_and(|file| tenta_voxcpm2::shape::names_voxcpm2(file.header()))
 }
 
+/// The files an MLX release of VoxCPM2 is read from: its configuration, its tensors and its tokenizer.
+const RELEASE_FILES: [&str; 3] = ["config.json", "model.safetensors", "tokenizer.json"];
+
+/// **Whether `path` is a VoxCPM2 MLX release**: a directory holding [`RELEASE_FILES`] whose `config.json` names the
+/// family (`architecture`, ADR-0070). The road is chosen by the family; the artifact admits or refuses the release by
+/// name.
+#[must_use]
+pub fn is_voxcpm2_release(path: &std::path::Path) -> bool {
+    path.is_dir()
+        && RELEASE_FILES.iter().all(|name| path.join(name).is_file())
+        && std::fs::read(path.join(RELEASE_FILES[0])).is_ok_and(|config| {
+            tenta_model_formats::read_hf_json(&config).is_ok_and(|config| {
+                config.as_object().is_some_and(|members| {
+                    members.iter().any(|(key, value)| {
+                        key == "architecture"
+                            && value.as_text() == Some(tenta_voxcpm2::shape::ARCHITECTURE)
+                    })
+                })
+            })
+        })
+}
+
+/// **Whether `path` is VoxCPM2**: a GGUF ([`is_voxcpm2_file`]) or an MLX release ([`is_voxcpm2_release`]).
+#[must_use]
+pub fn is_voxcpm2_model(path: &std::path::Path) -> bool {
+    is_voxcpm2_file(path) || is_voxcpm2_release(path)
+}
+
 /// The files of the original release's tokenizer the GGUF releases are served beside.
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
 
-/// **Where the tokenizer of the VoxCPM2 GGUF at `model` lies**: beside the file, else in the engine cache's
-/// `voxcpm2-tokenizer` entry beside the file's own (the catalogue's `needs`, ADR-0071).
+/// **Where the tokenizer of the VoxCPM2 model at `model` lies**: an MLX release's own directory; a GGUF's beside the
+/// file, else in the engine cache's `voxcpm2-tokenizer` entry beside the file's own (the catalogue's `needs`, ADR-0071).
 ///
 /// # Errors
 ///
-/// Neither place holds both files.
+/// No such place holds both files.
 pub fn tokenizer_directory(model: &std::path::Path) -> ServingResult<std::path::PathBuf> {
-    let beside = model.parent().unwrap_or_else(|| std::path::Path::new("."));
     let holds = |directory: &std::path::Path| {
         TOKENIZER_FILES
             .iter()
             .all(|name| directory.join(name).is_file())
     };
+    if model.is_dir() {
+        return if holds(model) {
+            Ok(model.to_path_buf())
+        } else {
+            Err(refusal(format!(
+                "the release {} holds no tokenizer.json and tokenizer_config.json",
+                model.display()
+            )))
+        };
+    }
+    let beside = model.parent().unwrap_or_else(|| std::path::Path::new("."));
     if holds(beside) {
         return Ok(beside.to_path_buf());
     }
@@ -355,6 +465,72 @@ pub fn text_ids(directory: &std::path::Path) -> ServingResult<crate::patch_model
 mod tests {
     use super::*;
 
+    /// **The rotation's factors are the file's plane bit for bit** (ADR-0071 amendment of 2026-12-18): the reader the
+    /// artifact's block is filled from answers a written `F32` `tslm.rope_short_factors` word for word, its low mantissa
+    /// bits included, so the sealed block (which stores the words as read) holds what the GGUF holds and no backend reads
+    /// the plane again at a load.
+    ///
+    /// **Mutation caught:** the plane read as half precision, through a rounding conversion, or from another offset.
+    #[test]
+    fn the_rotations_factors_are_the_planes_bits() {
+        use tenta_model_formats::{
+            GgufLimits, GgufReadConstruction, GgufReadInput, PlannedTensor, QuantizationType,
+            WrittenValue, write_gguf,
+        };
+        let bits: Vec<u32> = (0..64_u32)
+            .map(|index| 0x3f80_0001 + index * 0x0001_0203)
+            .collect();
+        let tensors = [
+            PlannedTensor {
+                name: "tslm.before".to_owned(),
+                dimensions: vec![3],
+                quantization: QuantizationType::F32,
+            },
+            PlannedTensor {
+                name: tenta_voxcpm2::shape::FACTORS.to_owned(),
+                dimensions: vec![64],
+                quantization: QuantizationType::F32,
+            },
+        ];
+        let mut bytes = Vec::new();
+        write_gguf(
+            &mut bytes,
+            &[(
+                "general.architecture".to_owned(),
+                WrittenValue::String("voxcpm2".to_owned()),
+            )],
+            &tensors,
+            |index, buffer| {
+                if index == 0 {
+                    buffer.resize(12, 0xa5);
+                } else {
+                    buffer.extend(bits.iter().flat_map(|word| word.to_le_bytes()));
+                }
+                Ok(())
+            },
+        )
+        .expect("written");
+        let length = bytes.len() as u64;
+        let mut read = GgufReadConstruction::holding(
+            GgufReadInput::Reader {
+                reader: std::io::Cursor::new(bytes.clone()),
+                file_len: length,
+            },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut read, None).expect("read");
+        let document = read.document().expect("a document").clone();
+        let factors = rope_short_factors(&document, &mut std::io::Cursor::new(bytes.as_slice()))
+            .expect("the factors");
+        assert_eq!(
+            factors
+                .iter()
+                .map(|factor| factor.to_bits())
+                .collect::<Vec<_>>(),
+            bits
+        );
+    }
+
     /// **The release loads as the profile's artifact, recognised by its own keys** (ADR-0070): `cstr/voxcpm2-GGUF`'s
     /// `Q8_0` file as the engine downloaded it, skipped by name where the machine lacks it. Every tensor is a source in
     /// the weights span, the manifest encodes and decodes against the metadata, and the chunk stream is the Apple GPU's
@@ -363,7 +539,9 @@ mod tests {
     #[test]
     #[ignore = "reads the VoxCPM2 Q8_0 release under the engine's model cache (2.5 GB)"]
     fn the_release_loads_as_the_profiles_artifact_and_streams_its_arena() {
-        loads_as_the_profiles_artifact("voxcpm2/voxcpm2-q8_0.gguf");
+        loads_as_the_profiles_artifact(std::path::Path::new(tenta_test_models::cached(
+            "voxcpm2/voxcpm2-q8_0.gguf",
+        )));
     }
 
     /// **The `Q4_K` release loads the same way** (ADR-0071 amendment of 2026-12-18): its `Q4_K` matrices in the
@@ -371,14 +549,30 @@ mod tests {
     #[test]
     #[ignore = "reads the VoxCPM2 Q4_K release under the engine's model cache (1.7 GB)"]
     fn the_q4k_release_loads_as_the_profiles_artifact_and_streams_its_arena() {
-        loads_as_the_profiles_artifact("voxcpm2/voxcpm2-q4_k.gguf");
+        loads_as_the_profiles_artifact(std::path::Path::new(tenta_test_models::cached(
+            "voxcpm2/voxcpm2-q4_k.gguf",
+        )));
     }
 
-    fn loads_as_the_profiles_artifact(release: &str) {
-        let path = std::path::Path::new(tenta_test_models::cached(release));
+    /// **The MLX int4 release loads the same way**, a directory through the release door (ADR-0070): its matrices of
+    /// whole 128-wide steps resident affine with their sidecars owning no bytes, its in-projections kept as code words,
+    /// the chunk stream the arena's byte for byte, recognised by its `config.json`.
+    #[test]
+    #[ignore = "reads the VoxCPM2 MLX int4 release from the test models' directory (1.9 GB)"]
+    fn the_mlx_int4_release_loads_as_the_profiles_artifact_and_streams_its_arena() {
+        let release = tenta_test_models::path("voxcpm2/mlx-int4");
+        let path = std::path::Path::new(&release);
+        assert!(is_voxcpm2_model(path) && !is_voxcpm2_file(path));
+        let sidecars = loads_as_the_profiles_artifact(path);
+        assert!(sidecars > 0, "the release's matrices are resident affine");
+    }
+
+    /// The model at `path` loaded as the profile's artifact and its chunk stream held to the arena; the resident affine
+    /// sidecars it carries.
+    fn loads_as_the_profiles_artifact(path: &std::path::Path) -> usize {
         if !path.exists() {
             eprintln!("skipped: {} is absent", path.display());
-            return;
+            return 0;
         }
         let (artifact, bytes) = artifact_from_path(path).expect("the artifact");
         let block = artifact.block().expect("the block");
@@ -391,8 +585,19 @@ mod tests {
             (28, 8, 102)
         );
         assert_eq!(artifact.metadata.shape.layers, 36);
-        assert_eq!(artifact.metadata.sources.len(), 892);
-        assert_eq!(artifact.manifest.tensors.len(), 892);
+        let sidecars = artifact
+            .metadata
+            .sources
+            .iter()
+            .filter(|source| tenta_execution_artifact::is_affine_sidecar(source))
+            .count();
+        if path.is_file() {
+            assert_eq!(artifact.metadata.sources.len(), 892);
+        }
+        assert_eq!(
+            artifact.manifest.tensors.len(),
+            artifact.metadata.sources.len() - sidecars
+        );
         let encoded = artifact.manifest.encode().expect("the manifest encodes");
         assert_eq!(
             ExecutionManifest::decode(&encoded).expect("and decodes"),
@@ -447,5 +652,6 @@ mod tests {
                 .zip(&covered)
                 .all(|(byte, inside)| *inside || *byte == 0)
         );
+        sidecars
     }
 }

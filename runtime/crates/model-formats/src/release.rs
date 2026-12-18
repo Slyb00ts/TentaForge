@@ -43,8 +43,9 @@
 //! the towers' tensors are named and set aside, never read.
 //!
 //! **Families.** Gemma 4 (`gemma4_text`), as released in 16 bits, by MLX or by Quark; Qwen4 MoE (`qwen4_moe_text`,
-//! profile kind 14), as released in 16 bits or by MLX ([`qwen4`]'s documentation). Another family's configuration is
-//! refused by name.
+//! profile kind 14), as released in 16 bits or by MLX ([`qwen4`]'s documentation); VoxCPM2 (`"architecture":
+//! "voxcpm2"`, ADR-0071), as released by MLX ([`voxcpm2`]'s documentation). Another family's configuration is refused by
+//! name.
 
 use std::fs::File;
 use std::io;
@@ -1564,15 +1565,29 @@ pub fn read_release_tokenizer(directory: &Path) -> Result<GgufDocument, ReleaseE
 ///
 /// As [`read_release`], but for the bytes it does not read.
 pub fn read_release_header(directory: &Path) -> Result<GgufHeader, ReleaseError> {
+    open_release(directory).map(|(header, _)| header)
+}
+
+/// **A release directory's header and the bytes it is served from**, as [`read_release`] gives them but with no tensor
+/// hashed: for a reader of tensors by name (a model's oracle, a test), never for an admission, which takes the release's
+/// identity from [`read_release`].
+///
+/// # Errors
+///
+/// As [`read_release`], but for the hashing it does not do.
+pub fn open_release(directory: &Path) -> Result<(GgufHeader, ReleaseFiles), ReleaseError> {
     let parts = release_parts(directory)?;
-    Ok(GgufHeader {
-        version: 3,
-        file_len: parts.files.total,
-        data_offset: 0,
-        metadata: parts.metadata.entries,
-        arrays: parts.metadata.arrays,
-        tensors: parts.tensors,
-    })
+    Ok((
+        GgufHeader {
+            version: 3,
+            file_len: parts.files.total,
+            data_offset: 0,
+            metadata: parts.metadata.entries,
+            arrays: parts.metadata.arrays,
+            tensors: parts.tensors,
+        },
+        parts.files,
+    ))
 }
 
 /// What a release directory holds before any tensor is hashed.
@@ -1588,6 +1603,10 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
     let config_bytes = read_file(directory, "config.json")?;
     let config = json_of(&config_bytes, "config.json")?;
     let config = object(&config, "config.json")?;
+    // VoxCPM2 names its family by `architecture` and has no text model's `model_type`
+    if text_of(config, "architecture") == Some(voxcpm2::ARCHITECTURE) {
+        return voxcpm2::release_parts(directory, config_bytes, config);
+    }
     let text = match member(config, "text_config") {
         Some(text) => object(text, "config.json's `text_config`")?,
         None => config,
@@ -1601,7 +1620,7 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
         _ => {
             return Err(refused(format!(
                 "config.json's text model is `{model_type}`; a release directory is read for Gemma 4 \
-                 (`{}`) and Qwen4 MoE (`{}`)",
+                 (`{}`), Qwen4 MoE (`{}`) and VoxCPM2",
                 GEMMA4_TEXT_MODEL_TYPES.join("`, `"),
                 qwen4::TEXT_MODEL_TYPE
             )));
@@ -2252,6 +2271,8 @@ fn hash_tensors(
 mod qwen4;
 #[path = "release_tiktoken.rs"]
 mod tiktoken;
+#[path = "release_voxcpm2.rs"]
+mod voxcpm2;
 
 #[cfg(test)]
 mod gemma4_door_tests {

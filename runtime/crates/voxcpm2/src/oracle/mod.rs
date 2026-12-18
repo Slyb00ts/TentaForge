@@ -149,9 +149,8 @@ impl Oracle {
     /// A file that is not VoxCPM2 or whose tensors disagree with its keys.
     pub fn load(path: &Path) -> Result<Self, TtsRefusal> {
         let mut file = GgufTensors::open(path)?;
-        let shape = VoxShape::of_gguf(file.header())?;
-        let half = shape.base_lm.head_dim / 2;
-        let factors = file.floats("tslm.rope_short_factors", &[half])?;
+        let shape = VoxShape::of_tensors(&mut file)?;
+        let factors = shape.rope_short_factors.clone();
         let theta = shape.rope_theta;
         let lm = shape.base_lm.width;
         let local = shape.dit.width;

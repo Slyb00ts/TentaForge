@@ -1,6 +1,6 @@
 // =============================================================================
 // File: served_tests.rs
-// Description: Host tests of `served`: the shape a load's block states, the wire's noise and request, and the release read as a backend serves it.
+// Description: Host tests of `served`: the shape a load's block states, the wire's noise and request, the loader's half vectors, affine code words and channels-last convolutions, and the GGUF and MLX int4 releases read as a backend serves them.
 // Example: cargo test -p tenta-voxcpm2 served
 // =============================================================================
 
@@ -71,11 +71,36 @@ fn a_prefill_maps_onto_its_prompt_and_its_flow() {
 #[test]
 #[ignore = "reads the voxcpm2 release from the test models' directory"]
 fn the_release_reads_as_a_backend_serves_it() {
-    let mut file = GgufTensors::open(Path::new(tenta_test_models::cached(
-        "voxcpm2/voxcpm2-q8_0.gguf",
-    )))
-    .expect("the release");
-    let shape = VoxShape::of_gguf(file.header()).expect("the shape");
+    reads_as_served(
+        Path::new(tenta_test_models::cached("voxcpm2/voxcpm2-q8_0.gguf")),
+        Q8_PRODUCTS,
+    );
+}
+
+/// **The MLX int4 release read as a backend serves it**, through the release door: its matrices resident affine (a
+/// backend naming no affine product refuses it by tensor and type), its in-projections kept as code words and
+/// dequantised, its half norms widened and its channels-last convolutions turned and folded, as the GGUF's are.
+#[test]
+#[ignore = "reads the voxcpm2 MLX int4 release from the test models' directory"]
+fn the_mlx_int4_release_reads_as_a_backend_serves_it() {
+    let release = tenta_test_models::path("voxcpm2/mlx-int4");
+    let products = affine_products().expect("the products");
+    let model = reads_as_served(Path::new(&release), &products);
+    assert!(matches!(
+        model.planes.base.layers[0].qkv.form,
+        VoxPlaneForm::Affine(_)
+    ));
+    assert!(matches!(
+        model.planes.stop_head.form,
+        VoxPlaneForm::Affine(_)
+    ));
+    assert_eq!(model.planes.embed.form, VoxPlaneForm::F16);
+}
+
+/// The release at `path` read by the shared load under `products`, held to its shape; the model it answers.
+fn reads_as_served(path: &Path, products: &[VoxPlaneForm]) -> VoxResident {
+    let mut file = GgufTensors::open(path).expect("the release");
+    let shape = VoxShape::of_tensors(&mut file).expect("the shape");
     let block = shape.metadata_block().expect("the block");
     assert_eq!(
         VoxShape::of_metadata(&block).expect("the block's shape"),
@@ -94,7 +119,7 @@ fn the_release_reads_as_a_backend_serves_it() {
                     form: plane.form,
                     group_shift: if matches!(
                         plane.form,
-                        VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep
+                        VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep | VoxPlaneForm::Affine(_)
                     ) {
                         GROUP_SHIFT
                     } else {
@@ -106,13 +131,9 @@ fn the_release_reads_as_a_backend_serves_it() {
             )
         })
         .collect();
-    let model = VoxResident::of_planes(
-        shape.clone(),
-        &planes,
-        &HostWeights(&arena.bytes),
-        Q8_PRODUCTS,
-    )
-    .expect("the served model");
+    let model =
+        VoxResident::of_planes(shape.clone(), &planes, &HostWeights(&arena.bytes), products)
+            .expect("the served model");
     assert_eq!(model.planes.base.layers.len(), shape.base_lm.layers);
     assert_eq!(model.planes.dit.layers.len(), shape.dit.layers);
     assert_eq!(model.planes.vae.blocks.len(), shape.vae.decoder_rates.len());
@@ -141,9 +162,11 @@ fn the_release_reads_as_a_backend_serves_it() {
     // a plane absent is refused by name
     let mut short = planes.clone();
     short.remove("stop.head.weight");
-    let refusal = VoxResident::of_planes(shape, &short, &HostWeights(&arena.bytes), Q8_PRODUCTS)
-        .expect_err("a plane absent");
+    let refusal =
+        VoxResident::of_planes(shape.clone(), &short, &HostWeights(&arena.bytes), products)
+            .expect_err("a plane absent");
     assert!(refusal.0.contains("stop.head.weight"), "{}", refusal.0);
+    model
 }
 
 /// **A product plane of a form the backend does not compute is refused by tensor and type**: a `Q4_K` step plane under
@@ -172,6 +195,7 @@ fn a_product_the_backend_does_not_compute_is_refused_by_name_and_type() {
         planes: &planes,
         weights: &ZeroWeights,
         products,
+        derived: RefCell::default(),
     };
     let refusal = look(Q8_PRODUCTS).product(name).expect_err("Q4_K under Q8");
     assert_eq!(
@@ -218,6 +242,7 @@ fn a_q4_0_in_projection_is_dequantised() {
         planes: &planes,
         weights: &HostWeights(&bytes),
         products: Q8_PRODUCTS,
+        derived: RefCell::default(),
     };
     let values = look
         .dequantised("locdit.in_proj.weight", 2, 32)
@@ -230,4 +255,169 @@ fn a_q4_0_in_projection_is_dequantised() {
         look.dequantised("locdit.in_proj.weight", 2, 64).is_err(),
         "another shape"
     );
+}
+
+/// A plane of `form` lying at `offset`, `bytes` long, `rows × cols`.
+const fn plane_at(
+    offset: usize,
+    bytes: usize,
+    form: VoxPlaneForm,
+    (rows, cols): (usize, usize),
+) -> PlaneAt {
+    PlaneAt {
+        offset,
+        bytes,
+        form,
+        group_shift: 0,
+        rows,
+        cols,
+    }
+}
+
+/// **An affine matrix kept as its code words is dequantised as MLX reads it**: `scale · q + bias` a group, its 4-bit
+/// codes the row's little-endian word stream's, its half pairs from its `.scales` and `.biases` planes beside it.
+///
+/// **Mutation caught.** Codes read high nibble first, a pair of another group, or a bias subtracted.
+#[test]
+fn an_affine_in_projection_kept_as_code_words_is_dequantised() {
+    // two rows of 64 values, one group a row: row r's code at column c is (c + r) % 16
+    let mut bytes = Vec::new();
+    for row in 0..2_u32 {
+        for word in 0..8_u32 {
+            let mut packed = 0_u32;
+            for nibble in 0..8 {
+                packed |= ((word * 8 + nibble + row) % 16) << (4 * nibble);
+            }
+            bytes.extend_from_slice(&packed.to_le_bytes());
+        }
+    }
+    let halves = |values: [f32; 2]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|v| tenta_quant::f32_to_fp16(*v).to_le_bytes())
+            .collect()
+    };
+    let scales_at = bytes.len();
+    bytes.extend(halves([0.5, 2.0]));
+    let biases_at = bytes.len();
+    bytes.extend(halves([-1.0, 3.0]));
+    let name = "locenc.in_proj.weight";
+    let planes = BTreeMap::from([
+        (
+            name.to_owned(),
+            plane_at(0, 64, VoxPlaneForm::AffineCodes, (2, 8)),
+        ),
+        (
+            "locenc.in_proj.scales".to_owned(),
+            plane_at(scales_at, 4, VoxPlaneForm::F16, (2, 1)),
+        ),
+        (
+            "locenc.in_proj.biases".to_owned(),
+            plane_at(biases_at, 4, VoxPlaneForm::F16, (2, 1)),
+        ),
+    ]);
+    let look = Lookup {
+        planes: &planes,
+        weights: &HostWeights(&bytes),
+        products: Q8_PRODUCTS,
+        derived: RefCell::default(),
+    };
+    let values = look.dequantised(name, 2, 64).expect("affine codes");
+    for (at, value) in values.iter().enumerate() {
+        let (row, column) = (at / 64, at % 64);
+        let code = ((column + row) % 16) as f32;
+        let expected = if row == 0 {
+            0.5 * code - 1.0
+        } else {
+            2.0 * code + 3.0
+        };
+        assert_eq!(
+            value.to_bits(),
+            expected.to_bits(),
+            "row {row} column {column}"
+        );
+    }
+    assert!(
+        look.dequantised(name, 2, 48).is_err(),
+        "a width the words are no whole codes of"
+    );
+}
+
+/// **A half vector is widened exactly into the derived values**, an `f32` one read where it lies.
+///
+/// **Mutation caught.** A half plane refused, or read in place as `f32`.
+#[test]
+fn a_half_vector_is_widened_into_the_derived_values() {
+    let values = [1.5_f32, -0.25, 65504.0, 0.0];
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|v| tenta_quant::f32_to_fp16(*v).to_le_bytes())
+        .collect();
+    let planes = BTreeMap::from([(
+        "tslm.output_norm.weight".to_owned(),
+        plane_at(0, 8, VoxPlaneForm::F16, (1, 4)),
+    )]);
+    let look = Lookup {
+        planes: &planes,
+        weights: &HostWeights(&bytes),
+        products: Q8_PRODUCTS,
+        derived: RefCell::default(),
+    };
+    let floats = look
+        .floats("tslm.output_norm.weight", 4)
+        .expect("a half vector");
+    assert_eq!(floats.of, FloatsIn::Derived);
+    let derived = look.derived.into_inner().values;
+    assert_eq!(&derived[floats.offset / 4..floats.offset / 4 + 4], &values);
+}
+
+/// **A release's folded channels-last convolution is turned into PyTorch's layout**, a weight-normed one folded: the
+/// two roads answer one layout.
+///
+/// **Mutation caught.** The release's weight read in its own layout, or a transposed one turned as a plain one.
+#[test]
+fn a_release_s_channels_last_convolution_reads_as_the_gguf_s_fold() {
+    // a convolution of 2 outputs, 3 taps and 2 inputs, its release value at (o, k, i) o·100 + k·10 + i
+    let (outputs, kernel, inputs) = (2_usize, 3_usize, 2_usize);
+    let release: Vec<f32> = (0..outputs)
+        .flat_map(|o| {
+            (0..kernel).flat_map(move |k| (0..inputs).map(move |i| (o * 100 + k * 10 + i) as f32))
+        })
+        .collect();
+    let bytes: Vec<u8> = release.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let planes = BTreeMap::from([(
+        "vae.dec.layer.0.weight".to_owned(),
+        plane_at(0, bytes.len(), VoxPlaneForm::F32, (1, release.len())),
+    )]);
+    let look = Lookup {
+        planes: &planes,
+        weights: &HostWeights(&bytes),
+        products: Q8_PRODUCTS,
+        derived: RefCell::default(),
+    };
+    let conv = look
+        .folded(
+            "vae.dec.layer.0",
+            outputs,
+            inputs * kernel,
+            ConvLayout::Conv { kernel },
+        )
+        .expect("a convolution");
+    let up = look
+        .folded(
+            "vae.dec.layer.0",
+            inputs,
+            outputs * kernel,
+            ConvLayout::Transposed { kernel },
+        )
+        .expect("a transposed convolution");
+    for o in 0..outputs {
+        for k in 0..kernel {
+            for i in 0..inputs {
+                let value = (o * 100 + k * 10 + i) as f32;
+                assert_eq!(conv[(o * inputs + i) * kernel + k], value);
+                assert_eq!(up[(i * outputs + o) * kernel + k], value);
+            }
+        }
+    }
 }

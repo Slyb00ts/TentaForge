@@ -1,13 +1,14 @@
 // =============================================================================
 // File: weights.rs
-// Description: VoxCPM2's tensors read from a GGUF file by name: matrices kept in their own encoding and read a row at a time as f32, vectors as f32, the AudioVAE's weight-normed convolutions folded.
+// Description: VoxCPM2's tensors read from a GGUF file or a release directory (the door's) by name: matrices kept in their own encoding (an MLX affine one's values MLX's) and read a row at a time as f32, vectors as f32, the AudioVAE's weight-normed convolutions folded or a release's folded channels-last ones turned.
 // Example: let mut file = GgufTensors::open(path)?; let q = file.matrix("tslm.blk.0.attn_q.weight", 2048, 2048)?;
 // =============================================================================
 
 //! A matrix keeps the file's encoding (`Q8_0`, `Q4_K`, `Q4_0`, `F16`, `BF16` or `F32`) and gives one row at a
 //! time as `f32`: every value is the encoding's own (`Q8_0`: the block's half-precision scale times the code, in
 //! `f32`; `Q4_K` and `Q4_0` as the `tenta-quant` registry's one definition of ggml's blocks decodes them, [`Q4Blocks`]),
-//! so a row read here is the row every backend's kernel reads. The AudioVAE's convolutions are
+//! so a row read here is the row every backend's kernel reads; an MLX release's affine matrix (its code words, `.scales`
+//! and `.biases`) is read as its values, `scale · q + bias` in `f32` ([`affine_values`]). The AudioVAE's convolutions are
 //! stored as weight norm's two parts (`weight_g`, `weight_v`) and folded once at the load: `w = g · v /
 //! ‖v‖`, the norm over every axis but the first of PyTorch's layout, which is a convolution's output
 //! channel and a transposed convolution's input channel (`torch.nn.utils.weight_norm`'s `dim = 0`).
@@ -19,7 +20,8 @@ use std::path::Path;
 
 use tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES;
 use tenta_model_formats::{
-    GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput, QuantizationType, TensorDescriptor,
+    GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput, QuantizationType, ReleaseFiles,
+    TensorDescriptor, is_release_directory, open_release,
 };
 use tenta_quant::{
     K_QUANT_ELEMENTS, Q4_0_ELEMENTS, Q4_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, Q8_0_ELEMENTS,
@@ -236,21 +238,42 @@ impl WeightMatrix {
     }
 }
 
-/// **A GGUF file's tensors by name**, read from the file on demand.
+/// Where a model's tensors' bytes lie: a GGUF file, or a release directory's stream (the door's, ADR-0070).
+enum TensorBytes {
+    File(File),
+    Release(ReleaseFiles),
+}
+
+/// **A model's tensors by name**, read on demand: a `voxcpm2` GGUF file's, or a release directory's as the door reads it
+/// (its keys and tensor directory the GGUF's, `tenta_model_formats::open_release`).
 pub struct GgufTensors {
-    file: File,
+    bytes: TensorBytes,
     data_offset: u64,
     header: GgufHeader,
     by_name: HashMap<String, TensorDescriptor>,
 }
 
 impl GgufTensors {
-    /// Opens `path` and reads its header and tensor directory.
+    /// Opens `path`, a GGUF file or a release directory, and reads its header and tensor directory.
     ///
     /// # Errors
     ///
-    /// A file that cannot be opened or whose header the reader refuses.
+    /// A file that cannot be opened or whose header the reader refuses, or a directory the door refuses.
     pub fn open(path: &Path) -> Result<Self, TtsRefusal> {
+        if is_release_directory(path) {
+            let (header, files) = open_release(path)
+                .map_err(|cause| refused(format!("the release is refused: {cause}")))?;
+            let by_name = tenta_model_formats::GgufMetadata::tensors(&header)
+                .iter()
+                .map(|tensor| (tensor.name.clone(), tensor.clone()))
+                .collect();
+            return Ok(Self {
+                bytes: TensorBytes::Release(files),
+                data_offset: 0,
+                header,
+                by_name,
+            });
+        }
         let mut original = GgufReadConstruction::holding(
             GgufReadInput::<File>::Path {
                 path: path.to_path_buf(),
@@ -266,7 +289,7 @@ impl GgufTensors {
             .map(|tensor| (tensor.name.clone(), tensor.clone()))
             .collect();
         Ok(Self {
-            file,
+            bytes: TensorBytes::File(file),
             data_offset: header.data_offset(),
             header,
             by_name,
@@ -322,14 +345,18 @@ impl GgufTensors {
         let length = usize::try_from(tensor.byte_len)
             .map_err(|_| refused(format!("`{name}` is past this host's memory")))?;
         let mut bytes = vec![0u8; length];
-        self.file
-            .seek(SeekFrom::Start(self.data_offset + tensor.relative_offset))
-            .and_then(|_| self.file.read_exact(&mut bytes))
-            .map_err(|error| refused(format!("`{name}` cannot be read: {error}")))?;
+        let at = self.data_offset + tensor.relative_offset;
+        match &mut self.bytes {
+            TensorBytes::File(file) => file
+                .seek(SeekFrom::Start(at))
+                .and_then(|_| file.read_exact(&mut bytes)),
+            TensorBytes::Release(files) => files.read_exact_at(&mut bytes, at),
+        }
+        .map_err(|error| refused(format!("`{name}` cannot be read: {error}")))?;
         Ok((tensor, bytes))
     }
 
-    /// The tensor `name` as a `rows × cols` matrix in its own encoding.
+    /// The tensor `name` as a `rows × cols` matrix in its own encoding, an MLX affine matrix as its values.
     ///
     /// # Errors
     ///
@@ -341,6 +368,22 @@ impl GgufTensors {
         cols: usize,
     ) -> Result<WeightMatrix, TtsRefusal> {
         let (tensor, bytes) = self.read(name)?;
+        if tensor.quantization == QuantizationType::I32 {
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            let scales = self.affine_pairs(&format!("{stem}.scales"), rows)?;
+            let biases = self.affine_pairs(&format!("{stem}.biases"), rows)?;
+            if tensor.dimensions.get(1) != Some(&(rows as u64)) {
+                return Err(refused(format!(
+                    "`{name}` is {:?}, not {rows} rows of code words",
+                    tensor.dimensions
+                )));
+            }
+            return Ok(WeightMatrix::of_f32(
+                rows,
+                cols,
+                affine_values(name, &bytes, (rows, cols), &scales, &biases)?,
+            ));
+        }
         if tensor.dimensions != [cols as u64, rows as u64] {
             return Err(refused(format!(
                 "`{name}` is {:?}, not [{cols}, {rows}]",
@@ -355,7 +398,7 @@ impl GgufTensors {
     }
 
     /// The tensor `name` as `f32` values in PyTorch's layout, checked against `shape` (PyTorch's order:
-    /// the file's dimensions reversed).
+    /// the file's dimensions reversed, axes of one aside).
     ///
     /// # Errors
     ///
@@ -363,7 +406,14 @@ impl GgufTensors {
     pub fn floats(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>, TtsRefusal> {
         let (tensor, bytes) = self.read(name)?;
         let file_shape: Vec<u64> = shape.iter().rev().map(|axis| *axis as u64).collect();
-        if tensor.dimensions != file_shape {
+        // axes of one are no shape: a release keeps a vector as `[1, 1, n]` where the GGUF keeps `[n]`
+        let squeezed = |dims: &[u64]| {
+            dims.iter()
+                .copied()
+                .filter(|axis| *axis != 1)
+                .collect::<Vec<_>>()
+        };
+        if squeezed(&tensor.dimensions) != squeezed(&file_shape) {
             return Err(refused(format!(
                 "`{name}` is {:?}, not {file_shape:?}",
                 tensor.dimensions
@@ -379,15 +429,47 @@ impl GgufTensors {
         Ok(matrix.to_f32())
     }
 
-    /// **A weight-normed convolution folded**: `{stem}.weight_g` and `{stem}.weight_v` of PyTorch's shape
-    /// `shape` (`[out, in / groups, kernel]` for a convolution, `[in, out, kernel]` for a transposed one),
-    /// `w = g · v / ‖v‖` with the norm over each slice of the first axis.
+    /// An affine matrix's `rows` rows of half pairs (`name` its `.scales` or `.biases`) as `f32`.
+    fn affine_pairs(&mut self, name: &str, rows: usize) -> Result<Vec<f32>, TtsRefusal> {
+        let (tensor, bytes) = self.read(name)?;
+        let groups = tensor.dimensions.first().copied().unwrap_or(0) as usize;
+        if tensor.dimensions != [groups as u64, rows as u64] {
+            return Err(refused(format!(
+                "`{name}` is {:?}, not pairs of {rows} rows",
+                tensor.dimensions
+            )));
+        }
+        let matrix = WeightMatrix {
+            rows,
+            cols: groups,
+            values: encoded(name, tensor.quantization, bytes, groups)?,
+        };
+        Ok(matrix.to_f32())
+    }
+
+    /// **A convolution's weight in PyTorch's layout** `shape` (`[out, in / groups, kernel]` for a convolution,
+    /// `[in, out, kernel]` for a `transposed` one): a weight-normed one's `{stem}.weight_g` and `{stem}.weight_v`
+    /// folded, `w = g · v / ‖v‖` with the norm over each slice of the first axis; a release's folded `{stem}.weight`
+    /// (channels-last, MLX's) turned back ([`crate::mlx`]).
     ///
     /// # Errors
     ///
-    /// Either part absent or of another shape.
-    pub fn weight_normed(&mut self, stem: &str, shape: [usize; 3]) -> Result<Vec<f32>, TtsRefusal> {
+    /// The parts absent or of another shape.
+    pub fn weight_normed(
+        &mut self,
+        stem: &str,
+        shape: [usize; 3],
+        transposed: bool,
+    ) -> Result<Vec<f32>, TtsRefusal> {
         let [first, second, third] = shape;
+        if !self.holds(&format!("{stem}.weight_g")) {
+            let stored = self.counted(&format!("{stem}.weight"), first * second * third)?;
+            return if transposed {
+                crate::mlx::transposed_channels_last_to_torch(&stored, (second, third, first))
+            } else {
+                crate::mlx::channels_last_to_torch(&stored, (first, third, second))
+            };
+        }
         let gain = self.counted(&format!("{stem}.weight_g"), first)?;
         let mut direction = self.counted(&format!("{stem}.weight_v"), first * second * third)?;
         fold_weight_norm(&gain, &mut direction, second * third);
@@ -432,6 +514,63 @@ fn halves_of(bytes: &[u8]) -> Vec<u16> {
 }
 
 /// A tensor's bytes in its encoding, its rows `row` values long.
+/// **An MLX affine matrix's values** (`name`, `rows × cols`): its code `words` (each row a little-endian stream of
+/// codes of `words · 32 / cols` bits, the first code in the lowest bits) and its `scales` and `biases` (`rows ×
+/// groups`, each group `cols / groups` columns), each value MLX's `scale · q + bias` correctly rounded in `f32` (one
+/// `fma`), the value the affine kernels read. The loader's dequantisation and the oracle's both read it.
+///
+/// # Errors
+///
+/// Words that are not whole codes of the width, a code width outside 2 to 8 bits, or pairs of no whole group.
+pub fn affine_values(
+    name: &str,
+    words: &[u8],
+    (rows, cols): (usize, usize),
+    scales: &[f32],
+    biases: &[f32],
+) -> Result<Vec<f32>, TtsRefusal> {
+    let row_bytes = words.len().checked_div(rows).unwrap_or(0);
+    let bits = (row_bytes * 8).checked_div(cols).unwrap_or(0);
+    let groups = scales.len().checked_div(rows).unwrap_or(0);
+    if rows == 0
+        || words.len() != rows * row_bytes
+        || !row_bytes.is_multiple_of(4)
+        || row_bytes * 8 != bits * cols
+        || !(2..=8).contains(&bits)
+        || groups == 0
+        || scales.len() != rows * groups
+        || biases.len() != scales.len()
+        || !cols.is_multiple_of(groups)
+    {
+        return Err(refused(format!(
+            "`{name}` is {} bytes of words and {} pairs, not {rows} x {cols} affine values",
+            words.len(),
+            scales.len()
+        )));
+    }
+    let group = cols / groups;
+    let mask = (1_u64 << bits) - 1;
+    let mut values = Vec::with_capacity(rows * cols);
+    let pairs = scales.chunks_exact(groups).zip(biases.chunks_exact(groups));
+    for (stream, (scales, biases)) in words.chunks_exact(row_bytes).zip(pairs) {
+        for column in 0..cols {
+            let bit = column * bits;
+            // the eight bytes from the code's first, past the row's end read as zeros
+            let mut window = [0_u8; 8];
+            for (to, from) in window.iter_mut().zip(stream.iter().skip(bit / 8)) {
+                *to = *from;
+            }
+            let code = (u64::from_le_bytes(window) >> (bit % 8)) & mask;
+            let (scale, bias) = scales
+                .get(column / group)
+                .zip(biases.get(column / group))
+                .ok_or_else(|| refused(format!("`{name}` has no pair of column {column}")))?;
+            values.push(scale.mul_add(code as f32, *bias));
+        }
+    }
+    Ok(values)
+}
+
 fn encoded(
     name: &str,
     quantization: QuantizationType,

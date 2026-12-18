@@ -1,17 +1,22 @@
 // =============================================================================
 // File: voxcpm2.rs
-// Description: VoxCPM2's resident profile metadata (ADR-0016 amendment of 2026-12-18, ADR-0071): the VoxCPM2 block of metadata version 11, the one placement rule of a tensor in the weights span, the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
+// Description: VoxCPM2's resident profile metadata (ADR-0016 amendment of 2026-12-18, ADR-0071): the VoxCPM2 block of metadata version 12, the one placement rule of a tensor in the weights span (a GGUF's or an MLX release's), the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
 // Example: let placement = vox_placement(VOX_Q8_0, &[2048, 6144], length)?;
 // =============================================================================
 
-//! **What this module is.** `voxcpm2` (profile kind 17, schedule class 6): every tensor of a `voxcpm2` GGUF in one
-//! weights span, in the order `tenta_voxcpm2::resident::ResidentArena` lays them, each on a 256-byte boundary. A `Q8_0`
-//! matrix whose rows are whole 256-value steps is resident in ADR-0016's Q8 step, and a `Q4_K` matrix (always whole
-//! steps) in the mixed profile's `Q4_K` step, both with rows interleaved by 32 and padded to 32; every other tensor is
-//! kept as the file stores it (`Q8_0`, `Q4_0`, `F16`, `F32`). The constants span holds the metadata alone.
+//! **What this module is.** `voxcpm2` (profile kind 17, schedule class 6): every tensor of a `voxcpm2` GGUF or MLX
+//! release in one weights span, in the order `tenta_voxcpm2::resident::ResidentArena` lays them, each on a 256-byte
+//! boundary. A `Q8_0` matrix whose rows are whole 256-value steps is resident in ADR-0016's Q8 step, and a `Q4_K` matrix
+//! (always whole steps) in the mixed profile's `Q4_K` step, both with rows interleaved by 32 and padded to 32; an MLX
+//! affine matrix (4 bits at a group of 64, version 3) whose rows are whole 128-value steps is resident in the affine
+//! layout with its pairs in the release's own half width ([`vox_affine_placement`]), its `.scales` and `.biases` owning
+//! no bytes; every other tensor is kept as the file stores it (`Q8_0`, `Q4_0`, `F16`, `F32`, an affine matrix's code
+//! words with its two sidecars beside them). The constants span holds the metadata alone.
 //! The VoxCPM2 block carries what a backend needs to cut its engine with no file reader: the four stacks' shapes, the
-//! patch, the scalar quantizer, the AudioVAE, the sample rates and the special tokens. There are no layer records and no
-//! regions: a backend finds a plane by its own name, and a seat's keys, values and stream state are records of `P`.
+//! patch, the scalar quantizer, the AudioVAE, the sample rates, the special tokens and the rotation's LongRoPE short
+//! factors (metadata version 12: the GGUF's `tslm.rope_short_factors` plane, or `config.json`'s). There are no layer
+//! records and no regions: a backend finds a plane by its own name, and a seat's keys, values and stream state are
+//! records of `P`.
 //!
 //! **One placement rule.** [`vox_placement`] decides where a tensor lands from the profile's recipe rows; the arena's
 //! builder and this validation both call it, and [`vox_plane_offset`] is the one packing rule. The order of the planes is
@@ -20,14 +25,20 @@
 
 use super::{
     ConstructorLayout, MAX_SOURCES, ResidentMetadata, ResidentMetadataContext,
-    ResidentMetadataSource, WEIGHTS_SPAN_KIND, align_up, is_zero,
+    ResidentMetadataSource, WEIGHTS_SPAN_KIND, affine_setting, affine_sidecar_names, align_up,
+    is_affine_sidecar, is_zero,
 };
-use crate::{ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, refusal};
+use crate::{
+    AFFINE_STEP_COLUMNS, AffineResident, AffineScaleEncoding, ExecutionArtifactResult, Reader,
+    ResidentFormatRecipe, Writer, refusal,
+};
 use tenta_core_types::{ContentHash, ModelShape};
 
-/// The domain of metadata version 11, which only this profile carries: one byte longer than the domains of versions 1
+/// The domain of metadata version 12, which only this profile carries: one byte longer than the domains of versions 1
 /// to 9, as version 10's.
-pub const VOX_METADATA_DOMAIN: &[u8; 28] = b"tentaforge-model-metadata/11";
+pub const VOX_METADATA_DOMAIN: &[u8; 28] = b"tentaforge-model-metadata/12";
+/// The metadata version of the VoxCPM2 block.
+pub const VOX_METADATA_VERSION: u32 = 12;
 /// The family a VoxCPM2 file declares (`general.architecture`) and its manifest names.
 pub const VOX_ARCHITECTURE: &str = "voxcpm2";
 /// The speech-patch schedule (ADR-0016 amendment of 2026-12-18).
@@ -40,6 +51,13 @@ pub const VOX_Q8_STEP: u32 = 6;
 pub const VOX_Q4_K: u32 = 3;
 pub const VOX_Q4K_STEP: u32 = 7;
 pub const VOX_Q4_0: u32 = tenta_core_types::encoding_code::Q4_0_SOURCE;
+/// An MLX affine matrix's code words as stored (`u32` words, eight 4-bit codes each), and the affine resident layout.
+pub const VOX_AFFINE_CODES: u32 = tenta_core_types::encoding_code::MLX_AFFINE_SOURCE;
+pub const VOX_AFFINE: u32 = tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT;
+/// **The one affine setting the profile lays out** (version 3): 4 bits a code at a group of 64, aufklarer's
+/// `VoxCPM2-MLX-int4`. A release of another setting is refused by tensor.
+pub const VOX_AFFINE_BITS: u32 = 4;
+pub const VOX_AFFINE_GROUP: usize = 64;
 /// Every plane starts on this boundary.
 pub const VOX_PLANE_ALIGNMENT: u64 = 256;
 /// The metadata's alignment in the constants span.
@@ -56,6 +74,8 @@ const MAX_LENGTH: u32 = 1 << 20;
 const MAX_RATES: usize = 16;
 const MAX_RATE: u32 = 64;
 const MAX_SAMPLE_RATE: u32 = 192_000;
+/// The most rotation factors a block lists: half the widest head.
+const MAX_FACTORS: usize = MAX_HEAD_DIM as usize / 2;
 /// The words of a stack, and of the block before its first list.
 const STACK_WORDS: usize = 8;
 const HEADER_WORDS: usize = 4 * STACK_WORDS + 8 + 4;
@@ -133,7 +153,7 @@ impl VoxStackMetadata {
     }
 }
 
-/// **The VoxCPM2 block of metadata version 11.**
+/// **The VoxCPM2 block of metadata version 12.**
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoxMetadata {
     /// The base LM (`tslm`), the residual LM (`ralm`), the local encoder (`locenc`) and the local DiT (`locdit`).
@@ -171,12 +191,16 @@ pub struct VoxMetadata {
     pub audio_end: u32,
     pub ref_start: u32,
     pub ref_end: u32,
+    /// The base LM's LongRoPE short factors as `f32` bits, `head_dim / 2` of them: the GGUF's
+    /// `tslm.rope_short_factors` plane, or the release's `config.json` (`lm_config.rope_scaling.short_factor`).
+    pub rope_short_factors: Vec<u32>,
 }
 
 impl VoxMetadata {
     /// Admits a block: every count and width bounded, every stack sound, the two LMs one key/value kind (their keys and
     /// values are one block table, ADR-0071 §4), the decoder's latent width the patch's, the scales finite and positive, the rate lists bounded and the
-    /// boundaries ascending, and the four special tokens distinct words of the vocabulary.
+    /// boundaries ascending, the four special tokens distinct words of the vocabulary, and a finite positive rotation
+    /// factor for every pair of the base LM's head.
     pub fn admit(&self) -> ExecutionArtifactResult<()> {
         if ![self.base_lm, self.residual_lm, self.encoder, self.dit]
             .iter()
@@ -252,6 +276,13 @@ impl VoxMetadata {
                 "the VoxCPM2 special tokens are not distinct words of the vocabulary",
             ));
         }
+        if self.rope_short_factors.len() * 2 != self.base_lm.head_dim as usize
+            || !self.rope_short_factors.iter().copied().all(positive)
+        {
+            return Err(refusal(
+                "the VoxCPM2 rotation factors are not one finite positive value a pair of the head",
+            ));
+        }
         Ok(())
     }
 
@@ -314,6 +345,8 @@ impl VoxMetadata {
             self.ref_start,
             self.ref_end,
         ]);
+        words.push(self.rope_short_factors.len() as u32);
+        words.extend(&self.rope_short_factors);
         words
     }
 
@@ -363,18 +396,21 @@ impl VoxMetadata {
             return Err(refusal("the VoxCPM2 block is truncated"));
         };
         // A list's count is bounded before anything is allocated for it.
-        let list = |reader: &mut Reader<'_>| -> ExecutionArtifactResult<Vec<u32>> {
+        let list = |reader: &mut Reader<'_>, most: usize| -> ExecutionArtifactResult<Vec<u32>> {
             let count = reader.u32()? as usize;
-            if count > MAX_RATES || count.saturating_mul(4) > reader.remaining() {
+            if count > most || count.saturating_mul(4) > reader.remaining() {
                 return Err(refusal("a VoxCPM2 list's count is invalid"));
             }
             (0..count).map(|_| reader.u32()).collect()
         };
-        let vae_decoder_rates = list(reader)?;
-        let vae_encoder_rates = list(reader)?;
+        let vae_decoder_rates = list(reader, MAX_RATES)?;
+        let vae_encoder_rates = list(reader, MAX_RATES)?;
         let reference_rate = reader.u32()?;
         let out_rate = reader.u32()?;
-        let sr_boundaries = list(reader)?;
+        let sr_boundaries = list(reader, MAX_RATES)?;
+        let [audio_start, audio_end, ref_start, ref_end] =
+            [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?];
+        let rope_short_factors = list(reader, MAX_FACTORS)?;
         Ok(Self {
             base_lm: stack(0)?,
             residual_lm: stack(1)?,
@@ -401,14 +437,16 @@ impl VoxMetadata {
             reference_rate,
             out_rate,
             sr_boundaries,
-            audio_start: reader.u32()?,
-            audio_end: reader.u32()?,
-            ref_start: reader.u32()?,
-            ref_end: reader.u32()?,
+            audio_start,
+            audio_end,
+            ref_start,
+            ref_end,
+            rope_short_factors,
         })
     }
 
-    /// The block's encoded length: the header, the three lists behind their counts, the two rates and the four tokens.
+    /// The block's encoded length: the header, the three lists behind their counts, the two rates, the four tokens and
+    /// the rotation factors behind their count.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         (HEADER_WORDS
@@ -417,7 +455,9 @@ impl VoxMetadata {
             + self.vae_encoder_rates.len()
             + 2
             + self.sr_boundaries.len()
-            + 4)
+            + 4
+            + 1
+            + self.rope_short_factors.len())
             * 4
     }
 }
@@ -439,7 +479,9 @@ pub struct VoxPlacement {
 /// **The one placement rule** (ADR-0016 amendment of 2026-12-18): a tensor of `dimensions` (the file's order, the first
 /// the columns, the rest the rows) stored in `source_encoding` as `source_length` bytes. A source row whose columns are
 /// whole blocks of a recipe row that groups (`3 → 7`, `9 → 6`) is resident in that row's step; any other is kept by the row that
-/// keeps its encoding. The source's length must be its rows of whole blocks of its kept row.
+/// keeps its encoding. The source's length must be its rows of whole blocks of its kept row. An MLX affine matrix's code
+/// words (`184`, its first dimension words) are kept here as stored; whether they are instead resident in the affine
+/// layout is [`vox_affine_placement`]'s, which reads their sidecars too.
 ///
 /// # Errors
 ///
@@ -484,9 +526,12 @@ pub fn vox_placement(
     let word = |value: u64| {
         u32::try_from(value).map_err(|_| refusal("a VoxCPM2 tensor's figure is past a word"))
     };
-    let step = recipes
-        .iter()
-        .find(|row| row.source_encoding == source_encoding && row.group_shift != 0 && whole(row));
+    let step = recipes.iter().find(|row| {
+        row.source_encoding == source_encoding
+            && row.destination_encoding != VOX_AFFINE
+            && row.group_shift != 0
+            && whole(row)
+    });
     Ok(match step {
         Some(row) => {
             let padded = rows.next_multiple_of(u64::from(row.row_padding_multiple));
@@ -518,6 +563,199 @@ pub fn vox_placement(
     })
 }
 
+/// **Where an MLX affine matrix lands** (profile version 3): its code words of `codes_dimensions` (`[words, rows]`, the
+/// file's order) stored as `codes_length` bytes, its `.scales` and `.biases` of `scale_dimensions` (`[groups, rows]`) in
+/// `scale_encoding`. The setting is the profile's one ([`VOX_AFFINE_BITS`] at [`VOX_AFFINE_GROUP`]) and the pairs stay in
+/// the release's own half width (`F16` or `BF16`; an `F32` pair has no row). A matrix whose columns are whole 128-value
+/// steps is resident in the affine layout, rows interleaved by 32 and padded to 128 (`Some`); any other (the 64-wide
+/// in-projections) is kept as stored, its sidecars kept beside it (`None`, [`vox_placement`] places each).
+///
+/// # Errors
+///
+/// Codes or scales that are not the profile's setting over one matrix, pairs in another width, a length that is not the
+/// codes', or a figure past a word.
+pub fn vox_affine_placement(
+    codes_dimensions: &[u64],
+    codes_length: u64,
+    scale_dimensions: &[u64],
+    scale_encoding: u32,
+) -> ExecutionArtifactResult<Option<VoxPlacement>> {
+    let (&[words, rows], &[groups, scale_rows]) = (codes_dimensions, scale_dimensions) else {
+        return Err(refusal("a VoxCPM2 affine matrix's dimensions are invalid"));
+    };
+    let columns = words
+        .checked_mul(32)
+        .map(|bits| bits / u64::from(VOX_AFFINE_BITS))
+        .ok_or_else(|| refusal("a VoxCPM2 affine matrix's columns overflow"))?;
+    if rows == 0
+        || scale_rows != rows
+        || columns == 0
+        || groups.checked_mul(VOX_AFFINE_GROUP as u64) != Some(columns)
+        || words
+            .checked_mul(rows)
+            .and_then(|value| value.checked_mul(4))
+            != Some(codes_length)
+    {
+        return Err(refusal(
+            "a VoxCPM2 affine matrix is not 4 bits at a group of 64, the one setting the profile lays out",
+        ));
+    }
+    let header = header_of(scale_encoding).ok_or_else(|| {
+        refusal(
+            "a VoxCPM2 affine matrix's scales are not half values: the profile keeps the release's half pairs",
+        )
+    })?;
+    if !columns.is_multiple_of(AFFINE_STEP_COLUMNS as u64) {
+        return Ok(None);
+    }
+    let layout = affine_setting(columns, codes_dimensions, scale_dimensions)?.with_header(header);
+    let recipes = crate::vox_format_recipes();
+    let row = recipes
+        .iter()
+        .find(|row| {
+            row.source_encoding == VOX_AFFINE_CODES
+                && row.destination_encoding == VOX_AFFINE
+                && row.block_elements as usize == AFFINE_STEP_COLUMNS
+                && row.block_bytes as usize == layout.step_bytes()
+                && row.scale_prefix_bytes as usize == layout.header_bytes()
+                && row.value_bytes as usize == layout.code_bytes()
+        })
+        .ok_or_else(|| refusal("a VoxCPM2 affine matrix's setting has no profile row"))?;
+    let word = |value: u64| {
+        u32::try_from(value).map_err(|_| refusal("a VoxCPM2 tensor's figure is past a word"))
+    };
+    let padded = rows.next_multiple_of(u64::from(row.row_padding_multiple));
+    let steps = columns / AFFINE_STEP_COLUMNS as u64;
+    Ok(Some(VoxPlacement {
+        encoding: VOX_AFFINE,
+        rows: word(padded)?,
+        columns: word(columns)?,
+        groups: word(steps)?,
+        group_shift: row.group_shift,
+        row_padding: word(padded - rows)?,
+        block_bytes: row.block_bytes,
+        length: padded
+            .checked_mul(steps)
+            .and_then(|value| value.checked_mul(u64::from(row.block_bytes)))
+            .ok_or_else(|| refusal("a VoxCPM2 tensor's length overflows"))?,
+    }))
+}
+
+/// **A resident affine matrix's sidecar's place**: no bytes of its own (its pairs are written into its codes' steps), at
+/// its codes' offset.
+#[must_use]
+pub const fn vox_sidecar_placement() -> VoxPlacement {
+    VoxPlacement {
+        encoding: VOX_AFFINE,
+        rows: 0,
+        columns: 0,
+        groups: 0,
+        group_shift: 0,
+        row_padding: 0,
+        block_bytes: 0,
+        length: 0,
+    }
+}
+
+/// The header of an affine matrix whose sidecars are of the profile's code `encoding`: their own half width.
+const fn header_of(encoding: u32) -> Option<AffineScaleEncoding> {
+    match encoding {
+        VOX_F16 => Some(AffineScaleEncoding::F16),
+        1 => Some(AffineScaleEncoding::Bf16),
+        _ => None,
+    }
+}
+
+/// **Writes the resident affine matrix `codes`** (its record, of destination [`VOX_AFFINE`]) from its code `words` and
+/// its sidecars' bytes, `scales` and `biases` (of the record `sidecar`, either of the two), into `destination`, its
+/// record's `destination_length` bytes, by the shared writer (`write_affine_resident`). The arena's builder and the
+/// serving chunk stream both write through it.
+///
+/// # Errors
+///
+/// A record that is not a resident affine matrix, sidecars of another width, or bytes the shared writer refuses.
+pub fn write_vox_affine(
+    codes: &ResidentMetadataSource,
+    sidecar: &ResidentMetadataSource,
+    (words, scales, biases): (&[u8], &[u8], &[u8]),
+    destination: &mut [u8],
+) -> ExecutionArtifactResult<usize> {
+    let header = header_of(sidecar.source_encoding)
+        .filter(|_| {
+            codes.source_encoding == VOX_AFFINE_CODES && codes.destination_encoding == VOX_AFFINE
+        })
+        .ok_or_else(|| refusal("a VoxCPM2 record is not a resident affine matrix"))?;
+    let layout = affine_setting(
+        u64::from(codes.destination_columns),
+        &codes.source_dimensions,
+        &sidecar.source_dimensions,
+    )?
+    .with_header(header);
+    let host = |value: u64| {
+        usize::try_from(value).map_err(|_| refusal("a VoxCPM2 tensor's figure is past this host"))
+    };
+    let rows = host(codes.source_dimensions.get(1).copied().unwrap_or(0))?;
+    crate::write_affine_resident(
+        &crate::AffineSource {
+            layout,
+            rows,
+            columns: host(u64::from(codes.destination_columns))?,
+            words,
+            scales,
+            biases,
+            encoding: header,
+        },
+        destination,
+    )
+}
+
+/// **The setting of the resident affine matrix `codes`** among `sources` (listed by name): the profile's, its pairs in its
+/// sidecars' width. `None` for a source that is not one.
+fn resident_affine(
+    sources: &[ResidentMetadataSource],
+    codes: &ResidentMetadataSource,
+) -> Option<AffineResident> {
+    if codes.source_encoding != VOX_AFFINE_CODES || codes.destination_encoding != VOX_AFFINE {
+        return None;
+    }
+    let (scales, _) = sidecars(sources, codes).ok()?;
+    let header = header_of(scales.source_encoding)?;
+    affine_setting(
+        u64::from(codes.destination_columns),
+        &codes.source_dimensions,
+        &scales.source_dimensions,
+    )
+    .ok()
+    .map(|setting| setting.with_header(header))
+}
+
+/// **An affine matrix's two sidecars** among `sources` (listed by name): its `.scales` and `.biases`, of one encoding and
+/// shape.
+fn sidecars<'a>(
+    sources: &'a [ResidentMetadataSource],
+    codes: &ResidentMetadataSource,
+) -> ExecutionArtifactResult<(&'a ResidentMetadataSource, &'a ResidentMetadataSource)> {
+    let (scales, biases) = affine_sidecar_names(&codes.name)
+        .ok_or_else(|| refusal("a VoxCPM2 affine matrix is not named `<m>.weight`"))?;
+    let find = |name: &str| {
+        sources
+            .binary_search_by(|source| source.name.as_str().cmp(name))
+            .ok()
+            .and_then(|at| sources.get(at))
+    };
+    match (find(&scales), find(&biases)) {
+        (Some(scales), Some(biases))
+            if scales.source_encoding == biases.source_encoding
+                && scales.source_dimensions == biases.source_dimensions =>
+        {
+            Ok((scales, biases))
+        }
+        _ => Err(refusal(
+            "a VoxCPM2 affine matrix lacks its scales and biases of one type and shape",
+        )),
+    }
+}
+
 /// **The one packing rule**: where the plane after one ending at `end` starts, the next 256-byte boundary.
 ///
 /// # Errors
@@ -537,7 +775,7 @@ pub(super) fn validate_structure(
         .vox
         .as_ref()
         .ok_or_else(|| refusal("a VoxCPM2 manifest carries the VoxCPM2 block"))?;
-    if metadata.metadata_version != 11
+    if metadata.metadata_version != VOX_METADATA_VERSION
         || metadata.speech.is_some()
         || metadata.voice.is_some()
         || metadata.vision.is_some()
@@ -581,12 +819,9 @@ pub(super) fn validate_structure(
             "the VoxCPM2 sources are not listed by name, or a name repeats",
         ));
     }
-    // the sources are listed by name and placed in the file's order: the layout is checked in placement order
-    let mut placed: Vec<&ResidentMetadataSource> = metadata.sources.iter().collect();
-    placed.sort_by_key(|source| source.destination_offset);
-    let mut cursor = 0_u64;
+    // every source's identity and bytes in the file, a resident affine matrix's sidecars' included
     let mut ranges = Vec::with_capacity(metadata.sources.len());
-    for source in placed {
+    for source in &metadata.sources {
         let end = source
             .source_byte_offset
             .checked_add(source.source_byte_length)
@@ -601,30 +836,101 @@ pub(super) fn validate_structure(
         {
             return Err(refusal("source identity or bounds are invalid"));
         }
-        let placement = vox_placement(
-            source.source_encoding,
-            &source.source_dimensions,
-            source.source_byte_length,
-        )?;
-        let offset = vox_plane_offset(cursor)?;
-        if source.destination_span != WEIGHTS_SPAN_KIND
-            || source.destination_encoding != placement.encoding
-            || source.destination_rows != placement.rows
-            || source.destination_columns != placement.columns
-            || source.destination_groups != placement.groups
-            || source.destination_group_shift != placement.group_shift
-            || source.destination_row_padding != placement.row_padding
-            || source.destination_block_bytes != placement.block_bytes
-            || source.destination_alignment != VOX_PLANE_ALIGNMENT
-            || source.destination_length != placement.length
-            || source.destination_offset != offset
+        ranges.push((source.source_byte_offset, end));
+    }
+    let layout_is = |source: &ResidentMetadataSource, placement: &VoxPlacement, offset: u64| {
+        source.destination_span == WEIGHTS_SPAN_KIND
+            && source.destination_encoding == placement.encoding
+            && source.destination_rows == placement.rows
+            && source.destination_columns == placement.columns
+            && source.destination_groups == placement.groups
+            && source.destination_group_shift == placement.group_shift
+            && source.destination_row_padding == placement.row_padding
+            && source.destination_block_bytes == placement.block_bytes
+            && source.destination_alignment == VOX_PLANE_ALIGNMENT
+            && source.destination_length == placement.length
+            && source.destination_offset == offset
+    };
+    // a resident affine matrix's sidecar owns no bytes: it lies at its codes' offset, of its codes' pairs
+    for sidecar in metadata
+        .sources
+        .iter()
+        .filter(|source| is_affine_sidecar(source))
+    {
+        let codes_name = sidecar
+            .name
+            .strip_suffix(".scales")
+            .or_else(|| sidecar.name.strip_suffix(".biases"))
+            .map(|base| format!("{base}.weight"))
+            .ok_or_else(|| refusal("a VoxCPM2 affine sidecar is not `.scales` or `.biases`"))?;
+        let codes = metadata
+            .sources
+            .binary_search_by(|source| source.name.as_str().cmp(&codes_name))
+            .ok()
+            .and_then(|at| metadata.sources.get(at))
+            .filter(|codes| {
+                codes.source_encoding == VOX_AFFINE_CODES
+                    && codes.destination_encoding == VOX_AFFINE
+            })
+            .ok_or_else(|| refusal("a VoxCPM2 affine sidecar has no resident codes"))?;
+        let values = sidecar
+            .source_dimensions
+            .iter()
+            .try_fold(2_u64, |product, dimension| product.checked_mul(*dimension));
+        if values != Some(sidecar.source_byte_length)
+            || !layout_is(sidecar, &vox_sidecar_placement(), codes.destination_offset)
         {
+            return Err(refusal(
+                "a VoxCPM2 affine sidecar's encoding or layout is invalid",
+            ));
+        }
+    }
+    // every other source is placed in the file's order: the layout is checked in placement order
+    let mut placed: Vec<&ResidentMetadataSource> = metadata
+        .sources
+        .iter()
+        .filter(|source| !is_affine_sidecar(source))
+        .collect();
+    placed.sort_by_key(|source| source.destination_offset);
+    let mut cursor = 0_u64;
+    for source in placed {
+        let placement = if source.source_encoding == VOX_AFFINE_CODES {
+            let (scales, biases) = sidecars(&metadata.sources, source)?;
+            let resident = vox_affine_placement(
+                &source.source_dimensions,
+                source.source_byte_length,
+                &scales.source_dimensions,
+                scales.source_encoding,
+            )?;
+            // the one rule: a matrix of whole steps is resident, its sidecars owning nothing; any other is kept, its
+            // sidecars kept as stored
+            if resident.is_some() != (is_affine_sidecar(scales) && is_affine_sidecar(biases)) {
+                return Err(refusal(
+                    "a VoxCPM2 affine matrix's sidecars are not placed as its codes are",
+                ));
+            }
+            match resident {
+                Some(placement) => placement,
+                None => vox_placement(
+                    source.source_encoding,
+                    &source.source_dimensions,
+                    source.source_byte_length,
+                )?,
+            }
+        } else {
+            vox_placement(
+                source.source_encoding,
+                &source.source_dimensions,
+                source.source_byte_length,
+            )?
+        };
+        let offset = vox_plane_offset(cursor)?;
+        if !layout_is(source, &placement, offset) {
             return Err(refusal("the VoxCPM2 source encoding or layout is invalid"));
         }
         cursor = offset
             .checked_add(placement.length)
             .ok_or_else(|| refusal("weights offset overflow"))?;
-        ranges.push((source.source_byte_offset, end));
     }
     ranges.sort_unstable_by_key(|(offset, _)| *offset);
     if ranges
@@ -653,7 +959,7 @@ pub fn vox_resident_metadata(
 ) -> ExecutionArtifactResult<ResidentMetadata> {
     sources.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(ResidentMetadata {
-        metadata_version: 11,
+        metadata_version: VOX_METADATA_VERSION,
         model_snapshot_hash,
         architecture_name: VOX_ARCHITECTURE.to_owned(),
         shape: block.model_shape()?,
@@ -680,42 +986,71 @@ pub fn vox_resident_metadata(
 }
 
 /// **How a resident plane is held**, read off its source's destination and source encodings: a Q8 step or a `Q4_K`
-/// step plane (rows interleaved by `1 << destination_group_shift`, padded to whole groups), or the release's own
-/// `Q8_0`, `Q4_0`, `F16` or `F32`.
+/// step plane (rows interleaved by `1 << destination_group_shift`, padded to whole groups), an affine plane (rows
+/// interleaved by 32, padded to 128, its setting and pair width named), or the release's own `Q8_0`, `Q4_0`, `F16`,
+/// `F32` or affine code words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoxPlaneForm {
     Q8Step,
     Q4kStep,
+    Affine(AffineResident),
     Q8_0,
     Q4_0,
+    /// An MLX affine matrix's code words as stored, its `.scales` and `.biases` kept beside it as planes.
+    AffineCodes,
     F16,
     F32,
 }
 
 impl VoxPlaneForm {
-    /// The form of a plane placed in `destination_encoding` from `source_encoding`.
+    /// The form of a plane placed in `destination_encoding` from `source_encoding`, `affine` its setting where it is
+    /// resident affine.
     #[must_use]
-    pub const fn of(destination_encoding: u32, source_encoding: u32) -> Self {
-        match (destination_encoding, source_encoding) {
-            (VOX_Q8_STEP, _) => Self::Q8Step,
-            (VOX_Q4K_STEP, _) => Self::Q4kStep,
-            (_, VOX_Q8_0) => Self::Q8_0,
-            (_, VOX_Q4_0) => Self::Q4_0,
-            (_, VOX_F16) => Self::F16,
+    pub const fn of(
+        destination_encoding: u32,
+        source_encoding: u32,
+        affine: Option<AffineResident>,
+    ) -> Self {
+        match (destination_encoding, source_encoding, affine) {
+            (VOX_Q8_STEP, _, _) => Self::Q8Step,
+            (VOX_Q4K_STEP, _, _) => Self::Q4kStep,
+            (VOX_AFFINE, _, Some(setting)) => Self::Affine(setting),
+            (_, VOX_Q8_0, _) => Self::Q8_0,
+            (_, VOX_Q4_0, _) => Self::Q4_0,
+            (_, VOX_AFFINE_CODES, _) => Self::AffineCodes,
+            (_, VOX_F16, _) => Self::F16,
             _ => Self::F32,
         }
     }
 
-    /// The GGUF type name a refusal states for a plane of this form: the release's own type, a step's included.
+    /// The type name a refusal states for a plane of this form: the release's own type, a step's included.
     #[must_use]
     pub const fn type_name(self) -> &'static str {
         match self {
             Self::Q8Step | Self::Q8_0 => "Q8_0",
             Self::Q4kStep => "Q4_K",
+            Self::Affine(_) | Self::AffineCodes => "MLX affine",
             Self::Q4_0 => "Q4_0",
             Self::F16 => "F16",
             Self::F32 => "F32",
         }
+    }
+
+    /// The rows this form's resident plane is padded to (a group of the interleave, the affine layout's padding), one for
+    /// a plane kept as stored: planes side by side read as one only where each is whole such rows.
+    #[must_use]
+    pub const fn row_padding(self) -> usize {
+        match self {
+            Self::Q8Step | Self::Q4kStep => crate::INTERLEAVE_ROWS,
+            Self::Affine(_) => crate::AFFINE_ROW_PADDING,
+            _ => 1,
+        }
+    }
+
+    /// Whether `self` is the kind `other` is: the same form, an affine plane of any setting.
+    #[must_use]
+    pub fn is_kind_of(self, other: Self) -> bool {
+        core::mem::discriminant(&self) == core::mem::discriminant(&other)
     }
 }
 
@@ -732,15 +1067,22 @@ pub struct VoxPlane<'a> {
     pub cols: u64,
 }
 
-impl<'a> VoxPlane<'a> {
-    /// The plane `source` places.
-    #[must_use]
-    pub fn of(source: &'a ResidentMetadataSource) -> Self {
-        Self {
+/// **Every plane of VoxCPM2 metadata**, in its sources' order (a resident affine matrix's sidecars, which own no bytes,
+/// are not planes): the one reading a backend's cut makes of them.
+pub fn vox_planes(metadata: &ResidentMetadata) -> impl Iterator<Item = VoxPlane<'_>> {
+    metadata
+        .sources
+        .iter()
+        .filter(|source| !is_affine_sidecar(source))
+        .map(|source| VoxPlane {
             name: &source.name,
             offset: source.destination_offset,
             bytes: source.destination_length,
-            form: VoxPlaneForm::of(source.destination_encoding, source.source_encoding),
+            form: VoxPlaneForm::of(
+                source.destination_encoding,
+                source.source_encoding,
+                resident_affine(&metadata.sources, source),
+            ),
             group_shift: source.destination_group_shift,
             rows: u64::from(
                 source
@@ -748,13 +1090,7 @@ impl<'a> VoxPlane<'a> {
                     .saturating_sub(source.destination_row_padding),
             ),
             cols: u64::from(source.destination_columns),
-        }
-    }
-}
-
-/// **Every plane of VoxCPM2 metadata**, in its sources' order: the one reading a backend's cut makes of them.
-pub fn vox_planes(metadata: &ResidentMetadata) -> impl Iterator<Item = VoxPlane<'_>> {
-    metadata.sources.iter().map(VoxPlane::of)
+        })
 }
 
 impl VoxMetadata {
@@ -783,15 +1119,17 @@ pub fn vox_weight_length(metadata: &ResidentMetadata) -> ExecutionArtifactResult
     })
 }
 
-/// **The finalized manifest of VoxCPM2 metadata**: the weights span (one tensor a source, `leaves` in source order, each
-/// the `TREE_CHUNK_BYTES` leaves of the source's resident bytes), the constants span holding the metadata section alone
-/// at its start, and no region.
+/// **The finalized manifest of VoxCPM2 metadata**: the weights span (one tensor a source that owns bytes, `leaves` in
+/// source order, each the `TREE_CHUNK_BYTES` leaves of the source's resident bytes; a resident affine matrix's sidecars
+/// have no tensor, their pairs lying in their codes'), the constants span holding the metadata section alone at its start,
+/// and no region. `provenance` names the release's format (`gguf`, `mlx`).
 pub fn vox_manifest(
     metadata: &ResidentMetadata,
     metadata_bytes: &[u8],
     profile: &crate::ResidentProfile,
     binding: &super::BindingSchemaExpectation,
     leaves: Vec<Vec<crate::ChunkDigest>>,
+    provenance: &str,
 ) -> ExecutionArtifactResult<crate::ExecutionManifest> {
     use crate::{ManifestTensorDescriptor, SectionDescriptor, SpanDescriptor};
     use sha2::{Digest, Sha256};
@@ -802,7 +1140,12 @@ pub fn vox_manifest(
             [0; 32],
         ))
     };
-    if leaves.len() != metadata.sources.len() {
+    let owners: Vec<&ResidentMetadataSource> = metadata
+        .sources
+        .iter()
+        .filter(|source| !is_affine_sidecar(source))
+        .collect();
+    if leaves.len() != owners.len() {
         return Err(refusal("a source has no destination leaves"));
     }
     let weight_length = vox_weight_length(metadata)?;
@@ -828,8 +1171,8 @@ pub fn vox_manifest(
             hash: derived("tentaforge-model-span", 2)?,
         },
     ];
-    let mut tensors = Vec::with_capacity(metadata.sources.len());
-    for (source, chunks) in metadata.sources.iter().zip(leaves) {
+    let mut tensors = Vec::with_capacity(owners.len());
+    for (source, chunks) in owners.into_iter().zip(leaves) {
         tensors.push(ManifestTensorDescriptor {
             // the codec's rule: an `F32` source's tensor is of role 1, wherever it lies
             role: u32::from(source.source_encoding == VOX_F32),
@@ -842,7 +1185,7 @@ pub fn vox_manifest(
             alignment: source.destination_alignment,
             chunks,
             hash: derived("tentaforge-model-tensor", 2)?,
-            provenance: "gguf".to_owned(),
+            provenance: provenance.to_owned(),
         });
     }
     // the manifest lists its tensors by name

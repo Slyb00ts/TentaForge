@@ -106,7 +106,8 @@ pub use post_norm::*;
 mod gemma4;
 pub use gemma4::*;
 
-/// VoxCPM2's metadata version 11 (ADR-0016 amendment of 2026-12-18).
+/// VoxCPM2's metadata version 12 (ADR-0016 amendment of 2026-12-18; version 12, its rotation factors, the amendment of
+/// 2026-12-18 on the MLX release).
 #[path = "voxcpm2.rs"]
 mod voxcpm2;
 pub use voxcpm2::*;
@@ -269,7 +270,7 @@ pub struct ResidentMetadata {
     pub post_norm: Option<PostNormMetadata>,
     /// Metadata version 10's Gemma 4 text block: present exactly under `gemma4-text`.
     pub gemma4: Option<Gemma4Metadata>,
-    /// Metadata version 11's VoxCPM2 block: present exactly under `voxcpm2`.
+    /// Metadata version 12's VoxCPM2 block: present exactly under `voxcpm2`.
     pub vox: Option<VoxMetadata>,
     pub sources: Vec<ResidentMetadataSource>,
     pub layers: Vec<ResidentLayerMetadata>,
@@ -295,7 +296,7 @@ impl ResidentMetadata {
         let mut writer = Writer::with_capacity(encoded_len)?;
         writer.bytes(match self.metadata_version {
             10 => GEMMA4_METADATA_DOMAIN,
-            11 => VOX_METADATA_DOMAIN,
+            VOX_METADATA_VERSION => VOX_METADATA_DOMAIN,
             2 => GEMMA_METADATA_DOMAIN,
             3 => SPEECH_METADATA_DOMAIN,
             4 => VOICE_METADATA_DOMAIN,
@@ -387,10 +388,10 @@ impl ResidentMetadata {
                 .ok_or_else(|| refusal("metadata version 10 carries the Gemma 4 text block"))?
                 .encode(&mut writer);
         }
-        if self.metadata_version == 11 {
+        if self.metadata_version == VOX_METADATA_VERSION {
             self.vox
                 .as_ref()
-                .ok_or_else(|| refusal("metadata version 11 carries the VoxCPM2 block"))?
+                .ok_or_else(|| refusal("metadata version 12 carries the VoxCPM2 block"))?
                 .encode(&mut writer);
         }
         writer.u32(self.sources.len() as u32);
@@ -502,13 +503,13 @@ impl ResidentMetadata {
                 reader.take(1)?;
                 10
             }
-            // version 11's likewise: the digit `1`, which version 1's version word never begins with
+            // version 12's likewise: the digit `2`, which version 1's version word never begins with
             domain
                 if domain == RESIDENT_METADATA_DOMAIN
                     && reader.bytes.get(reader.pos) == VOX_METADATA_DOMAIN.last() =>
             {
                 reader.take(1)?;
-                11
+                VOX_METADATA_VERSION
             }
             domain if domain == RESIDENT_METADATA_DOMAIN => 1,
             domain if domain == GEMMA_METADATA_DOMAIN => 2,
@@ -611,7 +612,7 @@ impl ResidentMetadata {
         } else {
             None
         };
-        let vox = if metadata_version == 11 {
+        let vox = if metadata_version == VOX_METADATA_VERSION {
             Some(VoxMetadata::decode(&mut reader)?)
         } else {
             None
@@ -3326,9 +3327,9 @@ fn encoded_metadata_len(metadata: &ResidentMetadata) -> ExecutionArtifactResult<
     if let Some(block) = metadata
         .vox
         .as_ref()
-        .filter(|_| metadata.metadata_version == 11)
+        .filter(|_| metadata.metadata_version == VOX_METADATA_VERSION)
     {
-        // and so is version 11's
+        // and so is version 12's
         checked_add(&mut length, 1 + block.encoded_len())?;
     }
     if metadata.audio.is_some() && metadata.metadata_version == 7 {

@@ -16,6 +16,8 @@ use tenta_tts::TtsRefusal;
 use tenta_tts::voxcpm2::layout::SpecialTokens;
 use tenta_tts::voxcpm2::stream_state::VaeShape;
 
+use crate::weights::GgufTensors;
+
 /// The family name a VoxCPM2 file declares: the `voxcpm2` profile's own.
 pub const ARCHITECTURE: &str = tenta_execution_artifact::VOX_ARCHITECTURE;
 
@@ -71,10 +73,17 @@ pub struct VoxShape {
     pub audio_end: u32,
     pub inference_cfg: f32,
     /// The rotation's base: every rotating stack turns by `position / factor[i] · theta^(-2i / head_dim)`, its two
-    /// halves rotated as NeoX, the factors LongRoPE's short ones (`tslm.rope_short_factors`; a scale of one, since
-    /// `max_pos` equals the original), read with the weights.
+    /// halves rotated as NeoX, the factors LongRoPE's short ones ([`Self::rope_short_factors`]; a scale of one, since
+    /// `max_pos` equals the original).
     pub rope_theta: f32,
+    /// The base LM's LongRoPE short factors, `head_dim / 2` of them: the GGUF's `tslm.rope_short_factors` (a release's
+    /// `config.json`, as the door reads it), carried in the profile's block (metadata version 12).
+    pub rope_short_factors: Vec<f32>,
 }
+
+/// The tensor a `voxcpm2` GGUF stores the rotation's short factors in.
+/// The tensor of the base LM's LongRoPE short factors, a GGUF's and the release door's.
+pub const FACTORS: &str = "tslm.rope_short_factors";
 
 fn refused(text: impl Into<String>) -> TtsRefusal {
     TtsRefusal(text.into())
@@ -167,13 +176,32 @@ pub fn names_voxcpm2<M: GgufMetadata>(metadata: &M) -> bool {
 }
 
 impl VoxShape {
-    /// **Recognises a `voxcpm2` GGUF** by its own keys and tensor directory.
+    /// **Recognises a `voxcpm2` model** by the keys and tensor directory of `file` (a GGUF or a release directory), its
+    /// rotation factors read from its `tslm.rope_short_factors`.
     ///
     /// # Errors
     ///
-    /// Another family, a key absent or of another type, a stack whose tensors disagree with its keys, or a
-    /// stack that asks for residual scaling (`use_mup`), which no road computes.
-    pub fn of_gguf<M: GgufMetadata>(metadata: &M) -> Result<Self, TtsRefusal> {
+    /// As [`Self::of_gguf`], or a factor tensor that cannot be read.
+    pub fn of_tensors(file: &mut GgufTensors) -> Result<Self, TtsRefusal> {
+        let count = match Keys(file.header()).dimensions(FACTORS)? {
+            [count] => usize::try_from(*count).map_err(|_| refused("too many factors"))?,
+            other => return Err(refused(format!("`{FACTORS}` is {other:?}"))),
+        };
+        let factors = file.floats(FACTORS, &[count])?;
+        Self::of_gguf(file.header(), factors)
+    }
+
+    /// **Recognises a `voxcpm2` GGUF** by its own keys and tensor directory, `rope_short_factors` the values of its
+    /// `tslm.rope_short_factors`.
+    ///
+    /// # Errors
+    ///
+    /// Another family, a key absent or of another type, a stack whose tensors disagree with its keys, factors that are
+    /// not the tensor's count, or a stack that asks for residual scaling (`use_mup`), which no road computes.
+    pub fn of_gguf<M: GgufMetadata>(
+        metadata: &M,
+        rope_short_factors: Vec<f32>,
+    ) -> Result<Self, TtsRefusal> {
         let keys = Keys(metadata);
         let family = keys.text("general.architecture")?;
         if family != ARCHITECTURE {
@@ -195,10 +223,13 @@ impl VoxShape {
                 "a LongRoPE scale past one (`max_pos` past `rope_orig_max_pos`) is not computed",
             ));
         }
-        let factors = match keys.dimensions("tslm.rope_short_factors")? {
-            [count] => *count as usize,
+        let factors = match keys.dimensions(FACTORS)? {
+            [count] if *count as usize == rope_short_factors.len() => rope_short_factors.len(),
             other => {
-                return Err(refused(format!("`tslm.rope_short_factors` is {other:?}")));
+                return Err(refused(format!(
+                    "`{FACTORS}` is {other:?}, not the {} factors given",
+                    rope_short_factors.len()
+                )));
             }
         };
         let kv_heads_of = |stem: &str, head_dim: usize| -> Result<usize, TtsRefusal> {
@@ -294,6 +325,7 @@ impl VoxShape {
             audio_end: keys.token("voxcpm2.audio_end_token")?,
             inference_cfg: keys.float("voxcpm2.cfm.inference_cfg_rate")?,
             rope_theta: theta,
+            rope_short_factors,
             base_lm,
             residual_lm,
             encoder,
@@ -353,6 +385,11 @@ impl VoxShape {
             audio_end: self.audio_end,
             ref_start: self.special.ref_start,
             ref_end: self.special.ref_end,
+            rope_short_factors: self
+                .rope_short_factors
+                .iter()
+                .map(|v| v.to_bits())
+                .collect(),
         };
         block
             .admit()

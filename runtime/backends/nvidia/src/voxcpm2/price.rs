@@ -174,11 +174,15 @@ fn laid_again_buffers(
     sr_buckets: u64,
 ) -> Vec<u64> {
     match form {
-        VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep => Vec::new(),
+        VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep | VoxPlaneForm::Affine(_) => Vec::new(),
         VoxPlaneForm::F16 => {
             vec![f16_gemm::f16_tile_major_bytes(rows as usize, cols as usize) as u64]
         }
         VoxPlaneForm::Q8_0 | VoxPlaneForm::Q4_0 => vec![rows * cols * 4],
+        // an MLX release's code words, `cols` words a row of the profile's 4-bit codes
+        VoxPlaneForm::AffineCodes => {
+            vec![rows * cols * u64::from(32 / tenta_execution_artifact::VOX_AFFINE_BITS) * 4]
+        }
         VoxPlaneForm::F32 => {
             let bytes = rows * cols * 4;
             if name.ends_with(".weight_g") || name.contains("rope_") {

@@ -53,7 +53,7 @@ fn engine_over(
     NativePrefillEngine,
 ) {
     let mut file = GgufTensors::open(release()).expect("the release");
-    let shape = VoxShape::of_gguf(file.header()).expect("its shape");
+    let shape = VoxShape::of_tensors(&mut file).expect("its shape");
     let hash = ContentHash::new(
         SchemaId::new("voxcpm2-resident-plane", 1).expect("a schema"),
         [0; 32],
