@@ -6590,6 +6590,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::F16GemmF16T128 => crate::kernels::qwen::GEMM_BF16_BLOCK_BYTES as u64,
         Program::Q8GemmF16
         | Program::Q8GemmF16T1
+        | Program::Q8GemmF16T1Ahead
         | Program::Q8GemmF16T16
         | Program::Q8GemmF16T32
         | Program::Q8GemvF16 => {
@@ -36311,6 +36312,9 @@ mod qwen4_slices_device_tests;
 
 #[cfg(test)]
 mod head_split_device_tests;
+
+#[cfg(test)]
+mod q8_t1_ahead_device_tests;
 
 #[cfg(test)]
 mod qwen4_experts_device_tests;

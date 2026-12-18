@@ -36,6 +36,7 @@ pub const ACCESS_PROGRAMS: &[&str] = &[
     "prefill_half_mx_gfx1201_v1.s",
     "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
     "q4_gemm_f16_experts_t1_gfx1201_v1.s",
+    "q8_gemm_f16_t1_ahead_gfx1201_v1.s",
     "q8_gemm_f16_t1_gfx1201_v1.s",
     "q8_gemm_f16_t16_gfx1201_v1.s",
     "qsa_index_prep_gfx1201_v1.s",

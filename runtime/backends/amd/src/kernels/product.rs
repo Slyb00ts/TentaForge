@@ -178,6 +178,35 @@ fn streamed_tile(plane: Plane) -> bool {
 /// The fewest rows a plane streams its 33-to-64-token product over ([`streamed_tile`]).
 pub const STREAMED_MIN_ROWS: usize = 2_048;
 
+/// **The `Q8_0` planes whose one-token product loads a stage ahead** (`Program::Q8GemmF16T1Ahead`, 2026-12-18), by
+/// `(rows, columns)` as the load lays the plane out (merged projections, a tensor rank's share). The ahead form
+/// answers the plain form's bits (the steps and their order are the same; `q8_t1_ahead_device_tests` holds it on
+/// every row), but its prefetch takes thirty-six more registers a lane, and that wins or loses by the plane: launched
+/// on every plane it served Qwen3.5 0.8B's decode 3.6 % faster and Qwen4-35B-A3B's 0.5 % slower. A row is listed only
+/// where a served cell measured it, and no other model AMD serves lays out a listed plane for its one-token product
+/// (evidence/TF-P02-082/amd-q8-t1-ahead-table-20261218.md). The heads stay plain: they gain nothing.
+pub(crate) const Q8_T1_AHEAD: &[(usize, usize)] = &[
+    // Qwen3.5 0.8B on one card: the merged gate and up, the merged in-projections, the down, the output, the queries,
+    // the keys and values
+    (7_168, 1_024),
+    (8_448, 1_024),
+    (1_024, 3_584),
+    (1_024, 2_048),
+    (4_096, 1_024),
+    (512, 1_024),
+    // ... and a rank's shares on the tensor pair (the output and the queries as above)
+    (1_792, 1_024),
+    (1_024, 1_792),
+    (2_048, 1_024),
+    (1_024, 1_024),
+    (256, 1_024),
+];
+
+/// Whether `plane`'s one-token product is the ahead form ([`Q8_T1_AHEAD`]).
+fn q8_t1_ahead(plane: &Plane) -> bool {
+    Q8_T1_AHEAD.contains(&(plane.rows, plane.columns))
+}
+
 /// **The workgroups the `Q4_0` product's 128-token tile asks of a pass before it is taken** (gfx1201: its 64 compute
 /// units, one workgroup each): the 12B QAT file on a sequence-sliced tensor pair runs 256-row passes, where the tile
 /// gave a rank's 3,840-row planes 60 workgroups, and its output, full output and full query planes ran 8, 10 and 7 %
@@ -322,6 +351,9 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
                 // one-token encode is a sixteen-row pass. The program is the `Q4_K` single-token
                 // form's sibling and has not been compared on the card.
                 Kind::Q5 => Program::Q5GemmF16T1,
+                // **The planes the table names launch the form with its next stage's loads in flight**: the same
+                // steps in the same order, so the same bits, chosen by the plane alone ([`Q8_T1_AHEAD`]).
+                Kind::Q8 if q8_t1_ahead(&plane) => Program::Q8GemmF16T1Ahead,
                 Kind::Q8 => Program::Q8GemmF16T1,
                 Kind::Nvfp4 => Program::Nvfp4GemmF16T1,
                 // The Quark W4A4 profile's (TF-P02-095): MXFP4 and its BF16 head.

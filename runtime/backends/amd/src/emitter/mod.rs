@@ -385,6 +385,7 @@ mod q6_rerank;
 mod q8_gemm_f16;
 mod q8_gemm_f16_t1;
 mod q8_gemm_f16_t16;
+mod q8_gemm_f16_t1_ahead;
 mod q8_gemm_f16_t32;
 mod q8_gemv_f16;
 mod q8_quantize;
@@ -565,6 +566,7 @@ pub enum Instruction {
     DeltaWmmaProgram,
     DeltaSplitProgram,
     Q8GemmF16T1Program,
+    Q8GemmF16T1AheadProgram,
     Q6GemmF16T1Program,
     Q6GemmF16T1cProgram,
     Q4GemmF16T1Program,
@@ -2977,6 +2979,14 @@ pub struct Q6GemmF16T1cKernelIr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q8GemmF16T1KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+/// **The one-token `Q8_0` product with its next stage's loads in flight** (2026-12-18): `Q8GemmF16T1`'s arguments and
+/// bits, launched for the planes `kernels::product::Q8_T1_AHEAD` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q8GemmF16T1AheadKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -6955,6 +6965,21 @@ impl Q8GemmF16T1KernelIr {
     }
 }
 
+impl Q8GemmF16T1AheadKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: Q8GemmF16T1KernelIr::V1.workgroup_size,
+        kernarg_bytes: Q8GemmF16T1KernelIr::V1.kernarg_bytes,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.q8.gemm.t1a.v");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl Q8GemmF16T16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
@@ -9110,6 +9135,10 @@ impl Emitter {
                 output.extend_from_slice(&q6_gemm_f16_t1c::program());
                 return Ok(());
             }
+            Instruction::Q8GemmF16T1AheadProgram => {
+                output.extend_from_slice(&q8_gemm_f16_t1_ahead::program());
+                return Ok(());
+            }
             Instruction::Q8GemmF16T1Program => {
                 output.extend_from_slice(&q8_gemm_f16_t1::program());
                 return Ok(());
@@ -11215,6 +11244,10 @@ impl Emitter {
         object::build_q8_gemm_f16_t1(self)
     }
 
+    pub fn emit_q8_gemm_f16_t1_ahead(self) -> Result<NativeModule, EmitterError> {
+        object::build_q8_gemm_f16_t1_ahead(self)
+    }
+
     /// The lossy W4A8 mode's delta rule on the matrix unit (TF-P02-095 S17).
     pub fn emit_delta_wmma(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_wmma(self)
@@ -12960,6 +12993,10 @@ fn q6_gemm_f16_t1c_program() -> [Instruction; 1] {
 
 fn q8_gemm_f16_t1_program() -> [Instruction; 1] {
     [Instruction::Q8GemmF16T1Program]
+}
+
+fn q8_gemm_f16_t1_ahead_program() -> [Instruction; 1] {
+    [Instruction::Q8GemmF16T1AheadProgram]
 }
 
 fn delta_wmma_program() -> [Instruction; 1] {

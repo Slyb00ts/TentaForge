@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 247] = [
+pub const COMPARED_ELSEWHERE: [&str; 248] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -179,6 +179,9 @@ pub const COMPARED_ELSEWHERE: [&str; 247] = [
     // `kernels::gemma4_fp8_prompt_device_tests` (Gemma 4 31B's FP8 prompt mode), which holds every row to the host's
     // definition of the block-scaled sum over the E4M3 codes, and a row's bits alone to its bits in a full tile.
     "Q40W4a8T256",
+    // `kernels::schedule::q8_t1_ahead_device_tests`, which holds it to `Q8GemmF16T1`'s bits on every plane shape it is
+    // chosen for (it is that product with its loads issued earlier; `Q8GemmF16T1` is the one compared here).
+    "Q8GemmF16T1Ahead",
     // `kernels::gemma4_fp8_prompt_device_tests` (an MLX release's FP8 prompt mode), which holds every row to the host's
     // definition of the group's scaled and biased sums over the E4M3 codes, and a row's bits alone to its bits in a tile.
     "MlxAffineQ4W4a8T256",

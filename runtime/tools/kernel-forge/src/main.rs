@@ -1208,6 +1208,12 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q8::write_hoisted(1, 1, true, true),
             "q8_gemm_f16_t1_gfx1201_v1.s",
         ),
+        // **The one-token form with its next stage's loads in flight** (2026-12-18): a second program the backend launches
+        // for the planes its table names (`kernels::product::Q8_T1_AHEAD`), the same bits.
+        "gemm-q8-t1-ahead" => (
+            kernels::gemm_q8::write_flat_ahead(),
+            "q8_gemm_f16_t1_ahead_gfx1201_v1.s",
+        ),
         "gemm-q8-t16" => (
             kernels::gemm_q8::write_hoisted(1, 1, false, true),
             "q8_gemm_f16_t16_gfx1201_v1.s",
@@ -1829,6 +1835,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q4-lone-c", "q4_lone_row_c"),
     ("gemm-q6-t1c", "q6_gemm_f16_t1c"),
     ("gemm-q8-t1", "q8_gemm_f16_t1"),
+    ("gemm-q8-t1-ahead", "q8_gemm_f16_t1_ahead"),
     ("gemm-q8-t16", "q8_gemm_f16_t16"),
     ("gemm-q8-t32", "q8_gemm_f16_t32"),
     ("gemm-mxfp4", "mxfp4_gemm_f16"),
@@ -3156,6 +3163,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "q8_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "RESIDENT_ROW_GROUP",
+    },
+    HostGeometry {
+        source: "q8_gemm_f16_t1_ahead_gfx1201_v1.s",
         instruction: "s_mul_i32 s17, s16,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",

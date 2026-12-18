@@ -298,6 +298,29 @@ pub fn write_hoisted_grouped(
     hoist: bool,
     row_groups: usize,
 ) -> String {
+    write_form(token_tiles, row_tiles, flat, hoist, row_groups, false)
+}
+
+/// **The one-token form with the next stage's loads in flight** (`q8_gemm_f16_t1_ahead`, 2026-12-18): the flat hoisted
+/// form of [`write_hoisted`]`(1, 1, true, true)` that prefetches as the narrow tiles do, the same steps in the same order,
+/// so the same bits. A second program, not a second body of the first, because the prefetch's registers raise the
+/// granule: the backend chooses it by the plane (`Q8_T1_AHEAD` in its product selection), never by the pass.
+pub fn write_flat_ahead() -> String {
+    write_form(1, 1, true, true, TILED_WAVES, true)
+}
+
+fn write_form(
+    token_tiles: usize,
+    row_tiles: usize,
+    flat: bool,
+    hoist: bool,
+    row_groups: usize,
+    ahead: bool,
+) -> String {
+    assert!(
+        !ahead || (flat && hoist),
+        "only the hoisted one-token form has an ahead twin"
+    );
     assert!(
         !flat || token_tiles == 1,
         "the flat form carries one token and was asked for {token_tiles} tiles"
@@ -344,12 +367,13 @@ pub fn write_hoisted_grouped(
     // flight while it computes this one's. Two sets of activation slots, by the stage's parity, and a second set of
     // scales. The matrix steps, their operands and their order are the same, so every answer is the same bits.
     //
-    // **The tiles only, not the single token.** The one-token form prefetched too and served Qwen3.5 0.8B's decode
-    // 3.6 % faster on one R9700 and 4.5 % on the pair, but Qwen4-35B-A3B's 1.1 % slower on one card (116.95 against
-    // 115.63 t/s, four starts each), half of it in the launched form and half in the persistent program's body
-    // (evidence/TF-P02-082/amd-q8-prefetch-and-vox-epilogue-20261218.md); which of its planes loses is not yet
-    // known, so the single token keeps the hoisted loop.
-    let prefetch = hoist && !flat && TOKEN_TILES <= 2;
+    // **The tiles always, the single token only in its ahead program** ([`write_flat_ahead`]). The one-token form
+    // prefetched everywhere served Qwen3.5 0.8B's decode 3.6 % faster on one R9700 and 4.5 % on the pair, but
+    // Qwen4-35B-A3B's 1.1 % slower on one card, half of it in the launched form and half in the persistent program's
+    // body (evidence/TF-P02-082/amd-q8-prefetch-and-vox-epilogue-20261218.md). So `q8_gemm_f16_t1` and its phase body
+    // keep the hoisted loop, and the backend launches the ahead program for the planes its table names
+    // (evidence/TF-P02-082/amd-q8-t1-ahead-table-20261218.md).
+    let prefetch = hoist && ((!flat && TOKEN_TILES <= 2) || ahead);
     // **VoxCPM2's epilogue** (`vox::product_epilogue`, 2026-12-18): a tiled hoisted product reads the word and, where
     // it names a mode, writes what the dispatch after it would have written in place of its rows.
     let epilogue = hoist && !flat;
@@ -394,7 +418,9 @@ pub fn write_hoisted_grouped(
     // is `_t1` when it carries the flat single token and `_t16` when it carries a tile of sixteen;
     // those are different programs and one name for both is how a header comes to claim to be a
     // program it is not.
-    let suffix = if flat {
+    let suffix = if flat && ahead {
+        "_t1_ahead".to_string()
+    } else if flat {
         "_t1".to_string()
     } else if TOKEN_TILES == WIDE_TOKEN_TILES {
         String::new()
@@ -1018,8 +1044,8 @@ mod tests {
     /// the scale of the neighbouring block, mask the other byte pair, or drop the seed subtraction:
     /// a half differs and this fails. The shapes are every `Q8_0` product `kernel-forge` writes,
     /// with the wide tile both unhoisted (the shipped form) and hoisted (the generator's other form).
-    /// The narrow tiles prefetch: the partial run passes through the loop's super-block and the last one, and both are
-    /// held.
+    /// The narrow tiles and the one-token ahead form prefetch: the partial run passes through the loop's super-block and
+    /// the last one, and both are held.
     #[test]
     fn every_q8_product_dequantizes_its_operands_as_the_registry_decodes_them() {
         let registry = NumericRegistry::with_standard_formats().expect("the registry");
@@ -1074,14 +1100,19 @@ mod tests {
                 step[16 + 32 * block + at] = code ^ 0x80;
             }
         }
-        for (token_tiles, flat, hoist) in [
-            (8, false, true),
-            (8, false, false),
-            (1, false, true),
-            (2, false, false),
-            (1, true, true),
+        for (token_tiles, flat, hoist, ahead) in [
+            (8, false, true, false),
+            (8, false, false, false),
+            (1, false, true, false),
+            (2, false, false, false),
+            (1, true, true, false),
+            (1, true, true, true),
         ] {
-            let program = super::write_hoisted(token_tiles, 1, flat, hoist);
+            let program = if ahead {
+                super::write_flat_ahead()
+            } else {
+                super::write_hoisted(token_tiles, 1, flat, hoist)
+            };
             for lane_byte in [0_usize, 8] {
                 let base = 0x1000_usize;
                 let mut memory = vec![0_u8; 0x2000];
@@ -1106,7 +1137,7 @@ mod tests {
                 });
                 // a prefetching form writes its loop's super-block and its last one apart, and the partial run
                 // passes through both
-                let passes = if hoist && !flat && token_tiles <= 2 {
+                let passes = if hoist && ((!flat && token_tiles <= 2) || ahead) {
                     2
                 } else {
                     1
@@ -1127,7 +1158,7 @@ mod tests {
                         assert_eq!(
                             (word >> (16 * word_half)) & 0xffff,
                             u32::from(expected),
-                            "shape {token_tiles}/{flat}/{hoist} lane byte {lane_byte} block \
+                            "shape {token_tiles}/{flat}/{hoist}/{ahead} lane byte {lane_byte} block \
                              {block} step {step} register {register} half {word_half}: element \
                              {element}"
                         );

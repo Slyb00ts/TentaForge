@@ -584,6 +584,9 @@ pub enum Program {
     Q6GemmF16T1c,
     /// The Q8_0 product over a single token tile.
     Q8GemmF16T1,
+    /// [`Self::Q8GemmF16T1`] with its next stage's loads in flight (2026-12-18): the same arguments and bits, launched
+    /// for the planes `product::Q8_T1_AHEAD` names; it has no persistent body, so no fold takes it.
+    Q8GemmF16T1Ahead,
     /// The Q8_0 product over one tile of sixteen tokens, which is what a small batch takes.
     Q8GemmF16T16,
     /// The Q8_0 product over two tiles of sixteen tokens.
@@ -1059,7 +1062,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 315;
+    pub const COUNT: usize = 316;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1187,6 +1190,7 @@ impl Program {
         Self::Q6GemmF16T1,
         Self::Q6GemmF16T1c,
         Self::Q8GemmF16T1,
+        Self::Q8GemmF16T1Ahead,
         Self::Q8GemmF16T16,
         Self::Q8GemmF16T32,
         Self::HalfFlat,
@@ -1564,6 +1568,7 @@ impl Program {
             Self::Q6GemmF16T1 => "emit_q6_gemm_f16_t1",
             Self::Q6GemmF16T1c => "emit_q6_gemm_f16_t1c",
             Self::Q8GemmF16T1 => "emit_q8_gemm_f16_t1",
+            Self::Q8GemmF16T1Ahead => "emit_q8_gemm_f16_t1_ahead",
             Self::Q8GemmF16T16 => "emit_q8_gemm_f16_t16",
             Self::Q8GemmF16T32 => "emit_q8_gemm_f16_t32",
             Self::HalfFlat => "emit_half_flat",
@@ -1933,6 +1938,7 @@ impl Program {
             Self::Q6GemmF16T1 => emitter.emit_q6_gemm_f16_t1(),
             Self::Q6GemmF16T1c => emitter.emit_q6_gemm_f16_t1c(),
             Self::Q8GemmF16T1 => emitter.emit_q8_gemm_f16_t1(),
+            Self::Q8GemmF16T1Ahead => emitter.emit_q8_gemm_f16_t1_ahead(),
             Self::Q8GemmF16T16 => emitter.emit_q8_gemm_f16_t16(),
             Self::Q8GemmF16T32 => emitter.emit_q8_gemm_f16_t32(),
             Self::HalfFlat => emitter.emit_half_flat(),
@@ -2306,6 +2312,7 @@ impl Program {
             Self::Q6GemmF16T1 => Some("q6_gemm_f16_t1_gfx1201_v1.s"),
             Self::Q6GemmF16T1c => Some("q6_gemm_f16_t1c_gfx1201_v1.s"),
             Self::Q8GemmF16T1 => Some("q8_gemm_f16_t1_gfx1201_v1.s"),
+            Self::Q8GemmF16T1Ahead => Some("q8_gemm_f16_t1_ahead_gfx1201_v1.s"),
             Self::Q8GemmF16T16 => Some("q8_gemm_f16_t16_gfx1201_v1.s"),
             Self::Q8GemmF16T32 => Some("q8_gemm_f16_t32_gfx1201_v1.s"),
             Self::HalfFlat => Some("half_flat_gfx1201_v1.s"),
@@ -2683,6 +2690,7 @@ impl Program {
             Self::Q6GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q6GemmF16T1c => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q8GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q8GemmF16T1Ahead => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q8GemmF16T16 => 256,
             Self::Q8GemmF16T32 => 256,
             Self::HalfFlat => 256,
@@ -3016,6 +3024,7 @@ impl Program {
             Self::Q6GemmF16T1 => 0,
             Self::Q6GemmF16T1c => 0,
             Self::Q8GemmF16T1 => 0,
+            Self::Q8GemmF16T1Ahead => 0,
             Self::Q8GemmF16T16 => 0,
             Self::Q8GemmF16T32 => 0,
             Self::HalfFlat => 0,
