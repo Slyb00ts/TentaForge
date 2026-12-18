@@ -399,6 +399,61 @@ fn a_rows_patch_is_its_own(model: &Path) {
             "patch {patch}: a seat lent again speaks the last request's tail"
         );
     }
+    // a round of a first patch leaves its seat's LMs' step to the next call (`PendingWalk`): a seat released, or retired,
+    // with that step still left drops it, so the same id prefilled again speaks from its own prompt, and a step left
+    // behind a prompt prefilled between two calls runs first in the next call, the patch after it the row's own
+    let x = noise(&shape, 7, 0);
+    let first = |engine: &mut VoxEngine, seat: usize| {
+        engine
+            .step(device, &arena, &[VoxRow { seat, noise: &x }])
+            .expect("a round")
+            .remove(0)
+            .expect("the row")
+    };
+    first(&mut engine, lent);
+    engine.release(lent).expect("a release with a step left");
+    let retired = engine.acquire(device).expect("a seat").expect("a free id");
+    engine
+        .prefill_one(device, &arena, retired, &short, &request)
+        .expect("a prompt");
+    first(&mut engine, retired);
+    engine.retire(retired).expect("a retire with a step left");
+    for seat in [retired, lent] {
+        if seat == retired {
+            assert_eq!(
+                engine.acquire(device).expect("a seat").expect("a free id"),
+                retired,
+                "the retired id is lent first"
+            );
+        }
+        engine
+            .prefill_one(device, &arena, seat, &prompt, &request)
+            .expect("a prompt on an id whose step was left");
+        let between = engine.acquire(device).expect("a seat").expect("a free id");
+        for (patch, expected) in solo.iter().enumerate() {
+            let x = noise(&shape, 7, patch as u32);
+            let again = engine
+                .step(device, &arena, &[VoxRow { seat, noise: &x }])
+                .expect("a round")
+                .remove(0)
+                .expect("the row");
+            assert!(
+                again
+                    .samples
+                    .iter()
+                    .zip(&expected.samples)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "patch {patch}: an id whose first patch's step was left speaks that step's request"
+            );
+            if patch == 0 {
+                engine
+                    .prefill_one(device, &arena, between, &short, &request)
+                    .expect("a prompt between two calls");
+            }
+        }
+        engine.retire(between).expect("a retire");
+        engine.release(seat).expect("a release");
+    }
 }
 
 /// **A seat prefilled in a packed call is the seat prefilled alone** (ABI 88, check 71's card test): four prompts of

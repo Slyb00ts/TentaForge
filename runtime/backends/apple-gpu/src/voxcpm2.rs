@@ -356,6 +356,22 @@ pub(crate) struct VoxEngine {
     seats: Vec<Option<VoxSeatState>>,
     /// Floats of one seat's stream state record.
     state_stride: usize,
+    /// **The LMs' steps a round of a seat's first patch left to the next round** ([`PendingWalk`]): that round answers
+    /// as its VAE lands, and the next [`Self::step`] walks them before any of its own work ([`Self::walk_pending`]).
+    pending: Vec<PendingWalk>,
+}
+
+/// **A seat's LMs' step not yet run**: a round that holds some seat's first patch answers as its VAE lands, so the first
+/// audio waits for no LMs' step, and leaves the step of each seat that goes on to the next round's start; every other round
+/// keeps its step beside its VAE. Nothing of a call is in flight past its return (group 51): the patch's latents are kept
+/// here, the walk is encoded by the next [`VoxEngine::step`] before that call's rounds, and [`VoxEngine::release`] drops
+/// it with the seat. The walk is per seat, so where it runs moves no seat's bits.
+struct PendingWalk {
+    seat: usize,
+    /// The position the step writes (the seat's positions before the patch).
+    position: usize,
+    /// The patch's latents, as the flow wrote them.
+    latents: Vec<f32>,
 }
 
 impl VoxEngine {
@@ -499,6 +515,7 @@ impl VoxEngine {
             pool,
             seats: vec![None; plan.seats],
             state_stride,
+            pending: Vec::new(),
         };
         engine.compute_time_delta(device, arena)?;
         Ok(engine)
@@ -980,6 +997,8 @@ impl VoxEngine {
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid(format!("seat {slot} is not taken")))?;
         *seat = VoxSeatState::empty();
+        // a step left to the next round goes with the seat: nothing of it was encoded
+        self.pending.retain(|walk| walk.seat != slot);
         self.pool.release(slot)?;
         Ok(())
     }
@@ -1509,6 +1528,8 @@ impl VoxEngine {
                 return Err(invalid("a seat named twice").into());
             }
         }
+        // **the steps the last round left, first**: they write the rows and the patch this call's round reads
+        self.walk_pending(device, arena)?;
         let mut answers: Vec<Option<AppleResult<VoxPatch>>> = rows.iter().map(|_| None).collect();
         let mut ready = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
@@ -1579,6 +1600,8 @@ impl VoxEngine {
         let mut walks = Vec::with_capacity(s);
         let mut stops = Vec::with_capacity(s);
         let mut going = Vec::new();
+        // a round of some seat's first patch answers as its VAE lands, its LMs' step left to the next round
+        let mut defer = false;
         for (index, row) in rows.iter().enumerate() {
             if rows[..index].iter().any(|other| other.seat == row.seat) {
                 return Err(AppleRefusal::from(invalid("a seat named twice")));
@@ -1597,6 +1620,7 @@ impl VoxEngine {
                 return Err(AppleRefusal::from(invalid("a seat past its positions")));
             }
             walks.push((seat.walk.clone(), seat.cfg));
+            defer |= seat.patch == 0;
             // the stop head ran on the row that conditions this patch where that row was written; a pair with no
             // number in it is no choice, so the seat steps no more (its row answered as no number below)
             let pair = seat.stop_logits;
@@ -1712,7 +1736,7 @@ impl VoxEngine {
             .collect::<Result<_, _>>()?;
         let bases_at = uploads.u32s(&bases);
         // the LMs' step of the seats that go on, in the round's one command buffer after the patch
-        let walk = if going.is_empty() {
+        let walk = if going.is_empty() || defer {
             None
         } else {
             Some(self.walk_records(device, &mut uploads, &going)?)
@@ -1922,7 +1946,11 @@ impl VoxEngine {
             batch.finish()?;
         }
         let patch_samples = self.dims.patch_samples();
-        let next = self.floats_from(LOGITS, 0, 2 * going.len())?;
+        let next = if walk.is_some() {
+            self.floats_from(LOGITS, 0, 2 * going.len())?
+        } else {
+            Vec::new()
+        };
         let samples = self.floats_from(SAMPLES, 0, s * patch_samples)?;
         let latents = self.floats_from(XLAT, 0, s * values)?;
         let mut answers = Vec::with_capacity(s);
@@ -1933,16 +1961,27 @@ impl VoxEngine {
                 .get_mut(row.seat)
                 .and_then(Option::as_mut)
                 .ok_or_else(|| invalid("no such seat"))?;
+            let patch = &samples[index * patch_samples..(index + 1) * patch_samples];
+            let no_number = flow::holds_no_number(pair, patch);
             if stop {
                 seat.done = true;
             } else {
+                if defer {
+                    // a seat whose patch holds no number steps no more, so its step is not left to run
+                    if !no_number {
+                        self.pending.push(PendingWalk {
+                            seat: row.seat,
+                            position: seat.positions,
+                            latents: latents[index * values..(index + 1) * values].to_vec(),
+                        });
+                    }
+                } else {
+                    seat.stop_logits = [next[2 * walked], next[2 * walked + 1]];
+                    walked += 1;
+                }
                 seat.positions += 1;
                 seat.patch += 1;
-                seat.stop_logits = [next[2 * walked], next[2 * walked + 1]];
-                walked += 1;
             }
-            let patch = &samples[index * patch_samples..(index + 1) * patch_samples];
-            let no_number = flow::holds_no_number(pair, patch);
             if no_number {
                 seat.done = true;
             }
@@ -1955,6 +1994,58 @@ impl VoxEngine {
             });
         }
         Ok(answers)
+    }
+
+    /// **The LMs' steps a round left to this one** ([`PendingWalk`]), in the order it left them: each patch's latents put
+    /// back where the flow wrote them, the step and its copy into the records, and each seat's stop logits read. Nothing is
+    /// left in flight.
+    ///
+    /// # Errors
+    ///
+    /// The device's or the pool's refusal: the call's own failure.
+    fn walk_pending(&mut self, device: &MetalDevice, arena: &MetalBuffer) -> AppleResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let values = self.dims.patch_values();
+        for (index, walk) in pending.iter().enumerate() {
+            self.floats_into(XLAT, index * values, &walk.latents)?;
+        }
+        let going: Vec<(usize, usize, usize)> = pending
+            .iter()
+            .enumerate()
+            .map(|(index, walk)| (index, walk.seat, walk.position))
+            .collect();
+        let mut uploads = Uploads::default();
+        let at = self.walk_records(device, &mut uploads, &going)?;
+        self.upload(&uploads)?;
+        {
+            let dims = &self.dims;
+            let planes = &self.planes;
+            let Self {
+                set,
+                kernels,
+                pipes,
+                ..
+            } = self;
+            let g = Gpu { kernels, pipes };
+            let mut batch = device.batch_beside(set, Some(arena))?;
+            g.walk(&mut batch, planes, dims, &at)?;
+            batch.flush()?;
+            g.settle(&mut batch, dims, &at)?;
+            batch.finish()?;
+        }
+        let next = self.floats_from(LOGITS, 0, 2 * pending.len())?;
+        for (index, walk) in pending.iter().enumerate() {
+            let seat = self
+                .seats
+                .get_mut(walk.seat)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| invalid("a pending step's seat"))?;
+            seat.stop_logits = [next[2 * index], next[2 * index + 1]];
+        }
+        Ok(())
     }
 
     /// **The records of the LMs' step** of a round's seats that go on (`going`: the round's row, the seat, the position
