@@ -51,7 +51,7 @@ pub(crate) const MASKED_ATTENTION_THREADS: usize = 1_024;
 pub(crate) const MASKED_MOST_WIDTH: usize = 256;
 /// The threadgroups a long row's query heads fill (`MASKED_SPLIT_THREADGROUPS`): a (head, row) takes at most this over
 /// the heads splits (clamped to 1..[`MASKED_MOST_SPLITS`]), one a 64 attended blocks. Two for Qwen4's 16 heads: of one,
-/// two, four and eight, two walked a decode row's selection after 32K the fastest (`the_masked_attention_rate_after_32k`, 2026-12-10).
+/// two, four and eight, two walked a decode row's selection after 32K the fastest (`the_masked_attention_rates`, 2026-12-10).
 pub(crate) const MASKED_SPLIT_THREADGROUPS: usize = 32;
 /// The most splits a (head, row) takes (`MASKED_MOST_SPLITS`).
 pub(crate) const MASKED_MOST_SPLITS: usize = 8;

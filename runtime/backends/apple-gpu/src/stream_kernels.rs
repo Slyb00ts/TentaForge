@@ -164,9 +164,10 @@ struct StreamSeats {
 /// The threads of a threadgroup of `stream_read_down_by_branch_affine` and `stream_read_up_by_branch_affine`.
 const READ_THREADS: usize = STREAM_NORM_THREADS;
 
-/// `READ_MOST_BRANCHES` and `READ_MOST_RANK` in `stream.metal`: the threadgroup arrays' bounds.
+/// `READ_MOST_BRANCHES` and `READ_MOST_RANK` in `stream.metal`: the threadgroup arrays' bounds, the rank the served
+/// model's (Qwen4-35B-A3B's 256: the up's arrays sized past it kept fewer threadgroups on a core).
 const READ_MOST_BRANCHES: usize = 4;
-const READ_MOST_RANK: usize = 1_024;
+const READ_MOST_RANK: usize = 256;
 
 /// `READ_BRANCH_ROWS`, `READ_BRANCH_COLUMNS` and `READ_BRANCH_MOST_HIDDEN` in `stream.metal`: the `[down | inject]` rows
 /// a threadgroup of the read split by branch answers (a SIMD group each), the stream columns of every branch a

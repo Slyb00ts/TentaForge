@@ -2032,18 +2032,347 @@ fn within_the_orders_bound(
     }
 }
 
+/// **A lone row's routed gate and up at Qwen4-35B-A3B's block, timed** (diagnostic, never a gate): 256 experts of 512
+/// rows over 2,048 (the release's 4-bit at group 64 with `BF16` pairs, the shared expert's 8-bit at group 128), eight a
+/// row, forty launches a command buffer each over its own logits (so the launches pick different experts); prints the
+/// median of 24 runs a launch and a digest of the last launch's activated rows.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+#[allow(clippy::too_many_lines)]
+fn lone_routed_gate_up_speed() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    let device = &opened.device;
+    let mut numbers = Numbers(0x5eed_0e8a);
+    let (hidden, experts, top_k, width, shared_width, launches) = (
+        2_048_usize,
+        256_usize,
+        8_usize,
+        512_usize,
+        512_usize,
+        40_usize,
+    );
+    let shape = RoutedShape::new(1, hidden, experts, top_k, width).expect("a routed block");
+    let (width_bits, group) = super::LONE_ROUTED_PAIRS[0].0;
+    let (shared_bits, shared_group) = super::LONE_ROUTED_PAIRS[0].1;
+    let setting = AffineResident::new(width_bits, group)
+        .expect("a setting")
+        .with_header(AffineScaleEncoding::Bf16);
+    let shared_setting = AffineResident::new(shared_bits, shared_group).expect("a setting");
+    let format = BlockFormat::Affine(setting);
+    let stack = |rows, columns| {
+        ExpertStack::of(&expert_plane(format, rows, columns), format).expect("a stack")
+    };
+    let (gate, up, down) = (
+        stack(width, hidden),
+        stack(width, hidden),
+        stack(hidden, width),
+    );
+    let lone = |rows: usize, columns: usize| super::LonePlane {
+        setting: shared_setting,
+        rows: rows as u32,
+        columns: columns as u32,
+    };
+    let shared = [
+        lone(shared_width, hidden),
+        lone(shared_width, hidden),
+        lone(hidden, shared_width),
+    ];
+    assert!(
+        stream.lone_routed_serves(shape, (gate, up, down), shared),
+        "serves"
+    );
+    let gate_planes = upload(
+        device,
+        &expert_stack(&mut numbers, format, experts, width, hidden).0,
+    );
+    let up_planes = upload(
+        device,
+        &expert_stack(&mut numbers, format, experts, width, hidden).0,
+    );
+    let shared_bytes = shared.map(|plane| lone_plane(&mut numbers, plane));
+    let shared_planes = [
+        upload(device, &shared_bytes[0]),
+        upload(device, &shared_bytes[1]),
+    ];
+    let x = upload(device, &bytes(&numbers.values(hidden, 1.0)));
+    let logits: Vec<MetalBuffer> = (0..launches)
+        .map(|_| upload(device, &bytes(&numbers.values(experts + 1, 4.0))))
+        .collect();
+    let mut outs: Vec<[MetalBuffer; 10]> = (0..launches)
+        .map(|_| {
+            [
+                shape.slot_bytes(),
+                shape.slot_bytes(),
+                shape.gate_bytes(),
+                shape.slot_bytes(),
+                shape.slot_bytes(),
+                shape.offset_bytes(),
+                shape.work_bytes(),
+                4,
+                shape.activated_bytes(),
+                shared_width * 4,
+            ]
+            .map(|bytes| zeroed(device, bytes))
+        })
+        .collect();
+    let mut times = Vec::new();
+    for round in 0..32 {
+        let dispatches: Vec<_> = outs
+            .iter_mut()
+            .zip(&logits)
+            .map(|(out, logits)| {
+                let [
+                    ids,
+                    weights,
+                    gates,
+                    order,
+                    slot_of,
+                    offsets,
+                    work,
+                    items,
+                    activated,
+                    shared_activated,
+                ] = out;
+                stream
+                    .lone_route_gate_up(
+                        shape,
+                        (gate, up, down),
+                        shared,
+                        (
+                            &gate_planes,
+                            &up_planes,
+                            &shared_planes[0],
+                            &shared_planes[1],
+                        ),
+                        (logits, &x),
+                        (ids, weights, gates),
+                        (order, slot_of, offsets, work, items),
+                        (activated, shared_activated),
+                    )
+                    .expect("the route with the gate and up")
+            })
+            .collect();
+        let seconds = device.run(&dispatches).expect("ran").gpu_seconds;
+        if round >= 8 {
+            times.push(seconds * 1e6 / launches as f64);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let digest = bits(&floats(&outs[launches - 1][8], top_k * width))
+        .into_iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+    eprintln!(
+        "ROUTEDGATEUP {:.2} us a launch, median of {} (diagnostic); digest {digest:016x}",
+        times[times.len() / 2],
+        times.len()
+    );
+}
+/// **A lone row's `qmv` products at Qwen4-35B-A3B's shapes, timed** (diagnostic, never a gate): forty planes of each
+/// shape (the recurrent in-projection 2,048 -> 12,352 and the out-projection 4,096 -> 2,048 at 8 bits, an expert's
+/// 2,048 -> 512 at 4 bits; group 64, `BF16` pairs), each its own weights, one command buffer a shape; prints the median
+/// of 24 runs a launch and a digest of the last plane's rows.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn lone_row_speed() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    let device = &opened.device;
+    let mut numbers = Numbers(0x5eed_10e5);
+    let layers = 40;
+    for (bits_, rows, columns) in [
+        (8_u32, 12_352_usize, 2_048_usize),
+        (8, 2_048, 4_096),
+        (4, 512, 2_048),
+    ] {
+        let p = super::LonePlane {
+            setting: AffineResident::new(bits_, 64)
+                .expect("a setting")
+                .with_header(AffineScaleEncoding::Bf16),
+            rows: rows as u32,
+            columns: columns as u32,
+        };
+        let planes: Vec<MetalBuffer> = (0..layers)
+            .map(|_| upload(device, &lone_plane(&mut numbers, p)))
+            .collect();
+        let input = upload(device, &bytes(&numbers.values(columns, 1.0)));
+        let mut outputs: Vec<MetalBuffer> = (0..layers).map(|_| zeroed(device, rows * 4)).collect();
+        let mut times = Vec::new();
+        for round in 0..32 {
+            let dispatches: Vec<_> = planes
+                .iter()
+                .zip(outputs.iter_mut())
+                .map(|(plane, output)| {
+                    stream
+                        .lone_row(p, plane, &input, output)
+                        .expect("a product")
+                })
+                .collect();
+            let seconds = device.run(&dispatches).expect("ran").gpu_seconds;
+            if round >= 8 {
+                times.push(seconds * 1e6 / layers as f64);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let digest = bits(&floats(&outputs[layers - 1], rows))
+            .into_iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
+        eprintln!(
+            "LONEROW {columns} -> {rows} at {bits_} bits: {:.2} us a launch, median of {} (diagnostic); digest {digest:016x}",
+            times[times.len() / 2],
+            times.len()
+        );
+    }
+}
+/// **The read split by branch at Qwen4-35B-A3B's shape, timed** (diagnostic, never a gate): forty layers' reads (four
+/// branches of 2,048, a rank of 256 and four injects, the release's 8-bit group-64 planes with `BF16` pairs, each layer
+/// its own weights and stream), the down launches alone, the up launches alone and both in layer order, each in one
+/// command buffer; prints the median of 24 runs a layer and a digest of the last layer's stream and block input.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn branch_read_speed() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream = compile(&opened);
+    let device = &opened.device;
+    let mut numbers = Numbers(0x5eed_b4a8);
+    let (hidden, branches, rank, injects, layers) =
+        (2_048_usize, 4_usize, 256_usize, 4_usize, 40_usize);
+    let width = hidden * branches;
+    let setting = AffineResident::new(8, 64)
+        .expect("a setting")
+        .with_header(AffineScaleEncoding::Bf16);
+    let plane = |rows: usize, columns: usize| super::LonePlane {
+        setting,
+        rows: rows as u32,
+        columns: columns as u32,
+    };
+    let shape = StreamReadShape::new(1, hidden, branches, rank, injects, 1e-6).expect("a read");
+    let (down, up) = (plane(rank + injects, width), plane(width, rank));
+    let stride = super::StreamKernels::read_partial_stride(down);
+    let downs: Vec<MetalBuffer> = (0..layers)
+        .map(|_| upload(device, &lone_plane(&mut numbers, down)))
+        .collect();
+    let ups: Vec<MetalBuffer> = (0..layers)
+        .map(|_| upload(device, &lone_plane(&mut numbers, up)))
+        .collect();
+    let values = numbers.values(width, 1.0);
+    let read_streams: Vec<MetalBuffer> = (0..layers)
+        .map(|_| upload(device, &bytes(&values)))
+        .collect();
+    let mut streams: Vec<MetalBuffer> = (0..layers)
+        .map(|_| upload(device, &bytes(&values)))
+        .collect();
+    let output = upload(device, &bytes(&numbers.values(hidden, 1.0)));
+    let scalars: Vec<f32> = numbers
+        .values(branches, 1.0)
+        .iter()
+        .map(|s| 1.0 + s)
+        .collect();
+    let scalars = upload(device, &bytes(&scalars));
+    let gain: Vec<f32> = numbers.values(width, 0.3).iter().map(|w| 1.0 + w).collect();
+    let gain = upload(device, &bytes(&gain));
+    let mut partials: Vec<MetalBuffer> = (0..layers)
+        .map(|_| zeroed(device, branches * stride * 4))
+        .collect();
+    let mut inverses: Vec<MetalBuffer> =
+        (0..layers).map(|_| zeroed(device, branches * 4)).collect();
+    let mut mixed: Vec<MetalBuffer> = (0..layers)
+        .map(|_| zeroed(device, shape.hidden_bytes()))
+        .collect();
+    let mut next: Vec<MetalBuffer> = (0..layers)
+        .map(|_| zeroed(device, shape.scalar_bytes()))
+        .collect();
+    let median = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    let (mut down_times, mut up_times, mut both_times) = (Vec::new(), Vec::new(), Vec::new());
+    for round in 0..32 {
+        let dispatches: Vec<_> = (0..layers)
+            .zip(partials.iter_mut().zip(inverses.iter_mut()))
+            .map(|(l, (part, inverse))| {
+                stream
+                    .read_down(
+                        shape,
+                        down,
+                        true,
+                        (&read_streams[l], &output, &scalars, &gain),
+                        &downs[l],
+                        (part, inverse),
+                    )
+                    .expect("a down")
+            })
+            .collect();
+        let down_seconds = device.run(&dispatches).expect("ran").gpu_seconds;
+        let dispatches: Vec<_> = (0..layers)
+            .zip(
+                streams
+                    .iter_mut()
+                    .zip(mixed.iter_mut().zip(next.iter_mut())),
+            )
+            .map(|(l, (stream_l, (mixed_l, next_l)))| {
+                stream
+                    .read_up(
+                        shape,
+                        (down, up),
+                        true,
+                        (&output, &scalars, &gain, &partials[l], &inverses[l]),
+                        &ups[l],
+                        (stream_l, mixed_l, next_l),
+                    )
+                    .expect("an up")
+            })
+            .collect();
+        let up_seconds = device.run(&dispatches).expect("ran").gpu_seconds;
+        if round >= 8 {
+            down_times.push(down_seconds * 1e6 / layers as f64);
+            up_times.push(up_seconds * 1e6 / layers as f64);
+            both_times.push((down_seconds + up_seconds) * 1e6 / layers as f64);
+        }
+        // the streams back to the layer's input, so every round reads the same values
+        for stream_l in &mut streams {
+            stream_l.as_bytes_mut().copy_from_slice(&bytes(&values));
+        }
+    }
+    let digest = bits(&floats(&streams[layers - 1], width))
+        .into_iter()
+        .chain(bits(&floats(&mixed[layers - 1], hidden)))
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+    eprintln!(
+        "BRANCHREAD down {:.2} us, up {:.2} us, both {:.2} us a layer, median of {} (diagnostic); digest {digest:016x}",
+        median(down_times),
+        median(up_times),
+        median(both_times),
+        24
+    );
+}
+
 /// **A lone decode row's gated residual read split by branch is its definition bit for bit** (the ADR-0050 amendment of
 /// 2026-12-12): `stream_read_down_by_branch_affine` then `stream_read_up_by_branch_affine` against the write and its norm
 /// (or the plain norm) on the device, the `[down | inject]` product as `test_support::branch_read_down_oracle` defines
 /// it, the mix's scalars on the device, the `up` product as `test_support::branch_read_up_oracle` defines it and the
 /// mixed read on the device: the stream, the block input and the next write's scalars bit for bit, at Qwen4-35B-A3B's
 /// read (four branches of 2,048, a rank of 256: a layer's read with and without the write before it and the final
-/// mixer's), at three branches of 512 over a rank of 128, and at ranks whose `up` read runs its chunks in several passes
-/// (two branches of 512 over 384: a partial second pass; two of 1,024 over 1,024, the most it holds), under streams from 1e-2 to 30, the steps' pairs `f32` and
+/// mixer's) and at three branches of 512 over a rank of 128, under streams from 1e-2 to 30, the steps' pairs `f32` and
 /// `BF16`. Each `[down | inject]` and `up` output lies within 2^-16 of the sum of its terms' sizes of the exact product
 /// (the order's bound), and a place short of the branch sums reads in five launches. A plane of group 128 with `BF16`
 /// pairs (a header no pipeline reads: the plan keeps a half header only at groups of at most 64) and a shape past what
-/// the launches hold (a branch past 4,096 columns, a rank past 1,024, five branches) read in five launches, and either
+/// the launches hold (a branch past 4,096 columns, a rank past 256, five branches) read in five launches, and either
 /// launch refuses them by name.
 ///
 /// **Mutation.** Meet the branch sums in another order, or let a lane take its chunks in blocks of 16: a word moves and
@@ -2065,13 +2394,7 @@ fn a_lone_rows_read_split_by_branch_is_its_definition_bit_for_bit() {
         columns: columns as u32,
     };
     let near = within_the_orders_bound;
-    // ranks of one pass of the `up` read's chunks (128, 256), a partial second pass (384) and the most it holds (1,024)
-    for (hidden, branches, rank) in [
-        (2_048_usize, 4_usize, 256_usize),
-        (512, 3, 128),
-        (512, 2, 384),
-        (1_024, 2, 1_024),
-    ] {
+    for (hidden, branches, rank) in [(2_048_usize, 4_usize, 256_usize), (512, 3, 128)] {
         let width = hidden * branches;
         for (header, (down_bits, down_group), (up_bits, up_group)) in [
             (AffineScaleEncoding::Bf16, (8, 64), (8, 64)),
@@ -2284,7 +2607,7 @@ fn a_lone_rows_read_split_by_branch_is_its_definition_bit_for_bit() {
     for (hidden, branches, rank, setting) in [
         (2_048_usize, 4_usize, 256_usize, half_at_128),
         (8_192, 1, 256, release),
-        (2_048, 4, 1_152, release),
+        (512, 2, 384, release),
         (1_024, 5, 256, release),
     ] {
         let shape =
@@ -2945,7 +3268,7 @@ fn a_one_rows_routed_block_in_three_launches_is_its_launches_words() {
 /// then each width and group with the headers its group keeps), activations from 1e-2 to 8 with a negative zero. Each
 /// product output lies within 2^-16 of the sum of its terms' sizes of the exact product. The route's words are also the
 /// one-row route's over logits of ties, of NaN and infinities (the shared gate's logit among them) and of infinities alone,
-/// eight distinct experts each.
+/// eight distinct experts each, and every rank's activated rows there are its chosen expert's.
 ///
 /// **Mutation.** Let a lane take its chunks in another order, meet the lanes by another tree, or fold the router's columns
 /// eight a lane: a word moves and this fails.
@@ -3038,6 +3361,55 @@ fn a_lone_rows_routed_block_in_mlx_qmv_order_is_its_definition_bit_for_bit() {
             );
             let expert_plane_of = |stack: &[u8], plane: usize, expert: u32| -> Vec<u8> {
                 stack[expert as usize * plane..(expert as usize + 1) * plane].to_vec()
+            };
+            // the ranks' gate and up products over `values`, activated on the device: the rows of the chosen experts
+            let activated_of = |chosen: &[u32], values: &[f32], what: &str| {
+                let (mut gate_rows, mut up_rows) = (Vec::new(), Vec::new());
+                for expert in chosen {
+                    let gate_plane = expert_plane_of(&gate_bytes, gate.plane_bytes, *expert);
+                    let up_plane = expert_plane_of(&up_bytes, up.plane_bytes, *expert);
+                    let g = crate::test_support::lone_qmv_oracle(
+                        &gate_plane,
+                        width,
+                        hidden,
+                        setting,
+                        values,
+                    );
+                    let u = crate::test_support::lone_qmv_oracle(
+                        &up_plane, width, hidden, setting, values,
+                    );
+                    within_the_orders_bound(
+                        &format!("{what}: a gate"),
+                        &g,
+                        &gate_plane,
+                        setting,
+                        values,
+                    );
+                    within_the_orders_bound(
+                        &format!("{what}: an up"),
+                        &u,
+                        &up_plane,
+                        setting,
+                        values,
+                    );
+                    gate_rows.extend(g);
+                    up_rows.extend(u);
+                }
+                let silu_shape =
+                    StreamReadShape::new(1, 32, 1, top_k * width, 0, 1e-6).expect("a mix");
+                let g_buffer = upload(device, &bytes(&gate_rows));
+                let mut silu = zeroed(device, silu_shape.low_bytes());
+                let mut unused = zeroed(device, silu_shape.scalar_bytes());
+                device
+                    .run(&[stream
+                        .stream_mix_scalars(silu_shape, &g_buffer, (&mut silu, false), &mut unused)
+                        .expect("g · sigmoid(g)")])
+                    .expect("ran");
+                floats(&silu, top_k * width)
+                    .iter()
+                    .zip(&up_rows)
+                    .map(|(silu, u)| silu * u)
+                    .collect::<Vec<f32>>()
             };
             for size in [1e-2_f32, 1.0, 8.0] {
                 let what = format!("{what}, size {size}");
@@ -3179,52 +3551,7 @@ fn a_lone_rows_routed_block_in_mlx_qmv_order_is_its_definition_bit_for_bit() {
                 }
                 // the gate and up products, activated on the device
                 let chosen = words(&ids, top_k);
-                let (mut gate_rows, mut up_rows) = (Vec::new(), Vec::new());
-                for expert in &chosen {
-                    let gate_plane = expert_plane_of(&gate_bytes, gate.plane_bytes, *expert);
-                    let up_plane = expert_plane_of(&up_bytes, up.plane_bytes, *expert);
-                    let g = crate::test_support::lone_qmv_oracle(
-                        &gate_plane,
-                        width,
-                        hidden,
-                        setting,
-                        &values,
-                    );
-                    let u = crate::test_support::lone_qmv_oracle(
-                        &up_plane, width, hidden, setting, &values,
-                    );
-                    within_the_orders_bound(
-                        &format!("{what}: a gate"),
-                        &g,
-                        &gate_plane,
-                        setting,
-                        &values,
-                    );
-                    within_the_orders_bound(
-                        &format!("{what}: an up"),
-                        &u,
-                        &up_plane,
-                        setting,
-                        &values,
-                    );
-                    gate_rows.extend(g);
-                    up_rows.extend(u);
-                }
-                let silu_shape =
-                    StreamReadShape::new(1, 32, 1, top_k * width, 0, 1e-6).expect("a mix");
-                let g_buffer = upload(device, &bytes(&gate_rows));
-                let mut silu = zeroed(device, silu_shape.low_bytes());
-                let mut unused = zeroed(device, silu_shape.scalar_bytes());
-                device
-                    .run(&[stream
-                        .stream_mix_scalars(silu_shape, &g_buffer, (&mut silu, false), &mut unused)
-                        .expect("g · sigmoid(g)")])
-                    .expect("ran");
-                let want_activated: Vec<f32> = floats(&silu, top_k * width)
-                    .iter()
-                    .zip(&up_rows)
-                    .map(|(silu, u)| silu * u)
-                    .collect();
+                let want_activated = activated_of(&chosen, &values, &what);
                 let got_activated = floats(&activated, top_k * width);
                 assert_eq!(
                     bits(&got_activated),
@@ -3332,7 +3659,8 @@ fn a_lone_rows_routed_block_in_mlx_qmv_order_is_its_definition_bit_for_bit() {
             // **the route over logits of ties, NaN and infinities** (the shared gate's logit among them): the launch's
             // route words are the one-row route's over the same logits, word for word
             if at == 0 {
-                let x = upload(device, &bytes(&numbers.values(hidden, 1.0)));
+                let x_values = numbers.values(hidden, 1.0);
+                let x = upload(device, &bytes(&x_values));
                 let tied = vec![0.5_f32; experts + 1];
                 let mut specials: Vec<f32> = (0..=experts)
                     .map(|expert| [0.25, -1.0, 0.25, 3.0][expert % 4])
@@ -3453,6 +3781,12 @@ fn a_lone_rows_routed_block_in_mlx_qmv_order_is_its_definition_bit_for_bit() {
                     assert!(
                         distinct.len() == top_k && chosen.iter().all(|id| (*id as usize) < experts),
                         "{what}: {top_k} distinct experts ({chosen:?})"
+                    );
+                    // every rank's rows are its chosen expert's
+                    assert_eq!(
+                        bits(&floats(&activated, top_k * width)),
+                        bits(&activated_of(&chosen, &x_values, &what)),
+                        "{what}: the ranks' activated rows"
                     );
                 }
             }
