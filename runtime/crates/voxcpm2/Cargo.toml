@@ -26,6 +26,8 @@ tenta-audio = { path = "../audio" }
 # The shared ADR-0016 transcode the resident arena's Q8 steps are written by, and its record's hashes.
 tenta-execution-artifact = { path = "../execution-artifact" }
 tenta-core-types = { path = "../core-types" }
+# group 51's facts and words (`served`), which every backend already depends on
+tenta-device = { path = "../device" }
 
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.

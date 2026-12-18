@@ -360,6 +360,53 @@ const MHA128: Geometry = Geometry {
     indexed: false,
 };
 
+/// **VoxCPM2's layers** (ADR-0071; the text model, the residual model, the local encoder and the local DiT alike):
+/// sixteen heads of one hundred and twenty-eight over two key heads, eight to a key head, a query row of 2,048 and a
+/// cache row of 256, causal, scaled by one over the square root of the head width. Run over every seat of a round in
+/// one dispatch, a seat's record a tile of up to sixteen rows (a prompt's tiles are records of their own), one walk a
+/// head over every key tile.
+const VOX: Geometry = Geometry {
+    head_dim: 128,
+    query_stride: 2048,
+    group: 8,
+    heads: 16,
+    kv_stride: 256,
+    causal: true,
+    radius: None,
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+    seat_tiles: 1,
+    walk: None,
+    tile_out: false,
+    indexed: false,
+};
+
+/// **VoxCPM2's local encoder and DiT over a patch's segment** (ADR-0071): [`VOX`] with no causal mask, every row of a
+/// seat's segment over every key of it.
+const VOX_BIDIRECTIONAL: Geometry = Geometry {
+    causal: false,
+    ..VOX
+};
+
+/// Workgroups one seat's record of the all-seats VoxCPM2 attention takes, as a shift: a tile of sixteen rows and
+/// sixteen heads.
+pub const VOX_SEAT_SHIFT: u32 = 4;
+const _: () = assert!(VOX_SEAT_SHIFT == VOX.seat_shift());
+const _: () = assert!(VOX_SEAT_SHIFT == VOX_BIDIRECTIONAL.seat_shift());
+
+/// VoxCPM2's causal attention (its text and residual models) over every seat's record of a round in one dispatch.
+pub fn write_vox_seats() -> String {
+    emit_with(VOX, false, true)
+}
+
+/// VoxCPM2's bidirectional attention (its local encoder and DiT over a patch's segment) over every seat's record.
+pub fn write_vox_bidirectional_seats() -> String {
+    emit_with(VOX_BIDIRECTIONAL, false, true)
+}
+
 /// **One card's share of the routed engine's heads on a tensor-parallel group** (OLMoE, the group's split cache):
 /// `key_heads` key heads of one hundred and twenty-eight, one query head each, compact, so a card's cache row is the
 /// key heads it holds. Every head's arithmetic is [`MHA128`]'s; only the head count and the strides it addresses by
@@ -2372,7 +2419,32 @@ fn emit_body(
         .to_bits()
     );
 
-    let mut out = if products {
+    let vox = HEAD_DIM == 128
+        && HEADS == 16
+        && GROUP == 8
+        && KV_ROW == 256
+        && radius.is_none()
+        && seats
+        && !codes
+        && !shared
+        && !head_rows
+        && !grid
+        && geometry.key_splits == 1
+        && seat_tiles == 1;
+    let mut out = if vox {
+        Source::new(
+            if CAUSAL {
+                "attention_flash_vox_seats_gfx1201_v1.s"
+            } else {
+                "attention_flash_vox_bidirectional_seats_gfx1201_v1.s"
+            },
+            &format!(
+                "Project-owned gfx1201 {} attention of VoxCPM2's layers (ADR-0071) over every seat's record of a round in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key heads, scores scaled by one over the square root of the head width, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A record is a tile of up to sixteen rows of one seat; one wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles.",
+                if CAUSAL { "causal" } else { "bidirectional" },
+                HEADS / GROUP
+            ),
+        )
+    } else if products {
         Source::new(
             GEMMA4_SHARED_ATTENTION_FP8_PRODUCTS.1,
             &format!(

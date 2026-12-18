@@ -173,11 +173,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// product's 128-token tile (2026-12-16) 299 in a hundred and sixty-nine, and the mask of the words a draft never
 /// proposes (ADR-0016 amendment of 2026-12-16) 300 in the same, and Gemma 4 12B's DFlash drafter's two block attentions
 /// and a pair rank's share of them (the same amendment) 304 in a hundred and seventy-one, and the persistent-kernel
-/// road's stage 0 probe (a diagnostic's, 2026-12-17) 305 in a hundred and seventy-two.
+/// road's stage 0 probe (a diagnostic's, 2026-12-17) 305 in a hundred and seventy-two, and VoxCPM2's element operations and
+/// its two attentions (ADR-0071, 2026-12-18) 315 in a hundred and seventy-eight.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 176 * 65_536;
+pub const CODE_BYTES: u64 = 178 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1003,6 +1004,15 @@ pub enum Program {
     /// one-way flag ping-pong between two cards' uncached words, or a barrier over every resident workgroup of a grid,
     /// each timed by the device's real-time clock across its rounds; no served plan names it.
     SyncProbe,
+    /// **VoxCPM2's element operations** (ADR-0071, `kernel-forge`'s `vox`): its norms, rotary and paged cache append,
+    /// row gathers and scatters, biases and activations, the guided Euler step, the 64-wide in-projection and the
+    /// AudioVAE's convolutions around the products, one program chosen by its argument block's operation word.
+    VoxOps,
+    /// **VoxCPM2's causal attention over every seat's record of a round** (its text and residual models): sixteen heads
+    /// of 128 over two key heads through each seat's block table, a record a tile of up to sixteen rows.
+    AttentionFlashVoxSeats,
+    /// **The same with no causal mask**: VoxCPM2's local encoder and DiT over a patch's segment.
+    AttentionFlashVoxBidirectionalSeats,
     /// **The persistent program** (TF-P02-140 stage 1, `kernel-forge`'s `phases`): one grid of resident workgroups walks a phase table, each phase a launched program's body called in place over that program's workgroups, a grid barrier where the launched plan waited.
     Phases,
     /// **`Q8GemmF16T1` as a body [`Self::Phases`] calls**: never launched.
@@ -1049,7 +1059,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 312;
+    pub const COUNT: usize = 315;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1348,6 +1358,9 @@ impl Program {
         Self::CopyColumns,
         Self::ExchangeFlags,
         Self::SyncProbe,
+        Self::VoxOps,
+        Self::AttentionFlashVoxSeats,
+        Self::AttentionFlashVoxBidirectionalSeats,
         Self::Phases,
         Self::PhaseQ8GemmF16T1,
         Self::PhaseMoeRoutePartialsE256,
@@ -1614,6 +1627,11 @@ impl Program {
             Self::CopyColumns => "emit_copy_columns",
             Self::ExchangeFlags => "emit_exchange_flags",
             Self::SyncProbe => "emit_sync_probe",
+            Self::VoxOps => "emit_vox_ops",
+            Self::AttentionFlashVoxSeats => "emit_attention_flash_vox_seats",
+            Self::AttentionFlashVoxBidirectionalSeats => {
+                "emit_attention_flash_vox_bidirectional_seats"
+            }
             Self::Phases => "emit_phases",
             Self::PhaseQ8GemmF16T1 => "emit_phase_q8_gemm_f16_t1",
             Self::PhaseMoeRoutePartialsE256 => "emit_phase_moe_route_partials_e256",
@@ -1978,6 +1996,11 @@ impl Program {
             Self::CopyColumns => emitter.emit_copy_columns(),
             Self::ExchangeFlags => emitter.emit_exchange_flags(),
             Self::SyncProbe => emitter.emit_sync_probe(),
+            Self::VoxOps => emitter.emit_vox_ops(),
+            Self::AttentionFlashVoxSeats => emitter.emit_attention_flash_vox_seats(),
+            Self::AttentionFlashVoxBidirectionalSeats => {
+                emitter.emit_attention_flash_vox_bidirectional_seats()
+            }
             Self::Phases => emitter.emit_phases(),
             Self::PhaseQ8GemmF16T1 => emitter.emit_phase_q8_gemm_f16_t1(),
             Self::PhaseMoeRoutePartialsE256 => emitter.emit_phase_moe_route_partials_e256(),
@@ -2350,6 +2373,11 @@ impl Program {
             Self::CopyColumns => Some("copy_columns_gfx1201_v1.s"),
             Self::ExchangeFlags => Some("exchange_flags_gfx1201_v1.s"),
             Self::SyncProbe => Some("sync_probe_gfx1201_v1.s"),
+            Self::VoxOps => Some("vox_ops_gfx1201_v1.s"),
+            Self::AttentionFlashVoxSeats => Some("attention_flash_vox_seats_gfx1201_v1.s"),
+            Self::AttentionFlashVoxBidirectionalSeats => {
+                Some("attention_flash_vox_bidirectional_seats_gfx1201_v1.s")
+            }
             Self::Phases => Some("phases_gfx1201_v1.s"),
             Self::PhaseQ8GemmF16T1 => Some("phase_q8_gemm_f16_t1_gfx1201_v1.s"),
             Self::PhaseMoeRoutePartialsE256 => Some("phase_moe_route_partials_e256_gfx1201_v1.s"),
@@ -2721,6 +2749,8 @@ impl Program {
             Self::CopyColumns => COPY_THREADS as u16,
             Self::ExchangeFlags => 32,
             Self::SyncProbe => 32,
+            Self::VoxOps => 256,
+            Self::AttentionFlashVoxSeats | Self::AttentionFlashVoxBidirectionalSeats => 32,
             Self::Phases => 512,
             Self::PhaseQ8GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::PhaseMoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
@@ -3049,11 +3079,15 @@ impl Program {
             | Self::CopyColumns
             | Self::ExchangeFlags
             | Self::SyncProbe
+            | Self::AttentionFlashVoxSeats
+            | Self::AttentionFlashVoxBidirectionalSeats
             | Self::PhaseQ8GemmF16T1
             | Self::PhaseMoeRoutePartialsE256
             | Self::PhaseQ4GemmF16ExpertsT1
             | Self::PhaseExchangeFlags => 0,
             Self::Phases => PHASES_GROUP_SEGMENT,
+            // a workgroup's 256 partial sums
+            Self::VoxOps => 1024,
             Self::PhaseMoeRouteE256Shared => MOE_ROUTE_E256_GROUP_SEGMENT,
             Self::PhaseQ4GemmF16ExpertsGluT1 => Q4_EXPERTS_GLU_GROUP_SEGMENT,
             Self::AttentionDecodeMha128H4 | Self::AttentionDecodeMha128H8 => {

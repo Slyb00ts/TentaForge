@@ -152,6 +152,8 @@ pub(crate) mod vision_tower;
 #[cfg(test)]
 mod vision_tower_device_tests;
 #[cfg(test)]
+mod voxcpm2_device_tests;
+#[cfg(test)]
 mod w4a8_decode_device_tests;
 #[cfg(test)]
 mod w4a8_device_tests;

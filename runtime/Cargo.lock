@@ -1250,6 +1250,7 @@ version = "0.4.0"
 dependencies = [
  "tenta-audio",
  "tenta-core-types",
+ "tenta-device",
  "tenta-execution-artifact",
  "tenta-model-formats",
  "tenta-quant",

@@ -41,7 +41,7 @@ impl VaeShape {
 }
 
 /// What one convolution keeps of its input between two chunks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContextOf {
     /// The decoder's first convolution, on the latents.
     First,

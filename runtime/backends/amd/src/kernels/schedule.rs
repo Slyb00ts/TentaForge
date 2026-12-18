@@ -6671,6 +6671,9 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::CopyColumns
         | Program::ExchangeFlags
         | Program::SyncProbe
+        | Program::VoxOps
+        | Program::AttentionFlashVoxSeats
+        | Program::AttentionFlashVoxBidirectionalSeats
         | Program::Phases
         | Program::PhaseQ8GemmF16T1
         | Program::PhaseMoeRoutePartialsE256

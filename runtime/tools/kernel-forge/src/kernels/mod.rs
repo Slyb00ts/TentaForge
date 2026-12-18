@@ -78,6 +78,7 @@ pub mod stream;
 pub mod sync_probe;
 pub mod top_k;
 pub mod vits;
+pub mod vox;
 pub mod w4a8;
 #[cfg(test)]
 pub mod wave;

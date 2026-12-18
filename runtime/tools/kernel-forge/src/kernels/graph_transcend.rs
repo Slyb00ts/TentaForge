@@ -747,7 +747,7 @@ fn softplus(out: &mut Source, constants: &mut Constants) {
 
 /// **The six operators on the binary32 `v3`, in place**, chosen by the selector in `s{selector}`
 /// ([`ERF`] to [`SOFTPLUS`]); `prefix` names the labels, so a program may carry the block once more
-/// beside its own. The block clobbers `v4`–`v60`, `s30`–`s36`, `s40`–`s71` and `vcc`, and ends at the
+/// beside its own. The block clobbers `v4`–`v61`, `s30`–`s36`, `s40`–`s71` and `vcc`, and ends at the
 /// label `.L{prefix}end`.
 pub fn operators(out: &mut Source, selector: u32, prefix: &str) {
     let mut constants = Constants { next: 0 };

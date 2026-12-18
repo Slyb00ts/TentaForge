@@ -90,7 +90,7 @@ use super::{
     RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr, SigmoidGateHalfMxKernelIr,
     SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr, SiluHalfFlatMxKernelIr, SiluHalfKernelIr,
     SiluHalfMxKernelIr, SpeculativePickKernelIr, StampKernelIr, StreamKernelIr, SyncProbeKernelIr,
-    TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr,
+    TrProbeKernelIr, VoxOpsKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr,
     WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
     attention_decode_fused_fp8_h4_program, attention_decode_fused_fp8_h8_program,
     attention_decode_fused_fp8_h12_program, attention_decode_fused_fp8_h16_program,
@@ -129,25 +129,27 @@ use super::{
     attention_flash_int4_keys_program, attention_flash_mha128_h4_program,
     attention_flash_mha128_h8_program, attention_flash_mha128_program, attention_flash_program,
     attention_flash_qwen4_dflash_rank_sliding_seats_program,
-    attention_flash_qwen4_dflash_sliding_seats_program, attention_flash_wide_grid_h6_program,
-    attention_flash_wide_grid_h12_program, attention_flash_wide_grid_program,
-    attention_flash_wide_h6_program, attention_flash_wide_h12_program,
-    attention_flash_wide_int4_keys_fp8_values_program, attention_flash_wide_program,
-    attention_flash_wide_q4_program, attention_flash_wide_q8_kv1_program,
-    attention_flash_wide_q8_program, attention_flash_wide_q16_kv2_program,
-    attention_flash_wide_q16_program, attention_fp8_fold_program, attention_fp8_program,
-    attention_fp8_shared3_program, attention_fp8_shared4_program, attention_fp8_shared5_program,
-    attention_fp8_shared6_program, attention_grid_merge_program,
-    attention_head_rows_q8_kv1_program, attention_head_rows_q16_kv2_program,
-    attention_prefill_program, attention_wide_grid_program, attention_wide_indexed_kv1_program,
-    attention_wide_indexed_program, attention_wide_int4_keys_fp8_values_program,
-    attention_wide_program, attention_wide_rows_program, attention_wide_tiled_program,
-    bf16_gemm_f16_program, bf16_gemm_f16_t1_program, bf16_gemm_f16_t16_program,
-    bf16_gemm_f16_t32_program, bf16_rerank_program, chain_ids_program, conv_causal_program,
-    copy_columns_program, copy_flat_program, copy_list_program, delta_chunked_program,
-    delta_rule_f16_program, delta_rule_program, delta_rule_sigmoid_program, delta_split_program,
-    delta_wmma_program, dflash_conv_program, dspine_finish_program, dspine_message_program,
-    dspine_rank_sum_program, dspine_resolve_program, dspine_row_scale_program, elementwise_program,
+    attention_flash_qwen4_dflash_sliding_seats_program,
+    attention_flash_vox_bidirectional_seats_program, attention_flash_vox_seats_program,
+    attention_flash_wide_grid_h6_program, attention_flash_wide_grid_h12_program,
+    attention_flash_wide_grid_program, attention_flash_wide_h6_program,
+    attention_flash_wide_h12_program, attention_flash_wide_int4_keys_fp8_values_program,
+    attention_flash_wide_program, attention_flash_wide_q4_program,
+    attention_flash_wide_q8_kv1_program, attention_flash_wide_q8_program,
+    attention_flash_wide_q16_kv2_program, attention_flash_wide_q16_program,
+    attention_fp8_fold_program, attention_fp8_program, attention_fp8_shared3_program,
+    attention_fp8_shared4_program, attention_fp8_shared5_program, attention_fp8_shared6_program,
+    attention_grid_merge_program, attention_head_rows_q8_kv1_program,
+    attention_head_rows_q16_kv2_program, attention_prefill_program, attention_wide_grid_program,
+    attention_wide_indexed_kv1_program, attention_wide_indexed_program,
+    attention_wide_int4_keys_fp8_values_program, attention_wide_program,
+    attention_wide_rows_program, attention_wide_tiled_program, bf16_gemm_f16_program,
+    bf16_gemm_f16_t1_program, bf16_gemm_f16_t16_program, bf16_gemm_f16_t32_program,
+    bf16_rerank_program, chain_ids_program, conv_causal_program, copy_columns_program,
+    copy_flat_program, copy_list_program, delta_chunked_program, delta_rule_f16_program,
+    delta_rule_program, delta_rule_sigmoid_program, delta_split_program, delta_wmma_program,
+    dflash_conv_program, dspine_finish_program, dspine_message_program, dspine_rank_sum_program,
+    dspine_resolve_program, dspine_row_scale_program, elementwise_program,
     embed_gather_bf16_program, embed_gather_program, embed_gather_q4_program,
     embed_gather_q5_program, embed_gather_q6_program, embed_gather_q8_program,
     exchange_flags_program, f16_gemm_f16_program, f16_gemm_f16_t16_program,
@@ -217,12 +219,12 @@ use super::{
     silu_half_flat_mx_program, silu_half_flat_program, silu_half_mx_program, silu_half_program,
     speculative_pick_program, stamp_program, stream_attention_program, stream_norm_program,
     stream_ops_program, stream_ple_conv_program, stream_ple_gate_program,
-    stream_product_bf16_program, sync_probe_program, tr_probe_program, w4a8_combine_program,
-    w4a8_down_program, w4a8_down_wmma_program, w4a8_down_wmma16_program, w4a8_gate_up_program,
-    w4a8_gate_up_wmma_program, w4a8_gate_up_wmma16_program, w4a8_quantize_program,
-    w4a8_silu_program, w4a8_tile_x_program, wmma_probe_f16_program, wmma_probe_fp8_program,
-    wmma_probe_iu4_program, wmma_probe_program, wmma_rate_f16_program, wmma_rate_fp8_program,
-    wmma_throughput_program,
+    stream_product_bf16_program, sync_probe_program, tr_probe_program, vox_ops_program,
+    w4a8_combine_program, w4a8_down_program, w4a8_down_wmma_program, w4a8_down_wmma16_program,
+    w4a8_gate_up_program, w4a8_gate_up_wmma_program, w4a8_gate_up_wmma16_program,
+    w4a8_quantize_program, w4a8_silu_program, w4a8_tile_x_program, wmma_probe_f16_program,
+    wmma_probe_fp8_program, wmma_probe_iu4_program, wmma_probe_program, wmma_rate_f16_program,
+    wmma_rate_fp8_program, wmma_throughput_program,
 };
 use super::{
     AttentionFlashGemmaFullKernelIr, AttentionFlashGemmaSlidingKernelIr, GeluTanhHalfKernelIr,
@@ -959,6 +961,22 @@ pub(super) fn build_exchange_flags(emitter: Emitter) -> Result<NativeModule, Emi
 
 pub(super) fn build_sync_probe(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, sync_probe_spec())
+}
+
+pub(super) fn build_vox_ops(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, vox_ops_spec())
+}
+
+pub(super) fn build_attention_flash_vox_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_vox_seats_spec())
+}
+
+pub(super) fn build_attention_flash_vox_bidirectional_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_vox_bidirectional_seats_spec())
 }
 pub(super) fn build_phase_exchange_flags(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, phase_exchange_flags_spec())
@@ -4693,6 +4711,44 @@ fn sync_probe_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0000,
         source_bytes: SyncProbeKernelIr::V1.canonical_bytes(),
         program: sync_probe_program().to_vec(),
+    }
+}
+
+/// VoxCPM2's element operations (ADR-0071). Highest `v79`: ten granules; `f32` denormals kept, as the host's
+/// reference keeps them.
+fn vox_ops_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-vox-ops-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: VoxOpsKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00f_0009,
+        source_bytes: VoxOpsKernelIr::V1.canonical_bytes(),
+        program: vox_ops_program().to_vec(),
+    }
+}
+
+/// VoxCPM2's causal attention over every seat's record of a round: the all-seats body at sixteen heads of 128 over
+/// two key heads, one split, a tile a record; the routed engine's register file (highest `v143`).
+fn attention_flash_vox_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-vox-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_vox_seats_program().to_vec(),
+    }
+}
+
+/// The same with no causal mask: VoxCPM2's local encoder and DiT over a patch's segment.
+fn attention_flash_vox_bidirectional_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-vox-bidirectional-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_vox_bidirectional_seats_program().to_vec(),
     }
 }
 
@@ -8451,6 +8507,11 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-copy-columns-v1" => Ok(copy_columns_spec()),
         "gfx1201-exchange-flags-v1" => Ok(exchange_flags_spec()),
         "gfx1201-sync-probe-v1" => Ok(sync_probe_spec()),
+        "gfx1201-vox-ops-v1" => Ok(vox_ops_spec()),
+        "gfx1201-attention-flash-vox-seats-v1" => Ok(attention_flash_vox_seats_spec()),
+        "gfx1201-attention-flash-vox-bidirectional-seats-v1" => {
+            Ok(attention_flash_vox_bidirectional_seats_spec())
+        }
         "gfx1201-phase-exchange-flags-v1" => Ok(phase_exchange_flags_spec()),
         "gfx1201-phases-v1" => Ok(phases_spec()),
         "gfx1201-phase-q8-gemm-f16-t1-v1" => Ok(phase_q8_gemm_f16_t1_spec()),

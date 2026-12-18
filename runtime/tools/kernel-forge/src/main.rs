@@ -786,6 +786,15 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "exchange_flags_gfx1201_v1.s",
         ),
         "sync-probe" => (kernels::sync_probe::write(), "sync_probe_gfx1201_v1.s"),
+        "vox-ops" => (kernels::vox::write(), "vox_ops_gfx1201_v1.s"),
+        "attention-flash-vox-seats" => (
+            kernels::attention_flash_wide::write_vox_seats(),
+            "attention_flash_vox_seats_gfx1201_v1.s",
+        ),
+        "attention-flash-vox-bidirectional-seats" => (
+            kernels::attention_flash_wide::write_vox_bidirectional_seats(),
+            "attention_flash_vox_bidirectional_seats_gfx1201_v1.s",
+        ),
         "phases" => (kernels::phases::driver(), "phases_gfx1201_v1.s"),
         "phase-q8-gemm-f16-t1" => (
             kernels::phases::called(kernels::phases::Body::Q8T1),
@@ -1475,6 +1484,12 @@ const EVERY: &[(&str, &str)] = &[
     ("copy-columns", "copy_columns"),
     ("exchange-flags", "exchange_flags"),
     ("sync-probe", "sync_probe"),
+    ("vox-ops", "vox_ops"),
+    ("attention-flash-vox-seats", "attention_flash_vox_seats"),
+    (
+        "attention-flash-vox-bidirectional-seats",
+        "attention_flash_vox_bidirectional_seats",
+    ),
     ("phases", "phases"),
     ("phase-q8-gemm-f16-t1", "phase_q8_gemm_f16_t1"),
     (

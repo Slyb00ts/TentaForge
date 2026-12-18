@@ -78,6 +78,8 @@ mod attention_flash_mha128_h4;
 mod attention_flash_mha128_h8;
 mod attention_flash_qwen4_dflash_rank_sliding_seats;
 mod attention_flash_qwen4_dflash_sliding_seats;
+mod attention_flash_vox_bidirectional_seats;
+mod attention_flash_vox_seats;
 mod attention_flash_wide;
 mod attention_flash_wide_grid;
 mod attention_flash_wide_grid_h12;
@@ -429,6 +431,7 @@ mod vits_layer_norm;
 mod vits_pointwise;
 pub(crate) mod vits_program;
 mod vits_spline;
+mod vox_ops;
 mod w4a8_combine;
 mod w4a8_down;
 mod w4a8_down_wmma;
@@ -664,6 +667,9 @@ pub enum Instruction {
     CopyColumnsProgram,
     ExchangeFlagsProgram,
     SyncProbeProgram,
+    VoxOpsProgram,
+    AttentionFlashVoxSeatsProgram,
+    AttentionFlashVoxBidirectionalSeatsProgram,
     PhaseExchangeFlagsProgram,
     PhasesProgram,
     PhaseQ8GemmF16T1Program,
@@ -1158,6 +1164,29 @@ impl SyncProbeKernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.sync.probe.v1");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
+/// **VoxCPM2's element operations** (ADR-0071, `kernel-forge`'s `vox`): one program a workgroup of 256 threads,
+/// the operation named by its argument block's first word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoxOpsKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+impl VoxOpsKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 0x90,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.vox.ops.v1\0\0\0");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -7811,6 +7840,18 @@ impl Emitter {
                 output.extend_from_slice(&sync_probe::program());
                 return Ok(());
             }
+            Instruction::VoxOpsProgram => {
+                output.extend_from_slice(&vox_ops::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashVoxSeatsProgram => {
+                output.extend_from_slice(&attention_flash_vox_seats::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashVoxBidirectionalSeatsProgram => {
+                output.extend_from_slice(&attention_flash_vox_bidirectional_seats::program());
+                return Ok(());
+            }
             Instruction::PhaseExchangeFlagsProgram => {
                 output.extend_from_slice(&phase_exchange_flags::program());
                 return Ok(());
@@ -9680,6 +9721,20 @@ impl Emitter {
 
     pub fn emit_sync_probe(self) -> Result<NativeModule, EmitterError> {
         object::build_sync_probe(self)
+    }
+
+    pub fn emit_vox_ops(self) -> Result<NativeModule, EmitterError> {
+        object::build_vox_ops(self)
+    }
+
+    pub fn emit_attention_flash_vox_seats(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_vox_seats(self)
+    }
+
+    pub fn emit_attention_flash_vox_bidirectional_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_vox_bidirectional_seats(self)
     }
 
     pub fn emit_phase_exchange_flags(self) -> Result<NativeModule, EmitterError> {
@@ -11726,6 +11781,18 @@ fn exchange_flags_program() -> [Instruction; 1] {
 
 fn sync_probe_program() -> [Instruction; 1] {
     [Instruction::SyncProbeProgram]
+}
+
+fn vox_ops_program() -> [Instruction; 1] {
+    [Instruction::VoxOpsProgram]
+}
+
+fn attention_flash_vox_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashVoxSeatsProgram]
+}
+
+fn attention_flash_vox_bidirectional_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashVoxBidirectionalSeatsProgram]
 }
 
 fn phase_exchange_flags_program() -> [Instruction; 1] {

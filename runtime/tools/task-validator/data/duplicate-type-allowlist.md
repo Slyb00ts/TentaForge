@@ -353,3 +353,9 @@ VoxRow | tenta-backend-apple-gpu, tenta-backend-nvidia = deliberate (TF-P02-082,
 Gemma4Part | tenta-backend-amd, tenta-backend-nvidia = deliberate (TF-P02-104, ADR-0016 amendment of 2026-12-02, Gemma 4 slices 5 and 6): each backend's Gemma 4 program of its own dense engine, holding its own device's buffers, kernels and layout; the shared definition is in the shared crates (`KvRows`, `shared_kv`, `rotary`), no shared type serves both
 TensorGroup | tenta-backend-nvidia, tenta-tensor-parallel = deliberate (TF-P02-104, 2026-12-07, the coordinator's approved design of NVIDIA's dense tensor group): NVIDIA's is its group of rank engines (`TensorGroup<E>` over the hybrid and the dense engine, each rank on its own card); the shared crate's is a collectives communicator and its exchange plan; neither holds the other's state
 Gemma4Drafter | tenta-backend-amd, tenta-backend-nvidia = deliberate (TF-P02-104, 2026-12-08, Gemma 4 DFlash on NVIDIA under the coordinator's rule that only device sides stay in a backend): each backend's device half of the one Gemma 4 DFlash drafter, its buffers, captures, dispatches and kernels on its own device; the bookkeeping both read is `tenta_pool_runtime::draft_contexts`, no shared type serves both
+PlaneAt | tenta-backend-apple-gpu, tenta-voxcpm2 = where a VoxCPM2 plane lies in the weights span: `tenta_voxcpm2::served`'s
+  is every backend's, and the Apple GPU's private copy is deleted when its engine adopts the shared module (coordinator,
+  2026-12-18); until that commit the two are the same reading of the resident metadata.
+VoxRequest | tenta-backend-apple-gpu, tenta-voxcpm2 = a VoxCPM2 prompt as the group 51 wire gives it (its walk, guidance and
+  patch bounds): `tenta_voxcpm2::served`'s is every backend's, and the Apple GPU's private copy is deleted when its engine
+  adopts the shared module (coordinator, 2026-12-18).

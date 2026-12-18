@@ -26,6 +26,7 @@ pub mod normalize;
 pub mod oracle;
 pub mod reference;
 pub mod resident;
+pub mod served;
 pub mod shape;
 pub mod tokenize;
 pub mod weights;

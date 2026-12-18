@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 244] = [
+pub const COMPARED_ELSEWHERE: [&str; 247] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -410,6 +410,11 @@ pub const COMPARED_ELSEWHERE: [&str; 244] = [
     // `kernels::sync_probe_device_tests` (the persistent-kernel road's stage 0, a diagnostic's program): its rounds
     // and times, printed; no served plan names it.
     "SyncProbe",
+    // `kernels::voxcpm2_device_tests` (ADR-0071): every operation held to the host's `f32` definition, and each
+    // attention to a binary64 softmax over a seat's block table, alone and beside other seats.
+    "VoxOps",
+    "AttentionFlashVoxSeats",
+    "AttentionFlashVoxBidirectionalSeats",
     // `plugin::qwen4_card_tests::qwen4_phases_answer_the_launches_bits*` (TF-P02-140 stage 1): the routed block's
     // one-row phases walked by the persistent program, the pair's exchange its last phase, bit for bit as the launched
     // and gated road, on one card and on a pair's ranks.
