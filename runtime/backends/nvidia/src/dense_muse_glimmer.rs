@@ -896,7 +896,10 @@ impl MuseGlimmerPart {
     /// `W · h`, before the model's `logit_scale` and any cap** (the catalogue's Meta drafter: "the target's raw embedding
     /// and its head before the logit scale and the cap"): the selector adds its path scores to them, so a scale moves the
     /// proposals (the Apple GPU measured 2.44 greedy tokens a draft on `W · h` against 1.60 on `m · z`; the coordinator,
-    /// 2026-12-19).
+    /// 2026-12-19). **No cap is applied, as no drafter of any backend caps** (Gemma 4's of cap 30 included): at `T = 0` a
+    /// cap is monotonic, so it would move no draft token, and the target decides acceptance; at `T > 0` rejection sampling
+    /// holds for any draft distribution `q` as long as the `q` the acceptance ratio reads is the one the draft was drawn
+    /// from, and the walk proposes greedily, so that `q` is one-hot at the proposed token (the host's shared rule).
     ///
     /// # Errors
     /// A driver refusal.

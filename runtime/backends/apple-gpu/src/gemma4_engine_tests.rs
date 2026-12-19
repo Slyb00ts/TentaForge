@@ -4171,6 +4171,89 @@ fn muse_glimmer_q4k_drafter_proposes_the_greedy_continuation() {
     );
 }
 
+/// **Diagnostic: what Muse Glimmer's draft pass costs and the head's share of it** (the coordinator's question of
+/// 2026-12-19): after a 1,024-token prompt on the INT8 road, the wall of a draft of fifteen proposals beside the target's
+/// decode step, then the draft with the drafter's head (the target's 202,048-row `Q4_K` head, the exact road) left out.
+/// Prints; holds nothing.
+#[test]
+#[ignore = "opens the Metal device"]
+fn muse_glimmer_draft_split() {
+    use crate::hybrid::DflashDrive as _;
+    const DRAFTS: usize = 32;
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    let entry = tenta_serving::dflash::drafter_by_id(
+        tenta_serving::dflash::CATALOGUE,
+        tenta_serving::dflash::SERVING_MUSE_GLIMMER_DFLASH,
+    )
+    .expect("the entry");
+    let directory = std::path::PathBuf::from(tenta_test_models::path("muse-glimmer/meta-gguf"));
+    let Ok(drafter) = tenta_serving::dflash::load_pinned(entry, &directory, 8) else {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: Muse Glimmer's drafter under muse-glimmer/meta-gguf\n"
+        );
+        return;
+    };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, 1, 2_048);
+    let arena = arena(&weights);
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&drafter.bytes),
+            &drafter.shape,
+            drafter.layout.projections(),
+        )
+        .expect("the drafter attached");
+    engine.set_prompt_rows(true);
+    engine
+        .step_from(device, &arena, 0, 0, &prompt(9, 1_024), PASS, Pick::Nothing)
+        .expect("the prompt");
+    engine.set_prompt_rows(false);
+    let mut token = engine
+        .step(device, &arena, 0, &[1_000], Pick::Greedy)
+        .expect("a decode step")
+        .picks[0]
+        .token;
+    for warm in [true, false] {
+        // fewer steps than the drafter's idle passes, so the seat stays fed
+        const STEPS: usize = 16;
+        let started = std::time::Instant::now();
+        for _ in 0..STEPS {
+            token = engine
+                .step(device, &arena, 0, &[token], Pick::Greedy)
+                .expect("a decode step")
+                .picks[0]
+                .token;
+        }
+        let step = started.elapsed().as_secs_f64() / STEPS as f64;
+        for (label, ablated) in [
+            ("whole draft", &[][..]),
+            ("draft without the head", &["drafter_head"][..]),
+        ] {
+            crate::device::ABLATED.with(|names| {
+                *names.borrow_mut() = ablated.iter().map(|name| (*name).to_owned()).collect();
+            });
+            let started = std::time::Instant::now();
+            for _ in 0..DRAFTS {
+                engine
+                    .dflash_draft_one(device, &arena, 0, token, 15)
+                    .expect("a draft");
+            }
+            let wall = started.elapsed().as_secs_f64() / DRAFTS as f64;
+            if !warm {
+                println!(
+                    "GLIMMERDRAFT {label}: {:.3} ms (a decode step {:.3} ms)",
+                    wall * 1e3,
+                    step * 1e3
+                );
+            }
+        }
+        crate::device::ABLATED.with(|names| names.borrow_mut().clear());
+    }
+}
+
 /// [`a_gemma4_rows_bits_do_not_depend_on_the_pass`] on Muse Glimmer.
 #[test]
 #[ignore = "opens the Metal device"]

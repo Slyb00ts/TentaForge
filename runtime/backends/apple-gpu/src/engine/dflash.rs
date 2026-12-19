@@ -483,6 +483,13 @@ impl DrafterHost for DenseEngine {
             EngineProgram::Dense(plan) => plan.head,
             EngineProgram::Gemma4(program) => program.head_plane(),
         };
+        // tests: the head left out of the draft pass, its cost the pass's without it (`muse_glimmer_draft_split`)
+        #[cfg(test)]
+        if crate::device::ABLATED
+            .with(|names| names.borrow().iter().any(|name| name == "drafter_head"))
+        {
+            return Ok(());
+        }
         // the draft pass's set holds none of the target pass's INT8 scratch, so the head runs the exact road
         self.no_int8_scratch.set(true);
         let encoded = self.encode_product(
