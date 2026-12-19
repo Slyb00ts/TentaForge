@@ -94,7 +94,10 @@ pub use scalar::{
 
 pub use encode::{encode_q8_0_block, f32_to_fp16};
 
-pub use ggml_blocks::{Q4_0_ELEMENTS, decode_q4_0_block, decode_q4_k_block};
+pub use ggml_blocks::{
+    Q4_0_ELEMENTS, Q4_K_SUB_BLOCK_ELEMENTS, Q4_K_SUB_BLOCKS, Q4kTerms, decode_q4_0_block,
+    decode_q4_k_block, q4_k_block_terms, q4_k_code,
+};
 
 pub use block::BlockGridMultiplier;
 pub use block::BlockIntegerParameters;

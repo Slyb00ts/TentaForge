@@ -1267,51 +1267,10 @@ fn the_fused_unit_answers_the_four_launches() {
     eprintln!("{cases} windows: the fused unit is the four launches bit for bit");
 }
 
-/// **A `Q4_K` step table's bytes** of `n` rows of `k` (rows in groups of 32, a group's 256-column steps, each a 144-byte
-/// block): `d` and `dmin` small halves that vary by block, the packed scales and minima and the codes spread over their
-/// bits.
+/// **A `Q4_K` step table's bytes** of `n` rows of `k`: the shared definition's sample plane
+/// ([`tenta_voxcpm2::q4k_step::sample_plane`]), rows in groups of 32, a group's 256-column steps, each a 144-byte block.
 fn q4k_steps(n: usize, k: usize) -> Vec<u8> {
-    let blocks = n * k / 256;
-    (0..blocks * 144)
-        .map(|i| {
-            let block = i / 144;
-            match i % 144 {
-                // d: 2^-10 to 2^-7 by block, dmin: 2^-11 to 2^-8
-                0 => 0x00,
-                1 => [0x14, 0x18, 0x1c, 0x20][block % 4],
-                2 => 0x00,
-                3 => [0x10, 0x14, 0x18, 0x1c][(block / 4) % 4],
-                _ => (i * 7 % 251) as u8,
-            }
-        })
-        .collect()
-}
-
-/// **One weight of a `Q4_K` step table** ([`q4k_steps`]'s layout): ggml's `dequantize_row_q4_K`, `d sc q - dmin m`.
-fn q4k_weight(steps: &[u8], k: usize, row: usize, col: usize) -> f32 {
-    let step_count = k / 256;
-    let at = ((row / 32) * step_count + col / 256) * 32 + row % 32;
-    let block = &steps[at * 144..at * 144 + 144];
-    let half = |lo: u8, hi: u8| crate::loader::f16_value(u16::from_le_bytes([lo, hi]));
-    let (d, dmin) = (half(block[0], block[1]), half(block[2], block[3]));
-    let q = &block[4..16];
-    let j = (col % 256) / 32;
-    let (sc, m) = if j < 4 {
-        (q[j] & 63, q[j + 4] & 63)
-    } else {
-        (
-            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
-            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
-        )
-    };
-    let byte = block[16 + 32 * (j / 2) + col % 32];
-    let code = if j.is_multiple_of(2) {
-        byte & 15
-    } else {
-        byte >> 4
-    };
-    let (d1, m1) = (d * f32::from(sc), dmin * f32::from(m));
-    d1 * f32::from(code) - m1
+    tenta_voxcpm2::q4k_step::sample_plane(n, k / 256, 0x9E37_79B9)
 }
 
 /// A step tile's kernel of the Q8 form, or of the `Q4_K` form where `q4k`, its sums stored.
@@ -1332,8 +1291,9 @@ fn launch_of(q4k: bool, tile: StepTile, k: u32, n: u32, m: u32) -> Option<Launch
 
 /// **Each weight form's step tiles answer the same bits** (the Q8 step product's and its `Q4_K` form's `tiny`, `small`,
 /// narrow, `wide`, `pairs`, `pairs half`, `pairs half short` and `pairs long` tiles) on VoxCPM2's shapes, so a row's answer is its own
-/// whatever rows its launch holds and whichever tile its row count picks; the `Q4_K` form's answers are its weights'
-/// (`q4k_weight`) against the half activations, within `2^-12` of the sum of the terms' magnitudes.
+/// whatever rows its launch holds and whichever tile its row count picks; the `Q4_K` form's answers are the shared
+/// definition's (`tenta_voxcpm2::q4k_step::row_product`) within its bound, on noise and on the telling activations of
+/// the rows sampled, so no tile reads a weight rounded to half.
 #[test]
 #[ignore = "a card test"]
 fn the_step_tiles_answer_the_same_bits() {
@@ -1402,28 +1362,75 @@ fn the_step_tiles_answer_the_same_bits() {
             );
             if q4k {
                 // the definition, on a sample of tokens and rows
+                use tenta_voxcpm2::q4k_step::{Q4kRowProduct, row_product, telling_activations};
+                let steps_a_row = k / 256;
                 let mut worst = 0.0f64;
                 for token in [0usize, 1, 37, 300, m - 1] {
+                    let token_x: Vec<f32> = x_values[token * k..(token + 1) * k]
+                        .iter()
+                        .map(|v| crate::loader::f16_value(f16_bits(*v)))
+                        .collect();
                     for row in (0..n).step_by(97).chain([n - 1]) {
-                        let (mut want, mut size) = (0.0f64, 0.0f64);
-                        for col in 0..k {
-                            let term = f64::from(q4k_weight(&steps, k, row, col))
-                                * f64::from(crate::loader::f16_value(f16_bits(
-                                    x_values[token * k + col],
-                                )));
-                            want += term;
-                            size += term.abs();
-                        }
-                        let got = f64::from(reference[token * n + row]);
-                        let error = (got - want).abs() / size.max(f64::MIN_POSITIVE);
-                        worst = worst.max(error);
+                        let want = row_product(&steps, steps_a_row, row, &token_x).expect("a row");
+                        let got = reference[token * n + row];
+                        worst = worst.max(want.error(got));
                         assert!(
-                            error <= 1.0 / 4096.0,
-                            "q4k k {k} n {n}: token {token} row {row} {got} against {want} (size {size})"
+                            want.holds(got),
+                            "q4k k {k} n {n}: token {token} row {row} {got} against {} ({:.2e} of {})",
+                            want.value,
+                            want.error(got),
+                            want.size
                         );
                     }
                 }
-                eprintln!("q4k k {k} n {n}: within {worst:.2e} of the terms' size");
+                // the telling activations of a few rows, one token each
+                let rows_told = [0usize, n / 2 + 3, n - 1];
+                let mut told = vec![0u8; rows_told.len() * k * 2];
+                for (slot, row) in rows_told.iter().enumerate() {
+                    for (col, v) in telling_activations(&steps, steps_a_row, *row)
+                        .expect("the activations")
+                        .iter()
+                        .enumerate()
+                    {
+                        let at = (slot * k + col) * 2;
+                        told[at..at + 2].copy_from_slice(&f16_bits(*v).to_le_bytes());
+                    }
+                }
+                let told_x = upload(&card, &told).expect("told");
+                let told_out = card.alloc(rows_told.len() * n * 4).expect("told out");
+                launch(
+                    tile_of(&kernels, q4k, StepTile::Narrow),
+                    q8_gemm_f16::f16_launch_config(k as u32, n as u32, rows_told.len() as u32),
+                    &[
+                        Arg::Ptr(&weights),
+                        Arg::Ptr(&told_x),
+                        Arg::Ptr(&told_out),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(rows_told.len() as u32),
+                    ],
+                    &stream,
+                )
+                .expect("launch");
+                stream.synchronize().expect("sync");
+                let told_got = read_at(&told_out, 0, rows_told.len() * n);
+                for (slot, row) in rows_told.iter().enumerate() {
+                    let x =
+                        telling_activations(&steps, steps_a_row, *row).expect("the activations");
+                    let want = row_product(&steps, steps_a_row, *row, &x).expect("a row");
+                    let got = told_got[slot * n + row];
+                    worst = worst.max(want.error(got));
+                    assert!(
+                        want.holds(got),
+                        "q4k k {k} n {n}: row {row} on its telling activations {got} against {} ({:.2e})",
+                        want.value,
+                        want.error(got)
+                    );
+                }
+                eprintln!(
+                    "q4k k {k} n {n}: within {worst:.2e} of the definition's size (bound {:.2e})",
+                    Q4kRowProduct::BOUND
+                );
             }
             let wide = run(
                 tile_of(&kernels, q4k, StepTile::Wide),

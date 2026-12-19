@@ -509,13 +509,9 @@ const fn is_step(form: VoxPlaneForm) -> bool {
     matches!(form, VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep)
 }
 
-/// **The product forms this engine computes**: the Q8 and `Q4_K` steps and the half planes. The shared load refuses any
-/// other product plane by its name and type ([`VoxResident::of_planes`]).
-pub(crate) const PRODUCTS: &[VoxPlaneForm] = &[
-    VoxPlaneForm::Q8Step,
-    VoxPlaneForm::Q4kStep,
-    VoxPlaneForm::F16,
-];
+/// **The product forms this engine computes**: the Q8 and `Q4_K` steps and the half planes, the shared list. The shared
+/// load refuses any other product plane by its name and type ([`VoxResident::of_planes`]).
+pub(crate) const PRODUCTS: &[VoxPlaneForm] = tenta_voxcpm2::served::Q4K_PRODUCTS;
 
 /// **What the engine runs, read off the shared load's metadata** before anything is allocated: the shape its VoxCPM2
 /// block states, every plane by name and the card's span of them.

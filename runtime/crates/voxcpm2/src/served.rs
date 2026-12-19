@@ -57,6 +57,14 @@ pub struct PlaneAt {
 /// passes to [`VoxResident::of_resident`], so the `Q4_K` and MLX int4 releases are refused at its load by tensor and type.
 pub const Q8_PRODUCTS: &[VoxPlaneForm] = &[VoxPlaneForm::Q8Step, VoxPlaneForm::F16];
 
+/// **The `Q8_0` and `Q4_K` releases' product forms**: the Q8 and `Q4_K` steps and the half planes. What a backend with
+/// the `Q4_K` step product ([`crate::q4k_step`]'s definition) passes to [`VoxResident::of_resident`].
+pub const Q4K_PRODUCTS: &[VoxPlaneForm] = &[
+    VoxPlaneForm::Q8Step,
+    VoxPlaneForm::Q4kStep,
+    VoxPlaneForm::F16,
+];
+
 /// **The `Q8_0` and MLX int4 releases' product forms**: the Q8 step, half planes and affine planes (any setting: a form
 /// is matched by its kind, [`VoxPlaneForm::is_kind_of`]). What a backend with the affine products passes.
 ///

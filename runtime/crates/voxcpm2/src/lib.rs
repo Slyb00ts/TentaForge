@@ -25,6 +25,7 @@ use tenta_tts::TtsRefusal;
 pub mod mlx;
 pub mod normalize;
 pub mod oracle;
+pub mod q4k_step;
 pub mod reference;
 pub mod resident;
 pub mod served;
