@@ -324,6 +324,20 @@ fn both_lms_follow_upstream_on_the_station_sentence() {
     }
 }
 
+/// **A cache pool past the cache's 32-bit element indices is refused at its cut** (`cache_blocks_fit`): two key heads'
+/// layer holds 2^20 blocks of 16 positions by 128, its last element 2^32 - 1, and one block more is refused by name.
+#[test]
+fn a_cache_layer_past_32_bit_indices_is_refused() {
+    assert!(cache_blocks_fit(1 << 20, 2).is_ok());
+    let refused = cache_blocks_fit((1 << 20) + 1, 2).expect_err("past 32 bits");
+    assert!(
+        format!("{refused}").contains("passes 32 bits past 1048576 blocks"),
+        "{refused}"
+    );
+    assert!(cache_blocks_fit(1 << 21, 1).is_ok());
+    assert!(cache_blocks_fit((1 << 21) + 1, 1).is_err());
+}
+
 /// **The first patches of the station sentence** on the card: each patch's flow from the noise against upstream's
 /// own patch and stop logits, then the card's walk back (LocEnc, both LMs) from upstream's patch against upstream's
 /// next states; each patch is conditioned on upstream's states, so each is held alone.

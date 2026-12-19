@@ -1065,6 +1065,21 @@ impl Kernels {
     }
 }
 
+/// **A cache pool's layer buffer of `blocks` blocks for `kv_heads` key heads fits the cache's 32-bit indices**, or is
+/// refused by name: the rope epilogue's store and the attention's reads form an element's index
+/// `((block kv_heads + head) 16 + cell) 128 + i` in 32 bits, so a layer of more than 2^32 halves would wrap onto block 0's
+/// ([`VoxModel::cache_pool`]).
+fn cache_blocks_fit(blocks: usize, kv_heads: usize) -> R<()> {
+    let block = kv_heads.max(1) as u64 * u64::from(vk::CACHE_BLOCK) * u64::from(vk::HEAD_WIDTH);
+    let most = (1u64 << 32) / block;
+    if blocks as u64 > most {
+        return Err(invalid(format!(
+            "a cache pool of {blocks} blocks: a layer's element index passes 32 bits past {most} blocks of {kv_heads} key heads"
+        )));
+    }
+    Ok(())
+}
+
 fn launch(
     function: &Function,
     config: Option<LaunchConfig>,
@@ -2157,6 +2172,7 @@ impl VoxModel {
     /// # Errors
     /// The card's refusal.
     pub fn cache_pool(&self, blocks: usize, table_len: usize, one_budget: bool) -> R<CachePool> {
+        cache_blocks_fit(blocks, self.shape.base_lm.kv_heads)?;
         let block_bytes =
             self.shape.base_lm.kv_heads * vk::CACHE_BLOCK as usize * vk::HEAD_WIDTH as usize * 2;
         let bytes = blocks.max(1) * block_bytes;
