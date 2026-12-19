@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 249] = [
+pub const COMPARED_ELSEWHERE: [&str; 250] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -441,6 +441,8 @@ pub const COMPARED_ELSEWHERE: [&str; 249] = [
     // the one-row forms of the qwen4exp experts (gate, up and SiLU over the row's flat half; the down product over the
     // tile's flat half), held word for word against the tile road by `schedule::qwen4_experts_device_tests`
     "Q4GemmF16ExpertsGluT1",
+    // the tile's gate and up with their activation, held to the three launches by `qwen4_experts_device_tests`
+    "Q4GemmF16ExpertsGlu",
     "Q4GemmF16ExpertsT1",
     "Q6GemmF16Experts",
     "MoeCombine",

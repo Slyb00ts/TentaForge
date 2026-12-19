@@ -6536,6 +6536,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q4GemmF16T1c
         | Program::Q4GemmF16T16
         | Program::Q4GemmF16Experts
+        | Program::Q4GemmF16ExpertsGlu
         | Program::Q4GemmF16ExpertsGluT1
         | Program::Q4GemmF16ExpertsT1
         | Program::Q4GemmF16T32

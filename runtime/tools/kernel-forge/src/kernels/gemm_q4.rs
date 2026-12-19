@@ -296,6 +296,29 @@ pub(crate) enum FlatExperts {
     /// The down product over each tile's own flat half (`0x98` the bytes a tile's half row takes), its `f32` rows at the
     /// tile's first row as the tile's product writes them.
     Down,
+    /// **Not a one-row form: the sixteen-token tile's gate and up in one workgroup** (a prompt's routed block,
+    /// 2026-12-19): the tile's walk over its expert's gate plane, then over its up plane (`0x90`) on the same gathered
+    /// activations, and `half(silu(gate) · up)` in `SiluHalf`'s operations and order stored in the down product's
+    /// tile (`PrefillHalf`'s layout, `0x9c` the bytes a sixteen-row group takes), where the two products wrote their
+    /// `f32` rows and `SiluHalf` read them back.
+    TileGlu,
+}
+
+/// **The routed experts' gate and up with their activation, at the sixteen-token tile** ([`FlatExperts::TileGlu`]).
+#[must_use]
+pub fn write_experts_glu() -> String {
+    write_format_columned(
+        Format::Q4K,
+        1,
+        EXPERT_ROW_TILES,
+        false,
+        NARROW_WAVES,
+        true,
+        false,
+        false,
+        true,
+        Some(FlatExperts::TileGlu),
+    )
 }
 
 /// **The routed experts' one-row products** ([`FlatExperts`]): the `Q4_K` flat walk at the experts' geometry.
@@ -331,6 +354,9 @@ pub(crate) const EXPERT_FLAT_GROUP_ROWS: usize = 16 * EXPERT_FLAT_ROW_TILES * FL
 /// by 256 bytes, eight sums and two weight pointers a row tile and the two activation pointers, a lane of its two
 /// waves.
 pub const EXPERTS_GLU_GROUP_SEGMENT: usize = (10 * EXPERT_FLAT_ROW_TILES + 2) * 64 * 4;
+
+/// The local memory a [`FlatExperts::TileGlu`] workgroup takes: the same per lane, at the tile's two row tiles.
+pub const EXPERTS_GLU_TILE_GROUP_SEGMENT: usize = (10 * EXPERT_ROW_TILES + 2) * 64 * 4;
 
 /// **Row tiles a wave of the routed experts' `Q4_K` product answers**: two, so a wave has both
 /// tiles' weights in flight at every super-block (a decode step's expert products are the planes'
@@ -403,15 +429,16 @@ fn write_format_columned(
     experts: bool,
     flat_experts: Option<FlatExperts>,
 ) -> String {
+    let tile_glu = flat_experts == Some(FlatExperts::TileGlu);
     assert!(
-        !experts || (!split && token_tiles == 1 && flat == flat_experts.is_some()),
+        !experts || (!split && token_tiles == 1 && flat == (flat_experts.is_some() && !tile_glu)),
         "the routed experts' product is the sixteen-token tile or its flat one-row form"
     );
     assert!(
         flat_experts.is_none() || (experts && format == Format::Q4K && !tile_column),
         "the one-row experts' forms are the Q4_K flat walk's"
     );
-    let glu = flat_experts == Some(FlatExperts::Glu);
+    let glu = matches!(flat_experts, Some(FlatExperts::Glu | FlatExperts::TileGlu));
     #[allow(non_snake_case)]
     let BLOCK_BYTES = format.block_bytes();
     #[allow(non_snake_case)]
@@ -530,6 +557,7 @@ fn write_format_columned(
         match form {
             FlatExperts::Glu => "_experts_glu_t1".to_string(),
             FlatExperts::Down => "_experts_t1".to_string(),
+            FlatExperts::TileGlu => "_experts_glu".to_string(),
         }
     } else if experts {
         "_experts".to_string()
@@ -550,6 +578,9 @@ fn write_format_columned(
             }
             FlatExperts::Down => {
                 "gfx1201 Q4_K down product of the routed experts at one row (the decode fusion series): the routed experts' program walked as the flat single-token form over each tile's own flat half row, its f32 rows at the tile's first row; a row's bits are its column's in the sixteen-token tile."
+            }
+            FlatExperts::TileGlu => {
+                "gfx1201 Q4_K gate and up products of the routed experts at the sixteen-token tile, fused with their activation (a prompt's routed block): the tile's walk over its expert's gate plane and then its up plane on the same gathered activations, and `half(silu(gate) * up)` in SiluHalf's operations and order stored in the down product's tile; every row's bits are the two products' and SiluHalf's."
             }
         }
     } else if experts {
@@ -601,7 +632,7 @@ fn write_format_columned(
     if experts {
         expert_plane(&mut out);
     }
-    if glu {
+    if glu && !tile_glu {
         out.comment("the tile's row's half row in: base + (tile / eight) * bytes (a pair a tile, eight a row)");
         out.line(&format!(
             "s_lshr_b32 s42, s15, {}",
@@ -612,7 +643,7 @@ fn write_format_columned(
         out.line("s_add_u32 s8, s8, s42");
         out.line("s_addc_u32 s9, s9, s43");
         out.comment("the tile's own half row out: base + tile * bytes");
-    } else if flat_experts.is_some() {
+    } else if flat_experts == Some(FlatExperts::Down) {
         out.comment("the tile's own half row in and out: base + tile * bytes");
         out.line("s_mul_i32 s42, s15, s40");
         out.line("s_mul_hi_u32 s43, s15, s40");
@@ -1463,10 +1494,16 @@ fn write_format_columned(
             ));
         }
         out.line("s_wait_dscnt 0x0");
-        out.comment("only column zero holds the tile's row");
-        out.line("v_cmp_eq_u32 vcc_lo, 0, v3");
-        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
-        out.line(&format!("v_lshlrev_b32 v{}, 3, v4", tmp + 2));
+        if tile_glu {
+            out.comment("every column holds a row of the tile: lane = column + 16 * (which eight), sixteen bytes a lane");
+            out.line(&format!("v_lshl_add_u32 v{}, v4, 4, v3", tmp + 2));
+            out.line(&format!("v_lshlrev_b32 v{0}, 4, v{0}", tmp + 2));
+        } else {
+            out.comment("only column zero holds the tile's row");
+            out.line("v_cmp_eq_u32 vcc_lo, 0, v3");
+            out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+            out.line(&format!("v_lshlrev_b32 v{}, 3, v4", tmp + 2));
+        }
         let t = b + glu_sums;
         for tile in 0..ROW_TILES {
             let gate = b + 8 * tile;
@@ -1524,12 +1561,22 @@ fn write_format_columned(
                     t + 9 + 2 * pair
                 ));
             }
-            out.comment("the rows' halves: (row base + 16 * tile + 8 * lane half) * 2");
-            out.line(&format!("v_add_u32 v{tmp}, v{rowb}, v{}", tmp + 2));
-            if tile > 0 {
-                out.line(&format!("v_add_u32 v{tmp}, {}, v{tmp}", 16 * tile));
+            if tile_glu {
+                out.comment("the tile's group: the row tile's 128-column step (4,096 bytes), its run of sixteen (512), the lane");
+                out.line(&format!("v_add_u32 v{tmp}, {}, v{rowb}", 16 * tile));
+                out.line(&format!("v_lshrrev_b32 v{}, 7, v{tmp}", tmp + 1));
+                out.line(&format!("v_lshlrev_b32 v{0}, 12, v{0}", tmp + 1));
+                out.line(&format!("v_bfe_u32 v{tmp}, v{tmp}, 4, 3"));
+                out.line(&format!("v_lshl_add_u32 v{tmp}, v{tmp}, 9, v{}", tmp + 1));
+                out.line(&format!("v_add_u32 v{tmp}, v{tmp}, v{}", tmp + 2));
+            } else {
+                out.comment("the rows' halves: (row base + 16 * tile + 8 * lane half) * 2");
+                out.line(&format!("v_add_u32 v{tmp}, v{rowb}, v{}", tmp + 2));
+                if tile > 0 {
+                    out.line(&format!("v_add_u32 v{tmp}, {}, v{tmp}", 16 * tile));
+                }
+                out.line(&format!("v_lshlrev_b32 v{tmp}, 1, v{tmp}"));
             }
-            out.line(&format!("v_lshlrev_b32 v{tmp}, 1, v{tmp}"));
             out.line(&format!(
                 "global_store_dwordx4 v{tmp}, v[{}:{}], s[4:5]",
                 t + 16,

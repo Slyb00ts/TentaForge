@@ -972,6 +972,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_experts_flat(kernels::gemm_q4::FlatExperts::Glu),
             "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
         ),
+        // **The routed experts' gate and up at the sixteen-token tile, fused with their activation** (a prompt's block)
+        "gemm-q4-experts-glu" => (
+            kernels::gemm_q4::write_experts_glu(),
+            "q4_gemm_f16_experts_glu_gfx1201_v1.s",
+        ),
         "gemm-q4-experts-t1" => (
             kernels::gemm_q4::write_experts_flat(kernels::gemm_q4::FlatExperts::Down),
             "q4_gemm_f16_experts_t1_gfx1201_v1.s",
@@ -1820,6 +1825,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q6-t16", "q6_gemm_f16_t16"),
     ("gemm-q4-experts", "q4_gemm_f16_experts"),
     ("gemm-q4-experts-glu-t1", "q4_gemm_f16_experts_glu_t1"),
+    ("gemm-q4-experts-glu", "q4_gemm_f16_experts_glu"),
     ("gemm-q4-experts-t1", "q4_gemm_f16_experts_t1"),
     ("gemm-q6-experts", "q6_gemm_f16_experts"),
     ("moe-route", "moe_route"),
@@ -2892,6 +2898,27 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         shift: false,
         host: "backends/amd/src/kernels/schedule/routed.rs",
         constant: "Q4_PRODUCT_ROWS",
+    },
+    HostGeometry {
+        source: "q4_gemm_f16_experts_glu_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/routed.rs",
+        constant: "Q4_PRODUCT_ROWS",
+    },
+    HostGeometry {
+        source: "q4_gemm_f16_experts_glu_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q4_gemm_f16_experts_glu_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_MICRO_TOKENS_PER_TILE",
     },
     HostGeometry {
         source: "q4_gemm_f16_experts_gfx1201_v1.s",
@@ -4781,6 +4808,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::gemm_q4::EXPERTS_GLU_GROUP_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "Q4_EXPERTS_GLU_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::gemm_q4::EXPERTS_GLU_TILE_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "Q4_EXPERTS_GLU_TILE_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::moe::QWEN4_GROUP_THREADS as u64,

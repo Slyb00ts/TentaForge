@@ -90,6 +90,10 @@ pub const KERNARG_BLOCK: usize = 192;
 /// eight sums and the walk's four pointers a lane of its two waves, a dword apart by 256 bytes.
 pub const Q4_EXPERTS_GLU_GROUP_SEGMENT: u32 = 3_072;
 
+/// **The local memory of the routed experts' gate and up at the sixteen-token tile** (`Q4GemmF16ExpertsGlu`): the
+/// same a lane of its two waves at its two row tiles.
+pub const Q4_EXPERTS_GLU_TILE_GROUP_SEGMENT: u32 = 5_632;
+
 /// **The persistent program's local memory** (`kernel-forge`'s `phases::GROUP_SEGMENT`): eight pairs of waves' share of
 /// the expert GLU's spill, which also holds the router's whole segment.
 pub const PHASES_GROUP_SEGMENT: u32 = 8 * Q4_EXPERTS_GLU_GROUP_SEGMENT;
@@ -182,7 +186,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 179 * 65_536;
+pub const CODE_BYTES: u64 = 180 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1059,6 +1063,8 @@ pub enum Program {
     /// each tile reading its own expert's plane; a row answers what `Q4GemmF16T16` answers for it.
     Q4GemmF16Experts,
     Q4GemmF16ExpertsT1,
+    /// **The routed experts' gate and up at the sixteen-token tile with their activation** (a prompt's routed block).
+    Q4GemmF16ExpertsGlu,
     Q4GemmF16ExpertsGluT1,
     /// **The routed experts' `Q6_K` product**: the same over `Q6GemmF16T16`.
     Q6GemmF16Experts,
@@ -1069,7 +1075,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 317;
+    pub const COUNT: usize = 318;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1391,6 +1397,7 @@ impl Program {
         Self::MoeGatherHalf,
         Self::Q4GemmF16Experts,
         Self::Q4GemmF16ExpertsT1,
+        Self::Q4GemmF16ExpertsGlu,
         Self::Q4GemmF16ExpertsGluT1,
         Self::Q6GemmF16Experts,
         Self::MoeCombine,
@@ -1664,6 +1671,7 @@ impl Program {
             Self::MoeGatherHalf => "emit_moe_gather_half",
             Self::Q4GemmF16Experts => "emit_q4_gemm_f16_experts",
             Self::Q4GemmF16ExpertsT1 => "emit_q4_gemm_f16_experts_t1",
+            Self::Q4GemmF16ExpertsGlu => "emit_q4_gemm_f16_experts_glu",
             Self::Q4GemmF16ExpertsGluT1 => "emit_q4_gemm_f16_experts_glu_t1",
             Self::Q6GemmF16Experts => "emit_q6_gemm_f16_experts",
             Self::MoeCombine => "emit_moe_combine",
@@ -2035,6 +2043,7 @@ impl Program {
             Self::MoeGatherHalf => emitter.emit_moe_gather_half(),
             Self::Q4GemmF16Experts => emitter.emit_q4_gemm_f16_experts(),
             Self::Q4GemmF16ExpertsT1 => emitter.emit_q4_gemm_f16_experts_t1(),
+            Self::Q4GemmF16ExpertsGlu => emitter.emit_q4_gemm_f16_experts_glu(),
             Self::Q4GemmF16ExpertsGluT1 => emitter.emit_q4_gemm_f16_experts_glu_t1(),
             Self::Q6GemmF16Experts => emitter.emit_q6_gemm_f16_experts(),
             Self::MoeCombine => emitter.emit_moe_combine(),
@@ -2416,6 +2425,7 @@ impl Program {
             Self::MoeGatherHalf => Some("moe_gather_half_gfx1201_v1.s"),
             Self::Q4GemmF16Experts => Some("q4_gemm_f16_experts_gfx1201_v1.s"),
             Self::Q4GemmF16ExpertsT1 => Some("q4_gemm_f16_experts_t1_gfx1201_v1.s"),
+            Self::Q4GemmF16ExpertsGlu => Some("q4_gemm_f16_experts_glu_gfx1201_v1.s"),
             Self::Q4GemmF16ExpertsGluT1 => Some("q4_gemm_f16_experts_glu_t1_gfx1201_v1.s"),
             Self::Q6GemmF16Experts => Some("q6_gemm_f16_experts_gfx1201_v1.s"),
             Self::MoeCombine => Some("moe_combine_gfx1201_v1.s"),
@@ -2789,6 +2799,7 @@ impl Program {
             Self::MoeGatherHalf => MOE_GATHER_THREADS,
             Self::Q4GemmF16Experts => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q4GemmF16ExpertsT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q4GemmF16ExpertsGlu => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q4GemmF16ExpertsGluT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16Experts => GEMM_Q6_NARROW_WORKGROUP_THREADS,
             Self::MoeCombine => MOE_COMBINE_THREADS,
@@ -3128,6 +3139,7 @@ impl Program {
             Self::MoeGatherHalf => 0,
             Self::Q4GemmF16Experts => 0,
             Self::Q4GemmF16ExpertsT1 => 0,
+            Self::Q4GemmF16ExpertsGlu => Q4_EXPERTS_GLU_TILE_GROUP_SEGMENT,
             Self::Q4GemmF16ExpertsGluT1 => Q4_EXPERTS_GLU_GROUP_SEGMENT,
             Self::Q6GemmF16Experts => 0,
             Self::MoeCombine => 0,

@@ -73,33 +73,34 @@ use super::{
     Mxfp4W4a8T256KernelIr, NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr, Nvfp4GemmF16T1KernelIr,
     Nvfp4GemmF16T16KernelIr, Nvfp4GemmF16T32KernelIr, Nvfp4GemmF16T256KernelIr, PhaseKernelIr,
     PrefillHalfKernelIr, PrefillHalfMxKernelIr, PrefillQuantizeKernelIr, ProofKernelIr,
-    Q4DecodeKernelIr, Q4GemmF16ExpertsGluT1KernelIr, Q4GemmF16ExpertsKernelIr,
-    Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr, Q4GemmF16T1cKernelIr,
-    Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr, Q4GemvC2KernelIr,
-    Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr, Q4LoneRowKernelIr,
-    Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr, Q5GemmF16T32KernelIr,
-    Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr, Q6GemmF16T1cKernelIr,
-    Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr, Q6GemvKernelIr,
-    Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1AheadKernelIr, Q8GemmF16T1KernelIr,
-    Q8GemmF16T16KernelIr, Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr,
-    Q40GemmF16KernelIr, Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr,
-    Q40GemmF16T128KernelIr, Q40W4a8T256KernelIr, QsaIndexPrepKernelIr, QsaIndexScoresKernelIr,
-    QsaIndexSelectKernelIr, RmsApplyKernelIr, RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr,
-    RmsRowSigmoidKernelIr, RmsRowsKernelIr, RmsRowsSigmoidKernelIr, RmsSumKernelIr,
-    RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr, RotaryHalfKernelIr, RotaryImropeKernelIr,
-    RotaryInt4KernelIr, RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr,
-    RowMeanKernelIr, SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr,
-    SiluHalfFlatKernelIr, SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr,
-    SpeculativePickKernelIr, StampKernelIr, StreamKernelIr, SyncProbeKernelIr, TrProbeKernelIr,
-    VoxOpsKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr,
-    WmmaProbeKernelIr, argmax_pick_program, attention_decode_fused_fp8_h4_program,
-    attention_decode_fused_fp8_h8_program, attention_decode_fused_fp8_h12_program,
-    attention_decode_fused_fp8_h16_program, attention_decode_fused_fp8_program,
-    attention_decode_fused_h4_program, attention_decode_fused_h8_program,
-    attention_decode_fused_h12_program, attention_decode_fused_h16_program,
-    attention_decode_fused_program, attention_decode_int4_keys_fp8_values_program,
-    attention_decode_int4_keys_program, attention_decode_mha128_h4_program,
-    attention_decode_mha128_h8_program, attention_decode_mha128_program, attention_decode_program,
+    Q4DecodeKernelIr, Q4GemmF16ExpertsGluKernelIr, Q4GemmF16ExpertsGluT1KernelIr,
+    Q4GemmF16ExpertsKernelIr, Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr,
+    Q4GemmF16T1cKernelIr, Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr,
+    Q4GemvC2KernelIr, Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr,
+    Q4LoneRowKernelIr, Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr,
+    Q5GemmF16T32KernelIr, Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr,
+    Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr,
+    Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1AheadKernelIr,
+    Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr, Q8GemmF16T32KernelIr, Q8GemvF16KernelIr,
+    Q8QuantizeKernelIr, Q40GemmF16KernelIr, Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr,
+    Q40GemmF16T32KernelIr, Q40GemmF16T128KernelIr, Q40W4a8T256KernelIr, QsaIndexPrepKernelIr,
+    QsaIndexScoresKernelIr, QsaIndexSelectKernelIr, RmsApplyKernelIr, RmsBatchedKernelIr,
+    RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr, RmsRowsKernelIr, RmsRowsSigmoidKernelIr,
+    RmsSumKernelIr, RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr, RotaryHalfKernelIr,
+    RotaryImropeKernelIr, RotaryInt4KernelIr, RotaryPairKernelIr, RotaryPairsTableKernelIr,
+    RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr, SigmoidGateHalfMxKernelIr,
+    SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr, SiluHalfFlatMxKernelIr, SiluHalfKernelIr,
+    SiluHalfMxKernelIr, SpeculativePickKernelIr, StampKernelIr, StreamKernelIr, SyncProbeKernelIr,
+    TrProbeKernelIr, VoxOpsKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr,
+    WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
+    attention_decode_fused_fp8_h4_program, attention_decode_fused_fp8_h8_program,
+    attention_decode_fused_fp8_h12_program, attention_decode_fused_fp8_h16_program,
+    attention_decode_fused_fp8_program, attention_decode_fused_h4_program,
+    attention_decode_fused_h8_program, attention_decode_fused_h12_program,
+    attention_decode_fused_h16_program, attention_decode_fused_program,
+    attention_decode_int4_keys_fp8_values_program, attention_decode_int4_keys_program,
+    attention_decode_mha128_h4_program, attention_decode_mha128_h8_program,
+    attention_decode_mha128_program, attention_decode_program,
     attention_decode_rows_fp8_h4_program, attention_decode_rows_fp8_h8_program,
     attention_decode_rows_fp8_h12_program, attention_decode_rows_fp8_h16_program,
     attention_decode_rows_fp8_program, attention_decode_rows_h4_program,
@@ -199,14 +200,15 @@ use super::{
     phase_q8_gemm_f16_t1_program, phases_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
-    q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_t1_program,
-    q4_gemm_f16_experts_program, q4_gemm_f16_experts_t1_program, q4_gemm_f16_program,
-    q4_gemm_f16_t1_program, q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program,
-    q4_gemm_f16_t32_program, q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program,
-    q4_gemv_f16_program, q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program,
-    q4_lone_row_c_program, q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program,
-    q5_gemm_f16_t16_program, q5_gemm_f16_t32_program, q6_gemm_f16_experts_program,
-    q6_gemm_f16_program, q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
+    q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
+    q4_gemm_f16_experts_glu_t1_program, q4_gemm_f16_experts_program,
+    q4_gemm_f16_experts_t1_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
+    q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
+    q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
+    q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q4_lone_row_c_program,
+    q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program, q5_gemm_f16_t16_program,
+    q5_gemm_f16_t32_program, q6_gemm_f16_experts_program, q6_gemm_f16_program,
+    q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
     q6_gemm_f16_t32_program, q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program,
     q8_gemm_f16_program, q8_gemm_f16_t1_ahead_program, q8_gemm_f16_t1_program,
     q8_gemm_f16_t16_program, q8_gemm_f16_t32_program, q8_gemv_f16_program, q8_quantize_program,
@@ -1051,6 +1053,12 @@ pub(super) fn build_q4_gemm_f16_experts(emitter: Emitter) -> Result<NativeModule
 pub(super) fn build_q4_gemm_f16_experts_t1(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4_gemm_f16_experts_t1_spec())
 }
+pub(super) fn build_q4_gemm_f16_experts_glu(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_gemm_f16_experts_glu_spec())
+}
+
 pub(super) fn build_q4_gemm_f16_experts_glu_t1(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
@@ -4908,6 +4916,18 @@ fn q4_gemm_f16_experts_t1_spec() -> ModuleSpec {
         program: q4_gemm_f16_experts_t1_program().to_vec(),
     }
 }
+/// The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a prompt's
+/// routed block). Its granule is asserted against the source by `kernel-forge --check`.
+fn q4_gemm_f16_experts_glu_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-gemm-f16-experts-glu-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q4GemmF16ExpertsGluKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0018,
+        source_bytes: Q4GemmF16ExpertsGluKernelIr::V1.canonical_bytes(),
+        program: q4_gemm_f16_experts_glu_program().to_vec(),
+    }
+}
 /// The routed experts' Q4_K gate and up products at one row fused with their activation (the decode fusion series).
 fn q4_gemm_f16_experts_glu_t1_spec() -> ModuleSpec {
     ModuleSpec {
@@ -8567,6 +8587,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-moe-gather-half-v1" => Ok(moe_gather_half_spec()),
         "gfx1201-q4-gemm-f16-experts-v1" => Ok(q4_gemm_f16_experts_spec()),
         "gfx1201-q4-gemm-f16-experts-t1-v1" => Ok(q4_gemm_f16_experts_t1_spec()),
+        "gfx1201-q4-gemm-f16-experts-glu-v1" => Ok(q4_gemm_f16_experts_glu_spec()),
         "gfx1201-q4-gemm-f16-experts-glu-t1-v1" => Ok(q4_gemm_f16_experts_glu_t1_spec()),
         "gfx1201-q6-gemm-f16-experts-v1" => Ok(q6_gemm_f16_experts_spec()),
         "gfx1201-moe-combine-v1" => Ok(moe_combine_spec()),

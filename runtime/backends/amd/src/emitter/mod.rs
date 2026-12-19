@@ -355,6 +355,7 @@ mod q4_0_gemm_f16_t32;
 mod q4_0_w4a8_t256;
 mod q4_gemm_f16;
 mod q4_gemm_f16_experts;
+mod q4_gemm_f16_experts_glu;
 mod q4_gemm_f16_experts_glu_t1;
 mod q4_gemm_f16_experts_t1;
 mod q4_gemm_f16_t1;
@@ -692,6 +693,7 @@ pub enum Instruction {
     MoeGatherHalfProgram,
     Q4GemmF16ExpertsProgram,
     Q4GemmF16ExpertsT1Program,
+    Q4GemmF16ExpertsGluProgram,
     Q4GemmF16ExpertsGluT1Program,
     Q6GemmF16ExpertsProgram,
     MoeCombineProgram,
@@ -2377,6 +2379,13 @@ pub struct Q4GemmF16ExpertsKernelIr {
 /// The routed experts' Q4_K down product at one row over each tile's own half row (the decode fusion series).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q4GemmF16ExpertsT1KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a prompt's
+/// routed block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q4GemmF16ExpertsGluKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -5731,6 +5740,20 @@ impl Q4GemmF16ExpertsT1KernelIr {
         bytes
     }
 }
+impl Q4GemmF16ExpertsGluKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 64,
+        kernarg_bytes: 160,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.q4.exprt.gluT");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 impl Q4GemmF16ExpertsGluT1KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 64,
@@ -7975,6 +7998,10 @@ impl Emitter {
                 output.extend_from_slice(&q4_gemm_f16_experts_t1::program());
                 return Ok(());
             }
+            Instruction::Q4GemmF16ExpertsGluProgram => {
+                output.extend_from_slice(&q4_gemm_f16_experts_glu::program());
+                return Ok(());
+            }
             Instruction::Q4GemmF16ExpertsGluT1Program => {
                 output.extend_from_slice(&q4_gemm_f16_experts_glu_t1::program());
                 return Ok(());
@@ -9859,6 +9886,10 @@ impl Emitter {
     pub fn emit_q4_gemm_f16_experts_t1(self) -> Result<NativeModule, EmitterError> {
         object::build_q4_gemm_f16_experts_t1(self)
     }
+    pub fn emit_q4_gemm_f16_experts_glu(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_gemm_f16_experts_glu(self)
+    }
+
     pub fn emit_q4_gemm_f16_experts_glu_t1(self) -> Result<NativeModule, EmitterError> {
         object::build_q4_gemm_f16_experts_glu_t1(self)
     }
@@ -11924,6 +11955,10 @@ fn q4_gemm_f16_experts_program() -> [Instruction; 1] {
 fn q4_gemm_f16_experts_t1_program() -> [Instruction; 1] {
     [Instruction::Q4GemmF16ExpertsT1Program]
 }
+fn q4_gemm_f16_experts_glu_program() -> [Instruction; 1] {
+    [Instruction::Q4GemmF16ExpertsGluProgram]
+}
+
 fn q4_gemm_f16_experts_glu_t1_program() -> [Instruction; 1] {
     [Instruction::Q4GemmF16ExpertsGluT1Program]
 }

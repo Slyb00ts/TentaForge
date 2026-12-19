@@ -12,7 +12,9 @@
 //! gather road's bits. The planes are random `Q4_K` blocks over all 256 experts (finite scales), the router random, so
 //! the eight experts land anywhere in the table.
 
-use super::routed::{RoutedAddresses, RoutedBuffers, SharedRouter, routed_block};
+use super::routed::{
+    RoutedAddresses, RoutedBuffers, SharedRouter, routed_block, routed_block_roads,
+};
 use super::*;
 use crate::memory::MemoryBuffer;
 use tenta_core_types::MoeShape;
@@ -238,5 +240,165 @@ fn qwen4_one_row_experts_answer_the_gather_roads_bits() {
         );
     }
     println!("qwen4 one-row experts differing={}", differing.len());
+    assert!(differing.is_empty(), "{differing:#?}");
+}
+
+/// **A prompt's tile gate and up fused with their activation answer the three launches' bits** (`Q4GemmF16ExpertsGlu`
+/// against the gate product, the up product and `SiluHalf`, 2026-12-19): the same gathered tiles through both roads of
+/// [`routed_block_roads`], every row's combined output and every expert row of the last sub-pass compared word for
+/// word, at a lone tile's rows, rows that leave a tile part-filled, and several sub-passes of the buffers' rows; the
+/// rows hold a zero row, signed zeros and large values, so a `SiLU` near its saturation is walked too.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_tiles_fused_glu_answers_the_three_launches_bits() {
+    const CAPACITY: usize = 512;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let gate = expert_plane(WIDTH, HIDDEN);
+    let up = expert_plane(WIDTH, HIDDEN);
+    let down = expert_plane(HIDDEN, WIDTH);
+    let plane_bytes = RoutedLayer::plane_bytes_of(&gate);
+    let down_bytes = RoutedLayer::plane_bytes_of(&down);
+    let tensors = [
+        upload(&runner, &q4k_blocks(0xa1, plane_bytes * EXPERTS)),
+        upload(&runner, &q4k_blocks(0xa2, plane_bytes * EXPERTS)),
+        upload(&runner, &q4k_blocks(0xa3, down_bytes * EXPERTS)),
+    ];
+    let layer = RoutedLayer {
+        router: 0,
+        router_bf16: false,
+        experts: EXPERTS,
+        top_k: TOP_K,
+        width: WIDTH,
+        normalise: true,
+        scale: 1.0,
+        gate_plane_bytes: plane_bytes,
+        up_plane_bytes: plane_bytes,
+        down_plane_bytes: down_bytes,
+    };
+    let moe = MoeShape {
+        expert_count: EXPERTS,
+        top_k: TOP_K,
+        expert_width: WIDTH,
+        shared_experts: 1,
+        shared_width: WIDTH,
+        moe_layers: 40,
+        shared_gate: true,
+    };
+    let mut shape = stream_layer::tests::qwen4_35b();
+    shape.moe = Some(moe);
+    let router: Vec<f32> = (0..(EXPERTS + 1) * HIDDEN)
+        .map(|index| unit(0x4e2, index) / 16.0)
+        .collect();
+    let router = upload(&runner, &floats(&router));
+    let buffers = [
+        RoutedBuffers::allocate(&runner, &moe, HIDDEN, CAPACITY).expect("buffers"),
+        RoutedBuffers::allocate(&runner, &moe, HIDDEN, CAPACITY).expect("buffers"),
+    ];
+    let mut differing = Vec::new();
+    for count in [1_usize, 16, 37, 300, 1_100] {
+        let mut rows: Vec<f32> = (0..count * HIDDEN)
+            .map(|index| unit(0x800 + count as u64, index) * 4.0)
+            .collect();
+        rows[..HIDDEN].fill(0.0);
+        if count > 1 {
+            rows[HIDDEN + 5] = 64.0;
+            rows[HIDDEN + 77] = -0.0;
+            rows[HIDDEN + 1_000] = -64.0;
+        }
+        let normed = upload(&runner, &floats(&rows));
+        let residual: Vec<f32> = (0..count * HIDDEN).map(|index| unit(0x5f, index)).collect();
+        let residual = upload(&runner, &floats(&residual));
+        let mut answers = Vec::new();
+        for (road, fuse) in [false, true].into_iter().enumerate() {
+            let output = upload(&runner, &vec![0x5a; count * HIDDEN * 4]);
+            let logits = upload(&runner, &vec![0xa5; count * 4]);
+            let partials = upload(
+                &runner,
+                &vec![0xa5; count * routed::ROUTE_E256_PARTIAL_BYTES],
+            );
+            let at = RoutedAddresses {
+                normed: normed.va(),
+                hidden: output.va(),
+                residual: Some(residual.va()),
+                flat_half: None,
+                pair_tiles: false,
+                shared_logit: Some(SharedRouter {
+                    logit: logits.va(),
+                    partials: partials.va(),
+                }),
+                router: router.va(),
+                planes: [tensors[0].va(), tensors[1].va(), tensors[2].va()],
+            };
+            let plan = routed_block_roads(
+                &shape,
+                &layer,
+                [&gate, &up, &down],
+                buffers[road].addresses(),
+                at,
+                count,
+                fuse,
+            );
+            let programs: Vec<Program> = plan.iter().map(|dispatch| dispatch.program).collect();
+            // no flat half named, so every count gathers its tiles, a lone row's too
+            assert_eq!(
+                programs.contains(&Program::Q4GemmF16ExpertsGlu),
+                fuse,
+                "{count}: {programs:?}"
+            );
+            assert_eq!(
+                programs.contains(&Program::SiluHalf),
+                !fuse,
+                "{count}: {programs:?}"
+            );
+            runner.submit(&plan).expect("the block runs");
+            let last = (count - 1) / CAPACITY * CAPACITY;
+            let places = buffers[road]
+                .places_read((count - last) * TOP_K)
+                .expect("places");
+            let mut expert_rows = Vec::new();
+            for place in places {
+                expert_rows.push(
+                    buffers[road]
+                        .experts_read(place as usize, HIDDEN)
+                        .expect("an expert's row"),
+                );
+            }
+            answers.push((
+                expert_rows,
+                output.read_f32(0, count * HIDDEN).expect("read"),
+            ));
+        }
+        let (want_rows, want) = &answers[0];
+        let (got_rows, got) = &answers[1];
+        for (slot, (want, got)) in want_rows.iter().zip(got_rows).enumerate() {
+            let words = want
+                .iter()
+                .zip(got)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            if words > 0 {
+                differing.push(format!(
+                    "{count} rows slot {slot}: {words} of {HIDDEN} words"
+                ));
+            }
+        }
+        let words = want
+            .iter()
+            .zip(got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let finite = got.iter().filter(|value| value.is_finite()).count();
+        if words > 0 {
+            differing.push(format!(
+                "{count} rows combined: {words} of {} words",
+                count * HIDDEN
+            ));
+        }
+        println!(
+            "qwen4 tile glu rows={count} finite={finite} of {}",
+            count * HIDDEN
+        );
+    }
+    println!("qwen4 tile glu differing={}", differing.len());
     assert!(differing.is_empty(), "{differing:#?}");
 }

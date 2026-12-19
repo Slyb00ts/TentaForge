@@ -12,8 +12,9 @@
 //! logits, the top 8 and their weights, a row's own arithmetic), `MoeGroup` (a stable counting sort
 //! of the pass's `(row, slot)` pairs by expert into tiles of sixteen sorted rows), `MoeGatherHalf`
 //! (each sorted row's half-precision input), the gate and up expert products and `SiluHalf` over the
-//! sorted rows, the down expert products, and `MoeCombine`, which adds each row's eight weighted
-//! outputs in ascending expert order to its residual in place.
+//! sorted rows (one product with `SiluHalf` in its epilogue, `Q4GemmF16ExpertsGlu`, where both planes
+//! are `Q4_K` of one size), the down expert products, and `MoeCombine`, which adds each row's eight
+//! weighted outputs in ascending expert order to its residual in place.
 //!
 //! **A row's bits are its own in any batch** (design note §4.2): the route reads the row alone, an
 //! expert product's output column depends on its own operand column only (S6's tests), the combine
@@ -39,6 +40,7 @@ use crate::kernels::chunk::{
 use crate::kernels::program::{Dispatch, Program, moe_group_e256_workgroups};
 use crate::kernels::qwen::{
     allocation_bytes, gemm_arguments, half_arguments, silu_half_arguments, sliced_workgroups,
+    tile_group_bytes,
 };
 use crate::kernels::resident::{Kind, Plane};
 use crate::memory::MemoryBuffer;
@@ -505,6 +507,17 @@ fn one_row_experts(
     Some([fused, product])
 }
 
+/// **Whether a gathered tile's gate and up run as one product with their activation** (`Q4GemmF16ExpertsGlu`): both
+/// planes `Q4_K` of one size, as the fused walk reads the up plane at the gate's expert offset. Its rows are the two
+/// products' and `SiluHalf`'s bits (`qwen4_experts_device_tests::qwen4_the_tiles_fused_glu_answers_the_three_launches_bits`).
+fn fused_tile_glu(layer: &RoutedLayer, [gate, up, _]: [&Plane; 3]) -> bool {
+    gate.kind == Kind::Q4
+        && up.kind == Kind::Q4
+        && gate.rows == up.rows
+        && gate.columns == up.columns
+        && layer.gate_plane_bytes == layer.up_plane_bytes
+}
+
 /// **The one-row down product's combine counters**: a word a row group of each row past the experts' counts in the
 /// counts buffer ([`routed_working_bytes`]), zero between steps (the wave that combines a group sets its word back).
 const fn combine_counters(buffers: &RoutedBufferAddresses, layer: &RoutedLayer) -> u64 {
@@ -521,6 +534,21 @@ pub(super) fn routed_block(
     buffers: RoutedBufferAddresses,
     at: RoutedAddresses,
     count: usize,
+) -> Vec<Dispatch> {
+    routed_block_roads(shape, layer, planes, buffers, at, count, true)
+}
+
+/// [`routed_block`] with the gathered tile's gate and up fused with their activation where `fuse_tile` and the planes
+/// admit it ([`fused_tile_glu`]), else as two products and `SiluHalf`: the second road is kept for the permanent test
+/// that holds the first to its bits (`qwen4_experts_device_tests`), never chosen by a caller.
+pub(super) fn routed_block_roads(
+    shape: &ModelShape,
+    layer: &RoutedLayer,
+    planes: [&Plane; 3],
+    buffers: RoutedBufferAddresses,
+    at: RoutedAddresses,
+    count: usize,
+    fuse_tile: bool,
 ) -> Vec<Dispatch> {
     let moe = MoeShape {
         expert_count: layer.experts,
@@ -666,38 +694,59 @@ pub(super) fn routed_block(
                 workgroups: sliced_workgroups(hidden, sorted),
                 arguments: gather,
             });
-            plan.push(experts_dispatch(
-                gate,
-                layer.gate_plane_bytes,
-                at.planes[0],
-                buffers.gate,
-                buffers.gathered,
-                (filled, buffers.tiles),
-                true,
-                false,
-            ));
-            // the up product reads the same gathered rows and writes its own buffer
-            plan.push(experts_dispatch(
-                up,
-                layer.up_plane_bytes,
-                at.planes[1],
-                buffers.up,
-                buffers.gathered,
-                (filled, buffers.tiles),
-                false,
-                false,
-            ));
-            plan.push(Dispatch {
-                program: Program::SiluHalf,
-                barrier: true,
-                workgroups: sliced_workgroups(layer.width, sorted),
-                arguments: silu_half_arguments(
+            if fuse_tile && fused_tile_glu(layer, [gate, up, down]) {
+                // **The tile's gate and up in one workgroup, `SiluHalf` in its epilogue**: the down product's tile
+                // written where the two products wrote their `f32` rows and `SiluHalf` read them back
+                let mut fused = experts_dispatch(
+                    gate,
+                    layer.gate_plane_bytes,
+                    at.planes[0],
                     buffers.activated,
+                    buffers.gathered,
+                    (filled, buffers.tiles),
+                    true,
+                    false,
+                );
+                fused.program = Program::Q4GemmF16ExpertsGlu;
+                fused.arguments.extend([
+                    (144, at.planes[1]),
+                    (156, tile_group_bytes(layer.width) as u64),
+                ]);
+                plan.push(fused);
+            } else {
+                plan.push(experts_dispatch(
+                    gate,
+                    layer.gate_plane_bytes,
+                    at.planes[0],
                     buffers.gate,
+                    buffers.gathered,
+                    (filled, buffers.tiles),
+                    true,
+                    false,
+                ));
+                // the up product reads the same gathered rows and writes its own buffer
+                plan.push(experts_dispatch(
+                    up,
+                    layer.up_plane_bytes,
+                    at.planes[1],
                     buffers.up,
-                    layer.width,
-                ),
-            });
+                    buffers.gathered,
+                    (filled, buffers.tiles),
+                    false,
+                    false,
+                ));
+                plan.push(Dispatch {
+                    program: Program::SiluHalf,
+                    barrier: true,
+                    workgroups: sliced_workgroups(layer.width, sorted),
+                    arguments: silu_half_arguments(
+                        buffers.activated,
+                        buffers.gate,
+                        buffers.up,
+                        layer.width,
+                    ),
+                });
+            }
             plan.push(experts_dispatch(
                 down,
                 layer.down_plane_bytes,
