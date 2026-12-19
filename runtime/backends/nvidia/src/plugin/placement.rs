@@ -520,12 +520,12 @@ pub(crate) const STREAM_SPREAD_NO_HOST_STORE: &str = "a qwen4-exp model spread o
 /// **Why a road Muse Glimmer's program does not take on this backend is refused** (TF-P02-141, phase A): a card of no
 /// target the backend builds (its per-token INT8 product is built for sm_86, sm_89 and sm_121a), the exact road (its
 /// matrices are read with per-token INT8 activations alone, [`crate::dense::muse_glimmer::MUSE_GLIMMER_EXACT_REFUSED`]),
-/// an E4M3 cache (its pool is half precision), a key/value store below the card (role 19 or 21: no pass of its program
-/// reads one yet) and a tensor group or a span (one card, until the 3090's group lands).
+/// an E4M3 cache (its pool is half precision) and a key/value store below the card (role 19 or 21: no pass of its program
+/// reads one yet). A tensor group of four (a grid cut in sequence slices) is refused by
+/// [`crate::dense::muse_glimmer::MUSE_GLIMMER_SLICES_REFUSED`]; a span by layers runs the routed stream engine alone.
 pub(crate) const MUSE_GLIMMER_NO_TARGET: &str = "a Muse Glimmer text model (profile kind 18) runs on an NVIDIA card of a      target the per-token INT8 product is built for (sm_86, sm_89, sm_121a): this card's architecture has none";
 pub(crate) const MUSE_GLIMMER_HALF_POOL: &str = "a Muse Glimmer pool holds its keys and values in half precision: its      program reads no E4M3 cache";
 pub(crate) const MUSE_GLIMMER_NO_STORE: &str = "a Muse Glimmer pool takes no key/value store below the NVIDIA card      (role 19 or 21): its program reads none yet";
-pub(crate) const MUSE_GLIMMER_ONE_CARD: &str = "Muse Glimmer's program runs on one NVIDIA card: its tensor group and a      span by layers are not built yet";
 
 /// **Why a card of `compute_capability` does not run Muse Glimmer's program**: [`MUSE_GLIMMER_NO_TARGET`] where the
 /// backend builds no target for it.
@@ -683,6 +683,23 @@ pub(crate) fn muse_glimmer_engine_of(
         interval: 1,
         vocabulary: block.vocabulary,
         feed_forward: block.feed_forward,
+    })
+}
+
+/// **The engine shape of rank `share` of a Muse Glimmer group** ([`muse_glimmer_engine_of`] over the rank's pool shape
+/// `honest`, `residency::layered_pool_shape`): its query heads and feed-forward columns its share's.
+///
+/// # Errors
+/// What [`muse_glimmer_engine_of`] refuses.
+pub(crate) fn muse_glimmer_rank_engine(
+    honest: &tenta_core_types::ModelShape,
+    block: &tenta_execution_artifact::MuseGlimmerMetadata,
+    share: &crate::dense::muse_glimmer::MuseGlimmerShare,
+) -> NvidiaResult<EngineShape> {
+    Ok(EngineShape {
+        q_heads: share.query_heads(),
+        feed_forward: share.feed_forward_width(),
+        ..muse_glimmer_engine_of(honest, block)?
     })
 }
 
@@ -2020,7 +2037,7 @@ pub(crate) fn layered_working_bytes(
                 &block,
                 limits,
                 target,
-                limits.max_rows,
+                (limits.max_rows, None),
             )
         }
         Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
@@ -2212,7 +2229,11 @@ pub(crate) fn muse_glimmer_working_parts(
         .and_then(|capability| crate::engine::target_of_capability(capability).ok());
     let at = |rows: usize| {
         crate::dense::muse_glimmer::muse_glimmer_step_buffer_sizes(
-            honest, block, &limits, target, rows,
+            honest,
+            block,
+            &limits,
+            target,
+            (rows, None),
         )
     };
     let angles =
@@ -2415,6 +2436,18 @@ pub(crate) fn gemma4_registered_pieces(
     ))
 }
 
+/// **The host pieces a rank of a Muse Glimmer group registers with its card at `limits`** (its engine shape `engine`,
+/// [`muse_glimmer_rank_engine`]): its page-locked buffers and its one angle table; a group's ranks take no store.
+pub(crate) fn muse_glimmer_registered_pieces(
+    honest: &tenta_core_types::ModelShape,
+    block: &tenta_execution_artifact::MuseGlimmerMetadata,
+    engine: &EngineShape,
+    limits: &EngineLimits,
+) -> Vec<u64> {
+    let angles = crate::dense::muse_glimmer::muse_glimmer_angle_table_pieces(block, limits);
+    layered_registered_pieces(honest, angles.to_vec(), engine, limits, None)
+}
+
 /// **The host pieces a layered program of `honest` registers with its card at `limits`**, one entry a registration: the
 /// engine's page-locked buffers (a table row a lane of `honest`'s lanes), its angle tables (`angles`, read in place) and
 /// the pieces of the host store `store` names.
@@ -2469,6 +2502,40 @@ pub(crate) fn gemma4_parts_at(
         scratch_floor,
         query,
     )
+}
+
+/// **The working set of rank `share` of a Muse Glimmer group** at the limits of the whole model its load plans
+/// (`span::muse_glimmer_tensor_placement`), priced as one card's ([`muse_glimmer_working_parts`]) over the rank's pool
+/// shape `honest` and its own step buffers (`dense::muse_glimmer::muse_glimmer_step_buffer_sizes` of the share), every
+/// buffer at the widest word.
+///
+/// # Errors
+/// A buffer past 64 bits, or a shape that states no key/value rows.
+pub(crate) fn muse_glimmer_parts_at(
+    (honest, block, share): (
+        &tenta_core_types::ModelShape,
+        &tenta_execution_artifact::MuseGlimmerMetadata,
+        &crate::dense::muse_glimmer::MuseGlimmerShare,
+    ),
+    engine: &EngineShape,
+    limits: &EngineLimits,
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    let target = query
+        .compute_capability
+        .and_then(|capability| crate::engine::target_of_capability(capability).ok());
+    let at = |rows: usize| {
+        crate::dense::muse_glimmer::muse_glimmer_step_buffer_sizes(
+            honest,
+            block,
+            limits,
+            target,
+            (rows, Some(share)),
+        )
+    };
+    let angles =
+        crate::dense::muse_glimmer::muse_glimmer_angle_table_pieces(block, limits).to_vec();
+    layered_parts_at((honest, &at, angles), engine, limits, None, query)
 }
 
 /// A layered program's step buffers at a word of the rows it is given (`None` where it prices none).

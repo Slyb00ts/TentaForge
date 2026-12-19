@@ -1887,9 +1887,10 @@ impl Models {
             accumulate: planned_accumulate,
             mixes: mixes_of(&sealed.metadata),
         };
-        let rank_lanes = match (&tensor, &dense_model, &sealed.metadata.gemma4) {
-            (Some(cards), Some(model), Some(_)) => Some((
-                crate::tp::gemma4_group::rank_lanes(model, &sealed.metadata, cards.len())
+        let layered = sealed.metadata.gemma4.is_some() || sealed.metadata.muse_glimmer.is_some();
+        let rank_lanes = match (&tensor, &dense_model) {
+            (Some(cards), Some(model)) if layered => Some((
+                crate::tp::layered_group::rank_lanes(model, &sealed.metadata, cards.len())
                     .map_err(|error| NvidiaRefusal::NotComputed(error.0))?,
                 tenta_tensor_parallel::residency::layered_slices(&model.shape, cards.len()),
             )),
@@ -2253,8 +2254,9 @@ impl Models {
             .session
             .as_ref()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
-        // Gemma 4's program is the dense engine's: its group cuts its ranks by the same residency model of the manifest
-        let dense = session.runs_dense() || session.runs_gemma4();
+        // Gemma 4's and Muse Glimmer's programs are the dense engine's: their groups cut their ranks by the same residency
+        // model of the manifest
+        let dense = session.runs_dense() || session.runs_gemma4() || session.runs_muse_glimmer();
         // the routed stream's group cuts its K-quant experts whole (design A): no K-quant row is split
         crate::plugin::span::admit_weights(
             session.has_k_quant_weights(),

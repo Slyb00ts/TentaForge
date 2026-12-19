@@ -1767,6 +1767,128 @@ mod qwen4_drafter_file_tests {
 }
 
 #[cfg(test)]
+mod muse_glimmer_drafter_file_tests {
+    use super::*;
+    use tenta_execution_artifact::dflash_q8_step_offset;
+
+    /// **Meta's BF16 assistant for Muse Glimmer 1.5 30B converts from its pinned files at Muse's widths** (TF-P02-141,
+    /// the exact road's drafter): read and verified through the catalogue's pins, its shape is five non-causal sliding
+    /// layers of 6,656 (radius 2,047, no layer window), 32 query and 8 key heads of 128, a feed-forward of 19,968, a block
+    /// of sixteen over the target's layers 1, 13, 25, 37 and 49 with the convolutions and a top-16 selector (profile
+    /// version 2), its image its layout's length, and sampled weights of the context projection's five parts, a query, a
+    /// key and the down projection lie within half a `Q8_0` step of their BF16 values.
+    #[test]
+    #[ignore = "reads the pinned Muse Glimmer assistant linked under the test models' drafters/ (5.5 GB)"]
+    fn the_muse_glimmer_assistant_converts_at_its_widths() {
+        let entry = drafter_by_id(
+            CATALOGUE,
+            tenta_speculative::drafter::SERVING_MUSE_GLIMMER_DFLASH,
+        )
+        .expect("the entry");
+        let directory = std::path::Path::new(tenta_test_models::path(
+            "drafters/meta-muse-glimmer-1.5-30b-assistant",
+        ));
+        let started = std::time::Instant::now();
+        let image = load_pinned(entry, directory, 8).expect("converted");
+        let shape = &image.shape;
+        assert_eq!(
+            (shape.model_dim, shape.hidden_dim, shape.layers),
+            (6656, 19_968, 5)
+        );
+        assert_eq!((shape.heads, shape.kv_heads, shape.head_dim), (32, 8, 128));
+        assert_eq!((shape.block_size, shape.mask_token), (16, 201_818));
+        assert_eq!(shape.target_layers, [1, 13, 25, 37, 49]);
+        assert_eq!((shape.radius, shape.conv_group), (2047, 16));
+        assert!(shape.windows.is_empty());
+        assert_eq!(shape.vocabulary, 202_048);
+        assert_eq!(shape.selector.map(|s| (s.rank, s.top_k)), Some((256, 16)));
+        assert_eq!(image.transformation, DFLASH2_BF16_TRANSFORMATION);
+        assert_eq!(image.bytes.len(), image.layout.total_bytes());
+        assert_eq!(
+            tenta_execution_artifact::dflash_profile_version_of(shape),
+            tenta_execution_artifact::DFLASH_SELECTOR_PROFILE_VERSION
+        );
+        eprintln!(
+            "converted in {:.1} s: image {} bytes, {} on the card, largest re-encode error {:e}",
+            started.elapsed().as_secs_f64(),
+            image.bytes.len(),
+            image.layout.device_bytes(),
+            image.largest_reencode_error
+        );
+        let weights = std::fs::read(directory.join("model.safetensors")).expect("weights");
+        let source = DFlashSource::read(&weights).expect("source");
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let d = 6656;
+        // (published name, rows, columns, destination, layer, first column of the destination in the source)
+        let mut cases = vec![
+            (
+                "layers.0.self_attn.q_proj.weight",
+                4096,
+                d,
+                DFlashMatrix::Query,
+                0,
+                0,
+            ),
+            (
+                "layers.4.self_attn.k_proj.weight",
+                1024,
+                d,
+                DFlashMatrix::ContextKey,
+                4,
+                0,
+            ),
+            (
+                "layers.2.mlp.down_proj.weight",
+                d,
+                19_968,
+                DFlashMatrix::Down,
+                2,
+                0,
+            ),
+        ];
+        cases.extend(
+            (0..5).map(|part| ("fc.weight", d, 5 * d, DFlashMatrix::Context, part, part * d)),
+        );
+        let mut band = Vec::new();
+        let mut worst = 0.0_f32;
+        for (name, rows, columns, kind, index, first_column) in cases {
+            let published = source.bf16_matrix(name, rows, columns).expect(name);
+            let placed = image.layout.placed_matrix(kind, index).expect("placed");
+            band.resize(32 * columns, 0.0);
+            for _ in 0..64 {
+                let first = random(rows / 32) * 32;
+                published.widened_rows(first, &mut band);
+                let row = first + random(32);
+                let column = random(placed.columns);
+                let want = band[(row - first) * columns + first_column + column];
+                let steps = placed.columns / 256;
+                let step = placed.offset + dflash_q8_step_offset(row, column / 256, steps);
+                let within = (column % 256) / 32;
+                let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([
+                    image.bytes[step + within * 2],
+                    image.bytes[step + within * 2 + 1],
+                ]));
+                let code = (image.bytes[step + 16 + (column % 256)] ^ 0x80) as i8;
+                let got = scale * f32::from(code);
+                let error = (got - want).abs() / scale.max(f32::MIN_POSITIVE);
+                assert!(
+                    (got - want).abs() <= 0.5 * scale + 1e-3 * want.abs() + f32::MIN_POSITIVE,
+                    "{name} ({row}, {column}): resident {got}, published {want}, step {scale}"
+                );
+                worst = worst.max(error);
+            }
+        }
+        eprintln!("worst sampled error {worst:.3} of a Q8_0 step");
+    }
+}
+
+#[cfg(test)]
 mod dflash_load_tests {
     use super::*;
 

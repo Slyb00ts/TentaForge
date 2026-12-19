@@ -78,6 +78,8 @@ mod dense_group;
 mod dense_shard;
 mod exchange;
 pub(crate) mod gemma4_group;
+pub(crate) mod layered_group;
+pub(crate) mod muse_glimmer_group;
 mod pool;
 mod shard;
 mod stream_group;

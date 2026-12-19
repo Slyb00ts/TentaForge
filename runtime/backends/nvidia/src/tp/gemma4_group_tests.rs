@@ -7,6 +7,7 @@
 // =============================================================================
 
 use super::*;
+use crate::tp::layered_group::rank_lanes;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{
     Gemma4SourceSpan, gemma4_destination, gemma4_resident_metadata, gemma4_source_names,
@@ -45,7 +46,7 @@ pub(crate) fn metadata_of(block: &Gemma4Metadata) -> ResidentMetadata {
 
 /// The rule's model of `metadata`, as a load's manifest reads it.
 pub(crate) fn model_of(metadata: &ResidentMetadata) -> ShardModel {
-    gemma4_model(metadata).expect("the model")
+    layered_model(metadata).expect("the model")
 }
 
 /// **An image of no weight bytes**: each span as long as its records reach, every read inside it answered zeros.
@@ -114,7 +115,7 @@ fn every_closed_pair_is_cut_by_its_kinds() {
         if shape.layers == 48 {
             let half = block.query_heads / 2;
             for rank in 0..2 {
-                let cut = Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a sliced rank");
+                let cut = LayeredRankCut::of(&model, &metadata, rank, 2).expect("a sliced rank");
                 let own = cut.metadata().gemma4.as_ref().expect("the rank's block");
                 assert_eq!(
                     own.query_heads, block.query_heads,
@@ -165,7 +166,7 @@ fn every_closed_pair_is_cut_by_its_kinds() {
         if shape.layers == 35 {
             let half = block.query_heads / 2;
             for rank in 0..2 {
-                let cut = Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a sliced rank");
+                let cut = LayeredRankCut::of(&model, &metadata, rank, 2).expect("a sliced rank");
                 let own = cut.metadata().gemma4.as_ref().expect("the rank's block");
                 assert_eq!(
                     own.query_heads, block.query_heads,
@@ -219,8 +220,8 @@ fn every_closed_pair_is_cut_by_its_kinds() {
             "{} layers",
             shape.layers
         );
-        let cuts: Vec<Gemma4RankCut<'_>> = (0..2)
-            .map(|rank| Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a pair's rank"))
+        let cuts: Vec<LayeredRankCut<'_>> = (0..2)
+            .map(|rank| LayeredRankCut::of(&model, &metadata, rank, 2).expect("a pair's rank"))
             .collect();
         let own: Vec<_> = cuts
             .iter()
@@ -291,8 +292,8 @@ fn every_closed_pair_is_cut_by_its_kinds() {
 }
 
 /// **A rank reads exactly what the rule names**: every record of the image pulled through the rank's cut
-/// ([`Gemma4RankCut::pull`], what the rank's fill asks) leaves the ranges the rule places on it
-/// ([`Gemma4RankCut::hold_to_residency`]), and each pulled record is as long as the rank's metadata states it.
+/// ([`LayeredRankCut::pull`], what the rank's fill asks) leaves the ranges the rule places on it
+/// ([`LayeredRankCut::hold_to_residency`]), and each pulled record is as long as the rank's metadata states it.
 ///
 /// **Mutation caught:** a split record pulled whole (its bytes past the rank's metadata, its ranges past the rule's), a
 /// record of the weights span pulled from the constants span, or a record left unrecorded in what the rank read.
@@ -307,7 +308,7 @@ fn a_ranks_reads_are_the_rules_ranges() {
         let model = model_of(&metadata);
         let source = Zeros::of(&metadata);
         for rank in 0..2 {
-            let cut = Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a pair's rank");
+            let cut = LayeredRankCut::of(&model, &metadata, rank, 2).expect("a pair's rank");
             let mut held = Vec::new();
             for record in &cut.metadata().sources {
                 let bytes = cut

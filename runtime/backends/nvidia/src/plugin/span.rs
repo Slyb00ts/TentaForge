@@ -927,8 +927,6 @@ fn one_card_only<A: NvidiaArena>(sealed: &NvidiaSealedModel<A>) -> Option<&'stat
         Some("the post-norm encoder runs on one card; a tensor group of it is not built")
     } else if name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE {
         Some("VoxCPM2's engine runs on one card; a tensor group of it is not built")
-    } else if name == crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE {
-        Some(crate::plugin::placement::MUSE_GLIMMER_ONE_CARD)
     } else if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&name) {
         Some("the encoder runs on one card; a tensor group of it is not built")
     } else {
@@ -1000,6 +998,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             &sealed.metadata,
             limits,
             (one_budget, scratch_floor),
+            None,
         )
         .map(|cut| {
             (
@@ -1292,6 +1291,14 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
             return seal_gemma4_group(cards, sealed, model, limits, exchange_wire, kv_e4m3);
         }
+        // **Muse Glimmer's text program on the dense engine** (profile kind 18): its ranks cut by the layered rule, a
+        // half-precision pool on every rank
+        if sealed.profile.name == crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE {
+            if kv_e4m3 {
+                return Err(refused(placement::MUSE_GLIMMER_HALF_POOL.to_owned()));
+            }
+            return seal_muse_glimmer_group(cards, sealed, model, limits, exchange_wire);
+        }
         return seal_dense_group(cards, sealed, model, limits, exchange_wire, kv_e4m3);
     }
     let mut weights = ResidentWeights::of(sealed);
@@ -1435,13 +1442,13 @@ fn seal_gemma4_group<A: NvidiaArena>(
     let ranks = cards.len();
     let cuts = (0..ranks)
         .map(|rank| {
-            crate::tp::gemma4_group::Gemma4RankCut::of(model, &sealed.metadata, rank, ranks)
+            crate::tp::layered_group::LayeredRankCut::of(model, &sealed.metadata, rank, ranks)
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(not_computed)?;
     let expected = cuts
         .iter()
-        .map(crate::tp::gemma4_group::Gemma4RankCut::rank_weight_bytes)
+        .map(crate::tp::layered_group::LayeredRankCut::rank_weight_bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(not_computed)?;
     let shapes =
@@ -1504,6 +1511,86 @@ fn seal_gemma4_group<A: NvidiaArena>(
             links,
             fence_told: false,
             kv_e4m3,
+        },
+    )))
+}
+
+/// **A Muse Glimmer model's tensor group, sealed** ([`seal_engine`]): its ranks placed on `cards` by [`rank_order`], each
+/// cut by the residency rule's layered cut of `model` (`crate::tp::layered_group::LayeredRankCut`) from the sealed arena
+/// read in place as the image's two spans, its engine `DenseEngine::cut_muse_glimmer` at its place, its bytes held to the
+/// rule's ranges and to its placement, and every link timed.
+///
+/// # Errors
+/// What the group refuses (four cards, a grid cut in sequence slices; a cut the rule refuses, each by name), a rank that
+/// read another figure than its placement, or a driver refusal.
+fn seal_muse_glimmer_group<A: NvidiaArena>(
+    cards: &[Arc<Card>],
+    sealed: &NvidiaSealedModel<A>,
+    model: &tenta_tensor_parallel::residency::ShardModel,
+    limits: EngineLimits,
+    exchange_wire: Option<crate::tp::ExchangeWire>,
+) -> NvidiaResult<NvidiaResidentEngine> {
+    let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    let ranks = cards.len();
+    let block = sealed.metadata.muse_glimmer.as_ref().ok_or_else(|| {
+        refused("a Muse Glimmer model's metadata carries no Muse Glimmer block".to_owned())
+    })?;
+    let cuts = (0..ranks)
+        .map(|rank| {
+            crate::tp::layered_group::LayeredRankCut::of(model, &sealed.metadata, rank, ranks)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(not_computed)?;
+    let expected = cuts
+        .iter()
+        .map(crate::tp::layered_group::LayeredRankCut::rank_weight_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(not_computed)?;
+    let shapes = cuts
+        .iter()
+        .map(|cut| placement::muse_glimmer_engine_of(&cut.metadata().shape, block))
+        .collect::<NvidiaResult<Vec<_>>>()?;
+    let (host_ranks, names) = placed_ranks(cards, &shapes, &expected);
+    let cards: Vec<Arc<Card>> = host_ranks
+        .iter()
+        .map(|&host| Arc::clone(&cards[host]))
+        .collect();
+    let source = SealedImage {
+        arena: &sealed.arena,
+        spans: [sealed.weights_span, sealed.constants_span],
+    };
+    let engine = TensorGroup::<DenseEngine>::from_muse_glimmer(
+        &cards,
+        &sealed.metadata,
+        &source,
+        model,
+        limits,
+        exchange_wire,
+    )
+    .map_err(not_computed)?;
+    hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
+    eprintln!(
+        "tenta-backend-nvidia muse_glimmer_group ranks={ranks} attention=key-heads cache=f16 weights_held={}",
+        engine
+            .weights_on_cards()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let links = links_of(
+        &crate::tp::measure_links(&cards).map_err(not_computed)?,
+        &host_ranks,
+    );
+    Ok(NvidiaResidentEngine::DenseGroup(Box::new(
+        NvidiaTensorGroup {
+            engine,
+            cards,
+            host_ranks,
+            limits,
+            links,
+            fence_told: false,
+            kv_e4m3: false,
         },
     )))
 }
@@ -4839,6 +4926,183 @@ pub(crate) fn gemma4_tensor_placement(
     Ok(answer)
 }
 
+/// **What every rank of a Muse Glimmer model's group of `query.ranks` holds** (`get_tensor_placement` of a Muse Glimmer
+/// shape, ADR-0049 amendment of 2026-12-19), by the residency rule's layered cut of the model's `manifest`
+/// (`crate::tp::muse_glimmer_group`, the figures the group's seal holds its ranks to): on two cards each rank's one key
+/// head of the two, its pool block over its own rows (the model's word over half the rows), its weights as its card
+/// holds them, its exchange's areas and its own program's working set at the limits the model's load plans, every
+/// rank's registered pieces priced on every card, with the rounding of the one allocation its pools are cut from
+/// ([`crate::dense::POOL_ARENA_ROUNDING`]). The `Err` is the reason the group is not run, by name: four cards (the grid of
+/// sequence slices, not built yet), any other size, a cache other than f16, a pass past the engine's, a card of no
+/// target, a plan naming a road the program does not take, or a cut the rule refuses.
+pub(crate) fn muse_glimmer_tensor_placement(
+    shape: &ModelShapeRepr,
+    manifest: &tenta_execution_artifact::ExecutionManifest,
+    query: &TensorPlacementQueryRepr,
+    (verify_lanes, plan): (Option<u64>, &[PrecisionRoleRepr]),
+    (card_total, compute_capability, integrated): (Option<u64>, Option<(u32, u32)>, bool),
+) -> Result<Vec<TensorPlacementRepr>, String> {
+    let ranks = query.ranks as usize;
+    match ranks {
+        2 => {}
+        4 => return Err(crate::dense::muse_glimmer::MUSE_GLIMMER_SLICES_REFUSED.to_owned()),
+        _ => {
+            return Err(format!(
+                "a tensor group of {ranks} ranks: Muse Glimmer's group runs over 2 cards"
+            ));
+        }
+    }
+    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
+        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
+    {
+        return Err(placement::MUSE_GLIMMER_HALF_POOL.to_owned());
+    }
+    if query.chunk_tokens > placement::NVIDIA_LONGEST_PROMPT_PASS {
+        return Err(format!(
+            "a prompt pass of {} rows: the engine's pass is at most {}",
+            query.chunk_tokens,
+            placement::NVIDIA_LONGEST_PROMPT_PASS
+        ));
+    }
+    if let Some(why) = compute_capability
+        .and_then(placement::muse_glimmer_card_refusal)
+        .or_else(|| placement::muse_glimmer_plan_refusal(plan))
+    {
+        return Err(why.to_owned());
+    }
+    let Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer {
+        shape: honest,
+        block,
+    })) = tenta_pool_runtime::layered_of(shape)
+    else {
+        return Err(tenta_pool_runtime::LAYOUT_OF_NO_SIZE.to_owned());
+    };
+    let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(
+        manifest,
+        &tenta_tensor_parallel::residency::ShapeFacts::of_dense(&honest),
+    )
+    .map_err(|e| e.to_string())?;
+    if tenta_tensor_parallel::residency::layered_slices(&model.shape, ranks) > 1 {
+        return Err(crate::dense::muse_glimmer::MUSE_GLIMMER_SLICES_REFUSED.to_owned());
+    }
+    let whole = placement::muse_glimmer_engine_of(&honest, &block).map_err(|e| e.to_string())?;
+    // the limits the model's load plans (`models::plan_workspace`: the whole model's engine shape)
+    let limits = placement::working_limits(
+        &whole,
+        (query.seats, query.positions, query.chunk_tokens),
+        verify_lanes,
+        card_total,
+        compute_capability,
+    )
+    .map_err(|e| e.to_string())?;
+    let exchange =
+        crate::tp::muse_glimmer_group::muse_glimmer_exchange_bytes(&whole, &limits, ranks);
+    let rows_of = |shape: &tenta_core_types::ModelShape| {
+        tenta_pool_runtime::KvRows::of(shape)
+            .and_then(|rows| {
+                rows.block_bytes(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS), 2)
+                    .map(|side| (rows.rows() as u64, side))
+            })
+            .ok_or_else(|| "the Muse Glimmer shape states no key/value rows".to_owned())
+    };
+    let (whole_rows, _) = rows_of(&honest)?;
+    // nothing beside the shape: a rank's weights are its own figure
+    let card_query = placement::NvidiaCardQuery {
+        mode: tenta_cache::one_budget::PoolMode::Seats,
+        seats: query.seats,
+        positions: query.positions,
+        chunk_tokens: query.chunk_tokens,
+        state_value_bytes: placement::SEAT_RECORD_STATE_VALUE_BYTES,
+        verify_lanes,
+        card_total,
+        compute_capability,
+        streamed: None,
+        integrated,
+        beside: None,
+    };
+    // each rank's pool shape, share and engine shape
+    let ranked = (0..ranks)
+        .map(|rank| {
+            let own = tenta_tensor_parallel::residency::layered_pool_shape(&honest, rank, ranks)
+                .map_err(|e| e.to_string())?;
+            let share = crate::dense::muse_glimmer::MuseGlimmerShare::of(&block, ranks, rank)
+                .map_err(|e| e.0)?;
+            let engine = placement::muse_glimmer_rank_engine(&own, &block, &share)
+                .map_err(|e| e.to_string())?;
+            Ok((own, share, engine))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    // **every rank's registered pieces, priced on every card** (a portable registration is mapped into every card of the
+    // process, as a Gemma 4 group's, [`gemma4_group_registered`]), and each rank's two stop records
+    let registered = ranked
+        .iter()
+        .flat_map(|(own, _, engine)| {
+            placement::muse_glimmer_registered_pieces(own, &block, engine, &limits)
+                .into_iter()
+                .chain([crate::tp::STOP_RECORD_BYTES as u64; 2])
+        })
+        .collect::<Vec<_>>();
+    let group_tables =
+        super::runtime_overhead::registration_table_bytes(compute_capability, registered, 0);
+    let answer = ranked
+        .iter()
+        .enumerate()
+        .map(|(rank, (own, share, engine))| {
+            let (own_rows, side) = rows_of(own)?;
+            let weight_bytes = crate::tp::DenseCut::of(&model, rank, ranks)
+                .and_then(|cut| {
+                    cut.rank_weights_on_card(&manifest.profile.name, &manifest.tensors, integrated)
+                })
+                .map_err(|e| e.0)?;
+            let parts = placement::muse_glimmer_parts_at(
+                (own, &block, share),
+                engine,
+                &limits,
+                &card_query,
+            )
+            .map_err(|e| e.to_string())?;
+            let parts = tenta_pool_runtime::WorkingParts {
+                tables: Some(group_tables)
+                    .filter(|bytes| *bytes > 0)
+                    .into_iter()
+                    .collect(),
+                ..parts
+            };
+            let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge())
+                .map_err(|past| past.to_string())?;
+            // and the rounding of the one allocation its pools are cut from (`dense::layered_pools`)
+            let pool_rounding = crate::dense::POOL_ARENA_ROUNDING;
+            Ok(TensorPlacementRepr {
+                struct_size: std::mem::size_of::<TensorPlacementRepr>(),
+                rank: rank as u32,
+                layout: TensorPlacementRepr::LAYOUT_KEY_HEADS,
+                whole_reason: 0,
+                cached_key_heads: share.kv_heads(),
+                key_groups: 1,
+                slices: 1,
+                // the rank's bytes a block over every row it caches, a row of the model's word
+                cache_bytes_per_block: (2 * side * own_rows).div_ceil(whole_rows.max(1)),
+                weight_bytes,
+                exchange_bytes: exchange,
+                working_allocations: working.allocations,
+                working_bytes: working.bytes + pool_rounding,
+                working_budgeted: working.budgeted + pool_rounding,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let cached: u64 = answer
+        .iter()
+        .map(|rank| u64::from(rank.cached_key_heads))
+        .sum();
+    if cached != shape.kv_heads {
+        return Err(format!(
+            "a Muse Glimmer group of {ranks} caches {cached} key heads over its ranks, not the shape's {}",
+            shape.kv_heads
+        ));
+    }
+    Ok(answer)
+}
+
 /// The working set's record as group 18 answers one card's (for the tests' comparison with a rank's).
 #[cfg(test)]
 fn one_card_working(
@@ -5202,12 +5466,18 @@ extern "C" fn get_tensor_placement(
                 ),
                 Err(refusal) => return refusal.cross(),
             };
-        // a dense model's ranks are the residency rule's cut of its manifest, a Gemma 4 model's its layered cut
+        // a dense model's ranks are the residency rule's cut of its manifest, a Gemma 4 or Muse Glimmer model's its
+        // layered cut
         let gemma4 = tenta_pool_runtime::layered_of(&shape)
             .and_then(tenta_pool_runtime::gemma4_or_refused)
             .is_ok_and(|gemma| gemma.is_some());
-        let dense =
-            !gemma4 && placement::engine_shape(&shape).is_ok_and(|engine| engine.is_dense());
+        let muse_glimmer = matches!(
+            tenta_pool_runtime::layered_of(&shape),
+            Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { .. }))
+        );
+        let dense = !gemma4
+            && !muse_glimmer
+            && placement::engine_shape(&shape).is_ok_and(|engine| engine.is_dense());
         let routed_stream = shape.stream.stream_present != 0;
         let answered = if routed_stream {
             // the routed stream's ranks are the shared rule's cut of its resident metadata (ABI 83), which it is priced
@@ -5262,7 +5532,7 @@ extern "C" fn get_tensor_placement(
                         (card_total, capability, integrated),
                     )
                 })
-        } else if gemma4 || dense {
+        } else if gemma4 || muse_glimmer || dense {
             let roles = if planned {
                 match core_ffi::with_slice_bounded(
                     function,
@@ -5291,6 +5561,15 @@ extern "C" fn get_tensor_placement(
                     let verify_lanes = crate::plugin::precision::verify_lanes(&roles);
                     if gemma4 {
                         return gemma4_tensor_placement(
+                            &shape,
+                            &manifest,
+                            &query,
+                            (verify_lanes, &roles),
+                            (card_total, capability, integrated),
+                        );
+                    }
+                    if muse_glimmer {
+                        return muse_glimmer_tensor_placement(
                             &shape,
                             &manifest,
                             &query,
@@ -6213,6 +6492,97 @@ mod tests {
         );
     }
 
+    /// **A Muse Glimmer pair's placement is what its ranks hold, and the host admits it** (the 30B, ADR-0049 amendment
+    /// of 2026-12-19): each rank caches one of the two key heads (a key-head split the host admits), its block half the
+    /// model's, its weights its cut's on the card and under the whole model's, its exchange a partial row's areas; four
+    /// cards (the grid of sequence slices) and an E4M3 cache are refused by name.
+    ///
+    /// **Mutation caught:** the rank's block priced as the whole model's, or its weights as the whole's.
+    #[test]
+    fn a_muse_glimmer_pairs_placement_is_what_its_ranks_hold() {
+        let metadata = crate::tp::muse_glimmer_group::metadata_30b();
+        let manifest = crate::tp::layered_group::layered_manifest(&metadata).expect("the manifest");
+        let model = crate::tp::layered_group::layered_model(&metadata).expect("the model");
+        let wire = crate::plugin::model_load::shape_repr(&metadata.shape);
+        // the load's model (`ModelLoad::dense_shard_model`, the snapshot's wire shape) is the one the placement prices
+        assert_eq!(
+            tenta_tensor_parallel::residency::ShapeFacts::of_abi(
+                &wire,
+                tenta_tensor_parallel::residency::ShardEngine::Dense
+            )
+            .expect("the wire's facts"),
+            tenta_tensor_parallel::residency::ShapeFacts::of_dense(&metadata.shape)
+        );
+        let fp16 = KvBlockBytesRepr::ENCODING_FP16;
+        let place = |ranks: u32, encoding: u32| {
+            muse_glimmer_tensor_placement(
+                &wire,
+                &manifest,
+                &TensorPlacementQueryRepr::new(ranks, (encoding, encoding), 4, 4096, 256),
+                (None, &[]),
+                (None, Some((8, 6)), false),
+            )
+        };
+        let query = TensorPlacementQueryRepr::new(2, (fp16, fp16), 4, 4096, 256);
+        let answer = place(2, fp16).expect("the pair's placement");
+        tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
+            .expect("the host admits the pair's placement");
+        let rows = |shape: &tenta_core_types::ModelShape| {
+            let rows = tenta_pool_runtime::KvRows::of(shape).expect("rows");
+            (
+                rows.rows() as u64,
+                rows.block_bytes(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS), 2)
+                    .expect("a block"),
+            )
+        };
+        let (whole_rows, whole_side) = rows(&metadata.shape);
+        let whole_weights = crate::engine::weights_on_card_bytes(
+            &manifest.profile.name,
+            &manifest.tensors,
+            None,
+            false,
+            0,
+        )
+        .expect("the whole weights");
+        assert_eq!(answer.len(), 2);
+        for (rank, placed) in answer.iter().enumerate() {
+            assert_eq!(placed.layout, TensorPlacementRepr::LAYOUT_KEY_HEADS);
+            assert_eq!(
+                (placed.cached_key_heads, placed.key_groups, placed.slices),
+                (1, 1, 1)
+            );
+            let own =
+                tenta_tensor_parallel::residency::layered_pool_shape(&metadata.shape, rank, 2)
+                    .expect("the rank's pool shape");
+            let (own_rows, own_side) = rows(&own);
+            assert_eq!(
+                placed.cache_bytes_per_block,
+                (2 * own_side * own_rows).div_ceil(whole_rows)
+            );
+            assert!(placed.cache_bytes_per_block < 2 * whole_side);
+            assert_eq!(
+                placed.weight_bytes,
+                crate::tp::DenseCut::of(&model, rank, 2)
+                    .and_then(|cut| cut.rank_weights_on_card(
+                        &manifest.profile.name,
+                        &manifest.tensors,
+                        false
+                    ))
+                    .expect("the rank's weights")
+            );
+            assert!(placed.weight_bytes < whole_weights);
+            assert!(placed.exchange_bytes > 0 && placed.working_bytes > 0);
+        }
+        assert_eq!(
+            place(4, fp16),
+            Err(crate::dense::muse_glimmer::MUSE_GLIMMER_SLICES_REFUSED.to_owned())
+        );
+        assert_eq!(
+            place(2, KvBlockBytesRepr::ENCODING_FP8_E4M3),
+            Err(placement::MUSE_GLIMMER_HALF_POOL.to_owned())
+        );
+    }
+
     /// **A Gemma 4 group's placement is what its ranks hold, and the host admits it** (AMD's
     /// `a_gemma4_groups_placement_is_what_its_ranks_hold`): every closed size's pair answer passes the host's own
     /// `admit_tensor_placement` in key-head shares (E4B, the 31B), and a pair whose ranks would each cache a key head
@@ -6330,7 +6700,7 @@ mod tests {
                     "{} layers",
                     honest.layers
                 );
-                let cut = crate::tp::gemma4_group::Gemma4RankCut::of(&model, &metadata, rank, 2)
+                let cut = crate::tp::layered_group::LayeredRankCut::of(&model, &metadata, rank, 2)
                     .expect("the rank's cut");
                 assert_eq!(
                     placed.weight_bytes,

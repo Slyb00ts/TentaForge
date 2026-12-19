@@ -5,7 +5,7 @@
 //              off the resident metadata (every matrix a one-run `Q4_K` plane repacked for the per-token INT8 product,
 //              the q|k|v|gate and gate|up planes fused), its kernels, its step buffers and its pricing. The pool, its
 //              lanes and rings, the angle table and the attention are the layered programs' (`dense_layered.rs`).
-// Example: let cut = DenseEngine::cut_muse_glimmer(&card, &metadata, limits, (true, None))?;
+// Example: let cut = DenseEngine::cut_muse_glimmer(&card, &metadata, limits, (true, None), None)?;
 // =============================================================================
 
 //! **What the program reads.** Meta's INT4 `Q4_K` GGUF, kept as stored: every matrix `Q4_K` whose every super-block is
@@ -80,6 +80,17 @@ pub(crate) const MUSE_GLIMMER_EXACT_REFUSED: &str = "Muse Glimmer's program read
 /// **The refusal of a road below the card** (a store, the disk tier, a staged pass) on Muse Glimmer's program, until its
 /// forward pass is written and served over them.
 pub(crate) const MUSE_GLIMMER_ROAD_REFUSED: &str = "Muse Glimmer's program takes no";
+
+/// **The refusal of a rank place Muse Glimmer's program does not take**: a group's rank holds its pools whole for the
+/// seats (no one-budget pool, no pass scratch grown from `P`), projects its own columns of every row-parallel product
+/// (no gathered attention) and caches its own key heads (none replicated).
+pub(crate) const MUSE_GLIMMER_RANK_REFUSED: &str = "a Muse Glimmer rank holds its pools whole for the seats, projects \
+     its own columns of the output and down products and caches its own key heads: no one-budget pool, no gathered \
+     attention and no replicated key head";
+
+/// **The refusal of a group cut in sequence slices** (four cards over Muse Glimmer's two key heads, the grid of ADR-0049
+/// amendment of 2026-12-19) until the program folds its slices.
+pub(crate) const MUSE_GLIMMER_SLICES_REFUSED: &str = "a Muse Glimmer group cut in sequence slices (past two cards over two key heads) is not built yet";
 
 /// The elements a pool row's place is a whole number of.
 const KV_ALIGN_ELEMENTS: u32 = 8;
@@ -669,8 +680,9 @@ fn buffer_sizes(
 }
 
 /// **Every step buffer a dense engine running Muse Glimmer's program allocates at its build**, for the text shape
-/// `shape` and its `block` (one card's share) under `limits` on `target` (the widest target's attention workspace where
-/// `None`), each at `rows` rows: the program's ([`buffer_sizes`]), each lane past the first's ([`LayeredLanes`]) and the
+/// `shape` (a rank's pool shape in a group, `residency::layered_pool_shape`) and its `block` under `limits` on `target`
+/// (the widest target's attention workspace where `None`), each at `rows` rows, for `share` (a group's rank, or the
+/// whole model where `None`): the program's ([`buffer_sizes`]), each lane past the first's ([`LayeredLanes`]) and the
 /// engine's own ([`DenseBuffers`]); what the working set prices as the pass scratch. `None` for a shape that states no
 /// key/value rows or a block the shared partition refuses.
 pub(crate) fn muse_glimmer_step_buffer_sizes(
@@ -678,9 +690,12 @@ pub(crate) fn muse_glimmer_step_buffer_sizes(
     block: &MuseGlimmerMetadata,
     limits: &EngineLimits,
     target: Option<Target>,
-    rows: usize,
+    (rows, share): (usize, Option<&MuseGlimmerShare>),
 ) -> Option<Vec<u64>> {
-    let share = MuseGlimmerShare::whole(block).ok()?;
+    let share = match share {
+        Some(share) => share.clone(),
+        None => MuseGlimmerShare::whole(block).ok()?,
+    };
     let widths = MuseGlimmerWidths::of(block, &share);
     let lanes = KvRows::of(shape)?.lanes();
     let stride = |lane: usize| lane_table_blocks(&lanes, lane, limits, 1);
@@ -991,6 +1006,29 @@ impl Records<'_> {
 }
 
 impl DenseEngine {
+    /// **The group's sum of a rank's partial `elements` values** in place (`partial`, a row-parallel product over the
+    /// rank's own columns: the output projection's or the down product's, each scaled by its own rank's slice scale in
+    /// its epilogue, ADR-0049 amendment of 2026-12-19 decision 3), queued behind the step's launches at the rank's
+    /// exchange; nothing on one card. The forward pass calls it after the output and the down products, before the
+    /// sandwich reads the update.
+    ///
+    /// # Errors
+    /// What the exchange or the driver refuses.
+    #[expect(
+        dead_code,
+        reason = "the forward pass (stage 2 of TF-P02-141) sums each row-parallel partial by it"
+    )]
+    pub(super) fn muse_glimmer_group_sum(&self, partial: &DeviceBuffer, elements: u32) -> R<()> {
+        match &self.group {
+            Some(rank) => {
+                rank.exchange
+                    .borrow_mut()
+                    .all_reduce(partial, elements, Some(&self.stream))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// **Muse Glimmer's program cut, for its weights to be placed as they arrive** ([`EngineCut`]): every buffer
     /// allocated and the engine assembled on `card` under `limits`, its matrices named in the cut's fill as one-run
     /// planes (the q|k|v|gate and gate|up planes fused), its word table as stored and its vectors as `f32`; a pool of
@@ -998,16 +1036,22 @@ impl DenseEngine {
     /// the one byte budget (`one_budget`), its step buffers' tails past `scratch_floor`'s rows grown from `P`. Nothing
     /// is read from the image's spans: every record arrives into the fill.
     ///
-    /// One card's share alone: a tensor group's ranks are the 3090's to cut ([`MuseGlimmerShare::of`]).
+    /// **A rank of a tensor group** (`place`, the 3090's groups, ADR-0049 amendment of 2026-12-19): its share of the
+    /// heads and the feed-forward ([`MuseGlimmerShare::of`]) over `metadata`, the rank's (its split records the pieces it
+    /// holds, its shape its pool's: `tp::layered_group::LayeredRankCut`); its pools whole for the seats, its partial
+    /// sums met at the place's exchange ([`Self::muse_glimmer_group_sum`]). A group cut in sequence slices (four cards
+    /// over two key heads) is refused by name until its fold is built.
     ///
     /// # Errors
     /// Limits that hold no step, metadata without a Muse Glimmer block that admits, a pool whose rows the program does
-    /// not place, a record missing or of another encoding or shape, or a driver refusal.
+    /// not place, a record missing or of another encoding or shape, a rank place the program does not take, or a driver
+    /// refusal.
     pub(crate) fn cut_muse_glimmer(
         card: &Arc<Card>,
         metadata: &ResidentMetadata,
         limits: EngineLimits,
         (one_budget, scratch_floor): (bool, Option<usize>),
+        place: Option<super::DenseRankPlace>,
     ) -> R<EngineCut<Self>> {
         let weights_held = held::Held::open(card, held::HeldKind::Weights);
         let steps_held = held::Held::open(card, held::HeldKind::Steps);
@@ -1030,7 +1074,24 @@ impl DenseEngine {
                 block.rotary_pairs
             )));
         }
-        let share = MuseGlimmerShare::whole(block)?;
+        let share = match place.as_ref() {
+            Some(place) => {
+                if one_budget
+                    || scratch_floor.is_some()
+                    || place.whole_attention.is_some()
+                    || place.replicated_key_heads
+                {
+                    return Err(EngineError(MUSE_GLIMMER_RANK_REFUSED.to_owned()));
+                }
+                let share = MuseGlimmerShare::of(block, place.exchange.ranks(), place.rank)?;
+                // a rank of the grid (past two cards) attends a sequence slice its peer's records are folded with
+                if place.slice.is_some() || share.attention.slices > 1 {
+                    return Err(EngineError(MUSE_GLIMMER_SLICES_REFUSED.to_owned()));
+                }
+                share
+            }
+            None => MuseGlimmerShare::whole(block)?,
+        };
         let rows =
             KvRows::of(&metadata.shape).ok_or("the Muse Glimmer shape states no key/value rows")?;
         let lanes = rows.lanes();
@@ -1226,9 +1287,21 @@ impl DenseEngine {
             lanes.width(),
             (pitch as usize, part.element_bytes()),
             &limits,
-            (one_budget, false),
+            (one_budget, place.is_some()),
             &mut maps,
         )?;
+        // a rank's place: its exchange, no gathered attention and no fused norms (each partial is summed, then the
+        // program's own sandwich reads it)
+        let group = place
+            .map(|place| {
+                super::DenseRank::of(
+                    card,
+                    place,
+                    (0, &part.buffers.gate_up, limits.max_rows),
+                    ("u", &|_| Ok(Vec::new())),
+                )
+            })
+            .transpose()?;
         let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?, &mut tails)?;
         // every buffer is cut and nothing is launched: the weights are written into `fill` before anything reads them
         let mut engine = Self::assemble(
@@ -1240,6 +1313,7 @@ impl DenseEngine {
             (weights_held, steps_held),
         )?;
         engine.pool_arena = pool_arena;
+        engine.group = group;
         Ok(EngineCut::of(engine, fill))
     }
 
