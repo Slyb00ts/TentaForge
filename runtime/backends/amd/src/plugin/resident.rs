@@ -6379,7 +6379,12 @@ impl LoadedModel {
                     return Err("a rank of another engine".to_owned());
                 };
                 let context = engine.card().clone();
-                let drafter = rank_drafter(&context, &rank_shape, (image, tables), (seats, window, rows))
+                let drafter = rank_drafter(
+                    &context,
+                    (&rank_shape, tenta_execution_artifact::DFlashEncoding::Q8_0),
+                    (image, tables),
+                    (seats, window, rows),
+                )
                     .map_err(|error| format!("rank {index}: {}", text(&error)))?;
                 made.push(drafter);
             }
@@ -6401,7 +6406,7 @@ impl LoadedModel {
         let tables = last_image.split_off(device);
         let last = rank_drafter(
             &context,
-            &rank_shape,
+            (&rank_shape, tenta_execution_artifact::DFlashEncoding::Q8_0),
             (last_image, tables),
             (seats, window, rows),
         )
@@ -6488,14 +6493,15 @@ impl LoadedModel {
             Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
         ),
     > {
-        use crate::kernels::gemma4::dflash::{Gemma4Drafter, gemma4_rank_geometry};
-        use tenta_execution_artifact::{DFlashLayout, dflash_rank_shape, dflash_rank_shares};
+        use crate::kernels::gemma4::dflash::Gemma4Drafter;
+        use tenta_execution_artifact::{DFlashLayout, dflash_rank_shares};
         let ranks = self.stages.len() + 1;
-        let shape = lent.shape().clone();
-        if gemma4_rank_geometry(&shape) {
+        let (shape, projections) = lent.published().clone();
+        if !lent.cuts_into_ranks() {
             return Err((
                 AmdPluginRefusal::VerifyRefused(
-                    "a rank's share of a split Gemma 4 drafter attaches no more: its image holds a rank's planes alone"
+                    "a rank's share of a split Gemma 4 drafter attaches no more: its image holds a rank's planes alone \
+                     (or its `Q4_K` planes were laid out at an attach)"
                         .to_owned(),
                 ),
                 Some(lent),
@@ -6513,9 +6519,12 @@ impl LoadedModel {
         // read into host memory, the whole drafter then dropped and that card's made in what it gave back
         let cut = (|| -> Result<(Vec<Box<Gemma4Drafter>>, Vec<u8>, tenta_execution_artifact::DFlashShape, usize), String> {
             let shares = dflash_rank_shares(&shape, ranks).map_err(|error| text(&error))?;
-            let rank_shape = dflash_rank_shape(&shape, ranks).map_err(|error| text(&error))?;
-            let whole = DFlashLayout::of(&shape).map_err(|error| text(&error))?;
-            let rank = DFlashLayout::of(&rank_shape).map_err(|error| text(&error))?;
+            let rank_shape = crate::kernels::gemma4::dflash::rank_shape_of(&shape, ranks, projections)
+                .map_err(|error| text(&error))?;
+            let whole =
+                DFlashLayout::with_projections(&shape, projections).map_err(|error| text(&error))?;
+            let rank = DFlashLayout::with_projections(&rank_shape, projections)
+                .map_err(|error| text(&error))?;
             let device = rank.device_bytes();
             let mut made = Vec::with_capacity(ranks - 1);
             let mut last_image = Vec::new();
@@ -6537,7 +6546,12 @@ impl LoadedModel {
                     return Err("a-rank-of-another-engine".to_owned());
                 };
                 let context = engine.card().clone();
-                let drafter = rank_drafter(&context, &rank_shape, (image, tables), (seats, window, rows))
+                let drafter = rank_drafter(
+                    &context,
+                    (&rank_shape, projections),
+                    (image, tables),
+                    (seats, window, rows),
+                )
                     .map_err(|error| format!("rank={index}:{}", text(&error)))?;
                 made.push(drafter);
             }
@@ -6562,7 +6576,7 @@ impl LoadedModel {
         let tables = last_image.split_off(device);
         let last = rank_drafter(
             &context,
-            &rank_shape,
+            (&rank_shape, projections),
             (last_image, tables),
             (seats, window, rows),
         )
@@ -10040,7 +10054,10 @@ fn stream_drafter_refused() -> AmdPluginRefusal {
 /// a buffer of that card, the drafter made over it for the whole drafter's seats, window and capture rows.
 fn rank_drafter(
     context: &crate::submit::NativeContext,
-    shape: &tenta_execution_artifact::DFlashShape,
+    (shape, projections): (
+        &tenta_execution_artifact::DFlashShape,
+        tenta_execution_artifact::DFlashEncoding,
+    ),
     (device, tables): (Vec<u8>, Vec<u8>),
     made: (usize, usize, usize),
 ) -> io::Result<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>> {
@@ -10053,10 +10070,7 @@ fn rank_drafter(
     drop(device);
     crate::kernels::gemma4::dflash::Gemma4Drafter::new(
         context,
-        (
-            shape.clone(),
-            tenta_execution_artifact::DFlashEncoding::Q8_0,
-        ),
+        (shape.clone(), projections),
         (std::rc::Rc::new(buffer), tables),
         made,
     )

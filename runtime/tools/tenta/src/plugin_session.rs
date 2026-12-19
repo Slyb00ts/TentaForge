@@ -6653,10 +6653,10 @@ impl PluginHost {
                 }
                 // **Gemma 4's drafter split by key heads** (AMD's pair): the drafter's card holds the whole drafter
                 // from its load to the attach that cuts it, its peak kept as a split DSpine's is
-                if let crate::backend::DrafterSizing::DFlash(shape, _) = &sizing {
+                if let crate::backend::DrafterSizing::DFlash(shape, products) = &sizing {
                     let peak = crate::backend::drafter_split_load_peak(
                         self.chosen,
-                        shape,
+                        (shape, products.projections),
                         usize::try_from(seats).unwrap_or(usize::MAX),
                         last + 1,
                         usize::try_from(window).unwrap_or(usize::MAX),

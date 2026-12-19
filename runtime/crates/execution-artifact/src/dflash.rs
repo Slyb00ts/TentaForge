@@ -1144,10 +1144,13 @@ pub struct DFlashCopy {
 
 impl DFlashLayout {
     /// **Where every byte of a rank's image comes from in the whole image** (`self`, the whole shape's layout; `rank`
-    /// the layout of [`dflash_rank_shape`]): copies of whole byte ranges, in the rank layout's order. A plane cut by
-    /// rows is one range, its interleave groups standing together; a plane cut by columns (output, down) one range a
-    /// 32-row group, the group's steps of the rank's columns standing together; everything else whole. Refused when
-    /// `rank` is not a rank layout of this one.
+    /// the layout of [`dflash_rank_shape`], or of a backend's rank shape whose feed-forward is padded wider than its
+    /// share to its products' unit): copies of whole byte ranges, in the rank layout's order. A plane cut by rows (the
+    /// query, key, value and context key and value planes, gate and up) is one range of the share's rows, its interleave
+    /// groups standing together; a plane cut by columns (output, down) one range a row group of the share's columns,
+    /// each at its row group's place in the rank's plane; everything else whole. A rank plane's rows or columns past the
+    /// share receive no copy and stay zero (zero blocks: zero weights). Refused when `rank` is not a rank layout of this
+    /// one or a plane is narrower than its share.
     pub fn rank_copies(
         &self,
         rank: &Self,
@@ -1170,44 +1173,62 @@ impl DFlashLayout {
             // an interleave group of `Q8_0` steps, or one row of a `Q4_K` plane, a step's bytes each
             let rows_a_group = whole.encoding.group_rows();
             let group = rows_a_group * whole.encoding.step_bytes();
-            let steps = |placed: &DFlashPlacedMatrix| placed.columns / DFLASH_Q8_STEP_COLUMNS;
-            let first_row = match kind {
-                DFlashMatrix::Query => share.query_rows.start,
+            let steps = |columns: usize| columns / DFLASH_Q8_STEP_COLUMNS;
+            let by_rows = match kind {
+                DFlashMatrix::Query => Some(&share.query_rows),
                 DFlashMatrix::Key
                 | DFlashMatrix::Value
                 | DFlashMatrix::ContextKey
-                | DFlashMatrix::ContextValue => share.kv_rows.start,
-                DFlashMatrix::Gate | DFlashMatrix::Up => share.hidden.start,
-                _ => 0,
+                | DFlashMatrix::ContextValue => Some(&share.kv_rows),
+                DFlashMatrix::Gate | DFlashMatrix::Up => Some(&share.hidden),
+                _ => None,
             };
-            let first_column = match kind {
-                DFlashMatrix::Output => share.query_rows.start,
-                DFlashMatrix::Down => share.hidden.start,
-                _ => 0,
+            let by_columns = match kind {
+                DFlashMatrix::Output => Some(&share.query_rows),
+                DFlashMatrix::Down => Some(&share.hidden),
+                _ => None,
             };
-            if cut.columns != whole.columns {
+            if let Some(columns) = by_columns {
                 if cut.rows != whole.rows
-                    || first_column + cut.columns > whole.columns
-                    || !first_column.is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
+                    || columns.end > whole.columns
+                    || columns.len() > cut.columns
+                    || !columns.start.is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
+                    || !columns.len().is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
                 {
                     return Err(refused("a plane cut by columns names other rows"));
                 }
-                let first_step = first_column / DFLASH_Q8_STEP_COLUMNS;
+                let first_step = columns.start / DFLASH_Q8_STEP_COLUMNS;
                 for row_group in 0..whole.rows / rows_a_group {
                     copies.push(DFlashCopy {
-                        source: whole.offset + (row_group * steps(whole) + first_step) * group,
-                        destination: cut.offset + row_group * steps(cut) * group,
-                        length: steps(cut) * group,
+                        source: whole.offset
+                            + (row_group * steps(whole.columns) + first_step) * group,
+                        destination: cut.offset + row_group * steps(cut.columns) * group,
+                        length: steps(columns.len()) * group,
                     });
                 }
-            } else {
-                if first_row + cut.rows > whole.rows || !first_row.is_multiple_of(INTERLEAVE_ROWS) {
+            } else if let Some(rows) = by_rows {
+                if cut.columns != whole.columns
+                    || rows.end > whole.rows
+                    || rows.len() > cut.rows
+                    || !rows.start.is_multiple_of(INTERLEAVE_ROWS)
+                    || !rows.len().is_multiple_of(rows_a_group)
+                {
                     return Err(refused("a plane cut by rows past its rows"));
                 }
                 copies.push(DFlashCopy {
-                    source: whole.offset + (first_row / rows_a_group) * steps(whole) * group,
+                    source: whole.offset
+                        + (rows.start / rows_a_group) * steps(whole.columns) * group,
                     destination: cut.offset,
-                    length: cut.bytes(),
+                    length: rows.len() / rows_a_group * steps(whole.columns) * group,
+                });
+            } else {
+                if cut.rows != whole.rows || cut.columns != whole.columns {
+                    return Err(refused("the rank layout is not this layout's"));
+                }
+                copies.push(DFlashCopy {
+                    source: whole.offset,
+                    destination: cut.offset,
+                    length: whole.bytes(),
                 });
             }
         }
@@ -1264,6 +1285,83 @@ mod dflash_layout_tests {
     /// split by key heads): the rank layout is the rank shape's own; every byte of a query, key or value plane's rank
     /// rows, and every step of the output and down planes' rank columns, comes from the whole image's same element; and a
     /// group of more cards than key heads is refused.
+    /// **A rank layout whose feed-forward is padded past its share holds the share and zeros past it** (a backend's
+    /// `Q4_K` step product takes whole pairs of 256-column blocks: Muse Glimmer's drafter's 9,984 columns a rank of a pair,
+    /// padded to 10,240 on AMD): gate and up hold the share's rows and zero rows after them, down each row's share of
+    /// blocks and a zero block after it (a zero `Q4_K` block is zero weights), and a plane narrower than its share is
+    /// refused.
+    ///
+    /// **Mutation caught:** a padded plane copied at its own width (the rows past the share read from the next rank's), a
+    /// row of down landing at the share's stride instead of the padded plane's.
+    #[test]
+    fn a_padded_rank_image_holds_its_share_and_zeros_past_it() {
+        let mut shape = mirai();
+        shape.model_dim = 512;
+        shape.hidden_dim = 1536;
+        shape.heads = 8;
+        shape.kv_heads = 2;
+        shape.head_dim = 64;
+        shape.target_layers = vec![1, 2];
+        shape.layers = 2;
+        shape.conv_group = 16;
+        let q4k = DFlashEncoding::Q4K;
+        let whole = DFlashLayout::with_projections(&shape, q4k).expect("whole");
+        let image: Vec<u8> = (0..whole.total_bytes())
+            .map(|at| (at.wrapping_mul(2_654_435_761) >> 7) as u8 | 1)
+            .collect();
+        // (a rank's feed-forward share of three 256-column blocks, padded to four)
+        let mut rank_shape = dflash_rank_shape(&shape, 2).expect("rank shape");
+        assert_eq!(rank_shape.hidden_dim, 768);
+        rank_shape.hidden_dim = 1024;
+        let rank = DFlashLayout::with_projections(&rank_shape, q4k).expect("rank layout");
+        let block = DFLASH_Q4K_BLOCK_BYTES;
+        for share in dflash_rank_shares(&shape, 2).expect("a pair") {
+            let cut = cut_dflash_rank_image(&whole, &rank, &share, &image).expect("cut");
+            for layer in 0..shape.layers {
+                let (w, r) = (
+                    whole.placed_matrix(DFlashMatrix::Up, layer).expect("up"),
+                    rank.placed_matrix(DFlashMatrix::Up, layer)
+                        .expect("rank up"),
+                );
+                let row = w.columns / 256 * block;
+                let real = share.hidden.len() * row;
+                assert_eq!(
+                    &cut[r.offset..r.offset + real],
+                    &image[w.offset + share.hidden.start * row..][..real]
+                );
+                assert!(
+                    cut[r.offset + real..r.offset + r.bytes()]
+                        .iter()
+                        .all(|b| *b == 0)
+                );
+                let (w, r) = (
+                    whole
+                        .placed_matrix(DFlashMatrix::Down, layer)
+                        .expect("down"),
+                    rank.placed_matrix(DFlashMatrix::Down, layer)
+                        .expect("rank down"),
+                );
+                let (whole_row, rank_row) = (w.columns / 256 * block, r.columns / 256 * block);
+                let real = share.hidden.len() / 256 * block;
+                for row in 0..w.rows {
+                    let at = r.offset + row * rank_row;
+                    assert_eq!(
+                        &cut[at..at + real],
+                        &image[w.offset + row * whole_row + share.hidden.start / 256 * block..]
+                            [..real]
+                    );
+                    assert!(cut[at + real..at + rank_row].iter().all(|b| *b == 0));
+                }
+            }
+        }
+        // (a plane narrower than its share is refused)
+        let mut narrow = rank_shape.clone();
+        narrow.hidden_dim = 512;
+        let narrow = DFlashLayout::with_projections(&narrow, q4k).expect("narrow layout");
+        let share = &dflash_rank_shares(&shape, 2).expect("a pair")[0];
+        assert!(whole.rank_copies(&narrow, share).is_err());
+    }
+
     #[test]
     fn a_rank_image_holds_its_share_of_every_plane() {
         let mut shape = mirai();

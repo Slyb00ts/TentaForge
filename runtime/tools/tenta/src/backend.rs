@@ -4692,7 +4692,10 @@ pub(crate) fn drafter_splits_by_key_heads(
 /// a pair: the whole drafter from its load to the attach that cuts it), zero where `backend` does not split it.
 pub(crate) fn drafter_split_load_peak(
     backend: Backend,
-    shape: &tenta_serving::dflash::DFlashShape,
+    (shape, projections): (
+        &tenta_serving::dflash::DFlashShape,
+        tenta_serving::dflash::DFlashEncoding,
+    ),
     seats: usize,
     ranks: usize,
     window: usize,
@@ -4701,7 +4704,7 @@ pub(crate) fn drafter_split_load_peak(
         return 0;
     }
     tenta_backend_amd::plugin::capability::dflash_key_head_split_peak(
-        shape,
+        (shape, projections),
         seats,
         prefill_chunk_tokens(),
         ranks,

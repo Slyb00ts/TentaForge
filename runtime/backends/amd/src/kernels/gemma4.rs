@@ -3996,6 +3996,26 @@ impl Gemma4Engine {
         runs
     }
 
+    /// **The first Muse Glimmer plane the exact `Q4_K` step product cannot run on this card**, by name and columns: one
+    /// whose columns are not whole pairs of 256-column blocks (`product::Q4K_STEP_PAIR_COLUMNS`), a pair rank's share of
+    /// `ffn_down` (9,984 columns, 39 blocks). `None` on a Gemma 4 model or where every plane runs.
+    pub(crate) fn muse_exact_unrun(&self) -> Option<(String, usize)> {
+        self.muse.as_ref()?;
+        let pair = super::product::Q4K_STEP_PAIR_COLUMNS;
+        self.layers.iter().enumerate().find_map(|(index, layer)| {
+            [
+                ("attn_q", layer.query),
+                ("attn_output", layer.output),
+                ("ffn_gate", layer.gate),
+                ("ffn_up", layer.up),
+                ("ffn_down", layer.down),
+            ]
+            .into_iter()
+            .find(|(_, plane)| !plane.columns.is_multiple_of(pair))
+            .map(|(name, plane)| (format!("blk.{index}.{name}"), plane.columns))
+        })
+    }
+
     /// **Which passes' products read eight-bit activations** ([`Self::admit_muse_int8`]): neither on a Gemma 4 model.
     pub(crate) fn muse_int8_roads(&self) -> super::precision::TokenInt8 {
         self.muse

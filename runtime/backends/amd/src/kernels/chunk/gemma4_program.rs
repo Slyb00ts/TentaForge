@@ -76,6 +76,11 @@ pub(crate) struct SeatCut {
 /// word to the programs' own code.
 pub(crate) const GEMMA4_BLOCK_OFFSET: BlockOffset = BlockOffset::Bits64;
 
+/// The refusal of Muse Glimmer's exact products where a card's share of a plane is not whole pairs of `Q4_K` blocks.
+pub(crate) const MUSE_EXACT_UNRUN_REFUSED: &str = "Muse Glimmer's exact products on this group: a rank's share of a \
+     plane is an odd count of Q4_K blocks, which the exact step product does not run; its eight-bit products \
+     (`--prompt-precision` and `--decode-precision` left at the default) serve it";
+
 impl Gemma4Part {
     /// The model's layer count, from its metadata.
     pub(super) fn layers(&self) -> usize {
@@ -574,6 +579,19 @@ impl NativePrefillEngine {
         )?;
         // (Muse Glimmer's eight-bit activations where the plan names them and its planes hold the trained grid)
         part.token_int8 = engine.admit_muse_int8(part.token_int8, off_grid);
+        // **an exact pass needs every plane in whole pairs of `Q4_K` blocks** (the step product's unit): a pair rank's
+        // share of `ffn_down` is 39 blocks, so Muse Glimmer's exact road on a pair is refused by name here, before any
+        // pass, where its first prompt failed part-way; the eight-bit products (the served default) run it
+        if let Some((plane, columns)) = engine.muse_exact_unrun()
+            && !(part.token_int8.prompt && part.token_int8.decode)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{MUSE_EXACT_UNRUN_REFUSED} ({plane} holds {columns} columns on this card)"
+                ),
+            ));
+        }
         // **the FP8 cache's fixed key scale holds only under the file's key norms** (ADR-0050 amendment of 2026-12-07):
         // a key stored as `16 · k` must stay inside E4M3's 448, so a fine-tune whose norms reach past it is refused
         #[allow(clippy::cast_precision_loss)]

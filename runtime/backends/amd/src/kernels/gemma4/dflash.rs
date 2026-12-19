@@ -193,7 +193,10 @@ fn host(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
 /// the shared DFlash 2 geometry the mixed engine drafts with ([`stream_geometry`]).
 #[must_use]
 pub(crate) fn computes(shape: &DFlashShape) -> bool {
-    gemma4_geometry(shape) || stream_shape(shape) || muse_geometry(shape)
+    gemma4_geometry(shape)
+        || stream_shape(shape)
+        || muse_geometry(shape)
+        || muse_rank_geometry(shape)
 }
 
 /// **Muse Glimmer's width**, the one DFlash 2 drafter geometry that drafts in Gemma 4's program at its heads: the mixed
@@ -207,14 +210,27 @@ const MUSE_DRAFTER_WIDTH: usize = 6_656;
 /// program's width, at Muse Glimmer's width.
 #[must_use]
 pub(crate) fn muse_geometry(shape: &DFlashShape) -> bool {
+    muse_heads(shape, (32, 8))
+}
+
+/// **Whether a drafter shape is a pair rank's share of Meta's Muse Glimmer drafter** (the drafter split over a tensor
+/// group by key heads, `tenta_execution_artifact::dflash_rank_shape` of [`muse_geometry`]'s shape over two cards):
+/// sixteen heads of 128 over four, a cache row of 512, the rank program's geometry; everything else the whole shape's.
+#[must_use]
+pub(crate) fn muse_rank_geometry(shape: &DFlashShape) -> bool {
+    muse_heads(shape, (16, 4))
+}
+
+/// Muse Glimmer's drafter geometry at `heads` query heads over `kv_heads` key heads of 128.
+fn muse_heads(shape: &DFlashShape, (heads, kv_heads): (usize, usize)) -> bool {
     let (layered, non_causal) = draft_contexts::layered_shape(shape);
     non_causal
         && shape.radius == draft_contexts::DRAFT_RADIUS
         && draft_contexts::shared_drafter_shape(&layered)
         && shape.model_dim == MUSE_DRAFTER_WIDTH
-        && shape.heads == 32
-        && shape.kv_heads == 8
-        && shape.kv_width() == CACHE_ROW
+        && shape.heads == heads
+        && shape.kv_heads == kv_heads
+        && shape.kv_width() == kv_heads * 128
         && shape.block_size == draft_contexts::DRAFT_BLOCK
         && shape.has_convolutions()
         && shape.conv_group.is_power_of_two()
@@ -268,13 +284,54 @@ fn gemm(
     crate::kernels::dflash::gemm(plane, output, activation, base, tokens)
 }
 
-/// **Muse Glimmer's drafter's block attention** (both programs the one non-causal program) and its workgroups a seat as a
-/// shift, `None` another shape.
-fn muse_attention(shape: &DFlashShape) -> Option<(Program, Program, u32)> {
-    if !muse_geometry(shape) {
-        return None;
+/// **The shape a rank's share of a drafter split over `ranks` cards by key heads computes over on this backend**: the
+/// shared cut's (`tenta_execution_artifact::dflash_rank_shape`), its feed-forward padded to whole pairs of 256-column
+/// blocks where its projections are `Q4_K` (the step product's unit, `product::Q4K_STEP_PAIR_COLUMNS`: Muse Glimmer's
+/// drafter's 9,984 columns a rank of a pair, 39 blocks, laid out as 10,240). The rows and columns past the share are zero
+/// blocks of the rank's image (`DFlashLayout::rank_copies` copies nothing there): gate and up answer zero there, so
+/// SwiGLU does, and down adds nothing for them.
+///
+/// # Errors
+///
+/// A group the shared cut refuses.
+pub(crate) fn rank_shape_of(
+    shape: &DFlashShape,
+    ranks: usize,
+    projections: DFlashEncoding,
+) -> io::Result<DFlashShape> {
+    let mut rank = tenta_execution_artifact::dflash_rank_shape(shape, ranks)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    if projections == DFlashEncoding::Q4K {
+        rank.hidden_dim = rank
+            .hidden_dim
+            .next_multiple_of(crate::kernels::product::Q4K_STEP_PAIR_COLUMNS);
     }
-    let program = Program::AttentionFlashMuseDflashSeats;
+    Ok(rank)
+}
+
+/// **The rings a drafter of the layered `shape` keeps over `seats` seats**: the shared plan's
+/// (`draft_contexts::ring_count`, one a seat where every layer slides), but a pair rank's share of Muse Glimmer's
+/// drafter keeps [`RINGS`] at most: a dense group's rank has no ledger, so every ring is backed whole at the attach
+/// ([`Gemma4Drafter::draw_contexts_on`]), and a seat that holds no ring does not draft, as beside Gemma 4's full layers.
+fn rings_of(shape: &DFlashShape, seats: usize, rank_share: bool) -> usize {
+    let rings = draft_contexts::ring_count(shape, seats);
+    if rank_share && shape.every_layer_slides() {
+        rings.min(RINGS)
+    } else {
+        rings
+    }
+}
+
+/// **Muse Glimmer's drafter's block attention** (both programs the one non-causal program, a pair rank's share its own)
+/// and its workgroups a seat as a shift, `None` another shape.
+fn muse_attention(shape: &DFlashShape) -> Option<(Program, Program, u32)> {
+    let program = if muse_geometry(shape) {
+        Program::AttentionFlashMuseDflashSeats
+    } else if muse_rank_geometry(shape) {
+        Program::AttentionFlashMuseDflashRankSeats
+    } else {
+        return None;
+    };
     Some((
         program,
         program,
@@ -523,6 +580,12 @@ pub(crate) struct Gemma4Drafter {
     /// **Whether this is Muse Glimmer's drafter** ([`muse_geometry`]): its block rows are the target's raw `Q4_K` word
     /// rows and its proposals the selector's walk over the target's untied head.
     muse: bool,
+    /// **The shape its file names and the encoding of its projections** (Muse Glimmer's one radius is laid as sliding
+    /// layers in [`Self::shape`]): the layout a rank's image is cut by.
+    published: (DFlashShape, DFlashEncoding),
+    /// **Whether this is a pair rank's share of a drafter split by key heads** (the rank programs' geometry): it drafts
+    /// in a frame of its group.
+    rank_share: bool,
     _image: std::rc::Rc<MemoryBuffer>,
     /// The seats, the served window and the capture rows it was made for (a rank's share is made for the same).
     made: (usize, usize, usize),
@@ -695,6 +758,34 @@ impl Gemma4Drafter {
         draft_contexts::shared_drafter_seat_record_bytes(&shape, DEVICE_GRANULE)
     }
 
+    /// **The bytes a drafter whose every layer slides backs whole beside a target that backs its own pool whole** (a rank
+    /// of a dense tensor group, where [`Self::draw_contexts_on`] has no ledger and maps every ring at the attach): every
+    /// ring's piece of the rings' one arena, as [`Self::new`] reserves it for `seats` seats of a served window of `window`
+    /// positions; zero for a drafter with full layers (its pool is [`Self::context_pool_bytes`]).
+    ///
+    /// # Errors
+    ///
+    /// A window the context table refuses.
+    pub(crate) fn rings_backed_whole_bytes(
+        shape: &DFlashShape,
+        seats: usize,
+        window: usize,
+    ) -> io::Result<u64> {
+        let rank_share = muse_rank_geometry(shape);
+        let (shape, _) = draft_contexts::layered_shape(shape);
+        let Some(piece) = draft_contexts::shared_drafter_ring_extent_blocks(&shape, DEVICE_GRANULE)
+        else {
+            return Ok(0);
+        };
+        let kv = shape.kv_width();
+        let mut contexts = DraftContexts::new(seats, window, kv)?;
+        contexts.size_by_need()?;
+        contexts.back_in_extents(extent_blocks(kv))?;
+        contexts.ring_windows(rings_of(&shape, seats, rank_share));
+        contexts.ring_extent_blocks(piece);
+        Ok(contexts.ring_pool_extents() as u64 * (piece * BLOCK * kv * 2) as u64)
+    }
+
     /// **The bytes its context pool takes backed whole**: every extent of every layer's keys and values (beside a target
     /// that backs its own pool whole at the cut, where no extent is a record of `P`).
     /// A drafter whose every layer slides (the mixed engine's) attaches only beside a target under one budget, where
@@ -750,6 +841,8 @@ impl Gemma4Drafter {
         let layout = DFlashLayout::with_projections(&shape, projections)
             .map_err(|error| refused(error.to_string()))?;
         let muse = muse_attention(&shape);
+        let published = (shape.clone(), projections);
+        let rank_share = gemma4_rank_geometry(&shape) || muse_rank_geometry(&shape);
         let (shape, _) = draft_contexts::layered_shape(&shape);
         let feed = Feed::of(&shape, rows);
         // (a pair rank's share of Gemma 4's drafter runs the rank programs at its four key heads)
@@ -836,7 +929,7 @@ impl Gemma4Drafter {
         contexts.back_in_extents(extent_blocks(kv))?;
         // (the rings the shared plan sizes: `RINGS` beside a full layer, their pool's extents a granule of a layer's keys
         // each, as the table's; a seat's each where every layer slides, each ring a piece of its own over every layer)
-        let rings = draft_contexts::ring_count(&shape, seats);
+        let rings = rings_of(&shape, seats, rank_share);
         contexts.ring_windows(rings);
         let piece = draft_contexts::shared_drafter_ring_extent_blocks(&shape, DEVICE_GRANULE);
         contexts.ring_extent_blocks(piece.unwrap_or(extent_blocks(kv)));
@@ -933,6 +1026,8 @@ impl Gemma4Drafter {
             ids: host(context, draft_rows * 4)?,
             row_major,
             muse: muse.is_some(),
+            published,
+            rank_share,
             capture: device(context, sizes.capture)?,
             second_capture: false,
             pass_appended: Vec::new(),
@@ -1373,9 +1468,13 @@ impl Gemma4Drafter {
         copies: &[tenta_execution_artifact::DFlashCopy],
         bytes: usize,
     ) -> io::Result<Vec<u8>> {
-        let device = tenta_execution_artifact::DFlashLayout::of(&self.shape)
-            .map_err(|error| refused(error.to_string()))?
-            .device_bytes();
+        // (the layout the image was laid by: the shape its file names in its own encoding, never the layered shape read
+        // as `Q8_0`, whose card part is wider than a `Q4_K` image's)
+        let (published, projections) = &self.published;
+        let device =
+            tenta_execution_artifact::DFlashLayout::with_projections(published, *projections)
+                .map_err(|error| refused(error.to_string()))?
+                .device_bytes();
         let (on_card, on_host): (Vec<_>, Vec<_>) =
             copies.iter().partition(|copy| copy.source < device);
         let mut cut = self.cut_card_copies(&on_card, bytes)?;
@@ -1453,6 +1552,22 @@ impl Gemma4Drafter {
 
     pub(crate) fn shape(&self) -> &DFlashShape {
         &self.shape
+    }
+
+    /// **The shape its file names and its projections' encoding**: the layout a rank's image is cut by.
+    pub(crate) fn published(&self) -> &(DFlashShape, DFlashEncoding) {
+        &self.published
+    }
+
+    /// **Whether a rank's image may be cut out of this drafter's**: a pair rank's share is cut no further, and a `Q4_K`
+    /// image whose planes the attach laid out in groups of 32 rows is no longer the file's row-major layout.
+    pub(crate) fn cuts_into_ranks(&self) -> bool {
+        !self.rank_share && (self.published.1 == DFlashEncoding::Q8_0 || !self.row_major.is_empty())
+    }
+
+    /// Whether this is a pair rank's share of a drafter split by key heads.
+    pub(crate) fn rank_share(&self) -> bool {
+        self.rank_share
     }
 
     /// **One draft call on the mixed engine** over `requests` (`(seat, position, anchor)`): up to `want` proposals each
@@ -3118,7 +3233,7 @@ impl Gemma4Engine {
         let shared = self
             .dflash
             .as_ref()
-            .is_some_and(|drafter| gemma4_rank_geometry(&drafter.shape));
+            .is_some_and(|drafter| drafter.rank_share());
         if self.ranks > 1 && shared {
             let width = (placed.len() * BLOCK).next_power_of_two().max(BLOCK);
             let mut frame = self
@@ -3230,6 +3345,138 @@ impl Gemma4Engine {
 mod rank_share_tests {
     use super::*;
 
+    /// **Meta's DFlash 2 drafter for Muse Glimmer as its GGUF reads**: five layers of 6,656, one radius of 2,047 and no
+    /// window of its own, its convolutions and a selector.
+    fn muse_glimmer() -> DFlashShape {
+        DFlashShape {
+            never_proposed: Vec::new(),
+            model_dim: 6_656,
+            hidden_dim: 19_968,
+            block_size: 16,
+            mask_token: 201_818,
+            target_layers: vec![1, 13, 25, 37, 49],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e6,
+            epsilon: 1e-5,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 202_048,
+            selector: Some(tenta_execution_artifact::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: Vec::new(),
+        }
+    }
+
+    /// **A pair cuts Muse Glimmer's `Q4_K` drafter into the rank program's geometry, each rank its half of every plane
+    /// as the file stores it** (the drafter split by key heads): the rank shape is the rank program's sixteen heads over
+    /// four, computed with its own attention (`attention_flash_muse_dflash_rank_seats`, eight workgroups fewer a seat);
+    /// no group but a pair splits it; each rank's feed-forward of 39 blocks is laid out as 40, the step product's whole
+    /// pairs; every byte of the rank's `Q4_K` image is copied from the whole image once, the output and down planes by
+    /// whole 256-column blocks; a rank's share is priced in `Q4_K`, smaller than the whole
+    /// drafter, with its rings backed whole at half the whole drafter's, and the drafter's card holds a load-time peak.
+    ///
+    /// **Mutation caught:** a Muse rank shape that no program computes, a group of four split, a rank feed-forward of an
+    /// odd count of blocks (the step product refuses it at the first draft), a rank image cut as `Q8_0`, a share priced
+    /// at `Q8_0` or without its rings.
+    #[test]
+    fn a_pair_cuts_muse_glimmers_q4k_drafter_into_the_rank_program() {
+        use tenta_execution_artifact::{DFlashEncoding, DFlashLayout, dflash_rank_shares};
+        let shape = muse_glimmer();
+        assert!(muse_geometry(&shape) && !muse_rank_geometry(&shape));
+        let rank = tenta_execution_artifact::dflash_rank_shape(&shape, 2).expect("a pair");
+        assert!(muse_rank_geometry(&rank) && computes(&rank) && !gemma4_rank_geometry(&rank));
+        let (whole_program, _, whole_shift) = muse_attention(&shape).expect("the whole program");
+        let (rank_program, _, rank_shift) = muse_attention(&rank).expect("the rank program");
+        assert_eq!(whole_program, Program::AttentionFlashMuseDflashSeats);
+        assert_eq!(rank_program, Program::AttentionFlashMuseDflashRankSeats);
+        assert_eq!((whole_shift, rank_shift), (8, 7));
+        let splits = |ranks| crate::plugin::capability::muse_dflash_splits(&shape, ranks);
+        assert!(splits(2) && !splits(1) && !splits(4));
+        assert!(crate::plugin::capability::dflash_splits_by_key_heads(
+            &shape, 2
+        ));
+        // (each rank's 39 blocks of the feed-forward laid out as 40, the step product's whole pairs)
+        let padded = rank_shape_of(&shape, 2, DFlashEncoding::Q4K).expect("the padded rank shape");
+        assert_eq!((rank.hidden_dim, padded.hidden_dim), (9_984, 10_240));
+        assert!(muse_rank_geometry(&padded));
+        let whole = DFlashLayout::with_projections(&shape, DFlashEncoding::Q4K).expect("whole");
+        let cut = DFlashLayout::with_projections(&padded, DFlashEncoding::Q4K).expect("rank");
+        let mut covered = vec![0_u8; whole.total_bytes()];
+        for share in dflash_rank_shares(&shape, 2).expect("shares") {
+            let copies = whole.rank_copies(&cut, &share).expect("copies");
+            let mut landed = vec![false; cut.total_bytes()];
+            for copy in copies {
+                for byte in landed.iter_mut().skip(copy.destination).take(copy.length) {
+                    assert!(!*byte, "a rank byte copied twice");
+                    *byte = true;
+                }
+                for count in covered.iter_mut().skip(copy.source).take(copy.length) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        // (every projection byte of the whole image lands on exactly one rank, every replicated byte on both)
+        for (kind, layer) in [
+            (DFlashMatrix::Query, 0),
+            (DFlashMatrix::Output, 4),
+            (DFlashMatrix::Down, 2),
+        ] {
+            let plane = whole.placed_matrix(kind, layer).expect("plane");
+            assert_eq!(plane.encoding, DFlashEncoding::Q4K);
+            assert!(
+                covered[plane.offset..plane.offset + plane.bytes()]
+                    .iter()
+                    .all(|count| *count == 1),
+                "{kind:?} {layer}"
+            );
+        }
+        let context = whole
+            .placed_matrix(DFlashMatrix::Context, 0)
+            .expect("context");
+        assert!(
+            covered[context.offset..context.offset + context.bytes()]
+                .iter()
+                .all(|count| *count == 2)
+        );
+        let (seats, window) = (8, 262_144);
+        let price = |projections| {
+            crate::plugin::capability::dflash_group_device_bytes(
+                &shape,
+                projections,
+                seats,
+                256,
+                2,
+                window,
+            )
+            .expect("the shares")
+        };
+        let (q4k, q8) = (price(DFlashEncoding::Q4K), price(DFlashEncoding::Q8_0));
+        assert_eq!(q4k.len(), 2);
+        assert!(q4k[0] == q4k[1] && q4k[0] < q8[0]);
+        let rings = |shape: &DFlashShape| {
+            Gemma4Drafter::rings_backed_whole_bytes(shape, seats, window).expect("the rings")
+        };
+        let (rank_rings, whole_rings) = (rings(&padded), rings(&shape));
+        assert!(rank_rings > 0 && 2 * rank_rings >= whole_rings);
+        assert!(2 * rank_rings - whole_rings <= 2 * DEVICE_GRANULE as u64 * shape.layers as u64);
+        // (the rings beside the rank's image and buffers: the share less them is the `Q4_K` image's and the buffers')
+        assert!(q4k[0] > rank_rings + cut.device_bytes() as u64);
+        let peak = crate::plugin::capability::dflash_key_head_split_peak(
+            (&shape, DFlashEncoding::Q4K),
+            seats,
+            256,
+            2,
+            window,
+        )
+        .expect("the peak");
+        assert!(peak > 0);
+    }
+
     /// z-lab's Gemma 4 31B drafter's published shape.
     fn gemma4_31b() -> DFlashShape {
         DFlashShape {
@@ -3279,9 +3526,14 @@ mod rank_share_tests {
         assert!(
             halves >= whole && halves - whole <= 2 * shape.layers as u64 * DEVICE_GRANULE as u64
         );
-        let peak =
-            crate::plugin::capability::dflash_key_head_split_peak(&shape, 8, 256, 2, 262_144)
-                .expect("the peak");
+        let peak = crate::plugin::capability::dflash_key_head_split_peak(
+            (&shape, tenta_execution_artifact::DFlashEncoding::Q8_0),
+            8,
+            256,
+            2,
+            262_144,
+        )
+        .expect("the peak");
         assert!(peak > 0);
     }
     /// z-lab's Gemma 4 12B drafter's published shape, the 12B QAT file's fifteen words a draft never proposes beside it.

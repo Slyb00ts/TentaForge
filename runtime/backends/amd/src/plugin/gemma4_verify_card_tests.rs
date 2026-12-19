@@ -67,6 +67,16 @@ struct Loaded {
 }
 
 fn load(file: &std::path::Path, seats: u32, context: u64, road: Road) -> Option<Loaded> {
+    load_on(file, (seats, context), road, false)
+}
+
+/// [`load`] on one card, or as a tensor pair of cards 0 and 1 (`pair`).
+fn load_on(
+    file: &std::path::Path,
+    (seats, context): (u32, u64),
+    road: Road,
+    pair: bool,
+) -> Option<Loaded> {
     use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
     use tenta_serving::ports::{PromptEncoder, PromptText};
     use tenta_serving::producer::ManifestProducer;
@@ -100,7 +110,11 @@ fn load(file: &std::path::Path, seats: u32, context: u64, road: Road) -> Option<
         )
     };
     let vocabulary = snapshot.shape.vocabulary as usize;
-    let mut host = Host::open();
+    let mut host = if pair {
+        Host::open_pair()
+    } else {
+        Host::open()
+    };
     if road == Road::Served {
         let int8 = tenta_core_types::encoding_code::PLAN_INT8;
         // (the roles in increasing order, as the plan's word takes them)
@@ -134,7 +148,7 @@ fn load(file: &std::path::Path, seats: u32, context: u64, road: Road) -> Option<
             vocabulary as u64 * 4,
             seats,
             crate::kernels::working::CHUNK_TOKENS as u64,
-            false,
+            pair,
             |write| {
                 produced
                     .upload(&model, |chunk| -> Result<(), Box<dyn std::error::Error>> {
@@ -285,7 +299,9 @@ impl Loaded {
             .host
             .adapter
             .draft(self.text.executable, &seat, anchor, &mut proposals)
-            .expect("a draft");
+            .unwrap_or_else(|refusal| {
+                panic!("a draft: {refusal:?}: {}", self.host.refusal_detail())
+            });
         proposals.truncate(written as usize);
         proposals
     }
@@ -486,14 +502,30 @@ const DRAFT_WANT: usize = 15;
 #[test]
 #[ignore = "opens /dev/kfd and needs Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and Meta's drafter beside it (muse-glimmer/meta-gguf); card 0 under its lock"]
 fn muse_glimmers_drafter_proposes_the_greedy_continuation() {
+    muse_drafter_follows(false);
+}
+
+/// **The same on a tensor pair, the drafter split by key heads** (each rank its sixteen query heads over four key heads,
+/// its rows of every `Q4_K` plane, the two partials of a layer summed over the pair, every rank's head the whole one):
+/// the floor and every draft's one token hold as on one card.
+///
+/// **Mutation caught:** a rank's image cut as `Q8_0` or by the layered shape's layout (a memory fault at the cut), a
+/// rank attending under the whole drafter's program, a layer's partials not summed.
+#[test]
+#[ignore = "opens /dev/kfd on cards 0 and 1 and needs Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf and Meta's drafter beside it (muse-glimmer/meta-gguf); both cards under their locks"]
+fn muse_glimmers_drafter_split_over_a_pair_proposes_the_greedy_continuation() {
+    muse_drafter_follows(true);
+}
+
+fn muse_drafter_follows(pair: bool) {
     let _lock = executor::plugin_lock();
     executor::reset();
     let directory = std::path::PathBuf::from(tenta_test_models::path("muse-glimmer/meta-gguf"));
-    let Some(mut loaded) = load(
+    let Some(mut loaded) = load_on(
         std::path::Path::new(&muse_glimmer()),
-        1,
-        4_096,
+        (1, 4_096),
         Road::Served,
+        pair,
     ) else {
         return;
     };
@@ -556,7 +588,9 @@ fn muse_glimmers_drafter_proposes_the_greedy_continuation() {
         proposed += prompt_proposed;
     }
     let mean = proposed as f64 / drafts as f64;
-    println!("muse_drafter mean={mean:.3} tokens of the continuation a draft over {drafts} drafts");
+    println!(
+        "muse_drafter pair={pair} mean={mean:.3} tokens of the continuation a draft over {drafts} drafts"
+    );
     assert!(
         mean >= GLIMMER_DRAFTED_FLOOR,
         "{mean:.3} tokens a draft, under {GLIMMER_DRAFTED_FLOOR}"
