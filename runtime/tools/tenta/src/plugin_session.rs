@@ -2038,6 +2038,7 @@ impl PreparedModelConstruction {
                         SequentialCause::RoutedExperts
                             | SequentialCause::PostNormEncoder
                             | SequentialCause::Gemma4Text
+                            | SequentialCause::MuseGlimmerText
                             | SequentialCause::Qwen4Exp
                     )
                 )
@@ -2147,6 +2148,17 @@ impl PreparedModelConstruction {
                 // a Gemma 4 text load begins with its resident metadata's snapshot, the one
                 // `produce_gemma4`'s manifest names
                 match tenta_serving::gemma4_artifact::gemma4_load_snapshot(model) {
+                    Ok(snapshot) => self.snapshot_repr = Some(snapshot),
+                    Err(refusal) => {
+                        self.snapshot_refusal = Some(refusal);
+                        self.refuse(SourceSlotCause::Snapshot);
+                        return false;
+                    }
+                }
+            } else if model.recognised().family == tenta_serving::ModelFamily::MuseGlimmerText {
+                // a Muse Glimmer text load begins with its resident metadata's snapshot, the one
+                // `produce_muse_glimmer`'s manifest names
+                match tenta_serving::muse_glimmer_artifact::muse_glimmer_load_snapshot(model) {
                     Ok(snapshot) => self.snapshot_repr = Some(snapshot),
                     Err(refusal) => {
                         self.snapshot_refusal = Some(refusal);
@@ -9244,8 +9256,9 @@ impl PluginSession {
     /// shape (26e76fdd2, 2026-11-07) that refusal ended every `serve` and `run` of a routed model after its load
     /// (`the admitted model's snapshot: ... a routed-experts model's load snapshot is its resident metadata's`; found
     /// by the first served start of OLMoE with a host key/value store, 2026-11-25). **A post-norm encoder's** is its
-    /// load snapshot's for the same reason (`post_norm_artifact::post_norm_load_snapshot`), and so is **a Gemma 4 text
-    /// model's** (`gemma4_artifact::gemma4_load_snapshot`).
+    /// load snapshot's for the same reason (`post_norm_artifact::post_norm_load_snapshot`), and so are **a Gemma 4 text
+    /// model's** (`gemma4_artifact::gemma4_load_snapshot`) and **a Muse Glimmer text model's**
+    /// (`muse_glimmer_artifact::muse_glimmer_load_snapshot`).
     pub(crate) fn model_shape(&self) -> io::Result<ModelShapeRepr> {
         let model = self.model_handle()?;
         if model.recognised().family.routes_experts() {
@@ -9262,6 +9275,13 @@ impl PluginSession {
             return tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model)
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the Gemma 4 text model's load snapshot", &refusal));
+        }
+        if model.recognised().family == tenta_serving::ModelFamily::MuseGlimmerText {
+            return tenta_serving::muse_glimmer_artifact::muse_glimmer_load_snapshot(&model)
+                .map(|snapshot| snapshot.shape)
+                .map_err(|refusal| {
+                    refused("the Muse Glimmer text model's load snapshot", &refusal)
+                });
         }
         if model.recognised().family == tenta_serving::ModelFamily::Qwen4Exp {
             return tenta_serving::qwen4exp_artifact::qwen4exp_load_snapshot(&model)

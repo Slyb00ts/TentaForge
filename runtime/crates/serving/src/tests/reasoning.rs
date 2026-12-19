@@ -406,3 +406,100 @@ fn a_stream_turns_a_split_call_into_one_tool_calls_delta() {
         .collect();
     assert_eq!(content.replace("\\n", "").trim(), "Checking.");
 }
+
+/// **Muse Glimmer's answer on the Apple GPU's first served request** (meta's INT4 Q4_K GGUF, a low-effort question,
+/// 2026-12-19): one thinking message, then the reply.
+const GLIMMER_SERVED: &str = " to=self<|message|>What is capital of France? Answer in one sentence.\n\nWe need answer \
+     in one sentence. Probably \"The capital of France is Paris.\"\n\nThat's one sentence.\n\nProbably trick? No.\n\nJust \
+     answer.\n\nEnsure one sentence.<|eom|><|start|>assistant to=user<|message|>The capital of France is Paris.";
+
+/// A Muse Glimmer span's split of `pieces`, fed in order, then finished.
+fn glimmer_split(pieces: &[&str]) -> crate::reasoning::SplitAnswer {
+    let span =
+        ReasoningSpan::parse(crate::reasoning::REASONING_SPEC_MUSE_GLIMMER).expect("the form");
+    let mut splitter = span.splitter(false);
+    let mut answer = crate::reasoning::SplitAnswer::default();
+    for piece in pieces {
+        answer.take(splitter.push(piece));
+    }
+    answer.take(splitter.finish());
+    answer
+}
+
+/// **Muse Glimmer's channels are split, whole and at every cut** (TF-P02-141): the served answer's thinking message
+/// is reasoning and its reply is content, the headers and `<|eom|><|start|>assistant` dropped; the same split for the
+/// answer fed whole, a character at a time, and cut once at every byte (a marker straddling any two pieces), so the
+/// streamed road and the whole answer agree; the spec writes itself back by name.
+///
+/// **Mutation caught:** the reply header kept in the content, the close not decided again (the reply's header lands in
+/// the content), a header's prefix not held (a piece of `to=` leaks into the content).
+#[test]
+fn muse_glimmer_s_channels_divide_its_answer_at_every_cut() {
+    let thinking = "What is capital of France? Answer in one sentence.\n\nWe need answer in one sentence. Probably \
+                    \"The capital of France is Paris.\"\n\nThat's one sentence.\n\nProbably trick? No.\n\nJust \
+                    answer.\n\nEnsure one sentence.";
+    let reply = "The capital of France is Paris.";
+    let whole = glimmer_split(&[GLIMMER_SERVED]);
+    assert_eq!((whole.reasoning(), whole.content()), (thinking, reply));
+    let characters: Vec<String> = GLIMMER_SERVED.chars().map(String::from).collect();
+    let by_character = glimmer_split(&characters.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(by_character, whole, "a character at a time");
+    for (at, _) in GLIMMER_SERVED.char_indices().skip(1) {
+        let (head, tail) = GLIMMER_SERVED.split_at(at);
+        assert_eq!(glimmer_split(&[head, tail]), whole, "cut at byte {at}");
+    }
+    assert_eq!(
+        ReasoningSpan::parse("muse-glimmer")
+            .expect("the form")
+            .as_spec(),
+        "muse-glimmer"
+    );
+}
+
+/// **A reply with no thinking message** (a low effort's answer, llama.cpp's `muse-glimmer` parser test): the header,
+/// with its recipient or without, is dropped and the rest is content, as written; nothing lands on the reasoning
+/// channel.
+#[test]
+fn a_muse_glimmer_reply_with_no_thinking_is_all_content() {
+    for answer in [
+        " to=user<|message|>Hello, world!\nWhat's up?",
+        "<|message|>Hello, world!\nWhat's up?",
+    ] {
+        let split = glimmer_split(&[answer]);
+        assert_eq!(split.content(), "Hello, world!\nWhat's up?", "{answer:?}");
+        assert!(!split.has_reasoning(), "{answer:?}");
+        let mut pieces: Vec<&str> = Vec::new();
+        let mut rest = answer;
+        while !rest.is_empty() {
+            let at = rest.char_indices().nth(3).map_or(rest.len(), |(at, _)| at);
+            let (head, tail) = rest.split_at(at);
+            pieces.push(head);
+            rest = tail;
+        }
+        assert_eq!(
+            glimmer_split(&pieces),
+            split,
+            "{answer:?} in pieces of three"
+        );
+    }
+}
+
+/// **Two thinking messages, then the reply**: each message's thinking is reasoning, in order, the headers between them
+/// dropped; a run cut off inside a thinking message is all thinking, and an answer that opens no message the form names
+/// (a tool's recipient, no tools served) is content, whole.
+#[test]
+fn muse_glimmer_s_thinking_messages_are_all_reasoning() {
+    let split = glimmer_split(&[
+        " to=self<|message|>First.<|eom|><|start|>assistant to=self<|message|>Second.",
+        "<|eom|><|start|>assistant to=user<|message|>Done.",
+    ]);
+    assert_eq!(
+        (split.reasoning(), split.content()),
+        ("First.Second.", "Done.")
+    );
+    let cut = glimmer_split(&[" to=self<|message|>Still thinking<|eo"]);
+    assert_eq!((cut.reasoning(), cut.content()), ("Still thinking<|eo", ""));
+    let tool = " to=special_function<|message|><atem:function_calls>";
+    let split = glimmer_split(&[tool]);
+    assert_eq!((split.reasoning(), split.content()), ("", tool));
+}

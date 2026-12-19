@@ -41,6 +41,17 @@
 //! to wait is [`tenta_core_types::held_suffix_offset`], the same function
 //! `tenta_request_runtime`'s streaming detokenizer holds back stop strings with. There is one
 //! definition of it in this tree and both callers reach it.
+//!
+//! ## A model of channels
+//!
+//! Muse Glimmer does not think inside one span. Its generation prompt ends with `<|start|>assistant`, and the model
+//! writes each message's own header: zero or more thinking messages ` to=self<|message|>…<|eom|>`, each followed by
+//! `<|start|>assistant`, then the reply's ` to=user<|message|>…` (the recipient may be left out: a bare `<|message|>`),
+//! ended by its `<|eot|>` stop. That is the declared pair (`to=self<|message|>`, `<|eom|><|start|>assistant`) with
+//! **reply headers** ([`MUSE_GLIMMER_REPLY_HEADERS`]): where the model's next words could open a message, the splitter
+//! decides again, so a further thinking message is thinking, a reply header is framing and dropped, and anything else
+//! is reply, whole. The form is declared by name ([`REASONING_SPEC_MUSE_GLIMMER`]), detected from the template's own
+//! source as `<think>` is, and only the model's output is read (ADR-0051).
 
 use crate::error::{ServingRefusal, ServingResult};
 use crate::ports::PromptText;
@@ -69,16 +80,48 @@ impl ReasoningChannel {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReasoningSpan {
     markers: Option<(String, String)>,
+    /// A model of channels' reply headers (empty for a span of one pair): where a message may open, one of these
+    /// begins the reply and is dropped.
+    replies: Vec<String>,
 }
 
 /// What a declaration may be written as on a command line or in a configuration file.
 pub const REASONING_SPEC_NONE: &str = "none";
 
+/// **Muse Glimmer's channels, by name** (TF-P02-141): thinking messages `to=self<|message|>…<|eom|>`, each followed by
+/// `<|start|>assistant`, then the reply after one of [`MUSE_GLIMMER_REPLY_HEADERS`] (the release's template and
+/// llama.cpp's `muse-glimmer` parser).
+pub const REASONING_SPEC_MUSE_GLIMMER: &str = "muse-glimmer";
+
+/// Muse Glimmer's thinking message's header, written by the model after the generation prompt `<|start|>assistant`.
+pub const MUSE_GLIMMER_THINKING_HEADER: &str = "to=self<|message|>";
+
+/// What ends a Muse Glimmer thinking message and opens the next message (`<|eom|>` is not a stop).
+pub const MUSE_GLIMMER_NEXT_MESSAGE: &str = "<|eom|><|start|>assistant";
+
+/// Muse Glimmer's reply headers: the reply to the user, its recipient written or left out.
+pub const MUSE_GLIMMER_REPLY_HEADERS: [&str; 2] = ["to=user<|message|>", "<|message|>"];
+
 impl ReasoningSpan {
     /// No span: the answer is one field, which is what this build did before `TF-P02-022` round 3.
     #[must_use]
     pub const fn none() -> Self {
-        Self { markers: None }
+        Self {
+            markers: None,
+            replies: Vec::new(),
+        }
+    }
+
+    /// **Muse Glimmer's channels** ([`REASONING_SPEC_MUSE_GLIMMER`]).
+    #[must_use]
+    pub fn muse_glimmer() -> Self {
+        Self {
+            markers: Some((
+                MUSE_GLIMMER_THINKING_HEADER.to_owned(),
+                MUSE_GLIMMER_NEXT_MESSAGE.to_owned(),
+            )),
+            replies: MUSE_GLIMMER_REPLY_HEADERS.map(str::to_owned).to_vec(),
+        }
     }
 
     /// The pair a deployment declares.
@@ -100,10 +143,12 @@ impl ReasoningSpan {
         }
         Ok(Self {
             markers: Some((open.to_owned(), close.to_owned())),
+            replies: Vec::new(),
         })
     }
 
-    /// A declaration as an operator writes it: `none`, or the two markers separated by a comma.
+    /// A declaration as an operator writes it: `none`, a form's name ([`REASONING_SPEC_MUSE_GLIMMER`]), or the two
+    /// markers separated by a comma.
     ///
     /// A comma is the separator because neither marker of any chat template in this tree contains
     /// one; a spec that needs one is a spec this build refuses rather than quotes its way around.
@@ -111,10 +156,13 @@ impl ReasoningSpan {
         if spec == REASONING_SPEC_NONE {
             return Ok(Self::none());
         }
+        if spec == REASONING_SPEC_MUSE_GLIMMER {
+            return Ok(Self::muse_glimmer());
+        }
         let mut halves = spec.split(',');
         let (Some(open), Some(close), None) = (halves.next(), halves.next(), halves.next()) else {
             return Err(ServingRefusal::ReasoningSpanRefused {
-                reason: "is neither `none` nor exactly two markers separated by one comma",
+                reason: "is neither `none`, `muse-glimmer` nor exactly two markers separated by one comma",
             });
         };
         Self::declared(open, close)
@@ -141,6 +189,9 @@ impl ReasoningSpan {
     /// How this deployment writes its declaration back out.
     #[must_use]
     pub fn as_spec(&self) -> String {
+        if !self.replies.is_empty() {
+            return REASONING_SPEC_MUSE_GLIMMER.to_owned();
+        }
         match &self.markers {
             None => REASONING_SPEC_NONE.to_owned(),
             Some((open, close)) => format!("{open},{close}"),
@@ -191,6 +242,12 @@ impl ReasoningSpan {
             // writes the opener as its first words. Until the first non-blank text says which, the
             // splitter waits (`Self::deciding`).
             deciding: if opened { None } else { self.markers.clone() },
+            next: if self.replies.is_empty() {
+                None
+            } else {
+                self.markers.clone()
+            },
+            replies: self.replies.clone(),
             trim_next: false,
             held: String::new(),
         }
@@ -211,6 +268,10 @@ pub struct ReasoningSplitter {
     /// whether it opens one itself. `None` once decided, and from the start for a split that is
     /// open or has nothing declared.
     deciding: Option<(String, String)>,
+    /// A model of channels' pair, decided again after every close: the next message may think again or reply.
+    next: Option<(String, String)>,
+    /// A model of channels' reply headers, dropped where the reply begins.
+    replies: Vec<String>,
     /// The reply's leading blank space is framing (`</think>\n\n`) and is dropped, across pieces.
     trim_next: bool,
     /// Text that may still turn out to be the beginning of the closing marker.
@@ -238,7 +299,25 @@ impl ReasoningSplitter {
                 self.deciding = None;
                 self.close = Some(close);
                 text = after.to_owned();
-            } else if open.starts_with(trimmed) {
+            } else if let Some(after) = self
+                .replies
+                .iter()
+                .find_map(|header| trimmed.strip_prefix(header.as_str()))
+            {
+                // A model of channels opened its reply: the header is framing, what follows is reply, as written.
+                let after = after.to_owned();
+                self.deciding = None;
+                return if after.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(ReasoningChannel::Content, after)]
+                };
+            } else if open.starts_with(trimmed)
+                || self
+                    .replies
+                    .iter()
+                    .any(|header| header.starts_with(trimmed))
+            {
                 self.held = held;
                 return Vec::new();
             } else {
@@ -277,6 +356,12 @@ impl ReasoningSplitter {
             self.close = None;
             if !thinking.is_empty() {
                 out.push((ReasoningChannel::Reasoning, thinking));
+            }
+            if let Some(markers) = self.next.clone() {
+                // A model of channels: the next message may think again or reply, so it is decided again.
+                self.deciding = Some(markers);
+                out.extend(self.push(&rest));
+                return out;
             }
             let rest = rest.trim_start().to_owned();
             if rest.is_empty() {

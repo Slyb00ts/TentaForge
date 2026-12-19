@@ -23181,6 +23181,12 @@ mod tests {
             ("<think> only", None),
             ("</think> only", None),
             ("", None),
+            // Muse Glimmer's template writes a thinking message's header whole (its source's spelling)
+            (
+                "{{- '<|start|>assistant to=self<|message|>' -}}{{- esc(reasoning) -}}",
+                Some("muse-glimmer"),
+            ),
+            ("{{- '<|start|>assistant to=user<|message|>' -}}", None),
         ] {
             assert_eq!(serve::reasoning_markers_of(template), markers, "{template}");
         }
