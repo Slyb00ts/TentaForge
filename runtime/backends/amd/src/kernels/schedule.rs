@@ -11494,7 +11494,7 @@ impl ScheduleEngine {
             chain_tables_at: bytes.chain_tables_at as usize,
             verify_saved: runner.allocate_device(bytes.verify_saved)?,
             rope_positions: runner.allocate_device(bytes.rope_positions)?,
-            // the routed block's ten buffers, after every other (the placement words count them
+            // the routed block's eight buffers, after every other (the placement words count them
             // beside the schedule's: `routed_working_bytes`)
             routed: match &shape.moe {
                 Some(moe) => Some(routed::RoutedBuffers::allocate(

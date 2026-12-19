@@ -445,7 +445,7 @@ fn the_two_router_partials_programs_write_the_same_words() {
     let words = ROUTE_E256_PARTIAL_BYTES / 4;
     let mut differing = Vec::new();
     for rows in [
-        1, 7, 8, 9, 37, 127, 128, 129, 255, 256, 1_000, 1_024, 2_040, 2_048,
+        1, 7, 8, 9, 15, 16, 17, 37, 127, 128, 129, 255, 256, 1_000, 1_024, 2_040, 2_047, 2_048,
     ] {
         let length = (rows + ROUTE_E256_ROWS_ROWS).min(most + ROUTE_E256_ROWS_ROWS)
             * ROUTE_E256_PARTIAL_BYTES;

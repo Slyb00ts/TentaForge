@@ -121,11 +121,15 @@ pub(crate) const fn routed_tiles(moe: &MoeShape, rows: usize) -> usize {
 /// is asked for them and in the order the engine allocates them: the route (`2 · top_k` words a
 /// row), the tile table (a word a tile), every sorted row's pair (a word a sorted row), every pair's
 /// sorted row (a word a pair), the counts (a word an expert), the gathered half-precision inputs
-/// (`hidden` halves a sorted row), the gate and up outputs (`width` `f32` each a sorted row), the
-/// gated half-precision activations (`width` halves a sorted row) and the expert outputs before the
-/// combine (`hidden` `f32` a sorted row).
+/// (`hidden` halves a sorted row), the gated half-precision activations (`width` halves a sorted row)
+/// and the expert outputs before the combine (`hidden` `f32` a sorted row).
+///
+/// **The gate and up outputs have no buffer of their own** (2026-12-19): where a layer runs them as two products and
+/// `SiluHalf` ([`routed_block_roads`]), their `width` `f32` each a sorted row lie in the expert outputs' buffer, which
+/// only the down product writes, after `SiluHalf` has read them; that buffer is cut for the larger of the two. The
+/// fused tile (`Q4GemmF16ExpertsGlu`) and the one-row forms write no `f32` gate or up at all.
 #[must_use]
-pub(crate) fn routed_working_bytes(moe: &MoeShape, hidden: usize, rows: usize) -> [u64; 10] {
+pub(crate) fn routed_working_bytes(moe: &MoeShape, hidden: usize, rows: usize) -> [u64; 8] {
     let (experts, k, width) = (moe.expert_count, moe.top_k, moe.expert_width);
     let tiles = routed_tiles(moe, rows);
     let sorted = tiles * TILE_ROWS;
@@ -138,10 +142,8 @@ pub(crate) fn routed_working_bytes(moe: &MoeShape, hidden: usize, rows: usize) -
         // [`PAIR_ROWS`] rows, [`combine_counters`])
         (experts + PAIR_ROWS * hidden / Q4_ONE_ROW_PRODUCT_ROWS) * 4,
         sorted * hidden * 2,
-        sorted * width * 4,
-        sorted * width * 4,
         sorted * width * 2,
-        sorted * hidden * 4,
+        sorted * hidden.max(2 * width) * 4,
     ]
     .map(|bytes| allocation_bytes(bytes as u64))
 }
@@ -156,10 +158,11 @@ pub(super) struct RoutedBuffers {
     places: MemoryBuffer,
     counts: MemoryBuffer,
     gathered: MemoryBuffer,
-    gate: MemoryBuffer,
-    up: MemoryBuffer,
     activated: MemoryBuffer,
+    /// The expert outputs, and before the down product writes them the gate's and up's `f32` rows of a layer that
+    /// runs them apart, the up's at [`Self::up_at`] bytes in.
     experts: MemoryBuffer,
+    up_at: u64,
 }
 
 impl RoutedBuffers {
@@ -177,8 +180,6 @@ impl RoutedBuffers {
             places,
             counts,
             gathered,
-            gate,
-            up,
             activated,
             experts,
         ] = routed_working_bytes(moe, hidden, rows);
@@ -190,10 +191,9 @@ impl RoutedBuffers {
             places: runner.allocate_device(places)?,
             counts: runner.allocate_device(counts)?,
             gathered: runner.allocate_device(gathered)?,
-            gate: runner.allocate_device(gate)?,
-            up: runner.allocate_device(up)?,
             activated: runner.allocate_device(activated)?,
             experts: runner.allocate_device(experts)?,
+            up_at: (routed_tiles(moe, rows) * TILE_ROWS * moe.expert_width * 4) as u64,
         })
     }
 
@@ -226,8 +226,8 @@ impl RoutedBuffers {
             places: self.places.va(),
             counts: self.counts.va(),
             gathered: self.gathered.va(),
-            gate: self.gate.va(),
-            up: self.up.va(),
+            gate: self.experts.va(),
+            up: self.experts.va() + self.up_at,
             activated: self.activated.va(),
             experts: self.experts.va(),
         }
@@ -955,8 +955,6 @@ mod tests {
                 16_384,
                 8_192,
                 4_096,
-                16 << 20,
-                16 << 20,
                 16 << 20,
                 8 << 20,
                 32 << 20,

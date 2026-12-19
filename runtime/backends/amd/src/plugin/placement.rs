@@ -3265,9 +3265,8 @@ mod tests {
                 rows * 8 * 4,
                 64 * 4,
                 sorted * 2_048 * 2,
-                sorted * 1_024 * 4,
-                sorted * 1_024 * 4,
                 sorted * 1_024 * 2,
+                // the expert outputs, the gate's and up's `f32` rows inside them (2026-12-19)
                 sorted * 2_048 * 4,
             ]
             .map(|bytes| bytes.max(4_096))
@@ -3275,7 +3274,7 @@ mod tests {
         };
         assert_eq!(
             routed(256).iter().sum::<u64>(),
-            16_384 + 4_096 + 16_384 + 8_192 + 4_096 + (88 << 20)
+            16_384 + 4_096 + 16_384 + 8_192 + 4_096 + (56 << 20)
         );
         for (seats, rows) in [(1, 256), (8, 256), (256, 256), (1_024, 256)] {
             assert_eq!(routed_rows(CHUNK_TOKENS, seats, false), rows);
@@ -3318,7 +3317,7 @@ mod tests {
                 &[],
             )
             .expect("the schedule's working set");
-            assert_eq!(answer.allocations, attention_only.allocations + 10);
+            assert_eq!(answer.allocations, attention_only.allocations + 8);
             let ledger: u64 = buffers.iter().map(|b| b.next_multiple_of(page)).sum();
             let budget: u64 = buffers
                 .iter()
