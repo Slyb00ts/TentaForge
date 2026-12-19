@@ -4148,7 +4148,7 @@ fn nvidia_dflash_device_bytes(
     // cuts; its context pool beside a pool of seats only, since under the one byte budget every extent of it is a record of
     // the card's `P` (the one-pool rule of 2026-12-08, AMD's)
     if shape.has_layer_windows() {
-        return tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+        return tenta_backend_nvidia::dense::drafter_device_bytes(
             shape,
             (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
             (0, 1),
@@ -4634,7 +4634,7 @@ pub(crate) fn drafter_group_device_bytes(
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, DrafterSizing::DFlash(shape)) if shape.has_layer_windows() => (0..ranks)
             .map(|rank| {
-                tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+                tenta_backend_nvidia::dense::drafter_device_bytes(
                     shape,
                     (
                         seats,
@@ -4918,7 +4918,7 @@ pub(crate) fn drafter_host_bytes(
 
 /// **The page-locked host bytes a drafter's tables take that the card reads in place, at a window of `window` positions**,
 /// on each card that holds a share of it: NVIDIA's DFlash drafters whose layers attend under their own windows keep their
-/// two rotary tables there (`tenta_backend_nvidia::dense::gemma4_drafter_table_bytes`, the target's angle tables' road);
+/// two rotary tables there (`tenta_backend_nvidia::dense::drafter_table_bytes`, the target's angle tables' road);
 /// zero for every other drafter and backend. Registered memory, so a placement counts it on the host tier.
 pub(crate) fn drafter_mapped_host_bytes(
     backend: Backend,
@@ -4928,7 +4928,7 @@ pub(crate) fn drafter_mapped_host_bytes(
     match (backend, drafter) {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, DrafterSizing::DFlash(shape)) if shape.has_layer_windows() => {
-            tenta_backend_nvidia::dense::gemma4_drafter_table_bytes(
+            tenta_backend_nvidia::dense::drafter_table_bytes(
                 shape,
                 usize::try_from(window).unwrap_or(usize::MAX),
             )
@@ -7668,7 +7668,7 @@ pub(crate) mod drafter_sizing_tests {
         // the shared drafter's own allocations (the dense program's child's) and the stream head's activations beside them
         assert!(
             fixed
-                >= tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+                >= tenta_backend_nvidia::dense::drafter_device_bytes(
                     &shape,
                     (32, 2048, 262_144),
                     (0, 1),
@@ -7862,7 +7862,7 @@ pub(crate) mod drafter_sizing_tests {
     }
 
     /// **An NVIDIA pair is charged each rank's share of Gemma 4 31B's drafter**: a drafter whose layers name windows is the
-    /// dense engine's, split by the group's ranks (`tenta_backend_nvidia::dense::gemma4_drafter_device_bytes` of each
+    /// dense engine's, split by the group's ranks (`tenta_backend_nvidia::dense::drafter_device_bytes` of each
     /// rank), the head's buffers on rank zero; a group the drafter does not divide is charged nothing (no plan).
     ///
     /// **Mutation caught:** the hybrid group's equal shares charged to Gemma 4's drafter, or a share of a group it does not
@@ -7899,7 +7899,7 @@ pub(crate) mod drafter_sizing_tests {
         let shares =
             drafter_group_device_bytes(Backend::Nvidia, &sizing, 39, 2, at).expect("shares");
         let rank = |rank| {
-            tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+            tenta_backend_nvidia::dense::drafter_device_bytes(
                 &shape,
                 (39, nvidia_drafter_rows(at, 2), 262_144),
                 (rank, 2),
