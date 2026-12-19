@@ -1515,6 +1515,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
             None,
             None,
             false,
+            crate::kernels::precision::TokenInt8::NONE,
             crate::kernels::catalogue::CacheStreams::HALF,
         )
     };
@@ -1550,7 +1551,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
         }
         engine.load_weights(0, &image.weights).expect("the weights");
         engine
-            .make_gemma4_resident(&image.constants)
+            .make_gemma4_resident(&image.constants, None)
             .expect("the program");
         let mut got = Vec::new();
         for index in std::iter::once(None).chain((0..decodes.len()).map(Some)) {
@@ -1597,7 +1598,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
     let mut engine = dense(WeightsOnCard::Whole).expect("the dense engine");
     engine.load_weights(0, &image.weights).expect("the weights");
     engine
-        .make_gemma4_resident(&image.constants)
+        .make_gemma4_resident(&image.constants, None)
         .expect("the program");
     let prompts = asks(None);
     let step: Vec<(Seat, &[u32], usize, RowsRead)> = prompts

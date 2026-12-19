@@ -51,6 +51,8 @@ pub mod int4_attention;
 pub mod kv_ring;
 #[cfg(test)]
 mod muse_glimmer_formats_device_tests;
+#[cfg(test)]
+mod muse_glimmer_kernels_device_tests;
 pub mod pass_hist;
 pub(crate) mod phases;
 pub(crate) mod piper;
@@ -70,13 +72,6 @@ pub mod program;
 mod q4_0_product_device_tests;
 #[cfg(test)]
 mod q4_residual_device_tests;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Muse Glimmer's engine adopts the tiles next (TF-P02-141)"
-    )
-)]
 pub(crate) mod q4k_int8;
 #[cfg(test)]
 mod q4k_int8_device_tests;

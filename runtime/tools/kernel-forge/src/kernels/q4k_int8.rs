@@ -60,7 +60,10 @@ pub const LIVE_TOKENS_ARGUMENT: usize = 0x24;
 /// Where it writes the superblock code sums (`f32 [16-token group][superblock][16]`).
 pub const SUMS_ARGUMENT: usize = 0x48;
 /// The workgroups of a sixteen-token group the quantizer runs (its waves take the superblocks in turn).
-pub const QUANTIZE_PARTS: usize = 8;
+/// Lanes of the quantizer's workgroup.
+pub const QUANTIZE_THREADS: usize = 256;
+/// The widest row the quantizer takes: one card's feed-forward (19,968) and every narrower input.
+pub const QUANTIZE_WIDEST: usize = 20_480;
 
 /// **A token tile of the product**: its tokens, the token tiles and row tiles of a wave, and the waves across the rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,134 +181,189 @@ pub fn source(kernel: &str) -> Option<(String, &'static str)> {
         })
 }
 
-/// **The quantizer's second half** (arguments: the half tile `0x00`, the code tile `0x08`, the token scales `0x10`, the
-/// superblocks a token holds `0x18`, the maxima's parts `0x1c`, the partial maxima `0x20`, the sums `0x28`): each token's scale from its parts' maxima (`mxfp4_w4a8::write_quantize_maximum`'s,
-/// over `0x1c` parts), its codes in the eight-bit tile's fragment order (a lane's eight in contraction order) and each
-/// superblock's code sum. Grid: the sixteen-token groups times [`QUANTIZE_PARTS`]; workgroup `(g, p)`'s wave `w` takes
-/// the superblocks `8p + w`, `8p + w + 64`, and so on.
+/// **The quantizer**: a token's binary32 row (`tenta_quant::token_int8::quantize_token_int8`'s input, as the producer
+/// of a product's input wrote it) to its scale, its codes in the eight-bit tile's fragment order (a lane's eight in
+/// contraction order) and each superblock's code sum. One workgroup a token, [`QUANTIZE_THREADS`] lanes: lane `q` of a
+/// pass (`q = 256·pass + lane`) holds values `8q .. 8q + 7`, so wave `w` of pass `p` holds superblock `8p + w` whole and
+/// its code sum is the wave's. The row's largest magnitude by `v_maximum_f32` (a NaN anywhere a NaN; the order moves no
+/// bit), `s = f32(f16(max(m / 127, 2^-24)))`, each code `clamp(rne(x / s), ±127)` with both quotients IEEE binary32's
+/// (a NaN quotient codes 0). Arguments: the code tile `0x00`, the rows `0x08` (`f32`), the token scales `0x10`, the sums
+/// `0x18`, the row's values `W` `0x20` (a multiple of 256, at most [`QUANTIZE_WIDEST`]), the rows' stride in values
+/// `0x24` (zero: `W`). Grid: the tokens.
 #[allow(clippy::too_many_lines)]
 pub fn write_quantize() -> String {
+    const PASSES: usize = QUANTIZE_WIDEST / (8 * QUANTIZE_THREADS);
+    let value = |pass: usize, e: usize| u32::try_from(24 + 8 * pass + e).expect("a register");
+    let temps = [12, 13, 14, 15, 16];
     let mut out = Source::new(
         "q4k_int8_quantize_gfx1201_v1.s",
-        "gfx1201 per-token INT8 quantization of the half-precision activation tile as Muse Glimmer 1.5's release trains it (ADR-0050 amendment of 2026-12-19): each token's scale f32(f16(max(max|x| / 127, 2^-24))) from its parts' maxima, its codes clamp(rne(x / s), -127, 127) with both quotients IEEE binary32's (a NaN anywhere a NaN scale, an infinity an infinite one, a NaN quotient coding 0), and each 256-value superblock's code sum beside them.",
+        "gfx1201 per-token INT8 quantization of binary32 rows as Muse Glimmer 1.5's release trains it (ADR-0050 amendment of 2026-12-19, tenta_quant::token_int8): one workgroup a token, the row's scale f32(f16(max(max|x| / 127, 2^-24))) (a NaN anywhere a NaN scale, an infinity an infinite one), its codes clamp(rne(x / s), -127, 127) with both quotients IEEE binary32's (a NaN quotient coding 0) in the eight-bit tile's fragment order, and each 256-value superblock's code sum beside them.",
     );
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
-    out.line("s_load_dwordx4 s[24:27], s[0:1], 0x20");
+    out.line("s_load_dwordx2 s[12:13], s[0:1], 0x20");
     out.line("s_waitcnt lgkmcnt(0)");
-    out.comment("s[4:5] the half tile, s[6:7] the codes, s[8:9] the scales, s10 the superblocks, s11 the maxima's parts, s[24:25] the maxima, s[26:27] the sums");
+    out.comment("s[4:5] the codes, s[6:7] the rows, s[8:9] the scales, s[10:11] the sums, s12 W, s13 the stride");
+    out.line("s_cmp_eq_u32 s13, 0");
+    out.line("s_cselect_b32 s13, s12, s13");
+    out.comment(
+        "s20 the token, s21 its group, s22 its place in the group; s23 the superblocks a row",
+    );
+    out.line("s_mov_b32 s20, ttmp9");
+    out.line("s_lshr_b32 s21, s20, 4");
+    out.line("s_and_b32 s22, s20, 15");
+    out.line("s_lshr_b32 s23, s12, 8");
+    out.comment("v1 the lane in its wave, s24 the wave; s25 the lanes a row's values take (W / 8)");
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
-    out.line("v_readfirstlane_b32 s13, v2");
-    out.comment("the workgroup is group * parts + part");
-    out.line("s_mov_b32 s14, ttmp9");
-    out.line(&format!("s_lshr_b32 s20, s14, {}", QUANTIZE_PARTS.ilog2()));
-    out.line(&format!("s_and_b32 s21, s14, {}", QUANTIZE_PARTS - 1));
-    out.comment("the lane's token's maximum over the parts (lanes l and l + 16 hold one token)");
-    out.line("v_and_b32 v7, 15, v1");
-    out.line("v_lshlrev_b32 v7, 2, v7");
-    out.line("s_mul_i32 s17, s20, s11");
-    out.line("s_lshl_b32 s17, s17, 6");
-    out.line("v_add_u32 v7, s17, v7");
+    out.line("v_readfirstlane_b32 s24, v2");
+    out.line("s_lshr_b32 s25, s12, 3");
+    out.comment("v3 the lane's first value's byte in the row: (t * stride + 8 * lane) * 4");
+    out.line("s_mul_i32 s26, s20, s13");
+    out.line("s_lshl_b32 s26, s26, 2");
+    out.line("v_lshlrev_b32 v3, 5, v0");
+    out.line("v_add_u32 v3, s26, v3");
+    out.comment("every pass's values loaded before one wait; v5 the lane's largest magnitude");
     out.line("v_mov_b32 v5, 0");
-    out.line("s_mov_b32 s15, 0");
-    out.label(".Lparts");
-    out.line("global_load_dword v8, v7, s[24:25]");
+    for pass in 0..PASSES {
+        out.line(&format!("s_cmp_le_u32 s25, {}", pass * QUANTIZE_THREADS));
+        out.line(&format!("s_cbranch_scc1 .Lloaded{pass}"));
+        out.line(&format!("v_add_u32 v4, {}, v0", pass * QUANTIZE_THREADS));
+        out.line("v_cmp_gt_u32_e32 vcc_lo, s25, v4");
+        out.line("s_and_saveexec_b32 s27, vcc_lo");
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v3, s[6:7] offset:{}",
+            value(pass, 0),
+            value(pass, 3),
+            32 * QUANTIZE_THREADS * pass
+        ));
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v3, s[6:7] offset:{}",
+            value(pass, 4),
+            value(pass, 7),
+            32 * QUANTIZE_THREADS * pass + 16
+        ));
+        out.line("s_mov_b32 exec_lo, s27");
+        out.label(&format!(".Lloaded{pass}"));
+    }
     out.line("s_waitcnt vmcnt(0)");
-    out.line("v_maximum_f32 v5, v8, v5");
-    out.line("v_add_u32 v7, 64, v7");
-    out.line("s_add_u32 s15, s15, 1");
-    out.line("s_cmp_lt_u32 s15, s11");
-    out.line("s_cbranch_scc1 .Lparts");
+    for pass in 0..PASSES {
+        out.line(&format!("s_cmp_le_u32 s25, {}", pass * QUANTIZE_THREADS));
+        out.line(&format!("s_cbranch_scc1 .Lmeasured{pass}"));
+        out.line(&format!("v_add_u32 v4, {}, v0", pass * QUANTIZE_THREADS));
+        out.line("v_cmp_gt_u32_e32 vcc_lo, s25, v4");
+        out.line("s_and_saveexec_b32 s27, vcc_lo");
+        for e in 0..8 {
+            out.line(&format!("v_maximum_f32 v5, |v{}|, v5", value(pass, e)));
+        }
+        out.line("s_mov_b32 exec_lo, s27");
+        out.label(&format!(".Lmeasured{pass}"));
+    }
+    out.comment("the wave's largest by the xor butterfly, each wave's into the group segment, then the eight");
+    for mask in [1, 2, 4, 8, 16] {
+        out.line(&format!(
+            "ds_swizzle_b32 v6, v5 offset:swizzle(SWAP,{mask})"
+        ));
+        out.line("s_wait_dscnt 0x0");
+        out.line("v_maximum_f32 v5, v6, v5");
+    }
+    out.line("v_lshlrev_b32 v6, 2, v2");
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+    out.line("s_and_saveexec_b32 s27, vcc_lo");
+    out.line("ds_store_b32 v6, v5");
+    out.line("s_mov_b32 exec_lo, s27");
+    out.line("s_wait_dscnt 0x0");
+    out.line("s_barrier_signal -1");
+    out.line("s_barrier_wait -1");
+    out.line("v_mov_b32 v6, 0");
+    for wave in 0..QUANTIZE_THREADS / 32 {
+        out.line(&format!(
+            "ds_load_b32 v{}, v6 offset:{}",
+            7 + wave,
+            4 * wave
+        ));
+    }
+    out.line("s_wait_dscnt 0x0");
+    out.line("v_mov_b32 v5, 0");
+    for wave in 0..QUANTIZE_THREADS / 32 {
+        out.line(&format!("v_maximum_f32 v5, v{}, v5", 7 + wave));
+    }
     out.comment("s = f32(f16(max(m / 127, 2^-24))), the maximum keeping a NaN (an infinite m an infinite s); the codes' divisor v11 is s itself");
     out.line(&format!("v_mov_b32 v6, {:#010x}", 127.0f32.to_bits()));
-    divide_f32(&mut out, 10, 5, 6, [12, 13, 14, 15, 16]);
+    divide_f32(&mut out, 10, 5, 6, temps);
     out.line(&format!("v_maximum_f32 v10, {SCALE_FLOOR_BITS:#010x}, v10"));
     out.line("v_cvt_f16_f32 v10, v10");
     out.line("v_cvt_f32_f16 v10, v10");
     out.line("v_mov_b32 v11, v10");
-    out.comment("part zero's wave zero writes the group's sixteen scales");
-    out.line("s_or_b32 s16, s13, s21");
-    out.line("s_cmp_eq_u32 s16, 0");
-    out.line("s_cbranch_scc0 .Lscaled");
-    out.line("v_cmp_gt_u32_e32 vcc_lo, 16, v1");
-    out.line("s_and_saveexec_b32 s16, vcc_lo");
-    out.line("s_lshl_b32 s17, s20, 6");
-    out.line("v_lshlrev_b32 v6, 2, v1");
-    out.line("v_add_u32 v6, s17, v6");
+    out.comment("lane zero stores the token's scale");
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v0");
+    out.line("s_and_saveexec_b32 s27, vcc_lo");
+    out.line("s_lshl_b32 s26, s20, 2");
+    out.line("v_mov_b32 v6, s26");
     out.line("global_store_dword v6, v10, s[8:9]");
-    out.line("s_mov_b32 exec_lo, s16");
-    out.label(".Lscaled");
-    out.line("s_mov_b32 s22, 0x01010101");
+    out.line("s_mov_b32 exec_lo, s27");
+    out.line("s_mov_b32 s28, 0x01010101");
     out.line("s_movk_i32 s30, 0xff81");
     out.line("s_sext_i32_i16 s30, s30");
     out.line("s_movk_i32 s31, 0x7f");
-    out.line("s_mov_b32 s28, 0x76543210");
-    out.line("s_mov_b32 s29, 0xfedcba98");
-    out.comment("the wave's first superblock s15, stepping by 8 * parts");
-    out.line(&format!("s_lshl_b32 s15, s21, {}", 8_usize.ilog2()));
-    out.line("s_add_u32 s15, s15, s13");
-    out.line("v_lshlrev_b32 v3, 4, v1");
-    out.line("v_lshlrev_b32 v4, 3, v1");
-    out.label(".Lsuperblock");
-    out.line("s_cmp_ge_u32 s15, s10");
-    out.line("s_cbranch_scc1 .Ldone");
-    out.line("v_mov_b32 v17, 0");
-    out.comment(
-        "the superblock's sixteen tiles: tile n of the group is (g * superblocks + b) * 16 + n",
-    );
-    out.line("s_mul_i32 s18, s20, s10");
-    out.line("s_add_u32 s18, s18, s15");
-    out.line("s_lshl_b32 s18, s18, 4");
-    out.line("s_mov_b32 s19, 0");
-    out.label(".Ltiles");
-    out.line("s_add_u32 s23, s18, s19");
-    out.line("s_lshl_b32 s12, s23, 9");
-    out.line("v_add_u32 v6, s12, v3");
-    out.line("global_load_dwordx4 v[20:23], v6, s[4:5]");
-    out.line("s_waitcnt vmcnt(0)");
-    out.comment("a lane's halves stand 0 2 1 3 4 6 5 7: v24 + p holds element order[p]");
-    for register in 0..4 {
-        let (low, high) = (24 + 2 * register, 25 + 2 * register);
-        out.line(&format!("v_cvt_f32_f16 v{low}, v{}", 20 + register));
-        out.line(&format!("v_lshrrev_b32 v{high}, 16, v{}", 20 + register));
-        out.line(&format!("v_cvt_f32_f16 v{high}, v{high}"));
+    out.comment("v7 the lane's code place within its superblock's sixteen tiles: tile (lane >> 1), half (lane & 1), token");
+    out.line("v_lshrrev_b32 v7, 1, v1");
+    out.line("v_lshlrev_b32 v7, 8, v7");
+    out.line("v_and_b32 v8, 1, v1");
+    out.line("v_lshl_add_u32 v7, v8, 7, v7");
+    out.line("s_lshl_b32 s26, s22, 3");
+    out.line("v_add_u32 v7, s26, v7");
+    for pass in 0..PASSES {
+        out.line(&format!("s_cmp_le_u32 s25, {}", pass * QUANTIZE_THREADS));
+        out.line("s_cbranch_scc1 .Ldone");
+        out.comment(&format!(
+            "pass {pass}: superblock 8 * {pass} + wave, wholly inside the row or wholly past it"
+        ));
+        out.line(&format!("s_add_u32 s29, s24, {}", 8 * pass));
+        out.line("s_cmp_ge_u32 s29, s23");
+        out.line(&format!("s_cbranch_scc1 .Lcoded{pass}"));
+        for e in 0..8 {
+            let v = value(pass, e);
+            divide_f32(&mut out, v, v, 11, temps);
+            out.line(&format!("v_rndne_f32 v{v}, v{v}"));
+            out.line(&format!("v_cvt_i32_f32 v{v}, v{v}"));
+            out.line(&format!("v_med3_i32 v{v}, v{v}, s30, s31"));
+        }
+        out.comment("bytes in contraction order 0 .. 7");
+        let (a, b) = (value(pass, 0), value(pass, 4));
+        out.line(&format!("v_cvt_pk_i16_i32 v17, v{}, v{}", a, a + 1));
+        out.line(&format!("v_cvt_pk_i16_i32 v18, v{}, v{}", a + 2, a + 3));
+        out.line("v_perm_b32 v20, v18, v17, 0x06040200");
+        out.line(&format!("v_cvt_pk_i16_i32 v17, v{}, v{}", b, b + 1));
+        out.line(&format!("v_cvt_pk_i16_i32 v18, v{}, v{}", b + 2, b + 3));
+        out.line("v_perm_b32 v21, v18, v17, 0x06040200");
+        out.line("v_mov_b32 v22, 0");
+        out.line("v_dot4_i32_iu8 v22, v20, s28, v22 neg_lo:[1,1,0]");
+        out.line("v_dot4_i32_iu8 v22, v21, s28, v22 neg_lo:[1,1,0]");
+        out.comment("the superblock's tiles: (g * superblocks + b) * 16, 256 bytes a tile");
+        out.line("s_mul_i32 s26, s21, s23");
+        out.line("s_add_u32 s26, s26, s29");
+        out.line("s_lshl_b32 s27, s26, 12");
+        out.line("v_add_u32 v6, s27, v7");
+        out.line("global_store_dwordx2 v6, v[20:21], s[4:5]");
+        out.comment("the superblock's code sum: the wave's, stored by its lane zero as an f32");
+        for mask in [1, 2, 4, 8, 16] {
+            out.line(&format!(
+                "ds_swizzle_b32 v23, v22 offset:swizzle(SWAP,{mask})"
+            ));
+            out.line("s_wait_dscnt 0x0");
+            out.line("v_add_nc_u32 v22, v23, v22");
+        }
+        out.line("v_cvt_f32_i32 v22, v22");
+        out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+        out.line("s_and_saveexec_b32 s27, vcc_lo");
+        out.line("s_lshl_b32 s26, s26, 4");
+        out.line("s_add_u32 s26, s26, s22");
+        out.line("s_lshl_b32 s26, s26, 2");
+        out.line("v_mov_b32 v6, s26");
+        out.line("global_store_dword v6, v22, s[10:11]");
+        out.line("s_mov_b32 exec_lo, s27");
+        out.label(&format!(".Lcoded{pass}"));
     }
-    for value in 24..32 {
-        divide_f32(&mut out, value, value, 11, [12, 13, 14, 15, 16]);
-        out.line(&format!("v_rndne_f32 v{value}, v{value}"));
-        out.line(&format!("v_cvt_i32_f32 v{value}, v{value}"));
-        out.line(&format!("v_med3_i32 v{value}, v{value}, s30, s31"));
-    }
-    out.comment(
-        "elements 0..3 are v24 v26 v25 v27, 4..7 v28 v30 v29 v31: bytes in contraction order",
-    );
-    out.line("v_cvt_pk_i16_i32 v32, v24, v26");
-    out.line("v_cvt_pk_i16_i32 v33, v25, v27");
-    out.line("v_perm_b32 v34, v33, v32, 0x06040200");
-    out.line("v_cvt_pk_i16_i32 v32, v28, v30");
-    out.line("v_cvt_pk_i16_i32 v33, v29, v31");
-    out.line("v_perm_b32 v35, v33, v32, 0x06040200");
-    out.line("v_dot4_i32_iu8 v17, v34, s22, v17 neg_lo:[1,1,0]");
-    out.line("v_dot4_i32_iu8 v17, v35, s22, v17 neg_lo:[1,1,0]");
-    out.line("s_lshl_b32 s12, s23, 8");
-    out.line("v_add_u32 v6, s12, v4");
-    out.line("global_store_dwordx2 v6, v[34:35], s[6:7]");
-    out.line("s_add_u32 s19, s19, 1");
-    out.line("s_cmp_lt_u32 s19, 16");
-    out.line("s_cbranch_scc1 .Ltiles");
-    out.comment("the token's two halves' sums, stored as f32 by the first sixteen lanes");
-    out.line("v_permlanex16_b32 v18, v17, s28, s29");
-    out.line("v_add_nc_u32 v17, v18, v17");
-    out.line("v_cvt_f32_i32 v17, v17");
-    out.line("v_cmp_gt_u32_e32 vcc_lo, 16, v1");
-    out.line("s_and_saveexec_b32 s16, vcc_lo");
-    out.line("s_lshl_b32 s12, s18, 2");
-    out.line("v_lshlrev_b32 v6, 2, v1");
-    out.line("v_add_u32 v6, s12, v6");
-    out.line("global_store_dword v6, v17, s[26:27]");
-    out.line("s_mov_b32 exec_lo, s16");
-    out.line(&format!("s_add_u32 s15, s15, {}", 8 * QUANTIZE_PARTS));
-    out.line("s_branch .Lsuperblock");
     out.label(".Ldone");
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");

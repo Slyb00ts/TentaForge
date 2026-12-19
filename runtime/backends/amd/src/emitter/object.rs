@@ -272,7 +272,10 @@ use super::{
     gemma4_attention_tiled_sliding_q32_kv16_program, gemma4_gather_program,
     gemma4_gelu_gate_program, gemma4_head_norm_program, gemma4_interleave_program,
     gemma4_mxfp4_w4a8_rows_program, gemma4_norm_program, gemma4_norm_wide_program,
-    gemma4_scale_add_program, gemma4_soft_cap_program,
+    gemma4_scale_add_program, gemma4_soft_cap_program, muse_glimmer_attention_full_program,
+    muse_glimmer_attention_rank_full_program, muse_glimmer_attention_rank_sliding_program,
+    muse_glimmer_attention_sliding_program, muse_glimmer_gate_program,
+    muse_glimmer_head_norm_program, muse_glimmer_norm_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1676,6 +1679,13 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::Norm => gemma4_norm_spec(),
         Gemma4Kernel::NormWide => gemma4_norm_wide_spec(),
         Gemma4Kernel::HeadNorm => gemma4_head_norm_spec(),
+        Gemma4Kernel::MuseNorm => muse_glimmer_norm_spec(),
+        Gemma4Kernel::MuseHeadNorm => muse_glimmer_head_norm_spec(),
+        Gemma4Kernel::MuseGate => muse_glimmer_gate_spec(),
+        Gemma4Kernel::MuseAttentionSliding => muse_glimmer_attention_sliding_spec(),
+        Gemma4Kernel::MuseAttentionFull => muse_glimmer_attention_full_spec(),
+        Gemma4Kernel::MuseAttentionRankSliding => muse_glimmer_attention_rank_sliding_spec(),
+        Gemma4Kernel::MuseAttentionRankFull => muse_glimmer_attention_rank_full_spec(),
         Gemma4Kernel::Mxfp4W4a8Rows => gemma4_mxfp4_w4a8_rows_spec(),
         Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
         Gemma4Kernel::Gather => gemma4_gather_spec(),
@@ -1805,6 +1815,90 @@ fn gemma4_mxfp4_w4a8_rows_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0019,
         source_bytes: Gemma4Kernel::Mxfp4W4a8Rows.source_ir(),
         program: gemma4_mxfp4_w4a8_rows_program().to_vec(),
+    }
+}
+
+/// The norm of Muse Glimmer's 6,656-wide rows, its two epsilons: `v0` to `v186`, twenty-four granules.
+fn muse_glimmer_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-muse-glimmer-norm-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::MuseNorm.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0017,
+        source_bytes: Gemma4Kernel::MuseNorm.source_ir(),
+        program: muse_glimmer_norm_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's head norm, a wave a head of 128, its rotary over adjacent pairs: `v0` to `v33`, five granules.
+fn muse_glimmer_head_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-muse-glimmer-head-norm-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::MuseHeadNorm.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0004,
+        source_bytes: Gemma4Kernel::MuseHeadNorm.source_ir(),
+        program: muse_glimmer_head_norm_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's gates, the attention's sigmoid and the feed-forward's SwiGLU: `v0` to `v14`, two granules.
+fn muse_glimmer_gate_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-muse-glimmer-gate-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::MuseGate.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0001,
+        source_bytes: Gemma4Kernel::MuseGate.source_ir(),
+        program: muse_glimmer_gate_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's sliding layers' attention, 32 heads of 128 over 2 key heads: `v0` to `v143`, eighteen granules.
+fn muse_glimmer_attention_sliding_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-muse-glimmer-attention-sliding-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::MuseAttentionSliding.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0011,
+        source_bytes: Gemma4Kernel::MuseAttentionSliding.source_ir(),
+        program: muse_glimmer_attention_sliding_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's full layers' attention, 32 heads of 128 over 2 key heads, no window: `v0` to `v143`, eighteen granules.
+fn muse_glimmer_attention_full_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-muse-glimmer-attention-full-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::MuseAttentionFull.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0011,
+        source_bytes: Gemma4Kernel::MuseAttentionFull.source_ir(),
+        program: muse_glimmer_attention_full_program().to_vec(),
+    }
+}
+
+/// A pair rank's half of Muse Glimmer's sliding layers' attention, 16 heads over 1 key head: `v0` to `v143`, eighteen granules.
+fn muse_glimmer_attention_rank_sliding_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-muse-glimmer-attention-rank-sliding-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::MuseAttentionRankSliding.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0011,
+        source_bytes: Gemma4Kernel::MuseAttentionRankSliding.source_ir(),
+        program: muse_glimmer_attention_rank_sliding_program().to_vec(),
+    }
+}
+
+/// A pair rank's half of Muse Glimmer's full layers' attention, 16 heads over 1 key head: `v0` to `v143`, eighteen granules.
+fn muse_glimmer_attention_rank_full_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-muse-glimmer-attention-rank-full-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::MuseAttentionRankFull.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0011,
+        source_bytes: Gemma4Kernel::MuseAttentionRankFull.source_ir(),
+        program: muse_glimmer_attention_rank_full_program().to_vec(),
     }
 }
 
@@ -4242,14 +4336,20 @@ fn q4k_step_gemm_f16_t16_spec() -> ModuleSpec {
     }
 }
 
-/// Muse Glimmer's per-token INT8 quantizer (ADR-0050 amendment of 2026-12-19): each token's scale, its codes and its superblock sums. Highest `v35`, so the granule is 4; single-precision subnormals kept.
+/// Muse Glimmer's per-token INT8 quantizer (ADR-0050 amendment of 2026-12-19): one workgroup a token's binary32 row,
+/// its scale, its codes and its superblock sums. Highest `v103`, so the granule is 12; single-precision subnormals kept.
+/// The quantizer's argument block: codes, rows, scales, sums, the width and the stride.
+pub(super) const Q4K_INT8_QUANTIZE_KERNARG_BYTES: u16 = 40;
+/// The eight-bit product's argument block.
+pub(super) const Q4K_INT8_KERNARG_BYTES: u16 = 120;
+
 fn q4k_int8_quantize_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-int8-quantize-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: 48,
-        compute_pgm_rsrc1: 0xe00f_0004,
-        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.quan", 256, 48).canonical_bytes(),
+        kernarg_bytes: Q4K_INT8_QUANTIZE_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00f_000c,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.quan", 256, 40).canonical_bytes(),
         program: q4k_int8_quantize_program().to_vec(),
     }
 }
@@ -4261,7 +4361,7 @@ fn q4k_int8_d16_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-int8-d16-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: 120,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
         compute_pgm_rsrc1: 0xe00f_001c,
         source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.d16\0", 64, 120).canonical_bytes(),
         program: q4k_int8_d16_program().to_vec(),
@@ -4273,7 +4373,7 @@ fn q4k_int8_t32_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-int8-t32-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: 120,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
         compute_pgm_rsrc1: 0xe00f_0012,
         source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t32\0", 256, 120).canonical_bytes(),
         program: q4k_int8_t32_program().to_vec(),
@@ -4285,7 +4385,7 @@ fn q4k_int8_t64_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-int8-t64-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: 120,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
         compute_pgm_rsrc1: 0xe00f_0018,
         source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t64\0", 256, 120).canonical_bytes(),
         program: q4k_int8_t64_program().to_vec(),
@@ -4297,7 +4397,7 @@ fn q4k_int8_t128_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-int8-t128-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: 120,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
         compute_pgm_rsrc1: 0xe00f_001e,
         source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t128", 256, 120).canonical_bytes(),
         program: q4k_int8_t128_program().to_vec(),
@@ -8474,6 +8574,17 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-norm-v1" => Ok(gemma4_norm_spec()),
         "gfx1201-gemma4-norm-wide-v1" => Ok(gemma4_norm_wide_spec()),
         "gfx1201-gemma4-head-norm-v1" => Ok(gemma4_head_norm_spec()),
+        "gfx1201-muse-glimmer-norm-v1" => Ok(muse_glimmer_norm_spec()),
+        "gfx1201-muse-glimmer-head-norm-v1" => Ok(muse_glimmer_head_norm_spec()),
+        "gfx1201-muse-glimmer-gate-v1" => Ok(muse_glimmer_gate_spec()),
+        "gfx1201-muse-glimmer-attention-sliding-v1" => Ok(muse_glimmer_attention_sliding_spec()),
+        "gfx1201-muse-glimmer-attention-full-v1" => Ok(muse_glimmer_attention_full_spec()),
+        "gfx1201-muse-glimmer-attention-rank-sliding-v1" => {
+            Ok(muse_glimmer_attention_rank_sliding_spec())
+        }
+        "gfx1201-muse-glimmer-attention-rank-full-v1" => {
+            Ok(muse_glimmer_attention_rank_full_spec())
+        }
         "gfx1201-gemma4-mxfp4-w4a8-rows-v1" => Ok(gemma4_mxfp4_w4a8_rows_spec()),
         "gfx1201-gemma4-gelu-gate-v1" => Ok(gemma4_gelu_gate_spec()),
         "gfx1201-gemma4-attention-tiled-sliding-v1" => {

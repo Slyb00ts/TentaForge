@@ -28,6 +28,12 @@ const NORM_BLOCK_BYTES: usize = 128;
 const NORM_BLOCKS: usize = 3;
 /// The norm's arguments (its chain's blocks), its workgroup (one segment) and the widest segment it takes.
 const NORM_KERNARG_BYTES: u16 = (NORM_BLOCK_BYTES * NORM_BLOCKS) as u16;
+/// **The widest row Muse Glimmer's norm takes** (kernel-forge's `NORM_MUSE_WIDEST`): its hidden width.
+pub(crate) const MUSE_NORM_WIDEST: usize = 6_656;
+/// Threads of a workgroup of Muse Glimmer's gates (kernel-forge's `muse_glimmer::GATE_THREADS`).
+pub(crate) const MUSE_GATE_THREADS: u16 = 256;
+/// The gates' argument block: three rows, the width, the mode, three strides, the count and its reciprocal.
+const MUSE_GATE_KERNARG_BYTES: u16 = 56;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
 /// **Gemma 4 31B's FP8 cache** (ADR-0050 amendment of 2026-12-07; kernel-forge's `GEMMA4_FP8_KEY_SCALE` and
 /// `GEMMA4_FP8_VALUE_RUN`): the norm stores a key `k` as the E4M3 code of `16 · k` (the attention reads the scores
@@ -332,10 +338,33 @@ pub(crate) enum Gemma4Kernel {
     AttentionGridHeadRowsFullQ16Kv1Deep,
     AttentionGridTiledFullQ16Kv1Deep,
     AttentionGridHeadRowsSpreadFullQ16Kv1Deep,
+    /// **Muse Glimmer's own programs** (ADR-0016 amendment of 2026-12-19, kind 18), run on Gemma's dense road: the
+    /// 6,656-wide norm with its second epsilon, the head norm of 128 with its rotary over adjacent pairs, the gates, and
+    /// the attention over 2 key heads (sliding and full, one card's and a pair rank's), the sliding walk's with no window
+    /// on a full layer.
+    /// **Muse Glimmer's `Q4_K` products and gather, the dense engine's** (ADR-0050 amendment of 2026-12-19): the
+    /// per-token INT8 quantizer and its four tiles (`tenta_quant::token_int8`), the exact step product over the half tile
+    /// at its three tiles, and the embedding gather.
+    Q4kInt8Quantize,
+    Q4kInt8T32,
+    Q4kInt8T64,
+    Q4kInt8T128,
+    Q4kInt8D16,
+    Q4k,
+    Q4kT32,
+    Q4kT16,
+    EmbedGatherQ4,
+    MuseNorm,
+    MuseHeadNorm,
+    MuseGate,
+    MuseAttentionSliding,
+    MuseAttentionFull,
+    MuseAttentionRankSliding,
+    MuseAttentionRankFull,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 98] = [
+    pub(crate) const ALL: [Self; 114] = [
         Self::Half,
         Self::Q40,
         Self::Q40T128,
@@ -434,6 +463,22 @@ impl Gemma4Kernel {
         Self::AttentionGridHeadRowsFullQ16Kv1Deep,
         Self::AttentionGridTiledFullQ16Kv1Deep,
         Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep,
+        Self::Q4kInt8Quantize,
+        Self::Q4kInt8T32,
+        Self::Q4kInt8T64,
+        Self::Q4kInt8T128,
+        Self::Q4kInt8D16,
+        Self::Q4k,
+        Self::Q4kT32,
+        Self::Q4kT16,
+        Self::EmbedGatherQ4,
+        Self::MuseNorm,
+        Self::MuseHeadNorm,
+        Self::MuseGate,
+        Self::MuseAttentionSliding,
+        Self::MuseAttentionFull,
+        Self::MuseAttentionRankSliding,
+        Self::MuseAttentionRankFull,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -490,6 +535,15 @@ impl Gemma4Kernel {
             Self::AffineGather => Program::MlxAffineGather,
             Self::AffineQ4W4a8 => Program::MlxAffineQ4W4a8T256,
             Self::HalfFp8 => Program::HalfFp8,
+            Self::Q4kInt8Quantize => Program::Q4kInt8Quantize,
+            Self::Q4kInt8T32 => Program::Q4kInt8T32,
+            Self::Q4kInt8T64 => Program::Q4kInt8T64,
+            Self::Q4kInt8T128 => Program::Q4kInt8T128,
+            Self::Q4kInt8D16 => Program::Q4kInt8D16,
+            Self::Q4k => Program::Q4kStepGemmF16,
+            Self::Q4kT32 => Program::Q4kStepGemmF16T32,
+            Self::Q4kT16 => Program::Q4kStepGemmF16T16,
+            Self::EmbedGatherQ4 => Program::EmbedGatherQ4,
             _ => return None,
         })
     }
@@ -509,7 +563,10 @@ impl Gemma4Kernel {
             return program.threads();
         }
         match self {
-            Self::Norm | Self::NormWide | Self::HeadNorm => GEMMA4_NORM_THREADS as u16,
+            Self::Norm | Self::NormWide | Self::HeadNorm | Self::MuseNorm | Self::MuseHeadNorm => {
+                GEMMA4_NORM_THREADS as u16
+            }
+            Self::MuseGate => MUSE_GATE_THREADS,
             Self::Mxfp4W4a8Rows => 256,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
@@ -523,7 +580,11 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ32Kv16Fp8
             | Self::AttentionTiledSlidingQ16Kv8Fp8
             | Self::AttentionTiledSlidingQ8Kv4
-            | Self::AttentionTiledSlidingQ4Kv1 => {
+            | Self::AttentionTiledSlidingQ4Kv1
+            | Self::MuseAttentionSliding
+            | Self::MuseAttentionFull
+            | Self::MuseAttentionRankSliding
+            | Self::MuseAttentionRankFull => {
                 32 * gemma4_walk_rule(GEMMA4_TARGET).sliding_waves as u16
             }
             Self::AttentionTiledFull
@@ -609,7 +670,22 @@ impl Gemma4Kernel {
             Self::AffineGather => super::MlxAffineKernelIr::GATHER_KERNARG_BYTES,
             Self::AffineQ4W4a8 => super::MlxAffineQ4W4a8T256KernelIr::V1.kernarg_bytes,
             Self::HalfFp8 => super::HalfFp8KernelIr::V1.kernarg_bytes,
-            Self::Norm | Self::NormWide | Self::HeadNorm => NORM_KERNARG_BYTES,
+            Self::Q4kInt8Quantize => super::object::Q4K_INT8_QUANTIZE_KERNARG_BYTES,
+            Self::Q4kInt8T32 | Self::Q4kInt8T64 | Self::Q4kInt8T128 | Self::Q4kInt8D16 => {
+                super::object::Q4K_INT8_KERNARG_BYTES
+            }
+            Self::Q4k | Self::Q4kT32 | Self::Q4kT16 => {
+                super::MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES
+            }
+            Self::EmbedGatherQ4 => super::EmbedGatherQ4KernelIr::V1.kernarg_bytes,
+            Self::Norm | Self::NormWide | Self::HeadNorm | Self::MuseNorm | Self::MuseHeadNorm => {
+                NORM_KERNARG_BYTES
+            }
+            Self::MuseGate => MUSE_GATE_KERNARG_BYTES,
+            Self::MuseAttentionSliding
+            | Self::MuseAttentionFull
+            | Self::MuseAttentionRankSliding
+            | Self::MuseAttentionRankFull => TILED_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
@@ -673,6 +749,7 @@ impl Gemma4Kernel {
             // (the sums, the tile's values, then the eight waves' largest magnitudes of the FP8 codes)
             Self::Norm => 64 + 4 * GEMMA4_NORM_WIDEST as u32 + 32,
             Self::NormWide => 64 + 4 * GEMMA4_NORM_WIDE_WIDEST as u32 + 32,
+            Self::MuseNorm => 64 + 4 * MUSE_NORM_WIDEST as u32 + 32,
             // a workgroup's values on their way to the tile
             Self::GeluGate => 4 * GEMMA4_GELU_THREADS as u32,
             // two slab buffers of the workgroup's seven row tiles, then the fold table
@@ -713,7 +790,11 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ32Kv16Fp8
             | Self::AttentionTiledSlidingQ16Kv8Fp8
             | Self::AttentionTiledSlidingQ8Kv4
-            | Self::AttentionTiledSlidingQ4Kv1 => GEMMA4_SLIDING_GROUP_SEGMENT,
+            | Self::AttentionTiledSlidingQ4Kv1
+            | Self::MuseAttentionSliding
+            | Self::MuseAttentionFull
+            | Self::MuseAttentionRankSliding
+            | Self::MuseAttentionRankFull => GEMMA4_SLIDING_GROUP_SEGMENT,
             _ => 0,
         }
     }
@@ -772,6 +853,13 @@ impl Gemma4Kernel {
             Self::AttentionHeadRowsFullQ16Kv1Deep => b"tf.gemma4.ahr16k1dp",
             Self::AttentionTiledFullQ16Kv1Deep => b"tf.gemma4.att_f16k1dp",
             Self::AttentionHeadRowsSpreadFullQ16Kv1Deep => b"tf.gemma4.ahs16k1dp",
+            Self::MuseNorm => b"tf.muse.norm",
+            Self::MuseHeadNorm => b"tf.muse.head_norm",
+            Self::MuseGate => b"tf.muse.gate",
+            Self::MuseAttentionSliding => b"tf.muse.att_slide",
+            Self::MuseAttentionFull => b"tf.muse.att_full",
+            Self::MuseAttentionRankSliding => b"tf.muse.att_rslide",
+            Self::MuseAttentionRankFull => b"tf.muse.att_rfull",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -793,6 +881,13 @@ impl Gemma4Kernel {
             Self::Norm => emitter.emit_gemma4_norm(),
             Self::NormWide => emitter.emit_gemma4_norm_wide(),
             Self::HeadNorm => emitter.emit_gemma4_head_norm(),
+            Self::MuseNorm => emitter.emit_muse_glimmer_norm(),
+            Self::MuseHeadNorm => emitter.emit_muse_glimmer_head_norm(),
+            Self::MuseGate => emitter.emit_muse_glimmer_gate(),
+            Self::MuseAttentionSliding => emitter.emit_muse_glimmer_attention_sliding(),
+            Self::MuseAttentionFull => emitter.emit_muse_glimmer_attention_full(),
+            Self::MuseAttentionRankSliding => emitter.emit_muse_glimmer_attention_rank_sliding(),
+            Self::MuseAttentionRankFull => emitter.emit_muse_glimmer_attention_rank_full(),
             Self::Mxfp4W4a8Rows => emitter.emit_gemma4_mxfp4_w4a8_rows(),
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
             Self::Gather => emitter.emit_gemma4_gather(),
@@ -956,11 +1051,41 @@ pub(crate) struct NormArguments {
     /// **The pair's received partial and its forms** (flag bit 9, in the next block's words): the input is this card's
     /// partial and each value the norm reads is `own + received` ([`NormArguments::folding`]).
     fold: Option<(u64, u32)>,
+    /// **Which program's norm this is**: Gemma 4's, or one of Muse Glimmer's two ([`NormForm`]).
+    form: NormForm,
+    /// `log2` of the heads a row of a head norm with no rotary and no pool ([`Self::heads_a_row`]: Muse Glimmer's full
+    /// layers' query heads, which rotate nothing).
+    row_heads: Option<u32>,
 }
+
+/// **The program a norm's arguments run** (ADR-0016 amendment of 2026-12-19, kind 18): Gemma 4's norms, Muse Glimmer's
+/// row norm (its 6,656-wide rows, the second norm's own epsilon at `0x7c`: the post norms' `1e-8` before the next
+/// pre-norm's `1e-5`), or Muse Glimmer's head norm (a head of 128, a wave a head; `plain` the value head, flag bit 11:
+/// stored and pooled as it is, no norm).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormForm {
+    Gemma,
+    MuseRow { second_epsilon_bits: u32 },
+    MuseHead { plain: bool },
+}
+
+/// The widest row Muse Glimmer's row norm takes, as the arguments count it.
+const MUSE_ROW_NORM_WIDEST: u64 = MUSE_NORM_WIDEST as u64;
+/// **Muse Glimmer's head width**, the only segment its head norm takes.
+pub(crate) const MUSE_HEAD_WIDTH: u64 = 128;
+/// Heads of Muse Glimmer's head norm a workgroup (kernel-forge's `muse_glimmer::HEAD_NORM_SEGMENTS`).
+const MUSE_HEAD_NORM_SEGMENTS: u32 = 8;
+/// **Muse Glimmer 1.5 30B's sliding window** (`muse-glimmer.attention.sliding_window`): the one its sliding programs walk.
+pub(crate) const MUSE_SLIDING_WINDOW: u32 = 2048;
 
 impl NormArguments {
     /// **The program these arguments run**: the norm up to [`GEMMA4_NORM_WIDEST`], the wide norm past it.
     pub(crate) const fn kernel(&self) -> Gemma4Kernel {
+        match self.form {
+            NormForm::MuseRow { .. } => return Gemma4Kernel::MuseNorm,
+            NormForm::MuseHead { .. } => return Gemma4Kernel::MuseHeadNorm,
+            NormForm::Gemma => {}
+        }
         if self.width as u64 > GEMMA4_NORM_WIDEST {
             Gemma4Kernel::NormWide
         } else {
@@ -1009,7 +1134,104 @@ impl NormArguments {
             pool: None,
             input_row: 0,
             fold: None,
+            form: NormForm::Gemma,
+            row_heads: None,
         })
+    }
+
+    /// **Muse Glimmer's row norm** (`x` of `segments` rows of `width` values, a multiple of 256 up to its hidden width):
+    /// [`Self::new`]'s, run by [`Gemma4Kernel::MuseNorm`], the second norm's epsilon `epsilon` until
+    /// [`Self::second_epsilon`] names another.
+    ///
+    /// # Errors
+    /// [`Self::new`]'s, at Muse Glimmer's widest row.
+    pub(crate) fn muse_row(
+        out: u64,
+        x: u64,
+        weight: Option<u64>,
+        segments: u64,
+        width: u64,
+        epsilon: f32,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if width == 0 || !width.is_multiple_of(GEMMA4_NORM_THREADS) || width > MUSE_ROW_NORM_WIDEST
+        {
+            return Err(Gemma4ArgumentError(
+                "a Muse Glimmer norm of a width not a multiple of 256 up to 6656",
+            ));
+        }
+        let mut args = Self::new(out, x, weight, segments, GEMMA4_NORM_THREADS, epsilon)?;
+        below_offsets(
+            segments * width * 4,
+            "a Muse Glimmer norm's rows past 32-bit offsets",
+        )?;
+        args.width = size(width)?;
+        args.form = NormForm::MuseRow {
+            second_epsilon_bits: epsilon.to_bits(),
+        };
+        Ok(args)
+    }
+
+    /// **Muse Glimmer's head norm** over `segments` heads of [`MUSE_HEAD_WIDTH`] (a query's or a key's, `weight` its
+    /// gain), run by [`Gemma4Kernel::MuseHeadNorm`] alone or in [`Self::head_chained`].
+    ///
+    /// # Errors
+    /// No segment, or heads past 32-bit offsets.
+    pub(crate) fn muse_head(
+        out: u64,
+        x: u64,
+        weight: Option<u64>,
+        segments: u64,
+        epsilon: f32,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        let mut args = Self::new(out, x, weight, segments, GEMMA4_NORM_THREADS, epsilon)?;
+        args.width = size(MUSE_HEAD_WIDTH)?;
+        args.form = NormForm::MuseHead { plain: false };
+        Ok(args)
+    }
+
+    /// **The head stored and pooled as it is** (Muse Glimmer's value head, flag bit 11): no norm and no weight.
+    ///
+    /// # Errors
+    /// A norm that is not Muse Glimmer's head norm, or one with a weight.
+    pub(crate) fn plain(mut self) -> Result<Self, Gemma4ArgumentError> {
+        if !matches!(self.form, NormForm::MuseHead { .. }) || self.weight != 0 {
+            return Err(Gemma4ArgumentError(
+                "a plain head that is not Muse Glimmer's weightless head norm",
+            ));
+        }
+        self.form = NormForm::MuseHead { plain: true };
+        Ok(self)
+    }
+
+    /// **The second norm's own epsilon** (Muse Glimmer's row norm: the post norm's `1e-8`, then the next pre-norm's).
+    ///
+    /// # Errors
+    /// A norm that is not Muse Glimmer's row norm.
+    pub(crate) fn second_epsilon(mut self, epsilon: f32) -> Result<Self, Gemma4ArgumentError> {
+        if !matches!(self.form, NormForm::MuseRow { .. }) {
+            return Err(Gemma4ArgumentError(
+                "a second epsilon of a norm that is not Muse Glimmer's row norm",
+            ));
+        }
+        self.form = NormForm::MuseRow {
+            second_epsilon_bits: epsilon.to_bits(),
+        };
+        Ok(self)
+    }
+
+    /// **Segment `t` is head `t % heads` of row `t / heads`** where no rotary and no pool says so (a query that rotates
+    /// nothing), so [`Self::reading_rows`] can read its heads out of a product's wider rows.
+    ///
+    /// # Errors
+    /// A head count that is not a power of two or does not divide the segments.
+    pub(crate) fn heads_a_row(mut self, heads: u64) -> Result<Self, Gemma4ArgumentError> {
+        if !heads.is_power_of_two() || !u64::from(self.segments).is_multiple_of(heads) {
+            return Err(Gemma4ArgumentError(
+                "a norm's heads a row not a power of two, or not dividing its segments",
+            ));
+        }
+        self.row_heads = Some(heads.trailing_zeros());
+        Ok(self)
     }
 
     /// The result added into `out` (`h += norm(x) · w`).
@@ -1185,9 +1407,10 @@ impl NormArguments {
     /// # Errors
     /// No rotary and no pool to say the segments a row, fewer segments a row than they, or a count past 32 bits.
     pub(crate) fn reading_rows(mut self, segments_a_row: u64) -> Result<Self, Gemma4ArgumentError> {
-        let shift = match (self.rotary, self.pool) {
-            (Some((_, shift, _)), _) | (None, Some((_, _, _, shift, _, _))) => shift,
-            (None, None) => {
+        let shift = match (self.rotary, self.pool, self.row_heads) {
+            (Some((_, shift, _)), _, _) | (None, Some((_, _, _, shift, _, _)), _) => shift,
+            (None, None, Some(shift)) => shift,
+            (None, None, None) => {
                 return Err(Gemma4ArgumentError(
                     "a Gemma 4 norm's rows of other segments without a rotary or a pool",
                 ));
@@ -1256,10 +1479,9 @@ impl NormArguments {
             ));
         }
         // (a chain runs the norm's program: the head norms, never a wide segment)
-        if norms
-            .iter()
-            .any(|norm| norm.width as u64 > GEMMA4_NORM_WIDEST)
-        {
+        if norms.iter().any(|norm| {
+            norm.width as u64 > GEMMA4_NORM_WIDEST || matches!(norm.form, NormForm::MuseRow { .. })
+        }) {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 norm chain of a segment past the norm's width",
             ));
@@ -1292,6 +1514,20 @@ impl NormArguments {
     pub(crate) fn head_chained(
         norms: &[Self],
     ) -> Result<Option<(Vec<u8>, u32)>, Gemma4ArgumentError> {
+        // (Muse Glimmer's heads: its own head norm's chain, never mixed with Gemma's)
+        let muse = |norm: &Self| matches!(norm.form, NormForm::MuseHead { .. });
+        if norms.iter().any(muse) {
+            if !norms.iter().all(muse) {
+                return Err(Gemma4ArgumentError(
+                    "a head norm chain of Muse Glimmer's heads beside Gemma 4's",
+                ));
+            }
+            let (arguments, segments) = Self::chained(norms)?;
+            return Ok(Some((
+                arguments,
+                segments.div_ceil(MUSE_HEAD_NORM_SEGMENTS),
+            )));
+        }
         let takes = |norm: &Self| {
             (norm.width == 256 || u64::from(norm.width) == GEMMA4_HEAD_NORM_WIDEST)
                 && !norm.add
@@ -1330,7 +1566,8 @@ impl NormArguments {
                 | self.pool.map_or(0, |(.., codes)| codes)
                 | (u32::from(self.tile_mx) << 7)
                 | (u32::from(self.codes.is_some()) << 8)
-                | (u32::from(self.fold.is_some()) << 9),
+                | (u32::from(self.fold.is_some()) << 9)
+                | (u32::from(matches!(self.form, NormForm::MuseHead { plain: true })) << 11),
         );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
@@ -1356,7 +1593,16 @@ impl NormArguments {
             put_u64(&mut block, 0x50, codes);
             put_u64(&mut block, 0x60, scales);
         }
+        if let (None, None, Some(shift)) = (self.rotary, self.pool, self.row_heads) {
+            put_u32(&mut block, 0x58, shift);
+        }
         put_u32(&mut block, 0x78, self.input_row);
+        if let NormForm::MuseRow {
+            second_epsilon_bits,
+        } = self.form
+        {
+            put_u32(&mut block, 0x7c, second_epsilon_bits);
+        }
         block
     }
 
@@ -1407,6 +1653,93 @@ pub(crate) struct Addresses {
     pub(crate) reads: Vec<u64>,
     pub(crate) writes: Vec<u64>,
     pub(crate) pool: bool,
+}
+
+/// **One of Muse Glimmer's gates** ([`Gemma4Kernel::MuseGate`], kernel-forge's `muse_glimmer::gate`): over `rows` rows
+/// of `width` values (a multiple of 256), `out = y · σ(g)` (the attention's output gate) or, SwiGLU, `out = (g · σ(g)) ·
+/// y`, `σ(g) = 1 / (1 + 2^(−log2(e) · g))` by the IEEE division; each operand's rows `stride` values apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MuseGateArguments {
+    out: u64,
+    gate: u64,
+    other: u64,
+    width: u32,
+    swiglu: bool,
+    strides: [u32; 3],
+    rows: u32,
+}
+
+impl MuseGateArguments {
+    /// `strides` the gate's, the other operand's and the output's rows, in values.
+    ///
+    /// # Errors
+    /// No row, a width not a multiple of 256 or past a stride, or values past 32-bit offsets.
+    pub(crate) fn new(
+        out: u64,
+        (gate, other): (u64, u64),
+        (rows, width): (u64, u64),
+        strides: [u64; 3],
+        swiglu: bool,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if rows == 0
+            || width == 0
+            || !width.is_multiple_of(256)
+            || strides.iter().any(|stride| *stride < width)
+        {
+            return Err(Gemma4ArgumentError(
+                "a Muse Glimmer gate of no row, a width not a multiple of 256, or a stride below it",
+            ));
+        }
+        for stride in strides {
+            below_offsets(
+                rows * stride * 4,
+                "a Muse Glimmer gate's rows past 32-bit offsets",
+            )?;
+        }
+        Ok(Self {
+            out,
+            gate,
+            other,
+            width: size(width)?,
+            swiglu,
+            strides: [size(strides[0])?, size(strides[1])?, size(strides[2])?],
+            rows: size(rows)?,
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(MUSE_GATE_KERNARG_BYTES)];
+        let per_row = self.width / 256;
+        put_u64(&mut block, 0x00, self.out);
+        put_u64(&mut block, 0x08, self.gate);
+        put_u64(&mut block, 0x10, self.other);
+        put_u32(&mut block, 0x18, self.width);
+        put_u32(&mut block, 0x1c, u32::from(self.swiglu));
+        put_u32(&mut block, 0x20, self.strides[0]);
+        put_u32(&mut block, 0x24, self.strides[1]);
+        put_u32(&mut block, 0x28, self.strides[2]);
+        put_u32(&mut block, 0x2c, per_row);
+        // (⌈2^32 / n⌉, zero where a row is one workgroup)
+        let reciprocal = if per_row == 1 {
+            0
+        } else {
+            u32::try_from((1_u64 << 32).div_ceil(u64::from(per_row))).unwrap_or(0)
+        };
+        put_u32(&mut block, 0x30, reciprocal);
+        block
+    }
+
+    pub(crate) const fn workgroups(&self) -> u32 {
+        self.rows * (self.width / 256)
+    }
+
+    pub(crate) fn addresses(&self) -> Addresses {
+        Addresses {
+            reads: vec![self.gate, self.other],
+            writes: vec![self.out],
+            pool: false,
+        }
+    }
 }
 
 /// **One GELU gate's arguments**: `out[i] = gelu(gate[i]) · other[j]` over `count` values, `j = i` or, with
@@ -2331,6 +2664,11 @@ impl Gemma4Kernel {
             Self::AttentionTiledFullQ8Kv1Row1024 => (8, 1, None, 1024),
             Self::AttentionTiledSlidingQ4Kv1 => (4, 1, Some(512), 512),
             Self::AttentionTiledFullQ4Kv1 => (4, 1, None, 512),
+            // Muse Glimmer's (heads of 128): a pool row of its two key heads, a pair rank's of its one
+            Self::MuseAttentionSliding => (32, 2, Some(MUSE_SLIDING_WINDOW), 256),
+            Self::MuseAttentionFull => (32, 2, None, 256),
+            Self::MuseAttentionRankSliding => (16, 1, Some(MUSE_SLIDING_WINDOW), 128),
+            Self::MuseAttentionRankFull => (16, 1, None, 128),
             _ => return None,
         };
         Some(TiledShape {
@@ -2588,6 +2926,16 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     if matches!(kernel, Gemma4Kernel::AttentionTiledFullKv2Deep) {
         return match kernel.tiled_shape() {
             Some(shape) => shape.heads * (rule.deep_units / rule.pairs),
+            None => 0,
+        };
+    }
+    // (Muse Glimmer's full layers run the sliding walk with no window: its workgroups)
+    if matches!(
+        kernel,
+        Gemma4Kernel::MuseAttentionFull | Gemma4Kernel::MuseAttentionRankFull
+    ) {
+        return match kernel.tiled_shape() {
+            Some(shape) => shape.heads * rule.sliding_groups,
             None => 0,
         };
     }

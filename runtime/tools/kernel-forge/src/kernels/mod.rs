@@ -59,6 +59,7 @@ pub mod lone_row_q4k;
 pub mod mask_words;
 pub mod mlx_affine;
 pub mod moe;
+pub mod muse_glimmer;
 pub mod mx_quantize;
 pub mod mxfp4_w4a8;
 pub mod norm_row;

@@ -137,6 +137,13 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             program.file,
         ));
     }
+    // **Muse Glimmer's attention programs** (ADR-0016 amendment of 2026-12-19): Gemma 4's emitter at heads of 128.
+    if let Some(program) = kernels::attention_flash_wide::muse_attention_program(kernel) {
+        return Some((
+            kernels::attention_flash_wide::write_muse_attention(program.shape),
+            program.file,
+        ));
+    }
     if let Some(program) = kernels::attention_flash_wide::gemma4_grid_attention_program(kernel) {
         return Some((
             kernels::attention_flash_wide::write_gemma4_grid_attention(program.shape),
@@ -888,6 +895,20 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "gemma4-head-norm" => (
             kernels::gemma4::head_norm(),
             "gemma4_head_norm_gfx1201_v1.s",
+        ),
+        // **Muse Glimmer's own block programs** (ADR-0016 amendment of 2026-12-19, kind 18): its norm is Gemma 4's
+        // program at its own layout.
+        "muse-glimmer-norm" => (
+            kernels::gemma4::norm_muse(),
+            "muse_glimmer_norm_gfx1201_v1.s",
+        ),
+        "muse-glimmer-head-norm" => (
+            kernels::muse_glimmer::head_norm(),
+            "muse_glimmer_head_norm_gfx1201_v1.s",
+        ),
+        "muse-glimmer-gate" => (
+            kernels::muse_glimmer::gate(),
+            "muse_glimmer_gate_gfx1201_v1.s",
         ),
         "gemma4-gelu-gate" => (
             kernels::gemma4::gelu_gate(),
@@ -1945,6 +1966,22 @@ const EVERY: &[(&str, &str)] = &[
     ("gemma4-norm", "gemma4_norm"),
     ("gemma4-norm-wide", "gemma4_norm_wide"),
     ("gemma4-head-norm", "gemma4_head_norm"),
+    ("muse-glimmer-norm", "muse_glimmer_norm"),
+    ("muse-glimmer-head-norm", "muse_glimmer_head_norm"),
+    ("muse-glimmer-gate", "muse_glimmer_gate"),
+    (
+        "muse-glimmer-attention-sliding",
+        "muse_glimmer_attention_sliding",
+    ),
+    ("muse-glimmer-attention-full", "muse_glimmer_attention_full"),
+    (
+        "muse-glimmer-attention-rank-sliding",
+        "muse_glimmer_attention_rank_sliding",
+    ),
+    (
+        "muse-glimmer-attention-rank-full",
+        "muse_glimmer_attention_rank_full",
+    ),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
     (
         "gemma4-attention-tiled-sliding",

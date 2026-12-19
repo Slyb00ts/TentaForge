@@ -34,6 +34,12 @@ struct NormLayout {
     /// The first register of the second norm's weights, fetched with the first norm's loads, or `None` where the
     /// second norm fetches them into the first's registers once the first is stored.
     seconds: Option<u32>,
+    /// The first register of a folded norm's received partial ([`NORM_FOLD_FLAG`]), one a lane's value, then one
+    /// scratch register.
+    fold: u32,
+    /// **Whether the second norm reads its own ε** (Muse Glimmer's: the post-norms' 1e-8 before the pre-norms' 1e-5):
+    /// the word at [`NORM_SECOND_EPSILON`], where the first norm reads `0x28`'s.
+    second_epsilon: bool,
 }
 
 impl NormLayout {
@@ -49,6 +55,8 @@ const NORM_NARROW: NormLayout = NormLayout {
     values: 8,
     adds: 67,
     seconds: None,
+    fold: 30,
+    second_epsilon: false,
 };
 
 /// The wide norm's: `v[82:102]` the values (above every register another stage takes), `v[52:72]` the weights (the pool's
@@ -59,6 +67,25 @@ const NORM_WIDE: NormLayout = NormLayout {
     values: 82,
     adds: 103,
     seconds: Some(124),
+    fold: 30,
+    second_epsilon: false,
+};
+
+/// The widest segment Muse Glimmer's norm takes: twenty-six values a lane (Muse Glimmer 1.5 30B's hidden row of 6,656).
+pub const NORM_MUSE_WIDEST: u32 = 6656;
+/// **Where Muse Glimmer's norm reads its second norm's ε** (the bits of an `f32`): the last word of the block.
+pub const NORM_SECOND_EPSILON: u32 = 0x7c;
+
+/// **Muse Glimmer's norm**: `v[82:107]` the values, `v[52:77]` the weights, `v[108:133]` the added output, `v[134:159]`
+/// the second norm's weights (fetched with the first's loads), `v[160:185]` a folded norm's received partial and `v186`
+/// its scratch; the second norm reads its own ε.
+const NORM_MUSE: NormLayout = NormLayout {
+    widest: NORM_MUSE_WIDEST,
+    values: 82,
+    adds: 108,
+    seconds: Some(134),
+    fold: 160,
+    second_epsilon: true,
 };
 /// Threads of the GELU gate's workgroup: one value a lane.
 pub const GELU_THREADS: u32 = 256;
@@ -125,6 +152,14 @@ pub fn norm_wide() -> String {
     norm_program(NORM_WIDE, "gemma4_norm_wide_gfx1201_v1.s")
 }
 
+/// **Muse Glimmer's norm** (ADR-0016 amendment of 2026-12-19, kind 18): [`norm`]'s program for segments up to
+/// [`NORM_MUSE_WIDEST`] (the 30B's hidden row), its second norm reading its own ε at [`NORM_SECOND_EPSILON`] (the
+/// sandwich's `h += norm(o; 1e-8) · w_post`, then `x' = norm(h; 1e-5) · w_pre`). Its arithmetic is [`norm`]'s,
+/// instruction for instruction.
+pub fn norm_muse() -> String {
+    norm_program(NORM_MUSE, "muse_glimmer_norm_gfx1201_v1.s")
+}
+
 /// The norm's program over `layout`, written to `file`.
 #[allow(clippy::too_many_lines)]
 fn norm_program(layout: NormLayout, file: &str) -> String {
@@ -164,6 +199,12 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
     out.line("s_load_dwordx4 s[44:47], s[0:1], 0x68");
     out.comment("s58 the input's segments a row, or 0 where the input's segments lie back to back");
     out.line("s_load_dword s58, s[0:1], 0x78");
+    if layout.second_epsilon {
+        out.comment("s62 the second norm's epsilon");
+        out.line(&format!(
+            "s_load_dword s62, s[0:1], {NORM_SECOND_EPSILON:#x}"
+        ));
+    }
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_ge_u32 s61, s12");
     out.line("s_cbranch_scc1 .Ln_end");
@@ -222,7 +263,7 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
     }
     out.line("s_wait_loadcnt 0x0");
     norm_fold_add(&mut out, layout);
-    norm_reduce(&mut out, layout, "a", 0);
+    norm_reduce(&mut out, layout, "a", 0, "s14");
     out.line("s_wait_kmcnt 0x0");
     norm_apply(
         &mut out,
@@ -243,7 +284,13 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
         out.line("s_wait_loadcnt 0x0");
         NORM_WEIGHTS
     };
-    norm_reduce(&mut out, layout, "b", NORM_SECOND_SUMS);
+    norm_reduce(
+        &mut out,
+        layout,
+        "b",
+        NORM_SECOND_SUMS,
+        if layout.second_epsilon { "s62" } else { "s14" },
+    );
     norm_apply(
         &mut out, layout, "b", "s[32:33]", "s[34:35]", false, seconds,
     );
@@ -337,12 +384,20 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
 /// **The received partial's registers of a folded norm** ([`NORM_FOLD_FLAG`]): `v30` up, a lane's values, then one
 /// scratch register, below the weights at `v52` (the wide norm's 21 and its scratch end at `v51`); nothing between the
 /// loads and the fold's add writes them (the weights' offset is `v29`, the reduction's words `v24` to `v28`).
-const fn fold_registers(_layout: NormLayout) -> u32 {
-    30
+const fn fold_registers(layout: NormLayout) -> u32 {
+    layout.fold
 }
 
 const _: () = assert!(fold_registers(NORM_WIDE) + NORM_WIDE.lanes() < NORM_WEIGHTS);
 const _: () = assert!(fold_registers(NORM_NARROW) + NORM_NARROW.lanes() < NORM_WEIGHTS);
+// (Muse Glimmer's received partial lies above the second norm's weights, below the 256 registers of a wave)
+const _: () = assert!(
+    NORM_WEIGHTS + NORM_MUSE.lanes() <= NORM_MUSE.values
+        && NORM_MUSE.values + NORM_MUSE.lanes() <= NORM_MUSE.adds
+        && NORM_MUSE.adds + NORM_MUSE.lanes() == 134
+        && 134 + NORM_MUSE.lanes() <= fold_registers(NORM_MUSE)
+        && fold_registers(NORM_MUSE) + NORM_MUSE.lanes() < 255
+);
 
 /// **A folded norm's received loads**, issued beside the input's ([`NORM_FOLD_FLAG`]): `s[28:29]` the received partial,
 /// `s30` its forms; `f32` values at the input's offsets, or BF16 values at half of them.
@@ -1126,7 +1181,7 @@ fn norm_fetch(
 /// **One norm's `r` into `v28`**: the squares of the lane's values (already in its registers) added in ascending
 /// order, the wave's by the xor butterfly, the eight waves' through the group segment at `sums` by the fixed tree,
 /// then `r = 1 / sqrt(sum / W + eps)`.
-fn norm_reduce(out: &mut Source, layout: NormLayout, stage: &str, sums: u32) {
+fn norm_reduce(out: &mut Source, layout: NormLayout, stage: &str, sums: u32, epsilon: &str) {
     let (sum, scratch) = (24, 25);
     out.line(&format!("v_mov_b32 v{sum}, 0"));
     for j in 0..layout.lanes() {
@@ -1173,7 +1228,7 @@ fn norm_reduce(out: &mut Source, layout: NormLayout, stage: &str, sums: u32) {
     out.comment("r = 1 / sqrt(sum / W + eps)");
     out.line("v_mov_b32 v26, s16");
     divide_f32(out, 27, sum, 26, [40, 41, 42, 43, 44]);
-    out.line("v_add_f32 v27, s14, v27");
+    out.line(&format!("v_add_f32 v27, {epsilon}, v27"));
     out.line("v_sqrt_f32 v27, v27");
     out.line("v_mov_b32 v26, 1.0");
     divide_f32(out, 28, 26, 27, [40, 41, 42, 43, 44]);

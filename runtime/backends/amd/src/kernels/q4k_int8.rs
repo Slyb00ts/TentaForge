@@ -1,6 +1,6 @@
 //! **Muse Glimmer's `Q4_K` product over per-token INT8 activations** (the owner's word of 2026-12-19, ADR-0050
 //! amendment of 2026-12-19; the release's trained recipe, `qat_quantization_spec.json`'s INT4w / INT8a): a token's
-//! half-precision activations quantized to symmetric eight-bit codes under one half-precision scale, each superblock's
+//! binary32 activations quantized to symmetric eight-bit codes under one half-precision scale, each superblock's
 //! code sum beside them ([`q4k_int8_quantize`]), and a plane of one-run `Q4_K` superblocks multiplied by them on the
 //! integer matrix instruction ([`q4k_int8_product`]). The definition is `tenta_quant::token_int8`'s, every backend's and
 //! the oracle's, bit for bit: a superblock's interior is one exact integer and a row's superblocks one chain in order,
@@ -37,7 +37,7 @@ const DIRECT_ROWS: usize = 32;
 /// **The tile a pass of `tokens` tokens runs**: the widest whose tokens divide the pass. `None` where `tokens` is not a
 /// nonzero multiple of [`Q4K_INT8_TOKENS`]. Every tile answers a row the same bits, so the choice moves none.
 pub(crate) fn q4k_int8_tile(tokens: usize) -> Option<(usize, Program)> {
-    if tokens == 0 {
+    if tokens == 0 || !tokens.is_multiple_of(Q4K_INT8_TOKENS) {
         return None;
     }
     TILES
@@ -45,65 +45,57 @@ pub(crate) fn q4k_int8_tile(tokens: usize) -> Option<(usize, Program)> {
         .find(|(width, _)| tokens.is_multiple_of(*width))
 }
 
-/// **The buffers of a pass's eight-bit activations**, by address: the partial maxima (`f32`, eight a token), the codes
-/// (a byte a value, the eight-bit tile's fragment order), the token scales (`f32`) and the superblock code sums
-/// (`f32 [16-token group][superblock][16]`).
+/// **The buffers of a pass's eight-bit activations**, by address: the codes (a byte a value, the eight-bit tile's
+/// fragment order), the token scales (`f32`) and the superblock code sums (`f32 [16-token group][superblock][16]`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Int8Activations {
-    pub(crate) maxima: u64,
     pub(crate) codes: u64,
     pub(crate) scales: u64,
     pub(crate) sums: u64,
 }
 
-/// **The bytes of a pass's eight-bit activations** over `tokens` tokens of `columns` values:
-/// `[maxima, codes, scales, sums]`.
-pub(crate) const fn q4k_int8_activation_bytes(columns: usize, tokens: usize) -> [usize; 4] {
+/// **The bytes of a pass's eight-bit activations** over `tokens` tokens of `columns` values: `[codes, scales, sums]`.
+pub(crate) const fn q4k_int8_activation_bytes(columns: usize, tokens: usize) -> [usize; 3] {
     [
-        tokens * super::schedule::W4A8_QUANTIZE_PARTS * 4,
         tokens * columns,
         tokens * 4,
         tokens * (columns / SUPERBLOCK) * 4,
     ]
 }
 
-/// **The quantization of the `tokens`-token half-precision tile at `tile`** (`columns` a token, whole superblocks;
-/// `tokens` whole sixteen-token groups): each token's largest magnitude over the parts, then its scale, codes and
-/// superblock sums.
+/// The widest row the quantizer takes (kernel-forge's `q4k_int8::QUANTIZE_WIDEST`).
+pub(crate) const Q4K_INT8_QUANTIZE_WIDEST: usize = 20_480;
+
+/// **The quantization of `tokens` binary32 rows at `rows`** (`columns` values a row, whole superblocks, at most
+/// [`Q4K_INT8_QUANTIZE_WIDEST`]; `stride` values between two rows, zero `columns`): each token's scale, codes and
+/// superblock sums, one workgroup a token (`tenta_quant::token_int8::quantize_token_int8`'s bits). `None` where the
+/// row is not whole superblocks or past the widest.
 pub(crate) fn q4k_int8_quantize(
-    tile: u64,
+    rows: u64,
     activations: Int8Activations,
-    columns: usize,
+    (columns, stride): (usize, usize),
     tokens: usize,
-) -> [Dispatch; 2] {
-    let steps = (columns / SUPERBLOCK) as u64;
-    let parts = super::schedule::W4A8_QUANTIZE_PARTS as u64;
-    let workgroups = (tokens / Q4K_INT8_TOKENS) as u32 * parts as u32;
-    [
-        Dispatch {
-            program: Program::MxActivationFp8Maximum,
-            barrier: true,
-            workgroups,
-            arguments: vec![
-                (0, tile),
-                (8, activations.maxima),
-                (24, steps | (parts << 32)),
-            ],
-        },
-        Dispatch {
-            program: Program::Q4kInt8Quantize,
-            barrier: true,
-            workgroups,
-            arguments: vec![
-                (0, tile),
-                (8, activations.codes),
-                (16, activations.scales),
-                (24, steps | (parts << 32)),
-                (32, activations.maxima),
-                (40, activations.sums),
-            ],
-        },
-    ]
+) -> Option<Dispatch> {
+    if columns == 0
+        || !columns.is_multiple_of(SUPERBLOCK)
+        || columns > Q4K_INT8_QUANTIZE_WIDEST
+        || (stride != 0 && stride < columns)
+        || tokens == 0
+    {
+        return None;
+    }
+    Some(Dispatch {
+        program: Program::Q4kInt8Quantize,
+        barrier: true,
+        workgroups: u32::try_from(tokens).ok()?,
+        arguments: vec![
+            (0, activations.codes),
+            (8, rows),
+            (16, activations.scales),
+            (24, activations.sums),
+            (32, columns as u64 | ((stride as u64) << 32)),
+        ],
+    })
 }
 
 /// **The product's dispatch** (`live` the pass's tokens the engine reads, the rest padding whose outputs are not

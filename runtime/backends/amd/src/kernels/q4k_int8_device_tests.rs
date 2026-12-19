@@ -119,30 +119,6 @@ fn tokens(columns: usize, seed: u64) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// **Where token `t`'s column `c` sits in the lane-major half tile** (`gemm::reference_half_activation_tile`'s), in
-/// bytes.
-fn tile_at(t: usize, c: usize, columns: usize) -> usize {
-    let slot = [0, 2, 1, 3, 4, 6, 5, 7][c % 8];
-    (t / 16) * columns * 32
-        + (t % 16) * 16
-        + (c / 128) * 4_096
-        + ((c / 16) % 8) * 512
-        + ((c / 8) % 2) * 256
-        + slot * 2
-}
-
-/// The lane-major half tile of the tokens, a NaN kept a NaN (`gemm::half_bits` writes it as an infinity).
-fn tile(values: &[Vec<f32>], columns: usize) -> Vec<u8> {
-    let mut bytes = vec![0_u8; values.len() * columns * 2];
-    for (t, token) in values.iter().enumerate() {
-        for (c, &value) in token.iter().enumerate() {
-            let at = tile_at(t, c, columns);
-            bytes[at..at + 2].copy_from_slice(&tenta_quant::f32_to_fp16(value).to_le_bytes());
-        }
-    }
-    bytes
-}
-
 fn upload(runner: &DispatchRunner, bytes: &[u8]) -> MemoryBuffer {
     let mut buffer = runner
         .allocate_device(bytes.len().max(4) as u64)
@@ -160,7 +136,7 @@ fn same(a: f32, b: f32) -> bool {
     a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
 }
 
-/// **One pass on the card**: the tile of `values` quantized, then the product; the output, the scales and the sums.
+/// **One pass on the card**: the `f32` rows of `values` quantized, then the product; the output, the scales and the sums.
 struct Pass {
     output: Vec<f32>,
     scales: Vec<f32>,
@@ -173,17 +149,24 @@ fn run_pass(
     values: &[Vec<f32>],
 ) -> Pass {
     let (rows, columns, count) = (plane.rows, plane.columns, values.len());
-    let tile = upload(runner, &tile(values, columns));
-    let [maxima, codes, scales, sums] = q4k_int8_activation_bytes(columns, count);
-    let buffers = [maxima, codes, scales, sums].map(|bytes| zeros(runner, bytes));
+    let flat: Vec<u8> = values
+        .iter()
+        .flatten()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let input = upload(runner, &flat);
+    let [codes, scales, sums] = q4k_int8_activation_bytes(columns, count);
+    let buffers = [codes, scales, sums].map(|bytes| zeros(runner, bytes));
     let activations = Int8Activations {
-        maxima: buffers[0].va(),
-        codes: buffers[1].va(),
-        scales: buffers[2].va(),
-        sums: buffers[3].va(),
+        codes: buffers[0].va(),
+        scales: buffers[1].va(),
+        sums: buffers[2].va(),
     };
     let output = zeros(runner, count * rows * 4);
-    let mut plan = q4k_int8_quantize(tile.va(), activations, columns, count).to_vec();
+    let mut plan = vec![
+        q4k_int8_quantize(input.va(), activations, (columns, 0), count)
+            .expect("an admitted quantizer"),
+    ];
     plan.push(
         q4k_int8_product(
             plane,
@@ -197,8 +180,8 @@ fn run_pass(
     runner.submit(&plan).expect("the pass runs");
     Pass {
         output: output.read_f32(0, count * rows).expect("read"),
-        scales: buffers[2].read_f32(0, count).expect("read"),
-        sums: buffers[3].read_f32(0, sums / 4).expect("read"),
+        scales: buffers[1].read_f32(0, count).expect("read"),
+        sums: buffers[2].read_f32(0, sums / 4).expect("read"),
     }
 }
 

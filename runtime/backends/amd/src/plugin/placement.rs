@@ -153,8 +153,7 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
     // read `tenta_pool_runtime::KvRows` of the shape `tenta_pool_runtime::layered_of` recognises by its layout (ABI 75)
     // first, and every other word refuses a shape that states one: a size by the roads it has, a layout of no size by
     // the shared sentence (`tenta_pool_runtime::LAYOUT_OF_NO_SIZE`)
-    if tenta_pool_runtime::layered_of(repr)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
+    if crate::kernels::gemma4::muse::layered_on_gemma4_road(repr)
         .map_err(unanswered)?
         .is_some()
     {
@@ -367,8 +366,7 @@ pub(crate) const GEMMA4_PRICED_BY_ITS_ROWS: &str = "a Gemma 4 text shape (profil
 /// **The shape a precision plan is resolved against** (ABI 22): a Gemma 4 shape's honest one, every other shape as
 /// [`shape_of`] reads it.
 pub(crate) fn plan_shape(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
-    tenta_pool_runtime::layered_of(repr)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
+    crate::kernels::gemma4::muse::layered_on_gemma4_road(repr)
         .map_err(unanswered)?
         .map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
 }
@@ -570,9 +568,8 @@ pub(crate) fn kv_block_bytes(
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
-    if let Some((shape, block)) = tenta_pool_runtime::layered_of(repr)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(unanswered)?
+    if let Some((shape, block)) =
+        crate::kernels::gemma4::muse::layered_on_gemma4_road(repr).map_err(unanswered)?
     {
         // a shape a layer of which no tiled attention program is written for is refused by name before any pool is cut
         let rows = tenta_pool_runtime::KvRows::of(&shape)
@@ -1003,9 +1000,8 @@ fn gemma4_tensor_placement(
     use tenta_device::plugin::repr::TensorPlacementRepr as Rank;
     let refused = |why: String| AmdPluginRefusal::SpanRefused(why);
     let word = |value: usize| u32::try_from(value).map_err(|_| unanswered("a figure past u32"));
-    let Some((shape, block)) = tenta_pool_runtime::layered_of(repr)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(unanswered)?
+    let Some((shape, block)) =
+        crate::kernels::gemma4::muse::layered_on_gemma4_road(repr).map_err(unanswered)?
     else {
         return Err(unanswered(tenta_pool_runtime::LAYOUT_OF_NO_SIZE));
     };

@@ -24,12 +24,15 @@
 //! - `decode-activation`: native or FP8 E4M3 (`parameters[0]` zero, one scale a token): every MXFP4
 //!   product of a step or verify pass reads its input rounded to E4M3 under the token's scale
 //!   `max |x| / 448` (TF-P02-104, the W4A8 decode numerics); a prompt pass keeps the prompt part's;
+//! - `prompt-activation` and `decode-activation` also `INT8` (no parameter): Muse Glimmer's per-token eight-bit
+//!   activations (`tenta_quant::token_int8`, ADR-0050 amendment of 2026-12-19), each role its pass's alone, computed on
+//!   Muse Glimmer's shape alone;
 //! - `weight-storage` and `recurrent-state`: native only.
 
 use crate::kernels::catalogue::CacheStreams;
 use crate::kernels::precision::{
     DecodeActivation, DecodePrecision, Demands, GroupExchange, ModelPrecision, Outcome, Planned,
-    PromptPrecision,
+    PromptPrecision, TokenInt8,
 };
 use tenta_device::plugin::repr::{
     PrecisionCapabilityRepr as Row, PrecisionRoleRepr as Role, precision_role as role,
@@ -40,7 +43,7 @@ const F32: u32 = 0;
 /// Fixed code 1: BF16, the tensor group's default exchange (ADR-0050 amendment of 2026-11-08).
 const BF16: u32 = 1;
 use tenta_core_types::encoding_code::{
-    PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_MXFP4 as MXFP4,
+    PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8, PLAN_MXFP4 as MXFP4,
 };
 /// The BF16 rerank's candidates a slice (TF-P02-095 S19).
 const RERANK_CANDIDATES: u64 = 16;
@@ -49,8 +52,12 @@ const RERANK_CANDIDATES: u64 = 16;
 pub(crate) fn capability_rows() -> Vec<Row> {
     vec![
         Row::native(role::WEIGHT_STORAGE),
-        Row::native(role::PROMPT_ACTIVATION).with(FP8_E4M3),
-        Row::native(role::DECODE_ACTIVATION).with(FP8_E4M3),
+        Row::native(role::PROMPT_ACTIVATION)
+            .with(FP8_E4M3)
+            .with(INT8),
+        Row::native(role::DECODE_ACTIVATION)
+            .with(FP8_E4M3)
+            .with(INT8),
         Row::native(role::VOCABULARY_HEAD).with(MXFP4),
         Row::native(role::ATTENTION_QK).with(FP8_E4M3),
         Row::native(role::ATTENTION_PV).with(FP8_E4M3),
@@ -319,12 +326,35 @@ pub(crate) fn resolve_plan(
             entry.parameters
         ))
     };
+    // **Muse Glimmer's per-token eight-bit activations** (ADR-0050 amendment of 2026-12-19): `INT8` with no parameter on
+    // an activation role, its pass's alone, computed on Muse Glimmer's shape alone; a required one on any other shape (or
+    // on a shape the caller does not know) is refused by name
+    let int8_asked = |entry: &Role| entry.encoding == INT8 && entry.parameters == [0; 4];
+    let int8_runs = shape.is_some_and(crate::kernels::gemma4::muse::shape_reads_as_muse);
+    for id in [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION] {
+        if let Some(entry) = named(id)
+            && int8_asked(entry)
+            && !int8_runs
+            && entry.requirement == Role::REQUIRED
+        {
+            return refuse(
+                entry,
+                "computes for Muse Glimmer's products alone (ADR-0050 amendment of 2026-12-19)",
+            );
+        }
+    }
+    let token_int8 = TokenInt8 {
+        prompt: int8_runs && named(role::PROMPT_ACTIVATION).is_some_and(int8_asked),
+        decode: int8_runs && named(role::DECODE_ACTIVATION).is_some_and(int8_asked),
+    };
     // **The prompt mode**: the activation role decides it; the attention roles follow.
     let prompt = match named(role::PROMPT_ACTIVATION) {
         Some(entry) if entry.encoding == FP8_E4M3 && entry.parameters[0] == 0 => {
             PromptPrecision::Fp8
         }
-        Some(entry) if entry.encoding == Role::NATIVE => PromptPrecision::Exact,
+        Some(entry) if entry.encoding == Role::NATIVE || int8_asked(entry) => {
+            PromptPrecision::Exact
+        }
         Some(entry) if entry.requirement == Role::REQUIRED => {
             return refuse(entry, "does not compute");
         }
@@ -341,7 +371,9 @@ pub(crate) fn resolve_plan(
         Some(entry) if entry.encoding == FP8_E4M3 && entry.parameters == [0; 4] => {
             DecodeActivation::Fp8
         }
-        Some(entry) if entry.encoding == Role::NATIVE => DecodeActivation::Exact,
+        Some(entry) if entry.encoding == Role::NATIVE || int8_asked(entry) => {
+            DecodeActivation::Exact
+        }
         Some(entry) if entry.requirement == Role::REQUIRED => {
             return refuse(entry, "does not compute");
         }
@@ -503,6 +535,7 @@ pub(crate) fn resolve_plan(
         // naming the role is asking it: its one spelling is `tenta-device`'s admission rule
         lone_decode_row: named(role::LONE_DECODE_ROW).is_some(),
         delta_split: named(role::DELTA_RULE_PRODUCT).is_some(),
+        token_int8,
     };
     // **The answer to each entry**: what this backend will compute, before the engines decide the
     // parts they decide (the weights streaming, a drafter attaching).
@@ -635,6 +668,14 @@ fn planned_answer(
         Role::answer(entry, encoding, [0; 4], reason)
     };
     match entry.role {
+        role::PROMPT_ACTIVATION if planned.token_int8.prompt => honoured(INT8, [0; 4]),
+        role::DECODE_ACTIVATION if planned.token_int8.decode => honoured(INT8, [0; 4]),
+        // (an `INT8` word on a shape that is not Muse Glimmer's: not in this model)
+        role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
+            if entry.encoding == INT8 && entry.parameters == [0; 4] =>
+        {
+            Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_IN_MODEL)
+        }
         role::PROMPT_ACTIVATION => honoured(prompt_code, [0; 4]),
         role::DECODE_ACTIVATION => honoured(
             if planned.decode_activation == DecodeActivation::Fp8 {
@@ -812,6 +853,9 @@ pub(crate) struct ModelReport {
     /// verify on (`side_reading_model_verifies`); zero answers no entry, so every other model verifies as it did, the
     /// host limiting no round to lanes: set by the model.
     pub verify_lanes: u64,
+    /// **Which passes' products read Muse Glimmer's per-token eight-bit activations** (ADR-0050 amendment of 2026-12-19):
+    /// what its engine admitted over its planes, set by the model; neither for any other model.
+    pub token_int8: TokenInt8,
 }
 
 impl ModelReport {
@@ -849,6 +893,7 @@ impl ModelReport {
             pass,
             attention_exact: false,
             verify_lanes: 0,
+            token_int8: TokenInt8::NONE,
         }
     }
 }
@@ -991,7 +1036,22 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                 };
                 Role::answer(&base, encoding, parameters, reason)
             };
+            // (an `INT8` word asked of an activation role)
+            let int8_asked =
+                asked.is_some_and(|entry| entry.encoding == INT8 && entry.parameters == [0; 4]);
             match row.role {
+                // **Muse Glimmer's eight-bit activations** (ADR-0050 amendment of 2026-12-19): each pass's as its engine
+                // runs it; asked of a model that runs it not (another model, or a plane off the trained grid), not in
+                // the model
+                role::PROMPT_ACTIVATION if report.token_int8.prompt => {
+                    settle(INT8, [0; 4], Role::REASON_NOT_COMPUTED)
+                }
+                role::DECODE_ACTIVATION if report.token_int8.decode => {
+                    settle(INT8, [0; 4], Role::REASON_NOT_COMPUTED)
+                }
+                role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION if int8_asked => {
+                    settle(Role::NATIVE, [0; 4], Role::REASON_NOT_IN_MODEL)
+                }
                 role::ATTENTION_QK | role::ATTENTION_PV if report.attention_exact => {
                     settle(Role::NATIVE, [0; 4], Role::REASON_COUPLED)
                 }
@@ -2114,27 +2174,69 @@ mod tests {
         assert_eq!(reason(true), Role::REASON_NOT_COMPUTED);
     }
 
-    /// **`--prompt-precision w8a8` is refused by name here** (the Apple GPU's W8A8 prompt product, a required `int8` prompt
-    /// activation): the AMD prompt-activation row does not advertise `int8`, so the required entry is refused and a preferred
-    /// one answered native.
+    /// **`INT8` on an activation role is Muse Glimmer's per-token eight-bit activations, its pass's alone** (ADR-0050
+    /// amendment of 2026-12-19): on the 30B's shape each role's word sets its pass alone, answered `INT8` and honoured; on
+    /// Gemma 4's 12B (and on a shape the caller does not know) a required one is refused by name (`--prompt-precision
+    /// w8a8`, the Apple GPU's W8A8 prompt, among them) and a preferred one answered native, not in the model.
     ///
-    /// **Mutation caught:** `int8` added to the row, or a required uncomputed prompt activation run as the exact one.
+    /// **Mutation caught:** one role's word setting both passes, `INT8` run on another model's shape, or a required
+    /// uncomputed prompt activation run as the exact one.
     #[test]
-    fn a_required_int8_prompt_activation_is_refused() {
+    fn int8_activations_are_muse_glimmers_alone_each_pass_its_own() {
         let int8 = tenta_core_types::encoding_code::PLAN_INT8;
-        assert!(capability_rows().iter().all(|row| !row.computes(int8)));
-        let why = resolve_plan(
-            &[request(role::PROMPT_ACTIVATION, Role::REQUIRED, int8)],
-            None,
-        )
-        .expect_err("refused");
-        assert!(why.contains("prompt-activation"), "{why}");
-        let (_, answers) = resolve_plan(
-            &[request(role::PROMPT_ACTIVATION, Role::PREFERRED, int8)],
-            None,
-        )
-        .expect("preferred");
-        assert_eq!(answers[0].encoding, Role::NATIVE);
+        for which in [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION] {
+            assert!(
+                capability_rows()
+                    .iter()
+                    .any(|row| row.role == which && row.computes(int8))
+            );
+        }
+        let muse = tenta_execution_artifact::muse_glimmer_30b_block()
+            .model_shape()
+            .expect("the 30B's shape");
+        let twelve = tenta_execution_artifact::gemma4_12b_block()
+            .and_then(|block| block.model_shape())
+            .expect("the 12B's shape");
+        for (which, want) in [
+            (
+                role::PROMPT_ACTIVATION,
+                TokenInt8 {
+                    prompt: true,
+                    decode: false,
+                },
+            ),
+            (
+                role::DECODE_ACTIVATION,
+                TokenInt8 {
+                    prompt: false,
+                    decode: true,
+                },
+            ),
+        ] {
+            let (planned, answers) =
+                resolve_plan(&[request(which, Role::PREFERRED, int8)], Some(&muse))
+                    .expect("the 30B");
+            assert_eq!(planned.token_int8, want);
+            assert_eq!(planned.prompt, PromptPrecision::Exact);
+            assert_eq!(planned.decode_activation, DecodeActivation::Exact);
+            assert_eq!(
+                (answers[0].encoding, answers[0].reason),
+                (int8, Role::REASON_HONOURED)
+            );
+            for shape in [Some(&twelve), None] {
+                let why = resolve_plan(&[request(which, Role::REQUIRED, int8)], shape)
+                    .expect_err("refused");
+                assert!(why.contains(role::name(which).expect("a name")), "{why}");
+                let (planned, answers) =
+                    resolve_plan(&[request(which, Role::PREFERRED, int8)], shape)
+                        .expect("preferred");
+                assert_eq!(planned.token_int8, TokenInt8::NONE);
+                assert_eq!(
+                    (answers[0].encoding, answers[0].reason),
+                    (Role::NATIVE, Role::REASON_NOT_IN_MODEL)
+                );
+            }
+        }
     }
 
     /// **A graph's half storage from a Conv is refused by name here** (the ADR-0050 amendment of 2026-12-04): AMD computes no

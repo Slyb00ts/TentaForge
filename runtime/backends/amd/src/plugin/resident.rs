@@ -1928,6 +1928,15 @@ impl LoadedModel {
                 if engine.gemma4_prompt_outcome().is_some() && !engine.gemma4_eight_bit_attention(cache.fp8_keys)
         );
         report.bf16_exchange = self.tensor && self.engine.tensor_exchange_bf16();
+        // Muse Glimmer's eight-bit activations as its engine admitted them (a group's ranks admit alike: one image)
+        report.token_int8 = match &self.engine {
+            ResidentEngine::Dense(engine) => engine
+                .gemma4_program()
+                .map_or(crate::kernels::precision::TokenInt8::NONE, |program| {
+                    program.muse_int8_roads()
+                }),
+            _ => crate::kernels::precision::TokenInt8::NONE,
+        };
         report.drafter_split = matches!(
             self.stages.last(),
             Some(ResidentEngine::Mixed(engine)) if engine.drafts_split_only()
@@ -10179,6 +10188,9 @@ pub struct PendingLoad {
     weights: WeightsDestination,
     arena: Coverage,
     leaves: LeafLedger,
+    /// **The watch for a Muse Glimmer product plane off the trained grid** (ADR-0050 amendment of 2026-12-19): its
+    /// writes' superblock heads read as they arrive, the plane named at the seal.
+    grid: crate::kernels::gemma4::muse::GridWatch,
     /// **The weight tiers a host set before the first write** (ADR-0040, group 19), or `None`: a
     /// load with none places its weights as every load before ABI 15 did.
     tiers: Option<WeightTiersRepr>,
@@ -10343,6 +10355,7 @@ impl PendingLoad {
             weights: WeightsDestination::Unplanned,
             arena: Coverage::default(),
             leaves,
+            grid: crate::kernels::gemma4::muse::GridWatch::default(),
             tiers: None,
             disk_directory: None,
             unit_homes: None,
@@ -10930,6 +10943,7 @@ impl PendingLoad {
             expected_binding_schema: &expected_binding_schema,
         };
         ResidentMetadata::decode(&self.metadata.bytes, &context)
+            .map(crate::kernels::gemma4::muse::onto_gemma4_road)
             .map_err(|error| manifest_refusal(&error))
     }
 
@@ -11299,6 +11313,7 @@ impl PendingLoad {
             budget,
             None,
             self.precision.w4a8(),
+            self.precision.token_int8,
             cache,
         )
         .map_err(|error| load_refusal(&error))?;
@@ -11463,6 +11478,9 @@ impl PendingLoad {
                 }),
                 // (the FP8 prompt products where the model's precision names them, each rank over its own planes)
                 self.precision.w4a8(),
+                // (Muse Glimmer's eight-bit activations: a row-parallel input's scale is the rank's slice's, ADR-0049
+                // amendment of 2026-12-19, decision 3)
+                self.precision.token_int8,
                 cache,
             )
             .map_err(|error| load_refusal(&error))?;
@@ -12757,11 +12775,28 @@ impl PendingLoad {
         let threads = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .min(MAX_VERIFY_THREADS);
+        // (a Muse Glimmer product plane's superblock heads read beside the hash, `GridWatch`)
+        let watched = self.manifest.tensors.get(index).and_then(|tensor| {
+            crate::kernels::gemma4::muse::GridWatch::watches(
+                &self.manifest.profile.name,
+                (&tensor.name, tensor.encoding, tensor.span),
+            )
+            .then(|| (tensor.name.clone(), offset - tensor.offset))
+        });
+        let mut grid = std::mem::take(&mut self.grid);
         let (leaves, placed) = std::thread::scope(|scope| {
             let hashing = scope.spawn(|| chunk_leaves_parallel(bytes, threads));
+            let watching = watched.as_ref().map(|(name, relative)| {
+                let grid = &mut grid;
+                scope.spawn(move || grid.watch((index, name), *relative, bytes, threads))
+            });
             let placed = self.place_weights(offset, bytes);
+            if let Some(watching) = watching {
+                let _ = watching.join();
+            }
             (hashing.join(), placed)
         });
+        self.grid = grid;
         let leaves = leaves.map_err(|_| {
             AmdPluginRefusal::ModelManifest("a weights hash worker panicked".to_owned())
         })?;
@@ -13098,7 +13133,7 @@ impl PendingLoad {
                     } => {
                         covered(&gemma4_sources)?;
                         engine
-                            .make_gemma4_resident(&constants.bytes)
+                            .make_gemma4_resident(&constants.bytes, self.grid.off_grid())
                             .map_err(|error| load_refusal(&error))?;
                         let vocabulary = engine.vocabulary();
                         (engine, vocabulary, shape)
@@ -13201,7 +13236,7 @@ impl PendingLoad {
                         let mut vocabulary = 0;
                         for (mut engine, _) in engines {
                             engine
-                                .make_gemma4_resident(&constants.bytes)
+                                .make_gemma4_resident(&constants.bytes, self.grid.off_grid())
                                 .map_err(|error| load_refusal(&error))?;
                             vocabulary = engine.vocabulary();
                             built.push(ResidentEngine::Dense(engine));
@@ -15586,6 +15621,7 @@ mod tests {
             weights,
             arena: Coverage::default(),
             leaves: LeafLedger::default(),
+            grid: crate::kernels::gemma4::muse::GridWatch::default(),
             tiers: None,
             disk_directory: None,
             unit_homes: None,

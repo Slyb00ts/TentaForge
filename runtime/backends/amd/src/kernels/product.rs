@@ -826,7 +826,7 @@ pub const fn q4k_step_rows_per_group(program: Program) -> usize {
 ///
 /// # Errors
 /// A width that is not 16, 32 or a power of two of 64-token tiles, a plane that is not `Kind::Q4` at 144-byte
-/// steps, or rows that are not whole 128-row groups.
+/// steps, or rows that are not whole 64-row groups.
 pub fn q4k_step_product(
     plane: Plane,
     weights: u64,
@@ -841,12 +841,13 @@ pub fn q4k_step_product(
             plane.kind, plane.block_bytes
         )));
     }
-    if !plane.rows.is_multiple_of(128)
+    // (whole workgroups of the widest tile's rows: Muse Glimmer's head of 202,048 rows is whole groups of 64, not 128)
+    if !plane.rows.is_multiple_of(Q4K_STEP_SHARED_ROWS_PER_GROUP)
         || !plane.columns.is_multiple_of(Q4K_STEP_PAIR_COLUMNS)
         || plane.columns == 0
     {
         return Err(invalid(format!(
-            "a Q4_K step product over {} rows of {} columns: whole 128-row groups of an even count of 256-column steps",
+            "a Q4_K step product over {} rows of {} columns: whole 64-row groups of an even count of 256-column steps",
             plane.rows, plane.columns
         )));
     }

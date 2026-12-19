@@ -306,6 +306,13 @@ mod moe_route;
 mod moe_route_e256_shared;
 mod moe_route_partials_e256;
 mod moe_route_partials_e256_rows;
+mod muse_glimmer_attention_full;
+mod muse_glimmer_attention_rank_full;
+mod muse_glimmer_attention_rank_sliding;
+mod muse_glimmer_attention_sliding;
+mod muse_glimmer_gate;
+mod muse_glimmer_head_norm;
+mod muse_glimmer_norm;
 mod mx_activation_fp8;
 mod mx_activation_fp8_maximum;
 mod mx_quantize_half;
@@ -872,6 +879,13 @@ pub enum Instruction {
     Gemma4NormProgram,
     Gemma4NormWideProgram,
     Gemma4HeadNormProgram,
+    MuseGlimmerNormProgram,
+    MuseGlimmerHeadNormProgram,
+    MuseGlimmerGateProgram,
+    MuseGlimmerAttentionSlidingProgram,
+    MuseGlimmerAttentionFullProgram,
+    MuseGlimmerAttentionRankSlidingProgram,
+    MuseGlimmerAttentionRankFullProgram,
     Gemma4Mxfp4W4a8RowsProgram,
     Gemma4GeluGateProgram,
     Gemma4AttentionTiledSlidingProgram,
@@ -8941,6 +8955,34 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_norm_wide::program());
                 return Ok(());
             }
+            Instruction::MuseGlimmerNormProgram => {
+                output.extend_from_slice(&muse_glimmer_norm::program());
+                return Ok(());
+            }
+            Instruction::MuseGlimmerHeadNormProgram => {
+                output.extend_from_slice(&muse_glimmer_head_norm::program());
+                return Ok(());
+            }
+            Instruction::MuseGlimmerGateProgram => {
+                output.extend_from_slice(&muse_glimmer_gate::program());
+                return Ok(());
+            }
+            Instruction::MuseGlimmerAttentionSlidingProgram => {
+                output.extend_from_slice(&muse_glimmer_attention_sliding::program());
+                return Ok(());
+            }
+            Instruction::MuseGlimmerAttentionFullProgram => {
+                output.extend_from_slice(&muse_glimmer_attention_full::program());
+                return Ok(());
+            }
+            Instruction::MuseGlimmerAttentionRankSlidingProgram => {
+                output.extend_from_slice(&muse_glimmer_attention_rank_sliding::program());
+                return Ok(());
+            }
+            Instruction::MuseGlimmerAttentionRankFullProgram => {
+                output.extend_from_slice(&muse_glimmer_attention_rank_full::program());
+                return Ok(());
+            }
             Instruction::Gemma4HeadNormProgram => {
                 output.extend_from_slice(&gemma4_head_norm::program());
                 return Ok(());
@@ -10910,6 +10952,41 @@ impl Emitter {
     /// **Gemma 4: the wide norm**, segments up to 5,376 (the 31B's hidden row).
     pub fn emit_gemma4_norm_wide(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::NormWide)
+    }
+
+    /// **The norm of Muse Glimmer's 6,656-wide rows, its two epsilons** (ADR-0016 amendment of 2026-12-19, kind 18).
+    pub fn emit_muse_glimmer_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::MuseNorm)
+    }
+
+    /// **Muse Glimmer's head norm, a wave a head of 128, its rotary over adjacent pairs** (ADR-0016 amendment of 2026-12-19, kind 18).
+    pub fn emit_muse_glimmer_head_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::MuseHeadNorm)
+    }
+
+    /// **Muse Glimmer's gates, the attention's sigmoid and the feed-forward's SwiGLU** (ADR-0016 amendment of 2026-12-19, kind 18).
+    pub fn emit_muse_glimmer_gate(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::MuseGate)
+    }
+
+    /// **Muse Glimmer's sliding layers' attention, 32 heads of 128 over 2 key heads** (ADR-0016 amendment of 2026-12-19, kind 18).
+    pub fn emit_muse_glimmer_attention_sliding(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::MuseAttentionSliding)
+    }
+
+    /// **Muse Glimmer's full layers' attention, 32 heads of 128 over 2 key heads, no window** (ADR-0016 amendment of 2026-12-19, kind 18).
+    pub fn emit_muse_glimmer_attention_full(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::MuseAttentionFull)
+    }
+
+    /// **A pair rank's half of Muse Glimmer's sliding layers' attention, 16 heads over 1 key head** (ADR-0016 amendment of 2026-12-19, kind 18).
+    pub fn emit_muse_glimmer_attention_rank_sliding(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::MuseAttentionRankSliding)
+    }
+
+    /// **A pair rank's half of Muse Glimmer's full layers' attention, 16 heads over 1 key head** (ADR-0016 amendment of 2026-12-19, kind 18).
+    pub fn emit_muse_glimmer_attention_rank_full(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::MuseAttentionRankFull)
     }
 
     /// **Gemma 4: the head norm**, a layer's query, key and value heads, one wave a head.
@@ -12938,6 +13015,34 @@ fn gemma4_norm_program() -> [Instruction; 1] {
 
 fn gemma4_norm_wide_program() -> [Instruction; 1] {
     [Instruction::Gemma4NormWideProgram]
+}
+
+fn muse_glimmer_norm_program() -> [Instruction; 1] {
+    [Instruction::MuseGlimmerNormProgram]
+}
+
+fn muse_glimmer_head_norm_program() -> [Instruction; 1] {
+    [Instruction::MuseGlimmerHeadNormProgram]
+}
+
+fn muse_glimmer_gate_program() -> [Instruction; 1] {
+    [Instruction::MuseGlimmerGateProgram]
+}
+
+fn muse_glimmer_attention_sliding_program() -> [Instruction; 1] {
+    [Instruction::MuseGlimmerAttentionSlidingProgram]
+}
+
+fn muse_glimmer_attention_full_program() -> [Instruction; 1] {
+    [Instruction::MuseGlimmerAttentionFullProgram]
+}
+
+fn muse_glimmer_attention_rank_sliding_program() -> [Instruction; 1] {
+    [Instruction::MuseGlimmerAttentionRankSlidingProgram]
+}
+
+fn muse_glimmer_attention_rank_full_program() -> [Instruction; 1] {
+    [Instruction::MuseGlimmerAttentionRankFullProgram]
 }
 
 fn gemma4_head_norm_program() -> [Instruction; 1] {

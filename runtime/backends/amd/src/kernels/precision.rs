@@ -109,6 +109,31 @@ pub struct Demands {
     pub cache: bool,
 }
 
+/// **Muse Glimmer's per-token eight-bit activations** (`tenta_quant::token_int8`, ADR-0050 amendment of 2026-12-19): the
+/// plan's `INT8` word on `prompt-activation` (a prompt word's products) and on `decode-activation` (a decode or verify
+/// word's), each its pass's alone. Every other model answers neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenInt8 {
+    /// A prompt word's products read eight-bit activations.
+    pub prompt: bool,
+    /// A decode or verify word's products read eight-bit activations.
+    pub decode: bool,
+}
+
+impl TokenInt8 {
+    /// Neither pass: the exact products.
+    pub const NONE: Self = Self {
+        prompt: false,
+        decode: false,
+    };
+
+    /// Whether either pass reads eight-bit activations.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.prompt || self.decode
+    }
+}
+
 /// **What a plan asked of this backend**, before the developer variables have their say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Planned {
@@ -131,6 +156,8 @@ pub(crate) struct Planned {
     /// **Whether a prompt's delta rule runs over split bfloat16 halves** (plan role 25 `delta-rule-product`, ADR-0050
     /// amendment of 2026-12-10): named by the plan.
     pub delta_split: bool,
+    /// **Muse Glimmer's per-token eight-bit activations** ([`TokenInt8`]): named by the plan's activation roles.
+    pub token_int8: TokenInt8,
 }
 
 impl Planned {
@@ -150,6 +177,7 @@ impl Planned {
         exchange: GroupExchange::Bf16,
         lone_decode_row: false,
         delta_split: false,
+        token_int8: TokenInt8::NONE,
     };
 }
 
@@ -175,6 +203,9 @@ pub struct ModelPrecision {
     /// **Whether a prompt's delta rule runs over split bfloat16 halves** ([`Planned::delta_split`]): the mixed engine
     /// reads it at its cut and runs `DeltaSplit` where it would run `DeltaChunked`.
     pub delta_split: bool,
+    /// **Muse Glimmer's per-token eight-bit activations** ([`Planned::token_int8`]): the Gemma 4 road's engine reads it as
+    /// it is made and answers what it runs (a plane off the trained grid runs the exact products).
+    pub token_int8: TokenInt8,
 }
 
 impl ModelPrecision {
@@ -195,6 +226,7 @@ impl ModelPrecision {
         exchange: GroupExchange::F32,
         lone_decode_row: false,
         delta_split: false,
+        token_int8: TokenInt8::NONE,
     };
 
     /// **What `planned` computes**: its parts, and the pass the plan named or the default of its
@@ -217,6 +249,7 @@ impl ModelPrecision {
             exchange: planned.exchange,
             lone_decode_row: planned.lone_decode_row,
             delta_split: planned.delta_split,
+            token_int8: planned.token_int8,
         })
     }
 
@@ -295,6 +328,7 @@ impl ModelPrecision {
         self.prompt != PromptPrecision::Exact
             || self.decode != DecodePrecision::Exact
             || self.decode_activation != DecodeActivation::Exact
+            || self.token_int8.any()
             || self.cache.is_lossy()
     }
 }

@@ -1836,6 +1836,14 @@ fn attention_reference(
         window,
     } = reading;
     let group = heads / key_heads;
+    // (a head of 128 is Muse Glimmer's, its score scaled by `128^-1/2` after the dot as its oracle scales it; Gemma 4's
+    // heads score unscaled)
+    #[allow(clippy::cast_precision_loss)]
+    let scale = if head == 128 {
+        (head as f32).powf(-0.5)
+    } else {
+        1.0
+    };
     let mut out = vec![0.0_f64; rows.len() * heads * head];
     for (row, (seat, position)) in rows.iter().enumerate() {
         let low = window.map_or(0, |window| (position + 1).saturating_sub(window));
@@ -1848,12 +1856,14 @@ fn attention_reference(
             let first = place.offset + (index / group) * head;
             let scores: Vec<f64> = (low..=*position)
                 .map(|at| {
-                    f64::from((0..head).fold(0.0_f32, |sum, d| {
-                        q[d].mul_add(
-                            pool.at(&pool.keys, place.row, *seat, at, first + d) as f32,
-                            sum,
-                        )
-                    }))
+                    f64::from(
+                        (0..head).fold(0.0_f32, |sum, d| {
+                            q[d].mul_add(
+                                pool.at(&pool.keys, place.row, *seat, at, first + d) as f32,
+                                sum,
+                            )
+                        }) * scale,
+                    )
                 })
                 .collect();
             let largest = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -2953,6 +2963,108 @@ fn attention_answers_the_reference(
         );
         assert!(worst <= TOLERANCE, "{name} layer {layer}: worst {worst:e}");
         assert_eq!(differing, 0, "{name} layer {layer}");
+    }
+}
+
+/// **Muse Glimmer's attention answers the reference within the tiled bound, alone equal to batch** (ADR-0016 amendment
+/// of 2026-12-19, kind 18): the 30B's shape on the Gemma 4 road (32 query heads over two key heads of 128, every layer
+/// owning, a sliding window of 2,048 on three layers of four and a full layer the fourth), its own programs at every
+/// kind (`MuseAttentionSliding`, `MuseAttentionFull`), read at the place `KvRows` gives each layer; three seats, the third
+/// reaching past the window (rows at 2,047, 2,048, 2,049 and 2,200, a block cut by it).
+///
+/// **Mutation caught.** A window one position longer, or a query head reading the other key head (a group of eight
+/// where it is sixteen), moves the rows past the bound.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn muse_glimmers_attention_answers_the_reference_alone_and_in_a_batch() {
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
+    const ROWS: [(usize, usize); 12] = [
+        (0, 0),
+        (0, 15),
+        (0, 16),
+        (0, 37),
+        (1, 511),
+        (1, 700),
+        (2, 600),
+        (2, 2047),
+        (2, 2048),
+        (2, 2049),
+        (2, 2050),
+        (2, 2200),
+    ];
+    let context = attention_card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let shape = super::gemma4::muse::as_gemma4(&tenta_execution_artifact::muse_glimmer_30b_block())
+        .model_shape()
+        .expect("the 30B's shape");
+    let rows = KvRows::of(&shape).expect("the 30B's rows");
+    println!(
+        "muse_glimmer rows={} row_elements={}",
+        rows.rows(),
+        rows.row_elements()
+    );
+    let pool = Pool::with(&rows, 211, &[8, 50, 140], 140);
+    let cards = PoolCards::new(&context, &pool);
+    // (and two prompt runs: 150 rows of the second seat from its start, 161 of the third across its window's edge)
+    let long: Vec<(usize, usize)> = (0..150)
+        .map(|position| (1, position))
+        .chain((1950..2111).map(|position| (2, position)))
+        .collect();
+    for (sites, layer) in [&ROWS[..], &long[..]]
+        .into_iter()
+        .flat_map(|sites| [0_usize, 1, 2, 3, 4, 7, 50, 51].map(|layer| (sites, layer)))
+    {
+        let kv = shape.layer_kv(layer).expect("an attention layer");
+        let place = rows.place(layer).expect("a place");
+        let reading = Reading {
+            place,
+            heads: 32,
+            key_heads: kv.widths.kv_elements / kv.widths.head_dim,
+            head: kv.widths.head_dim,
+            window: kv.widths.window,
+        };
+        let program = crate::emitter::gemma4_program::tiled_attention(
+            crate::emitter::gemma4_program::TiledShape {
+                heads: 32,
+                key_heads: reading.key_heads as u32,
+                window: reading.window.map(|window| window as u32),
+                row_halves: pool.row as u32,
+            },
+        );
+        let queries = attention_queries(sites.len(), 32 * reading.head, (layer * 7 + 3) as u64);
+        let want = attention_reference(&pool, &queries, sites, reading);
+        let batch = attention_on_card(
+            &context,
+            &mut runner,
+            (&pool, &cards),
+            &queries,
+            sites,
+            reading,
+        );
+        let worst = batch
+            .iter()
+            .zip(&want)
+            .map(|(got, want)| (f64::from(*got) - want).abs())
+            .fold(0.0_f64, f64::max)
+            / 0.8;
+        let differing = alone_against_batch(
+            &context,
+            &mut runner,
+            (&pool, &cards),
+            &queries,
+            sites,
+            reading,
+            &batch,
+        );
+        println!(
+            "muse_glimmer_attention rows={} layer={layer} program={program:?} place={}+{} window={:?} worst_relative={worst:.3e} alone_against_batch={differing}",
+            sites.len(),
+            place.row,
+            place.offset,
+            reading.window
+        );
+        assert!(worst <= TOLERANCE, "layer {layer}: worst {worst:e}");
+        assert_eq!(differing, 0, "layer {layer}");
     }
 }
 

@@ -184,6 +184,8 @@ fn zeros(runner: &DispatchRunner, count: usize) -> MemoryBuffer {
 /// The scratch every road's pass reads or writes beside the plane.
 struct Scratch {
     tile: MemoryBuffer,
+    /// The tokens as `f32` rows, the INT8 quantizer's input.
+    rows: MemoryBuffer,
     output: MemoryBuffer,
     codes: MemoryBuffer,
     scales: MemoryBuffer,
@@ -222,13 +224,15 @@ fn pass(road: Road, plane: Plane, weights: u64, s: &Scratch, tokens: usize) -> V
             let live = tokens;
             let tokens = tokens.max(16);
             let activations = Int8Activations {
-                maxima: s.maxima.va(),
                 codes: s.codes.va(),
                 scales: s.scales.va(),
                 sums: s.sums.va(),
             };
             let mut plan: Vec<Dispatch> = if road == Road::Q4kInt8 {
-                q4k_int8_quantize(s.tile.va(), activations, columns, tokens).into()
+                vec![
+                    q4k_int8_quantize(s.rows.va(), activations, (columns, 0), tokens)
+                        .expect("an admitted quantizer"),
+                ]
             } else {
                 Vec::new()
             };
@@ -345,6 +349,12 @@ fn muse_glimmer_formats_timed() {
                 .take(WAVE * widest_columns * 2)
                 .collect::<Vec<u8>>(),
         ),
+        rows: upload(
+            &runner,
+            &(0..WAVE * widest_columns)
+                .flat_map(|_| 0.0625_f32.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        ),
         output: zeros(&runner, WAVE * widest_rows * 4),
         codes: upload(&runner, &vec![0x38; WAVE * widest_columns]),
         scales: upload(
@@ -358,7 +368,7 @@ fn muse_glimmer_formats_timed() {
         fp8: zeros(&runner, fp8_bytes as usize),
         fp8_bytes,
         split: zeros(&runner, split_bytes.max(4096)),
-        sums: zeros(&runner, q4k_int8_activation_bytes(widest_columns, WAVE)[3]),
+        sums: zeros(&runner, q4k_int8_activation_bytes(widest_columns, WAVE)[2]),
     };
     for road in Road::ALL {
         for (name, rows, columns) in PLANES {

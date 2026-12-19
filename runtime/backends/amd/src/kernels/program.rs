@@ -3345,8 +3345,9 @@ impl Program {
             Self::Q4kStepGemmF16 => 32768,
             Self::Q4kStepGemmF16T32 => 16384,
             Self::Q4kStepGemmF16T16 => 2048,
+            // the eight waves' largest magnitudes
+            Self::Q4kInt8Quantize => 32,
             // two 64-value slab buffers of 128 rows in fragment order and two buffers of the rows' (c, -e) pairs
-            Self::Q4kInt8Quantize => 0,
             Self::Q4kInt8T32 => 18432,
             Self::Q4kInt8T64 => 18432,
             Self::Q4kInt8D16 => 0,

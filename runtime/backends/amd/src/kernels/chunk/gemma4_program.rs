@@ -44,6 +44,9 @@ pub(crate) struct Gemma4Part {
     /// **Whether the model's precision names the FP8 prompt products** (ADR-0016 amendment of 2026-12-07): the program
     /// cuts them as it is made ([`Gemma4Engine::new`]).
     pub(super) fp8_prompt: bool,
+    /// **Which passes' products the plan asks Muse Glimmer's per-token eight-bit activations of** (ADR-0050 amendment of
+    /// 2026-12-19): the program admits them over its planes as it is made ([`Gemma4Engine::admit_muse_int8`]).
+    pub(super) token_int8: crate::kernels::precision::TokenInt8,
     /// **The pass scratch record of a whole card's wide wave** (ADR-0067 amendment of 2026-12-08), opened once the
     /// program is made; `None` where its scratch holds its widest wave whole.
     pub(super) scratch: Option<super::gemma4_pass_scratch::Gemma4PassScratch>,
@@ -139,6 +142,7 @@ impl NativePrefillEngine {
         budget: Option<DenseBudget>,
         share: Option<Gemma4Share>,
         fp8_prompt: bool,
+        token_int8: crate::kernels::precision::TokenInt8,
         cache: crate::kernels::catalogue::CacheStreams,
     ) -> io::Result<Self> {
         // **the FP8 cache is the 31B's alone, on one card or a rank of its pair** (ADR-0050 amendment of 2026-12-07;
@@ -431,6 +435,7 @@ impl NativePrefillEngine {
                 image_lanes,
                 share,
                 fp8_prompt,
+                token_int8,
                 scratch: None,
                 prompt_cut: None,
                 cut: None,
@@ -497,7 +502,11 @@ impl NativePrefillEngine {
     /// # Errors
     ///
     /// An engine running another program, weights not written, or the program's own refusal.
-    pub(crate) fn make_gemma4_resident(&mut self, constants: &[u8]) -> io::Result<()> {
+    pub(crate) fn make_gemma4_resident(
+        &mut self,
+        constants: &[u8],
+        off_grid: Option<&str>,
+    ) -> io::Result<()> {
         let context = self.runner.context().clone();
         let ProgramPart::Gemma4(part) = &mut self.program else {
             return Err(io::Error::new(
@@ -554,7 +563,7 @@ impl NativePrefillEngine {
                 stage,
             }
         };
-        let engine = Gemma4Engine::new(
+        let mut engine = Gemma4Engine::new(
             &context,
             &part.metadata,
             weights,
@@ -563,6 +572,8 @@ impl NativePrefillEngine {
             part.share.as_ref(),
             part.fp8_prompt,
         )?;
+        // (Muse Glimmer's eight-bit activations where the plan names them and its planes hold the trained grid)
+        part.token_int8 = engine.admit_muse_int8(part.token_int8, off_grid);
         // **the FP8 cache's fixed key scale holds only under the file's key norms** (ADR-0050 amendment of 2026-12-07):
         // a key stored as `16 · k` must stay inside E4M3's 448, so a fine-tune whose norms reach past it is refused
         #[allow(clippy::cast_precision_loss)]

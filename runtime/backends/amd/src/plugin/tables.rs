@@ -4102,7 +4102,7 @@ extern "C" fn get_tensor_placement(
                 };
                 match tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
                 {
-                    Ok(metadata) => Some(metadata),
+                    Ok(metadata) => Some(crate::kernels::gemma4::muse::onto_gemma4_road(metadata)),
                     Err(_) => return Status::INVALID,
                 }
             }
@@ -4356,7 +4356,7 @@ extern "C" fn plan_working_set_bytes(
                 };
                 match tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
                 {
-                    Ok(metadata) => Some(metadata),
+                    Ok(metadata) => Some(crate::kernels::gemma4::muse::onto_gemma4_road(metadata)),
                     Err(_) => return Status::INVALID,
                 }
             }

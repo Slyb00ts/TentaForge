@@ -1243,6 +1243,136 @@ pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 11] = {
     ]
 };
 
+/// **The radius a Muse Glimmer full layer's program walks by**: a full layer is the sliding walk over a window no
+/// sequence reaches (`max(0, p - radius)` is zero for every position below 2^30), so its keys are walked by the sliding
+/// walk's units and spread, every key up to the row's own position.
+pub const MUSE_FULL_RADIUS: usize = (1 << 30) - 1;
+
+/// **The shape of a Muse Glimmer attention program** (ADR-0016 amendment of 2026-12-19, kind 18): Gemma 4's all-seats
+/// program at heads of 128, causal, each score scaled by `128^-1/2` after the dot as the oracle scales it (the query
+/// heads' gain the file's `attn_q_norm` alone, never folded: the coordinator's ruling of 2026-12-19), a seat's slot of [`GEMMA4_SEAT_TILES`] tiles, the walk the sliding layers' over fixed
+/// ranges and workgroups (`gemma4_walk_rule`'s sliding row), a full layer's radius [`MUSE_FULL_RADIUS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MuseAttention {
+    /// Query heads, a power of two.
+    pub heads: usize,
+    /// Key heads, a power of two at most `heads`.
+    pub key_heads: usize,
+    /// A sliding layer's window, or `None` for a full layer.
+    pub window: Option<usize>,
+    /// Elements of a pool row (a power of two), the layer's key heads at the record's element offset.
+    pub kv_row: usize,
+}
+
+/// Elements of a Muse Glimmer head.
+pub const MUSE_HEAD_DIM: usize = 128;
+
+impl MuseAttention {
+    const fn geometry(self) -> Geometry {
+        assert!(
+            self.heads.is_power_of_two()
+                && self.key_heads.is_power_of_two()
+                && self.key_heads <= self.heads
+                && self.kv_row.is_power_of_two()
+                && self.key_heads * MUSE_HEAD_DIM <= self.kv_row,
+            "a Muse Glimmer attention's heads, key heads and pool row are powers of two, its key heads in the row"
+        );
+        let radius = match self.window {
+            Some(window) => window - 1,
+            None => MUSE_FULL_RADIUS,
+        };
+        Geometry {
+            head_dim: MUSE_HEAD_DIM,
+            query_stride: self.heads * MUSE_HEAD_DIM,
+            group: self.heads / self.key_heads,
+            heads: self.heads,
+            kv_stride: self.kv_row,
+            causal: true,
+            radius: Some(radius),
+            split_head: false,
+            unit_scale: true,
+            grouped: false,
+            key_splits: 1,
+            grid: false,
+            seat_tiles: GEMMA4_SEAT_TILES,
+            walk: Some(Walk {
+                pairs: GEMMA4_SLIDING_WALK_WAVES,
+                range_tiles: GEMMA4_SLIDING_RANGE_POSITIONS / TILE,
+                groups: GEMMA4_SLIDING_WALK_GROUPS,
+                deep: None,
+            }),
+            tile_out: true,
+            indexed: false,
+        }
+    }
+}
+
+/// A Muse Glimmer attention program: its shape, its kernel-forge name and its source file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MuseAttentionProgram {
+    pub shape: MuseAttention,
+    pub kernel: &'static str,
+    pub file: &'static str,
+}
+
+/// **Every Muse Glimmer attention program the AMD backend carries**: one card's sliding and full layers (thirty-two
+/// heads over two key heads, a window of 2,048, a pool row of 256) and a pair rank's share of them (sixteen heads over
+/// one key head, a pool row of 128).
+pub(crate) const MUSE_ATTENTION_PROGRAMS: [MuseAttentionProgram; 4] = [
+    MuseAttentionProgram {
+        shape: MuseAttention {
+            heads: 32,
+            key_heads: 2,
+            window: Some(2048),
+            kv_row: 256,
+        },
+        kernel: "muse-glimmer-attention-sliding",
+        file: "muse_glimmer_attention_sliding_gfx1201_v1.s",
+    },
+    MuseAttentionProgram {
+        shape: MuseAttention {
+            heads: 32,
+            key_heads: 2,
+            window: None,
+            kv_row: 256,
+        },
+        kernel: "muse-glimmer-attention-full",
+        file: "muse_glimmer_attention_full_gfx1201_v1.s",
+    },
+    MuseAttentionProgram {
+        shape: MuseAttention {
+            heads: 16,
+            key_heads: 1,
+            window: Some(2048),
+            kv_row: 128,
+        },
+        kernel: "muse-glimmer-attention-rank-sliding",
+        file: "muse_glimmer_attention_rank_sliding_gfx1201_v1.s",
+    },
+    MuseAttentionProgram {
+        shape: MuseAttention {
+            heads: 16,
+            key_heads: 1,
+            window: None,
+            kv_row: 128,
+        },
+        kernel: "muse-glimmer-attention-rank-full",
+        file: "muse_glimmer_attention_rank_full_gfx1201_v1.s",
+    },
+];
+
+/// The program of [`MUSE_ATTENTION_PROGRAMS`] kernel-forge names `kernel`.
+pub fn muse_attention_program(kernel: &str) -> Option<MuseAttentionProgram> {
+    MUSE_ATTENTION_PROGRAMS
+        .into_iter()
+        .find(|program| program.kernel == kernel)
+}
+
+/// **A Muse Glimmer attention at `shape`**: Gemma 4's all-seats program at its geometry.
+pub fn write_muse_attention(shape: MuseAttention) -> String {
+    emit_with(shape.geometry(), false, true)
+}
+
 /// The program of [`GEMMA4_ATTENTION_PROGRAMS`] kernel-forge names `kernel`.
 pub fn gemma4_attention_program(kernel: &str) -> Option<Gemma4AttentionProgram> {
     GEMMA4_ATTENTION_PROGRAMS
@@ -1270,7 +1400,13 @@ fn gemma4_attention_file(geometry: Geometry) -> &'static str {
                 .find(|program| decode_deep(program.shape) == geometry)
         })
         .map(|program| program.file)
-        .expect("a Gemma 4 attention program is one of the table's")
+        .or_else(|| {
+            MUSE_ATTENTION_PROGRAMS
+                .into_iter()
+                .find(|program| program.shape.geometry() == geometry)
+                .map(|program| program.file)
+        })
+        .expect("a Gemma 4 or Muse Glimmer attention program is one of the tables'")
 }
 
 /// **E2B's, E4B's and the 12B's full layers' decode attention, a tile's rows a key head's query heads, a row past the
@@ -2407,12 +2543,13 @@ fn emit_body(
     // a block's bytes as a shift of its number: sixteen positions of a row of halves
     let block_shift = BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + u32::from(!codes);
     // The score is scaled by one over the square root of the head width, which this width makes an
-    // exact power of two.
+    // exact power of two. Gemma 4's heads score unscaled; Muse Glimmer's heads of 128 share their
+    // addressing but scale the score after the dot, as its oracle does (its query gain the file's own).
     let scale = format!(
         "{:#010x}",
         if codes {
             1.0f32 / super::gemma4::GEMMA4_FP8_KEY_SCALE
-        } else if unit_scale {
+        } else if unit_scale && HEAD_DIM != MUSE_HEAD_DIM {
             1.0f32
         } else {
             1.0f32 / (HEAD_DIM as f32).sqrt()
@@ -2549,13 +2686,23 @@ fn emit_body(
         Source::new(
             gemma4_attention_file(geometry),
             &format!(
-                "Project-owned gfx1201 causal prompt and decode attention of Gemma 4 (ADR-0016 amendment of 2026-12-02) over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key {}, {}, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A seat's record is the argument block a dispatch of it alone carries; its slot is {seat_tiles} tiles of sixteen rows times the heads, and a tile past its tokens ends at once. One wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles of the absolute position grid.",
+                "Project-owned gfx1201 causal prompt and decode attention of {} over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key {}, {}, {}, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A seat's record is the argument block a dispatch of it alone carries; its slot is {seat_tiles} tiles of sixteen rows times the heads, and a tile past its tokens ends at once. One wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles of the absolute position grid.",
+                if HEAD_DIM == MUSE_HEAD_DIM {
+                    "Muse Glimmer 1.5 30B (ADR-0016 amendment of 2026-12-19)"
+                } else {
+                    "Gemma 4 (ADR-0016 amendment of 2026-12-02)"
+                },
                 HEADS / GROUP,
                 if GROUP == HEADS { "head" } else { "heads" },
-                radius.map_or(
-                    "every position up to the query's".to_owned(),
-                    |radius| format!("a key at most {radius} positions behind its query")
-                )
+                match radius {
+                    None | Some(MUSE_FULL_RADIUS) => "every position up to the query's".to_owned(),
+                    Some(radius) => format!("a key at most {radius} positions behind its query"),
+                },
+                if HEAD_DIM == MUSE_HEAD_DIM {
+                    "scores scaled by one over the square root of the head width after the dot"
+                } else {
+                    "unscaled scores"
+                },
             ),
         )
     } else if grid {
@@ -4982,9 +5129,10 @@ fn walk_fold(
 ) {
     let pairs = walk.pairs;
     let quads = 2 * dim_tiles;
-    // the first pair's partials are loaded in two batches of this many quads, into the query's registers
-    let batch = 16;
-    assert!(quads.is_multiple_of(batch) && den == maxv + 1);
+    // the first pair's partials are loaded in batches of this many quads into the query's registers, which hold
+    // `4 · dim_tiles` (a head of 128 holds half a head of 256's: Muse Glimmer's batches are eight quads)
+    let batch = if dim_tiles < 16 { dim_tiles } else { 16 };
+    assert!(quads.is_multiple_of(batch) && 4 * batch <= 4 * dim_tiles && den == maxv + 1);
     let (factor, top, held) = (free, free + 1, free + 2);
     let partials_at = pairs * 512;
     let slot = |out: &mut Source| {
@@ -6149,7 +6297,8 @@ fn spread_fold(
     // the wave row's register once the addresses are made of it
     let counter = row + 1;
     let quads = 2 * dim_tiles;
-    let batch = 16;
+    // (the query's registers hold `4 · dim_tiles`: two items in flight fill them, a head of 128's items of four quads)
+    let batch = if dim_tiles < 16 { dim_tiles } else { 16 };
     assert!(quads.is_multiple_of(batch));
     // quad q of a lane's sums: the dimension tile q / 2, its first or second four
     let quad_offset = |quad: usize| 64 * (quad / 2) + 16 * (quad % 2);
@@ -6289,12 +6438,13 @@ fn spread_fold(
     let (factor0, factor1) = (bank + 2, bank + 3);
     let t = bank + 4;
     assert!(bank_len >= 5);
-    // **The fold runs its loads ahead of its sums**: the other's maximum and total, then its sums as items of eight
-    // quads, two in flight in the two halves of the partial registers. The fold is one formula whichever
+    // **The fold runs its loads ahead of its sums**: the other's maximum and total, then its sums as items of half a
+    // batch of quads (eight, or at a head of 128 four: the partial registers are the query's, four a dimension tile),
+    // two in flight in the two halves of the partial registers. The fold is one formula whichever
     // workgroup is second: total and sums `x0 · f0` rounded, then `x1 · f1` added to it in one rounding (a fused
     // multiply-add), `f` each workgroup's factor to the larger maximum, the first's maximum taken first.
-    let item = 8;
-    assert!(quads.is_multiple_of(item) && 2 * 4 * item <= 4 * batch);
+    let item = batch / 2;
+    assert!(quads.is_multiple_of(item) && 2 * 4 * item <= 4 * dim_tiles);
     let chunks = quads / item;
     let issue = |out: &mut Source, chunk: usize| {
         let buffer = partial + 4 * item * (chunk % 2);

@@ -45,9 +45,9 @@ use crate::emitter::gemma4_program::{
     Addresses, GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES,
     GEMMA4_INTERLEAVE_THREADS, GEMMA4_MEASURE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
-    NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
-    TiledShape, attention_for_wave, decode_region_bytes, gemma4_row_entry, gemma4_slice_row_entry,
-    gemma4_spread_region_bytes, slice_attention_arguments, tiled_attention,
+    MuseGateArguments, NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments,
+    TiledAttentionRecord, TiledShape, attention_for_wave, decode_region_bytes, gemma4_row_entry,
+    gemma4_slice_row_entry, gemma4_spread_region_bytes, slice_attention_arguments, tiled_attention,
     tiled_attention_arguments, tiled_attention_workgroups, tiled_slot_tiles,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
@@ -61,13 +61,15 @@ use tenta_core_types::encoding_code::{
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
     GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
-    GEMMA4_VALUES_FROM_KEYS, Gemma4Layer, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
-    gemma4_weight_parts,
+    GEMMA4_VALUES_FROM_KEYS, Gemma4Layer, Gemma4Metadata, MUSE_GLIMMER_Q4_K, ResidentMetadata,
+    ResidentMetadataSource, gemma4_weight_parts,
 };
 use tenta_pool_runtime::{KvLanes, KvRows, RowPlace};
 
 /// Gemma 4 31B's DFlash drafter inside this program (ADR-0016 amendment of 2026-12-07).
 pub(crate) mod dflash;
+/// Muse Glimmer 1.5 30B read on this road (ADR-0016 amendment of 2026-12-19, kind 18).
+pub(crate) mod muse;
 
 /// **The seats holding a promise past which Gemma 4's DFlash drafter proposes nothing on AMD**, by the encoding of the
 /// layers' matrices and the cards of its group: a measured row (2026-12-08,
@@ -257,7 +259,7 @@ impl Plane {
     /// bits_in_every_program`).
     fn interleaves(self) -> bool {
         !self.resident
-            && (self.kind == Kind::Q40 || self.head)
+            && (matches!(self.kind, Kind::Q40 | Kind::Q4) || self.head)
             && self.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS)
     }
 
@@ -979,6 +981,9 @@ struct Figures {
     kv_width: usize,
     feed_forward: usize,
     widest_input: usize,
+    /// **The widest row of a layer's query product**: its query, key and value heads, and beside them Muse Glimmer's
+    /// output gate (one product, a row's heads in that order), so a pass's padded tokens stay in the buffer.
+    query_row: usize,
     sliding_half: usize,
     full_half: usize,
 }
@@ -998,7 +1003,11 @@ impl Figures {
                 .map(|layer| count(layer.head_width))
                 .next_back()
         };
-        let (sliding_head, full_head) = (head_of(false), head_of(true));
+        // (Muse Glimmer's full layers rotate nothing: no full angle table)
+        let (sliding_head, full_head) = (
+            head_of(false),
+            head_of(true).filter(|_| !muse::reads_as_muse(block)),
+        );
         let queries = block
             .layers
             .iter()
@@ -1027,6 +1036,13 @@ impl Figures {
             kv_width,
             feed_forward,
             widest_input: hidden.max(queries).max(feed_forward).max(per_layer),
+            query_row: queries
+                + 2 * kv_width
+                + if muse::reads_as_muse(block) {
+                    queries
+                } else {
+                    0
+                },
             sliding_half: sliding_head.map_or(0, |head| head / 2),
             full_half: full_head.map_or(0, |head| head / 2),
         }
@@ -1054,7 +1070,7 @@ fn scratch_bytes(figures: &Figures, width: usize, lanes: usize, rows: usize) -> 
         f32s(figures.hidden),
         rows * figures.widest_input * 2,
         // a layer's query, key and value rows of one product, and the query's heads normed
-        f32s(figures.queries + 2 * figures.kv_width),
+        f32s(figures.query_row),
         f32s(figures.queries),
         f32s(figures.kv_width),
         f32s(figures.kv_width),
@@ -1439,6 +1455,9 @@ pub(crate) struct Gemma4Engine {
     layers: Vec<Layer>,
     embedding: Plane,
     output_norm: u64,
+    /// **Muse Glimmer's own figures, its untied head and its eight-bit activations' buffers** (ADR-0016 amendment of
+    /// 2026-12-19, kind 18), `None` for a Gemma 4 model.
+    muse: Option<MuseRoad>,
     /// **The resident angle tables** ([`angle_tables`]): every position of the served window's sliding row, then every
     /// position's full row, written once at the load. A head norm's rotary reads the row of its row's position.
     angles: MemoryBuffer,
@@ -2215,6 +2234,8 @@ impl Sources<'_> {
             GEMMA4_F16 => Kind::F16,
             MXFP4_RESIDENT => Kind::Mxfp4,
             BF16_RESIDENT => Kind::Bf16,
+            // (Muse Glimmer's matrices, kept as stored: `Q4_K` of 144-byte steps)
+            MUSE_GLIMMER_Q4_K => Kind::Q4,
             _ => {
                 return Err(invalid(
                     "a Gemma 4 matrix encoding this engine does not read",
@@ -3052,6 +3073,9 @@ fn layer_planes(
     heads: &AttentionPlace,
     share: Option<&Gemma4Share>,
 ) -> io::Result<LayerPlanes> {
+    // (Muse Glimmer's matrices are `Q4_K`, and its query, key, value and output gate one plane, [`muse_layer_query`])
+    let muse = muse::reads_as_muse(whole);
+    let encoding = if muse { MUSE_GLIMMER_Q4_K } else { Q4_0_SOURCE };
     let count = |value: u32| value as usize;
     let row = whole
         .layers
@@ -3068,7 +3092,7 @@ fn layer_planes(
         heads.key.start * head..heads.key.end * head,
     );
     let rows_of = |source: &str, rows: usize, kept: std::ops::Range<usize>| -> io::Result<Plane> {
-        let plane = sources.matrix(&name(source), Q4_0_SOURCE, rows, hidden)?;
+        let plane = sources.matrix(&name(source), encoding, rows, hidden)?;
         // (a resident plane's rows of a rank start on a group: its groups are then the rows' run)
         if plane.resident && !kept.start.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS) {
             return Err(refused(RESIDENT_RANK_REFUSED));
@@ -3097,6 +3121,18 @@ fn layer_planes(
                 ));
             }
             query.rows += value.rows;
+        }
+        // **Muse Glimmer's output gate after its values** (the producer's constructor order): the gate's rows of the
+        // query heads, so a row's product is its query, its keys, its values, then its gate
+        if muse {
+            let value_end = query.offset + bytes(query);
+            let gate = rows_of("attn_gate.weight", queries, query_rows.clone())?;
+            if gate.offset != value_end || gate.kind != query.kind {
+                return Err(invalid(
+                    "a Muse Glimmer layer's value and output gate do not lie back to back in one encoding",
+                ));
+            }
+            query.rows += gate.rows;
         }
     }
     let per_layer_input = if per_layer == 0 {
@@ -3127,14 +3163,14 @@ fn layer_planes(
     Ok(LayerPlanes {
         query,
         output: held_columns(
-            sources.matrix(&name("attn_output.weight"), Q4_0_SOURCE, hidden, queries)?,
+            sources.matrix(&name("attn_output.weight"), encoding, hidden, queries)?,
             heads.output.start * head..heads.output.end * head,
             share,
         )?,
         gate,
         up,
         down: held_columns(
-            sources.matrix(&name("ffn_down.weight"), Q4_0_SOURCE, hidden, feed_forward)?,
+            sources.matrix(&name("ffn_down.weight"), encoding, hidden, feed_forward)?,
             ffn_rows,
             share,
         )?,
@@ -3156,12 +3192,21 @@ fn model_planes(
     let count = |value: u32| value as usize;
     let (hidden, vocabulary) = (count(whole.hidden), count(whole.vocabulary));
     let width = whole.layers.len() * count(whole.per_layer_input);
-    let embedding = Plane {
-        head: true,
-        ..held(
-            sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?,
+    // (Muse Glimmer's word table is `Q4_K`, laid out in groups of 32 rows for `EmbedGatherQ4`; its head is its own
+    // `output.weight`, [`muse_head_plane`])
+    let embedding = if muse::reads_as_muse(whole) {
+        held(
+            sources.matrix("token_embd.weight", MUSE_GLIMMER_Q4_K, vocabulary, hidden)?,
             share,
         )?
+    } else {
+        Plane {
+            head: true,
+            ..held(
+                sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?,
+                share,
+            )?
+        }
     };
     let per_layer = if width == 0 {
         None
@@ -3184,6 +3229,47 @@ fn model_planes(
         ))
     };
     Ok((embedding, per_layer))
+}
+
+/// **What Muse Glimmer's road holds beside Gemma 4's**: its figures, its untied head and the buffers of a pass's
+/// eight-bit activations (`q4k_int8`), sized for the engine's widest wave and widest product input.
+#[derive(Debug)]
+struct MuseRoad {
+    figures: muse::MuseFigures,
+    head: Plane,
+    codes: MemoryBuffer,
+    scales: MemoryBuffer,
+    sums: MemoryBuffer,
+}
+
+impl MuseRoad {
+    fn activations(&self) -> super::q4k_int8::Int8Activations {
+        super::q4k_int8::Int8Activations {
+            codes: self.codes.va(),
+            scales: self.scales.va(),
+            sums: self.sums.va(),
+        }
+    }
+}
+
+/// **Muse Glimmer's untied head** (`output.weight`, `Q4_K` of the vocabulary's rows), laid out as the products read it.
+///
+/// # Errors
+///
+/// A source the image lacks or of other dimensions, or one the rank's window does not hold whole.
+fn muse_head_plane(
+    sources: &Sources<'_>,
+    whole: &Gemma4Metadata,
+    share: Option<&Gemma4Share>,
+) -> io::Result<Plane> {
+    let (hidden, vocabulary) = (whole.hidden as usize, whole.vocabulary as usize);
+    Ok(Plane {
+        head: true,
+        ..held(
+            sources.matrix("output.weight", MUSE_GLIMMER_Q4_K, vocabulary, hidden)?,
+            share,
+        )?
+    })
 }
 
 /// **Consecutive rows of one seat at consecutive positions** of a half of the row table: the tiled attention's seat.
@@ -3311,10 +3397,11 @@ impl Gemma4Engine {
         let count = |value: u32| value as usize;
         let (hidden, query_heads) = (count(block.hidden), count(block.query_heads));
         let (vocabulary, per_layer) = (count(block.vocabulary), count(block.per_layer_input));
-        // a row of logits is whole copy workgroups, so the rows read cross the bus in one flat copy
-        if !(vocabulary * 4).is_multiple_of(COPY_QUAD_BYTES * COPY_QUADS_PER_WORKGROUP) {
+        // a row of logits is whole copy quads, so the rows read cross the bus in one flat copy (its last workgroup's
+        // lanes past the count idle: Muse Glimmer's 202,048 words are not whole workgroups)
+        if !(vocabulary * 4).is_multiple_of(COPY_QUAD_BYTES) {
             return Err(invalid(
-                "a Gemma 4 vocabulary whose logits rows are not whole copy workgroups",
+                "a Gemma 4 vocabulary whose logits rows are not whole copy quads",
             ));
         }
         let all = block.layers.len();
@@ -3335,6 +3422,17 @@ impl Gemma4Engine {
         let mut base_programs = Vec::with_capacity(all);
         // (a release's `BF16` vectors widened past the span, read as every other vector)
         let (held_constants, widened) = widened_constants(metadata, constants)?;
+        // (Muse Glimmer's attention scale is its programs', applied to the score after the dot: the query's gain is the
+        // file's `attn_q_norm` alone)
+        let muse_block = metadata
+            .muse_glimmer
+            .as_ref()
+            .filter(|_| muse::reads_as_muse(whole));
+        if muse_block.is_some() && fp8_prompt {
+            return Err(refused(
+                "Muse Glimmer's prompt products are its own (INT8 or exact `Q4_K`): no FP8 prompt mode",
+            ));
+        }
         let constants = held_constants.as_slice();
         let sources = Sources {
             metadata,
@@ -3469,7 +3567,12 @@ impl Gemma4Engine {
                 post_attention_norm: sources.vector(&name("post_attention_norm.weight"), hidden)?,
                 feed_forward_norm: sources.vector(&name("ffn_norm.weight"), hidden)?,
                 post_feed_forward_norm: sources.vector(&name("post_ffw_norm.weight"), hidden)?,
-                output_scale: sources.vector(&name("layer_output_scale.weight"), 1)?,
+                // (Muse Glimmer scales no layer's output)
+                output_scale: if muse_block.is_some() {
+                    0
+                } else {
+                    sources.vector(&name("layer_output_scale.weight"), 1)?
+                },
             });
         }
         let (embedding, per_layer_matrices) = model_planes(&sources, whole, share)?;
@@ -3486,7 +3589,7 @@ impl Gemma4Engine {
         let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
             half_frequencies(head, f32::from_bits(block.sliding_rope_base_bits))
         });
-        let full_frequencies = match full_head {
+        let full_frequencies = match full_head.filter(|_| muse_block.is_none()) {
             Some(head) => {
                 let at = sources.vector("rope_freqs.weight", head / 2)? as usize;
                 let factors: Vec<f32> = constants[at..at + head * 2]
@@ -3504,6 +3607,15 @@ impl Gemma4Engine {
         // and value by the row its largest magnitude lies in)
         let whole_plane = |name: &str| vec![(name.to_string(), usize::MAX)];
         let mut plane_sources = vec![whole_plane("token_embd.weight")];
+        let muse_head = match muse_block {
+            Some(_) => {
+                let head = muse_head_plane(&sources, whole, share)?;
+                planes.push(head);
+                plane_sources.push(whole_plane("output.weight"));
+                Some(head)
+            }
+            None => None,
+        };
         if let Some((table, projection, _)) = per_layer_planes {
             planes.extend([table, projection]);
             plane_sources.extend([
@@ -3609,6 +3721,25 @@ impl Gemma4Engine {
             context,
             cut_rows_bytes(&figures, all * per_layer, wave_rows),
         )?;
+        // (the eight-bit activations of the widest wave over the widest product input, the feed-forward's)
+        let muse = match (muse_block, muse_head) {
+            (Some(block), Some(head)) => {
+                let tokens = wide_rows
+                    .unwrap_or(wave_rows)
+                    .max(wave_rows)
+                    .max(GEMMA4_HEAD_ROWS);
+                let [codes, scales, sums] =
+                    super::q4k_int8::q4k_int8_activation_bytes(figures.widest_input, tokens);
+                Some(MuseRoad {
+                    figures: muse::MuseFigures::of(block)?,
+                    head,
+                    codes: device(context, codes)?,
+                    scales: device(context, scales)?,
+                    sums: device(context, sums)?,
+                })
+            }
+            _ => None,
+        };
         // (a sliced layer's records of a wave lie in the gate's buffer: every run of its heads, a wave's rows each)
         if slicing.is_some()
             && layers
@@ -3763,6 +3894,7 @@ impl Gemma4Engine {
             layers,
             embedding,
             output_norm,
+            muse,
             angles,
             positions,
             skip_from: skip_from(&rank_shape),
@@ -3816,6 +3948,195 @@ impl Gemma4Engine {
     /// `GEMMA4_FP8_KEY_SCALE · k`, which holds inside E4M3's 448 only where this times the scale does.
     pub(crate) const fn key_bound(&self) -> f32 {
         self.key_bound
+    }
+
+    /// **Muse Glimmer's products over per-token eight-bit activations where the plan names them** (its `INT8` word on
+    /// `prompt-activation` and `decode-activation`, each its pass's alone, ADR-0050 amendment of 2026-12-19), admitted only
+    /// where every `Q4_K` plane the products read is one run a superblock (`tenta_quant::q4_k_one_run`, the trained grid),
+    /// as the load's writes found them (`off_grid`, [`muse::GridWatch`]): a plane off it is named on stderr and the exact
+    /// products serve every pass. Answers what the products read; a Gemma 4 model answers neither pass.
+    pub(crate) fn admit_muse_int8(
+        &mut self,
+        asked: super::precision::TokenInt8,
+        off_grid: Option<&str>,
+    ) -> super::precision::TokenInt8 {
+        let Some(muse) = &mut self.muse else {
+            return super::precision::TokenInt8::NONE;
+        };
+        let runs = match off_grid {
+            Some(name) if asked.any() => {
+                eprintln!(
+                    "tenta-backend-amd muse-glimmer int8 not admitted: {name} is not one run a superblock (the trained \
+                     grid, ADR-0050 amendment of 2026-12-19); the exact products serve every pass"
+                );
+                super::precision::TokenInt8::NONE
+            }
+            _ => asked,
+        };
+        muse.figures.int8 = runs;
+        runs
+    }
+
+    /// **Which passes' products read eight-bit activations** ([`Self::admit_muse_int8`]): neither on a Gemma 4 model.
+    pub(crate) fn muse_int8_roads(&self) -> super::precision::TokenInt8 {
+        self.muse
+            .as_ref()
+            .map_or(super::precision::TokenInt8::NONE, |muse| muse.figures.int8)
+    }
+
+    /// **Whether this wave's products read eight-bit activations**: a prompt word's the plan's prompt word, a decode or
+    /// verify word's its decode word (false for any other model).
+    fn muse_int8(&self) -> bool {
+        self.muse.as_ref().is_some_and(|muse| {
+            if self.prompt_word {
+                muse.figures.int8.prompt
+            } else {
+                muse.figures.int8.decode
+            }
+        })
+    }
+
+    /// **Muse Glimmer's row norm** over `rows` rows of the hidden width: `out = norm(x) · w` with `epsilon` (added into
+    /// `out` where `add`), and where `then` names the next norm's weight, `normed = norm(out) · w2` at the model's
+    /// epsilon by the same dispatch. The products' half tile of what feeds a product (the second norm's, or a norm that
+    /// adds nothing) is written by it where the exact road reads one.
+    fn muse_norm(
+        &mut self,
+        (out, x, weight): (u64, u64, Option<u64>),
+        rows: usize,
+        (add, epsilon): (bool, f32),
+        then: Option<u64>,
+    ) -> io::Result<()> {
+        let (hidden, model_epsilon) = (self.figures.hidden, self.figures.epsilon);
+        let constants = self.constants.va();
+        let (x, fold) = self.norm_input(x);
+        let mut args = NormArguments::muse_row(
+            out,
+            x,
+            weight.map(|offset| constants + offset),
+            rows as u64,
+            hidden as u64,
+            epsilon,
+        )
+        .and_then(|args| folded(args, fold))
+        .map_err(argument)?;
+        if add {
+            args = args.adding();
+        }
+        if let Some(next) = then {
+            args = args
+                .then_norm(Some(constants + next), self.scratch.normed.va())
+                .and_then(|args| args.second_epsilon(model_epsilon))
+                .map_err(argument)?;
+        }
+        let feeds = then.is_some() || !add;
+        if feeds && !self.muse_int8() {
+            let tile = self.scratch.tile.va();
+            args = args.tiling(tile).map_err(argument)?;
+            self.tile_at = tile;
+        }
+        self.state_next(&args.addresses(), false);
+        self.push(args.kernel(), args.workgroups(), &args.kernarg())
+    }
+
+    /// **A Muse Glimmer product's activations from `input`** (`rows` rows of `columns` values, `f32`): its eight-bit codes,
+    /// scales and superblock sums (`tenta_quant::token_int8`, the pass's tokens padded to sixteen), or on the exact road
+    /// its half tile, unless a norm wrote that tile (`tiled`).
+    fn muse_activations(
+        &mut self,
+        input: u64,
+        (rows, columns): (usize, usize),
+        tiled: bool,
+    ) -> io::Result<()> {
+        if self.muse.is_none() {
+            return Err(invalid("a Muse Glimmer product on a Gemma 4 model"));
+        }
+        if !self.muse_int8() {
+            return if tiled {
+                Ok(())
+            } else {
+                self.tile(input, rows, columns)
+            };
+        }
+        let Some(activations) = self.muse.as_ref().map(MuseRoad::activations) else {
+            return Err(invalid("a Muse Glimmer product on a Gemma 4 model"));
+        };
+        let tokens = rows.next_multiple_of(super::q4k_int8::Q4K_INT8_TOKENS);
+        let dispatch = super::q4k_int8::q4k_int8_quantize(input, activations, (columns, 0), tokens)
+            .ok_or_else(|| invalid("a Muse Glimmer quantization the program does not take"))?;
+        self.state_plain(
+            &[input],
+            &[activations.codes, activations.scales, activations.sums],
+        );
+        self.dense(&dispatch)
+    }
+
+    /// **`out = plane · activations` of `rows` rows** (Muse Glimmer's `Q4_K` planes): the eight-bit product over the
+    /// codes [`Self::muse_activations`] wrote, or the exact step product over the half tile; the tokens padded to
+    /// sixteen, the padding's rows written and never read. `head` runs the eight-bit product's direct tile a sixteen
+    /// tokens at a time (the head's rows are whole groups of 32, not 128).
+    fn muse_product(&mut self, plane: Plane, out: u64, rows: usize, head: bool) -> io::Result<()> {
+        let weights = self.plane_address(plane.offset);
+        let dense = plane.dense();
+        let int8 = self.muse_int8();
+        let tokens = rows.next_multiple_of(super::q4k_int8::Q4K_INT8_TOKENS);
+        if !int8 {
+            // (the step product's tiles: sixteen, thirty-two, or a power of two of 64-token tiles)
+            let tokens = if tokens <= 32 {
+                tokens
+            } else {
+                64 * tokens.div_ceil(64).next_power_of_two()
+            };
+            let tile = self.tile_at;
+            let dispatch = super::product::q4k_step_product(dense, weights, out, tile, tokens)?;
+            self.state_plain(&[weights, tile], &[out]);
+            return self.dense(&dispatch);
+        }
+        let Some(muse) = self.muse.as_ref() else {
+            return Err(invalid("a Muse Glimmer product on a Gemma 4 model"));
+        };
+        let activations = muse.activations();
+        let reads = [
+            weights,
+            activations.codes,
+            activations.scales,
+            activations.sums,
+        ];
+        if !head {
+            let dispatch =
+                super::q4k_int8::q4k_int8_product(dense, weights, out, activations, (tokens, rows))
+                    .ok_or_else(|| {
+                        invalid("a Muse Glimmer eight-bit product the tiles do not take")
+                    })?;
+            self.state_plain(&reads, &[out]);
+            return self.dense(&dispatch);
+        }
+        // (a group of sixteen tokens a dispatch: its codes, sums and scales lie together, `q4k_int8_activation_bytes`)
+        let group = super::q4k_int8::Q4K_INT8_TOKENS;
+        let columns = dense.columns;
+        for first in (0..rows).step_by(group) {
+            let at = |bytes: usize| (first / group * bytes) as u64;
+            let shifted = super::q4k_int8::Int8Activations {
+                codes: activations.codes + at(group * columns),
+                scales: activations.scales + at(group * 4),
+                sums: activations.sums + at(group * (columns / 256) * 4),
+            };
+            let dispatch = super::q4k_int8::q4k_int8_product_on(
+                Program::Q4kInt8D16,
+                dense,
+                weights,
+                out + at(group * dense.rows * 4),
+                shifted,
+                (group, group.min(rows - first)),
+            )
+            .ok_or_else(|| invalid("a Muse Glimmer head the direct tile does not take"))?;
+            self.state_plain(&reads, &[out]);
+            if first > 0 {
+                self.beside();
+            }
+            self.dense(&dispatch)?;
+        }
+        Ok(())
     }
 
     /// **The bytes a lone prompt's wide wave maps as the pass scratch record** (its [`WaveSet`], each buffer in the
@@ -4978,6 +5299,11 @@ impl Gemma4Engine {
                 .chain([fp8.references.as_ref(), fp8.split.as_ref()])
                 .flatten()
         }))
+        .chain(
+            self.muse
+                .iter()
+                .flat_map(|muse| [&muse.codes, &muse.scales, &muse.sums]),
+        )
         .map(|buffer| buffer.va()..buffer.va() + buffer.size() as u64)
         .collect();
         held.push(self.weights.card..self.weights.card + self.weights.card_bytes);
@@ -5792,7 +6118,41 @@ impl Gemma4Engine {
         }
         // the word table times the embedding scale: a `BF16` table (AMD's Quark release) widened by the dense engine's
         // gather, then scaled in place
-        if from == 0 && self.embedding.kind == Kind::Bf16 {
+        // **Muse Glimmer's word table** (`Q4_K`, the dense engine's row-major gather), then `h = rms(e)` with no gain and
+        // the first layer's `x = rms(h) · w_attn` by one norm
+        let muse_embedded = from == 0 && self.muse.is_some();
+        if muse_embedded {
+            if tokens
+                .iter()
+                .any(|token| *token as usize >= figures.vocabulary)
+            {
+                return Err(invalid("a Muse Glimmer token past its table"));
+            }
+            self.state_plain(&[self.weights.card, token_ids], &[state]);
+            self.dense(&Dispatch {
+                program: Program::EmbedGatherQ4,
+                barrier: true,
+                workgroups: tokens.len() as u32,
+                arguments: super::qwen::embed_arguments(
+                    state,
+                    self.weights.card + self.embedding.offset,
+                    token_ids,
+                    hidden,
+                    self.embedding.row_bytes() as usize,
+                ),
+            })?;
+            let first = self
+                .layers
+                .get(from)
+                .map(|layer| layer.attention_norm)
+                .ok_or_else(|| invalid("a Muse Glimmer model of no layer"))?;
+            self.muse_norm(
+                (state, state, None),
+                count,
+                (false, figures.epsilon),
+                Some(first),
+            )?;
+        } else if from == 0 && self.embedding.kind == Kind::Bf16 {
             if tokens
                 .iter()
                 .any(|token| *token as usize >= figures.vocabulary)
@@ -5930,7 +6290,7 @@ impl Gemma4Engine {
         let (mut state, mut inputs, mut rows, mut half) = (state, inputs, count, 0_usize);
         let mut stopped = false;
         let mut cut = false;
-        let mut chained_in = false;
+        let mut chained_in = muse_embedded;
         for ordinal in from..to {
             if Some(ordinal) == self.skip_from && self.skip {
                 if deciding.is_empty() {
@@ -5992,37 +6352,57 @@ impl Gemma4Engine {
             }
             state = kept;
         }
-        // the final norm and the tied head
+        // the final norm and the tied head (Muse Glimmer's: its own, scaled)
         let read = deciding.len();
-        self.norm(
-            normed,
-            state,
-            Some(self.output_norm),
-            read,
-            hidden,
-            false,
-            None,
-        )?;
-        self.tile(normed, read, hidden)?;
         let vocabulary = figures.vocabulary;
-        // **a split head** ([`HeadSplit`]): this rank's rows of every row read into its buffer of whole rows and every
-        // peer's, the exchange cut, then the picks over whole rows; a wider pass computes the whole head
-        let split = self.head_split.clone().filter(|_| {
-            read <= GEMMA4_HEAD_SPLIT_ROWS
-                && self.frame.is_some()
-                && self.fp8_tokens(read).is_none()
-        });
-        let embedding = self.embedding;
-        let head = match &split {
-            Some(split) => {
-                self.product_rows(embedding, split, read, vocabulary)?;
-                self.send_head_share(split, read, vocabulary)?;
-                split.own
-            }
-            None => {
-                let head = s(&self.scratch.head);
-                self.product(embedding, head, read)?;
-                head
+        let muse_head = self
+            .muse
+            .as_ref()
+            .map(|muse| (muse.head, muse.figures.logit_scale));
+        let head = if let Some((plane, logit_scale)) = muse_head {
+            self.muse_norm(
+                (normed, state, Some(self.output_norm)),
+                read,
+                (false, figures.epsilon),
+                None,
+            )?;
+            self.muse_activations(normed, (read, hidden), true)?;
+            let head = s(&self.scratch.head);
+            self.muse_product(plane, head, read, true)?;
+            // m · (W h): the head's rows scaled in place
+            self.scale_add(head, head, None, read * vocabulary, logit_scale)?;
+            head
+        } else {
+            self.norm(
+                normed,
+                state,
+                Some(self.output_norm),
+                read,
+                hidden,
+                false,
+                None,
+            )?;
+            self.tile(normed, read, hidden)?;
+            let vocabulary = figures.vocabulary;
+            // **a split head** ([`HeadSplit`]): this rank's rows of every row read into its buffer of whole rows and every
+            // peer's, the exchange cut, then the picks over whole rows; a wider pass computes the whole head
+            let split = self.head_split.clone().filter(|_| {
+                read <= GEMMA4_HEAD_SPLIT_ROWS
+                    && self.frame.is_some()
+                    && self.fp8_tokens(read).is_none()
+            });
+            let embedding = self.embedding;
+            match &split {
+                Some(split) => {
+                    self.product_rows(embedding, split, read, vocabulary)?;
+                    self.send_head_share(split, read, vocabulary)?;
+                    split.own
+                }
+                None => {
+                    let head = s(&self.scratch.head);
+                    self.product(embedding, head, read)?;
+                    head
+                }
             }
         };
         // the suppressed words out of every row (ABI 85), before any cap, pick or copy reads them
@@ -6147,7 +6527,7 @@ impl Gemma4Engine {
             self.state_plain(&[head], &[s(&self.scratch.logits)]);
             self.dense(&Dispatch {
                 program: Program::CopyFlat,
-                workgroups: (quads / COPY_QUADS_PER_WORKGROUP) as u32,
+                workgroups: quads.div_ceil(COPY_QUADS_PER_WORKGROUP) as u32,
                 barrier: true,
                 arguments: vec![(0, s(&self.scratch.logits)), (8, head), (16, quads as u64)],
             })?;
@@ -6351,6 +6731,13 @@ impl Gemma4Engine {
     ) -> io::Result<()> {
         self.stage_layer(ordinal, rows)?;
         let figures = self.figures.clone();
+        // (Muse Glimmer: its post norms' epsilon and whether this layer rotates)
+        let muse = self.muse.as_ref().map(|muse| {
+            (
+                muse.figures.post_epsilon,
+                muse.figures.rotates.get(ordinal).copied().unwrap_or(false),
+            )
+        });
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
         let width = self.layers.len() * per_layer;
         let layer = &self.layers[ordinal];
@@ -6416,11 +6803,26 @@ impl Gemma4Engine {
         // products then read: bytes no product read since the last acquire)
         let (tile, second_tile) = (s(&scratch.tile), s(&scratch.second_tile));
         // x = rms(h) · w_attn and its tile in one dispatch; q (and k, v) from one quantisation
-        if !normed_in {
-            self.norm_tiled(normed, state, norms.0, rows, false, None, query)?;
+        if muse.is_some() {
+            // (Muse Glimmer: the query, keys, values and output gate of one product, a row's heads in that order)
+            if !normed_in {
+                self.muse_norm(
+                    (normed, state, Some(norms.0)),
+                    rows,
+                    (false, figures.epsilon),
+                    None,
+                )?;
+            }
+            self.muse_activations(normed, (rows, hidden), true)?;
+            self.muse_product(query, q, rows, false)?;
+        } else {
+            if !normed_in {
+                self.norm_tiled(normed, state, norms.0, rows, false, None, query)?;
+            }
+            // (an owning layer's key and value rows by the same product: a row's heads the query's, the key's, the
+            // value's)
+            self.product(query, q, rows)?;
         }
-        // (an owning layer's key and value rows by the same product: a row's heads the query's, the key's, the value's)
-        self.product(query, q, rows)?;
         let heads_a_row = query.rows / head;
         // a row's key heads after its query heads, then its value heads; a layer whose values are its keys' reads the
         // key's rows as the product wrote them
@@ -6446,21 +6848,83 @@ impl Gemma4Engine {
         for (start, count) in attention_pieces(rows) {
             let piece_table = row_table + (start * GEMMA4_ROW_ENTRY_BYTES) as u64;
             let input = (start * heads_a_row * head * 4) as u64;
-            // the query's head norm and its rotary
-            let queries = NormArguments::new(
-                qn + (start * heads * head * 4) as u64,
-                q + input,
-                Some(self.constants.va() + norms.1),
-                (count * heads) as u64,
-                head as u64,
-                figures.epsilon,
-            )
-            .and_then(|args| {
-                args.rotating(angles, self.positions as u64, piece_table, heads as u64)
-            })
-            .and_then(|args| args.reading_rows(heads_a_row as u64))
-            .map_err(argument)?;
-            if let Some(key_norm) = key_value {
+            if let Some((_, rotates)) = muse {
+                // **Muse Glimmer's heads in one dispatch of its head norm**: the key's norm (its gain) and rotary and the
+                // value head as it is, both written into the pool; the query's norm (its gain) and
+                // rotary; a full layer rotates nothing
+                let constants = self.constants.va();
+                let key_norm =
+                    key_value.ok_or_else(|| invalid("a Muse Glimmer layer owns its keys"))?;
+                let (key_heads, stored) = (kv_heads as u64, (start * kv_heads * head * 4) as u64);
+                let place = |args: NormArguments, count: u64| {
+                    if rotates {
+                        args.rotating(angles, self.positions as u64, piece_table, count)
+                    } else {
+                        Ok(args)
+                    }
+                };
+                let keys = NormArguments::muse_head(
+                    kn + stored,
+                    k + input,
+                    Some(constants + key_norm),
+                    count as u64 * key_heads,
+                    figures.epsilon,
+                )
+                .and_then(|args| place(args, key_heads))
+                .and_then(|args| args.pooling(pool_place, false, piece_table, key_heads))
+                .and_then(|args| args.reading_rows(heads_a_row as u64))
+                .map_err(argument)?;
+                let values = NormArguments::muse_head(
+                    vn + stored,
+                    v + input,
+                    None,
+                    count as u64 * key_heads,
+                    figures.epsilon,
+                )
+                .and_then(NormArguments::plain)
+                .and_then(|args| args.pooling(pool_place, true, piece_table, key_heads))
+                .and_then(|args| args.reading_rows(heads_a_row as u64))
+                .map_err(argument)?;
+                let queries = NormArguments::muse_head(
+                    qn + (start * heads * head * 4) as u64,
+                    q + input,
+                    Some(constants + norms.1),
+                    (count * heads) as u64,
+                    figures.epsilon,
+                )
+                .and_then(|args| {
+                    if rotates {
+                        place(args, heads as u64)
+                    } else {
+                        args.heads_a_row(heads as u64)
+                    }
+                })
+                .and_then(|args| args.reading_rows(heads_a_row as u64))
+                .map_err(argument)?;
+                let (kernel, (chain, workgroups)) = head_norms(&[keys, values, queries])?;
+                self.state_next(&chained_addresses(&[keys, values, queries]), false);
+                self.runner.push_loading(kernel, workgroups, &chain, load)?;
+            }
+            // the query's head norm and its rotary (Gemma 4's; Muse Glimmer's heads are written above)
+            let queries = || {
+                NormArguments::new(
+                    qn + (start * heads * head * 4) as u64,
+                    q + input,
+                    Some(self.constants.va() + norms.1),
+                    (count * heads) as u64,
+                    head as u64,
+                    figures.epsilon,
+                )
+                .and_then(|args| {
+                    args.rotating(angles, self.positions as u64, piece_table, heads as u64)
+                })
+                .and_then(|args| args.reading_rows(heads_a_row as u64))
+                .map_err(argument)
+            };
+            if muse.is_some() {
+                // (written above)
+            } else if let Some(key_norm) = key_value {
+                let queries = queries()?;
                 // **the key's head norm and its rotary, the value's norm and the query's in one dispatch** (the norm's
                 // chain: each workgroup its own block's program, bit for bit): the key's and the value's written into
                 // the pool by the same workgroups (the key/value write's rounding and place); a load of a staged pass
@@ -6496,6 +6960,7 @@ impl Gemma4Engine {
                 self.state_next(&chained_addresses(&[keys, values, queries]), false);
                 self.runner.push_loading(kernel, workgroups, &chain, load)?;
             } else {
+                let queries = queries()?;
                 let (kernel, (chain, workgroups)) = head_norms(&[queries])?;
                 self.state_next(&queries.addresses(), false);
                 self.push(kernel, workgroups, &chain)?;
@@ -6622,6 +7087,17 @@ impl Gemma4Engine {
                 load,
             )?;
         }
+        if let Some((post_epsilon, _)) = muse {
+            return self.muse_layer_end(
+                ordinal,
+                (state, q, rows),
+                (heads, kv_heads, head, feed_forward),
+                (output, gate, up, down),
+                (norms.2, norms.3, norms.4),
+                post_epsilon,
+                chain.map(|(next, _)| next),
+            );
+        }
         // h += rms(O · a) · w_post_attn (the attention wrote a's tile); a rank's O · a is its heads' partial, summed
         // over the group (exchange 2l) before the norm reads it
         self.tile_at = second_tile;
@@ -6721,6 +7197,87 @@ impl Gemma4Engine {
         self.read_stage(ordinal, 2, state)
     }
 
+    /// **Muse Glimmer's layer after its attention** (ADR-0016 amendment of 2026-12-19): `a = a · σ(gate)` from the
+    /// product's gate rows; `h += rms(O · a, ε_post) · w_post_attn` and `x' = rms(h) · w_ffn` in one norm;
+    /// `h += rms(D · (silu(G · x') ⊙ U · x'), ε_post) · w_post_ffw`, and where `next` names the next layer's attention
+    /// norm, its `x = rms(h) · w_attn` by the same dispatch. A rank's output and down products are partials summed over
+    /// the group before the norm reads them, as Gemma 4's are.
+    #[allow(clippy::too_many_arguments)]
+    fn muse_layer_end(
+        &mut self,
+        ordinal: usize,
+        (state, q, rows): (u64, u64, usize),
+        (heads, kv_heads, head, feed_forward): (usize, usize, usize, usize),
+        (output, gate, up, down): (Plane, Plane, Plane, Plane),
+        (post_attention, feed_forward_norm, post_feed_forward): (u64, u64, u64),
+        post_epsilon: f32,
+        next: Option<u64>,
+    ) -> io::Result<()> {
+        let s = |buffer: &MemoryBuffer| buffer.va();
+        let (attended, projected, normed) = (
+            s(&self.scratch.attended),
+            s(&self.scratch.projected),
+            s(&self.scratch.normed),
+        );
+        let (gate_out, up_out) = (s(&self.scratch.gate), s(&self.scratch.up));
+        let (hidden, width) = (self.figures.hidden, heads * head);
+        // the output gate: the product's row is its query's, keys', values' and then its gate's heads
+        let gate_rows = q + ((heads + 2 * kv_heads) * head * 4) as u64;
+        let row = (heads + 2 * kv_heads) * head + width;
+        let args = MuseGateArguments::new(
+            attended,
+            (gate_rows, attended),
+            (rows as u64, width as u64),
+            [row as u64, width as u64, width as u64],
+            false,
+        )
+        .map_err(argument)?;
+        self.state_next(&args.addresses(), false);
+        self.push(Gemma4Kernel::MuseGate, args.workgroups(), &args.kernarg())?;
+        self.muse_activations(attended, (rows, width), false)?;
+        let partial = self.partial_or(projected);
+        self.muse_product(output, partial, rows, false)?;
+        self.reduce_into_norm(2 * ordinal, projected, rows, true)?;
+        self.muse_norm(
+            (state, projected, Some(post_attention)),
+            rows,
+            (true, post_epsilon),
+            Some(feed_forward_norm),
+        )?;
+        self.read_stage(ordinal, 0, state)?;
+        // the feed-forward: two products of one activation, the SwiGLU into the gate's rows, the down product
+        self.muse_activations(normed, (rows, hidden), true)?;
+        self.muse_product(gate, gate_out, rows, false)?;
+        self.beside();
+        self.muse_product(up, up_out, rows, false)?;
+        let args = MuseGateArguments::new(
+            gate_out,
+            (gate_out, up_out),
+            (rows as u64, feed_forward as u64),
+            [feed_forward as u64; 3],
+            true,
+        )
+        .map_err(argument)?;
+        self.state_next(&args.addresses(), false);
+        self.push(Gemma4Kernel::MuseGate, args.workgroups(), &args.kernarg())?;
+        self.muse_activations(gate_out, (rows, feed_forward), false)?;
+        let partial = self.partial_or(projected);
+        self.muse_product(down, partial, rows, false)?;
+        let staged = self
+            .layer_rows
+            .as_ref()
+            .is_some_and(|(_, read)| read.is_some());
+        self.reduce_into_norm(2 * ordinal + 1, projected, rows, !staged)?;
+        self.read_stage(ordinal, 1, projected)?;
+        self.muse_norm(
+            (state, projected, Some(post_feed_forward)),
+            rows,
+            (true, post_epsilon),
+            next,
+        )?;
+        self.read_stage(ordinal, 2, state)
+    }
+
     /// **A layer's end**: `h = (h + rms(x) · w) · layer_output_scale` from the `x` at `projected` (the per-layer
     /// input's projection, or the feed-forward's down product where the model has none), `(w, scale)` their offsets
     /// in the constants; and where `chain` names the next layer's attention norm, its `x = rms(h) · w_attn` with its
@@ -6811,7 +7368,12 @@ const GEMMA4_POOL_RANGE: Range<u64> = u64::MAX - 1..u64::MAX;
 
 fn head_norms(norms: &[NormArguments]) -> io::Result<(Gemma4Kernel, (Vec<u8>, u32))> {
     if let Some(chain) = NormArguments::head_chained(norms).map_err(argument)? {
-        return Ok((Gemma4Kernel::HeadNorm, chain));
+        // (Muse Glimmer's heads run its own head norm, `head_chained` holds the chain to one form)
+        let kernel = match norms.first().map(NormArguments::kernel) {
+            Some(Gemma4Kernel::MuseHeadNorm) => Gemma4Kernel::MuseHeadNorm,
+            _ => Gemma4Kernel::HeadNorm,
+        };
+        return Ok((kernel, chain));
     }
     Ok((
         Gemma4Kernel::Norm,
