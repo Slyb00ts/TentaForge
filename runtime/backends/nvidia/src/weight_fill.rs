@@ -1137,7 +1137,9 @@ enum Landing {
 /// half's rows held on the host as they arrive, and every eight rows both halves hold interleaved, repacked
 /// (`q4k_token_gemm::repack_q4k_runs`) and written to `into` at their tiles' place, so the plane is the whole repack of
 /// the whole interleave, bit for bit, whatever runs the halves arrive in; a half's rows the other has not reached yet
-/// are all it holds (a file storing each layer's gate beside its up holds one matrix at most).
+/// are all it holds (a file storing each layer's gate beside its up holds one matrix at most), each half grown by
+/// exactly what arrives and its buffer freed once it is drained empty, so a completed pair holds nothing. What the
+/// halves hold across a load is priced before it begins (`dense::muse_glimmer::muse_glimmer_gate_up_staging`).
 pub(crate) struct GateUpPair {
     into: Landing,
     /// The rows of each half and their columns.
@@ -1168,6 +1170,8 @@ impl GateUpPair {
                 self.rows
             )));
         }
+        // grown by exactly what arrives: a half held whole is its matrix's bytes, never a doubling's
+        self.pending[half].reserve_exact(bytes.len());
         self.pending[half].extend_from_slice(bytes);
         let ready = self.pending[0].len().min(self.pending[1].len()) / row / 8 * 8;
         let landed = self.k / 256 * (q4k_token_gemm::RUN_TILE_BYTES as usize / 16);
@@ -1190,6 +1194,10 @@ impl GateUpPair {
         }
         for pending in &mut self.pending {
             pending.drain(..ready * row);
+            // a drain keeps its capacity: a half drained empty gives its buffer back
+            if pending.is_empty() {
+                *pending = Vec::new();
+            }
         }
         self.laid += ready;
         Ok(())
@@ -2609,6 +2617,61 @@ mod tests {
         assert!(transform.of_units(0, &blocks[..16 * row], None).is_err());
     }
 
+    /// **`n` rows of `k` columns of `Q4_K` blocks of one run each** (eight equal sub-scales and sub-mins), their codes
+    /// a pattern of `seed`.
+    fn one_run_rows(n: usize, k: usize, seed: usize) -> Vec<u8> {
+        let mut blocks: Vec<u8> = (0..k / 256 * 144 * n)
+            .map(|i| (i * 31 + seed) as u8)
+            .collect();
+        for block in blocks.as_chunks_mut::<144>().0 {
+            block[..4].copy_from_slice(&[0x00, 0x3C, 0x00, 0x38]);
+            block[4..8].fill(5);
+            block[8..12].fill(3);
+            block[12..16].fill(5 | (3 << 4));
+        }
+        blocks
+    }
+
+    /// **A completed gate|up pair holds nothing** ([`GateUpPair`]): a gate that arrives whole before its up is held at
+    /// exactly its own bytes (no doubling's spare), and once the up's last rows are laid both halves' buffers are given
+    /// back, their capacity zero, whatever runs the up arrives in.
+    ///
+    /// **Mutation.** Drain a half without giving its buffer back (`drain` keeps its capacity), or extend it without
+    /// `reserve_exact`: the capacities differ.
+    #[test]
+    fn a_completed_gate_up_pair_holds_nothing() {
+        let (n, k) = (48_usize, 512_usize);
+        let row = k / 256 * 144;
+        let (gate, up) = (one_run_rows(n, k, 7), one_run_rows(n, k, 11));
+        let landed = 2 * n * (k / 256 * 136);
+        let held = |fill: &WeightFill| match &fill.destinations["g"][0].into {
+            Landing::GateUp(pair, _) => {
+                let pair = pair.lock().expect("a pair");
+                pair.pending.each_ref().map(Vec::capacity)
+            }
+            _ => [usize::MAX; 2],
+        };
+        let mut fill = WeightFill::default();
+        fill.name_gate_up_into(
+            ("g", "u"),
+            Landing::Host(vec![0; landed]),
+            (n, k),
+            Pull::Record,
+        )
+        .expect("named");
+        for (from, to) in [(0, 16), (16, 48)] {
+            fill.place("g", (from * row) as u64, &gate[from * row..to * row])
+                .expect("in order");
+        }
+        assert_eq!(held(&fill), [n * row, 0], "the gate held whole, exactly");
+        for (from, to) in [(0, 13), (13, 40), (40, 48)] {
+            fill.place("u", (from * row) as u64, &up[from * row..to * row])
+                .expect("in order");
+        }
+        fill.finish().expect("whole");
+        assert_eq!(held(&fill), [0, 0], "a completed pair holds nothing");
+    }
+
     /// **A SwiGLU's gate and up land as the whole repack of their whole interleave**, whatever runs they arrive in
     /// ([`WeightFill::name_gate_up`]): runs of each half that end inside eight rows, one half far ahead of the other and
     /// a half read whole all give `repack_q4k_runs(interleave_gate_up(gate, up))`; a run out of order is refused.
@@ -2619,17 +2682,7 @@ mod tests {
     fn a_gate_and_up_land_as_their_whole_interleaved_repack() {
         let (n, k) = (48_usize, 512_usize);
         let row = k / 256 * 144;
-        let one_run = |seed: usize| {
-            let mut blocks: Vec<u8> = (0..row * n).map(|i| (i * 31 + seed) as u8).collect();
-            for block in blocks.as_chunks_mut::<144>().0 {
-                block[..4].copy_from_slice(&[0x00, 0x3C, 0x00, 0x38]);
-                block[4..8].fill(5);
-                block[8..12].fill(3);
-                block[12..16].fill(5 | (3 << 4));
-            }
-            blocks
-        };
-        let (gate, up) = (one_run(7), one_run(11));
+        let (gate, up) = (one_run_rows(n, k, 7), one_run_rows(n, k, 11));
         let whole = q4k_token_gemm::repack_q4k_runs(
             &q4k_token_gemm::interleave_gate_up(&gate, &up, n, k).expect("interleaved"),
             2 * n,

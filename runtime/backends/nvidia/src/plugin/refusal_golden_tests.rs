@@ -225,7 +225,17 @@ fn refusals() -> Vec<(&'static str, NvidiaRefusal)> {
         R::LoadPeakShort {
             arena: 19_004_889_838,
             beside: 20_500_000_000,
+            staging: 0,
             room: 30_000_000_000,
+        },
+    ));
+    all.push((
+        "load-peak-short",
+        R::LoadPeakShort {
+            arena: 0,
+            beside: 99_000_000_000,
+            staging: 74_760_192,
+            room: 98_000_000_000,
         },
     ));
     all.push((
@@ -389,7 +399,8 @@ fn table() -> Vec<String> {
 /// released or lent again while a target holds it (`DrafterLent`, naming the target) are `BUSY` with `OTHER`.
 /// A load's staging arena past the card's room (`LoadPeakShort`) and one the host's allocator refused
 /// (`HostArenaShort`), both `BUSY` with `MEMORY`, are rows added on 2026-11-19, as is a voice's scratch the card had no
-/// memory for (`ScratchShort`).
+/// memory for (`ScratchShort`). A load short of room whose streamed gate|up halves stage on the host names that staging
+/// (`LoadPeakShort` with `staging`, 2026-12-19).
 const GOLDEN: &str = r#"unknown-handle | unknown backend handle | Status(1) | none
 still-held | backend is still held | Status(3) | 8 "backend is still held"
 unknown-handle | unknown device handle | Status(1) | none
@@ -480,6 +491,7 @@ drafter-image-given-back | drafter-image-given-back: the drafter's sealed image 
 pool-short | the card cannot place an image of 64 blocks now beside its other workspaces bytes_short=2097152 | Status(3) | 6 "the card cannot place an image of 64 blocks now beside its other workspaces bytes_short=2097152"
 pool-never-holds | a claim of 4096 blocks past the pool's 2048 | Status(1) | 6 "a claim of 4096 blocks past the pool's 2048"
 load-peak-short | load_peak_short: the load's arena of 19004889838 bytes beside 20500000000 bytes of weights, working set and pool needs 39504889838 bytes of memory while it loads, and the card has 30000000000 free | Status(3) | 6 "load_peak_short: the load's arena of 19004889838 bytes beside 20500000000 bytes of weights, working set and pool needs 39504889838 bytes of memory while it loads, and the card has 30000000000 free"
+load-peak-short | load_peak_short: the load's arena of 0 bytes beside 99000000000 bytes of weights, working set, pool and gate|up staging (74760192 bytes of the streamed halves held until their partners arrive) needs 99000000000 bytes of memory while it loads, and the card has 98000000000 free | Status(3) | 6 "load_peak_short: the load's arena of 0 bytes beside 99000000000 bytes of weights, working set, pool and gate|up staging (74760192 bytes of the streamed halves held until their partners arrive) needs 99000000000 bytes of memory while it loads, and the card "
 host-arena-short | host_arena_short: the load's arena of 19004889838 bytes could not be allocated in host memory | Status(3) | 6 "host_arena_short: the load's arena of 19004889838 bytes could not be allocated in host memory"
 scratch-short | scratch_short: a run's scratch could not be allocated on the card bytes=153092096 asked=191365120 | Status(3) | 6 "scratch_short: a run's scratch could not be allocated on the card bytes=153092096 asked=191365120"
 speech-input-past-the-working-set | piper voice: a run's scratch of 5000000000 bytes is past the 4835383296 bytes the voice's working set declares for it: no retry serves it | Status(1) | 8 "piper voice: a run's scratch of 5000000000 bytes is past the 4835383296 bytes the voice's working set declares for it: no retry serves it"

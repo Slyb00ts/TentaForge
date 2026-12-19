@@ -781,6 +781,44 @@ pub(crate) fn muse_glimmer_weight_sizes(
     Some(sizes)
 }
 
+/// **The most host bytes a load's gate|up planes hold at once while the weights stream in** (`WeightFill::name_gate_up`):
+/// the weights span's records walked in the order the load writes them (ascending offset, the order
+/// `plugin::placing::Placing` places in), each arriving whole; a layer's `ffn_gate` or `ffn_up` whose partner has not
+/// arrived is held from its arrival until the partner's same rows arrive, at its arriving bytes, and the answer is the
+/// most held over the walk. A file storing each layer's gate before its up (Meta's) holds one matrix at most; one storing
+/// every gate before any up holds every gate. On a card that shares the host's memory it is priced in the load's peak
+/// (`plugin::models::plan_workspace`), so a file's order is priced, never refused.
+pub(crate) fn muse_glimmer_gate_up_staging(
+    tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
+) -> u64 {
+    let mut order: Vec<&tenta_execution_artifact::ManifestTensorDescriptor> = tensors
+        .iter()
+        .filter(|tensor| tensor.span == WEIGHTS_SPAN_KIND)
+        .collect();
+    order.sort_by_key(|tensor| tensor.offset);
+    // each layer's half that arrived first, and its bytes, until its partner arrives
+    let mut waiting = std::collections::BTreeMap::<usize, (bool, u64)>::new();
+    let (mut held, mut most) = (0_u64, 0_u64);
+    for tensor in order {
+        let Some((layer, 1)) = fused_plane(&tensor.name) else {
+            continue;
+        };
+        let gate = tensor.name.ends_with(".ffn_gate.weight");
+        match waiting.get(&layer) {
+            Some(&(first, bytes)) if first != gate => {
+                held -= bytes;
+                waiting.remove(&layer);
+            }
+            _ => {
+                held += tensor.length;
+                *waiting.entry(layer).or_default() = (gate, tensor.length);
+                most = most.max(held);
+            }
+        }
+    }
+    most
+}
+
 /// **A grid rank's slice records and their fold** (ADR-0049 amendment of 2026-12-19, decision 1): each layer's attention
 /// over the rank's slice leaves every (row, head)'s record of its key-head group's sixteen query heads, the heads it
 /// projects in `own` (`[row][own_heads][record]`) and its pair peer's in `peer`; the pair's gather by columns lays both
@@ -1704,6 +1742,71 @@ mod tests {
         let mut other = tensors.clone();
         other[0].encoding = 8;
         assert_eq!(muse_glimmer_weight_sizes(&other), None);
+    }
+
+    /// **The gate|up staging is priced by the file's order** ([`muse_glimmer_gate_up_staging`]): the 30B's records laid
+    /// in a layer's gate, down and up order hold one gate matrix at most; every gate before any up holds every gate; a
+    /// record of the constants span is never walked.
+    ///
+    /// **Mutation.** Release a half at its own arrival, or price only the first layer: the all-gates-first peak is one
+    /// matrix.
+    #[test]
+    fn the_gate_up_staging_is_the_files_order() {
+        let block = muse_glimmer_30b_block();
+        let layers = block.layers.len();
+        let matrix = 19_968_u64 * 6_656 / 256 * 144;
+        let record =
+            |name: String, offset: u64| tenta_execution_artifact::ManifestTensorDescriptor {
+                role: 0,
+                name,
+                dimensions: vec![6_656, 19_968],
+                encoding: MUSE_GLIMMER_Q4_K,
+                span: 0,
+                offset,
+                length: matrix,
+                alignment: 256,
+                chunks: Vec::new(),
+                hash: tenta_core_types::hash::ContentHash::new(
+                    tenta_core_types::hash::SchemaId::new("tentaforge-model-tensor", 2)
+                        .expect("a schema"),
+                    [0; 32],
+                ),
+                provenance: "fixture".to_owned(),
+            };
+        let laid = |names: Vec<String>| -> Vec<_> {
+            // listed in reverse, so the walk's order is the offsets', never the list's
+            let mut records: Vec<_> = names
+                .into_iter()
+                .enumerate()
+                .map(|(at, name)| record(name, at as u64 * matrix))
+                .collect();
+            records.reverse();
+            records
+        };
+        let by_layer = laid(
+            (0..layers)
+                .flat_map(|layer| {
+                    ["ffn_gate", "ffn_down", "ffn_up"]
+                        .map(|part| format!("blk.{layer}.{part}.weight"))
+                })
+                .collect(),
+        );
+        assert_eq!(muse_glimmer_gate_up_staging(&by_layer), matrix);
+        let gates_first = laid(
+            ["ffn_gate", "ffn_up"]
+                .into_iter()
+                .flat_map(|part| (0..layers).map(move |layer| format!("blk.{layer}.{part}.weight")))
+                .collect(),
+        );
+        assert_eq!(
+            muse_glimmer_gate_up_staging(&gates_first),
+            layers as u64 * matrix
+        );
+        let mut constants = gates_first;
+        for tensor in &mut constants {
+            tensor.span = 1;
+        }
+        assert_eq!(muse_glimmer_gate_up_staging(&constants), 0);
     }
 
     /// **The tiling of a pass is the measured decode tile to sixteen tokens and the prompt tile past them**, each one

@@ -821,12 +821,15 @@ fn sealed_pool_blocks(
 /// on the card while the engine is built. The arena is offered the card (`arena_on_card`) when it fits there twice;
 /// it keeps the card only if the engine's copy of the weights, the pool and the step buffers fit beside it under the
 /// driver's headroom too, since the engine allocates all three while the arena is still held (an 11B model's arena
-/// beside its weights and a pool of 80% of the room left after one copy does not).
+/// beside its weights and a pool of 80% of the room left after one copy does not). `staging` is the host memory the
+/// streamed weights hold beside their planes while they arrive (Muse Glimmer's gate|up halves,
+/// `dense::muse_glimmer::muse_glimmer_gate_up_staging`; zero for any other load), the card's own on a card that shares
+/// the host's memory and priced in the load's peak there.
 fn plan_workspace(
     device: &ModelDevice,
     snapshot: &ModelSnapshotRepr,
     policy: &WorkspacePolicyRepr,
-    (arena_bytes, arena_on_card, streams): (u64, bool, bool),
+    (arena_bytes, arena_on_card, streams, staging): (u64, bool, bool, u64),
     speech_patches: bool,
 ) -> NvidiaResult<(EngineLimits, u64, bool)> {
     // a load that places its weights as they arrive holds no arena beside them: only the engine's copy is priced
@@ -1016,7 +1019,7 @@ fn plan_workspace(
         // **the load's peak is held to the card's room before anything is allocated**: the arena, and beside it the
         // weights (at the arena's bytes), this plan's working set and the pool the seal allocates (under one budget
         // the pool is a reservation the seal maps nothing of but its scratch block; every other kind is allocated
-        // whole)
+        // whole), and the host memory the streamed weights stage beside their planes while they arrive
         let seal_pool = if one_budget {
             0
         } else {
@@ -1024,11 +1027,18 @@ fn plan_workspace(
         };
         let beside = arena_bytes
             .saturating_add(sealed_working(&limits)?)
-            .saturating_add(seal_pool);
+            .saturating_add(seal_pool)
+            .saturating_add(staging);
+        // the check's figures, one line a load: what a refusal would name
+        eprintln!(
+            "tenta-backend-nvidia load_peak={} arena={arena_held} beside={beside} gate_up_staging={staging} room={room}",
+            load_peak(arena_held, beside)
+        );
         if load_peak(arena_held, beside) > room {
             return Err(NvidiaRefusal::LoadPeakShort {
                 arena: arena_held,
                 beside,
+                staging,
                 room,
             });
         }
@@ -1521,11 +1531,21 @@ impl Models {
                 arena_on_card,
             )
         } else {
+            // a streamed Muse Glimmer load stages a layer's gate|up halves on the host until both have arrived: priced by
+            // the file's order before anything is allocated
+            let staging = if streams
+                && admitted.profile.is_some_and(|profile| {
+                    profile.name == crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE
+                }) {
+                crate::dense::muse_glimmer::muse_glimmer_gate_up_staging(&admitted.manifest.tensors)
+            } else {
+                0
+            };
             plan_workspace(
                 device,
                 snapshot,
                 policy,
-                (admitted.arena_bytes, arena_on_card, streams),
+                (admitted.arena_bytes, arena_on_card, streams, staging),
                 admitted.profile.is_some_and(|profile| {
                     profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE
                 }),

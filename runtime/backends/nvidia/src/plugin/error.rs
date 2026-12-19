@@ -228,10 +228,13 @@ pub(crate) enum NvidiaRefusal {
     /// **A load whose staging arena does not fit beside what the load builds**: on a card that shares the host's memory
     /// the arena the chunks are written into is host memory of the same machine, held until the seal has built the
     /// engine from it, so the load needs the arena and, beside it, the weights, the working set and the pool the seal
-    /// allocates, at once. The ordinary `BUSY` (memory frees), nothing allocated, code `MEMORY`.
+    /// allocates, at once; a load whose weights stream in holds no arena, and Muse Glimmer's stages its gate|up halves
+    /// on the host until both have arrived (`staging`, part of `beside`, named in the sentence where it is not zero).
+    /// The ordinary `BUSY` (memory frees), nothing allocated, code `MEMORY`.
     LoadPeakShort {
         arena: u64,
         beside: u64,
+        staging: u64,
         room: u64,
     },
     /// **A load's staging arena the host's allocator refused**: host memory was short, whatever the card holds. The
@@ -549,11 +552,24 @@ impl fmt::Display for NvidiaRefusal {
             Self::LoadPeakShort {
                 arena,
                 beside,
+                staging: 0,
                 room,
             } => write!(
                 formatter,
                 "load_peak_short: the load's arena of {arena} bytes beside {beside} bytes of weights, working set and \
                  pool needs {} bytes of memory while it loads, and the card has {room} free",
+                load_peak(*arena, *beside)
+            ),
+            Self::LoadPeakShort {
+                arena,
+                beside,
+                staging,
+                room,
+            } => write!(
+                formatter,
+                "load_peak_short: the load's arena of {arena} bytes beside {beside} bytes of weights, working set, pool \
+                 and gate|up staging ({staging} bytes of the streamed halves held until their partners arrive) needs {} \
+                 bytes of memory while it loads, and the card has {room} free",
                 load_peak(*arena, *beside)
             ),
             Self::HostArenaShort { bytes } => write!(

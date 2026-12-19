@@ -1085,6 +1085,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             return Err(NvidiaRefusal::LoadPeakShort {
                 arena: 0,
                 beside,
+                staging: 0,
                 room,
             });
         }
