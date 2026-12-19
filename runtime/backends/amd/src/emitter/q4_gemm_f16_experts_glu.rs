@@ -1,6 +1,6 @@
 // =============================================================================
 // File: q4_gemm_f16_experts_glu.rs
-// Description: The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a prompt's routed block). Source of record is q4_gemm_f16_experts_glu_gfx1201_v1.s, written by kernel-forge.
+// Description: The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a gathered routed block, a prompt's or a decode step's). Source of record is q4_gemm_f16_experts_glu_gfx1201_v1.s, written by kernel-forge.
 // Example: Emitter::gfx1201().emit_q4_gemm_f16_experts_glu()
 // =============================================================================
 

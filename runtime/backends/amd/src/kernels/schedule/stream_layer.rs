@@ -857,7 +857,7 @@ fn read_folding(
     // rows' the products' tile (`PrefillHalf`'s layout, its conversion gone). The quarter's `f32` rows are not stored:
     // the `up` product overwrote them before anything read them (2026-12-17, a quarter of the norm's bytes)
     let flat = count == 1;
-    // **Several rows' read stores no normed rows** (a prompt's, 2026-12-19): the norm stores each row's four scales at
+    // **Several rows' read stores no normed rows** (a prompt's or a decode step's, 2026-12-19): the norm stores each row's four scales at
     // the normed buffer's start in their place, and the mix recomputes `(x · r) · w` from the stream bit for bit
     // (`STREAM_OP_MIX_STREAM`): 32 MB a read of 1,024 rows neither written nor read back. One row keeps its rows, which
     // its folded `up` product reads.

@@ -1046,7 +1046,7 @@ pub enum Program {
     /// **The qwen4exp router** (ADR-0068): `MoeRoute` over 256 experts with the shared expert's gate logit beside them.
     MoeRouteE256Shared,
     MoeRoutePartialsE256,
-    /// **The qwen4exp router's partials for a prompt pass's rows** (ADR-0068): `MoeRoutePartialsE256`'s words, bit for
+    /// **The qwen4exp router's partials for a pass's rows from 128, a prompt's or a decode step's** (ADR-0068): `MoeRoutePartialsE256`'s words, bit for
     /// bit, a workgroup every eight rows and every scored row.
     MoeRoutePartialsE256Rows,
     /// **The counting sort of a pass's pairs by expert**: one workgroup, the tile table, every
@@ -1063,7 +1063,8 @@ pub enum Program {
     /// each tile reading its own expert's plane; a row answers what `Q4GemmF16T16` answers for it.
     Q4GemmF16Experts,
     Q4GemmF16ExpertsT1,
-    /// **The routed experts' gate and up at the sixteen-token tile with their activation** (a prompt's routed block).
+    /// **The routed experts' gate and up at the sixteen-token tile with their activation** (a gathered routed block, a
+    /// prompt's or a decode step's).
     Q4GemmF16ExpertsGlu,
     Q4GemmF16ExpertsGluT1,
     /// **The routed experts' `Q6_K` product**: the same over `Q6GemmF16T16`.
@@ -3624,7 +3625,7 @@ mod tests {
             ),
             (
                 "MoeRoutePartialsE256Rows",
-                "the same partials for a prompt pass's rows, dispatched only by the mixed engine's routed-stream step",
+                "the same partials for a pass of 128 rows or more (prompt or decode), dispatched only by the mixed engine's routed-stream step",
             ),
             (
                 "MoeRouteE256Shared",

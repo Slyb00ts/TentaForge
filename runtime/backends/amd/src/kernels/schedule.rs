@@ -6906,7 +6906,7 @@ fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispat
     if !(opens && steps) {
         return shared.into_iter().chain(routed).collect();
     }
-    // **A prompt pass's partials run alone** (`MoeRoutePartialsE256Rows`, 2026-12-19): its workgroups fill every unit
+    // **A wide pass's partials run alone** (`MoeRoutePartialsE256Rows`, a prompt's or a decode step's of 128 rows or more, 2026-12-19): its workgroups fill every unit
     // with eight waves of 184 registers each, and beside the shared expert's products they could not all stand at once
     // (1,024 rows: 391 us a layer for the pair, against about 140 alone and 44 for the products). The shared expert's
     // steps then run one router step later: its gate and up beside the route, its activation beside the sort, its down

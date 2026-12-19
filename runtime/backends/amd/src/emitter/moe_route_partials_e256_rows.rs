@@ -1,6 +1,6 @@
 // =============================================================================
 // File: moe_route_partials_e256_rows.rs
-// Description: Closed gfx1201 wave32 program of the qwen4exp router's partials for a prompt pass (ADR-0068): one workgroup eight rows and every scored row, each lane four experts' four partials of every row, the decode program's partials bit for bit. Source of record is moe_route_partials_e256_rows_gfx1201_v1.s, written by kernel-forge.
+// Description: Closed gfx1201 wave32 program of the qwen4exp router's partials for a pass of 128 rows or more (ADR-0068; a prompt's or a decode step's): one workgroup eight rows and every scored row, each lane four experts' four partials of every row, the decode program's partials bit for bit. Source of record is moe_route_partials_e256_rows_gfx1201_v1.s, written by kernel-forge.
 // Example: Emitter::gfx1201().emit_moe_route_partials_e256_rows()
 // =============================================================================
 

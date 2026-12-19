@@ -4814,7 +4814,7 @@ fn moe_route_partials_e256_spec() -> ModuleSpec {
         program: moe_route_partials_e256_program().to_vec(),
     }
 }
-/// Closed gfx1201 wave32 program of the qwen4exp router's partials for a prompt pass (ADR-0068): one workgroup eight rows and every scored row, each lane four experts' four partials of every row, the decode program's partials bit for bit. Its granule is asserted against the source by `kernel-forge --check`.
+/// Closed gfx1201 wave32 program of the qwen4exp router's partials for a pass of 128 rows or more (ADR-0068; a prompt's or a decode step's): one workgroup eight rows and every scored row, each lane four experts' four partials of every row, the decode program's partials bit for bit. Its granule is asserted against the source by `kernel-forge --check`.
 fn moe_route_partials_e256_rows_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-moe-route-partials-e256-rows-v1",
@@ -4916,8 +4916,8 @@ fn q4_gemm_f16_experts_t1_spec() -> ModuleSpec {
         program: q4_gemm_f16_experts_t1_program().to_vec(),
     }
 }
-/// The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a prompt's
-/// routed block). Its granule is asserted against the source by `kernel-forge --check`.
+/// The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a gathered
+/// routed block, a prompt's or a decode step's). Its granule is asserted against the source by `kernel-forge --check`.
 fn q4_gemm_f16_experts_glu_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4-gemm-f16-experts-glu-v1",

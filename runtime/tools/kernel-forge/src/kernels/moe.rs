@@ -431,7 +431,8 @@ fn route_rows_products(
     }
 }
 
-/// **The qwen4exp router's partials for a prompt pass's rows: one workgroup eight rows and every scored row** (the
+/// **The qwen4exp router's partials for a pass of many rows (a prompt's, or a decode step's of 128 rows or more): one
+/// workgroup eight rows and every scored row** (the
 /// decode's [`route_partials`] is a workgroup of four experts, so every row was read by all 65 workgroups of its eight
 /// rows, a dword a term, and a pass of 1,024 rows took 305 us a layer of the prompt). Wave `w` holds partials
 /// `4 (w mod 4) ..+4` (its quad) and its lane `t` experts `128 (w / 4) + 4 t ..+4`, for each of the workgroup's eight
@@ -460,7 +461,7 @@ pub fn route_partials_rows() -> String {
     let acc = |row: usize, expert: usize, c: usize| sums + quad * (experts * row + expert) + c;
     let mut out = Source::new(
         "moe_route_partials_e256_rows_gfx1201_v1.s",
-        "Project-owned gfx1201 partials of the qwen4exp router (ADR-0068) for a prompt pass, one workgroup eight rows and every scored row: a wave one quad of partials, a lane four experts, the rows' quads through the scalar cache, each term a separate f32 multiply then an add from +0 in ascending order, dual-issued four products apart, the loads a step ahead, the decode program's partials bit for bit.",
+        "Project-owned gfx1201 partials of the qwen4exp router (ADR-0068) for a pass of 128 rows or more (a prompt's or a decode step's), one workgroup eight rows and every scored row: a wave one quad of partials, a lane four experts, the rows' quads through the scalar cache, each term a separate f32 multiply then an add from +0 in ascending order, dual-issued four products apart, the loads a step ahead, the decode program's partials bit for bit.",
     );
     out.comment("s[4:5] partials out, s[6:7] hidden rows, s[8:9] router, s10 n, s11 rows");
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");

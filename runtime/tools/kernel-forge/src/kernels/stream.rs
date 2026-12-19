@@ -67,7 +67,7 @@ pub const OP_GATE_ADD: u32 = 11;
 /// under [`TILE_HALF_ARGUMENT`]), else `out`'s `f32` rows, which the pass converts into the tile its products read.
 pub const OP_SILU_MUL: u32 = 12;
 /// **The read's mean over the stream itself**, [`OP_MIX`]'s bits where the norm before it stored each group's scale in
-/// place of its rows (a prompt's read, ADR-0068): `out = (Σ_b sigmoid(a_b) · c_b) · 1/4` with `c_b = (x_b · r_b) · w_b`
+/// place of its rows (several rows' read, a prompt's or a decode step's, ADR-0068): `out = (Σ_b sigmoid(a_b) · c_b) · 1/4` with `c_b = (x_b · r_b) · w_b`
 /// recomputed in the norm's operations and order, `x` the stream at `c`, `r` the row's four scales at `b` (stride the
 /// groups a row), `w` the norm's gains at [`OPS_GAINS_ARGUMENT`], `p0` elements between two branches' gains (zero: one
 /// group of gains). The norm's rows are neither stored nor read back: 32 MB written and read a read of 1,024 rows

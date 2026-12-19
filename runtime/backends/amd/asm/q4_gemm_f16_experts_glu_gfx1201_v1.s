@@ -1,6 +1,6 @@
 // =============================================================================
 // File: q4_gemm_f16_experts_glu_gfx1201_v1.s
-// Description: gfx1201 Q4_K gate and up products of the routed experts at the sixteen-token tile, fused with their activation (a prompt's routed block): the tile's walk over its expert's gate plane and then its up plane on the same gathered activations, and `half(silu(gate) * up)` in SiluHalf's operations and order stored in the down product's tile; every row's bits are the two products' and SiluHalf's.
+// Description: gfx1201 Q4_K gate and up products of the routed experts at the sixteen-token tile, fused with their activation (a gathered routed block, a prompt's or a decode step's): the tile's walk over its expert's gate plane and then its up plane on the same gathered activations, and `half(silu(gate) * up)` in SiluHalf's operations and order stored in the down product's tile; every row's bits are the two products' and SiluHalf's.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj q4_gemm_f16_experts_glu_gfx1201_v1.s
 // =============================================================================
 

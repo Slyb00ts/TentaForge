@@ -1357,14 +1357,14 @@ fn qwen4_every_q8_0_product_mirrors_its_real_rows() {
     assert_eq!(total, 0, "every byte of every output and every mirror");
 }
 
-/// **A prompt's read mixes over the stream itself as it mixed over the normed rows** (2026-12-19): the norm storing each
-/// row's four scales and no rows, then `STREAM_OP_MIX_STREAM` recomputing `(x · r) · w` from the stream, against the
-/// norm storing its rows and `STREAM_OP_MIX` reading them back; `x` and its half form in the products' tile word for
-/// word, over rows of zeros, a NaN, squares past the largest `f32`, subnormals and gains of `-0`, at 2, 17 and 1,024
-/// rows.
+/// **Several rows' read mixes over the stream itself as it mixed over the normed rows**, a prompt's or a decode step's
+/// (2026-12-19): the norm storing each row's four scales and no rows, then `STREAM_OP_MIX_STREAM` recomputing
+/// `(x · r) · w` from the stream, against the norm storing its rows and `STREAM_OP_MIX` reading them back; `x` and its
+/// half form in the products' tile word for word, over rows of zeros, a NaN, squares past the largest `f32`, subnormals
+/// and gains of `-0`, at 2, 9, 16 and 128 rows (a decode step's widths), 17 and 1,024.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
-fn qwen4_the_prompt_reads_mix_over_the_stream_answers_the_normed_rows_bits() {
+fn qwen4_several_rows_read_mix_over_the_stream_answers_the_normed_rows_bits() {
     use crate::kernels::stream::{NormStrides, STREAM_OP_MIX, STREAM_OP_MIX_STREAM, norm};
     const MOST_ROWS: usize = 1_024;
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
@@ -1405,7 +1405,8 @@ fn qwen4_the_prompt_reads_mix_over_the_stream_answers_the_normed_rows_bits() {
         buffer.read(0, &mut bytes).expect("the halves read");
         bytes
     };
-    for count in [2_usize, 17, MOST_ROWS] {
+    // a decode step's padded widths (9, 16, 128) beside a prompt's
+    for count in [2_usize, 9, 16, 17, 128, MOST_ROWS] {
         let mut run = |scales: bool| {
             let (x, x_half) = (
                 allocate(&runner, MOST_ROWS * HIDDEN * 4),

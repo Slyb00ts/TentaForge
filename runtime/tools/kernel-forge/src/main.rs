@@ -972,7 +972,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_experts_flat(kernels::gemm_q4::FlatExperts::Glu),
             "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
         ),
-        // **The routed experts' gate and up at the sixteen-token tile, fused with their activation** (a prompt's block)
+        // **The routed experts' gate and up at the sixteen-token tile, fused with their activation** (a gathered block)
         "gemm-q4-experts-glu" => (
             kernels::gemm_q4::write_experts_glu(),
             "q4_gemm_f16_experts_glu_gfx1201_v1.s",

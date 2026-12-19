@@ -2325,7 +2325,7 @@ pub struct MoeRoutePartialsE256KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
-/// Closed gfx1201 wave32 program of the qwen4exp router's partials for a prompt pass (ADR-0068): one workgroup eight rows and every scored row, each lane four experts' four partials of every row, the decode program's partials bit for bit.
+/// Closed gfx1201 wave32 program of the qwen4exp router's partials for a pass of 128 rows or more (ADR-0068; a prompt's or a decode step's): one workgroup eight rows and every scored row, each lane four experts' four partials of every row, the decode program's partials bit for bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeRoutePartialsE256RowsKernelIr {
     pub workgroup_size: u16,
@@ -2382,8 +2382,8 @@ pub struct Q4GemmF16ExpertsT1KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
-/// The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a prompt's
-/// routed block).
+/// The routed experts' Q4_K gate and up products at the sixteen-token tile fused with their activation (a gathered
+/// routed block, a prompt's or a decode step's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q4GemmF16ExpertsGluKernelIr {
     pub workgroup_size: u16,

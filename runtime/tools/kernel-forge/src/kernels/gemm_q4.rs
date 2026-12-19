@@ -296,8 +296,8 @@ pub(crate) enum FlatExperts {
     /// The down product over each tile's own flat half (`0x98` the bytes a tile's half row takes), its `f32` rows at the
     /// tile's first row as the tile's product writes them.
     Down,
-    /// **Not a one-row form: the sixteen-token tile's gate and up in one workgroup** (a prompt's routed block,
-    /// 2026-12-19): the tile's walk over its expert's gate plane, then over its up plane (`0x90`) on the same gathered
+    /// **Not a one-row form: the sixteen-token tile's gate and up in one workgroup** (a gathered routed block,
+    /// a prompt's or a decode step's, 2026-12-19): the tile's walk over its expert's gate plane, then over its up plane (`0x90`) on the same gathered
     /// activations, and `half(silu(gate) · up)` in `SiluHalf`'s operations and order stored in the down product's
     /// tile (`PrefillHalf`'s layout, `0x9c` the bytes a sixteen-row group takes), where the two products wrote their
     /// `f32` rows and `SiluHalf` read them back.
@@ -580,7 +580,7 @@ fn write_format_columned(
                 "gfx1201 Q4_K down product of the routed experts at one row (the decode fusion series): the routed experts' program walked as the flat single-token form over each tile's own flat half row, its f32 rows at the tile's first row; a row's bits are its column's in the sixteen-token tile."
             }
             FlatExperts::TileGlu => {
-                "gfx1201 Q4_K gate and up products of the routed experts at the sixteen-token tile, fused with their activation (a prompt's routed block): the tile's walk over its expert's gate plane and then its up plane on the same gathered activations, and `half(silu(gate) * up)` in SiluHalf's operations and order stored in the down product's tile; every row's bits are the two products' and SiluHalf's."
+                "gfx1201 Q4_K gate and up products of the routed experts at the sixteen-token tile, fused with their activation (a gathered routed block, a prompt's or a decode step's): the tile's walk over its expert's gate plane and then its up plane on the same gathered activations, and `half(silu(gate) * up)` in SiluHalf's operations and order stored in the down product's tile; every row's bits are the two products' and SiluHalf's."
             }
         }
     } else if experts {

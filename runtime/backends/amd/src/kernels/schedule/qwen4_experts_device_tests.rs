@@ -243,11 +243,13 @@ fn qwen4_one_row_experts_answer_the_gather_roads_bits() {
     assert!(differing.is_empty(), "{differing:#?}");
 }
 
-/// **A prompt's tile gate and up fused with their activation answer the three launches' bits** (`Q4GemmF16ExpertsGlu`
-/// against the gate product, the up product and `SiluHalf`, 2026-12-19): the same gathered tiles through both roads of
-/// [`routed_block_roads`], every row's combined output and every expert row of the last sub-pass compared word for
-/// word, at a lone tile's rows, rows that leave a tile part-filled, and several sub-passes of the buffers' rows; the
-/// rows hold a zero row, signed zeros and large values, so a `SiLU` near its saturation is walked too.
+/// **A gathered tile's gate and up fused with their activation answer the three launches' bits**, a prompt's or a
+/// decode step's (`Q4GemmF16ExpertsGlu` against the gate product, the up product and `SiluHalf`, 2026-12-19): the same
+/// gathered tiles through both roads of [`routed_block_roads`], every row's combined output and every expert row of the
+/// last sub-pass compared word for word. The counts are a lone row (eight experts of one row each, every other expert's
+/// tiles empty), the widths a decode step pads to (2, as the pair gathers, 9, 16 and 128), rows that leave a tile
+/// part-filled, and several sub-passes of the buffers' rows. The rows hold a zero row, signed zeros and large values,
+/// so a `SiLU` near its saturation is walked too.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn qwen4_the_tiles_fused_glu_answers_the_three_launches_bits() {
@@ -295,7 +297,9 @@ fn qwen4_the_tiles_fused_glu_answers_the_three_launches_bits() {
         RoutedBuffers::allocate(&runner, &moe, HIDDEN, CAPACITY).expect("buffers"),
     ];
     let mut differing = Vec::new();
-    for count in [1_usize, 16, 37, 300, 1_100] {
+    // a lone row (eight experts of one row, the rest of none), a decode step's widths (2 on the pair, 9, 16, 128) and a
+    // prompt's
+    for count in [1_usize, 2, 9, 16, 37, 128, 300, 1_100] {
         let mut rows: Vec<f32> = (0..count * HIDDEN)
             .map(|index| unit(0x800 + count as u64, index) * 4.0)
             .collect();

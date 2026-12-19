@@ -1,6 +1,6 @@
 // =============================================================================
 // File: moe_route_partials_e256_rows_gfx1201_v1.s
-// Description: Project-owned gfx1201 partials of the qwen4exp router (ADR-0068) for a prompt pass, one workgroup eight rows and every scored row: a wave one quad of partials, a lane four experts, the rows' quads through the scalar cache, each term a separate f32 multiply then an add from +0 in ascending order, dual-issued four products apart, the loads a step ahead, the decode program's partials bit for bit.
+// Description: Project-owned gfx1201 partials of the qwen4exp router (ADR-0068) for a pass of 128 rows or more (a prompt's or a decode step's), one workgroup eight rows and every scored row: a wave one quad of partials, a lane four experts, the rows' quads through the scalar cache, each term a separate f32 multiply then an add from +0 in ascending order, dual-issued four products apart, the loads a step ahead, the decode program's partials bit for bit.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj moe_route_partials_e256_rows_gfx1201_v1.s
 // =============================================================================
 
