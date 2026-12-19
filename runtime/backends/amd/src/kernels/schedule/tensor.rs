@@ -1284,6 +1284,7 @@ pub(crate) fn shard_model(
                         key: Some(shard_tensor(&key)),
                         value: Some(shard_tensor(&value)),
                         output: layer.output.as_ref().map(shard_tensor),
+                        gate: None,
                     }),
                     (None, None, None) => None,
                     (query, key, value) => {

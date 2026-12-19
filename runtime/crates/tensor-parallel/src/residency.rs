@@ -457,6 +457,11 @@ pub struct ShardAttention {
     pub key: Option<ShardTensor>,
     pub value: Option<ShardTensor>,
     pub output: Option<ShardTensor>,
+    /// **A gated attention's output gate** (`attn_gate` beside `attn_q` in a layer with no recurrent projection: Muse
+    /// Glimmer's `attn · sigmoid(gate)`, ADR-0049 amendment of 2026-12-19): a row a query head's column of the attended
+    /// row, so it is cut by the heads whose output columns the rank projects, wherever the output projection is cut;
+    /// `None` for every other attention.
+    pub gate: Option<ShardTensor>,
 }
 
 /// **One layer's split tensors**: the feed-forward, and the recurrent or attention projections a
@@ -1856,7 +1861,18 @@ impl ShardModel {
                         )));
                     }
                 };
-                let (mixer, partial_mixer) = match (qkv, gate, tensor(layer, "ssm_out")?) {
+                // **a gated attention's output gate** (`attn_gate` beside `attn_q`, with no `attn_qkv` and no `ssm_out`):
+                // the attention's, never a recurrence's
+                let out = tensor(layer, "ssm_out")?;
+                let (gate, attention_gate) = match (qkv, gate, out) {
+                    (None, Some(gate), None)
+                        if by_name.contains_key(format!("blk.{layer}.attn_q.weight").as_str()) =>
+                    {
+                        (None, Some(affine_columns(gate, affine("attn_gate"), hidden)?))
+                    }
+                    (_, gate, _) => (gate, None),
+                };
+                let (mixer, partial_mixer) = match (qkv, gate, out) {
                     (Some(qkv), Some(gate), Some(out)) => {
                         (Some(ShardMixer { qkv, gate, out }), false)
                     }
@@ -1875,6 +1891,7 @@ impl ShardModel {
                         output: tensor(layer, "attn_output")?
                             .map(|output| affine_columns(output, affine("attn_output"), attended))
                             .transpose()?,
+                        gate: attention_gate,
                     }),
                     // **a shape of layer kinds**: a shared layer projects no keys or values, a layer whose values
                     // are its keys no values; a layer that caches projects its keys
@@ -1895,6 +1912,7 @@ impl ShardModel {
                             output: tensor(layer, "attn_output")?
                                 .map(|output| affine_columns(output, affine("attn_output"), attended))
                                 .transpose()?,
+                            gate: attention_gate,
                         })
                     }
                     _ => None,
@@ -2346,6 +2364,20 @@ impl ShardModel {
                         )?,
                         (output.rows, columns.len()),
                     )?);
+                    // a gated attention's gate: the rows of the same heads, one a column of the attended row
+                    if let Some(gate) = planes.gate.as_ref() {
+                        if gate.rows != output.columns {
+                            return Err(refused(format!(
+                                "an attention gate of {} rows over an attention output of {} columns",
+                                gate.rows, output.columns
+                            )));
+                        }
+                        runs.push(split(
+                            gate,
+                            gate.row_runs(std::slice::from_ref(&columns))?,
+                            (columns.len(), gate.columns),
+                        )?);
+                    }
                 }
             }
         }
@@ -2906,6 +2938,7 @@ mod tests {
                 key: Some(next(1_024, 5_120)),
                 value: Some(next(1_024, 5_120)),
                 output: Some(next(5_120, 6_144)),
+                gate: None,
             });
             let mixer = (!full).then(|| ShardMixer {
                 qkv: next(10_240, 5_120),
@@ -3740,6 +3773,7 @@ mod tests {
                     key: Some(next(2_048, 2_048, 1)),
                     value: Some(next(2_048, 2_048, 1)),
                     output: Some(next(2_048, 2_048, 1)),
+                    gate: None,
                 }),
                 ffn_gate: next(1_024, 2_048, 64),
                 ffn_up: next(1_024, 2_048, 64),
@@ -3969,6 +4003,7 @@ mod tests {
                     key: Some(next(1_024, 4_096)),
                     value: Some(next(1_024, 4_096)),
                     output: Some(next(4_096, 4_096)),
+                    gate: None,
                 }),
                 ffn_gate: next(11_264, 4_096),
                 ffn_up: next(11_264, 4_096),
@@ -5204,6 +5239,7 @@ mod tests {
                         key,
                         value,
                         output,
+                        gate: None,
                     }),
                     ffn_gate: next(feed, hidden),
                     ffn_up: next(feed, hidden),
@@ -5492,6 +5528,130 @@ mod tests {
         let model = read(&[(0, "attn_k")], &one_kind).unwrap();
         assert!(model.layers[0].attention.is_none());
         assert!(model.layers[1].attention.is_some());
+    }
+
+    /// **Muse Glimmer 1.5 30B's gated attention is cut with its output** (ADR-0049 amendment of 2026-12-19): its
+    /// `attn_gate` (a row a query head's column of the attended row) is read as the attention's gate, never a
+    /// recurrence's, and each rank keeps the gate's rows of the heads whose output columns it projects. On two cards
+    /// (the key-head split) rank `r` keeps sixteen heads of every projection; on four (the grid of two key-head groups
+    /// by two sequence slices) rank `r` keeps its group's sixteen query heads and one key head, and the gate's rows and
+    /// the output's columns of its own eight; the feed-forward's units are 39 and 39, then 19, 20, 19 and 20.
+    ///
+    /// **Mutation caught:** the gate taken as a partial mixer (no attention to cut), cut by the attended query heads
+    /// instead of the projected ones, or left whole beside a cut output.
+    #[test]
+    fn a_gated_attentions_gate_is_cut_with_its_output() {
+        let hash = tenta_core_types::ContentHash::new(
+            tenta_core_types::SchemaId::new("test", 1).unwrap(),
+            [0; 32],
+        );
+        let block = tenta_execution_artifact::muse_glimmer_30b_block();
+        let facts = ShapeFacts::of_dense(&block.model_shape().expect("the 30B's shape"));
+        let (hidden, head) = (block.hidden as u64, u64::from(block.head_width));
+        let (queries, keys) = (
+            u64::from(block.query_heads) * head,
+            u64::from(block.kv_heads) * head,
+        );
+        let feed = u64::from(block.feed_forward);
+        let mut at = 0_u64;
+        let mut tensors = Vec::new();
+        for layer in 0..facts.layers {
+            for (role, rows, columns) in [
+                ("attn_q", queries, hidden),
+                ("attn_k", keys, hidden),
+                ("attn_v", keys, hidden),
+                ("attn_gate", queries, hidden),
+                ("attn_output", hidden, queries),
+                ("ffn_gate", feed, hidden),
+                ("ffn_up", feed, hidden),
+                ("ffn_down", hidden, feed),
+            ] {
+                let length = rows * (columns / 256) * 144;
+                tensors.push(tenta_execution_artifact::ManifestTensorDescriptor {
+                    role: 0,
+                    name: format!("blk.{layer}.{role}.weight"),
+                    dimensions: vec![columns, rows],
+                    // Q4_K ([`PlaneClass::of_encoding`])
+                    encoding: 3,
+                    span: tenta_execution_artifact::COMPONENT_WEIGHTS,
+                    offset: at,
+                    length,
+                    alignment: 256,
+                    chunks: Vec::new(),
+                    hash: hash.clone(),
+                    provenance: String::new(),
+                });
+                at += length;
+            }
+        }
+        let weights: Vec<_> = tensors.iter().collect();
+        let model = ShardModel::of_weights(ShardEngine::Dense, &weights, &facts).unwrap();
+        for layer in &model.layers {
+            assert!(layer.mixer.is_none() && !layer.partial_mixer);
+            let planes = layer.attention.expect("the attention");
+            assert_eq!(planes.gate.map(|gate| gate.rows), Some(4_096));
+        }
+        let kept_of = |runs: &[SplitRuns], tensor: &ShardTensor| -> Vec<(u64, u64)> {
+            runs.iter()
+                .filter(|run| run.extent.0 == tensor.offset)
+                .flat_map(|run| run.kept.clone())
+                .collect()
+        };
+        let heads = |range: std::ops::Range<usize>| range.start * 128..range.end * 128;
+        // (ranks, rank) -> (query heads, key head, projected heads, feed-forward units)
+        let cases: [(usize, usize, [std::ops::Range<usize>; 3], usize); 6] = [
+            (2, 0, [0..16, 0..1, 0..16], 39),
+            (2, 1, [16..32, 1..2, 16..32], 39),
+            (4, 0, [0..16, 0..1, 0..8], 19),
+            (4, 1, [0..16, 0..1, 8..16], 20),
+            (4, 2, [16..32, 1..2, 16..24], 19),
+            (4, 3, [16..32, 1..2, 24..32], 20),
+        ];
+        for (ranks, rank, [query, key, projected], units) in cases {
+            let runs = model
+                .split_runs(rank, ranks, AttentionCut::Layered)
+                .unwrap_or_else(|error| panic!("rank {rank} of {ranks}: {error}"));
+            for (index, layer) in model.layers.iter().enumerate() {
+                let at = |what: &str| format!("layer {index} rank {rank}/{ranks}: {what}");
+                let planes = layer.attention.expect("the attention");
+                let (gate, output) = (planes.gate.unwrap(), planes.output.unwrap());
+                assert_eq!(
+                    kept_of(&runs, &planes.query),
+                    planes.query.row_runs(&[heads(query.clone())]).unwrap(),
+                    "{}",
+                    at("query")
+                );
+                for plane in [planes.key.unwrap(), planes.value.unwrap()] {
+                    assert_eq!(
+                        kept_of(&runs, &plane),
+                        plane.row_runs(&[heads(key.clone())]).unwrap(),
+                        "{}",
+                        at("keys and values")
+                    );
+                }
+                let columns = heads(projected.clone());
+                assert_eq!(
+                    kept_of(&runs, &gate),
+                    gate.row_runs(std::slice::from_ref(&columns)).unwrap(),
+                    "{}",
+                    at("gate")
+                );
+                assert_eq!(
+                    kept_of(&runs, &output),
+                    output
+                        .step_runs(&(columns.start / STEP_COLUMNS..columns.end / STEP_COLUMNS))
+                        .unwrap(),
+                    "{}",
+                    at("output")
+                );
+                assert_eq!(
+                    model.feed_forward_rows(layer, rank, ranks).unwrap().len(),
+                    units * 256,
+                    "{}",
+                    at("feed-forward")
+                );
+            }
+        }
     }
 
     #[test]
