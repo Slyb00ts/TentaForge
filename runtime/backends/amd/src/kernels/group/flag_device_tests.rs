@@ -523,3 +523,160 @@ fn the_handoffs_parts_cost() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// **Diagnostic (TF-P02-140 stage 2, the overlap's risk): whether a plane's lines read before a handoff still serve
+/// the product after it.** A load-only prefetch beside a flag wait pays only if the lines it reads outlive the wait's
+/// system-scope invalidate. Over a rotation of `Q8_0` planes of a read product's shape that passes the card's L2 and
+/// MALL together (so every round starts cold), each round's product is timed alone, behind the same product into a
+/// scratch row (the prefetch's stand-in: every line of the plane read, almost nothing written), behind the handoff,
+/// and behind both; once launched (the packet after a handoff acquires at system scope) and once folded into the
+/// persistent program (the wait's own `global_inv` at system scope, then the grid barrier). The microseconds are the
+/// best of five submissions of a chain of rounds, differences of chains: diagnostic, never a gate figure.
+fn prefetch_probe(device: Device, road: &super::FlagRoad, prints: bool) -> io::Result<()> {
+    use crate::kernels::phases::{FOLDED, LAUNCHES_ONLY};
+    use crate::kernels::product::{Product, matrix_product};
+    use crate::kernels::resident::{Kind, Plane, kernel_block_bytes};
+    use std::sync::atomic::Ordering;
+    const ROUNDS: usize = 40;
+    let card = NativeContext::open(device)?;
+    let mut runner = DispatchRunner::open_on(card.clone())?;
+    for (rows, columns) in [(1_536_usize, 2_048_usize), (4_096, 2_048)] {
+        let block_bytes = kernel_block_bytes(Kind::Q8);
+        let plane = Plane {
+            offset: 0,
+            scales: 0,
+            rows,
+            groups: rows / 32,
+            columns,
+            kind: Kind::Q8,
+            bytes: rows / 32 * 32 * (columns / 256) * block_bytes,
+            block_bytes,
+            group_shift: 5,
+            tensor_scale: 1.0,
+        };
+        // past 72 MB of L2 and MALL: each round's plane was last read a full rotation ago
+        let count = (160 << 20) / plane.bytes + 1;
+        let planes: Vec<MemoryBuffer> = (0..count)
+            .map(|_| MemoryBuffer::allocate(&card, plane.bytes as u64, MemoryKind::DeviceData))
+            .collect::<io::Result<_>>()?;
+        let activation =
+            MemoryBuffer::allocate(&card, (columns * 2) as u64, MemoryKind::DeviceData)?;
+        let output = MemoryBuffer::allocate(&card, (rows * 4) as u64, MemoryKind::DeviceData)?;
+        let scratch = MemoryBuffer::allocate(&card, (rows * 4) as u64, MemoryKind::DeviceData)?;
+        let product = |weights: u64, into: u64| {
+            matrix_product(Product {
+                plane,
+                weights,
+                scales: 0,
+                output: into,
+                activation: activation.va(),
+                tokens: 1,
+                residual: 0,
+                accumulate: false,
+                narrow_long: false,
+            })
+        };
+        let chain = |prefetch: bool, handoff: bool, measured: bool| -> io::Result<Vec<_>> {
+            let mut plan = Vec::new();
+            for round in 0..ROUNDS {
+                let weights = planes[round % count].va();
+                if prefetch {
+                    plan.push(product(weights, scratch.va())?);
+                }
+                if handoff {
+                    plan.push(road.dispatch(1, FLAGS_RAISE | FLAGS_WAIT));
+                }
+                if measured {
+                    plan.push(product(weights, output.va())?);
+                }
+            }
+            Ok(plan)
+        };
+        for launched in [true, false] {
+            LAUNCHES_ONLY.store(launched, Ordering::Relaxed);
+            let folds_before = FOLDED.load(Ordering::Relaxed);
+            let mut best = |plan: &[crate::kernels::program::Dispatch]| -> io::Result<f64> {
+                let mut best = Duration::MAX;
+                for _ in 0..5 {
+                    best = best.min(runner.submit(plan)?);
+                }
+                Ok(best.as_secs_f64() * 1.0e6 / ROUNDS as f64)
+            };
+            let cold = best(&chain(false, false, true)?)?;
+            let prefetched = best(&chain(true, false, true)?)? - best(&chain(true, false, false)?)?;
+            let behind_wait =
+                best(&chain(false, true, true)?)? - best(&chain(false, true, false)?)?;
+            let prefetched_behind_wait =
+                best(&chain(true, true, true)?)? - best(&chain(true, true, false)?)?;
+            let folds = FOLDED.load(Ordering::Relaxed) - folds_before;
+            if prints {
+                println!(
+                    "prefetch-probe road={} folds={folds} rows={rows} columns={columns} plane_bytes={} planes={count} \
+                     us: cold={cold:.2} after_prefetch={prefetched:.2} after_wait={behind_wait:.2} \
+                     after_prefetch_and_wait={prefetched_behind_wait:.2}",
+                    if launched { "launched" } else { "folded" },
+                    plane.bytes
+                );
+            }
+        }
+        LAUNCHES_ONLY.store(false, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// [`prefetch_probe`] on one card, its handoff a self-handoff: rank 1 of a pair whose rank 0's flag sits one stride
+/// below its own.
+#[test]
+#[ignore = "opens /dev/kfd: the second R9700, under its lock"]
+fn a_planes_lines_read_before_a_handoff_serve_the_product_after_it() -> io::Result<()> {
+    let card = NativeContext::open(Device::Second)?;
+    let cards = GroupCards::local(&[&card]);
+    let block = FlagBlock::open(&card, TensorRank::new(1, 2).expect("a pair"), &cards)?;
+    let road = super::FlagRoad {
+        own: block.va(),
+        peers: vec![(
+            0,
+            block.va() - tenta_tensor_parallel::flags::FLAG_STRIDE as u64,
+        )],
+    };
+    block.set_peers(&road);
+    prefetch_probe(Device::Second, &road, true)
+}
+
+/// [`prefetch_probe`] on the pair, each card's handoff its peer's: both ranks run the same chains, rank 0 prints.
+#[test]
+#[ignore = "needs both cards: run by hand under the three card locks"]
+fn a_planes_lines_read_before_a_pairs_handoff_serve_the_product_after_it() -> io::Result<()> {
+    let (_first, _second, own, peer) = blocks()?;
+    let roads = [
+        super::FlagRoad {
+            own: own.va(),
+            peers: vec![(1, peer.va())],
+        },
+        super::FlagRoad {
+            own: peer.va(),
+            peers: vec![(0, own.va())],
+        },
+    ];
+    own.set_peers(&roads[0]);
+    peer.set_peers(&roads[1]);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = roads
+            .iter()
+            .enumerate()
+            .map(|(rank, road)| {
+                let device = if rank == 0 {
+                    Device::First
+                } else {
+                    Device::Second
+                };
+                scope.spawn(move || prefetch_probe(device, road, rank == 0))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a rank's thread"))
+            .collect::<io::Result<Vec<()>>>()
+    })?;
+    Ok(())
+}

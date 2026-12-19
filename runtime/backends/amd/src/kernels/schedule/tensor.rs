@@ -826,6 +826,9 @@ pub(super) struct TensorStep {
     map: Arc<ExchangeMap>,
     next_block: usize,
     pending_gate: Option<Gate>,
+    /// **The wait of the last in-kernel handoff** (`FLAGS_WAIT`), which opens the next segment: the segment the
+    /// handoff ends raises alone, so the next one's launch runs while the peers' raises cross (TF-P02-140 stage 2).
+    pending_wait: Option<Dispatch>,
     meeting: Arc<TensorMeeting>,
     begun: Instant,
     segments: usize,
@@ -908,8 +911,8 @@ pub(super) struct TensorStep {
     raw: bool,
     /// **The card's flag block where this pass hands off in the kernel** (`tenta_tensor_parallel::flags`, the
     /// persistent program's stage 1 of 2026-12-17): a one-shot, uncompressed group in one process with no grid and no
-    /// trace; a segment that ends in the routed block the runner folds ends with the raise-and-wait, the persistent
-    /// dispatch's last phase, and the next segment opens behind no gate.
+    /// trace; a segment that ends in a run the runner folds ends with the raise, the persistent dispatch's last
+    /// phase, and the next segment opens with the wait (stage 2), behind no gate.
     flag_block: Option<Arc<FlagBlock>>,
     /// The exchanges this pass has handed off in the kernel, committed to the block once its last segment is published.
     flags_cut: u32,
@@ -3163,6 +3166,7 @@ impl ScheduleEngine {
             map,
             next_block: 0,
             pending_gate: trace_gate.map(Gate::Signal),
+            pending_wait: None,
             meeting,
             begun: Instant::now(),
             segments: 0,
@@ -3378,23 +3382,29 @@ impl TensorStep {
         exchange: usize,
     ) -> io::Result<()> {
         self.shape_segment(plan)?;
+        self.open_behind_the_wait(plan);
         self.place_turn(runner, plan)?;
-        // **the in-kernel handoff** (`tenta_tensor_parallel::flags`): a segment that ends in the routed block the
-        // runner folds into the persistent program ends with the dispatch that raises this card's count on every peer
-        // and waits until every peer's has landed here, the persistent dispatch's last phase, so the next segment
-        // opens behind no gate; the handoff signal is lowered still where the KV ring's copy queue waits on it
+        // **the in-kernel handoff** (`tenta_tensor_parallel::flags`): a segment that ends in a run the runner folds
+        // into the persistent program ends with the dispatch that raises this card's count on every peer, the
+        // persistent dispatch's last phase, and the next segment opens with the wait until every peer's has landed
+        // here, behind no gate (stage 2: its launch runs while the raises cross); the handoff signal is lowered still
+        // where the KV ring's copy queue waits on it
         let flagged = self
             .flag_road()
-            .filter(|_| crate::kernels::phases::ends_in_a_fold(plan))
+            .filter(|_| crate::kernels::phases::ends_in_a_fold(plan, runner.persistent_grid()))
             .map(|road| {
                 let count = self.flag_block.as_ref().map_or(0, |block| {
                     block.issued().wrapping_add(self.flags_cut).wrapping_add(1)
                 });
-                road.dispatch(count, FLAGS_RAISE | FLAGS_WAIT)
+                (
+                    road.dispatch(count, FLAGS_RAISE),
+                    road.dispatch(count, FLAGS_WAIT),
+                )
             });
         let in_kernel = flagged.is_some();
-        if let Some(handoff) = flagged {
-            plan.push(handoff);
+        if let Some((raise, wait)) = flagged {
+            plan.push(raise);
+            self.pending_wait = Some(wait);
             self.flags_cut += 1;
             #[cfg(test)]
             crate::kernels::phases::HANDED_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3448,6 +3458,25 @@ impl TensorStep {
         plan.clear();
         self.pending_gate = (!in_kernel).then_some(Gate::Exchange(exchange));
         Ok(())
+    }
+
+    /// **Opens a shaped segment with the last handoff's wait**, where the segment before raised alone: the wait is the
+    /// segment's first dispatch, beside it the load-only prefetch of the planes its first products read
+    /// ([`prefetch_beside_the_wait`]), and its first level waits for both (a first dispatch that ran beside the
+    /// segment's start now runs behind the wait).
+    fn open_behind_the_wait(&mut self, plan: &mut Vec<Dispatch>) {
+        let Some(wait) = self.pending_wait.take() else {
+            return;
+        };
+        let prefetch = prefetch_beside_the_wait(plan);
+        if let Some(first) = plan.first_mut() {
+            first.barrier = true;
+        }
+        let mut opened = Vec::with_capacity(plan.len() + 1 + prefetch.len());
+        opened.push(wait);
+        opened.extend(prefetch);
+        opened.append(plan);
+        *plan = opened;
     }
 
     /// **The in-kernel handoff of this pass**: the map's flag road where the pass hands off through the flags.
@@ -4389,6 +4418,7 @@ impl TensorStep {
         let gate = self.pending_gate.take();
         let mut last: Vec<Dispatch> = plan.to_vec();
         self.shape_segment(&mut last)?;
+        self.open_behind_the_wait(&mut last);
         self.place_turn(runner, &last)?;
         if self.turn.is_some() {
             return Err(refused_input(
@@ -4423,6 +4453,7 @@ impl TensorStep {
         let gate = self.pending_gate.take();
         let mut last: Vec<Dispatch> = plan.to_vec();
         self.shape_segment(&mut last)?;
+        self.open_behind_the_wait(&mut last);
         let map = Arc::clone(&self.map);
         let peers = match gate.as_ref() {
             Some(gate) => map.gate(gate)?,
@@ -4588,6 +4619,58 @@ pub(super) fn exchange_sum_arguments(
 }
 
 /// Whether every pair plan is printed (`--diagnostics plan-dump`).
+/// **The most bytes a segment prefetches beside its flag wait**: the planes of its first products, read while the
+/// peers' raises cross. A quarter of the narrow slots of one sweep (256 workgroups), well within the 72 MB of L2 and
+/// MALL the products behind it read from.
+const PREFETCH_BESIDE_A_WAIT: usize = 1 << 20;
+
+/// Bytes `PrefetchLines` reads one dword of (`kernel-forge`'s `copy_flat::PREFETCH_SECTOR`).
+const PREFETCHED_SECTOR: usize = 64;
+
+/// Sectors one `PrefetchLines` workgroup reads: 64 threads, four each (`kernel-forge --check` holds it against the
+/// program's own step).
+const PREFETCHED_SECTORS_A_WORKGROUP: usize = 256;
+
+/// Bytes one `PrefetchLines` workgroup brings into the caches.
+const PREFETCHED_A_WORKGROUP: usize = PREFETCHED_SECTORS_A_WORKGROUP * PREFETCHED_SECTOR;
+
+/// **The load-only prefetch beside a flag wait** (TF-P02-140 stage 2, the overlap): a `PrefetchLines` dispatch a
+/// plane, beside the wait (no barrier), over the planes the segment's one-row `Q8_0` and BF16 products read in order,
+/// [`PREFETCH_BESIDE_A_WAIT`] bytes at most. It writes nothing, so every row's bits are the segment's alone; the
+/// planes stand in L2 and the MALL when the products behind the wait read them (the lines outlive the wait's
+/// system-scope invalidate: `a_planes_lines_read_before_a_pairs_handoff_serve_the_product_after_it`).
+fn prefetch_beside_the_wait(plan: &[Dispatch]) -> Vec<Dispatch> {
+    let mut left = PREFETCH_BESIDE_A_WAIT;
+    let mut prefetch = Vec::new();
+    for dispatch in plan {
+        if left == 0 {
+            break;
+        }
+        if !matches!(
+            dispatch.program,
+            Program::Q8GemmF16T1 | Program::Bf16GemmF16T1
+        ) {
+            continue;
+        }
+        let bytes = super::weight_bytes(dispatch) as usize;
+        let Some(&(_, weights)) = dispatch.arguments.iter().find(|(at, _)| *at == 8) else {
+            continue;
+        };
+        let take = bytes.min(left);
+        if take == 0 {
+            continue;
+        }
+        left -= take;
+        prefetch.push(Dispatch {
+            program: Program::PrefetchLines,
+            barrier: false,
+            workgroups: take.div_ceil(PREFETCHED_A_WORKGROUP) as u32,
+            arguments: vec![(0, weights), (8, take.div_ceil(PREFETCHED_SECTOR) as u64)],
+        });
+    }
+    prefetch
+}
+
 pub(super) fn plan_dump() -> bool {
     crate::diagnostics::on(crate::diagnostics::Instrument::PlanDump)
 }
@@ -4752,6 +4835,7 @@ mod head_tests {
             map: Arc::new(pair_map([0x2000, 0x3000], [0, 0])),
             next_block: 0,
             pending_gate: None,
+            pending_wait: None,
             meeting: TensorMeeting::new(2),
             begun: Instant::now(),
             segments: 0,
@@ -6241,6 +6325,7 @@ mod tree_tests {
             map: Arc::new(group_map(rank, ranks, 4)),
             next_block: 0,
             pending_gate: None,
+            pending_wait: None,
             meeting: TensorMeeting::new(ranks),
             begun: Instant::now(),
             segments: 0,

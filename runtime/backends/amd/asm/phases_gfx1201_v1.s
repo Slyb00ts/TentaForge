@@ -149,6 +149,18 @@
         s_branch .Lcall
 .Lwhole:
         v_mov_b32 v0, v184
+        // a body of fewer threads: the pairs of waves past its live pairs are called with no lane on
+        s_bfe_u32 s2, s97, 0x40004
+        s_cmp_eq_u32 s2, 0
+        s_cbranch_scc1 .Lcall
+        v_readfirstlane_b32 s3, v184
+        s_lshr_b32 s3, s3, 6
+        s_cmp_lt_u32 s3, s2
+        s_cbranch_scc1 .Lcall
+        s_mov_b32 exec_lo, 0
+        s_wait_kmcnt 0x0
+        s_swappc_b64 s[102:103], s[86:87]
+        s_branch .Litem
 .Lcall:
         s_mov_b32 exec_lo, -1
         s_wait_kmcnt 0x0

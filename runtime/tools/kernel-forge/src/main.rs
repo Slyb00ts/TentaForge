@@ -780,6 +780,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         // **The words a draft never proposes** (ADR-0016 amendment of 2026-12-16): out of a drafter head's logits.
         "mask-words" => (kernels::mask_words::write(), "f32_mask_words_gfx1201_v1.s"),
         "copy-flat" => (kernels::copy_flat::write(), "copy_flat_gfx1201_v1.s"),
+        "prefetch-lines" => (
+            kernels::copy_flat::write_prefetch(),
+            "prefetch_lines_gfx1201_v1.s",
+        ),
         "copy-list" => (kernels::copy_flat::write_list(), "copy_list_gfx1201_v1.s"),
         "exchange-flags" => (
             kernels::exchange_flags::write(),
@@ -819,6 +823,26 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "phase-exchange-flags" => (
             kernels::phases::called(kernels::phases::Body::ExchangeFlags),
             kernels::phases::Body::ExchangeFlags.file(),
+        ),
+        "phase-stream-norm" => (
+            kernels::phases::called(kernels::phases::Body::StreamNorm),
+            kernels::phases::Body::StreamNorm.file(),
+        ),
+        "phase-bf16-gemm-f16-t1" => (
+            kernels::phases::called(kernels::phases::Body::Bf16T1),
+            kernels::phases::Body::Bf16T1.file(),
+        ),
+        "phase-conv-causal" => (
+            kernels::phases::called(kernels::phases::Body::ConvCausal),
+            kernels::phases::Body::ConvCausal.file(),
+        ),
+        "phase-prefetch-lines" => (
+            kernels::phases::called(kernels::phases::Body::Prefetch),
+            kernels::phases::Body::Prefetch.file(),
+        ),
+        "phase-elementwise" => (
+            kernels::phases::called(kernels::phases::Body::Elementwise),
+            kernels::phases::Body::Elementwise.file(),
         ),
         "copy-columns" => (
             kernels::copy_flat::write_columns(),
@@ -1495,6 +1519,7 @@ const EVERY: &[(&str, &str)] = &[
     ("sigmoid-gate-half-mx", "sigmoid_gate_half_mx"),
     ("head-norm-rotary-fp8", "head_norm_rotary_fp8"),
     ("copy-flat", "copy_flat"),
+    ("prefetch-lines", "prefetch_lines"),
     ("copy-list", "copy_list"),
     ("copy-columns", "copy_columns"),
     ("exchange-flags", "exchange_flags"),
@@ -1521,6 +1546,11 @@ const EVERY: &[(&str, &str)] = &[
         "phase_q4_gemm_f16_experts_t1",
     ),
     ("phase-exchange-flags", "phase_exchange_flags"),
+    ("phase-stream-norm", "phase_stream_norm"),
+    ("phase-bf16-gemm-f16-t1", "phase_bf16_gemm_f16_t1"),
+    ("phase-conv-causal", "phase_conv_causal"),
+    ("phase-prefetch-lines", "phase_prefetch_lines"),
+    ("phase-elementwise", "phase_elementwise"),
     ("rotary-half", "rotary_half"),
     ("rotary-int4", "rotary_int4"),
     ("rotary-partial", "rotary_partial"),
@@ -2950,6 +2980,13 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         host: "backends/amd/src/kernels/schedule/stream_layer.rs",
         constant: "FOLD_GROUP_ROWS",
     },
+    HostGeometry {
+        source: "phase_bf16_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/stream_layer.rs",
+        constant: "FOLD_GROUP_ROWS",
+    },
     // **The routed experts' one-row forms** (the decode fusion series): a workgroup's rows and a super-block's bytes.
     HostGeometry {
         source: "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
@@ -3662,7 +3699,21 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "RESIDENT_ROW_GROUP",
     },
     HostGeometry {
+        source: "phase_bf16_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "RESIDENT_ROW_GROUP",
+    },
+    HostGeometry {
         source: "bf16_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "phase_bf16_gemm_f16_t1_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",
@@ -3700,6 +3751,21 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         shift: false,
         host: "backends/amd/src/kernels/chunk.rs",
         constant: "COPY_QUADS_PER_WORKGROUP",
+    },
+    // the load-only prefetch's reach a workgroup, launched and as the persistent program's body (TF-P02-140 stage 2)
+    HostGeometry {
+        source: "prefetch_lines_gfx1201_v1.s",
+        instruction: "s_mul_i32 s10, s9,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/tensor.rs",
+        constant: "PREFETCHED_SECTORS_A_WORKGROUP",
+    },
+    HostGeometry {
+        source: "phase_prefetch_lines_gfx1201_v1.s",
+        instruction: "s_mul_i32 s10, s9,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/tensor.rs",
+        constant: "PREFETCHED_SECTORS_A_WORKGROUP",
     },
     // the list copy's ranges share the flat copy's reach (ADR-0049 S24-9)
     HostGeometry {

@@ -71,6 +71,61 @@ pub fn write_with(unroll: usize) -> String {
     out.finish()
 }
 
+/// Bytes a prefetch reads one dword of: a memory request's sector, so every sector of the range lands in L2.
+pub const PREFETCH_SECTOR: usize = 64;
+
+/// Threads of a prefetch workgroup: a pair of waves, the persistent program's narrow body.
+pub const PREFETCH_THREADS: usize = 64;
+
+/// Sectors one prefetch thread reads, every load issued before the first is waited on.
+pub const PREFETCH_UNROLL: usize = 4;
+
+/// **A load-only prefetch of a byte range** (TF-P02-140 stage 2, the overlap beside a tensor group's flag wait): one
+/// dword of every [`PREFETCH_SECTOR`] bytes of the range read and dropped, so the range stands in L2 and the MALL for
+/// the product after the wait. `s[4:5]` the range's first byte, `s6` its sectors (at least one); workgroup `g` reads
+/// sectors `g · 256 + slot · 64 + thread`, a sector past the range read as the range's last (a load, so the repeat
+/// costs a lane and writes nothing). Nothing is stored and no lane is masked.
+pub fn write_prefetch() -> String {
+    let mut out = Source::new(
+        "prefetch_lines_gfx1201_v1.s",
+        "Project-owned gfx1201 load-only prefetch: one dword of every 64-byte sector of a byte range read and dropped, four loads in flight a thread, so the range stands in the card's caches for the product after a tensor group's flag wait.",
+    );
+    out.comment("s[4:5] the range's first byte, s6 its sectors of sixty-four bytes (at least one)");
+    out.line("s_load_dwordx2 s[4:5], s[0:1], 0x0");
+    out.line("s_load_dword s6, s[0:1], 0x8");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.comment("the workgroup identifier this dispatch put in ttmp9: its first sector, and the range's last");
+    out.line("s_mov_b32 s9, ttmp9");
+    out.line(&format!(
+        "s_mul_i32 s10, s9, {}",
+        PREFETCH_THREADS * PREFETCH_UNROLL
+    ));
+    out.line("s_sub_u32 s7, s6, 1");
+    out.line("v_add_u32 v1, s10, v0");
+    for slot in 0..PREFETCH_UNROLL {
+        let address = 2 + slot;
+        out.line(&format!(
+            "v_add_u32 v{address}, {}, v1",
+            slot * PREFETCH_THREADS
+        ));
+        out.line(&format!("v_min_u32 v{address}, s7, v{address}"));
+        out.line(&format!(
+            "v_lshlrev_b32 v{address}, {}, v{address}",
+            PREFETCH_SECTOR.trailing_zeros()
+        ));
+    }
+    for slot in 0..PREFETCH_UNROLL {
+        out.line(&format!(
+            "global_load_dword v{}, v{}, s[4:5]",
+            2 + PREFETCH_UNROLL + slot,
+            2 + slot
+        ));
+    }
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("s_endpgm");
+    out.finish()
+}
+
 /// Ranges one list copy moves at most: seven, every peer of a group of eight, each a
 /// destination, a source and a quad count of eight bytes after the list's two words.
 pub const LIST_RANGES: usize = 7;

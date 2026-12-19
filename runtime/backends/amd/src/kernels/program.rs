@@ -98,6 +98,7 @@ pub const Q4_EXPERTS_GLU_TILE_GROUP_SEGMENT: u32 = 5_632;
 /// the expert GLU's spill, which also holds the router's whole segment.
 pub const PHASES_GROUP_SEGMENT: u32 = 8 * Q4_EXPERTS_GLU_GROUP_SEGMENT;
 const _: () = assert!(PHASES_GROUP_SEGMENT >= MOE_ROUTE_E256_GROUP_SEGMENT);
+const _: () = assert!(PHASES_GROUP_SEGMENT >= super::stream::STREAM_NORM_SEGMENT);
 
 /// **Bytes one program's code object is given in the shared buffer.**
 ///
@@ -182,11 +183,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// and a pair rank's share of them (the same amendment) 304 in a hundred and seventy-one, and the persistent-kernel
 /// road's stage 0 probe (a diagnostic's, 2026-12-17) 305 in a hundred and seventy-two, and VoxCPM2's element operations and
 /// its two attentions (ADR-0071, 2026-12-18) 315 in a hundred and seventy-eight, and Qwen4-35B-A3B's router partials for
-/// a prompt pass's rows (2026-12-18) 317 in a hundred and seventy-nine.
+/// a prompt pass's rows (2026-12-18) 317 in a hundred and seventy-nine, and the persistent program's stage 2 bodies and
+/// its load-only prefetch (TF-P02-140, 2026-12-19) 324 in a hundred and eighty-three.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 180 * 65_536;
+pub const CODE_BYTES: u64 = 183 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -517,6 +519,9 @@ pub enum Program {
     F32Top16,
     /// A flat copy, which reduces nothing and shares nothing.
     CopyFlat,
+    /// **A load-only prefetch of a byte range** (TF-P02-140 stage 2): one dword of every 64-byte sector read and
+    /// dropped, so the planes a segment reads behind a tensor group's flag wait stand in L2 when it starts.
+    PrefetchLines,
     /// The Q4_K matrix-vector product over two activation columns: one pass over the weights, two tokens answered.
     Q4GemvC2,
     /// A row normalization, one workgroup to a row.
@@ -1038,6 +1043,16 @@ pub enum Program {
     PhaseQ4GemmF16ExpertsT1,
     /// **`ExchangeFlags` as a body [`Self::Phases`] calls**: never launched.
     PhaseExchangeFlags,
+    /// **`StreamNorm` as a body [`Self::Phases`] calls** (TF-P02-140 stage 2): never launched.
+    PhaseStreamNorm,
+    /// **`Bf16GemmF16T1` as a body [`Self::Phases`] calls** (TF-P02-140 stage 2): never launched.
+    PhaseBf16GemmF16T1,
+    /// **`ConvCausal` as a body [`Self::Phases`] calls** (TF-P02-140 stage 2): never launched.
+    PhaseConvCausal,
+    /// **`PrefetchLines` as a body [`Self::Phases`] calls** (TF-P02-140 stage 2): never launched.
+    PhasePrefetchLines,
+    /// **`Elementwise` as a body [`Self::Phases`] calls** (TF-P02-140 stage 2): never launched.
+    PhaseElementwise,
     /// **The routed feed-forward's router** (OLMoE, ADR-0066): one workgroup a row, the sixty-four
     /// logits as ADR-0066's product, the top eight by the selection order (NaN below every number,
     /// equal values by ascending index) in ascending expert index, and their weights
@@ -1076,7 +1091,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 318;
+    pub const COUNT: usize = 324;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1170,6 +1185,7 @@ impl Program {
         Self::DspineResolve,
         Self::F32Top16,
         Self::CopyFlat,
+        Self::PrefetchLines,
         Self::Q4GemvC2,
         Self::RmsRow,
         Self::RmsRowSigmoid,
@@ -1386,6 +1402,11 @@ impl Program {
         Self::PhaseQ4GemmF16ExpertsGluT1,
         Self::PhaseQ4GemmF16ExpertsT1,
         Self::PhaseExchangeFlags,
+        Self::PhaseStreamNorm,
+        Self::PhaseBf16GemmF16T1,
+        Self::PhaseConvCausal,
+        Self::PhasePrefetchLines,
+        Self::PhaseElementwise,
         Self::MoeRoute,
         Self::MoeRouteE256Shared,
         Self::MoeRoutePartialsE256,
@@ -1542,6 +1563,7 @@ impl Program {
             Self::DspineResolve => "emit_dspine_resolve",
             Self::F32Top16 => "emit_f32_top16",
             Self::CopyFlat => "emit_copy_flat",
+            Self::PrefetchLines => "emit_prefetch_lines",
             Self::Q4GemvC2 => "emit_q4_gemv_c2",
             Self::AttentionFlashGemmaSliding => "emit_attention_flash_gemma_sliding",
             Self::AttentionFlashGemmaFull => "emit_attention_flash_gemma_full",
@@ -1660,6 +1682,11 @@ impl Program {
             Self::PhaseQ4GemmF16ExpertsGluT1 => "emit_phase_q4_gemm_f16_experts_glu_t1",
             Self::PhaseQ4GemmF16ExpertsT1 => "emit_phase_q4_gemm_f16_experts_t1",
             Self::PhaseExchangeFlags => "emit_phase_exchange_flags",
+            Self::PhaseStreamNorm => "emit_phase_stream_norm",
+            Self::PhaseBf16GemmF16T1 => "emit_phase_bf16_gemm_f16_t1",
+            Self::PhaseConvCausal => "emit_phase_conv_causal",
+            Self::PhasePrefetchLines => "emit_phase_prefetch_lines",
+            Self::PhaseElementwise => "emit_phase_elementwise",
             Self::MoeRoute => "emit_moe_route",
             Self::MoeRouteE256Shared => "emit_moe_route_e256_shared",
             Self::MoeRoutePartialsE256 => "emit_moe_route_partials_e256",
@@ -1912,6 +1939,7 @@ impl Program {
             Self::DspineResolve => emitter.emit_dspine_resolve(),
             Self::F32Top16 => emitter.emit_f32_top16(),
             Self::CopyFlat => emitter.emit_copy_flat(),
+            Self::PrefetchLines => emitter.emit_prefetch_lines(),
             Self::Q4GemvC2 => emitter.emit_q4_gemv_c2(),
             Self::AttentionFlashGemmaSliding => emitter.emit_attention_flash_gemma_sliding(),
             Self::AttentionFlashGemmaFull => emitter.emit_attention_flash_gemma_full(),
@@ -2032,6 +2060,11 @@ impl Program {
             Self::PhaseQ4GemmF16ExpertsGluT1 => emitter.emit_phase_q4_gemm_f16_experts_glu_t1(),
             Self::PhaseQ4GemmF16ExpertsT1 => emitter.emit_phase_q4_gemm_f16_experts_t1(),
             Self::PhaseExchangeFlags => emitter.emit_phase_exchange_flags(),
+            Self::PhaseStreamNorm => emitter.emit_phase_stream_norm(),
+            Self::PhaseBf16GemmF16T1 => emitter.emit_phase_bf16_gemm_f16_t1(),
+            Self::PhaseConvCausal => emitter.emit_phase_conv_causal(),
+            Self::PhasePrefetchLines => emitter.emit_phase_prefetch_lines(),
+            Self::PhaseElementwise => emitter.emit_phase_elementwise(),
             Self::MoeRoute => emitter.emit_moe_route(),
             Self::MoeRouteE256Shared => emitter.emit_moe_route_e256_shared(),
             Self::MoeRoutePartialsE256 => emitter.emit_moe_route_partials_e256(),
@@ -2290,6 +2323,7 @@ impl Program {
             Self::DspineResolve => Some("dspine_resolve_gfx1201_v1.s"),
             Self::F32Top16 => Some("f32_top16_gfx1201_v1.s"),
             Self::CopyFlat => Some("copy_flat_gfx1201_v1.s"),
+            Self::PrefetchLines => Some("prefetch_lines_gfx1201_v1.s"),
             Self::Q4GemvC2 => Some("q4_gemv_c2_gfx1201_v1.s"),
             Self::AttentionFlashGemmaSliding => Some("attention_flash_gemma_sliding_gfx1201_v1.s"),
             Self::AttentionFlashGemmaFull => Some("attention_flash_gemma_full_gfx1201_v1.s"),
@@ -2414,6 +2448,11 @@ impl Program {
             }
             Self::PhaseQ4GemmF16ExpertsT1 => Some("phase_q4_gemm_f16_experts_t1_gfx1201_v1.s"),
             Self::PhaseExchangeFlags => Some("phase_exchange_flags_gfx1201_v1.s"),
+            Self::PhaseStreamNorm => Some("phase_stream_norm_gfx1201_v1.s"),
+            Self::PhaseBf16GemmF16T1 => Some("phase_bf16_gemm_f16_t1_gfx1201_v1.s"),
+            Self::PhaseConvCausal => Some("phase_conv_causal_gfx1201_v1.s"),
+            Self::PhasePrefetchLines => Some("phase_prefetch_lines_gfx1201_v1.s"),
+            Self::PhaseElementwise => Some("phase_elementwise_gfx1201_v1.s"),
             Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
             Self::MoeRouteE256Shared => Some("moe_route_e256_shared_gfx1201_v1.s"),
             Self::MoeRoutePartialsE256 => Some("moe_route_partials_e256_gfx1201_v1.s"),
@@ -2671,6 +2710,7 @@ impl Program {
             Self::DspineResolve => 32,
             Self::F32Top16 => 256,
             Self::CopyFlat => COPY_THREADS as u16,
+            Self::PrefetchLines => 64,
             Self::Q4GemvC2 => 256,
             Self::AttentionFlashGemmaSliding => 32,
             Self::AttentionFlashGemmaFull => 64,
@@ -2788,6 +2828,11 @@ impl Program {
             Self::PhaseQ4GemmF16ExpertsGluT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::PhaseQ4GemmF16ExpertsT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::PhaseExchangeFlags => 32,
+            Self::PhaseStreamNorm => 256,
+            Self::PhaseBf16GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::PhaseConvCausal => 128,
+            Self::PhasePrefetchLines => 64,
+            Self::PhaseElementwise => 256,
             Self::MoeRoute => MOE_ROUTE_THREADS,
             Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
             Self::MoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
@@ -3005,6 +3050,7 @@ impl Program {
             Self::DspineResolve => 0,
             Self::F32Top16 => 64,
             Self::CopyFlat => 0,
+            Self::PrefetchLines => 0,
             Self::Q4GemvC2 => 0,
             Self::AttentionFlashGemmaSliding => 0,
             Self::AttentionFlashGemmaFull => 2048,
@@ -3117,7 +3163,12 @@ impl Program {
             | Self::PhaseQ8GemmF16T1
             | Self::PhaseMoeRoutePartialsE256
             | Self::PhaseQ4GemmF16ExpertsT1
-            | Self::PhaseExchangeFlags => 0,
+            | Self::PhaseExchangeFlags
+            | Self::PhaseBf16GemmF16T1
+            | Self::PhasePrefetchLines
+            | Self::PhaseElementwise => 0,
+            Self::PhaseStreamNorm => super::stream::STREAM_NORM_SEGMENT,
+            Self::PhaseConvCausal => 32,
             Self::Phases => PHASES_GROUP_SEGMENT,
             // a workgroup's 256 partial sums
             Self::VoxOps => 1024,

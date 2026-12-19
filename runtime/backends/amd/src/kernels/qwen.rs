@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 250] = [
+pub const COMPARED_ELSEWHERE: [&str; 256] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -429,6 +429,12 @@ pub const COMPARED_ELSEWHERE: [&str; 250] = [
     "PhaseQ4GemmF16ExpertsGluT1",
     "PhaseQ4GemmF16ExpertsT1",
     "PhaseExchangeFlags",
+    "PhaseStreamNorm",
+    "PhaseBf16GemmF16T1",
+    "PhaseConvCausal",
+    "PhasePrefetchLines",
+    "PhaseElementwise",
+    "PrefetchLines",
     // `kernels::routed_experts_device_tests` (ADR-0066, the routed feed-forward): the router's
     // experts and weights bit for bit `tenta_reference::olmoe::route` on OLMoE's layer-0 router and
     // on hostile logits; the sort against a host counting sort; a row's expert outputs bit for bit
@@ -2279,7 +2285,9 @@ impl DispatchRunner {
         let Some(grid) = self.persistent_grid() else {
             return Ok(None);
         };
-        let Some((mut folded, landed)) = super::phases::fold(plan, grid) else {
+        // a run ends at a dispatch a host turn follows, so no turn falls inside a persistent dispatch
+        let turns: Vec<usize> = self.turns.iter().map(|turn| turn.after).collect();
+        let Some((mut folded, landed)) = super::phases::fold(plan, grid, &turns) else {
             return Ok(None);
         };
         if !self.owns_persistent() {
@@ -2311,6 +2319,17 @@ impl DispatchRunner {
             #[cfg(test)]
             super::phases::FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(test)]
+        super::phases::FOLDED_ONE_WAVE.fetch_add(
+            plan.iter()
+                .zip(&landed)
+                .filter(|(dispatch, at)| {
+                    dispatch.program == Program::ExchangeFlags
+                        && folded[**at].program == Program::Phases
+                })
+                .count(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let mut last = None;
         for turn in &mut self.turns {
             turn.after = landed[turn.after];
@@ -2327,7 +2346,7 @@ impl DispatchRunner {
 
     /// **The grid this runner folds into**: its card's resident grid ([`super::phases::resident_grid`]), `None`
     /// where the card's target has no row.
-    fn persistent_grid(&self) -> Option<u32> {
+    pub(crate) fn persistent_grid(&self) -> Option<u32> {
         let grid = self.persistent_grid?;
         #[cfg(test)]
         if let Some(grid) = super::phases::grid_override() {

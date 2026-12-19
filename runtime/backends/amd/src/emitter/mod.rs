@@ -331,18 +331,24 @@ mod nvfp4_gemm_f16_t16;
 mod nvfp4_gemm_f16_t256;
 mod nvfp4_gemm_f16_t32;
 mod object;
+mod phase_bf16_gemm_f16_t1;
+mod phase_conv_causal;
+mod phase_elementwise;
 mod phase_exchange_flags;
 mod phase_moe_route_e256_shared;
 mod phase_moe_route_partials_e256;
+mod phase_prefetch_lines;
 mod phase_q4_gemm_f16_experts_glu_t1;
 mod phase_q4_gemm_f16_experts_t1;
 mod phase_q8_gemm_f16_t1;
+mod phase_stream_norm;
 mod phases;
 mod post_norm_attention;
 mod post_norm_layer_norm;
 mod post_norm_linear_narrow;
 mod post_norm_linear_scalar;
 pub(crate) mod post_norm_program;
+mod prefetch_lines;
 mod prefill_half;
 mod prefill_half_mx;
 mod prefill_quantize;
@@ -677,6 +683,12 @@ pub enum Instruction {
     PhaseExchangeFlagsProgram,
     PhasesProgram,
     PhaseQ8GemmF16T1Program,
+    PhaseStreamNormProgram,
+    PhaseBf16GemmF16T1Program,
+    PhaseConvCausalProgram,
+    PhasePrefetchLinesProgram,
+    PhaseElementwiseProgram,
+    PrefetchLinesProgram,
     PhaseMoeRoutePartialsE256Program,
     PhaseMoeRouteE256SharedProgram,
     PhaseQ4GemmF16ExpertsGluT1Program,
@@ -1090,6 +1102,28 @@ pub struct MaskWordsKernelIr {
     pub kernarg_bytes: u16,
 }
 
+/// **The load-only prefetch** (TF-P02-140 stage 2): a pair of waves a workgroup, a range's first byte and its sectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefetchLinesKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+impl PrefetchLinesKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 64,
+        kernarg_bytes: 16,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.prefetch.ln.1");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl MaskWordsKernelIr {
     pub const V1: Self = Self {
         workgroup_size: 32,
@@ -1222,6 +1256,31 @@ impl PhaseKernelIr {
     pub const PHASE_Q8_GEMM_F16_T1: Self = Self {
         tag: *b"tf.phase.q8t1.v1",
         workgroup_size: 64,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_STREAM_NORM: Self = Self {
+        tag: *b"tf.phase.snrm.v1",
+        workgroup_size: 256,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_BF16_GEMM_F16_T1: Self = Self {
+        tag: *b"tf.phase.bft1.v1",
+        workgroup_size: 64,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_CONV_CAUSAL: Self = Self {
+        tag: *b"tf.phase.conv.v1",
+        workgroup_size: 128,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_PREFETCH_LINES: Self = Self {
+        tag: *b"tf.phase.pfch.v1",
+        workgroup_size: 64,
+        kernarg_bytes: 192,
+    };
+    pub const PHASE_ELEMENTWISE: Self = Self {
+        tag: *b"tf.phase.elwi.v1",
+        workgroup_size: 256,
         kernarg_bytes: 192,
     };
     pub const PHASE_MOE_ROUTE_PARTIALS_E256: Self = Self {
@@ -7934,6 +7993,30 @@ impl Emitter {
                 output.extend_from_slice(&phase_q8_gemm_f16_t1::program());
                 return Ok(());
             }
+            Instruction::PhaseStreamNormProgram => {
+                output.extend_from_slice(&phase_stream_norm::program());
+                return Ok(());
+            }
+            Instruction::PhaseBf16GemmF16T1Program => {
+                output.extend_from_slice(&phase_bf16_gemm_f16_t1::program());
+                return Ok(());
+            }
+            Instruction::PhaseConvCausalProgram => {
+                output.extend_from_slice(&phase_conv_causal::program());
+                return Ok(());
+            }
+            Instruction::PhasePrefetchLinesProgram => {
+                output.extend_from_slice(&phase_prefetch_lines::program());
+                return Ok(());
+            }
+            Instruction::PhaseElementwiseProgram => {
+                output.extend_from_slice(&phase_elementwise::program());
+                return Ok(());
+            }
+            Instruction::PrefetchLinesProgram => {
+                output.extend_from_slice(&prefetch_lines::program());
+                return Ok(());
+            }
             Instruction::PhaseMoeRoutePartialsE256Program => {
                 output.extend_from_slice(&phase_moe_route_partials_e256::program());
                 return Ok(());
@@ -9829,6 +9912,30 @@ impl Emitter {
 
     pub fn emit_phase_q8_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
         object::build_phase_q8_gemm_f16_t1(self)
+    }
+
+    pub fn emit_phase_stream_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_stream_norm(self)
+    }
+
+    pub fn emit_phase_bf16_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_bf16_gemm_f16_t1(self)
+    }
+
+    pub fn emit_phase_conv_causal(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_conv_causal(self)
+    }
+
+    pub fn emit_phase_prefetch_lines(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_prefetch_lines(self)
+    }
+
+    pub fn emit_phase_elementwise(self) -> Result<NativeModule, EmitterError> {
+        object::build_phase_elementwise(self)
+    }
+
+    pub fn emit_prefetch_lines(self) -> Result<NativeModule, EmitterError> {
+        object::build_prefetch_lines(self)
     }
 
     pub fn emit_phase_moe_route_partials_e256(self) -> Result<NativeModule, EmitterError> {
@@ -11898,6 +12005,30 @@ fn phases_program() -> [Instruction; 1] {
 
 fn phase_q8_gemm_f16_t1_program() -> [Instruction; 1] {
     [Instruction::PhaseQ8GemmF16T1Program]
+}
+
+fn phase_stream_norm_program() -> [Instruction; 1] {
+    [Instruction::PhaseStreamNormProgram]
+}
+
+fn phase_bf16_gemm_f16_t1_program() -> [Instruction; 1] {
+    [Instruction::PhaseBf16GemmF16T1Program]
+}
+
+fn phase_conv_causal_program() -> [Instruction; 1] {
+    [Instruction::PhaseConvCausalProgram]
+}
+
+fn phase_prefetch_lines_program() -> [Instruction; 1] {
+    [Instruction::PhasePrefetchLinesProgram]
+}
+
+fn phase_elementwise_program() -> [Instruction; 1] {
+    [Instruction::PhaseElementwiseProgram]
+}
+
+fn prefetch_lines_program() -> [Instruction; 1] {
+    [Instruction::PrefetchLinesProgram]
 }
 
 fn phase_moe_route_partials_e256_program() -> [Instruction; 1] {

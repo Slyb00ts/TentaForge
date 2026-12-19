@@ -14,7 +14,12 @@
 //!   in place of `ttmp9`, its end a return through `s[102:103]` in place of `s_endpgm`, and its own denormal mode set
 //!   at its entry (its launched form's `compute_pgm_rsrc1`). A body of [`NARROW_THREADS`] threads is walked by each of
 //!   the eight pairs of waves of a driver's workgroup, its thread id `tid & 63` and its local memory moved by its
-//!   pair's share ([`LANE_SPILL_BYTES`]); a body of [`WIDE_THREADS`] threads by the whole workgroup.
+//!   pair's share ([`LANE_SPILL_BYTES`]); a body of [`WIDE_THREADS`] threads by the whole workgroup. A body of 128 or
+//!   256 threads (stage 2: the stream's norm, the convolution) is called by the whole workgroup too, the pairs of
+//!   waves past its threads with no lane on ([`LIVE_PAIRS_SHIFT`]), so every wave meets its barriers and only its own
+//!   threads write; such a body keeps no `s_cbranch_execz`, which would take a wave with no lane on past them.
+//! - **A body's scalar registers clear the driver's**: a launched text naming `s90` or past it (the convolution's row
+//!   fold) has those registers renamed below them, whole and aligned ([`below_the_driver`]); no instruction changes.
 //! - **Which workgroup walks which item changes nothing**: an item is the launched program's workgroup id, its work
 //!   and its reductions its own, so a phase's bits are its launch's.
 //! - **The barrier** is stage 0's (`sync_probe`): every wave's writes back at device scope, the workgroup met, its
@@ -33,7 +38,7 @@
 //! `v185:v186`); no body may name them (asserted when a body is written).
 
 use crate::asm::Source;
-use crate::kernels::{exchange_flags, gemm_q4, gemm_q8, moe};
+use crate::kernels::{copy_flat, exchange_flags, gemm_bf16, gemm_q4, gemm_q8, moe, small, stream};
 
 /// A wide body's threads, the driver's workgroup.
 pub const WIDE_THREADS: u32 = 512;
@@ -66,6 +71,10 @@ pub const OWN_BLOCK_SHIFT: u32 = 8;
 /// Flag: the body is one wave (a launched program of 32 threads): only the first wave of a pair calls it, and every
 /// call is counted in the runner's record ([`RECORD_CALLS`]).
 pub const FLAG_ONE_WAVE: u32 = 8;
+/// Where a wide body's live pairs of waves lie in the flags (four bits, stage 2): zero, every wave of the workgroup; else
+/// the pairs its launch's threads fill, the waves past them called with no lane on. A body of fewer threads than the
+/// workgroup meets its workgroup's barriers with every wave, the masked waves writing nothing.
+pub const LIVE_PAIRS_SHIFT: u32 = 4;
 /// Where the driver's own arguments name the runner's record, a line of the card's memory the host reads after a pass:
 /// the code of a failed barrier ([`RECORD_CODE`]), its phase ([`RECORD_PHASE`]) and the one-wave calls made.
 pub const RECORD_WORD: u32 = 0x10;
@@ -102,17 +111,36 @@ pub enum Body {
     /// `ExchangeFlags`: a tensor group's in-kernel handoff, the raise and the wait, after the phase that wrote the
     /// peers' slots.
     ExchangeFlags,
+    /// `StreamNorm` (stage 2): the four-branch stream's norm, its fused write and a pair's received partial; 256
+    /// threads, called by the whole workgroup with its last eight waves masked.
+    StreamNorm,
+    /// `Bf16GemmF16T1` (stage 2): the stream's BF16 read products and the mixer's BF16 in-projection, one row.
+    Bf16T1,
+    /// `ConvCausal` (stage 2): the recurrent layer's causal convolution and its key and query norms; 128 threads,
+    /// called by the whole workgroup with its last twelve waves masked.
+    ConvCausal,
+    /// `PrefetchLines` (stage 2): a load-only read of the planes the segment behind a flag wait reads, beside the
+    /// wait.
+    Prefetch,
+    /// `Elementwise` (stage 2): the element operations (the attention's output gate, the residual additions); 256
+    /// threads, called by the whole workgroup with its last eight waves masked.
+    Elementwise,
 }
 
 impl Body {
     #[cfg(test)]
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 11] = [
         Self::Q8T1,
         Self::RoutePartials,
         Self::Route,
         Self::ExpertsGlu,
         Self::ExpertsDown,
         Self::ExchangeFlags,
+        Self::StreamNorm,
+        Self::Bf16T1,
+        Self::ConvCausal,
+        Self::Prefetch,
+        Self::Elementwise,
     ];
 
     /// The launched program's text, from the same writer its own source of record is.
@@ -124,6 +152,11 @@ impl Body {
             Self::ExpertsGlu => gemm_q4::write_experts_flat(gemm_q4::FlatExperts::Glu),
             Self::ExpertsDown => gemm_q4::write_experts_flat(gemm_q4::FlatExperts::Down),
             Self::ExchangeFlags => exchange_flags::write(),
+            Self::StreamNorm => stream::norm(),
+            Self::Bf16T1 => gemm_bf16::write(1),
+            Self::ConvCausal => small::conv_causal(),
+            Self::Prefetch => copy_flat::write_prefetch(),
+            Self::Elementwise => small::elementwise(),
         }
     }
 
@@ -136,6 +169,11 @@ impl Body {
             Self::ExpertsGlu => "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
             Self::ExpertsDown => "q4_gemm_f16_experts_t1_gfx1201_v1.s",
             Self::ExchangeFlags => "exchange_flags_gfx1201_v1.s",
+            Self::StreamNorm => "stream_norm_gfx1201_v1.s",
+            Self::Bf16T1 => "bf16_gemm_f16_t1_gfx1201_v1.s",
+            Self::ConvCausal => "conv_causal_gfx1201_v1.s",
+            Self::Prefetch => "prefetch_lines_gfx1201_v1.s",
+            Self::Elementwise => "elementwise_gfx1201_v1.s",
         }
     }
 
@@ -147,21 +185,51 @@ impl Body {
             Self::ExpertsGlu => "phase_q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
             Self::ExpertsDown => "phase_q4_gemm_f16_experts_t1_gfx1201_v1.s",
             Self::ExchangeFlags => "phase_exchange_flags_gfx1201_v1.s",
+            Self::StreamNorm => "phase_stream_norm_gfx1201_v1.s",
+            Self::Bf16T1 => "phase_bf16_gemm_f16_t1_gfx1201_v1.s",
+            Self::ConvCausal => "phase_conv_causal_gfx1201_v1.s",
+            Self::Prefetch => "phase_prefetch_lines_gfx1201_v1.s",
+            Self::Elementwise => "phase_elementwise_gfx1201_v1.s",
         }
     }
 
-    /// The launched form's `MODE[7:4]` (its `compute_pgm_rsrc1` bits 16 to 19): the products flush `f32` denormals,
-    /// the router and its partials keep them. The AMD crate holds it against the launched spec.
+    /// The launched form's `MODE[7:4]` (its `compute_pgm_rsrc1` bits 16 to 19): the products and the convolution
+    /// flush `f32` denormals, the router, its partials and the stream's norm keep them. The AMD crate holds it against
+    /// the launched spec.
     pub const fn denorm_mode(self) -> u32 {
         match self {
-            Self::Q8T1 | Self::ExpertsGlu | Self::ExpertsDown | Self::ExchangeFlags => 0xc,
-            Self::RoutePartials | Self::Route => 0xf,
+            Self::Q8T1
+            | Self::ExpertsGlu
+            | Self::ExpertsDown
+            | Self::ExchangeFlags
+            | Self::Bf16T1
+            | Self::ConvCausal
+            | Self::Prefetch
+            | Self::Elementwise => 0xc,
+            Self::RoutePartials | Self::Route | Self::StreamNorm => 0xf,
+        }
+    }
+
+    /// The launched program's threads: [`NARROW_THREADS`] (a pair of waves walks it), 32 (one wave), or more (the
+    /// whole workgroup calls it, the waves past its threads with no lane on).
+    pub const fn threads(self) -> u32 {
+        match self {
+            Self::Route => WIDE_THREADS,
+            Self::StreamNorm | Self::Elementwise => 256,
+            Self::ConvCausal => 128,
+            Self::ExchangeFlags => 32,
+            Self::Q8T1
+            | Self::RoutePartials
+            | Self::ExpertsGlu
+            | Self::ExpertsDown
+            | Self::Bf16T1
+            | Self::Prefetch => NARROW_THREADS,
         }
     }
 
     /// Whether the body is the driver's whole workgroup.
     pub const fn wide(self) -> bool {
-        matches!(self, Self::Route)
+        self.threads() > NARROW_THREADS
     }
 
     /// Whether the body is one wave (its launch is 32 threads): a pair's second wave never calls it.
@@ -203,15 +271,167 @@ fn highest(text: &str, kind: char) -> u32 {
     most
 }
 
+/// The scalar registers a text names, each operand as written: a single register or a range.
+fn scalar_operands(text: &str) -> Vec<(u32, u32)> {
+    let bytes: Vec<char> = text.chars().collect();
+    let mut operands = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let boundary = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == '_');
+        if boundary && bytes[at] == 's' {
+            let mut end = at + 1;
+            let ranged = bytes.get(end) == Some(&'[');
+            if ranged {
+                end += 1;
+            }
+            let start = end;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == ':') {
+                end += 1;
+            }
+            let digits: String = bytes[start..end].iter().collect();
+            let after = bytes.get(end).copied().unwrap_or(' ');
+            let closed = !ranged || after == ']';
+            if !digits.is_empty() && closed && !(after.is_ascii_alphanumeric() || after == '_') {
+                let numbers: Vec<u32> = digits.split(':').filter_map(|n| n.parse().ok()).collect();
+                if let (Some(&first), Some(&last)) = (numbers.first(), numbers.last()) {
+                    operands.push((first, last));
+                }
+            }
+            at = end.max(at + 1);
+        } else {
+            at += 1;
+        }
+    }
+    operands
+}
+
+/// **A launched text's scalar registers moved below the driver's** (stage 2: the convolution's row fold names
+/// `s[80:97]`): each group of registers some operand reaching [`DRIVER_SGPR`] or past it names, joined where operands
+/// share a register, moves whole to the lowest free run of its length the text never names, aligned as its widest
+/// operand asks (four registers past two, else its own width). Renaming changes no instruction, so no bit.
+fn below_the_driver(text: &str) -> String {
+    let operands = scalar_operands(text);
+    let used: std::collections::BTreeSet<u32> = operands
+        .iter()
+        .flat_map(|&(first, last)| first..=last)
+        .collect();
+    // the groups to move: operands touching the driver's registers, joined by shared registers
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+    for &(first, last) in operands.iter().filter(|&&(_, last)| last >= DRIVER_SGPR) {
+        let width = last - first + 1;
+        let align = if width > 2 { 4 } else { width };
+        match groups
+            .iter_mut()
+            .find(|(lo, hi, _)| first <= *hi && last >= *lo)
+        {
+            Some(group) => {
+                group.0 = group.0.min(first);
+                group.1 = group.1.max(last);
+                group.2 = group.2.max(align);
+            }
+            None => groups.push((first, last, align)),
+        }
+    }
+    // (a register another operand names inside a moved group moves with it: the rename maps the whole group)
+    groups.sort_unstable();
+    let mut taken = used.clone();
+    let mut moves: Vec<(u32, u32, u32)> = Vec::new();
+    for (lo, hi, align) in groups {
+        let width = hi - lo + 1;
+        let to = (0..DRIVER_SGPR)
+            .step_by(align as usize)
+            .find(|&to| to + width <= DRIVER_SGPR && (to..to + width).all(|r| !taken.contains(&r)))
+            .unwrap_or_else(|| {
+                panic!("no free run of {width} scalar registers below the driver's")
+            });
+        taken.extend(to..to + width);
+        moves.push((lo, hi, to));
+    }
+    let moved = |register: u32| {
+        moves
+            .iter()
+            .find(|(lo, hi, _)| register >= *lo && register <= *hi)
+            .map_or(register, |(lo, _, to)| to + register - lo)
+    };
+    let bytes: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let boundary = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == '_');
+        if boundary && bytes[at] == 's' {
+            let mut end = at + 1;
+            let ranged = bytes.get(end) == Some(&'[');
+            if ranged {
+                end += 1;
+            }
+            let start = end;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == ':') {
+                end += 1;
+            }
+            let digits: String = bytes[start..end].iter().collect();
+            let after = bytes.get(end).copied().unwrap_or(' ');
+            let closed = !ranged || after == ']';
+            if !digits.is_empty() && closed && !(after.is_ascii_alphanumeric() || after == '_') {
+                let numbers: Vec<String> = digits
+                    .split(':')
+                    .map(|n| {
+                        n.parse::<u32>()
+                            .map_or_else(|_| n.to_string(), |n| moved(n).to_string())
+                    })
+                    .collect();
+                if ranged {
+                    out.push_str(&format!("s[{}]", numbers.join(":")));
+                    at = end + 1;
+                } else {
+                    out.push('s');
+                    out.push_str(&numbers.join(":"));
+                    at = end;
+                }
+                continue;
+            }
+            out.push(bytes[at]);
+            at += 1;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
 /// **A body the driver calls**: the launched text with its workgroup id, its end and its local memory moved.
 pub fn called(body: Body) -> String {
     let launched = body.launched();
-    let code: Vec<&str> = launched
-        .lines()
-        .skip_while(|line| line.trim() != ".text")
-        .skip(1)
+    let code: Vec<String> = below_the_driver(
+        &launched
+            .lines()
+            .skip_while(|line| line.trim() != ".text")
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    let masked = body.wide() && body.threads() < WIDE_THREADS;
+    // a masked wave has no lane on, so a skip over a wave with none would take it past its workgroup's barriers: the
+    // body keeps no such skip (a wave with no lane on writes nothing either way)
+    let code: Vec<&str> = code
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !(masked && line.trim_start().starts_with("s_cbranch_execz")))
         .collect();
     let joined = code.join("\n");
+    assert!(
+        !masked
+            || !joined.lines().any(|line| {
+                let line = line.trim_start();
+                line.starts_with("s_mov_b32 exec_lo, -1")
+                    || line.starts_with("s_mov_b32 exec_lo, 1")
+                    || line.starts_with("s_or_b32 exec_lo")
+            }),
+        "{body:?}: a masked wave would turn its lanes on"
+    );
     assert!(
         highest(&joined, 's') < DRIVER_SGPR && highest(&joined, 'v') < DRIVER_VGPR,
         "{body:?} names a register the driver keeps"
@@ -235,6 +455,12 @@ pub fn called(body: Body) -> String {
     );
     if body.one_wave() {
         out.comment("one wave: the driver calls it from a pair's first wave alone (FLAG_ONE_WAVE)");
+    }
+    if masked {
+        out.comment(&format!(
+            "{} threads: the whole workgroup calls it, the waves past them with no lane on, so every wave meets its barriers",
+            body.threads()
+        ));
     }
     out.comment("the launched form's denormal mode (its compute_pgm_rsrc1)");
     out.line(&format!("s_denorm_mode {:#x}", body.denorm_mode()));
@@ -376,6 +602,21 @@ pub fn driver() -> String {
     out.line("s_branch .Lcall");
     out.label(".Lwhole");
     out.line(&format!("v_mov_b32 v0, v{DRIVER_VGPR}"));
+    out.comment("a body of fewer threads: the pairs of waves past its live pairs are called with no lane on");
+    out.line(&format!(
+        "s_bfe_u32 s2, s97, {:#x}",
+        LIVE_PAIRS_SHIFT | (4 << 16)
+    ));
+    out.line("s_cmp_eq_u32 s2, 0");
+    out.line("s_cbranch_scc1 .Lcall");
+    out.line(&format!("v_readfirstlane_b32 s3, v{DRIVER_VGPR}"));
+    out.line("s_lshr_b32 s3, s3, 6");
+    out.line("s_cmp_lt_u32 s3, s2");
+    out.line("s_cbranch_scc1 .Lcall");
+    out.line("s_mov_b32 exec_lo, 0");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_swappc_b64 s[102:103], s[86:87]");
+    out.line("s_branch .Litem");
     out.label(".Lcall");
     out.line("s_mov_b32 exec_lo, -1");
     out.line("s_wait_kmcnt 0x0");
@@ -516,6 +757,36 @@ mod tests {
             3
         );
         assert!(GROUP_SEGMENT as usize >= crate::kernels::moe::QWEN4_ROUTE_GROUP_SEGMENT);
+        assert!(GROUP_SEGMENT as usize >= crate::kernels::stream::NORM_GROUP_SEGMENT);
+        // the masked bodies keep no skip over a wave with no lane on
+        assert!(!called(Body::ConvCausal).contains("s_cbranch_execz"));
+        // a body naming none of the driver's registers is its launched text, moved nowhere
+        let launched = Body::Q8T1.launched();
+        let code: String = launched
+            .lines()
+            .skip_while(|line| line.trim() != ".text")
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(below_the_driver(&code), code);
+    }
+
+    /// **The driver's scalar registers are moved out of a body whole**: a range keeps its width and alignment, its
+    /// single registers move with it, and nothing else changes.
+    #[test]
+    fn a_bodys_registers_past_the_drivers_move_below_them_whole() {
+        let text = "s_load_dwordx16 s[80:95], s[60:61], 0x40\ns_add_u32 s4, s4, s85\ns_lshl_b32 s96, 1, s62\ns_and_b32 s97, s92, s96\ns_mov_b32 s2, s3";
+        let moved = below_the_driver(text);
+        assert!(highest(&moved, 's') < DRIVER_SGPR, "{moved}");
+        assert!(
+            moved.contains("s[60:61]") && moved.contains("s_mov_b32 s2, s3"),
+            "{moved}"
+        );
+        let range = scalar_operands(&moved)[0];
+        assert_eq!(range.1 - range.0, 15);
+        assert_eq!(range.0 % 4, 0);
+        let first = scalar_operands(moved.lines().nth(1).expect("a line"))[2];
+        assert_eq!(first.0, range.0 + 5);
     }
 
     #[test]

@@ -72,8 +72,8 @@ use super::{
     Mxfp4W4a8R32T16KernelIr, Mxfp4W4a8R64T16KernelIr, Mxfp4W4a8R64T64KernelIr,
     Mxfp4W4a8T256KernelIr, NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr, Nvfp4GemmF16T1KernelIr,
     Nvfp4GemmF16T16KernelIr, Nvfp4GemmF16T32KernelIr, Nvfp4GemmF16T256KernelIr, PhaseKernelIr,
-    PrefillHalfKernelIr, PrefillHalfMxKernelIr, PrefillQuantizeKernelIr, ProofKernelIr,
-    Q4DecodeKernelIr, Q4GemmF16ExpertsGluKernelIr, Q4GemmF16ExpertsGluT1KernelIr,
+    PrefetchLinesKernelIr, PrefillHalfKernelIr, PrefillHalfMxKernelIr, PrefillQuantizeKernelIr,
+    ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsGluKernelIr, Q4GemmF16ExpertsGluT1KernelIr,
     Q4GemmF16ExpertsKernelIr, Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr,
     Q4GemmF16T1cKernelIr, Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr,
     Q4GemvC2KernelIr, Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr,
@@ -194,10 +194,12 @@ use super::{
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
     mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nucleus_sampling_program,
     nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
-    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_exchange_flags_program,
+    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
+    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
     phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
-    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
-    phase_q8_gemm_f16_t1_program, phases_program, prefill_half_mx_program, prefill_half_program,
+    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
+    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
+    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
     q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
@@ -988,6 +990,24 @@ pub(super) fn build_phases(emitter: Emitter) -> Result<NativeModule, EmitterErro
 }
 pub(super) fn build_phase_q8_gemm_f16_t1(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, phase_q8_gemm_f16_t1_spec())
+}
+pub(super) fn build_phase_stream_norm(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_stream_norm_spec())
+}
+pub(super) fn build_phase_bf16_gemm_f16_t1(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_bf16_gemm_f16_t1_spec())
+}
+pub(super) fn build_phase_conv_causal(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_conv_causal_spec())
+}
+pub(super) fn build_phase_prefetch_lines(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_prefetch_lines_spec())
+}
+pub(super) fn build_phase_elementwise(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, phase_elementwise_spec())
+}
+pub(super) fn build_prefetch_lines(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, prefetch_lines_spec())
 }
 pub(super) fn build_phase_moe_route_partials_e256(
     emitter: Emitter,
@@ -4657,6 +4677,80 @@ fn phase_q8_gemm_f16_t1_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_000d,
         source_bytes: PhaseKernelIr::PHASE_Q8_GEMM_F16_T1.canonical_bytes(),
         program: phase_q8_gemm_f16_t1_program().to_vec(),
+    }
+}
+
+/// **`StreamNorm` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_stream_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-stream-norm-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_STREAM_NORM.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00f_000a,
+        source_bytes: PhaseKernelIr::PHASE_STREAM_NORM.canonical_bytes(),
+        program: phase_stream_norm_program().to_vec(),
+    }
+}
+
+/// **`Bf16GemmF16T1` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_bf16_gemm_f16_t1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-bf16-gemm-f16-t1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_BF16_GEMM_F16_T1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_000f,
+        source_bytes: PhaseKernelIr::PHASE_BF16_GEMM_F16_T1.canonical_bytes(),
+        program: phase_bf16_gemm_f16_t1_program().to_vec(),
+    }
+}
+
+/// **`ConvCausal` as a body [`Self. Its granule is asserted against the source by `kernel-forge --check`.
+fn phase_conv_causal_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-conv-causal-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_CONV_CAUSAL.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0003,
+        source_bytes: PhaseKernelIr::PHASE_CONV_CAUSAL.canonical_bytes(),
+        program: phase_conv_causal_program().to_vec(),
+    }
+}
+
+/// **`PrefetchLines` as a body** the persistent program calls beside a flag wait. Its granule is asserted against the
+/// source by `kernel-forge --check`.
+fn phase_prefetch_lines_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-prefetch-lines-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_PREFETCH_LINES.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0001,
+        source_bytes: PhaseKernelIr::PHASE_PREFETCH_LINES.canonical_bytes(),
+        program: phase_prefetch_lines_program().to_vec(),
+    }
+}
+
+/// **`Elementwise` as a body** the persistent program calls (TF-P02-140 stage 2). Its granule is asserted against the
+/// source by `kernel-forge --check`.
+fn phase_elementwise_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-phase-elementwise-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PhaseKernelIr::PHASE_ELEMENTWISE.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0001,
+        source_bytes: PhaseKernelIr::PHASE_ELEMENTWISE.canonical_bytes(),
+        program: phase_elementwise_program().to_vec(),
+    }
+}
+
+/// **The load-only prefetch** (TF-P02-140 stage 2): ten vector registers, which round to sixteen, `0xe00c_0001`.
+fn prefetch_lines_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-prefetch-lines-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PrefetchLinesKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0001,
+        source_bytes: PrefetchLinesKernelIr::V1.canonical_bytes(),
+        program: prefetch_lines_program().to_vec(),
     }
 }
 
@@ -8569,6 +8663,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-phase-exchange-flags-v1" => Ok(phase_exchange_flags_spec()),
         "gfx1201-phases-v1" => Ok(phases_spec()),
         "gfx1201-phase-q8-gemm-f16-t1-v1" => Ok(phase_q8_gemm_f16_t1_spec()),
+        "gfx1201-phase-stream-norm-v1" => Ok(phase_stream_norm_spec()),
+        "gfx1201-phase-bf16-gemm-f16-t1-v1" => Ok(phase_bf16_gemm_f16_t1_spec()),
+        "gfx1201-phase-conv-causal-v1" => Ok(phase_conv_causal_spec()),
+        "gfx1201-phase-prefetch-lines-v1" => Ok(phase_prefetch_lines_spec()),
+        "gfx1201-phase-elementwise-v1" => Ok(phase_elementwise_spec()),
+        "gfx1201-prefetch-lines-v1" => Ok(prefetch_lines_spec()),
         "gfx1201-phase-moe-route-partials-e256-v1" => Ok(phase_moe_route_partials_e256_spec()),
         "gfx1201-phase-moe-route-e256-shared-v1" => Ok(phase_moe_route_e256_shared_spec()),
         "gfx1201-phase-q4-gemm-f16-experts-glu-t1-v1" => {

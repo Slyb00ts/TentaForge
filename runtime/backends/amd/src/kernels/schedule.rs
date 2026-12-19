@@ -6685,6 +6685,12 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::PhaseQ4GemmF16ExpertsGluT1
         | Program::PhaseQ4GemmF16ExpertsT1
         | Program::PhaseExchangeFlags
+        | Program::PhaseStreamNorm
+        | Program::PhaseBf16GemmF16T1
+        | Program::PhaseConvCausal
+        | Program::PhasePrefetchLines
+        | Program::PhaseElementwise
+        | Program::PrefetchLines
         | Program::F32Add
         | Program::GatedSiluQ8
         | Program::Q8Quantize

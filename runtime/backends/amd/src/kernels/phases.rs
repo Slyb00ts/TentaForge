@@ -1,6 +1,11 @@
 //! **The persistent program road on the host** (TF-P02-140, stage 1 of the megakernel plan, 2026-12-17;
 //! `kernel-forge`'s `phases` for the device side).
 //!
+//! Stage 2 (2026-12-19) folds every run of two or more dependent levels the program has bodies of: a recurrent
+//! layer's stream norm, read products, in-projection and convolution before its delta rule, and its out-projection,
+//! norm, reads and routed block after it; a run ends where a host turn follows its dispatch, and a pair's mirrored
+//! out-projection hands off in the kernel as the routed block does.
+//!
 //! A one-row decode plan's routed block is seven launches in four dependent levels: the shared expert's gate and up
 //! beside the router's partials, its down beside the route, the experts' gate and up, their down and the combine. The
 //! runner folds such a run into one dispatch of [`Program::Phases`] ([`fold`]): a grid of workgroups the card holds
@@ -41,6 +46,11 @@ const FLAG_OWN_BLOCK: u64 = 4;
 const OWN_BLOCK_SHIFT: u32 = 8;
 /// Flag: the body is one wave, called by a pair's first wave alone and counted in the record.
 const FLAG_ONE_WAVE: u64 = 8;
+/// Where a wide body's live pairs of waves lie in the flags (stage 2): zero every wave, else the pairs its threads
+/// fill, the waves past them called with no lane on.
+const LIVE_PAIRS_SHIFT: u32 = 4;
+/// A narrow body's threads: a pair of waves, one of a workgroup's [`PAIRS`].
+const NARROW_THREADS: u32 = DRIVER_WAVES * 32 / PAIRS;
 /// Where the dispatch's own words name the runner's record ([`RECORD_LINE`] bytes at the head of its phase tables): a
 /// barrier that did not meet writes its code and phase there, and every one-wave call adds one to its count.
 const RECORD_WORD: usize = 16;
@@ -78,6 +88,9 @@ pub(crate) static HANDED_OFF: AtomicUsize = AtomicUsize::new(0);
 /// (a device test's count: one a handoff, never two).
 #[cfg(test)]
 pub(crate) static DEVICE_ONE_WAVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// One-wave phases the runners folded into persistent dispatches: the count the device's record must answer.
+#[cfg(test)]
+pub(crate) static FOLDED_ONE_WAVE: AtomicUsize = AtomicUsize::new(0);
 /// A grid a device test folds into in place of the card's resident one (zero: the card's).
 #[cfg(test)]
 pub(crate) static GRID_OVERRIDE: std::sync::atomic::AtomicU32 =
@@ -89,18 +102,37 @@ pub(crate) fn grid_override() -> Option<u32> {
     Some(GRID_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)).filter(|grid| *grid != 0)
 }
 
-/// **The body the persistent program calls for a launched program**, and whether it is the driver's whole
-/// workgroup; `None` for a program it has no body of.
+/// **The body the persistent program calls for a launched program**; `None` for a program it has no body of. A body
+/// of more threads than a pair of waves is the driver's whole workgroup ([`FLAG_WIDE`]), one of fewer than the
+/// workgroup called with its waves past them masked ([`LIVE_PAIRS_SHIFT`]).
 #[must_use]
-pub(crate) const fn body(program: Program) -> Option<(Program, bool)> {
+pub(crate) const fn body(program: Program) -> Option<Program> {
     match program {
-        Program::Q8GemmF16T1 => Some((Program::PhaseQ8GemmF16T1, false)),
-        Program::MoeRoutePartialsE256 => Some((Program::PhaseMoeRoutePartialsE256, false)),
-        Program::MoeRouteE256Shared => Some((Program::PhaseMoeRouteE256Shared, true)),
-        Program::Q4GemmF16ExpertsGluT1 => Some((Program::PhaseQ4GemmF16ExpertsGluT1, false)),
-        Program::Q4GemmF16ExpertsT1 => Some((Program::PhaseQ4GemmF16ExpertsT1, false)),
-        Program::ExchangeFlags => Some((Program::PhaseExchangeFlags, false)),
+        Program::Q8GemmF16T1 => Some(Program::PhaseQ8GemmF16T1),
+        Program::MoeRoutePartialsE256 => Some(Program::PhaseMoeRoutePartialsE256),
+        Program::MoeRouteE256Shared => Some(Program::PhaseMoeRouteE256Shared),
+        Program::Q4GemmF16ExpertsGluT1 => Some(Program::PhaseQ4GemmF16ExpertsGluT1),
+        Program::Q4GemmF16ExpertsT1 => Some(Program::PhaseQ4GemmF16ExpertsT1),
+        Program::ExchangeFlags => Some(Program::PhaseExchangeFlags),
+        Program::StreamNorm => Some(Program::PhaseStreamNorm),
+        Program::Bf16GemmF16T1 => Some(Program::PhaseBf16GemmF16T1),
+        Program::ConvCausal => Some(Program::PhaseConvCausal),
+        Program::PrefetchLines => Some(Program::PhasePrefetchLines),
+        Program::Elementwise => Some(Program::PhaseElementwise),
         _ => None,
+    }
+}
+
+/// **A body's flags of its width**: [`FLAG_WIDE`] past a pair of waves, and the live pairs where it fills less than
+/// the workgroup.
+const fn width_flags(called: Program) -> u64 {
+    let threads = called.threads() as u32;
+    if threads <= NARROW_THREADS {
+        0
+    } else if threads >= DRIVER_WAVES * 32 {
+        FLAG_WIDE
+    } else {
+        FLAG_WIDE | ((threads / NARROW_THREADS) as u64) << LIVE_PAIRS_SHIFT
     }
 }
 
@@ -108,6 +140,32 @@ pub(crate) const fn body(program: Program) -> Option<(Program, bool)> {
 /// own words, so the table stays one a step runs again and again.
 const fn own_words(program: Program) -> bool {
     matches!(program, Program::ExchangeFlags)
+}
+
+/// **The bytes a phase's own words take in the dispatch's first block**: none for a body that reads its table block.
+fn own_bytes(dispatch: &Dispatch) -> usize {
+    if !own_words(dispatch.program) {
+        return 0;
+    }
+    dispatch
+        .arguments
+        .iter()
+        .map(|&(offset, _)| offset + 8)
+        .max()
+        .unwrap_or(0)
+        .next_multiple_of(8)
+}
+
+/// **Whether a program is a one-row pass's product**: the one-token forms of the products and the routed experts, which
+/// no pass of several rows dispatches ([`fold`] folds only a plan that holds one).
+const fn one_row(program: Program) -> bool {
+    matches!(
+        program,
+        Program::Q8GemmF16T1
+            | Program::Bf16GemmF16T1
+            | Program::Q4GemmF16ExpertsGluT1
+            | Program::Q4GemmF16ExpertsT1
+    )
 }
 
 /// **Whether a body is one wave** (its launch is 32 threads): a pair's second wave never calls it, so a raise and a
@@ -176,32 +234,61 @@ pub(crate) fn record_failure(line: [u32; 2]) -> Option<u32> {
 /// The byte offsets of the record's code, phase and one-wave calls in its line.
 pub(crate) const RECORD_WORDS: (usize, usize, usize) = (RECORD_CODE, RECORD_PHASE, RECORD_CALLS);
 
-/// **Folds every run of launches the persistent program has bodies of that holds the router** (`MoeRouteE256Shared`:
-/// the one-row routed block) into one [`Program::Phases`] dispatch; `None` where the plan holds none. With the plan,
-/// where each old dispatch landed (a host turn after a dispatch is moved with it).
+/// **Folds every run of two or more dependent levels of launches the persistent program has bodies of** into one
+/// [`Program::Phases`] dispatch (stage 1 folded the one-row routed block; stage 2 every run of its bodies: the stream's
+/// norms and read products, the mixer's in- and out-projections, the convolution, the element operations and the
+/// routed block); `None` where the plan holds none. Only a one-row pass's plan folds, one that holds a one-token product
+/// ([`one_row`]): a pass of several rows reads tiles with no body. A run ends at a dispatch a host turn follows
+/// (`turns`, each turn's dispatch), so no turn falls inside a persistent dispatch. A launch of more workgroups than one
+/// sweep of the grid takes (a narrow body's [`PAIRS`] a workgroup, a wide body's one) runs launched and ends the run:
+/// walked sweep after sweep a phase loses the launch's units at once (a packed prompt's convolution of 512 workgroups
+/// ran 2.7 times its four launches). A run ends too where its handoffs' own words would pass the dispatch's first
+/// block. With the plan, where each old dispatch landed (a host turn after a dispatch is moved with it).
 #[must_use]
-pub(crate) fn fold(plan: &[Dispatch], grid: u32) -> Option<(Vec<Dispatch>, Vec<usize>)> {
+pub(crate) fn fold(
+    plan: &[Dispatch],
+    grid: u32,
+    turns: &[usize],
+) -> Option<(Vec<Dispatch>, Vec<usize>)> {
     #[cfg(test)]
     if LAUNCHES_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
+    // a pass of several rows runs launched: its products are tiles with no body, so its runs of norms, convolutions,
+    // element operations and handoffs saved less than they cost (eight clients on the pair 0.7 % behind stage 1)
+    if !plan.iter().any(|dispatch| one_row(dispatch.program)) {
+        return None;
+    }
+    let fits = |dispatch: &Dispatch| {
+        body(dispatch.program).is_some_and(|called| {
+            let sweep = if width_flags(called) & FLAG_WIDE != 0 {
+                grid
+            } else {
+                PAIRS * grid
+            };
+            dispatch.workgroups <= sweep
+        })
+    };
     let mut runs = Vec::new();
     let mut at = 0;
     while at < plan.len() {
-        if body(plan[at].program).is_none() {
+        if !fits(&plan[at]) {
             at += 1;
             continue;
         }
         let start = at;
-        while at < plan.len() && body(plan[at].program).is_some() {
+        // a run also ends where its phases' own words would pass the dispatch's first block (one a handoff)
+        let mut own_at = OWN_BLOCKS;
+        while at < plan.len() && fits(&plan[at]) && own_at + own_bytes(&plan[at]) <= KERNARG_BLOCK {
+            own_at += own_bytes(&plan[at]);
             at += 1;
+            if turns.contains(&(at - 1)) {
+                break;
+            }
         }
         let run = &plan[start..at];
-        // a run of one level saves no launch; the router marks the routed block
-        if run
-            .iter()
-            .any(|dispatch| dispatch.program == Program::MoeRouteE256Shared)
-            && run.iter().skip(1).any(|dispatch| dispatch.barrier)
+        // a run of one level saves no launch
+        if run.iter().skip(1).any(|dispatch| dispatch.barrier)
             && run.iter().all(|dispatch| dispatch.workgroups > 0)
         {
             runs.push(start..at);
@@ -228,12 +315,22 @@ pub(crate) fn fold(plan: &[Dispatch], grid: u32) -> Option<(Vec<Dispatch>, Vec<u
     Some((folded, landed))
 }
 
-/// **Whether `plan` ends in a run [`fold`] folds**: a tensor group's segment that does hands off in the kernel, its
-/// raise and wait the persistent dispatch's last phase (`ExchangeFlags`' body) in place of a gate between two
-/// segments.
+/// **Whether `plan`, its handoff behind it, ends in a run [`fold`] folds**: a tensor group's segment that does hands
+/// off in the kernel, its raise and wait the persistent dispatch's last phase (`ExchangeFlags`' body) in place of a
+/// gate between two segments. The handoff is a level of its own, so a segment ending in any body folds with it (the
+/// routed block's combine; stage 2 the recurrent mixer's mirrored out-projection). `grid` is the runner's persistent
+/// grid (every rank's the same card's), `None` where its card has none: the segment is then judged as stage 1 judged
+/// it, with no sweep refused, and its handoff runs launched over the flags.
 #[must_use]
-pub(crate) fn ends_in_a_fold(plan: &[Dispatch]) -> bool {
-    fold(plan, 1).is_some_and(|(folded, _)| {
+pub(crate) fn ends_in_a_fold(plan: &[Dispatch], grid: Option<u32>) -> bool {
+    let mut handed = plan.to_vec();
+    handed.push(Dispatch {
+        program: Program::ExchangeFlags,
+        workgroups: 1,
+        barrier: true,
+        arguments: Vec::new(),
+    });
+    fold(&handed, grid.unwrap_or(1 << 16), &[]).is_some_and(|(folded, _)| {
         folded
             .last()
             .is_some_and(|last| last.program == Program::Phases)
@@ -257,7 +354,9 @@ pub(crate) fn encode(run: &[Dispatch], grid: u32) -> Dispatch {
     let mut level_items = 0u32;
     let mut own_at = OWN_BLOCKS;
     for (phase, dispatch) in run.iter().enumerate() {
-        let (called, wide) = body(dispatch.program).expect("a run holds bodies only");
+        let called = body(dispatch.program).expect("a run holds bodies only");
+        let width = width_flags(called);
+        let wide = width & FLAG_WIDE != 0;
         if phase == 0 || dispatch.barrier {
             level_items = 0;
         }
@@ -267,7 +366,7 @@ pub(crate) fn encode(run: &[Dispatch], grid: u32) -> Dispatch {
             level_items % (PAIRS * grid)
         };
         let own = own_words(dispatch.program).then_some(own_at);
-        let flags = (u64::from(wide) * FLAG_WIDE)
+        let flags = width
             | (u64::from(phase > 0 && dispatch.barrier) * FLAG_BARRIER)
             | (u64::from(own.is_some()) * FLAG_OWN_BLOCK)
             | (u64::from(one_wave(dispatch.program)) * FLAG_ONE_WAVE)
@@ -290,13 +389,7 @@ pub(crate) fn encode(run: &[Dispatch], grid: u32) -> Dispatch {
                         .map(|&(offset, value)| (at + offset, value)),
                 );
                 // past its last word
-                own_at += dispatch
-                    .arguments
-                    .iter()
-                    .map(|&(offset, _)| offset + 8)
-                    .max()
-                    .unwrap_or(0)
-                    .next_multiple_of(8);
+                own_at += own_bytes(dispatch);
             }
             None => arguments.extend(
                 dispatch
@@ -448,20 +541,130 @@ mod tests {
 
     #[test]
     fn the_routed_block_folds_into_one_dispatch_and_the_rest_stays() {
-        let mut plan = vec![launch(Program::StreamNorm, 4, true, 1)];
+        let mut plan = vec![launch(Program::DeltaRuleSigmoid, 16, true, 1)];
         plan.extend(routed_block());
-        plan.push(launch(Program::StreamNorm, 4, true, 2));
-        let (folded, landed) = fold(&plan, GRID).expect("the block folds");
+        plan.push(launch(Program::DeltaRuleSigmoid, 16, true, 2));
+        let (folded, landed) = fold(&plan, GRID, &[]).expect("the block folds");
         assert_eq!(folded.len(), 3);
         assert_eq!(landed, vec![0, 1, 1, 1, 1, 1, 1, 1, 2]);
         assert_eq!(folded[1].program, Program::Phases);
         assert!(folded[1].barrier);
-        // a lone stream read's products hold no router and stay launched
-        let reads = vec![
+        // one level saves no launch and stays launched
+        let beside = vec![
             launch(Program::Q8GemmF16T1, 32, true, 1),
-            launch(Program::Q8GemmF16T1, 32, true, 2),
+            launch(Program::Q8GemmF16T1, 32, false, 2),
         ];
-        assert!(fold(&reads, GRID).is_none());
+        assert!(fold(&beside, GRID, &[]).is_none());
+    }
+
+    /// **A pass of several rows folds nothing**: its products are tiles with no body, so its norms, convolutions and
+    /// element operations run launched, as stage 1 ran them, however many levels they make.
+    #[test]
+    fn a_pass_of_several_rows_folds_nothing() {
+        let plan = vec![
+            launch(Program::StreamNorm, 8, true, 1),
+            launch(Program::ConvCausal, 64, true, 2),
+            launch(Program::Elementwise, 8, true, 3),
+            launch(Program::Elementwise, 8, true, 4),
+        ];
+        assert!(fold(&plan, GRID, &[]).is_none());
+        assert!(!ends_in_a_fold(&plan, Some(GRID)));
+    }
+
+    /// **A run ends where its handoffs' own words would pass the dispatch's first block**: twelve handoffs between
+    /// products fold into two persistent dispatches, each within its block (`encode` asserts it), every dispatch landed.
+    #[test]
+    fn a_run_ends_where_its_handoffs_words_would_pass_the_block() {
+        let handoff = Dispatch {
+            program: Program::ExchangeFlags,
+            workgroups: 1,
+            barrier: true,
+            arguments: vec![(0, 1), (8, 2), (16, 3)],
+        };
+        let mut plan = Vec::new();
+        for round in 0..12 {
+            plan.push(launch(Program::Q8GemmF16T1, 32, true, round));
+            plan.push(handoff.clone());
+        }
+        let (folded, landed) = fold(&plan, GRID, &[]).expect("folds");
+        assert_eq!(
+            folded.iter().map(|d| d.program).collect::<Vec<_>>(),
+            vec![Program::Phases, Program::Phases]
+        );
+        assert_eq!(landed.len(), plan.len());
+        assert_eq!(landed.iter().filter(|&&at| at == 0).count(), 15);
+    }
+
+    /// **Stage 2: a recurrent layer's runs fold whole around its delta rule**, the stream's norm and the convolution
+    /// called by the whole workgroup with their live pairs, the BF16 products narrow; a run ends at a dispatch a host
+    /// turn follows, and a segment ending in a body hands off in the kernel.
+    #[test]
+    fn a_recurrent_layers_runs_fold_around_its_delta_rule_and_end_at_a_turn() {
+        let plan = vec![
+            launch(Program::StreamNorm, 4, true, 1),
+            launch(Program::Q8GemmF16T1, 144, true, 2),
+            launch(Program::Q8GemmF16T1, 256, true, 3),
+            launch(Program::Q8GemmF16T1, 384, true, 4),
+            launch(Program::Bf16GemmF16T1, 5, false, 5),
+            launch(Program::ConvCausal, 64, true, 6),
+            launch(Program::DeltaRuleSigmoid, 32, true, 7),
+            launch(Program::Q8GemmF16T1, 128, true, 8),
+            launch(Program::StreamNorm, 4, true, 9),
+            launch(Program::Bf16GemmF16T1, 144, true, 10),
+        ];
+        let (folded, landed) = fold(&plan, GRID, &[]).expect("folds");
+        assert_eq!(
+            folded.iter().map(|d| d.program).collect::<Vec<_>>(),
+            vec![Program::Phases, Program::DeltaRuleSigmoid, Program::Phases]
+        );
+        assert_eq!(landed, vec![0, 0, 0, 0, 0, 0, 1, 2, 2, 2]);
+        let flags = |dispatch: &Dispatch, phase: usize| {
+            dispatch
+                .arguments
+                .iter()
+                .find(|(offset, _)| *offset == KERNARG_BLOCK + phase * ENTRY_BYTES + 8)
+                .expect("an entry")
+                .1
+                >> 32
+        };
+        // the norm: wide, four live pairs; the convolution wide, two; a BF16 product narrow, beside the in-projection
+        assert_eq!(flags(&folded[0], 0), FLAG_WIDE | (4 << LIVE_PAIRS_SHIFT));
+        assert_eq!(
+            flags(&folded[0], 5),
+            FLAG_WIDE | FLAG_BARRIER | (2 << LIVE_PAIRS_SHIFT)
+        );
+        assert_eq!(flags(&folded[0], 4) & 0xff, 0);
+        // a turn after the second read ends the first run there
+        let (cut, _) = fold(&plan, GRID, &[2]).expect("folds");
+        assert_eq!(
+            cut.iter().map(|d| d.program).collect::<Vec<_>>(),
+            vec![
+                Program::Phases,
+                Program::Phases,
+                Program::DeltaRuleSigmoid,
+                Program::Phases
+            ]
+        );
+        // the out-projection's segment hands off in the kernel; a segment ending in a launch with no body does not
+        assert!(ends_in_a_fold(&plan[6..8], Some(GRID)));
+        assert!(!ends_in_a_fold(&plan[..7], Some(GRID)));
+        // a launch past one sweep of the grid runs launched and ends the run: a prompt's convolution of 512
+        // workgroups, wide, against 64
+        let mut wide = plan.clone();
+        wide[5].workgroups = 512;
+        let (cut, _) = fold(&wide, GRID, &[]).expect("folds");
+        assert_eq!(
+            cut.iter().map(|d| d.program).collect::<Vec<_>>(),
+            vec![
+                Program::Phases,
+                Program::ConvCausal,
+                Program::DeltaRuleSigmoid,
+                Program::Phases
+            ]
+        );
+        // a narrow one up to eight a workgroup
+        wide[3].workgroups = 8 * GRID + 1;
+        assert_eq!(fold(&wide, GRID, &[]).expect("folds").0.len(), 6);
     }
 
     #[test]
@@ -620,6 +823,9 @@ mod tests {
             Program::Q4GemmF16ExpertsGluT1,
             Program::Q4GemmF16ExpertsT1,
             Program::ExchangeFlags,
+            Program::StreamNorm,
+            Program::Bf16GemmF16T1,
+            Program::ConvCausal,
         ];
         // the driver's registers, which the resident grid is sized by
         let driver = Program::Phases
@@ -629,7 +835,9 @@ mod tests {
         let rsrc1 = u32::from_le_bytes(driver.image[at..at + 4].try_into().expect("four bytes"));
         assert_eq!(((rsrc1 & 0x3f) + 1) * 8, DRIVER_VGPRS);
         for program in launched {
-            let (called, _) = body(program).expect("a body");
+            let called = body(program).expect("a body");
+            // a body's threads are its launch's
+            assert_eq!(called.threads(), program.threads(), "{program:?}");
             let module = program
                 .build(crate::emitter::Emitter::gfx1201())
                 .expect("built");
