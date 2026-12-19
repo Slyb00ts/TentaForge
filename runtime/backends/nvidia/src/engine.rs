@@ -45,7 +45,7 @@ mod verify;
 pub(crate) use dflash::ring_room_asked;
 pub(crate) use dflash::take_ring_room;
 pub(crate) use dflash::{
-    DFLASH_CONTEXT_POSITIONS, DFLASH_RING_POSITIONS, DrafterShare, dflash_follow_seats, walk_paths,
+    DFLASH_CONTEXT_POSITIONS, DFLASH_RING_POSITIONS, DrafterShare, dflash_follow_seats,
 };
 pub use dflash::{
     DFLASH_MAX_REQUESTS, DraftSeat, dflash_device_bytes, dflash_fixed_device_bytes,

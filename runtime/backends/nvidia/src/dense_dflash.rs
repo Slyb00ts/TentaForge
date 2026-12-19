@@ -3353,7 +3353,7 @@ impl LayeredDrafter {
 
     /// **The selector's paths** of `want` proposals from each of `anchors` (the card waited for after
     /// [`Self::queue_selector`]): each proposal the candidate of its row whose logit and pairwise score with the token
-    /// before it (the codebooks') is largest (`engine::walk_paths`, the hybrid engine's walk).
+    /// before it (the codebooks') is largest (`tenta_pool_runtime::selector::walk_paths`, every backend's one walk).
     ///
     /// # Errors
     /// A drafter with no selector, or a driver refusal.
@@ -3389,7 +3389,7 @@ impl LayeredDrafter {
             .iter()
             .map(|word| u32::from_le_bytes(*word))
             .collect();
-        Ok(crate::engine::walk_paths(
+        Ok(tenta_pool_runtime::selector::walk_paths(
             anchors,
             want,
             rank,

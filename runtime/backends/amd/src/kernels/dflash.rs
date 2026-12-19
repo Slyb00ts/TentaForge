@@ -521,8 +521,8 @@ struct AppendBuffers {
 /// indices, their logits and the projected hidden states.
 pub type SelectorRows = (Vec<u32>, Vec<f32>, Vec<f32>);
 
-/// The candidates the selector's top-k program answers a row: its compiled width.
-pub const SELECTOR_TOP_K: usize = 16;
+/// The candidates the selector's top-k program answers a row: its compiled width, the shared walk's.
+pub use tenta_pool_runtime::selector::SELECTOR_TOP_K;
 
 /// **A DFlash 2 drafter's candidate selector**: its hidden projection on the card, its codebooks
 /// in host memory, and the host-visible buffers a draft pass leaves its candidates in. Shared by this
@@ -3408,7 +3408,7 @@ impl Selector {
         let mut records: Vec<Option<Vec<DraftProposalRepr>>> =
             draws.iter().map(|draw| draw.map(|_| Vec::new())).collect();
         records.resize(requests.len(), None);
-        let paths = walk_paths_choosing(
+        let paths = tenta_pool_runtime::selector::walk_paths_choosing(
             &anchors,
             want,
             self.rank,
@@ -3430,22 +3430,18 @@ impl Selector {
                     }
                     return Some(record.token);
                 }
-                let mut best: Option<(f32, u32)> = None;
-                for (score, candidate) in scores.iter().zip(candidates) {
-                    if best.is_none_or(|(top, _)| *score > top) {
-                        best = Some((*score, *candidate));
-                    }
-                }
-                best.map(|(_, chosen)| chosen)
+                tenta_pool_runtime::selector::greedy_choice(candidates, scores)
             },
         );
         Ok((paths, records))
     }
 
     /// **The greedy path from each request's anchor** (the reference's `CandidateSelector.select`
-    /// at temperature zero): at each proposal row, the candidate whose logit plus
-    /// `Σ_r pred[previous][r] · h[r] · succ[candidate][r]` is largest, the first in the program's
-    /// order among equals, becomes the next token and the next row's predecessor.
+    /// at temperature zero, the shared walk `tenta_pool_runtime::selector::walk_paths`): at each
+    /// proposal row, the candidate whose logit plus `Σ_r pred[previous][r] · h[r] · succ[candidate][r]`
+    /// is largest, the first in the program's order among equals, becomes the next token and the next
+    /// row's predecessor; neither a NaN nor negative infinity wins, and a row of no candidate ends the
+    /// path.
     pub(crate) fn walk(
         &self,
         requests: &[DraftRequest],
@@ -3456,7 +3452,7 @@ impl Selector {
         let (indices, values) = self.candidates(rows, vocabulary)?;
         let hidden = self.hidden.read_f32(0, rows * self.rank)?;
         let anchors: Vec<u32> = requests.iter().map(|request| request.anchor).collect();
-        Ok(walk_paths(
+        Ok(tenta_pool_runtime::selector::walk_paths(
             &anchors,
             want,
             self.rank,
@@ -3468,141 +3464,6 @@ impl Selector {
             ),
         ))
     }
-}
-
-/// **The selector's greedy walk**, the arithmetic of [`Selector::walk`] over host values: for each
-/// anchor, `want` rows of [`SELECTOR_TOP_K`] candidates (`indices`, `values`), each row's hidden
-/// state (`rank` values) and the two `BF16` codebooks `[vocabulary, rank]`, as their little-endian
-/// bytes. A candidate's score is
-/// its logit plus `Σ_r pred[previous][r] · h[r] · succ[candidate][r]`, summed in `f32` in rank
-/// order; the first candidate of the largest score wins.
-///
-/// **Every candidate's codebook row is fetched before the walk starts, and a row's sixteen sums run
-/// side by side** (L11 of the long-context round levers, 2026-11-08): the walk runs on the host
-/// between the draft's completion and the next verify pass, and the 254 MB codebooks are far out
-/// of the host's caches, so one candidate row after another was a memory latency each. The
-/// candidates are known before the walk (only the predecessor follows the path), so their rows
-/// are read first, all at once; each candidate's sum still adds its rank terms one after another
-/// in rank order from `0.0`, so every score is the bits it was.
-fn walk_paths(
-    anchors: &[u32],
-    want: usize,
-    rank: usize,
-    (indices, values): (&[u32], &[f32]),
-    hidden: &[f32],
-    (predecessor, successor): (&[u8], &[u8]),
-) -> Vec<Vec<u32>> {
-    walk_paths_choosing(
-        anchors,
-        want,
-        rank,
-        (indices, values),
-        hidden,
-        (predecessor, successor),
-        &mut |_, _, candidates, scores| greedy_choice(candidates, scores),
-    )
-}
-
-/// **The greedy walk's choice among a row's candidates**: the first candidate of the largest score. **A NaN score never
-/// wins** (the review of cbf15f7a4; the rule that a NaN goes to the no-token pick): it is passed over, and a row of no
-/// number chooses nothing.
-fn greedy_choice(candidates: &[u32], scores: &[f32]) -> Option<u32> {
-    let mut best: Option<(f32, u32)> = None;
-    for (score, candidate) in scores.iter().zip(candidates) {
-        if score.is_nan() {
-            continue;
-        }
-        if best.is_none_or(|(top, _)| *score > top) {
-            best = Some((*score, *candidate));
-        }
-    }
-    best.map(|(_, chosen)| chosen)
-}
-
-/// **[`walk_paths`] with each row's proposal chosen by `choose`** (the request's slot, the
-/// proposal's row, the row's sixteen candidates and their scores): the greedy walk takes the first
-/// candidate of the largest score, a drawn walk (ABI 46) draws among them; the choice is the next
-/// row's predecessor.
-#[allow(clippy::type_complexity)]
-fn walk_paths_choosing(
-    anchors: &[u32],
-    want: usize,
-    rank: usize,
-    (indices, values): (&[u32], &[f32]),
-    hidden: &[f32],
-    (predecessor, successor): (&[u8], &[u8]),
-    choose: &mut dyn FnMut(usize, usize, &[u32], &[f32; SELECTOR_TOP_K]) -> Option<u32>,
-) -> Vec<Vec<u32>> {
-    let row_bytes = 2 * rank;
-    let table_row = |token: u32| -> std::ops::Range<usize> {
-        let at = token as usize * row_bytes;
-        at..at + row_bytes
-    };
-    let widen = |bytes: &[u8; 2]| f32::from_bits(u32::from(u16::from_le_bytes(*bytes)) << 16);
-    let rows = anchors.len() * want;
-    // one read a cache line of every candidate's successor row, none waiting for another
-    let mut fetched = 0_u8;
-    for candidate in indices.iter().take(rows * SELECTOR_TOP_K) {
-        let codes = &successor[table_row(*candidate)];
-        for line in (0..codes.len()).step_by(64) {
-            fetched = fetched.wrapping_add(codes[line]);
-        }
-    }
-    std::hint::black_box(fetched);
-    let mut weighted = vec![0.0_f32; rank];
-    // the row's candidates' successor codes, rank-major: `codes[r * 16 + k]`
-    let mut codes = vec![0.0_f32; rank * SELECTOR_TOP_K];
-    let mut paths = Vec::with_capacity(anchors.len());
-    for (slot, anchor) in anchors.iter().enumerate() {
-        let mut previous = *anchor;
-        let mut path = Vec::with_capacity(want);
-        for proposal in 0..want {
-            let row = slot * want + proposal;
-            let h = &hidden[row * rank..(row + 1) * rank];
-            let codes_of_previous = &predecessor[table_row(previous)];
-            for (weight, (h, code)) in weighted
-                .iter_mut()
-                .zip(h.iter().zip(codes_of_previous.as_chunks::<2>().0))
-            {
-                *weight = widen(code) * h;
-            }
-            let candidates = &indices[row * SELECTOR_TOP_K..(row + 1) * SELECTOR_TOP_K];
-            for (k, candidate) in candidates.iter().enumerate() {
-                let codes_of_candidate = &successor[table_row(*candidate)];
-                for (r, code) in codes_of_candidate.as_chunks::<2>().0.iter().enumerate() {
-                    codes[r * SELECTOR_TOP_K + k] = widen(code);
-                }
-            }
-            let scores = candidate_scores(
-                &weighted,
-                &codes,
-                &values[row * SELECTOR_TOP_K..(row + 1) * SELECTOR_TOP_K],
-            );
-            if let Some(chosen) = choose(slot, proposal, candidates, &scores) {
-                path.push(chosen);
-                previous = chosen;
-            }
-        }
-        paths.push(path);
-    }
-    paths
-}
-
-/// **A proposal row's sixteen scores**: candidate `k`'s logit `values[k]` plus
-/// `Σ_r weighted[r] · codes[r * 16 + k]`, each sum started from `0.0` and added in rank order —
-/// the sixteen sums side by side, each one's terms in the order the walk has always added them.
-fn candidate_scores(weighted: &[f32], codes: &[f32], values: &[f32]) -> [f32; SELECTOR_TOP_K] {
-    let mut pairwise = [0.0_f32; SELECTOR_TOP_K];
-    for (weight, codes) in weighted.iter().zip(codes.as_chunks::<SELECTOR_TOP_K>().0) {
-        for (sum, code) in pairwise.iter_mut().zip(codes) {
-            *sum += weight * code;
-        }
-    }
-    let mut scores = [0.0_f32; SELECTOR_TOP_K];
-    for ((score, value), sum) in scores.iter_mut().zip(values).zip(pairwise) {
-        *score = value + sum;
-    }
-    scores
 }
 
 pub(crate) fn gemm(
@@ -4095,88 +3956,6 @@ mod dflash_plan_tests {
         assert_eq!(granule_bytes(1), granule);
         assert_eq!(granule_bytes(granule), granule);
         assert_eq!(granule_bytes(granule + 1), 2 * granule);
-    }
-
-    /// **The walk is the reference's greedy path**, against a direct `f64` reading of
-    /// `CandidateSelector.select` at temperature zero on random tables: each row's choice
-    /// conditions the next row's predecessor, and the bilinear term can overrule the logits.
-    #[test]
-    fn the_selector_walk_is_the_references_greedy_path() {
-        let (vocabulary, rank, want, anchors) = (64_usize, 8_usize, 7_usize, [5_u32, 40]);
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut uniform = || (next() % 2001) as f32 / 1000.0 - 1.0;
-        let bf16 = |value: f32| (value.to_bits() >> 16) as u16;
-        let predecessor: Vec<u16> = (0..vocabulary * rank)
-            .map(|_| bf16(3.0 * uniform()))
-            .collect();
-        let successor: Vec<u16> = (0..vocabulary * rank)
-            .map(|_| bf16(3.0 * uniform()))
-            .collect();
-        let rows = anchors.len() * want;
-        let hidden: Vec<f32> = (0..rows * rank).map(|_| uniform()).collect();
-        let values: Vec<f32> = (0..rows * SELECTOR_TOP_K).map(|_| uniform()).collect();
-        let indices: Vec<u32> = (0..rows * SELECTOR_TOP_K)
-            .map(|_| (next() % vocabulary as u64) as u32)
-            .collect();
-        let bytes = |table: &[u16]| -> Vec<u8> {
-            table.iter().flat_map(|word| word.to_le_bytes()).collect()
-        };
-        let paths = walk_paths(
-            &anchors,
-            want,
-            rank,
-            (&indices, &values),
-            &hidden,
-            (&bytes(&predecessor), &bytes(&successor)),
-        );
-        let widen = |bits: u16| f64::from(f32::from_bits(u32::from(bits) << 16));
-        let mut overruled = 0;
-        for (slot, anchor) in anchors.iter().enumerate() {
-            let mut previous = *anchor as usize;
-            for proposal in 0..want {
-                let row = slot * want + proposal;
-                let scores: Vec<f64> = (0..SELECTOR_TOP_K)
-                    .map(|k| {
-                        let candidate = indices[row * SELECTOR_TOP_K + k] as usize;
-                        f64::from(values[row * SELECTOR_TOP_K + k])
-                            + (0..rank)
-                                .map(|r| {
-                                    widen(predecessor[previous * rank + r])
-                                        * f64::from(hidden[row * rank + r])
-                                        * widen(successor[candidate * rank + r])
-                                })
-                                .sum::<f64>()
-                    })
-                    .collect();
-                let best = (0..SELECTOR_TOP_K)
-                    .fold(0, |best, k| if scores[k] > scores[best] { k } else { best });
-                let unary = (0..SELECTOR_TOP_K).fold(0, |best, k| {
-                    if values[row * SELECTOR_TOP_K + k] > values[row * SELECTOR_TOP_K + best] {
-                        k
-                    } else {
-                        best
-                    }
-                });
-                overruled += usize::from(best != unary);
-                let chosen = indices[row * SELECTOR_TOP_K + best];
-                assert_eq!(
-                    paths[slot].get(proposal),
-                    Some(&chosen),
-                    "slot {slot} row {proposal}"
-                );
-                previous = chosen as usize;
-            }
-        }
-        assert!(
-            overruled > 0,
-            "the tables never overruled a logit; the test proves less"
-        );
     }
 
     /// **Qwen's vocabulary is cut into thirty-two slices of 7,760**, each a whole number of four and
@@ -5666,152 +5445,6 @@ mod merge_slices_tests {
         );
     }
 
-    /// **The walk's scores are the bits one candidate after another gives** (L11): the walk that
-    /// reads every candidate's row first and sums a row's sixteen side by side chooses what the
-    /// sequential walk chose, over tables whose small integer codes make many scores equal (the
-    /// first candidate must win) and over random tables.
-    ///
-    /// **Mutation caught:** a sum started from another value, its terms added in another order, a
-    /// later equal score winning, or a predecessor taken from another row of the path.
-    #[test]
-    fn the_walk_chooses_what_the_sequential_walk_chooses() {
-        let sequential = |anchors: &[u32],
-                          want: usize,
-                          rank: usize,
-                          (indices, values): (&[u32], &[f32]),
-                          hidden: &[f32],
-                          (predecessor, successor): (&[u8], &[u8])| {
-            let code = |table: &[u8], token: u32, r: usize| {
-                let at = 2 * (token as usize * rank + r);
-                f32::from_bits(u32::from(u16::from_le_bytes([table[at], table[at + 1]])) << 16)
-            };
-            let mut paths = Vec::new();
-            for (slot, anchor) in anchors.iter().enumerate() {
-                let mut previous = *anchor;
-                let mut path = Vec::new();
-                for proposal in 0..want {
-                    let row = slot * want + proposal;
-                    let h = &hidden[row * rank..(row + 1) * rank];
-                    let weighted: Vec<f32> = (0..rank)
-                        .map(|r| code(predecessor, previous, r) * h[r])
-                        .collect();
-                    let mut best: Option<(f32, u32)> = None;
-                    for k in 0..SELECTOR_TOP_K {
-                        let candidate = indices[row * SELECTOR_TOP_K + k];
-                        let mut pairwise = 0.0_f32;
-                        for (r, weight) in weighted.iter().enumerate() {
-                            pairwise += weight * code(successor, candidate, r);
-                        }
-                        let score = values[row * SELECTOR_TOP_K + k] + pairwise;
-                        if best.is_none_or(|(top, _)| score > top) {
-                            best = Some((score, candidate));
-                        }
-                    }
-                    if let Some((_, chosen)) = best {
-                        path.push(chosen);
-                        previous = chosen;
-                    }
-                }
-                paths.push(path);
-            }
-            paths
-        };
-        let bf16 = |value: f32| (value.to_bits() >> 16) as u16;
-        let bytes = |table: &[u16]| -> Vec<u8> {
-            table.iter().flat_map(|word| word.to_le_bytes()).collect()
-        };
-        for seed in 0..60u64 {
-            let (vocabulary, rank, want) = (97_usize, [1, 8, 33, 256][(seed % 4) as usize], 7);
-            let anchors: Vec<u32> = (0..1 + seed % 4)
-                .map(|at| (pseudo(seed, 9_000 + at as usize) % vocabulary as u64) as u32)
-                .collect();
-            let integers = seed % 2 == 0;
-            let value = |at: usize, salt: u64| {
-                let word = pseudo(seed + salt, at);
-                if integers {
-                    (word % 3) as f32 - 1.0
-                } else {
-                    (word % 20_001) as f32 / 1_000.0 - 10.0
-                }
-            };
-            let predecessor: Vec<u16> = (0..vocabulary * rank)
-                .map(|at| bf16(value(at, 1)))
-                .collect();
-            let successor: Vec<u16> = (0..vocabulary * rank)
-                .map(|at| bf16(value(at, 2)))
-                .collect();
-            let rows = anchors.len() * want;
-            let hidden: Vec<f32> = (0..rows * rank).map(|at| value(at, 3)).collect();
-            let values: Vec<f32> = (0..rows * SELECTOR_TOP_K).map(|at| value(at, 4)).collect();
-            let indices: Vec<u32> = (0..rows * SELECTOR_TOP_K)
-                .map(|at| (pseudo(seed + 5, at) % vocabulary as u64) as u32)
-                .collect();
-            let tables = (bytes(&predecessor), bytes(&successor));
-            let (predecessor, successor) = (&tables.0[..], &tables.1[..]);
-            assert_eq!(
-                walk_paths(
-                    &anchors,
-                    want,
-                    rank,
-                    (&indices, &values),
-                    &hidden,
-                    (predecessor, successor)
-                ),
-                sequential(
-                    &anchors,
-                    want,
-                    rank,
-                    (&indices, &values),
-                    &hidden,
-                    (predecessor, successor)
-                ),
-                "seed {seed}"
-            );
-        }
-    }
-
-    /// **A row's sixteen scores are the bits of sixteen sums made one after another** (L11): each
-    /// candidate's terms added in rank order from `0.0`, then its logit, over ranks that make the
-    /// order of the additions show in the rounding.
-    ///
-    /// **Mutation caught:** the terms of a sum added in another order, a sum started from another
-    /// value, or the logit added first.
-    #[test]
-    fn a_rows_scores_are_the_sequential_sums_bits() {
-        let mut moved = 0;
-        for seed in 0..200u64 {
-            let rank = [1, 3, 64, 256][(seed % 4) as usize];
-            let value = |at: usize, salt: u64| {
-                let word = pseudo(seed + salt, at);
-                ((word % 2_000_001) as f32 / 1_000.0 - 1_000.0)
-                    * if word.is_multiple_of(5) { 1e-4 } else { 1.0 }
-            };
-            let weighted: Vec<f32> = (0..rank).map(|at| value(at, 1)).collect();
-            let codes: Vec<f32> = (0..rank * SELECTOR_TOP_K).map(|at| value(at, 2)).collect();
-            let values: Vec<f32> = (0..SELECTOR_TOP_K).map(|at| value(at, 3)).collect();
-            let scores = candidate_scores(&weighted, &codes, &values);
-            for k in 0..SELECTOR_TOP_K {
-                let mut pairwise = 0.0_f32;
-                let mut backward = 0.0_f32;
-                for r in 0..rank {
-                    pairwise += weighted[r] * codes[r * SELECTOR_TOP_K + k];
-                    let back = rank - 1 - r;
-                    backward += weighted[back] * codes[back * SELECTOR_TOP_K + k];
-                }
-                assert_eq!(
-                    scores[k].to_bits(),
-                    (values[k] + pairwise).to_bits(),
-                    "seed {seed} candidate {k}"
-                );
-                moved += usize::from((values[k] + backward).to_bits() != scores[k].to_bits());
-            }
-        }
-        assert!(
-            moved > 100,
-            "the order of the additions never showed; the test proves less"
-        );
-    }
-
     /// A row with fewer than sixteen candidates the pass could take is refused, as the card's
     /// answer past the row was.
     #[test]
@@ -6035,29 +5668,5 @@ mod pass_over_tests {
             }
             assert!(short > 0, "chunk {chunk}: some boundary carries less");
         }
-    }
-}
-
-#[cfg(test)]
-mod greedy_choice_tests {
-    use super::greedy_choice;
-
-    /// **A NaN score never wins the greedy walk** (the review of cbf15f7a4): a first NaN is passed over for the largest
-    /// number, a tie keeps the first, and a row of no number chooses nothing.
-    ///
-    /// **Mutation caught:** the NaN check dropped (a first NaN becomes the best, as `score > NaN` is false for every
-    /// later candidate).
-    #[test]
-    fn a_nan_score_never_wins() {
-        let candidates = [7, 8, 9, 10];
-        assert_eq!(
-            greedy_choice(&candidates, &[f32::NAN, 1.0, 3.0, 3.0]),
-            Some(9)
-        );
-        assert_eq!(
-            greedy_choice(&candidates, &[2.0, f32::NAN, -1.0, 0.5]),
-            Some(7)
-        );
-        assert_eq!(greedy_choice(&candidates, &[f32::NAN; 4]), None);
     }
 }

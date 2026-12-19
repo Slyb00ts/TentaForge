@@ -21,8 +21,8 @@
 //! ([`LayeredDrafter::queue_draft_layers`]: each layer's two-tap convolutions, its causal paged attention over the seat's
 //! ring under the layer's radius); its proposal rows are normed by the drafter's output norm, quantised as the program's
 //! head reads its rows, and run through the program's `Q8_0` head; the selector projects them and its kernel keeps the
-//! sixteen largest logits of each, and the host walks the paths from the anchor (`engine::walk_paths`, the hybrid
-//! engine's walk). A proposal is a function of its seat's context and its block alone: a pass of several seats answers
+//! sixteen largest logits of each, and the host walks the paths from the anchor (`tenta_pool_runtime::selector`,
+//! every backend's one walk). A proposal is a function of its seat's context and its block alone: a pass of several seats answers
 //! each seat's draft alone.
 
 use std::sync::Arc;

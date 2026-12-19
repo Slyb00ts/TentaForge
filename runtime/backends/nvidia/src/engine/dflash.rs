@@ -29,6 +29,7 @@ use tenta_execution_artifact::{
     DFLASH_Q8_STEP_BYTES, DFLASH_Q8_STEP_COLUMNS, DFlashLayout, DFlashMatrix, DFlashShape,
     DFlashTable, DFlashVector, INTERLEAVE_ROWS,
 };
+use tenta_pool_runtime::selector::{SELECTOR_TOP_K, walk_paths};
 
 use super::{Arg, DeviceBuffer, Engine, EngineError, Function, GrowableBuffer, R, Stream, f, fail};
 use crate::emitter::kernels::dflash as dk;
@@ -321,8 +322,6 @@ pub const DFLASH_CONTEXT_POSITIONS: usize = 2048;
 pub const DFLASH_MAX_REQUESTS: usize = 8;
 /// The most rows the small-batch product runs (a draft pass of eight requests); a prompt pass's rows use the tile.
 const SMALL_PRODUCT_ROWS: u32 = 64;
-/// The candidates a selector rescores for each proposal row.
-const SELECTOR_CANDIDATES: usize = 16;
 
 /// One seat asked to draft: the seat and the committed token not yet fed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1043,7 +1042,7 @@ impl Engine {
                 "the CUDA drafter computes the DFlash 2 candidate selector only".into(),
             ));
         };
-        if selector.top_k != SELECTOR_CANDIDATES
+        if selector.top_k != SELECTOR_TOP_K
             || shape.model_dim != self.shape.hidden as usize
             || shape.vocabulary != self.shape.vocabulary
             || shape.head_dim != dk::DFLASH_HEAD_WIDTH as usize
@@ -1219,8 +1218,8 @@ impl Engine {
             compact: fb(compact_rows * d)?,
             logits: fb(compact_rows * self.head_rows as usize)?,
             selected: fb(compact_rows * selector.rank)?,
-            top_indices: fb(compact_rows * SELECTOR_CANDIDATES)?,
-            top_values: fb(compact_rows * SELECTOR_CANDIDATES)?,
+            top_indices: fb(compact_rows * SELECTOR_TOP_K)?,
+            top_values: fb(compact_rows * SELECTOR_TOP_K)?,
         };
         let seats = self.limits.seats;
         // **Under the one byte budget a ring is a record of the card's `P`** (TF-P02-104, 2026-11-16, as AMD's and the Apple
@@ -1354,8 +1353,8 @@ impl Engine {
             .map_err(fail)?;
         let (logits, indices, values) = (
             alloc(rows * width * 4)?,
-            alloc(rows * SELECTOR_CANDIDATES * 4)?,
-            alloc(rows * SELECTOR_CANDIDATES * 4)?,
+            alloc(rows * SELECTOR_TOP_K * 4)?,
+            alloc(rows * SELECTOR_TOP_K * 4)?,
         );
         let mut offers: Vec<Vec<(u32, f32)>> = vec![Vec::new(); rows];
         for block in 0..blocks {
@@ -1384,19 +1383,19 @@ impl Engine {
                 Some(stream),
             )?;
             card.synchronize().map_err(fail)?;
-            let mut index_bytes = vec![0u8; rows * SELECTOR_CANDIDATES * 4];
+            let mut index_bytes = vec![0u8; rows * SELECTOR_TOP_K * 4];
             indices.read(&mut index_bytes).map_err(fail)?;
-            let mut value_bytes = vec![0u8; rows * SELECTOR_CANDIDATES * 4];
+            let mut value_bytes = vec![0u8; rows * SELECTOR_TOP_K * 4];
             values.read(&mut value_bytes).map_err(fail)?;
             let value_words = floats(&value_bytes);
             for (row, offer) in offers.iter_mut().enumerate() {
-                for k in 0..SELECTOR_CANDIDATES {
-                    let at = (row * SELECTOR_CANDIDATES + k) * 4;
+                for k in 0..SELECTOR_TOP_K {
+                    let at = (row * SELECTOR_TOP_K + k) * 4;
                     let local =
                         u32::from_le_bytes(index_bytes[at..at + 4].try_into().map_err(fail)?);
                     offer.push((
                         (block * width) as u32 + local,
-                        value_words[row * SELECTOR_CANDIDATES + k],
+                        value_words[row * SELECTOR_TOP_K + k],
                     ));
                 }
             }
@@ -1545,7 +1544,7 @@ impl Engine {
     pub(crate) fn dflash_walk(&self, raw: &RawDraft, merged: &[(u32, f32)]) -> R<Vec<u32>> {
         let state = self.dflash.as_ref().ok_or("no drafter")?;
         let selector = state.shape.selector.ok_or("selector")?;
-        if merged.len() != raw.compact_rows * SELECTOR_CANDIDATES {
+        if merged.len() != raw.compact_rows * SELECTOR_TOP_K {
             return Err(EngineError("candidates of another count".into()));
         }
         let indices: Vec<u32> = merged.iter().map(|offer| offer.0).collect();
@@ -3039,9 +3038,9 @@ impl Engine {
         }
         let mut selected = vec![0u8; compact_rows * selector.rank * 4];
         work.selected.read(&mut selected).map_err(fail)?;
-        let mut index_bytes = vec![0u8; compact_rows * SELECTOR_CANDIDATES * 4];
+        let mut index_bytes = vec![0u8; compact_rows * SELECTOR_TOP_K * 4];
         work.top_indices.read(&mut index_bytes).map_err(fail)?;
-        let mut value_bytes = vec![0u8; compact_rows * SELECTOR_CANDIDATES * 4];
+        let mut value_bytes = vec![0u8; compact_rows * SELECTOR_TOP_K * 4];
         work.top_values.read(&mut value_bytes).map_err(fail)?;
         let hidden = floats(&selected);
         let values = floats(&value_bytes);
@@ -3099,19 +3098,19 @@ impl RawDraft {
         self.compact_rows
     }
 
-    /// This card's candidates: indices from its first head row, and values; `SELECTOR_CANDIDATES` a row.
+    /// This card's candidates: indices from its first head row, and values; `SELECTOR_TOP_K` a row.
     #[must_use]
     pub(crate) fn candidates(&self) -> (&[u32], &[f32]) {
         (&self.indices, &self.values)
     }
 }
 
-/// **The merge of per-card candidates into the row's sixteen** (one row): every card's `SELECTOR_CANDIDATES`
+/// **The merge of per-card candidates into the row's sixteen** (one row): every card's `SELECTOR_TOP_K`
 /// `(index, value)` offers, indices already counted from the first head row, taken in the order the one-card pick
 /// answers: the larger value first, the lower index among equals, an unfilled slot (negative infinity, a NaN) never
 /// chosen, and a slot nothing fills answers index 0 and negative infinity.
 #[must_use]
-pub fn merge_candidates(offers: &[(u32, f32)]) -> [(u32, f32); SELECTOR_CANDIDATES] {
+pub fn merge_candidates(offers: &[(u32, f32)]) -> [(u32, f32); SELECTOR_TOP_K] {
     let mut chosen: Vec<(u32, f32)> = offers
         .iter()
         .copied()
@@ -3122,7 +3121,7 @@ pub fn merge_candidates(offers: &[(u32, f32)]) -> [(u32, f32); SELECTOR_CANDIDAT
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.0.cmp(&b.0))
     });
-    let mut row = [(0u32, f32::NEG_INFINITY); SELECTOR_CANDIDATES];
+    let mut row = [(0u32, f32::NEG_INFINITY); SELECTOR_TOP_K];
     for (slot, offer) in row.iter_mut().zip(chosen) {
         *slot = offer;
     }
@@ -3563,8 +3562,8 @@ fn attach_sizes(shape: &DFlashShape, rows: usize, logit_columns: u64, window: u6
         floats(compact * d),
         compact as u64 * logit_columns * 4,
         floats(compact * rank),
-        floats(compact * SELECTOR_CANDIDATES),
-        floats(compact * SELECTOR_CANDIDATES),
+        floats(compact * SELECTOR_TOP_K),
+        floats(compact * SELECTOR_TOP_K),
         table,
         table,
         APPEND_ITEMS_BYTES as u64,
@@ -3677,54 +3676,6 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
         .iter()
         .map(|word| f32::from_le_bytes(*word))
         .collect()
-}
-
-/// **The selector's greedy walk** (the reference's `CandidateSelector.select` at temperature zero): from each anchor, at
-/// each proposal row the candidate whose logit plus `sum_r pred[previous][r] * h[r] * succ[candidate][r]` (summed in
-/// `f32` in rank order) is largest, the first among equals, becomes the next token and the next row's predecessor. The
-/// codebooks are `BF16 [vocabulary, rank]` bytes.
-pub(crate) fn walk_paths(
-    anchors: &[u32],
-    want: usize,
-    rank: usize,
-    (indices, values): (&[u32], &[f32]),
-    hidden: &[f32],
-    (predecessor, successor): (&[u8], &[u8]),
-) -> Vec<Vec<u32>> {
-    let code = |table: &[u8], token: u32, r: usize| {
-        let at = 2 * (token as usize * rank + r);
-        f32::from_bits(u32::from(u16::from_le_bytes([table[at], table[at + 1]])) << 16)
-    };
-    let mut paths = Vec::with_capacity(anchors.len());
-    for (slot, anchor) in anchors.iter().enumerate() {
-        let mut previous = *anchor;
-        let mut path = Vec::with_capacity(want);
-        for proposal in 0..want {
-            let row = slot * want + proposal;
-            let h = &hidden[row * rank..(row + 1) * rank];
-            let weighted: Vec<f32> = (0..rank)
-                .map(|r| code(predecessor, previous, r) * h[r])
-                .collect();
-            let mut best: Option<(f32, u32)> = None;
-            for k in 0..SELECTOR_CANDIDATES {
-                let candidate = indices[row * SELECTOR_CANDIDATES + k];
-                let mut pairwise = 0.0_f32;
-                for (r, weight) in weighted.iter().enumerate() {
-                    pairwise += weight * code(successor, candidate, r);
-                }
-                let score = values[row * SELECTOR_CANDIDATES + k] + pairwise;
-                if best.is_none_or(|(top, _)| score > top) {
-                    best = Some((score, candidate));
-                }
-            }
-            if let Some((_, chosen)) = best {
-                path.push(chosen);
-                previous = chosen;
-            }
-        }
-        paths.push(path);
-    }
-    paths
 }
 
 #[cfg(test)]
@@ -5122,7 +5073,7 @@ mod tests {
                 .map(|(i, v)| (i as u32, *v))
                 .collect();
             whole.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
-            let mut expected = [(0u32, f32::NEG_INFINITY); SELECTOR_CANDIDATES];
+            let mut expected = [(0u32, f32::NEG_INFINITY); SELECTOR_TOP_K];
             for (slot, offer) in expected.iter_mut().zip(whole) {
                 *slot = offer;
             }
@@ -5138,7 +5089,7 @@ mod tests {
                         .map(|(i, v)| (i as u32, *v))
                         .collect();
                     local.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
-                    local.truncate(SELECTOR_CANDIDATES);
+                    local.truncate(SELECTOR_TOP_K);
                     offers.extend(
                         local
                             .into_iter()
