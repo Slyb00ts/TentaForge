@@ -3384,6 +3384,7 @@ impl TensorStep {
         self.shape_segment(plan)?;
         self.open_behind_the_wait(plan);
         self.place_turn(runner, plan)?;
+        runner.set_real_rows(self.live);
         // **the in-kernel handoff** (`tenta_tensor_parallel::flags`): a segment that ends in a run the runner folds
         // into the persistent program ends with the dispatch that raises this card's count on every peer, the
         // persistent dispatch's last phase, and the next segment opens with the wait until every peer's has landed
@@ -3391,7 +3392,13 @@ impl TensorStep {
         // where the KV ring's copy queue waits on it
         let flagged = self
             .flag_road()
-            .filter(|_| crate::kernels::phases::ends_in_a_fold(plan, runner.persistent_grid()))
+            .filter(|_| {
+                crate::kernels::phases::ends_in_a_fold(
+                    plan,
+                    self.live,
+                    self.flag_block.as_ref().and_then(|block| block.grid()),
+                )
+            })
             .map(|road| {
                 let count = self.flag_block.as_ref().map_or(0, |block| {
                     block.issued().wrapping_add(self.flags_cut).wrapping_add(1)
@@ -4435,7 +4442,10 @@ impl TensorStep {
             self.map.group().ranks(),
             self.width,
         )?;
-        let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true)?;
+        runner.set_real_rows(self.live);
+        let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true);
+        runner.set_real_rows(0);
+        let submitted = submitted?;
         // a lane is published on the card's one queue: its exchanges count on with the plain passes'
         self.commit_flags();
         self.next_block += last.len();
@@ -4483,7 +4493,10 @@ impl TensorStep {
         if let Some(remote) = self.remote.as_ref() {
             remote.check(&last)?;
         }
-        let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true)?;
+        runner.set_real_rows(self.live);
+        let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true);
+        runner.set_real_rows(0);
+        let submitted = submitted?;
         self.commit_flags();
         // what was published, after the rewrites, as `cut` counts it
         self.next_block += last.len();
@@ -4618,7 +4631,6 @@ pub(super) fn exchange_sum_arguments(
     arguments
 }
 
-/// Whether every pair plan is printed (`--diagnostics plan-dump`).
 /// **The most bytes a segment prefetches beside its flag wait**: the planes of its first products, read while the
 /// peers' raises cross. A quarter of the narrow slots of one sweep (256 workgroups), well within the 72 MB of L2 and
 /// MALL the products behind it read from.
@@ -4652,7 +4664,7 @@ fn prefetch_beside_the_wait(plan: &[Dispatch]) -> Vec<Dispatch> {
         ) {
             continue;
         }
-        let bytes = super::weight_bytes(dispatch) as usize;
+        let bytes = plane_bytes(dispatch) as usize;
         let Some(&(_, weights)) = dispatch.arguments.iter().find(|(at, _)| *at == 8) else {
             continue;
         };
@@ -4671,6 +4683,23 @@ fn prefetch_beside_the_wait(plan: &[Dispatch]) -> Vec<Dispatch> {
     prefetch
 }
 
+/// **The bytes of the plane a one-token interleaved product reads** (the review's High 3): its own rows, a workgroup's
+/// group of `1 << group_shift` a workgroup, times a row's steps, never the row count word, which a share of a split
+/// plane carries as the whole plane's output stride ([`with_output_stride`]).
+fn plane_bytes(dispatch: &Dispatch) -> u64 {
+    let word = |offset: usize| {
+        dispatch
+            .arguments
+            .iter()
+            .find(|(at, _)| *at == offset)
+            .map_or(0, |(_, value)| *value)
+    };
+    let stated = word(28);
+    let rows = stated.min(u64::from(dispatch.workgroups) << word(120));
+    (super::weight_bytes(dispatch) / stated.max(1)) * rows
+}
+
+/// Whether every pair plan is printed (`--diagnostics plan-dump`).
 pub(super) fn plan_dump() -> bool {
     crate::diagnostics::on(crate::diagnostics::Instrument::PlanDump)
 }
@@ -7525,6 +7554,53 @@ mod tree_tests {
             ..half
         };
         assert!(!unanswered.connected(4));
+    }
+
+    /// **A split plane's prefetch reads its own rows** (the review's High 3): a rank's share of a `Q8_0` mixer plane
+    /// writes its rows at the whole plane's stride, a word the products read as their row count; the prefetch beside a
+    /// flag wait takes the share's bytes, not the stride's.
+    #[test]
+    fn a_split_planes_prefetch_reads_its_own_rows() {
+        let block_bytes = crate::kernels::resident::kernel_block_bytes(Kind::Q8);
+        let whole = Plane {
+            offset: 0,
+            scales: 0,
+            rows: 2_048,
+            groups: 64,
+            columns: 2_048,
+            kind: Kind::Q8,
+            bytes: 2_048 * (2_048 / 256) * block_bytes,
+            block_bytes,
+            group_shift: 5,
+            tensor_scale: 1.0,
+        };
+        let share = rows_share(&whole, 1_024..1_280).expect("a share");
+        let product = crate::kernels::product::matrix_product(crate::kernels::product::Product {
+            plane: share,
+            weights: 0x4000_0000,
+            scales: 0,
+            output: 0x8000_0000,
+            activation: 0x9000_0000,
+            tokens: 1,
+            residual: 0,
+            accumulate: false,
+            narrow_long: false,
+        })
+        .expect("a product");
+        assert_eq!(product.program, Program::Q8GemmF16T1);
+        let own = plane_bytes(&product);
+        assert_eq!(own, share.bytes as u64);
+        let strided = with_output_stride(product, 2_048);
+        assert_eq!(plane_bytes(&strided), own);
+        let prefetch = prefetch_beside_the_wait(&[strided]);
+        assert_eq!(prefetch.len(), 1);
+        assert_eq!(
+            prefetch[0].arguments,
+            vec![
+                (0, 0x4000_0000),
+                (8, own.div_ceil(PREFETCHED_SECTOR as u64))
+            ]
+        );
     }
 }
 

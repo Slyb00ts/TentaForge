@@ -1314,6 +1314,10 @@ pub(crate) struct FlagBlock {
     /// host's count, never the card's, so many waiting workgroups need no shared word. A chained pass's lane is
     /// published on the same queue as the plain passes, so one count runs over both.
     issued: std::sync::atomic::AtomicU32,
+    /// **The group's smallest resident grid** ([`crate::kernels::phases::card_grid`] of every card; every rank runs
+    /// in this process), `None` where a card has none: every rank decides its segments' handoffs by it, so the ranks
+    /// agree whatever each folds (`phases::ends_in_a_fold`).
+    grid: Option<u32>,
 }
 
 // SAFETY: the host touches the block only through volatile reads and writes of whole aligned words of a mapping that
@@ -1347,10 +1351,14 @@ impl FlagBlock {
             }
         }
         let host = buffer.host_word(0)?;
+        let grid = (0..cards.len())
+            .map(|rank| cards.card(rank).and_then(crate::kernels::phases::card_grid))
+            .try_fold(u32::MAX, |least, grid| grid.map(|grid| least.min(grid)));
         let block = Self {
             buffer,
             host,
             issued: std::sync::atomic::AtomicU32::new(0),
+            grid,
         };
         block.set_word(
             tenta_tensor_parallel::flags::RANKS,
@@ -1361,6 +1369,11 @@ impl FlagBlock {
             u32::try_from(group.rank()).unwrap_or(u32::MAX),
         );
         Ok(block)
+    }
+
+    /// **The group's smallest resident grid** ([`Self::grid`]'s field), `None` where a card has none.
+    pub(crate) const fn grid(&self) -> Option<u32> {
+        self.grid
     }
 
     /// **Writes the peers' blocks into the table** (`tenta_tensor_parallel::flags::PEER_TABLE`), once every card

@@ -1149,6 +1149,9 @@ pub struct DispatchRunner {
     gpu_id: u32,
     /// Whether a persistent dispatch was ever placed, so the record is read only then.
     folded_any: bool,
+    /// **The real rows of the pass this runner's plans belong to** ([`Self::set_real_rows`]): only a pass of one folds
+    /// ([`super::phases::fold`]); zero outside a pass, where nothing folds.
+    real_rows: usize,
 }
 
 /// **The argument lanes a chained greedy step alternates between** (ABI 44 group 41): one a pass
@@ -1533,15 +1536,7 @@ impl DispatchRunner {
         // the persistent program's grid, from the card's own topology and its target's row
         let (persistent_grid, gpu_id) = {
             let profile = context.profile();
-            (
-                super::phases::resident_grid(
-                    profile.gfx_target_version,
-                    profile.simd_count,
-                    profile.simd_per_cu,
-                    profile.max_waves_per_simd,
-                ),
-                profile.gpu_id,
-            )
+            (super::phases::card_grid(&context), profile.gpu_id)
         };
         let kernarg_va = kernargs.va();
         let queue = NativeQueue::create(&context)?;
@@ -1590,6 +1585,7 @@ impl DispatchRunner {
             runner_id: NEXT_RUNNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             gpu_id,
             folded_any: false,
+            real_rows: 0,
         })
     }
 
@@ -2287,7 +2283,8 @@ impl DispatchRunner {
         };
         // a run ends at a dispatch a host turn follows, so no turn falls inside a persistent dispatch
         let turns: Vec<usize> = self.turns.iter().map(|turn| turn.after).collect();
-        let Some((mut folded, landed)) = super::phases::fold(plan, grid, &turns) else {
+        let Some((mut folded, landed)) = super::phases::fold(plan, grid, &turns, self.real_rows)
+        else {
             return Ok(None);
         };
         if !self.owns_persistent() {
@@ -2344,9 +2341,16 @@ impl DispatchRunner {
         Ok(Some(folded))
     }
 
+    /// **Names the real rows of the pass whose plans this runner publishes next** (TF-P02-140 stage 2, the review's
+    /// High 4): the pass's own count, the same on every rank of a group, never read off its programs; zero once the
+    /// pass is planned.
+    pub(crate) fn set_real_rows(&mut self, rows: usize) {
+        self.real_rows = rows;
+    }
+
     /// **The grid this runner folds into**: its card's resident grid ([`super::phases::resident_grid`]), `None`
     /// where the card's target has no row.
-    pub(crate) fn persistent_grid(&self) -> Option<u32> {
+    fn persistent_grid(&self) -> Option<u32> {
         let grid = self.persistent_grid?;
         #[cfg(test)]
         if let Some(grid) = super::phases::grid_override() {

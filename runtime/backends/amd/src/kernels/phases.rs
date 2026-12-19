@@ -156,8 +156,9 @@ fn own_bytes(dispatch: &Dispatch) -> usize {
         .next_multiple_of(8)
 }
 
-/// **Whether a program is a one-row pass's product**: the one-token forms of the products and the routed experts, which
-/// no pass of several rows dispatches ([`fold`] folds only a plan that holds one).
+/// **Whether a program is a one-row pass's product**: the one-token forms of the products and the routed experts
+/// ([`fold`] folds only a plan of one real row that holds one; a pass of up to `routed::PAIR_ROWS` rows dispatches the
+/// routed experts' one-token forms too, a pair of rows a tile, and folds nothing).
 const fn one_row(program: Program) -> bool {
     matches!(
         program,
@@ -194,6 +195,18 @@ pub(crate) fn resident_grid(
         .checked_div(simds_a_cu)?
         .checked_mul(by_waves.min(by_local))?;
     (grid > 0).then(|| 1 << grid.ilog2())
+}
+
+/// **The resident grid of a context's card** ([`resident_grid`] of its profile).
+#[must_use]
+pub(crate) fn card_grid(context: &crate::submit::NativeContext) -> Option<u32> {
+    let profile = context.profile();
+    resident_grid(
+        profile.gfx_target_version,
+        profile.simd_count,
+        profile.simd_per_cu,
+        profile.max_waves_per_simd,
+    )
 }
 
 /// The queue of each card that owns the persistent road in this process: `(KFD GPU id, runner)`.
@@ -244,19 +257,23 @@ pub(crate) const RECORD_WORDS: (usize, usize, usize) = (RECORD_CODE, RECORD_PHAS
 /// walked sweep after sweep a phase loses the launch's units at once (a packed prompt's convolution of 512 workgroups
 /// ran 2.7 times its four launches). A run ends too where its handoffs' own words would pass the dispatch's first
 /// block. With the plan, where each old dispatch landed (a host turn after a dispatch is moved with it).
+///
+/// `rows` is the pass's real rows, the same on every rank of a group: only a pass of one folds.
 #[must_use]
 pub(crate) fn fold(
     plan: &[Dispatch],
     grid: u32,
     turns: &[usize],
+    rows: usize,
 ) -> Option<(Vec<Dispatch>, Vec<usize>)> {
     #[cfg(test)]
     if LAUNCHES_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    // a pass of several rows runs launched: its products are tiles with no body, so its runs of norms, convolutions,
+    // a pass of several rows runs launched, decided by its real rows and not by its programs: its products are tiles
+    // with no body, or its routed experts' one-token forms a pair of rows a tile, so its runs of norms, convolutions,
     // element operations and handoffs saved less than they cost (eight clients on the pair 0.7 % behind stage 1)
-    if !plan.iter().any(|dispatch| one_row(dispatch.program)) {
+    if rows != 1 || !plan.iter().any(|dispatch| one_row(dispatch.program)) {
         return None;
     }
     let fits = |dispatch: &Dispatch| {
@@ -318,11 +335,15 @@ pub(crate) fn fold(
 /// **Whether `plan`, its handoff behind it, ends in a run [`fold`] folds**: a tensor group's segment that does hands
 /// off in the kernel, its raise and wait the persistent dispatch's last phase (`ExchangeFlags`' body) in place of a
 /// gate between two segments. The handoff is a level of its own, so a segment ending in any body folds with it (the
-/// routed block's combine; stage 2 the recurrent mixer's mirrored out-projection). `grid` is the runner's persistent
-/// grid (every rank's the same card's), `None` where its card has none: the segment is then judged as stage 1 judged
-/// it, with no sweep refused, and its handoff runs launched over the flags.
+/// routed block's combine; stage 2 the recurrent mixer's mirrored out-projection). `rows` is the pass's real rows.
+///
+/// **The protocol is the group's, never a rank's**: `grid` is the group's smallest resident grid (the flag block's,
+/// [`card_grid`] of every card), so two cards of one target whose grids differ hand off the same way; `None` where a
+/// card has none, and the segment is then judged as stage 1 judged it, with no sweep refused. A rank whose own grid
+/// leaves the segment's tail launched runs its raise launched, `ExchangeFlags` over the same flags, and a rank whose
+/// grid folds a tail the group's does not folds it with no raise: the peers raise and wait on one road.
 #[must_use]
-pub(crate) fn ends_in_a_fold(plan: &[Dispatch], grid: Option<u32>) -> bool {
+pub(crate) fn ends_in_a_fold(plan: &[Dispatch], rows: usize, grid: Option<u32>) -> bool {
     let mut handed = plan.to_vec();
     handed.push(Dispatch {
         program: Program::ExchangeFlags,
@@ -330,12 +351,15 @@ pub(crate) fn ends_in_a_fold(plan: &[Dispatch], grid: Option<u32>) -> bool {
         barrier: true,
         arguments: Vec::new(),
     });
-    fold(&handed, grid.unwrap_or(1 << 16), &[]).is_some_and(|(folded, _)| {
+    fold(&handed, grid.unwrap_or(NO_SWEEP_REFUSED), &[], rows).is_some_and(|(folded, _)| {
         folded
             .last()
             .is_some_and(|last| last.program == Program::Phases)
     })
 }
+
+/// A grid no launch's workgroups pass ([`ends_in_a_fold`]'s judgement where a card of the group has no grid).
+const NO_SWEEP_REFUSED: u32 = 1 << 16;
 
 /// **One persistent dispatch of a run of launches**: its own words (the phase count and the grid), and past its first
 /// block the table's entries and blocks as the driver reads them, each entry's code address the body's program index
@@ -343,6 +367,10 @@ pub(crate) fn ends_in_a_fold(plan: &[Dispatch], grid: Option<u32>) -> bool {
 ///
 /// Phases that ran beside each other (no barrier between them) start past each other's workgroups: a narrow phase's
 /// first item at the slot after the level's narrow items so far, a wide one on the workgroup after them.
+///
+/// **The dispatch waits for everything before it**, whatever its first phase's bit: a run whose first level ran beside
+/// a launch left outside it (a sweep the grid could not take, the run before it cut at a turn or its block) holds later
+/// levels that read that launch, and the grid's barriers wait for the run's own workgroups alone.
 #[must_use]
 pub(crate) fn encode(run: &[Dispatch], grid: u32) -> Dispatch {
     debug_assert!(grid.is_power_of_two());
@@ -406,7 +434,7 @@ pub(crate) fn encode(run: &[Dispatch], grid: u32) -> Dispatch {
     Dispatch {
         program: Program::Phases,
         workgroups: grid,
-        barrier: run[0].barrier,
+        barrier: true,
         arguments,
     }
 }
@@ -544,7 +572,7 @@ mod tests {
         let mut plan = vec![launch(Program::DeltaRuleSigmoid, 16, true, 1)];
         plan.extend(routed_block());
         plan.push(launch(Program::DeltaRuleSigmoid, 16, true, 2));
-        let (folded, landed) = fold(&plan, GRID, &[]).expect("the block folds");
+        let (folded, landed) = fold(&plan, GRID, &[], 1).expect("the block folds");
         assert_eq!(folded.len(), 3);
         assert_eq!(landed, vec![0, 1, 1, 1, 1, 1, 1, 1, 2]);
         assert_eq!(folded[1].program, Program::Phases);
@@ -554,11 +582,13 @@ mod tests {
             launch(Program::Q8GemmF16T1, 32, true, 1),
             launch(Program::Q8GemmF16T1, 32, false, 2),
         ];
-        assert!(fold(&beside, GRID, &[]).is_none());
+        assert!(fold(&beside, GRID, &[], 1).is_none());
     }
 
     /// **A pass of several rows folds nothing**: its products are tiles with no body, so its norms, convolutions and
-    /// element operations run launched, as stage 1 ran them, however many levels they make.
+    /// element operations run launched, as stage 1 ran them, however many levels they make. A decode pass of two
+    /// requests on one card runs its routed experts' one-token forms a pair of rows a tile (the review's High 4), and
+    /// its norms over sixteen padded rows of four branches: its real rows decide, not its programs.
     #[test]
     fn a_pass_of_several_rows_folds_nothing() {
         let plan = vec![
@@ -567,8 +597,75 @@ mod tests {
             launch(Program::Elementwise, 8, true, 3),
             launch(Program::Elementwise, 8, true, 4),
         ];
-        assert!(fold(&plan, GRID, &[]).is_none());
-        assert!(!ends_in_a_fold(&plan, Some(GRID)));
+        assert!(fold(&plan, GRID, &[], 16).is_none());
+        assert!(!ends_in_a_fold(&plan, 16, Some(GRID)));
+        let two_requests = vec![
+            launch(Program::StreamNorm, 64, true, 1),
+            launch(Program::Q8GemmF16T16, 16, true, 2),
+            launch(Program::MoeRouteE256Shared, 1, true, 3),
+            launch(Program::Q4GemmF16ExpertsGluT1, 64, true, 4),
+            launch(Program::Q4GemmF16ExpertsT1, 512, true, 5),
+            launch(Program::StreamNorm, 64, true, 6),
+            launch(Program::Elementwise, 16, true, 7),
+        ];
+        assert!(fold(&two_requests, GRID, &[], 2).is_none());
+        assert!(!ends_in_a_fold(&two_requests, 2, Some(GRID)));
+        // the same plan as one row's would fold
+        assert!(fold(&two_requests, GRID, &[], 1).is_some());
+        assert!(ends_in_a_fold(&two_requests, 1, Some(GRID)));
+    }
+
+    /// **A run whose first level runs beside a launch left outside it waits for that launch** (the review's High 1): on
+    /// a grid of sixteen the n-gram key projection takes more narrow slots than a sweep and stays launched, the value
+    /// projection beside it folds with the two norms behind them, and the key norm reads the launched key projection:
+    /// the persistent dispatch carries the barrier the value projection's launch did not.
+    #[test]
+    fn a_run_beside_a_launch_it_reads_waits_for_it() {
+        let grid = 16;
+        let plan = vec![
+            launch(Program::Q8GemmF16T1, PAIRS * grid + 1, true, 1),
+            launch(Program::Q8GemmF16T1, 64, false, 2),
+            launch(Program::StreamNorm, 4, true, 3),
+            launch(Program::StreamNorm, 4, false, 4),
+        ];
+        let (folded, landed) = fold(&plan, grid, &[], 1).expect("folds");
+        assert_eq!(
+            folded.iter().map(|d| d.program).collect::<Vec<_>>(),
+            vec![Program::Q8GemmF16T1, Program::Phases]
+        );
+        assert_eq!(landed, vec![0, 1, 1, 1]);
+        assert!(
+            folded[1].barrier,
+            "the run waits for the launch beside its first level"
+        );
+    }
+
+    /// **Two ranks of one target whose resident grids differ hand off one way** (the review's High 2): a segment
+    /// ending in the routed experts' down product over 512 workgroups is judged by the group's smallest grid. A group
+    /// of 64 and 32 hands it off through its signals, the rank of 64 folding the product with no raise; a group of 64
+    /// hands off in the kernel; a group whose card has no grid in the kernel too, and a rank of 32 there leaves the
+    /// product and its raise launched, `ExchangeFlags` over the same flags.
+    #[test]
+    fn a_handoffs_protocol_is_the_groups_whatever_a_ranks_grid() {
+        let segment = routed_block();
+        assert!(!ends_in_a_fold(&segment, 1, Some(GRID / 2)));
+        let (alone, _) = fold(&segment, GRID, &[], 1).expect("folds");
+        assert_eq!(alone.last().map(|d| d.program), Some(Program::Phases));
+        assert!(ends_in_a_fold(&segment, 1, Some(GRID)));
+        assert!(ends_in_a_fold(&segment, 1, None));
+        let mut handed = segment.clone();
+        handed.push(launch(Program::ExchangeFlags, 1, true, 99));
+        let (full, _) = fold(&handed, GRID, &[], 1).expect("folds");
+        assert_eq!(full.last().map(|d| d.program), Some(Program::Phases));
+        let (half, _) = fold(&handed, GRID / 2, &[], 1).expect("folds");
+        assert_eq!(
+            half.iter()
+                .rev()
+                .take(2)
+                .map(|d| d.program)
+                .collect::<Vec<_>>(),
+            vec![Program::ExchangeFlags, Program::Q4GemmF16ExpertsT1]
+        );
     }
 
     /// **A run ends where its handoffs' own words would pass the dispatch's first block**: twelve handoffs between
@@ -586,7 +683,7 @@ mod tests {
             plan.push(launch(Program::Q8GemmF16T1, 32, true, round));
             plan.push(handoff.clone());
         }
-        let (folded, landed) = fold(&plan, GRID, &[]).expect("folds");
+        let (folded, landed) = fold(&plan, GRID, &[], 1).expect("folds");
         assert_eq!(
             folded.iter().map(|d| d.program).collect::<Vec<_>>(),
             vec![Program::Phases, Program::Phases]
@@ -612,7 +709,7 @@ mod tests {
             launch(Program::StreamNorm, 4, true, 9),
             launch(Program::Bf16GemmF16T1, 144, true, 10),
         ];
-        let (folded, landed) = fold(&plan, GRID, &[]).expect("folds");
+        let (folded, landed) = fold(&plan, GRID, &[], 1).expect("folds");
         assert_eq!(
             folded.iter().map(|d| d.program).collect::<Vec<_>>(),
             vec![Program::Phases, Program::DeltaRuleSigmoid, Program::Phases]
@@ -635,7 +732,7 @@ mod tests {
         );
         assert_eq!(flags(&folded[0], 4) & 0xff, 0);
         // a turn after the second read ends the first run there
-        let (cut, _) = fold(&plan, GRID, &[2]).expect("folds");
+        let (cut, _) = fold(&plan, GRID, &[2], 1).expect("folds");
         assert_eq!(
             cut.iter().map(|d| d.program).collect::<Vec<_>>(),
             vec![
@@ -646,13 +743,13 @@ mod tests {
             ]
         );
         // the out-projection's segment hands off in the kernel; a segment ending in a launch with no body does not
-        assert!(ends_in_a_fold(&plan[6..8], Some(GRID)));
-        assert!(!ends_in_a_fold(&plan[..7], Some(GRID)));
+        assert!(ends_in_a_fold(&plan[6..8], 1, Some(GRID)));
+        assert!(!ends_in_a_fold(&plan[..7], 1, Some(GRID)));
         // a launch past one sweep of the grid runs launched and ends the run: a prompt's convolution of 512
         // workgroups, wide, against 64
         let mut wide = plan.clone();
         wide[5].workgroups = 512;
-        let (cut, _) = fold(&wide, GRID, &[]).expect("folds");
+        let (cut, _) = fold(&wide, GRID, &[], 1).expect("folds");
         assert_eq!(
             cut.iter().map(|d| d.program).collect::<Vec<_>>(),
             vec![
@@ -664,7 +761,7 @@ mod tests {
         );
         // a narrow one up to eight a workgroup
         wide[3].workgroups = 8 * GRID + 1;
-        assert_eq!(fold(&wide, GRID, &[]).expect("folds").0.len(), 6);
+        assert_eq!(fold(&wide, GRID, &[], 1).expect("folds").0.len(), 6);
     }
 
     #[test]

@@ -16427,7 +16427,7 @@ impl ScheduleEngine {
                 }]
             });
             self.segment_next = cut_segment.clone();
-            let selected = match self.run_chunk_ending(
+            let selected = match self.run_chunk_counted(
                 &padded,
                 Pass::Sequence {
                     first: base + first,
@@ -16890,7 +16890,7 @@ impl ScheduleEngine {
         self.clear_at_submission(&[self.seat]);
         let started = Instant::now();
         let padded = encode_rows_of(inputs, width);
-        self.run_chunk_ending(
+        self.run_chunk_counted(
             &padded,
             Pass::Sequence {
                 first: 0,
@@ -17190,7 +17190,7 @@ impl ScheduleEngine {
         self.pick_streams = rows.iter().map(RowAnswer::is_pick).collect();
         self.sampled_streams = rows.iter().map(RowAnswer::draw).collect();
         self.segment_next = cut_segment;
-        let selected = self.run_chunk_ending(
+        let selected = self.run_chunk_counted(
             &padded,
             Pass::Prompts { runs: &runs },
             count,
@@ -18114,7 +18114,10 @@ impl ScheduleEngine {
         }
         self.chain_reached = true;
         self.weights.submitting();
+        // a kept step is one row's, folded as the step planned now would be (TF-P02-140 stage 2)
+        self.runner.set_real_rows(1);
         let submitted = self.runner.submit_chained(&built.plan, page);
+        self.runner.set_real_rows(0);
         settle_folds(&mut self.state_positions, &built.folds, submitted.is_ok());
         // (the drafter's appends the kept plan carries move only now that it is on the card)
         if let Some(drafter) = self.shared_drafter.as_deref_mut() {
@@ -19513,7 +19516,7 @@ impl ScheduleEngine {
                     .or_else(|| preset.get(*to).copied().flatten())
             })
             .collect();
-        let selected = self.run_chunk_ending(
+        let selected = self.run_chunk_counted(
             &padded,
             Pass::Steps {
                 positions: &positions,
@@ -20452,7 +20455,29 @@ impl ScheduleEngine {
         // the rows whose greedy token this pass should also select, and the tile the head runs over
         select_rows: &[usize],
     ) -> io::Result<Vec<usize>> {
-        self.run_chunk_ending(tokens, pass, count, real, select_rows, None, None)
+        self.run_chunk_counted(tokens, pass, count, real, select_rows, None, None)
+    }
+
+    /// **[`Self::run_chunk_ending`], its runner told the pass's real rows**: only a pass of one real row folds into the
+    /// persistent program (TF-P02-140 stage 2, the review's High 4).
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunk_counted(
+        &mut self,
+        tokens: &[usize],
+        pass: Pass<'_>,
+        count: usize,
+        real: usize,
+        select_rows: &[usize],
+        encode: Option<EncodeTail<'_>>,
+        verify: Option<&VerifyPlan>,
+    ) -> io::Result<Vec<usize>> {
+        // the runner is told the pass's rows while its plans are published, and none once it is planned (a tensor
+        // group's ranks are told the same rows at each segment, `TensorStep::live`)
+        self.runner.set_real_rows(real);
+        let answered =
+            self.run_chunk_ending(tokens, pass, count, real, select_rows, encode, verify);
+        self.runner.set_real_rows(0);
+        answered
     }
 
     /// [`Self::run_chunk`], ending the pass with an encode tail instead of a head when asked.
