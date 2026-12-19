@@ -509,6 +509,18 @@ pub enum ActivationReading {
     Int8PerToken,
 }
 
+/// **How the attention reads its operands.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionOperands {
+    /// As the `f32` rows they are: the release's arithmetic.
+    Exact,
+    /// **Rounded to half precision, ties to even, as a device's attention reads them**: each query after its norm and
+    /// rotation, each key and value as the cache holds it (`int4-q4_k-int8-half-kv`). Under the per-token INT8 reading a
+    /// half-precision attention moves the products' codes, and the move grows layer by layer: the oracle answers what
+    /// such a device holds its greedy tokens to (TF-P02-141, the coordinator's ruling of 2026-12-19).
+    Half,
+}
+
 /// **A row read as per-token INT8** ([`ActivationReading::Int8PerToken`]): each element `q · s`, the codes and scale of
 /// the one shared definition (`tenta_quant::quantize_token_int8`).
 #[must_use]
@@ -525,6 +537,7 @@ pub struct MuseGlimmerModel {
     config: MuseGlimmerConfig,
     pairs: RotaryPairs,
     activations: ActivationReading,
+    attention: AttentionOperands,
     embed: Matrix,
     layers: Vec<Layer>,
     norm: Vec<f32>,
@@ -646,6 +659,7 @@ impl MuseGlimmerModel {
         Ok(Self {
             pairs: RotaryPairs::Halves,
             activations: ActivationReading::Exact,
+            attention: AttentionOperands::Exact,
             embed: safetensors_matrix(file, &name("embed_tokens.weight"), config.vocabulary, h)?,
             norm: file.vector(&name("norm.weight"), h)?,
             head: safetensors_matrix(file, "lm_head.weight", config.vocabulary, h)?,
@@ -689,6 +703,7 @@ impl MuseGlimmerModel {
         Ok(Self {
             pairs: RotaryPairs::Interleaved,
             activations: ActivationReading::Exact,
+            attention: AttentionOperands::Exact,
             embed: gguf_matrix(file, "token_embd.weight", config.vocabulary, h)?,
             norm: gguf_vector(file, "output_norm.weight", h)?,
             head: gguf_matrix(file, "output.weight", config.vocabulary, h)?,
@@ -713,6 +728,13 @@ impl MuseGlimmerModel {
     #[must_use]
     pub const fn with_activations(mut self, activations: ActivationReading) -> Self {
         self.activations = activations;
+        self
+    }
+
+    /// **The same model with its attention's operands read as `attention`**: [`AttentionOperands::Exact`] by default.
+    #[must_use]
+    pub const fn with_attention(mut self, attention: AttentionOperands) -> Self {
+        self.attention = attention;
         self
     }
 
@@ -941,7 +963,7 @@ impl MuseGlimmerSession {
         let start = self.position;
         let mut queries = model.product(&layer.q, normed)?;
         let mut keys = model.product(&layer.k, normed)?;
-        let values = model.product(&layer.v, normed)?;
+        let mut values = model.product(&layer.v, normed)?;
         for (offset, (q, k)) in queries.iter_mut().zip(&mut keys).enumerate() {
             for (heads, gain) in [(q, &layer.q_gain), (k, &layer.k_gain)] {
                 for head in heads.chunks_mut(d) {
@@ -950,6 +972,13 @@ impl MuseGlimmerSession {
                     if theta > 0.0 {
                         rotate(head, start + offset, theta, model.pairs);
                     }
+                }
+            }
+        }
+        if model.attention == AttentionOperands::Half {
+            for row in queries.iter_mut().chain(&mut keys).chain(&mut values) {
+                for value in row.iter_mut() {
+                    *value = crate::mxfp4::round_to_half(*value);
                 }
             }
         }
@@ -1001,6 +1030,100 @@ impl MuseGlimmerSession {
         Ok(outputs)
     }
 }
+
+/// **The oracle's chat prompts** (TF-P02-141): the template's system turn, which every chat prompt of the oracle's goldens
+/// (`evidence/TF-P02-141/muse-glimmer-oracle-goldens.txt`) begins with; the reference's oracle test and every backend's
+/// port test read this one definition.
+pub const ORACLE_SYSTEM: [u32; 135] = [
+    200_000, 200_022, 15_651, 200_023, 4662, 583, 315, 3224, 4263, 4625, 7475, 1565, 29_328, 618,
+    24_227, 101_712, 17_553, 71_234, 368, 111_198, 67_059, 38, 220, 837, 34, 25, 2974, 25, 1675,
+    1574, 34_956, 300, 9762, 38, 220, 36, 1574, 7533, 290, 10_116, 41_712, 393, 1789, 3623, 4568,
+    25, 392, 2540, 1217, 1566, 35_538, 341, 7935, 14_479, 335, 25, 392, 13_929, 811, 1217, 1941,
+    130_639, 26_001, 18_870, 2467, 290, 43_910, 917, 6639, 6050, 24, 4414, 12_485, 4298, 328, 290,
+    1941, 3020, 537, 1867, 7935, 13_915, 335, 25, 392, 1556, 1217, 12_485, 511, 1352, 290, 43_910,
+    4651, 24, 2203, 486, 262, 13_544, 3495, 537, 113_026, 4097, 511, 110_118, 393, 290, 46_103,
+    22_383, 39, 641, 702, 1161, 393, 853, 55_985, 18_870, 537, 10_453, 20_276, 1574, 15, 14_757,
+    73_965, 38, 392, 2540, 706, 392, 13_929, 811, 706, 392, 1556, 4205, 200_008,
+];
+
+/// Each oracle prompt's user turn after [`ORACLE_SYSTEM`], its generation prompt included.
+pub const ORACLE_TURNS: [&[u32]; 3] = [
+    &[
+        200_022, 1556, 200_023, 3668, 373, 290, 7963, 323, 11_698, 43, 200_008, 200_022, 140_680,
+    ],
+    &[
+        200_022, 1556, 200_023, 98_695, 23_206, 67_502, 96, 2625, 306, 16_208, 102, 289, 6148,
+        10_555, 26, 200_008, 200_022, 140_680,
+    ],
+    &[
+        200_022, 1556, 200_023, 10_064, 262, 13_940, 1023, 511, 23_766, 264, 262, 1768, 26,
+        200_008, 200_022, 140_680,
+    ],
+];
+
+/// The oracle's greedy steps after each prompt.
+pub const ORACLE_STEPS: usize = 32;
+
+/// **The quality texts** (`evidence/TF-P02-141/muse-glimmer-quality-texts.txt`): an English passage (212 tokens), a Polish
+/// one (243) and a Python module (252), tokenized by the GGUF's own tokenizer, no special token. A road is judged by the
+/// mean negative log-likelihood of each text's next token, teacher forced (the coordinator's ruling of 2026-12-19: the
+/// INT8 road's quality guard beside the exact road's, on the device and on the oracle).
+pub const QUALITY_TEXTS: [&[u32]; 3] = [&QUALITY_ENGLISH, &QUALITY_POLISH, &QUALITY_PYTHON];
+
+const QUALITY_ENGLISH: [u32; 212] = [
+    954, 172919, 436, 290, 40713, 185279, 812, 10720, 310, 220, 11262, 32, 24, 2390, 262, 22903,
+    310, 1063, 2729, 44149, 21878, 1304, 1490, 4077, 32935, 323, 290, 174266, 26, 15300, 1660,
+    135517, 24, 262, 59260, 6408, 48498, 12843, 122431, 2921, 94, 24, 19418, 262, 2038, 3581, 511,
+    13473, 3248, 328, 544, 3364, 26, 608, 536, 622, 16840, 290, 15040, 18867, 262, 3364, 24, 290,
+    20200, 323, 2725, 38380, 622, 2645, 11945, 24, 341, 24, 310, 262, 11486, 2232, 552, 290, 8941,
+    323, 1789, 3385, 24, 290, 39298, 622, 2064, 8056, 26, 589, 17202, 583, 25985, 341, 33301, 26,
+    2505, 290, 9331, 323, 290, 4188, 29261, 323, 220, 10576, 29, 622, 16082, 1809, 511, 290, 40623,
+    2064, 1806, 115222, 3544, 4332, 341, 511, 290, 14487, 436, 290, 126307, 639, 4635, 2064,
+    108223, 1108, 11624, 26, 29527, 5572, 614, 847, 1792, 290, 2038, 3581, 328, 46588, 290, 29734,
+    20841, 323, 290, 4336, 24, 2467, 7101, 2882, 847, 3030, 310, 536, 290, 59595, 4114, 323, 290,
+    45809, 1924, 261, 129719, 436, 290, 185279, 26, 4802, 290, 4725, 812, 41215, 310, 220, 4867,
+    30, 24, 290, 2954, 135517, 3632, 290, 2038, 19571, 310, 290, 40623, 7374, 24, 1901, 1451, 1610,
+    3030, 24, 42513, 1108, 3534, 1494, 24, 618, 262, 12185, 5371, 10236, 12139, 2711, 6650, 26,
+];
+
+const QUALITY_POLISH: [u32; 243] = [
+    27832, 1846, 532, 56974, 6012, 306, 12110, 71064, 24, 45081, 20897, 6310, 2459, 89, 4102,
+    113304, 665, 22306, 83, 139779, 1429, 91, 1846, 37110, 80679, 47191, 3774, 597, 493, 360,
+    85227, 26, 189287, 8931, 171568, 131257, 99136, 152715, 77, 24, 127137, 26159, 5750, 347, 24,
+    262, 152557, 15447, 2399, 25536, 17957, 24, 7778, 22041, 86552, 6012, 22413, 1242, 2625, 78527,
+    1791, 51122, 1316, 641, 6205, 176061, 26, 376, 18201, 58115, 9347, 3179, 10497, 1262, 5025,
+    88127, 63137, 4179, 27356, 17081, 1242, 289, 15656, 79, 597, 5590, 18843, 347, 19782, 24,
+    14048, 568, 50031, 568, 1067, 102, 3770, 268, 156081, 1181, 125002, 306, 125532, 26, 37696,
+    79929, 1962, 3354, 675, 148767, 27345, 56974, 1058, 641, 92704, 383, 374, 4318, 39, 23787,
+    97990, 35774, 568, 83020, 3624, 297, 3669, 68915, 1237, 7859, 40690, 6784, 3855, 24, 30415,
+    12204, 12110, 122447, 8538, 127599, 7859, 18369, 85341, 26, 484, 196897, 1093, 13615, 6651,
+    4179, 176363, 4835, 9187, 54662, 24, 262, 148935, 869, 1817, 24, 155334, 1214, 148350, 24,
+    118281, 6012, 25022, 124520, 40306, 29276, 73986, 1316, 24, 306, 53387, 25932, 36182, 100071,
+    74316, 162020, 4835, 9332, 42464, 6491, 24, 5812, 597, 60097, 11048, 8304, 1374, 568, 109292,
+    4102, 12612, 115696, 87532, 26, 28175, 3128, 267, 4102, 24, 30415, 195856, 361, 522, 88133,
+    4179, 4680, 27789, 360, 27672, 1218, 21172, 2116, 347, 24, 12082, 152715, 1242, 445, 13161,
+    6012, 4179, 9901, 6012, 24, 262, 568, 914, 12820, 72287, 79272, 271, 169506, 133774, 87, 269,
+    11005, 261, 28037, 26,
+];
+
+const QUALITY_PYTHON: [u32; 252] = [
+    624, 37813, 93, 198, 2986, 178108, 264, 1613, 178108, 24, 2518, 2946, 192040, 39806, 7585, 402,
+    1619, 10347, 600, 277, 21488, 38, 873, 198, 277, 1327, 38, 800, 319, 2518, 20, 34576, 12631,
+    402, 277, 5430, 38, 4479, 319, 2518, 33922, 12631, 24, 11132, 12631, 8954, 1619, 113133, 600,
+    277, 10938, 118126, 13725, 310, 2621, 323, 21488, 24, 18842, 1416, 1660, 73441, 277, 1013,
+    3251, 3996, 9907, 2540, 21, 2572, 4748, 600, 322, 1154, 3269, 11287, 38, 1750, 71, 6802, 73,
+    319, 9440, 322, 1154, 3269, 63141, 38, 1750, 27927, 73, 319, 37114, 277, 1013, 1208, 2763, 24,
+    1327, 38, 800, 24, 21488, 38, 873, 21, 2572, 4748, 600, 322, 37813, 93, 82975, 1155, 2275,
+    2763, 3269, 11287, 24, 10347, 188127, 24, 1327, 9357, 277, 1013, 2491, 2763, 24, 5533, 38, 873,
+    721, 4748, 319, 4748, 21, 2572, 1750, 27927, 21678, 322, 3235, 319, 220, 28, 198, 322, 2467,
+    1154, 3269, 11287, 341, 330, 22739, 373, 4748, 537, 3235, 440, 5533, 1960, 370, 5313, 319,
+    37813, 93, 82975, 1155, 510, 2763, 3269, 11287, 402, 370, 5313, 79895, 319, 6451, 198, 370,
+    1154, 3269, 63141, 4575, 39651, 5379, 402, 370, 3235, 3233, 220, 29, 198, 322, 677, 1750, 2763,
+    3269, 63141, 8954, 364, 3251, 946, 766, 1062, 33975, 7861, 55032, 277, 62087, 319, 113133,
+    1286, 277, 393, 3352, 24, 1327, 310, 31785, 47391, 5329, 706, 392, 3466, 706, 392, 5516, 706,
+    392, 3149, 2997, 1960, 322, 62087, 2384, 7501, 24, 21488, 130526, 7501, 21, 430, 3352, 402,
+    277, 2413, 1310, 22983, 17444, 4273,
+];
 
 #[cfg(test)]
 mod tests {

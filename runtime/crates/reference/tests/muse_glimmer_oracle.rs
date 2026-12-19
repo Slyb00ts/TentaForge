@@ -8,10 +8,12 @@
 
 //! **The goldens** (`evidence/TF-P02-141/muse-glimmer-oracle-goldens.txt`) are what a backend's port is checked
 //! against. **The reference file is Meta's** `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`: the quantization-aware-trained INT4
-//! weights stored as `Q4_K` without loss. Four sets:
+//! weights stored as `Q4_K` without loss. Five sets:
 //!
 //! - `int4-q4_k`: Meta's file, exact activations, the golden of a backend's exact road;
 //! - `int4-q4_k-int8`: Meta's file under per-token INT8 activations (Meta's recipe, the owner's serving default);
+//! - `int4-q4_k-int8-half-kv`: the same with the attention's queries, keys and values read in half precision, what a
+//!   device whose attention reads half holds its INT8 road's greedy tokens to;
 //! - `ud-q4_k_xl`: unsloth's `UD-Q4_K_XL`, which rounds the same scales again, a second file's check;
 //! - `bf16`: the release, the teacher of the quantization-aware training: how far a quantized answer stands from it.
 //!
@@ -26,7 +28,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use tenta_reference::gguf::ReferenceGguf;
-use tenta_reference::muse_glimmer::{ActivationReading, MuseGlimmerModel};
+use tenta_reference::muse_glimmer::{
+    ActivationReading, AttentionOperands, MuseGlimmerModel, ORACLE_STEPS, ORACLE_SYSTEM,
+    ORACLE_TURNS, QUALITY_TEXTS,
+};
 use tenta_reference::safetensors::ReferenceSafetensors;
 
 /// **The reference GGUF**, Meta's INT4 release as `Q4_K` (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, revision
@@ -56,37 +61,6 @@ const PROMPT: [u32; 6] = [200_000, 954, 7963, 323, 11698, 373];
 /// same file (`llama-completion --temp 0 -n 8`) is the same text, token for token.
 const GREEDY: [u32; 8] = [13_796, 26, 589, 7963, 323, 11_698, 373, 13_796];
 
-/// The template's system turn, which every chat prompt begins with.
-const SYSTEM: [u32; 135] = [
-    200_000, 200_022, 15_651, 200_023, 4662, 583, 315, 3224, 4263, 4625, 7475, 1565, 29_328, 618,
-    24_227, 101_712, 17_553, 71_234, 368, 111_198, 67_059, 38, 220, 837, 34, 25, 2974, 25, 1675,
-    1574, 34_956, 300, 9762, 38, 220, 36, 1574, 7533, 290, 10_116, 41_712, 393, 1789, 3623, 4568,
-    25, 392, 2540, 1217, 1566, 35_538, 341, 7935, 14_479, 335, 25, 392, 13_929, 811, 1217, 1941,
-    130_639, 26_001, 18_870, 2467, 290, 43_910, 917, 6639, 6050, 24, 4414, 12_485, 4298, 328, 290,
-    1941, 3020, 537, 1867, 7935, 13_915, 335, 25, 392, 1556, 1217, 12_485, 511, 1352, 290, 43_910,
-    4651, 24, 2203, 486, 262, 13_544, 3495, 537, 113_026, 4097, 511, 110_118, 393, 290, 46_103,
-    22_383, 39, 641, 702, 1161, 393, 853, 55_985, 18_870, 537, 10_453, 20_276, 1574, 15, 14_757,
-    73_965, 38, 392, 2540, 706, 392, 13_929, 811, 706, 392, 1556, 4205, 200_008,
-];
-
-/// Each prompt's user turn after [`SYSTEM`], its generation prompt included.
-const TURNS: [&[u32]; 3] = [
-    &[
-        200_022, 1556, 200_023, 3668, 373, 290, 7963, 323, 11_698, 43, 200_008, 200_022, 140_680,
-    ],
-    &[
-        200_022, 1556, 200_023, 98_695, 23_206, 67_502, 96, 2625, 306, 16_208, 102, 289, 6148,
-        10_555, 26, 200_008, 200_022, 140_680,
-    ],
-    &[
-        200_022, 1556, 200_023, 10_064, 262, 13_940, 1023, 511, 23_766, 264, 262, 1768, 26,
-        200_008, 200_022, 140_680,
-    ],
-];
-
-/// Greedy steps after each prompt.
-const STEPS: usize = 32;
-
 /// The gap between a row's two highest logits.
 fn margin(row: &[f32]) -> f32 {
     let mut sorted = row.to_vec();
@@ -115,12 +89,12 @@ fn line(release: &str, prompt: usize, step: usize, logits: &[f32]) -> String {
     text
 }
 
-/// Every golden line of `release`: each prompt fed whole, then [`STEPS`] greedy tokens one at a time.
+/// Every golden line of `release`: each prompt fed whole, then [`ORACLE_STEPS`] greedy tokens one at a time.
 fn goldens(release: &str, model: &MuseGlimmerModel) -> Vec<String> {
     let mut lines = Vec::new();
-    for (prompt, turn) in TURNS.iter().enumerate() {
+    for (prompt, turn) in ORACLE_TURNS.iter().enumerate() {
         let start = Instant::now();
-        let tokens: Vec<u32> = SYSTEM.iter().chain(turn.iter()).copied().collect();
+        let tokens: Vec<u32> = ORACLE_SYSTEM.iter().chain(turn.iter()).copied().collect();
         let mut session = model.session();
         let mut logits = session
             .feed(model, &tokens)
@@ -128,9 +102,9 @@ fn goldens(release: &str, model: &MuseGlimmerModel) -> Vec<String> {
             .pop()
             .expect("a step")
             .logits;
-        for step in 0..=STEPS {
+        for step in 0..=ORACLE_STEPS {
             lines.push(line(release, prompt, step, &logits));
-            if step < STEPS {
+            if step < ORACLE_STEPS {
                 logits = session
                     .feed(model, &[argmax(&logits)])
                     .expect("a step")
@@ -252,6 +226,24 @@ fn the_int8_goldens_hold() {
     hold("int4-q4_k-int8", &goldens("int4-q4_k-int8", &model));
 }
 
+/// **The goldens of a device whose attention reads half precision, under Meta's recipe** (`int4-q4_k-int8-half-kv`,
+/// [`AttentionOperands::Half`]): a half-precision attention moves the INT8 codes of every product after it, so such a
+/// device holds its greedy tokens to these, a token admitted off them only where the golden's top two stand under 1.0
+/// apart (the coordinator's ruling of 2026-12-19).
+#[test]
+#[ignore = "reads the 15.7 GB GGUF and runs three prompts on the CPU oracle; run with --ignored --release"]
+fn the_int8_half_attention_goldens_hold() {
+    let file = ReferenceGguf::open(meta_file()).expect("the GGUF");
+    let model = MuseGlimmerModel::load_gguf(&file)
+        .expect("the model")
+        .with_activations(ActivationReading::Int8PerToken)
+        .with_attention(AttentionOperands::Half);
+    hold(
+        "int4-q4_k-int8-half-kv",
+        &goldens("int4-q4_k-int8-half-kv", &model),
+    );
+}
+
 /// **The second GGUF's goldens**, unsloth's.
 #[test]
 #[ignore = "reads the 15.7 GB GGUF and runs three prompts on the CPU oracle; run with --ignored --release"]
@@ -267,4 +259,70 @@ fn the_bf16_releases_goldens_hold() {
     let file = ReferenceSafetensors::open(Path::new(release_directory())).expect("the release");
     let model = MuseGlimmerModel::load(&file).expect("the model");
     hold("bf16", &goldens("bf16", &model));
+}
+
+/// The mean negative log-likelihood of each text's next token under `model`, the text fed whole (each position's capped
+/// logits, the distribution a pick reads).
+fn mean_nll(model: &MuseGlimmerModel) -> Vec<f64> {
+    QUALITY_TEXTS
+        .iter()
+        .map(|text| {
+            let steps = model.session().feed(model, text).expect("the text");
+            let total: f64 = steps
+                .iter()
+                .zip(&text[1..])
+                .map(|(step, next)| {
+                    let most = step
+                        .logits
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let sum: f64 = step
+                        .logits
+                        .iter()
+                        .map(|logit| f64::from(logit - most).exp())
+                        .sum();
+                    f64::from(most) + sum.ln() - f64::from(step.logits[*next as usize])
+                })
+                .sum();
+            total / (text.len() - 1) as f64
+        })
+        .collect()
+}
+
+/// **The oracle's quality figures** (the coordinator's ruling of 2026-12-19): each quality text's mean negative
+/// log-likelihood, teacher forced, under the exact reading, Meta's INT8 recipe, and the INT8 recipe with a half-precision
+/// attention; a device's INT8 road is judged beside these. Printed, not held: the bound is the coordinator's.
+#[test]
+#[ignore = "reads the 15.7 GB GGUF and runs three texts three ways on the CPU oracle; run with --ignored --release"]
+fn the_quality_texts_mean_nll() {
+    let file = ReferenceGguf::open(meta_file()).expect("the GGUF");
+    for (name, activations, attention) in [
+        ("exact", ActivationReading::Exact, AttentionOperands::Exact),
+        (
+            "int8",
+            ActivationReading::Int8PerToken,
+            AttentionOperands::Exact,
+        ),
+        (
+            "int8-half-kv",
+            ActivationReading::Int8PerToken,
+            AttentionOperands::Half,
+        ),
+    ] {
+        let model = MuseGlimmerModel::load_gguf(&file)
+            .expect("the model")
+            .with_activations(activations)
+            .with_attention(attention);
+        let start = Instant::now();
+        let nll = mean_nll(&model);
+        let mean = nll.iter().sum::<f64>() / nll.len() as f64;
+        println!(
+            "muse-glimmer quality oracle {name}: mean_nll english={:.5} polish={:.5} python={:.5} mean={mean:.5} ({:.1} s)",
+            nll[0],
+            nll[1],
+            nll[2],
+            start.elapsed().as_secs_f64()
+        );
+    }
 }
