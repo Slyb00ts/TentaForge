@@ -1522,7 +1522,8 @@ impl S8Products {
 }
 
 /// **One array of a gather by columns** ([`Exchange::gather_columns`]): this rank's `bytes` a row of `own`, rows packed,
-/// and `whole`, whose rows hold every rank's columns, rank `r`'s at byte `r * bytes` of its row.
+/// and `whole`, whose rows hold both ranks' columns of its pair `{2k, 2k + 1}`, rank `r`'s at byte `(r mod 2) * bytes`
+/// of its row.
 pub(crate) struct ColumnField<'a> {
     pub own: &'a DeviceBuffer,
     pub whole: &'a DeviceBuffer,
@@ -1576,12 +1577,14 @@ pub(crate) trait Exchange: Send {
         rows: u32,
         stream: Option<&Stream>,
     ) -> R<()>;
-    /// Queues the gather by columns of `rows` rows of each of `fields` (a pair's): every rank ends holding, in each
-    /// field's `whole`, every rank's columns of every row at that rank's place.
+    /// Queues the gather by columns of `rows` rows of each of `fields` inside every pair of ranks `{2k, 2k + 1}` (the
+    /// whole group on a pair; a grid's key-head group of two sequence slices past it,
+    /// `tenta_tensor_parallel::partition::grid_group_ranks`): every rank ends holding, in each field's `whole`, both
+    /// ranks' columns of every row of its pair, each at its place. Every rank of the group takes the call.
     ///
     /// # Errors
-    /// A group other than a pair, a row's columns that are not whole sixteen-byte units of both arrays, a length past
-    /// the exchange's area, or a driver refusal.
+    /// A group the pairwise exchange does not run, a row's columns that are not whole sixteen-byte units of both
+    /// arrays, a length past the exchange's area, or a driver refusal.
     fn gather_columns(
         &mut self,
         fields: &[ColumnField<'_>],

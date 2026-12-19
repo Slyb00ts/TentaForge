@@ -1374,25 +1374,27 @@ fn gather_kernel(rank: usize, ranks: usize, fault: Option<u32>) -> R<String> {
 /// The most arrays one gather by columns moves ([`columns_kernel`]): an attended row's codes, scales and sums.
 const COLUMN_FIELDS: usize = 3;
 
-/// **The gather by columns of rank `rank` of a pair**: up to [`COLUMN_FIELDS`] arrays, each `own{f}` of `n` rows of
-/// `units{f}` sixteen-byte units (the rank's columns, rows packed) and `whole{f}` of `n` rows of `2 units{f}` units;
-/// rank `r`'s columns of a row land at units `r units{f}..(r + 1) units{f}` of that row of `whole{f}` on both ranks. The
-/// rank writes every array's packed rows into its peer's area of level 0, one after another (`own0` is the kernel's
+/// **The gather by columns of rank `rank` inside its pair `{2k, 2k + 1}`** of a pairwise group of `ranks` (the whole
+/// group on a pair; past it a grid's key-head group of two sequence slices, ADR-0049 amendment of 2026-12-19): up to
+/// [`COLUMN_FIELDS`] arrays, each `own{f}` of `n` rows of `units{f}` sixteen-byte units (the rank's columns, rows
+/// packed) and `whole{f}` of `n` rows of `2 units{f}` units; rank `r`'s columns of a row land at units
+/// `(r mod 2) units{f}..(r mod 2 + 1) units{f}` of that row of `whole{f}` on both ranks of the pair. The rank writes
+/// every array's packed rows into its level-0 peer's area of level 0, one after another (`own0` is the kernel's
 /// `partial`), and its own columns straight into its own `whole`; raises the gathering step's word, waits for its own,
-/// and copies what it received into its `whole` at the peer's columns. Bytes are moved, never computed. The waits, stop
-/// record, parity and consumed words are the pairwise kernel's, so the epochs it takes interleave with every other
+/// and copies what it received into its `whole` at the peer's columns. Bytes are moved, never computed, and no rank
+/// writes outside its pair. The waits, stop record, parity (over the group's own levels) and consumed words are the
+/// pairwise kernel's, every rank of the group taking the epoch, so the epochs it takes interleave with every other
 /// kernel of the exchange. A unit is the same thread of the grid on both ranks ([`units_begin`]), so the block that
 /// raises a step word wrote exactly the units its peer's same block copies.
 ///
 /// # Errors
-/// A group other than a pair.
+/// A group the pairwise exchange does not run.
 fn columns_kernel(rank: usize, ranks: usize, fault: Option<u32>) -> R<String> {
     let steps = pairwise_steps(rank, ranks)?;
-    let [step] = steps.as_slice() else {
-        return Err(EngineError(format!(
-            "a gather by columns of {ranks} ranks: a pair's alone"
-        )));
-    };
+    let levels = u32::try_from(steps.len()).map_err(fail)?;
+    let step = steps
+        .first()
+        .ok_or_else(|| EngineError(format!("a gather by columns of {ranks} ranks")))?;
     let mut params: Vec<String> = (1..COLUMN_FIELDS).map(|f| format!(".u64 own{f}")).collect();
     params.extend((0..COLUMN_FIELDS).map(|f| format!(".u64 whole{f}")));
     params.extend((0..COLUMN_FIELDS).map(|f| format!(".u32 units{f}")));
@@ -1412,7 +1414,7 @@ fn columns_kernel(rank: usize, ranks: usize, fault: Option<u32>) -> R<String> {
             25 + f
         );
     }
-    push_start(&mut ptx, rank, ranks, 1);
+    push_start(&mut ptx, rank, ranks, levels);
     level_area(&mut ptx, 0);
     ptx.push_str("    mov.u32 %r15, 0;\n");
     // the units of field `f` and its place in the area: every row of the fields before it
@@ -1453,7 +1455,7 @@ fn columns_kernel(rank: usize, ranks: usize, fault: Option<u32>) -> R<String> {
             44 + f,
             10 + step.peer
         );
-        whole_unit(&mut ptx, f, rank);
+        whole_unit(&mut ptx, f, rank % 2);
         ptx.push_str("    st.global.v4.b32 [%rd56], {%r32, %r33, %r34, %r35};\n");
         units_end(&mut ptx, &tag);
     }
@@ -1468,7 +1470,7 @@ fn columns_kernel(rank: usize, ranks: usize, fault: Option<u32>) -> R<String> {
             "    add.s64 %rd51, %rd51, %rd67;\n    add.s64 %rd55, %rd{}, %rd51;\n    ld.global.cg.v4.b32 {{%r32, %r33, %r34, %r35}}, [%rd55];",
             10 + rank
         );
-        whole_unit(&mut ptx, f, step.peer);
+        whole_unit(&mut ptx, f, step.peer % 2);
         ptx.push_str("    st.global.v4.b32 [%rd56], {%r32, %r33, %r34, %r35};\n");
         units_end(&mut ptx, &tag);
     }
@@ -1567,7 +1569,7 @@ pub(crate) struct FlagExchange {
     inband: Option<(Function, u32)>,
     /// The reduce-scatter and the gather by rows ([`scatter_kernel`], [`gather_kernel`]): pairwise groups only.
     rows: Option<(Function, Function)>,
-    /// The gather by columns ([`columns_kernel`]): a pair only.
+    /// The gather by columns inside every pair of ranks ([`columns_kernel`]): the pushing variant's.
     columns: Option<Function>,
     /// Rows from which [`Exchange::owned_rows`] answers (see [`scatter_default`]).
     scatter_from: Option<u32>,
@@ -1829,7 +1831,7 @@ pub(super) fn flag_group_with(
                     Some(functions)
                 }
             };
-            let columns = if variant == Variant::Push && ranks == 2 {
+            let columns = if variant == Variant::Push {
                 let module = card
                     .load_ptx(&columns_kernel(rank, ranks, fault)?)
                     .map_err(fail)?;
@@ -2093,7 +2095,7 @@ impl Exchange for FlagExchange {
             ))
         };
         let Some(kernel) = self.columns.as_ref() else {
-            return Err(refused("the gather by columns is a pair's"));
+            return Err(refused("the gather by columns is the pushing exchange's"));
         };
         let Some(first) = fields.first() else {
             return Err(refused("no array"));
@@ -2106,7 +2108,7 @@ impl Exchange for FlagExchange {
             let own = u64::from(rows) * u64::from(field.bytes);
             if !field.bytes.is_multiple_of(16)
                 || own > field.own.len() as u64
-                || own * self.ranks as u64 > field.whole.len() as u64
+                || own * 2 > field.whole.len() as u64
             {
                 return Err(refused(
                     "a row's columns are not whole sixteen-byte units inside both arrays",
@@ -3396,13 +3398,14 @@ mod tests {
         }
     }
 
-    /// **The gather by columns leaves both ranks of a pair every rank's columns at its place**: three arrays of an
-    /// attended row's shapes (2,048 codes, 256 bytes of scales and 256 of sums a rank a row, Bielik 7B's share), each
-    /// rank's own rows packed, for row counts 1 to 128; both ranks' `whole` arrays are rank 0's columns then rank 1's
-    /// of every row, byte for byte, and bytes past the rows stay untouched. The epochs interleave with all-reduces, so
-    /// the parities and consumed words are the other kernels'; a group past a pair is refused by name.
+    /// **The gather by columns leaves both ranks of every pair `{2k, 2k + 1}` each other's columns at their places**,
+    /// on a pair and on four ranks (the grid's key-head groups of two sequence slices): three arrays of an attended
+    /// row's shapes (2,048 codes, 256 bytes of scales and 256 of sums a rank a row, Bielik 7B's share), each rank's own
+    /// rows packed, for row counts 1 to 128; both ranks' `whole` arrays of a pair are its first rank's columns then its
+    /// second's of every row, byte for byte, nothing of the other pair, and bytes past the rows stay untouched. The epochs
+    /// interleave with all-reduces of the whole group, so the parities and consumed words are the other kernels'.
     ///
-    /// **Mutation (run):** the received units stored at the rank's own columns (`whole_unit(.., rank)` in the take
+    /// **Mutation (run):** the received units stored at the rank's own columns (`whole_unit(.., rank % 2)` in the take
     /// loop): every row's peer columns are missing on both ranks.
     #[test]
     #[ignore = "opens cards 1, 3, 4 and 5 (or TENTA_NVIDIA_TP_CARDS; CUDA_DEVICE_ORDER=PCI_BUS_ID)"]
@@ -3415,7 +3418,15 @@ mod tests {
             .iter()
             .map(|&o| driver.open(o).expect("open"))
             .collect();
-        let cards: Vec<Arc<Card>> = (0..2)
+        for ranks in [2usize, 4] {
+            gather_columns_on(&opened, ranks);
+        }
+    }
+
+    /// The gather by columns of [`the_gather_by_columns_places_every_ranks_columns`] on a group of `ranks` over `opened`
+    /// (rank `r` on card `r mod` the cards).
+    fn gather_columns_on(opened: &[Arc<Card>], ranks: usize) {
+        let cards: Vec<Arc<Card>> = (0..ranks)
             .map(|r| Arc::clone(&opened[r % opened.len()]))
             .collect();
         let (hidden, most) = (4096usize, 128usize);
@@ -3458,7 +3469,7 @@ mod tests {
         for (epoch, rows) in [1u32, 7, 128, 2, 33, 16, 100, 3].into_iter().enumerate() {
             let epoch = epoch as u32;
             let n = rows as usize;
-            for rank in 0..2 {
+            for rank in 0..ranks {
                 for (field, width) in widths.iter().enumerate() {
                     own[rank][field]
                         .write(&fill(rank, field, epoch, most * width))
@@ -3468,13 +3479,13 @@ mod tests {
                         .unwrap();
                 }
             }
-            let data: Vec<Vec<f32>> = (0..2)
+            let data: Vec<Vec<f32>> = (0..ranks)
                 .map(|r| (0..n * hidden).map(|i| partial(r, epoch, i)).collect())
                 .collect();
             for (buffer, values) in partials.iter().zip(&data) {
                 buffer.write(&bytes(values)).unwrap();
             }
-            for card in &opened {
+            for card in opened {
                 card.synchronize().unwrap();
             }
             // an all-reduce, the gather, and an all-reduce again on the same exchange
@@ -3499,66 +3510,47 @@ mod tests {
             let records: Vec<StopRecord> = group.iter().map(|x| x.record().unwrap()).collect();
             assert!(
                 records.iter().all(|r| !r.stopped()),
-                "rows={rows}: an exchange stopped: {records:?}"
+                "{ranks} ranks, rows={rows}: an exchange stopped: {records:?}"
             );
             for (field, width) in widths.iter().enumerate() {
-                let mut want = vec![0xa5u8; most * 2 * width + 64];
-                let sources: Vec<Vec<u8>> = (0..2)
-                    .map(|rank| fill(rank, field, epoch, most * width))
-                    .collect();
-                for row in 0..n {
-                    for (rank, source) in sources.iter().enumerate() {
-                        want[row * 2 * width + rank * width..][..*width]
-                            .copy_from_slice(&source[row * width..][..*width]);
-                    }
-                }
                 for (rank, buffers) in whole.iter().enumerate() {
+                    let pair = rank - rank % 2;
+                    let mut want = vec![0xa5u8; most * 2 * width + 64];
+                    for row in 0..n {
+                        for place in 0..2 {
+                            let source = fill(pair + place, field, epoch, most * width);
+                            want[row * 2 * width + place * width..][..*width]
+                                .copy_from_slice(&source[row * width..][..*width]);
+                        }
+                    }
                     let mut got = vec![0u8; want.len()];
                     buffers[field].read(&mut got).unwrap();
                     let bad: Vec<usize> = (0..want.len()).filter(|&i| got[i] != want[i]).collect();
                     assert!(
                         bad.is_empty(),
-                        "rows={rows} field {field}: rank {rank} holds {} wrong bytes of {}, first at {:?}",
+                        "{ranks} ranks, rows={rows} field {field}: rank {rank} holds {} wrong bytes of {}, first at {:?}",
                         bad.len(),
                         want.len(),
                         bad.first()
                     );
                 }
             }
-            // the sums of the second all-reduce: twice the reference's (the first left the sum on both)
+            // the sums of the second all-reduce: the reference's of the first's sums on every rank
             let once = all_reduce(&data, ExchangeAlgorithm::OneShot).unwrap();
-            let twice: Vec<Vec<f32>> = vec![once[0].clone(), once[0].clone()];
-            let want = bytes(&all_reduce(&twice, ExchangeAlgorithm::OneShot).unwrap()[0]);
+            let again: Vec<Vec<f32>> = vec![once[0].clone(); ranks];
+            let want = bytes(&all_reduce(&again, ExchangeAlgorithm::OneShot).unwrap()[0]);
             for (rank, buffer) in partials.iter().enumerate() {
                 let mut got = vec![0u8; n * hidden * 4];
                 buffer.read(&mut got).unwrap();
                 assert!(
                     got == want,
-                    "rows={rows}: rank {rank}'s all-reduce beside the gather differs"
+                    "{ranks} ranks, rows={rows}: rank {rank}'s all-reduce beside the gather differs"
                 );
             }
         }
-        // past a pair the kernel is not built
-        let four: Vec<Arc<Card>> = (0..4)
-            .map(|r| Arc::clone(&opened[r % opened.len()]))
-            .collect();
-        let mut wide = flag_group_with(
-            &four,
-            most * hidden,
-            EXCHANGE_WAIT_BUDGET_NS,
-            None,
-            Variant::Push,
-            ExchangeWire::F32,
-        )
-        .expect("a group of four");
-        let field = [ColumnField {
-            own: &own[0][0],
-            whole: &whole[0][0],
-            bytes: 2048,
-        }];
-        let refused = wide[0].gather_columns(&field, 1, None).unwrap_err();
-        assert!(refused.0.contains("a pair's"), "{}", refused.0);
-        eprintln!("the gather by columns places every rank's columns on a pair");
+        eprintln!(
+            "the gather by columns places every rank's columns inside its pair of {ranks} ranks"
+        );
     }
 
     /// **A rank that stops ends the reductions by rows within the budget**: the last rank runs no exchange from
