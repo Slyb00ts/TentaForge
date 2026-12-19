@@ -57,6 +57,7 @@ numeric_module!(grid_facts);
 numeric_module!(encode);
 numeric_module!(ggml_blocks);
 numeric_module!(affine);
+numeric_module!(token_int8);
 
 pub use contract::{
     BackendId, BatchingStrategy, DeterminismDeclaration, ErrorTolerance, ExecutionFingerprint,
@@ -93,6 +94,10 @@ pub use scalar::{
 };
 
 pub use encode::{encode_q8_0_block, f32_to_fp16};
+pub use token_int8::{
+    TOKEN_INT8_MOST, TOKEN_INT8_SCALE_FLOOR, q4_k_one_run, q4_k_run_dot, q4_k_runs_int8_product,
+    quantize_token_int8, token_int8_code, token_int8_scale,
+};
 
 pub use ggml_blocks::{
     Q4_0_ELEMENTS, Q4_K_SUB_BLOCK_ELEMENTS, Q4_K_SUB_BLOCKS, Q4kTerms, decode_q4_0_block,

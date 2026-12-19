@@ -4,25 +4,14 @@
 //              affine run of 256 (all eight sub-scales equal, all eight sub-mins equal: meta's QAT file) against int8
 //              activations of one f16 scale a token (meta's `INT8a`, the owner's default of 2026-12-19). The activation
 //              quantiser (`q4k_token_quantize`), the load's repack into runs (`repack_q4k_runs`), the prompt tile
-//              (`q4k_token_gemm_r{rt}_g{groups}`) and the CPU definition (`q4k_token_reference`).
+//              (`q4k_token_gemm_r{rt}_g{groups}`), on the shared definition (`tenta_quant::token_int8`).
 // Example: let runs = repack_q4k_runs(&raw, n, k)?; let tile = q4k_token_gemm(Target::Sm86, 8, 8)?;
 // =============================================================================
 
-//! **Numerics** (the definition; [`q4k_token_reference`] restates it in plain Rust).
-//!
-//! *Activations*, one row of `K` f32 a token: `amax = max |x|` (a NaN anywhere makes it NaN), `s = f32(f16(max(amax /
-//! 127, 2^-24)))` (the division and the half rounding to nearest even; an `amax` past the half range gives an infinite
-//! `s`), `q = clamp(rni(x / s), -127, 127)` (the division `.rn`), and `A_b` the exact integer sum of the 256 codes of
-//! super-block `b`.
-//!
-//! *Weights*: a ggml `block_q4_K` whose eight `sc` are one value and whose eight `m` are one value is the affine run
-//! `w = d * sc * q - dmin * m` (`q` 0..15). The load keeps, a row and a super-block, `ws = f32(d) * sc` and `wm =
-//! -(f32(dmin) * m)` (both products exact: an 11-bit significand by a 6-bit integer) and the 128 code bytes; a plane with a
-//! super-block of several sub-scales or sub-mins is refused by name ([`RunsRefusal`]).
-//!
-//! *Product*, an output `(row, token)`: `acc = +0`, then for every super-block `b` in order, `S` the exact integer sum
-//! of its 256 products `q * qa`, `acc = fma(ws, f32(S), acc)`, `acc = fma(wm, f32(A_b), acc)`; the output is `rn(acc *
-//! s)`. `|S| <= 256 * 15 * 127 < 2^22` and `|A_b| <= 256 * 127`, so both conversions are exact.
+//! **Numerics**: the shared definition, `tenta_quant::token_int8` (the quantiser `quantize_token_int8`, the run rule
+//! `q4_k_one_run`, the product `q4_k_runs_int8_product`), which AMD's road and the oracle hold to as well. The load keeps,
+//! a row and a super-block, the run's `ws` and `wm` and its 128 code bytes; a plane with a super-block that is not one
+//! run is refused by name ([`RunsRefusal`]).
 //!
 //! **Exact on the integer tensor cores.** A super-block is eight `mma.m16n8k32.u8.s8` into one `s32` accumulator that
 //! starts at the bits of `1.5 * 2^23`; its result's bits are the f32 `1.5 * 2^23 + S` (the sum stays inside one binade),
@@ -48,12 +37,10 @@
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
-use super::attention::{f16_bits_to_f32, f32_to_f16_bits};
+use tenta_quant::{Q4_K_BLOCK_BYTES, q4_k_one_run};
 
 /// Elements of a super-block, a run.
 const RUN: usize = 256;
-/// Bytes of a ggml `block_q4_K`.
-const Q4K_BLOCK: usize = 144;
 /// Bytes of one 16-row tile's run in the repacked layout: the 128-byte header and the 2,048 code bytes.
 pub const RUN_TILE_BYTES: u32 = 128 + 2048;
 /// Static shared memory a kernel may declare; past it the ring is dynamic.
@@ -100,41 +87,15 @@ fn check_k(k: u32) -> Result<(), RunsRefusal> {
     Ok(())
 }
 
-/// The eight 6-bit sub-scales and sub-mins of a ggml `block_q4_K`'s 12 packed bytes.
-fn sub_scales(packed: &[u8]) -> ([u8; 8], [u8; 8]) {
-    let (mut sc, mut m) = ([0u8; 8], [0u8; 8]);
-    for j in 0..4 {
-        sc[j] = packed[j] & 63;
-        m[j] = packed[j + 4] & 63;
-    }
-    for j in 4..8 {
-        sc[j] = (packed[j + 4] & 0x0f) | ((packed[j - 4] >> 6) << 4);
-        m[j] = (packed[j + 4] >> 4) | ((packed[j] >> 6) << 4);
-    }
-    (sc, m)
-}
-
-/// A block's run: `(ws, wm)` (`ws = f32(d) * sc`, `wm = -(f32(dmin) * m)`, both exact), or `None` where its sub-scales
-/// or sub-mins differ.
-fn run_of(block: &[u8]) -> Option<(f32, f32)> {
-    let d = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
-    let dmin = f16_bits_to_f32(u16::from_le_bytes([block[2], block[3]]));
-    let (sc, m) = sub_scales(&block[4..16]);
-    if sc.iter().any(|&v| v != sc[0]) || m.iter().any(|&v| v != m[0]) {
-        return None;
-    }
-    Some((d * f32::from(sc[0]), -(dmin * f32::from(m[0]))))
-}
-
 /// Whether every super-block of a ggml Q4_K plane (`n` rows of `k`) is one affine run of 256: the road of this module.
 #[must_use]
 pub fn is_one_run_plane(raw: &[u8], n: usize, k: usize) -> bool {
-    raw.len() == n * k / RUN * Q4K_BLOCK
+    raw.len() == n * k / RUN * Q4_K_BLOCK_BYTES
         && raw
-            .as_chunks::<Q4K_BLOCK>()
+            .as_chunks::<Q4_K_BLOCK_BYTES>()
             .0
             .iter()
-            .all(|b| run_of(b).is_some())
+            .all(|b| q4_k_one_run(b).is_some())
 }
 
 /// Repacks `n` rows of `k` of a ggml Q4_K plane into the tile-major runs the tile reads (module docs, *Layouts*).
@@ -150,7 +111,7 @@ pub fn repack_q4k_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>, RunsRe
         ));
     }
     let blocks = k / RUN;
-    let want = n * blocks * Q4K_BLOCK;
+    let want = n * blocks * Q4_K_BLOCK_BYTES;
     if raw.len() != want {
         return Err(RunsRefusal::PlaneSize {
             bytes: raw.len(),
@@ -158,6 +119,7 @@ pub fn repack_q4k_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>, RunsRe
         });
     }
     let tile = RUN_TILE_BYTES as usize;
+    let plane = raw.as_chunks::<Q4_K_BLOCK_BYTES>().0;
     let mut out = vec![0u8; n / 16 * blocks * tile];
     for t in 0..n / 16 {
         for b in 0..blocks {
@@ -165,8 +127,8 @@ pub fn repack_q4k_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>, RunsRe
             for g in 0..8 {
                 let mut words = [0f32; 4];
                 for (h, row) in [t * 16 + g, t * 16 + g + 8].into_iter().enumerate() {
-                    let block = &raw[(row * blocks + b) * Q4K_BLOCK..][..Q4K_BLOCK];
-                    let (ws, wm) = run_of(block).ok_or(RunsRefusal::NotOneRun { row, block: b })?;
+                    let (ws, wm) = q4_k_one_run(&plane[row * blocks + b])
+                        .ok_or(RunsRefusal::NotOneRun { row, block: b })?;
                     words[h] = ws;
                     words[2 + h] = wm;
                 }
@@ -187,7 +149,7 @@ pub fn repack_q4k_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>, RunsRe
                     .into_iter()
                     .enumerate()
                     {
-                        let qs = (row * blocks + b) * Q4K_BLOCK + 16;
+                        let qs = (row * blocks + b) * Q4_K_BLOCK_BYTES + 16;
                         let from = qs + 32 * c + off + 4 * tq;
                         rec[at + 4 * slot..][..4].copy_from_slice(&raw[from..from + 4]);
                     }
@@ -196,74 +158,6 @@ pub fn repack_q4k_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>, RunsRe
         }
     }
     Ok(out)
-}
-
-/// The definition's quantisation of one token's row: its codes in element order, its runs' code sums and its scale.
-#[must_use]
-pub fn quantize_reference(x: &[f32]) -> (Vec<i8>, Vec<i32>, f32) {
-    let amax = x.iter().fold(0f32, |a, &v| {
-        if a.is_nan() || v.is_nan() {
-            f32::NAN
-        } else {
-            a.max(v.abs())
-        }
-    });
-    let floor = f32::from_bits(0x3380_0000); // 2^-24
-    let raw = amax / 127.0;
-    let raw = if raw.is_nan() { raw } else { raw.max(floor) };
-    let s = f16_bits_to_f32(f32_to_f16_bits(raw));
-    let codes: Vec<i8> = x
-        .iter()
-        .map(|&v| {
-            let y = v / s;
-            if y.is_nan() {
-                0
-            } else {
-                y.round_ties_even().clamp(-127.0, 127.0) as i8
-            }
-        })
-        .collect();
-    let sums = codes
-        .as_chunks::<RUN>()
-        .0
-        .iter()
-        .map(|run| run.iter().map(|&q| i32::from(q)).sum())
-        .collect();
-    (codes, sums, s)
-}
-
-/// The definition's output `(row, token)` for every row of a ggml Q4_K plane of one runs (`n` rows of `k`) and every
-/// token of `x` (`m` rows of `k`): `out[token][row]`.
-///
-/// # Panics
-/// For a plane that is not one runs or shapes that disagree.
-#[must_use]
-pub fn q4k_token_reference(raw: &[u8], n: usize, k: usize, x: &[f32]) -> Vec<f32> {
-    let blocks = k / RUN;
-    let m = x.len() / k;
-    let mut out = vec![0f32; m * n];
-    for tok in 0..m {
-        let (codes, sums, s) = quantize_reference(&x[tok * k..][..k]);
-        for row in 0..n {
-            let mut acc = 0f32;
-            for b in 0..blocks {
-                let block = &raw[(row * blocks + b) * Q4K_BLOCK..][..Q4K_BLOCK];
-                let (ws, wm) = run_of(block).expect("one run");
-                let qs = &block[16..];
-                let mut sum = 0i32;
-                for (e, &qa) in codes[b * RUN..][..RUN].iter().enumerate() {
-                    let (c, l) = (e / 64, e % 64);
-                    let byte = qs[32 * c + (l % 32)];
-                    let q = if l < 32 { byte & 15 } else { byte >> 4 };
-                    sum += i32::from(q) * i32::from(qa);
-                }
-                acc = ws.mul_add(sum as f32, acc);
-                acc = wm.mul_add(sums[b] as f32, acc);
-            }
-            out[tok * n + row] = acc * s;
-        }
-    }
-    out
 }
 
 /// The launch of the quantiser for `K` and `M`: block `(256, 1, 1)`, grid `(M, 1, 1)`.
@@ -865,7 +759,7 @@ mod tests {
 
     /// A ggml Q4_K block of one run: `d`, `dmin` the given half bits, every `sc` = `sc`, every `m` = `mv`, codes drawn.
     fn block(d: u16, dmin: u16, sc: u8, mv: u8, codes: &mut impl FnMut() -> u8) -> Vec<u8> {
-        let mut b = vec![0u8; Q4K_BLOCK];
+        let mut b = vec![0u8; Q4_K_BLOCK_BYTES];
         b[0..2].copy_from_slice(&d.to_le_bytes());
         b[2..4].copy_from_slice(&dmin.to_le_bytes());
         for j in 0..4 {
@@ -881,43 +775,28 @@ mod tests {
         b
     }
 
+    /// A plane with a block that is not one run is refused by its row and block.
     #[test]
-    fn a_runs_blocks_scales_read_back_and_a_mixed_block_is_refused() {
+    fn a_mixed_block_is_refused_by_row_and_block() {
         let mut state = 7u32;
         let mut codes = || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (state >> 24) as u8
         };
-        for (sc, mv) in [(1, 1), (1, 7), (63, 63), (37, 2)] {
-            let b = block(0x2c00, 0x2400, sc, mv, &mut codes);
-            let (s, mm) = sub_scales(&b[4..16]);
-            assert_eq!((s, mm), ([sc; 8], [mv; 8]));
-            assert!(run_of(&b).is_some());
-        }
-        let mut mixed = block(0x2c00, 0x2400, 1, 1, &mut codes);
+        let one = block(0x2c00, 0x2400, 1, 1, &mut codes);
+        let mut mixed = one.clone();
         mixed[5] = 2;
-        assert!(run_of(&mixed).is_none());
-        let plane: Vec<u8> = (0..16).flat_map(|_| mixed.clone()).collect();
+        let mut plane: Vec<u8> = (0..32).flat_map(|_| one.clone()).collect();
+        assert!(is_one_run_plane(&plane, 16, 512));
         assert_eq!(
-            repack_q4k_runs(&plane, 16, 256),
-            Err(RunsRefusal::NotOneRun { row: 0, block: 0 })
+            repack_q4k_runs(&plane, 16, 512).map(|r| r.len()),
+            Ok(2 * 2176)
         );
-    }
-
-    #[test]
-    fn the_quantiser_keeps_a_nan_and_floors_a_zero_row() {
-        let (codes, sums, s) = quantize_reference(&[0.0; 256]);
+        plane[(9 * 2 + 1) * Q4_K_BLOCK_BYTES..][..Q4_K_BLOCK_BYTES].copy_from_slice(&mixed);
+        assert!(!is_one_run_plane(&plane, 16, 512));
         assert_eq!(
-            s,
-            f16_bits_to_f32(f32_to_f16_bits(f32::from_bits(0x3380_0000)))
+            repack_q4k_runs(&plane, 16, 512),
+            Err(RunsRefusal::NotOneRun { row: 9, block: 1 })
         );
-        assert!(codes.iter().all(|&q| q == 0) && sums == [0]);
-        let mut x = vec![1.0f32; 256];
-        x[3] = f32::NAN;
-        assert!(quantize_reference(&x).2.is_nan());
-        let x: Vec<f32> = (0..256).map(|i| i as f32 - 128.0).collect();
-        let (codes, _, s) = quantize_reference(&x);
-        assert_eq!(s, f16_bits_to_f32(f32_to_f16_bits(128.0 / 127.0)));
-        assert_eq!(codes[0], -127);
     }
 }

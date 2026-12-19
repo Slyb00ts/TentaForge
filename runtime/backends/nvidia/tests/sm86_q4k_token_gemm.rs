@@ -1,6 +1,6 @@
 // =============================================================================
 // File: sm86_q4k_token_gemm.rs
-// Description: Muse Glimmer's trained product on a card answers its CPU definition bit for bit: the per-token activation
+// Description: Muse Glimmer's trained product on a card answers the shared definition (`tenta_quant::token_int8`) bit for bit: the per-token activation
 //              quantiser's codes, run sums and scales, and the runs tile (`q4k_token_gemm`) at every tiling, on ragged token
 //              counts, so a token's bits are the same alone and in any batch.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_q4k_token_gemm -- --ignored --test-threads=1
@@ -10,8 +10,7 @@
 
 use tenta_backend_nvidia::driver::{Arg, Driver};
 use tenta_backend_nvidia::emitter::kernels::q4k_token_gemm::{
-    q4k_token_gemm, q4k_token_quantize, q4k_token_reference, quantize_launch_config,
-    quantize_reference, repack_q4k_runs, tile_launch_config,
+    q4k_token_gemm, q4k_token_quantize, quantize_launch_config, repack_q4k_runs, tile_launch_config,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -140,7 +139,8 @@ fn the_runs_tile_is_the_definitions_bits_at_every_tiling_and_alone() {
                 bytes_f32(&read(&xs, m * 4)),
             );
             for tok in 0..m {
-                let (want_codes, want_sums, want_s) = quantize_reference(&x[tok * k..][..k]);
+                let (want_codes, want_sums, want_s) =
+                    tenta_quant::quantize_token_int8(&x[tok * k..][..k]);
                 assert!(
                     same(scales[tok], want_s),
                     "scale of token {tok}: {} against {want_s}",
@@ -158,7 +158,7 @@ fn the_runs_tile_is_the_definitions_bits_at_every_tiling_and_alone() {
                     assert_eq!(codes[at] as i8, *want, "code {e} of token {tok}");
                 }
             }
-            let want = q4k_token_reference(&plane, n, k, &x);
+            let want = tenta_quant::q4_k_runs_int8_product(&plane, n, k, &x).expect("one runs");
             let out = card.alloc(m * n * 4).expect("alloc");
             for rt in [1u32, 2, 4, 8] {
                 for groups in [1usize, 2, 4, 8] {
