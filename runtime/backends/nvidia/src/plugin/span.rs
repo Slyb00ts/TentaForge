@@ -3413,7 +3413,7 @@ impl StepEngine for NvidiaResidentEngine {
                         "the DFlash drafter is not built for the dense engine".into(),
                     ));
                 }
-                group.told(|engine| engine.attach_gemma4_drafter(shape, image))
+                group.told(|engine| engine.attach_layered_drafter(shape, image))
             }
         }
     }
@@ -3426,7 +3426,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::StreamGroup(engine) => StepEngine::detach_dflash(&mut engine.engine),
             Self::Group(group) => group.engine.detach_dflash(),
-            Self::DenseGroup(group) => group.engine.detach_gemma4_drafter(),
+            Self::DenseGroup(group) => group.engine.detach_layered_drafter(),
             _ => {}
         }
     }
@@ -3769,7 +3769,7 @@ impl StepEngine for NvidiaResidentEngine {
                 let position = held.get(seat as usize).copied().ok_or_else(|| {
                     EngineError(format!("seat {seat} is outside the drafter's seats"))
                 })?;
-                group.told(|engine| engine.gemma4_draft(seat as usize, position, anchor, want))
+                group.told(|engine| engine.layered_draft(seat as usize, position, anchor, want))
             }
         }
     }

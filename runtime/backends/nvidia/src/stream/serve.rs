@@ -12,7 +12,7 @@
 
 use super::NvidiaStreamEngine;
 use super::step::RoutedStreamPass;
-use crate::dense::Gemma4Drafter;
+use crate::dense::LayeredDrafter;
 use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
 use crate::plugin::StepEngine;
 use tenta_execution_artifact::DFlashShape;
@@ -700,7 +700,7 @@ impl StepEngine for NvidiaStreamEngine {
 
     fn drafter_spare_context_bytes(&self) -> u64 {
         self.shared_drafter()
-            .map_or(0, Gemma4Drafter::spare_context_bytes)
+            .map_or(0, LayeredDrafter::spare_context_bytes)
     }
 
     /// The spare context extents given back, the waiting appends queued first (no extent an append will write is spare).

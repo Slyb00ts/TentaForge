@@ -1,7 +1,7 @@
 // =============================================================================
 // File: stream/dflash.rs
 // Description: The DFlash 2 drafter of NVIDIA's `Stream` engine (RadixArk's drafter of Qwen4-35B-A3B, TF-P02-140): the
-//              shared drafter of the dense program (`dense::Gemma4Drafter`, its contexts on the shared plan's rings, its
+//              shared drafter of the dense program (`dense::LayeredDrafter`, its contexts on the shared plan's rings, its
 //              convolutions and its selector) as a child of the stream program: its taps captured inside every pass
 //              and its recorded graphs, its appends queued behind the pass, its draft over the program's own word
 //              table and `Q8_0` head, the selector's paths walked on the host.
@@ -10,7 +10,7 @@
 
 //! **Its taps.** Tap `k` of the drafter's `target_layers` (19, 23, 27, 31, 35) is layer `k + 1`'s attention read: the
 //! gated residual's mixed rows that layer's mixer takes (`b.x` after the layer's `read`, SGLang's capture), copied by
-//! [`Gemma4Drafter::capture`] where the pass's launches stand, so a decode pass's recorded graph carries the copies and a
+//! [`LayeredDrafter::capture`] where the pass's launches stand, so a decode pass's recorded graph carries the copies and a
 //! replay captures what a plain pass does. A wide pass (a chunk run's) captures its rows whole: the drafter's capture
 //! holds [`drafter_rows`] rows, the widest pass the engine runs, so a prompt's append is the same rows in the same slot's
 //! half taps whether its chunks ran alone or as one wide pass (the append's products are a row's own bits at every row
@@ -18,7 +18,7 @@
 //!
 //! **Its draft.** The block is the anchor then the drafter's mask tokens, each row the program's own embedding (the word
 //! table's `Q8_0` row decoded on the host, one branch); the drafter's layers run on the card
-//! ([`Gemma4Drafter::queue_draft_layers`]: each layer's two-tap convolutions, its causal paged attention over the seat's
+//! ([`LayeredDrafter::queue_draft_layers`]: each layer's two-tap convolutions, its causal paged attention over the seat's
 //! ring under the layer's radius); its proposal rows are normed by the drafter's output norm, quantised as the program's
 //! head reads its rows, and run through the program's `Q8_0` head; the selector projects them and its kernel keeps the
 //! sixteen largest logits of each, and the host walks the paths from the anchor (`engine::walk_paths`, the hybrid
@@ -34,7 +34,7 @@ use tenta_execution_artifact::DFlashShape;
 use tenta_pool_runtime::draft_contexts::{DRAFT_REQUESTS, DraftPlan};
 
 use super::{NvidiaStreamEngine, R, STREAM_WIDE_ROWS};
-use crate::dense::Gemma4Drafter;
+use crate::dense::LayeredDrafter;
 
 /// **The rows a drafter beside the stream program captures and appends at once**: the widest pass the engine runs (a
 /// chunk run's wide pass), at least the floor's `max_rows`.
@@ -85,7 +85,7 @@ pub(crate) fn stream_drafter_device_bytes(
         1,
     ) as u64;
     sizes.extend([region, region]);
-    // (the rotary tables are mapped host memory, [`crate::dense::gemma4_drafter_table_bytes`]: their registration's page
+    // (the rotary tables are mapped host memory, [`crate::dense::drafter_table_bytes`]: their registration's page
     // tables)
     Some(
         held::held_bytes(sizes, integrated)
@@ -96,7 +96,7 @@ pub(crate) fn stream_drafter_device_bytes(
 /// **The drafter of a stream program**: the shared drafter, its own staging of the appends' uploads, and the head's
 /// activations of its proposal rows.
 pub(crate) struct StreamDrafter {
-    pub(crate) drafter: Gemma4Drafter,
+    pub(crate) drafter: LayeredDrafter,
     staging: RowStaging,
     head_codes: DeviceBuffer,
     head_scale: DeviceBuffer,
@@ -147,7 +147,7 @@ impl NvidiaStreamEngine {
         let card = Arc::clone(&self._card);
         let rows = drafter_rows(self.limits.max_rows);
         let window = self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
-        let mut drafter = Gemma4Drafter::new(
+        let mut drafter = LayeredDrafter::new(
             &card,
             shape,
             image,
@@ -181,16 +181,16 @@ impl NvidiaStreamEngine {
     }
 
     /// The attached drafter.
-    pub(crate) fn shared_drafter(&self) -> Option<&Gemma4Drafter> {
+    pub(crate) fn shared_drafter(&self) -> Option<&LayeredDrafter> {
         self.drafter.as_deref().map(|child| &child.drafter)
     }
 
     /// The attached drafter, to change.
-    pub(crate) fn shared_drafter_mut(&mut self) -> Option<&mut Gemma4Drafter> {
+    pub(crate) fn shared_drafter_mut(&mut self) -> Option<&mut LayeredDrafter> {
         self.drafter.as_deref_mut().map(|child| &mut child.drafter)
     }
 
-    /// **Where the pass of `rows` about to be queued captures its taps** (`Gemma4Drafter::before_pass`): a prompt pass
+    /// **Where the pass of `rows` about to be queued captures its taps** (`LayeredDrafter::before_pass`): a prompt pass
     /// into a prompt slot, a narrow pass none of whose seats asked a draft into the narrow capture (its append waits), any
     /// other behind every waiting append. Nothing without a drafter.
     ///
@@ -206,7 +206,7 @@ impl NvidiaStreamEngine {
         }
     }
 
-    /// **Where a decode graph of `rows` rows being recorded captures its taps** (`Gemma4Drafter::before_recording`):
+    /// **Where a decode graph of `rows` rows being recorded captures its taps** (`LayeredDrafter::before_recording`):
     /// where a decode pass of as many rows captures, behind every waiting append. Nothing without a drafter.
     ///
     /// # Errors

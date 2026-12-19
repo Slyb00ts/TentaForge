@@ -62,16 +62,18 @@ pub(crate) use layered::{LAYERED_BLOCK_OFFSET, PROMPT_PASS_CUT};
 mod gemma4;
 use gemma4::Gemma4Part;
 pub use gemma4::Gemma4Source;
-pub(crate) use gemma4::drafter_table_registration_bytes;
-#[cfg(test)]
-pub(crate) use gemma4::test_drafter;
 pub(crate) use gemma4::{
-    GEMMA4_STAGED_PASS_REFUSED, Gemma4Drafter, drafter_allocations, gemma4_angle_table_pieces,
-    gemma4_step_buffer_sizes, gemma4_weight_sizes,
+    GEMMA4_STAGED_PASS_REFUSED, gemma4_angle_table_pieces, gemma4_step_buffer_sizes,
+    gemma4_weight_sizes,
 };
-pub use gemma4::{
-    gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes, gemma4_drafter_table_bytes,
-};
+
+#[path = "dense_dflash.rs"]
+mod dflash;
+pub(crate) use dflash::drafter_table_registration_bytes;
+#[cfg(test)]
+pub(crate) use dflash::test_drafter;
+pub(crate) use dflash::{LayeredDrafter, drafter_allocations};
+pub use dflash::{drafter_buffer_sizes, drafter_device_bytes, drafter_table_bytes};
 
 #[path = "dense_muse_glimmer.rs"]
 pub(crate) mod muse_glimmer;
@@ -2281,7 +2283,7 @@ impl DenseEngine {
         }
         // Gemma 4's drafter's context pool becomes records of `P` (attached before the ledger, it was mapped whole)
         let card = self.card.clone();
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter.draw_contexts_on(&card, Some(account))?;
         }
         self.ledger = Some(Arc::clone(account));
@@ -3639,7 +3641,7 @@ impl DenseEngine {
             self.give_up_cut();
         }
         // Gemma 4's drafter: where the pass captures, and its waiting appends queued ahead of a pass that is not a prompt's
-        self.gemma4_drafter_before_pass(rows, prompt, segment)?;
+        self.layered_drafter_before_pass(rows, prompt, segment)?;
         self.kv.begin_pass(
             rows,
             (&self.tables, self.limits.max_blocks),
@@ -3674,7 +3676,7 @@ impl DenseEngine {
             return Ok(());
         }
         let chained = self.chained_pass;
-        self.gemma4_drafter_follow(rows, chained)
+        self.layered_drafter_follow(rows, chained)
     }
 
     /// Queues a decode step of `m` rows whose attention launches `grid` splits a key head: the recorded graph of `m`

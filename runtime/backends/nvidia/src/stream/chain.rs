@@ -180,7 +180,7 @@ impl NvidiaStreamEngine {
     }
 
     /// **Whether this engine chains greedy decode rounds**: no verify run is pending. A drafter's appends follow a chained
-    /// round on the stream as they follow a plain pass, queued with no host write ([`super::super::dense_gemma4_dflash`]'s
+    /// round on the stream as they follow a plain pass, queued with no host write ([`super::super::dense_dflash`]'s
     /// dropped items set on the card), and a seat that drafts refuses a chained step by the shared rule
     /// (`DraftContexts::chain_refusal`).
     pub(crate) fn chains(&self) -> bool {

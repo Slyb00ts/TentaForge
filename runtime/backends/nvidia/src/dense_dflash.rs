@@ -1,15 +1,16 @@
 // =============================================================================
-// File: dense_gemma4_dflash.rs
-// Description: Gemma 4 31B's DFlash drafter (z-lab/gemma-4-31B-it-DFlash) inside Gemma 4's program of NVIDIA's dense
-//              engine: the device side of the shared plan (`tenta_pool_runtime::draft_contexts`): the drafter's image and
-//              buffers on the card, the capture of the six taps inside Gemma's pass, the append of a pass's rows to the
-//              drafter's paged context pool, and the draft pass of five Qwen 3 layers over Gemma's raw word rows and its tied
-//              head, in the encoding the release holds its word table in (`Q6_K`, affine or `BF16`).
-// Example: engine.attach_gemma4_drafter(&shape, &image)?; let proposals = engine.gemma4_draft(seat, position, anchor, 15)?;
+// File: dense_dflash.rs
+// Description: NVIDIA's dense engine's layered DFlash drafter, a child of a layered program's pass (Gemma 4 31B's
+//              z-lab/gemma-4-31B-it-DFlash today): the device side of the shared plan (`tenta_pool_runtime::draft_contexts`):
+//              the drafter's image and buffers on the card, the capture of the taps inside the target's pass, the append of a
+//              pass's rows to the drafter's paged context pool, and the draft pass of its layers over the target's raw word
+//              rows and its tied head, in the encoding the release holds its word table in (`Q6_K`, affine or `BF16`).
+// Example: engine.attach_layered_drafter(&shape, &image)?; let proposals = engine.layered_draft(seat, position, anchor, 15)?;
 // =============================================================================
 
-//! **A child of Gemma's program, not a second engine** (ADR-0016 amendment of 2026-12-07, AMD's design): Gemma's pass
-//! copies the residual after each layer the drafter names into its capture ([`Gemma4Drafter::capture`], queued inside the
+//! **A child of the target's program, not a second engine** (ADR-0016 amendment of 2026-12-07, AMD's design): the
+//! dense engine's one drafter, out of Gemma 4's module so every layered program shares it. Gemma's pass
+//! copies the residual after each layer the drafter names into its capture ([`LayeredDrafter::capture`], queued inside the
 //! pass, so a recorded decode graph carries it), and behind the pass, on the same stream, the drafter appends the pass's rows
 //! to their seats' contexts (`fc` over the six taps, `hidden_norm`, then each layer's context key and value products, the key
 //! norm and the rotary, the halves written at the seats' positions of the paged pool). A decode, verify or chained step's
@@ -66,7 +67,9 @@ use tenta_pool_runtime::draft_contexts::{
     DrafterBuffers, ring_bytes, ring_count,
 };
 
-use super::{Gemma4Part, R, view};
+use super::R;
+use super::gemma4::{Gemma4Part, HEAD_WINDOW_ALIGN};
+use super::layered::{AngleTable, rows_view, view};
 use crate::driver::{
     Arg, Card, DeviceBuffer, DeviceView, Function, GrowableBuffer, LoadedModule, Stream,
 };
@@ -94,7 +97,7 @@ const SMALL_PRODUCT_ROWS: u32 = 64;
 /// MB. A whole number of every table's row groups (`HEAD_WINDOW_ALIGN`), and a window's logits are the whole head's
 /// columns, bit for bit (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`).
 const HEAD_WINDOW_WORDS: u32 = 8192;
-const _: () = assert!(HEAD_WINDOW_WORDS.is_multiple_of(super::HEAD_WINDOW_ALIGN));
+const _: () = assert!(HEAD_WINDOW_WORDS.is_multiple_of(HEAD_WINDOW_ALIGN));
 
 /// **The head's logits buffer of `shape`**, `(rows, words)`: every proposal row of a draft pass, at the whole vocabulary
 /// where a DFlash 2 selector reads them all behind the head, else at a window of [`HEAD_WINDOW_WORDS`].
@@ -119,7 +122,7 @@ fn head_logits(shape: &DFlashShape) -> (usize, usize) {
 /// [`head_pick_bytes`] prices, since a window is never narrower than the buffer's and `read` never more than its rows.
 fn head_window(shape: &DFlashShape, read: usize) -> u32 {
     let (rows, words) = head_logits(shape);
-    let align = super::HEAD_WINDOW_ALIGN as usize;
+    let align = HEAD_WINDOW_ALIGN as usize;
     let held = rows.saturating_mul(words) / read.max(1) / align * align;
     let window = held.max(words).min(shape.vocabulary as usize);
     u32::try_from(window).unwrap_or(u32::MAX)
@@ -145,7 +148,7 @@ const DEFERRED_PROMPT_PASSES: usize = 8;
 const ITEMS_BYTES: usize = 256 << 10;
 /// Bytes of one pick record.
 const PICK_RECORD_BYTES: usize = std::mem::size_of::<tenta_device::plugin::repr::GreedyPickRepr>();
-/// **A layer's append items** ([`Gemma4Drafter::items`]): its first key item and its count (its value items follow).
+/// **A layer's append items** ([`LayeredDrafter::items`]): its first key item and its count (its value items follow).
 type LayerItems = (usize, usize);
 /// **The draft pass's record sets**: the full layers' (each seat's row of the table) and the sliding layers' (each seat's
 /// ring row), one after the other.
@@ -171,9 +174,9 @@ fn undivided(shape: &DFlashShape, ranks: usize) -> String {
 /// a group's rank zero) the logits and the picks. The pool's two
 /// arenas a layer (a full layer's over the pool, a sliding layer's over the rings, [`arena_reserved`]) are in it only where
 /// `contexts_in_p` is not: under the one byte budget every extent of them is a record of the card's `P`, mapped as a
-/// promised seat's context or ring takes it ([`Gemma4Drafter::draw_contexts_on`]).
+/// promised seat's context or ring takes it ([`LayeredDrafter::draw_contexts_on`]).
 #[must_use]
-pub fn gemma4_drafter_buffer_sizes(
+pub fn drafter_buffer_sizes(
     shape: &DFlashShape,
     (seats, rows, window): (usize, usize, usize),
     (contexts_in_p, head): (bool, bool),
@@ -254,20 +257,20 @@ pub fn gemma4_drafter_buffer_sizes(
     // the half rows of the products on the matrix unit (which read the image's own steps)
     sizes.push(b.tile as u64);
     // the block table: a row of every seat's entries and one of every ring's (priced a row here: at most the pool's
-    // blocks over the seats, `seats_table` a row; [`gemma4_drafter_device_bytes`] counts the rows)
+    // blocks over the seats, `seats_table` a row; [`drafter_device_bytes`] counts the rows)
     sizes.push(seats_table as u64);
     sizes
 }
 
 /// **The device bytes Gemma 4's drafter takes on an NVIDIA card**: rank `rank`'s share of a group of `ranks` (one card:
 /// rank 0 of 1, the whole drafter; `DrafterShare`), its image's card part and every buffer its attach cuts
-/// ([`gemma4_drafter_buffer_sizes`], the head's on rank zero) at what the card's allocations take (`held::held_bytes`),
+/// ([`drafter_buffer_sizes`], the head's on rank zero) at what the card's allocations take (`held::held_bytes`),
 /// for a target of `seats` seats and passes of `rows` rows over a window of `window` positions on an `integrated` card or
 /// not, its context pool left out where `contexts_in_p` (the one byte budget).
 ///
 /// # Errors
 /// A shape whose layout the image refuses, or a drafter that does not divide over the group.
-pub fn gemma4_drafter_device_bytes(
+pub fn drafter_device_bytes(
     shape: &DFlashShape,
     (seats, rows, window): (usize, usize, usize),
     (rank, ranks): (usize, usize),
@@ -284,7 +287,7 @@ pub fn gemma4_drafter_device_bytes(
 /// ADR-0067 amendment of 2026-12-08), held by every rank of a group alike. The same for a rank's share, whose heads keep
 /// the shape's width.
 #[must_use]
-pub fn gemma4_drafter_table_bytes(shape: &DFlashShape, window: usize) -> u64 {
+pub fn drafter_table_bytes(shape: &DFlashShape, window: usize) -> u64 {
     2 * table_bytes(shape, window) as u64
 }
 
@@ -308,8 +311,8 @@ pub(crate) fn drafter_table_registration_bytes(
     crate::plugin::runtime_overhead::registration_growth_bytes([table, table])
 }
 
-/// **Every allocation a drafter's attach cuts on its card** ([`gemma4_drafter_device_bytes`]'s, before the card's
-/// granule): the buffers of [`gemma4_drafter_buffer_sizes`], the block table at its rows (every seat's, then every
+/// **Every allocation a drafter's attach cuts on its card** ([`drafter_device_bytes`]'s, before the card's
+/// granule): the buffers of [`drafter_buffer_sizes`], the block table at its rows (every seat's, then every
 /// ring's) and the image's card part. A program that holds its own buffers for the drafter adds them to these.
 ///
 /// # Errors
@@ -324,8 +327,7 @@ pub(crate) fn drafter_allocations(
         .ok_or_else(|| refused(undivided(shape, ranks)))?;
     let shape = share.shape();
     let layout = DFlashLayout::of(shape).map_err(fail)?;
-    let mut sizes =
-        gemma4_drafter_buffer_sizes(shape, (seats, rows, window), (contexts_in_p, rank == 0));
+    let mut sizes = drafter_buffer_sizes(shape, (seats, rows, window), (contexts_in_p, rank == 0));
     // the table holds every seat's row, then every ring's
     if let Some(table) = sizes.last_mut() {
         *table = (*table).saturating_mul((seats.max(1) + ring_count(shape, seats)) as u64);
@@ -458,7 +460,7 @@ struct PromptSlot {
     items: DeviceBuffer,
 }
 
-/// **Where the pass being queued captures its taps** ([`Gemma4Drafter::before_pass`]).
+/// **Where the pass being queued captures its taps** ([`LayeredDrafter::before_pass`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureTo {
     /// The `f32` capture ([`Work::capture`]): a pass of at most [`SMALL_PRODUCT_ROWS`] rows that is not a prompt's.
@@ -475,7 +477,7 @@ enum CaptureTo {
 
 /// **An append that waits for the drafter's next use**: its slot (whose positions and items are on the card), its first
 /// `f32` row there for a narrow pass's ([`CaptureTo::Packed`], its positions as many rows in; a prompt pass's half rows
-/// from row zero), its rows, each layer's items ([`Gemma4Drafter::items`], counted from the slot's first item) and the
+/// from row zero), its rows, each layer's items ([`LayeredDrafter::items`], counted from the slot's first item) and the
 /// seats it writes.
 struct WaitingAppend {
     slot: usize,
@@ -485,14 +487,14 @@ struct WaitingAppend {
     seats: Vec<usize>,
     /// The items as put, and the byte of the slot's items they begin at.
     items: (Vec<u8>, usize),
-    /// The seat each full and each ring segment writes, in the items' order ([`Gemma4Drafter::items`]).
+    /// The seat each full and each ring segment writes, in the items' order ([`LayeredDrafter::items`]).
     segment_seats: (Vec<usize>, Vec<usize>),
     /// **The seats let go while the append waits** beside seats that still hold their contexts: their segments' items
     /// write no row when it is queued, since their blocks went back with their contexts.
     dropped: Vec<usize>,
 }
 
-/// **What [`Gemma4Drafter::append`] staged inside its uploads**: the plan, each layer's items and the items, the seat of
+/// **What [`LayeredDrafter::append`] staged inside its uploads**: the plan, each layer's items and the items, the seat of
 /// each segment, the seats, and where a narrow pass waits packed.
 struct StagedAppend {
     planned: Vec<ContextAppend>,
@@ -557,7 +559,7 @@ struct HeadWork {
     picks: DeviceBuffer,
 }
 
-/// **A draft pass's launch** ([`Gemma4Drafter::prepare_draft`]): its requests, the block of each and each layer's append
+/// **A draft pass's launch** ([`LayeredDrafter::prepare_draft`]): its requests, the block of each and each layer's append
 /// items of the blocks' keys and values.
 pub(crate) struct DraftLaunch {
     requests: usize,
@@ -576,7 +578,7 @@ impl DraftLaunch {
 /// a tensor group, the rank's share of them (`DrafterShare`, vLLM's layout: its query heads and the key heads they read,
 /// its steps of the feed-forward, its key heads' contexts and rings), every layer's output and down products partial sums
 /// the group's exchange adds.
-pub(crate) struct Gemma4Drafter {
+pub(crate) struct LayeredDrafter {
     /// The card's share of the drafter's shape (the whole shape on one card).
     shape: DFlashShape,
     layout: DFlashLayout,
@@ -585,9 +587,9 @@ pub(crate) struct Gemma4Drafter {
     /// **The words a draft never proposes** (the shape's, ADR-0016 amendment of 2026-12-16) on the card as `u32`, and
     /// their count: masked out of every head window before its pick. `None` where the shape names none.
     never_proposed: Option<(DeviceBuffer, u32)>,
-    /// The rotary tables, mapped host memory the card reads in place ([`gemma4_drafter_table_bytes`]).
-    cos: super::AngleTable,
-    sin: super::AngleTable,
+    /// The rotary tables, mapped host memory the card reads in place ([`drafter_table_bytes`]).
+    cos: AngleTable,
+    sin: AngleTable,
     /// The positions the rotary tables reach.
     table_positions: usize,
     /// Each layer's keys and values, `[blocks + 1][16][kv_width]` half precision (a sliding layer's `[ring blocks][16]
@@ -672,7 +674,7 @@ fn write_row(
     }
 }
 
-impl Gemma4Drafter {
+impl LayeredDrafter {
     /// **Cuts rank `rank`'s share of the drafter of a group of `ranks` on `card`** (one card: rank 0 of 1, the whole
     /// drafter) for a target of `seats` seats, passes of `rows` rows and a window of `window` positions, from the whole
     /// drafter's image laid out for `shape` (the share's matrices and vectors copied out of it here, `DrafterShare`).
@@ -852,8 +854,8 @@ impl Gemma4Drafter {
                 items: region.alias(at + items_at, ITEMS_BYTES).map_err(fail)?,
             });
         }
-        let cos = super::AngleTable::mapped(card, &words(&cos))?;
-        let sin = super::AngleTable::mapped(card, &words(&sin))?;
+        let cos = AngleTable::mapped(card, &words(&cos))?;
+        let sin = AngleTable::mapped(card, &words(&sin))?;
         let mut contexts = DraftContexts::new(seats, window, kv).map_err(fail)?;
         // the sliding layers keep their window in rings, whose rows follow the seats' in the table
         contexts.ring_windows(rings);
@@ -1073,7 +1075,7 @@ impl Gemma4Drafter {
                 Err(error) => {
                     if tell && !self.told_short {
                         eprintln!(
-                            "tenta-backend-nvidia gemma4_drafter_extent_short ring={ring} backed={from} wanted={} {}",
+                            "tenta-backend-nvidia layered_drafter_extent_short ring={ring} backed={from} wanted={} {}",
                             to - from,
                             error.0
                         );
@@ -1310,7 +1312,7 @@ impl Gemma4Drafter {
     }
 
     /// **The host's gate let `seat`'s request go for good** (ABI 86's `let_go_drafting`, the shared
-    /// [`DraftContexts::let_go_for_good`], as AMD's `Gemma4Drafter::let_go_for_good`): its feed note stands idle, so no
+    /// [`DraftContexts::let_go_for_good`], as AMD's `LayeredDrafter::let_go_for_good`): its feed note stands idle, so no
     /// pass appends its rows and no chained step of it is held back for a draft, and its context goes now with its waiting
     /// appends, where it waited out the shared idle passes; a seat a copy in flight pins goes at the next pass that carries
     /// it ([`DraftContexts::note_pass`], whose seats' waiting appends [`Self::follow`] drops).
@@ -3029,17 +3031,17 @@ impl Gemma4Drafter {
     }
 }
 
-impl super::super::DenseEngine {
+impl super::DenseEngine {
     /// **Attaches Gemma 4's drafter** to this engine's Gemma 4 program: every later pass captures its layers and appends its
     /// rows. A tensor group's rank attaches its share (`DrafterShare` of its rank in its group, vLLM's layout): the
     /// residual it captures is the group's whole one, so its appends need no exchange, and its draft pass meets its peers
-    /// at the group's exchange ([`TensorGroup::gemma4_draft`](crate::tp::TensorGroup)). Refused by name for any other
+    /// at the group's exchange ([`TensorGroup::layered_draft`](crate::tp::TensorGroup)). Refused by name for any other
     /// program, a model whose prefill skips layers, and figures that are not the model's. A graph recorded before has no
     /// capture in it: the set is cleared.
     ///
     /// # Errors
     /// The refusals above, or a driver refusal.
-    pub(crate) fn attach_gemma4_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> R<()> {
+    pub(crate) fn attach_layered_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> R<()> {
         // a cut prompt pass captured its first segments for no drafter: it runs again from its first layer
         self.give_up_cut();
         let share = self
@@ -3052,12 +3054,12 @@ impl super::super::DenseEngine {
             self.limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
         );
         let card = self.card.clone();
-        let super::super::DenseProgram::Gemma4(gemma) = &mut self.program else {
+        let super::DenseProgram::Gemma4(gemma) = &mut self.program else {
             return Err(refused(
                 "the DFlash drafter is not built for the dense engine's Llama program",
             ));
         };
-        if gemma.skip_from < gemma.layers.len() {
+        if gemma.skip_from < gemma.layer_count() {
             return Err(refused(
                 "Gemma 4's drafter drafts beside a model with no shared-key layers",
             ));
@@ -3067,14 +3069,14 @@ impl super::super::DenseEngine {
             || shape
                 .target_layers
                 .iter()
-                .any(|layer| *layer as usize >= gemma.layers.len())
+                .any(|layer| *layer as usize >= gemma.layer_count())
         {
             return Err(refused(
                 "the drafter's width, vocabulary or captured layers are not this model's",
             ));
         }
         gemma.drafter = None;
-        let mut drafter = Gemma4Drafter::new(&card, shape, image, (seats, rows, window), share)?;
+        let mut drafter = LayeredDrafter::new(&card, shape, image, (seats, rows, window), share)?;
         drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
         gemma.drafter = Some(Box::new(drafter));
         self.graph_set.clear();
@@ -3085,23 +3087,23 @@ impl super::super::DenseEngine {
     /// promised positions; the one-pool rule of 2026-12-08, as AMD's `drafter_records_wanted`): zero without a drafter or
     /// with its pool mapped whole.
     #[must_use]
-    pub(crate) fn gemma4_drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
-        self.gemma4_drafter()
+    pub(crate) fn layered_drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
+        self.layered_drafter()
             .map_or(0, |drafter| drafter.record_bytes_wanted(promised))
     }
 
     /// **Backs Gemma 4's drafter's contexts of the promised seats now** (at a promise, so no pass maps them): `false` where
     /// the budget refused an extent; `true` without a drafter.
-    pub(crate) fn back_gemma4_drafter_contexts(&mut self, promised: &[usize]) -> bool {
-        self.gemma4_drafter_mut()
+    pub(crate) fn back_layered_drafter_contexts(&mut self, promised: &[usize]) -> bool {
+        self.layered_drafter_mut()
             .is_none_or(|drafter| drafter.back_promised(promised))
     }
 
     /// The bytes of `P` Gemma 4's drafter's backed context extents no block holds take.
     #[must_use]
-    pub(crate) fn gemma4_drafter_spare_bytes(&self) -> u64 {
-        self.gemma4_drafter()
-            .map_or(0, Gemma4Drafter::spare_context_bytes)
+    pub(crate) fn layered_drafter_spare_bytes(&self) -> u64 {
+        self.layered_drafter()
+            .map_or(0, LayeredDrafter::spare_context_bytes)
     }
 
     /// **Gemma 4's drafter's context extents no block holds, given back** (a room road's give): the bytes they held. The
@@ -3109,13 +3111,13 @@ impl super::super::DenseEngine {
     ///
     /// # Errors
     /// A driver refusal of an append queued.
-    pub(crate) fn give_back_gemma4_drafter_extents(&mut self) -> R<u64> {
-        let bytes = self.gemma4_drafter_spare_bytes();
+    pub(crate) fn give_back_layered_drafter_extents(&mut self) -> R<u64> {
+        let bytes = self.layered_drafter_spare_bytes();
         if bytes == 0 {
             return Ok(0);
         }
-        self.gemma4_drafter_queue_waiting()?;
-        Ok(self.gemma4_drafter_mut().map_or(0, |drafter| {
+        self.layered_drafter_queue_waiting()?;
+        Ok(self.layered_drafter_mut().map_or(0, |drafter| {
             let before = drafter.spare_context_bytes();
             drafter.give_back_spare_extents();
             before.saturating_sub(drafter.spare_context_bytes())
@@ -3123,9 +3125,9 @@ impl super::super::DenseEngine {
     }
 
     /// **Takes Gemma 4's drafter away**: its captures leave the pass, so the recorded graphs (which name its buffers) go.
-    pub(crate) fn detach_gemma4_drafter(&mut self) {
+    pub(crate) fn detach_layered_drafter(&mut self) {
         self.give_up_cut();
-        if let super::super::DenseProgram::Gemma4(gemma) = &mut self.program
+        if let super::DenseProgram::Gemma4(gemma) = &mut self.program
             && gemma.drafter.take().is_some()
         {
             self.graph_set.clear();
@@ -3133,31 +3135,31 @@ impl super::super::DenseEngine {
     }
 
     /// Gemma 4's drafter, where one is attached.
-    pub(crate) fn gemma4_drafter(&self) -> Option<&Gemma4Drafter> {
+    pub(crate) fn layered_drafter(&self) -> Option<&LayeredDrafter> {
         match &self.program {
-            super::super::DenseProgram::Gemma4(gemma) => gemma.drafter.as_deref(),
+            super::DenseProgram::Gemma4(gemma) => gemma.drafter.as_deref(),
             _ => None,
         }
     }
 
     /// Gemma 4's drafter, to change.
-    pub(crate) fn gemma4_drafter_mut(&mut self) -> Option<&mut Gemma4Drafter> {
+    pub(crate) fn layered_drafter_mut(&mut self) -> Option<&mut LayeredDrafter> {
         match &mut self.program {
-            super::super::DenseProgram::Gemma4(gemma) => gemma.drafter.as_deref_mut(),
+            super::DenseProgram::Gemma4(gemma) => gemma.drafter.as_deref_mut(),
             _ => None,
         }
     }
 
     /// **Before a pass of `rows` is queued** (`prompt` a prompt chunk's): where its taps are captured, and every waiting
     /// append queued ahead of a pass that is neither a prompt's nor a narrow one whose seats asked no draft
-    /// ([`Gemma4Drafter::before_pass`]). Nothing without a drafter.
+    /// ([`LayeredDrafter::before_pass`]). Nothing without a drafter.
     ///
     /// # Errors
     /// A driver refusal.
     ///
     /// A prompt pass cut at a layer's end (ABI 80, `segment` its layers) captures every segment's taps into one slot, held
-    /// from its first segment to its last ([`Gemma4Drafter::before_kept_pass`], [`Gemma4Drafter::resume_kept`]).
-    pub(crate) fn gemma4_drafter_before_pass(
+    /// from its first segment to its last ([`LayeredDrafter::before_kept_pass`], [`LayeredDrafter::resume_kept`]).
+    pub(crate) fn layered_drafter_before_pass(
         &mut self,
         rows: &[StepRow],
         prompt: bool,
@@ -3166,10 +3168,10 @@ impl super::super::DenseEngine {
         let Self {
             program, stream, ..
         } = self;
-        let super::super::DenseProgram::Gemma4(gemma) = program else {
+        let super::DenseProgram::Gemma4(gemma) = program else {
             return Ok(());
         };
-        let layers = gemma.layers.len();
+        let layers = gemma.layer_count();
         match (gemma.drafter.as_deref_mut(), segment) {
             (None, _) => Ok(()),
             (Some(drafter), None) => drafter.before_pass(stream, rows, prompt),
@@ -3179,15 +3181,15 @@ impl super::super::DenseEngine {
     }
 
     /// **Whether a prompt pass may open a cut at a layer's end beside Gemma 4's drafter** (ABI 80): no drafter, or one that
-    /// captures the cut pass past its first prompt slot ([`Gemma4Drafter::holds_a_kept_slot`]); a pass it cannot runs whole.
+    /// captures the cut pass past its first prompt slot ([`LayeredDrafter::holds_a_kept_slot`]); a pass it cannot runs whole.
     ///
     /// # Errors
     /// A driver refusal of a waiting append queued.
-    pub(crate) fn gemma4_drafter_holds_a_kept_slot(&mut self) -> R<bool> {
+    pub(crate) fn layered_drafter_holds_a_kept_slot(&mut self) -> R<bool> {
         let Self {
             program, stream, ..
         } = self;
-        let super::super::DenseProgram::Gemma4(gemma) = program else {
+        let super::DenseProgram::Gemma4(gemma) = program else {
             return Ok(true);
         };
         match gemma.drafter.as_deref_mut() {
@@ -3201,11 +3203,11 @@ impl super::super::DenseEngine {
     ///
     /// # Errors
     /// A driver refusal.
-    pub(crate) fn gemma4_drafter_queue_waiting(&mut self) -> R<()> {
+    pub(crate) fn layered_drafter_queue_waiting(&mut self) -> R<()> {
         let Self {
             program, stream, ..
         } = self;
-        let super::super::DenseProgram::Gemma4(gemma) = program else {
+        let super::DenseProgram::Gemma4(gemma) = program else {
             return Ok(());
         };
         match gemma.drafter.as_deref_mut() {
@@ -3217,14 +3219,14 @@ impl super::super::DenseEngine {
     /// **The drafter's append of the pass just queued** (`rows`, in its order), queued behind it on the engine's stream (a
     /// prompt pass's launches at the drafter's next use), and the seats' steps noted (`chained` a chained pass). Nothing
     /// without a drafter.
-    pub(crate) fn gemma4_drafter_follow(&mut self, rows: &[StepRow], chained: bool) -> R<()> {
+    pub(crate) fn layered_drafter_follow(&mut self, rows: &[StepRow], chained: bool) -> R<()> {
         let Self {
             program,
             row_staging,
             stream,
             ..
         } = self;
-        let super::super::DenseProgram::Gemma4(gemma) = program else {
+        let super::DenseProgram::Gemma4(gemma) = program else {
             return Ok(());
         };
         let Some(drafter) = gemma.drafter.as_deref_mut() else {
@@ -3243,7 +3245,7 @@ impl super::super::DenseEngine {
     ///
     /// # Errors
     /// No drafter, or a driver refusal.
-    pub(crate) fn gemma4_draft(
+    pub(crate) fn layered_draft(
         &mut self,
         seat: usize,
         position: usize,
@@ -3252,11 +3254,11 @@ impl super::super::DenseEngine {
     ) -> R<Vec<u32>> {
         let want = want.clamp(1, DRAFT_BLOCK - 1);
         let requests = [(seat, position, anchor)];
-        let mut plan = self.gemma4_draft_plan(&requests, want)?;
+        let mut plan = self.layered_draft_plan(&requests, want)?;
         let drafting = std::mem::take(&mut plan.drafting);
-        for pass in drafting.chunks(self.gemma4_draft_pass_requests()) {
-            let picked = self.gemma4_draft_pass(pass, want)?;
-            self.gemma4_drafted(&requests, pass, picked, &mut plan.answers)?;
+        for pass in drafting.chunks(self.layered_draft_pass_requests()) {
+            let picked = self.layered_draft_pass(pass, want)?;
+            self.layered_drafted(&requests, pass, picked, &mut plan.answers)?;
         }
         Ok(plan.answers.into_iter().next().unwrap_or_default())
     }
@@ -3267,20 +3269,20 @@ impl super::super::DenseEngine {
     ///
     /// # Errors
     /// No drafter, or a driver refusal.
-    pub(crate) fn gemma4_draft_plan(
+    pub(crate) fn layered_draft_plan(
         &mut self,
         requests: &[(usize, usize, u32)],
         want: usize,
     ) -> R<draft_contexts::DraftPlan> {
-        self.gemma4_drafter_queue_waiting()?;
+        self.layered_drafter_queue_waiting()?;
         let drafter = self
-            .gemma4_drafter_mut()
+            .layered_drafter_mut()
             .ok_or_else(|| refused("no drafter is attached to this Gemma 4 program"))?;
         Ok(drafter.plan(requests, want))
     }
 
     /// The requests one draft pass carries at most ([`draft_pass_requests`] of the engine's pass rows).
-    pub(crate) fn gemma4_draft_pass_requests(&self) -> usize {
+    pub(crate) fn layered_draft_pass_requests(&self) -> usize {
         draft_pass_requests(self.limits.max_rows)
     }
 
@@ -3289,14 +3291,14 @@ impl super::super::DenseEngine {
     ///
     /// # Errors
     /// No drafter.
-    pub(crate) fn gemma4_drafted(
+    pub(crate) fn layered_drafted(
         &mut self,
         requests: &[(usize, usize, u32)],
         pass: &[(usize, usize, u32)],
         picked: Vec<Vec<u32>>,
         answers: &mut [Vec<u32>],
     ) -> R<()> {
-        self.gemma4_drafter_mut()
+        self.layered_drafter_mut()
             .ok_or_else(|| refused("the drafter left its program"))?
             .contexts
             .drafted(requests, pass, picked, answers);
@@ -3309,7 +3311,7 @@ impl super::super::DenseEngine {
     /// (vLLM's row-parallel products), so every rank holds the same proposal rows; rank zero runs the head and the pick
     /// and answers the proposals, every other rank answers none, once its card has passed the pass and its exchange stood
     /// whole.
-    pub(crate) fn gemma4_draft_pass(
+    pub(crate) fn layered_draft_pass(
         &mut self,
         drafting: &[(usize, usize, u32)],
         want: usize,
@@ -3320,7 +3322,7 @@ impl super::super::DenseEngine {
             group,
             ..
         } = self;
-        let group: Option<&super::super::DenseRank> = group.as_ref();
+        let group: Option<&super::DenseRank> = group.as_ref();
         // a share's partial sum of `elements` values, the group's sum in place behind the launches before it
         let group_sum = |partial: &DeviceBuffer, elements: u32, stream: &Stream| -> R<()> {
             match group {
@@ -3332,7 +3334,7 @@ impl super::super::DenseEngine {
                 None => Ok(()),
             }
         };
-        let super::super::DenseProgram::Gemma4(gemma) = program else {
+        let super::DenseProgram::Gemma4(gemma) = program else {
             return Err(refused("no Gemma 4 program"));
         };
         let gemma: &mut Gemma4Part = gemma;
@@ -3369,8 +3371,8 @@ impl super::super::DenseEngine {
         drafter.compact(stream, requests, want)?;
         let read = (requests * want) as u32;
         let output_norm = drafter.vector(DFlashVector::OutputNorm, 0)?;
-        let k = &gemma.kernels;
-        let rows = super::rows_view(&w.compact, shape.model_dim as u32 * 4, 0, read)?;
+        let greedy = gemma.greedy_pick();
+        let rows = rows_view(&w.compact, shape.model_dim as u32 * 4, 0, read)?;
         let window_bytes = read as usize * PICK_RECORD_BYTES;
         let pick = greedy_pick::launch_config(read).ok_or("the drafter's pick launch")?;
         let mut bases = Vec::new();
@@ -3398,7 +3400,7 @@ impl super::super::DenseEngine {
                         Some(stream),
                     )?;
                 }
-                k.greedy_pick.launch(
+                greedy.launch(
                     pick.grid,
                     pick.block,
                     0,
@@ -3735,7 +3737,7 @@ mod tests {
         let vocabulary = 262_144_usize;
         let (shape, _) = test_drafter(256, 262_144);
         let (rows, words) = head_logits(&shape);
-        let align = super::super::HEAD_WINDOW_ALIGN as usize;
+        let align = HEAD_WINDOW_ALIGN as usize;
         assert_eq!(head_window(&shape, 15), 65_536);
         assert_eq!(head_window(&shape, rows), HEAD_WINDOW_WORDS);
         for read in 1..=rows {
@@ -3813,7 +3815,7 @@ mod tests {
         let (mut shape, _) = test_drafter(5_376, 262_144);
         shape.hidden_dim = 10_752;
         let price = |rank, ranks| {
-            gemma4_drafter_device_bytes(&shape, (39, 256, 262_144), (rank, ranks), false, false)
+            drafter_device_bytes(&shape, (39, 256, 262_144), (rank, ranks), false, false)
         };
         let whole = price(0, 1).expect("the whole drafter");
         let (first, second) = (
@@ -3821,7 +3823,7 @@ mod tests {
             price(1, 2).expect("rank one"),
         );
         assert!(first < whole && second < whole, "{first} {second} {whole}");
-        let head = gemma4_drafter_buffer_sizes(
+        let head = drafter_buffer_sizes(
             crate::engine::DrafterShare::of(&shape, 0, 2)
                 .expect("a share")
                 .shape(),
@@ -3829,7 +3831,7 @@ mod tests {
             (false, true),
         )
         .len()
-            - gemma4_drafter_buffer_sizes(
+            - drafter_buffer_sizes(
                 crate::engine::DrafterShare::of(&shape, 1, 2)
                     .expect("a share")
                     .shape(),

@@ -4,7 +4,7 @@
 //              (`dense::DenseEngine`): table rows, steps, logits and the key/value block images go to the engine;
 //              it holds no recurrent state, so a seat's reset is a bounds check, its snapshot page is empty, a verify
 //              pass is a decode step over the proposed rows, and only Gemma 4's program hosts a drafter (its DFlash
-//              drafter, `dense_gemma4_dflash.rs`).
+//              drafter, `dense_dflash.rs`).
 // Example: let served = ServedModel::new(dense_engine, &shape, &limits)?;
 // =============================================================================
 
@@ -440,7 +440,7 @@ impl StepEngine for DenseEngine {
             })
             .collect();
         Self::step(self, &rows, 1)?;
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             for run in runs {
                 // a run of one row is committed by the host with no word to the engine
                 if run.tokens.len() > 1 {
@@ -460,7 +460,7 @@ impl StepEngine for DenseEngine {
         for &(slot, _) in commits {
             self.check_seat(slot as usize)?;
         }
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             for &(slot, kept) in commits {
                 drafter.commit(slot as usize, kept);
             }
@@ -469,7 +469,7 @@ impl StepEngine for DenseEngine {
     }
 
     fn cancel_verify(&mut self, slot: u32) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter.cancel(slot as usize);
         }
     }
@@ -480,15 +480,15 @@ impl StepEngine for DenseEngine {
         if !shape.has_layer_windows() {
             return Err(dense_refuses("the DFlash drafter"));
         }
-        self.attach_gemma4_drafter(shape, image)
+        self.attach_layered_drafter(shape, image)
     }
 
     fn detach_dflash(&mut self) {
-        self.detach_gemma4_drafter();
+        self.detach_layered_drafter();
     }
 
     fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
-        self.gemma4_drafter().is_some_and(|drafter| {
+        self.layered_drafter().is_some_and(|drafter| {
             let contexts = drafter.contexts();
             contexts.held(slot) == Some(positions) && contexts.window_ready(slot, positions)
         })
@@ -496,42 +496,42 @@ impl StepEngine for DenseEngine {
 
     /// A block less its anchor.
     fn dflash_block(&self) -> usize {
-        self.gemma4_drafter()
+        self.layered_drafter()
             .map_or(0, |drafter| drafter.shape().block_size - 1)
     }
 
     /// A seat attached to a prefix the drafter never saw: its context starts where the seat stands.
     fn dflash_start_at(&mut self, slot: usize, position: usize) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter.start_at(slot, position);
         }
     }
 
     fn dflash_release(&mut self, slot: usize) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter.release(slot);
         }
     }
 
     fn dflash_let_go(&mut self, slot: usize) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter.let_go_for_good(slot);
         }
     }
 
     fn dflash_take_in(&mut self, slot: usize) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter.take_in_let_go(slot);
         }
     }
 
     fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
-        self.gemma4_drafter()
+        self.layered_drafter()
             .and_then(|drafter| drafter.contexts().chain_refusal(slot, position, 0))
     }
 
     fn dflash_expect(&mut self, slot: usize, first: usize, tokens: &[u32], greedy: Option<&[u32]>) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter
                 .contexts_mut()
                 .expect_run(slot, first, tokens, greedy);
@@ -539,7 +539,7 @@ impl StepEngine for DenseEngine {
     }
 
     fn dflash_expect_after(&mut self, slot: usize, position: usize, pick: u32) {
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter
                 .contexts_mut()
                 .expect_after_row(slot, position, pick);
@@ -547,24 +547,24 @@ impl StepEngine for DenseEngine {
     }
 
     fn drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
-        self.gemma4_drafter_contexts_wanted(promised)
+        self.layered_drafter_contexts_wanted(promised)
     }
 
     fn back_drafter_contexts(&mut self, promised: &[usize]) -> bool {
-        self.back_gemma4_drafter_contexts(promised)
+        self.back_layered_drafter_contexts(promised)
     }
 
     fn drafter_spare_context_bytes(&self) -> u64 {
-        self.gemma4_drafter_spare_bytes()
+        self.layered_drafter_spare_bytes()
     }
 
     fn drafter_leave_out(&mut self, seat: usize, out: bool) -> bool {
-        self.gemma4_drafter_mut()
+        self.layered_drafter_mut()
             .is_some_and(|drafter| drafter.leave_out(seat, out))
     }
 
     fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
-        self.give_back_gemma4_drafter_extents()
+        self.give_back_layered_drafter_extents()
     }
 
     /// Gemma 4's first ask of a round drafts every seat its last verify named, in passes of eight.
@@ -583,7 +583,7 @@ impl StepEngine for DenseEngine {
             .get(seat as usize)
             .copied()
             .ok_or_else(|| EngineError(format!("seat {seat} is outside the drafter's seats")))?;
-        self.gemma4_draft(seat as usize, position, anchor, want)
+        self.layered_draft(seat as usize, position, anchor, want)
     }
 }
 
@@ -2009,7 +2009,7 @@ mod tests {
         };
         let (model_dim, vocabulary) = (engine.shape().hidden as usize, engine.shape().vocabulary);
         let (shape, image) = crate::dense::test_drafter(model_dim, vocabulary);
-        engine.attach_gemma4_drafter(&shape, &image).unwrap();
+        engine.attach_layered_drafter(&shape, &image).unwrap();
         let prompt: Vec<u32> = std::iter::once(2)
             .chain((1..length).map(|i| 1_000 + token_of(31, i, vocabulary - 1_000)))
             .collect();
@@ -2030,14 +2030,14 @@ mod tests {
                     "waiting" => engine.step_prompt(&rows, rows.len()).unwrap(),
                     "in line" => {
                         engine.step_prompt(&rows, rows.len()).unwrap();
-                        engine.gemma4_drafter_queue_waiting().unwrap();
+                        engine.layered_drafter_queue_waiting().unwrap();
                     }
                     _ => engine.step(&rows, rows.len()).unwrap(),
                 }
             }
-            engine.gemma4_drafter_queue_waiting().unwrap();
+            engine.layered_drafter_queue_waiting().unwrap();
             engine.settle().unwrap();
-            let drafter = engine.gemma4_drafter_mut().unwrap();
+            let drafter = engine.layered_drafter_mut().unwrap();
             assert_eq!(
                 drafter.contexts().held(slot as usize),
                 Some(length),
@@ -2087,7 +2087,7 @@ mod tests {
         };
         let (model_dim, vocabulary) = (engine.shape().hidden as usize, engine.shape().vocabulary);
         let (shape, image) = crate::dense::test_drafter(model_dim, vocabulary);
-        engine.attach_gemma4_drafter(&shape, &image).unwrap();
+        engine.attach_layered_drafter(&shape, &image).unwrap();
         let token = |seed: u64, i: usize| 1_000 + token_of(seed, i, vocabulary - 1_000);
         let contexts = |engine: &mut DenseEngine, pair: [u32; 2], asks: bool| -> Vec<Vec<u8>> {
             for (n, &slot) in pair.iter().enumerate() {
@@ -2103,7 +2103,7 @@ mod tests {
             for step in 0..steps {
                 if asks {
                     engine
-                        .gemma4_drafter_mut()
+                        .layered_drafter_mut()
                         .unwrap()
                         .ask_for_test(&pair.map(|slot| slot as usize));
                 }
@@ -2118,9 +2118,9 @@ mod tests {
                     .collect();
                 engine.step(&rows, 1).unwrap();
             }
-            engine.gemma4_drafter_queue_waiting().unwrap();
+            engine.layered_drafter_queue_waiting().unwrap();
             engine.settle().unwrap();
-            let drafter = engine.gemma4_drafter_mut().unwrap();
+            let drafter = engine.layered_drafter_mut().unwrap();
             pair.iter()
                 .map(|&slot| {
                     assert_eq!(

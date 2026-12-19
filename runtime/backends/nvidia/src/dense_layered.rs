@@ -906,7 +906,9 @@ impl DenseEngine {
     ) -> R<bool> {
         let mut segment = self.cut_segment(rows, per_seat, read, budget);
         // (a cut that opens captures past the drafter's first prompt slot, or the pass runs whole)
-        if segment.is_some_and(|(from, _)| from == 0) && !self.gemma4_drafter_holds_a_kept_slot()? {
+        if segment.is_some_and(|(from, _)| from == 0)
+            && !self.layered_drafter_holds_a_kept_slot()?
+        {
             segment = None;
         }
         self.step_prompt_layers(rows, per_seat, read, segment)
@@ -1029,7 +1031,7 @@ impl DenseEngine {
     /// is free again.
     pub(crate) fn give_up_cut(&mut self) {
         self.prompt_cut.kept = None;
-        if let Some(drafter) = self.gemma4_drafter_mut() {
+        if let Some(drafter) = self.layered_drafter_mut() {
             drafter.release_kept();
         }
     }

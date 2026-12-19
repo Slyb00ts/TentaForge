@@ -410,16 +410,6 @@ enum PerLayerProjection {
     Affine(Gemma4Matrix),
 }
 
-#[path = "dense_gemma4_dflash.rs"]
-mod dflash;
-pub(crate) use dflash::drafter_table_registration_bytes;
-#[cfg(test)]
-pub(crate) use dflash::test_drafter;
-pub(crate) use dflash::{Gemma4Drafter, drafter_allocations};
-pub use dflash::{
-    gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes, gemma4_drafter_table_bytes,
-};
-
 /// The step buffers of the program, `max_rows` rows each.
 struct Gemma4Buffers {
     x: DeviceBuffer,
@@ -473,6 +463,16 @@ impl Gemma4Layer {
 }
 
 impl Gemma4Part {
+    /// The program's layers, the bound of a drafter's taps.
+    pub(super) fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The card's greedy pick over a window of a logits row, the kernel a drafter's head picks its proposals with.
+    pub(super) fn greedy_pick(&self) -> &Function {
+        &self.kernels.greedy_pick
+    }
+
     /// **The scopes of plan role 26 this program reads from a load-time `Q8_0` copy**: what the load copied, never what the
     /// plan asked (a release that keeps no `BF16` layer matrix copies none of the layers' scope, a table that is not
     /// `BF16` no head).
@@ -511,7 +511,7 @@ impl DenseEngine {
 pub(super) struct Gemma4Part {
     /// The pool's figures the engine's shared roads read: a lane's slot (a pool pair) a "layer", one key/value head of
     /// the row's elements, the widest feed-forward.
-    shape: DenseShape,
+    pub(super) shape: DenseShape,
     kernels: Gemma4Kernels,
     layers: Vec<Gemma4Layer>,
     /// The word table: the head and the token embedding's gather read this one copy.
@@ -537,14 +537,14 @@ pub(super) struct Gemma4Part {
     epsilon: f32,
     scales: PerLayerScales,
     /// The layer the prefill skip starts at, the layer count where none does.
-    skip_from: usize,
+    pub(super) skip_from: usize,
     buffers: Gemma4Buffers,
     /// **The lanes the pool is laid out by** ([`KvRows::lanes`]: what the seat pool cuts a seat's regions by), the tiles
     /// of the table block each is read in ([`Gemma4Layer::tiles`]) and each further lane's step table and origins.
     lanes: LayeredLanes,
-    /// **Gemma 4's DFlash drafter** where one is attached ([`DenseEngine::attach_gemma4_drafter`]): the pass captures the
+    /// **Gemma 4's DFlash drafter** where one is attached ([`DenseEngine::attach_layered_drafter`]): the pass captures the
     /// layers it reads and the engine appends each pass's rows behind it.
-    drafter: Option<Box<Gemma4Drafter>>,
+    pub(super) drafter: Option<Box<super::LayeredDrafter>>,
     /// **A rank's slice and its record arrays** where the group is cut in sequence slices (ADR-0049 amendment of
     /// 2026-12-12); `None` on one card and on a group cut by key heads.
     slice: Option<Gemma4SliceRecords>,

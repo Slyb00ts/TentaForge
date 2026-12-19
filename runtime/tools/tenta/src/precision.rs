@@ -747,6 +747,23 @@ pub(crate) fn a_listed_decode_may_replace(resolved: &Resolved) -> bool {
         && resolved.decode_activation.is_none()
 }
 
+/// **A listed profile kind's per-token INT8 road** (`backend::INT8_ACTIVATION_ROWS`, Muse Glimmer; the owner's decision
+/// of 2026-12-19, ADR-0050 amendment of 2026-12-19): its prompt and its decode each take the road where nothing was
+/// written of them; an operator's exact decode is asked of the decode's activations too, required, so a backend that
+/// computes the kind on the INT8 road alone refuses it by name rather than run INT8 under an exact plan.
+pub(crate) fn take_listed_int8_token(resolved: &mut Resolved) {
+    if a_listed_default_may_replace(resolved.prompt) {
+        resolved.prompt = (Prompt::Int8Token, Chooser::Model);
+    }
+    if a_listed_decode_may_replace(resolved) {
+        resolved.decode = (Decode::Int8Token, Chooser::Model);
+    } else if resolved.decode == (Decode::Exact, Chooser::Option)
+        && resolved.decode_activation.is_none()
+    {
+        resolved.decode_activation = Some(DecodeActivationFormat::Exact);
+    }
+}
+
 #[must_use]
 pub(crate) fn plan_of(
     resolved: &Resolved,
@@ -1860,6 +1877,12 @@ pub(crate) fn resolve(
         let mut resolved = Resolved::EXACT;
         if opts_out {
             resolved.kv_cache = (KvCache::F16, Chooser::Option);
+        }
+        // `--precision exact` is the operator's word on the prompt and the decode too, as `serve` and `run` read it, so
+        // no default a model or a backend lists (a W8A8, bf16 or per-token INT8 road) replaces them
+        if options.umbrella == Some(Umbrella::Exact) {
+            resolved.prompt = (Prompt::Exact, Chooser::Option);
+            resolved.decode = (Decode::Exact, Chooser::Option);
         }
         if let Some(state) = options.state {
             resolved.state = state;
@@ -5488,17 +5511,13 @@ mod tests {
     /// default, or the decode's `not-computed` dropped.
     #[test]
     fn a_listed_kinds_int8_token_is_a_preferred_int8_pair() {
-        let listed = |written: &[(&str, &str)]| {
-            let mut resolved =
-                resolve(&options(written).unwrap(), &[Q4], true, false).expect("resolved");
-            if a_listed_default_may_replace(resolved.prompt) {
-                resolved.prompt = (Prompt::Int8Token, Chooser::Model);
-            }
-            if a_listed_decode_may_replace(&resolved) {
-                resolved.decode = (Decode::Int8Token, Chooser::Model);
-            }
+        let listed_on = |written: &[(&str, &str)], takes_precision: bool| {
+            let mut resolved = resolve(&options(written).unwrap(), &[Q4], takes_precision, false)
+                .expect("resolved");
+            take_listed_int8_token(&mut resolved);
             resolved
         };
+        let listed = |written: &[(&str, &str)]| listed_on(written, true);
         let road = listed(&[]);
         assert_eq!(road.prompt, (Prompt::Int8Token, Chooser::Model));
         assert_eq!(road.decode, (Decode::Int8Token, Chooser::Model));
@@ -5574,6 +5593,35 @@ mod tests {
         );
         let plan = plan_of(&all_exact, pass_of(&all_exact, None), false, false);
         assert!(plan.iter().all(|entry| entry.encoding != INT8));
+        // an operator's exact decode is required of the decode's activations, native, so a backend that computes the
+        // kind on the INT8 road alone refuses it by name
+        for written in [
+            &[("--decode-precision", "exact")][..],
+            &[("--precision", "exact")][..],
+        ] {
+            let resolved = listed(written);
+            let plan = plan_of(&resolved, pass_of(&resolved, None), false, false);
+            let decode = *plan
+                .iter()
+                .find(|entry| entry.role == role::DECODE_ACTIVATION)
+                .expect("a decode-activation entry");
+            assert_eq!(
+                (decode.encoding, decode.requirement),
+                (Role::NATIVE, Role::REQUIRED),
+                "{written:?}"
+            );
+        }
+        // a command that is `serve` without the socket (`bench`, `gate`) reads `--precision exact` as `serve` does
+        let bench_exact = listed_on(&[("--precision", "exact")], false);
+        assert_eq!(bench_exact.prompt, (Prompt::Exact, Chooser::Option));
+        assert_eq!(bench_exact.decode, (Decode::Exact, Chooser::Option));
+        let plan = plan_of(&bench_exact, pass_of(&bench_exact, None), false, false);
+        assert!(plan.iter().all(|entry| entry.encoding != INT8));
+        let bench = listed_on(&[], false);
+        assert_eq!(
+            (bench.prompt.0, bench.decode.0),
+            (Prompt::Int8Token, Decode::Int8Token)
+        );
     }
 
     /// **`--prompt-precision bf16` is a required `BF16` prompt activation** (ADR-0050 amendment of 2026-12-13: the Metal

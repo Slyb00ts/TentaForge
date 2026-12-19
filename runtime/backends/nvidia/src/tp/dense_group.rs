@@ -26,7 +26,7 @@
 //! target's group, `DFlashQwen3Attention` over `QKVParallelLinear` and `RowParallelLinear`, its context keys and values
 //! the rank's own key heads): each rank holds its query heads, the key heads they read and their contexts and rings, its
 //! steps of the feed-forward, and the context projection whole; a draft pass's output and down products are added over
-//! the ranks by the group's exchange, and rank zero runs the head ([`TensorGroup::gemma4_draft`]).
+//! the ranks by the group's exchange, and rank zero runs the head ([`TensorGroup::layered_draft`]).
 //!
 //! **What the group does not carry.** No one-byte-budget pool (the pools, and the drafter's contexts, are
 //! whole at the cut, the counted road of the hybrid group) and no seat image. A decode step may be left on the cards and greedy steps
@@ -379,7 +379,7 @@ impl TensorGroup<DenseEngine> {
         // (a cut that opens captures past every rank's drafter's first prompt slot, or the pass runs whole)
         if segment.is_some_and(|(from, _)| from == 0)
             && !self
-                .together(DenseEngine::gemma4_drafter_holds_a_kept_slot)?
+                .together(DenseEngine::layered_drafter_holds_a_kept_slot)?
                 .into_iter()
                 .all(|holds| holds)
         {
@@ -605,12 +605,12 @@ impl TensorGroup<DenseEngine> {
     }
 
     /// **Attaches Gemma 4's DFlash drafter split over the ranks**: every rank its share
-    /// ([`DenseEngine::attach_gemma4_drafter`], `DrafterShare` of its rank), each checked to divide before any rank's
+    /// ([`DenseEngine::attach_layered_drafter`], `DrafterShare` of its rank), each checked to divide before any rank's
     /// drafter is given up; a rank that refuses leaves the group with no drafter.
     ///
     /// # Errors
     /// A fenced group, a drafter that does not divide over the group, or a rank's refusal.
-    pub fn attach_gemma4_drafter(
+    pub fn attach_layered_drafter(
         &mut self,
         shape: &tenta_execution_artifact::DFlashShape,
         image: &[u8],
@@ -623,21 +623,21 @@ impl TensorGroup<DenseEngine> {
                 shape.heads, shape.kv_heads, shape.hidden_dim
             )));
         }
-        self.detach_gemma4_drafter();
+        self.detach_layered_drafter();
         let attached = self
             .ranks
             .iter_mut()
-            .try_for_each(|rank| rank.attach_gemma4_drafter(shape, image));
+            .try_for_each(|rank| rank.attach_layered_drafter(shape, image));
         if attached.is_err() {
-            self.detach_gemma4_drafter();
+            self.detach_layered_drafter();
         }
         attached
     }
 
     /// Takes Gemma 4's drafter away from every rank.
-    pub fn detach_gemma4_drafter(&mut self) {
+    pub fn detach_layered_drafter(&mut self) {
         for rank in &mut self.ranks {
-            rank.detach_gemma4_drafter();
+            rank.detach_layered_drafter();
         }
     }
 
@@ -653,14 +653,14 @@ impl TensorGroup<DenseEngine> {
     /// seats go alone (a waiting append its device refused) leaves them so.
     fn drafter_seats_apart(&self) -> Vec<usize> {
         let held = |rank: &DenseEngine, seat: usize| {
-            rank.gemma4_drafter()
+            rank.layered_drafter()
                 .and_then(|drafter| drafter.contexts().held(seat))
         };
         let seats = self
             .ranks
             .iter()
             .filter_map(|rank| {
-                rank.gemma4_drafter()
+                rank.layered_drafter()
                     .map(|drafter| drafter.contexts().seats())
             })
             .max()
@@ -701,12 +701,12 @@ impl TensorGroup<DenseEngine> {
     /// any of them launches**, since a pass waits in the exchange for every rank: where their plans differ, or some ranks
     /// fail to plan and others do not ([`ranks_apart`]), every rank lets the seats go (they draft nothing until they start
     /// again), never a fence; a failure every rank planned alike is settled as [`Self::together`] settles it. Each pass then
-    /// runs on every rank at once ([`DenseEngine::gemma4_draft_pass`]), rank zero's proposals noted on every rank. A rank
+    /// runs on every rank at once ([`DenseEngine::layered_draft_pass`]), rank zero's proposals noted on every rank. A rank
     /// that fails once every rank planned alike fences the group ([`Self::together`]).
     ///
     /// # Errors
     /// A fenced group, a failure every rank planned alike, or a rank's failure in a pass.
-    pub fn gemma4_draft(
+    pub fn layered_draft(
         &mut self,
         seat: usize,
         position: usize,
@@ -716,7 +716,7 @@ impl TensorGroup<DenseEngine> {
         let want = want.clamp(1, tenta_pool_runtime::draft_contexts::DRAFT_BLOCK - 1);
         let requests = [(seat, position, anchor)];
         let plans = self.on_every_rank(move |rank| {
-            rank.gemma4_draft_plan(&[(seat, position, anchor)], want)
+            rank.layered_draft_plan(&[(seat, position, anchor)], want)
                 .map(|plan| (plan.drafting, plan.answers))
         })?;
         if plans.iter().all(Result::is_err) {
@@ -750,13 +750,13 @@ impl TensorGroup<DenseEngine> {
         let most = self
             .ranks
             .first()
-            .map_or(1, DenseEngine::gemma4_draft_pass_requests);
+            .map_or(1, DenseEngine::layered_draft_pass_requests);
         for pass in drafting.chunks(most) {
             let run: Arc<[(usize, usize, u32)]> = pass.into();
-            let picked = self.together(move |rank| rank.gemma4_draft_pass(&run, want))?;
+            let picked = self.together(move |rank| rank.layered_draft_pass(&run, want))?;
             let head = picked.into_iter().next().unwrap_or_default();
             for (rank, answers) in self.ranks.iter_mut().zip(&mut answers) {
-                rank.gemma4_drafted(&requests, pass, head.clone(), answers)?;
+                rank.layered_drafted(&requests, pass, head.clone(), answers)?;
             }
         }
         Ok(answers

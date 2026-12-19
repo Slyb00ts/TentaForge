@@ -21846,12 +21846,7 @@ fn precision_of(
     // **a listed profile kind's per-token INT8 activations** (Muse Glimmer, the owner's decision of 2026-12-19, ADR-0050
     // amendment of 2026-12-19): its prompt and its decode each take the road where nothing was written of it
     if backend::int8_activation_listed(&classes) {
-        if precision::a_listed_default_may_replace(resolved.prompt) {
-            resolved.prompt = (precision::Prompt::Int8Token, precision::Chooser::Model);
-        }
-        if precision::a_listed_decode_may_replace(&resolved) {
-            resolved.decode = (precision::Decode::Int8Token, precision::Chooser::Model);
-        }
+        precision::take_listed_int8_token(&mut resolved);
     }
     let withdrawn =
         may_stream && resolved.prompt == (precision::Prompt::Fp8, precision::Chooser::Model);
