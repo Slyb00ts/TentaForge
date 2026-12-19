@@ -92,8 +92,9 @@ pub(crate) enum DflashImage<'a> {
     ),
 }
 
-/// The candidates a selector rescores for each proposal row.
-const SELECTOR_TOP_K: usize = 16;
+/// The candidates a selector rescores for each proposal row, and the selector's greedy walk over them: the shared
+/// definition every backend reads (a NaN or a negative infinity never wins, and a row with no candidate stops its path).
+use tenta_pool_runtime::selector::{SELECTOR_TOP_K, walk_paths};
 
 impl DflashWeights {
     /// **Builds the drafter's weights from its image's bytes**: the part the card computes with is
@@ -3576,61 +3577,6 @@ fn top_candidates(logits: &[f32], vocabulary: usize, rows: usize) -> (Vec<u32>, 
         }
     });
     (indices, values)
-}
-
-/// **The selector's greedy walk** (the reference's `CandidateSelector.select` at temperature zero):
-/// from each anchor, at each proposal row the candidate whose logit plus
-/// `Σ_r pred[previous][r] · h[r] · succ[candidate][r]` (summed in `f32` in rank order) is largest,
-/// the first among equals, becomes the next token and the next row's predecessor. The codebooks
-/// are `BF16 [vocabulary, rank]` bytes.
-fn walk_paths(
-    anchors: &[u32],
-    want: usize,
-    rank: usize,
-    (indices, values): (&[u32], &[f32]),
-    hidden: &[f32],
-    (predecessor, successor): (&[u8], &[u8]),
-) -> Vec<Vec<u32>> {
-    let code = |table: &[u8], token: u32, r: usize| {
-        let at = 2 * (token as usize * rank + r);
-        f32::from_bits(u32::from(u16::from_le_bytes([table[at], table[at + 1]])) << 16)
-    };
-    let mut paths = Vec::with_capacity(anchors.len());
-    for (slot, anchor) in anchors.iter().enumerate() {
-        let mut previous = *anchor;
-        let mut path = Vec::with_capacity(want);
-        for proposal in 0..want {
-            let row = slot * want + proposal;
-            let h = &hidden[row * rank..(row + 1) * rank];
-            let weighted: Vec<f32> = (0..rank)
-                .map(|r| code(predecessor, previous, r) * h[r])
-                .collect();
-            let mut best: Option<(f32, u32)> = None;
-            for k in 0..SELECTOR_TOP_K {
-                // a candidate at negative infinity is a masked word or the top list's filler (word 0), never one
-                if values[row * SELECTOR_TOP_K + k] == f32::NEG_INFINITY {
-                    continue;
-                }
-                let candidate = indices[row * SELECTOR_TOP_K + k];
-                let mut pairwise = 0.0_f32;
-                for (r, weight) in weighted.iter().enumerate() {
-                    pairwise += weight * code(successor, candidate, r);
-                }
-                let score = values[row * SELECTOR_TOP_K + k] + pairwise;
-                if best.is_none_or(|(top, _)| score > top) {
-                    best = Some((score, candidate));
-                }
-            }
-            // a row with no candidate ends the path: nothing past it is proposed
-            let Some((_, chosen)) = best else {
-                break;
-            };
-            path.push(chosen);
-            previous = chosen;
-        }
-        paths.push(path);
-    }
-    paths
 }
 
 #[cfg(test)]
