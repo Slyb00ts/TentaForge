@@ -6609,6 +6609,13 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         Program::Q4kStepGemmF16 | Program::Q4kStepGemmF16T32 | Program::Q4kStepGemmF16T16 => {
             crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES as u64
         }
+        // **Muse Glimmer's per-token INT8 products** (ADR-0050 amendment of 2026-12-19): the same 144-byte superblock.
+        Program::Q4kInt8T32
+        | Program::Q4kInt8T64
+        | Program::Q4kInt8T128
+        | Program::Q4kInt8D16 => {
+            crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES as u64
+        }
         Program::MlxAffineQ2GemmF16
         | Program::MlxAffineQ2GemmF16T32
         | Program::MlxAffineQ2GemmF16T16
@@ -6698,6 +6705,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::F32Add
         | Program::GatedSiluQ8
         | Program::Q8Quantize
+        | Program::Q4kInt8Quantize
         | Program::RmsBatched
         | Program::RmsSum
         | Program::RotaryBatched

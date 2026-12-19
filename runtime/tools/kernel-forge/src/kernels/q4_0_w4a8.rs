@@ -497,7 +497,7 @@ pub fn write() -> String {
 /// offsets in it, as `f32`, or under `gemm_mxfp4::MIRROR_BF16` rounded to BF16 (`exchange_bf16::round`) two bytes a
 /// value at half the offset: the bytes the exchange's copy or pack would store. `v5` the lane's first token, `v7` its
 /// row, `s11` the output's stride; `s71` holds the exec mask.
-fn mirror(
+pub(crate) fn mirror(
     out: &mut Source,
     tm: usize,
     tn: usize,

@@ -1494,9 +1494,12 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         // **The MLX affine family** (TF-P02-079, ADR-0016 amendment of 2026-10-07): a product per
         // width and shape and one gather, named in `kernels::mlx_affine::PRODUCTS`.
         // **VoxCPM2's `Q4_K` step products** (ADR-0071 amendment of 2026-12-18): one a shape, named in
-        // `kernels::q4k_step::PRODUCTS`.
+        // `kernels::q4k_step::PRODUCTS`. Muse Glimmer's per-token INT8 products (ADR-0050 amendment of 2026-12-19),
+        // named in `kernels::q4k_int8::PRODUCTS`.
         other => {
-            return kernels::q4k_step::source(other).or_else(|| kernels::mlx_affine::source(other));
+            return kernels::q4k_step::source(other)
+                .or_else(|| kernels::q4k_int8::source(other))
+                .or_else(|| kernels::mlx_affine::source(other));
         }
     })
 }
@@ -2135,6 +2138,12 @@ const EVERY: &[(&str, &str)] = &[
     ("q4k-step", "q4k_step_gemm_f16"),
     ("q4k-step-t32", "q4k_step_gemm_f16_t32"),
     ("q4k-step-t16", "q4k_step_gemm_f16_t16"),
+    // **Muse Glimmer's per-token INT8 products** (`kernels::q4k_int8::PRODUCTS`, ADR-0050 amendment of 2026-12-19).
+    ("q4k-int8-quantize", "q4k_int8_quantize"),
+    ("q4k-int8-t32", "q4k_int8_t32"),
+    ("q4k-int8-t64", "q4k_int8_t64"),
+    ("q4k-int8-t128", "q4k_int8_t128"),
+    ("q4k-int8-d16", "q4k_int8_d16"),
     ("mlx-affine-q2", "mlx_affine_q2_gemm_f16"),
     ("mlx-affine-q2-t32", "mlx_affine_q2_gemm_f16_t32"),
     ("mlx-affine-q2-t16", "mlx_affine_q2_gemm_f16_t16"),

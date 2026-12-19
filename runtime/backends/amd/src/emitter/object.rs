@@ -208,28 +208,30 @@ use super::{
     q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
     q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
     q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q4_lone_row_c_program,
-    q4_lone_row_program, q4k_step_gemm_f16_program, q4k_step_gemm_f16_t16_program,
-    q4k_step_gemm_f16_t32_program, q5_gemm_f16_program, q5_gemm_f16_t1_program,
-    q5_gemm_f16_t16_program, q5_gemm_f16_t32_program, q6_gemm_f16_experts_program,
-    q6_gemm_f16_program, q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
-    q6_gemm_f16_t32_program, q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program,
-    q8_gemm_f16_program, q8_gemm_f16_t1_ahead_program, q8_gemm_f16_t1_program,
-    q8_gemm_f16_t16_program, q8_gemm_f16_t32_program, q8_gemv_f16_program, q8_quantize_program,
-    qsa_index_prep_program, qsa_index_scores_program, qsa_index_select_program, rms_apply_program,
-    rms_batched_program, rms_fp8_program, rms_row_program, rms_row_sigmoid_program,
-    rms_row_wide_program, rms_rows_program, rms_rows_sigmoid_program, rms_sum_program,
-    rotary_batched_heads_program, rotary_batched_program, rotary_half_program,
-    rotary_imrope_program, rotary_int4_program, rotary_pair_program, rotary_pairs_table_program,
-    rotary_partial_program, row_mean_program, sampled_pick_program, sigmoid_gate_half_mx_program,
-    silu_half_flat_fp8_program, silu_half_flat_mx_program, silu_half_flat_program,
-    silu_half_mx_program, silu_half_program, speculative_pick_program, stamp_program,
-    stream_attention_program, stream_norm_program, stream_ops_program, stream_ple_conv_program,
-    stream_ple_gate_program, stream_product_bf16_program, sync_probe_program, tr_probe_program,
-    vox_ops_program, w4a8_combine_program, w4a8_down_program, w4a8_down_wmma_program,
-    w4a8_down_wmma16_program, w4a8_gate_up_program, w4a8_gate_up_wmma_program,
-    w4a8_gate_up_wmma16_program, w4a8_quantize_program, w4a8_silu_program, w4a8_tile_x_program,
-    wmma_probe_f16_program, wmma_probe_fp8_program, wmma_probe_iu4_program, wmma_probe_program,
-    wmma_rate_f16_program, wmma_rate_fp8_program, wmma_throughput_program,
+    q4_lone_row_program, q4k_int8_d16_program, q4k_int8_quantize_program, q4k_int8_t32_program,
+    q4k_int8_t64_program, q4k_int8_t128_program, q4k_step_gemm_f16_program,
+    q4k_step_gemm_f16_t16_program, q4k_step_gemm_f16_t32_program, q5_gemm_f16_program,
+    q5_gemm_f16_t1_program, q5_gemm_f16_t16_program, q5_gemm_f16_t32_program,
+    q6_gemm_f16_experts_program, q6_gemm_f16_program, q6_gemm_f16_t1_program,
+    q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program, q6_gemm_f16_t32_program,
+    q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program, q8_gemm_f16_program,
+    q8_gemm_f16_t1_ahead_program, q8_gemm_f16_t1_program, q8_gemm_f16_t16_program,
+    q8_gemm_f16_t32_program, q8_gemv_f16_program, q8_quantize_program, qsa_index_prep_program,
+    qsa_index_scores_program, qsa_index_select_program, rms_apply_program, rms_batched_program,
+    rms_fp8_program, rms_row_program, rms_row_sigmoid_program, rms_row_wide_program,
+    rms_rows_program, rms_rows_sigmoid_program, rms_sum_program, rotary_batched_heads_program,
+    rotary_batched_program, rotary_half_program, rotary_imrope_program, rotary_int4_program,
+    rotary_pair_program, rotary_pairs_table_program, rotary_partial_program, row_mean_program,
+    sampled_pick_program, sigmoid_gate_half_mx_program, silu_half_flat_fp8_program,
+    silu_half_flat_mx_program, silu_half_flat_program, silu_half_mx_program, silu_half_program,
+    speculative_pick_program, stamp_program, stream_attention_program, stream_norm_program,
+    stream_ops_program, stream_ple_conv_program, stream_ple_gate_program,
+    stream_product_bf16_program, sync_probe_program, tr_probe_program, vox_ops_program,
+    w4a8_combine_program, w4a8_down_program, w4a8_down_wmma_program, w4a8_down_wmma16_program,
+    w4a8_gate_up_program, w4a8_gate_up_wmma_program, w4a8_gate_up_wmma16_program,
+    w4a8_quantize_program, w4a8_silu_program, w4a8_tile_x_program, wmma_probe_f16_program,
+    wmma_probe_fp8_program, wmma_probe_iu4_program, wmma_probe_program, wmma_rate_f16_program,
+    wmma_rate_fp8_program, wmma_throughput_program,
 };
 use super::{
     AttentionFlashGemmaFullKernelIr, AttentionFlashGemmaSlidingKernelIr, GeluTanhHalfKernelIr,
@@ -802,6 +804,26 @@ pub(super) fn build_q4k_step_gemm_f16_t32(emitter: Emitter) -> Result<NativeModu
 
 pub(super) fn build_q4k_step_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4k_step_gemm_f16_t16_spec())
+}
+
+pub(super) fn build_q4k_int8_quantize(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_quantize_spec())
+}
+
+pub(super) fn build_q4k_int8_d16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_d16_spec())
+}
+
+pub(super) fn build_q4k_int8_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_t32_spec())
+}
+
+pub(super) fn build_q4k_int8_t64(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_t64_spec())
+}
+
+pub(super) fn build_q4k_int8_t128(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_t128_spec())
 }
 
 pub(super) fn build_mlx_affine_q4_gemm_f16_t1(
@@ -4217,6 +4239,68 @@ fn q4k_step_gemm_f16_t16_spec() -> ModuleSpec {
         )
         .canonical_bytes(),
         program: q4k_step_gemm_f16_t16_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's per-token INT8 quantizer (ADR-0050 amendment of 2026-12-19): each token's scale, its codes and its superblock sums. Highest `v35`, so the granule is 4; single-precision subnormals kept.
+fn q4k_int8_quantize_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-quantize-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 48,
+        compute_pgm_rsrc1: 0xe00f_0004,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.quan", 256, 48).canonical_bytes(),
+        program: q4k_int8_quantize_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's per-token INT8 `Q4_K` product at 16 tokens, a wave sixteen rows loaded straight into its fragments
+/// (ADR-0050 amendment of 2026-12-19). Highest `v225`, so the granule is 28; single-precision subnormals kept (the
+/// fused multiply-adds are IEEE's).
+fn q4k_int8_d16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-d16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 120,
+        compute_pgm_rsrc1: 0xe00f_001c,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.d16\0", 64, 120).canonical_bytes(),
+        program: q4k_int8_d16_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's per-token INT8 `Q4_K` product at 32 tokens (ADR-0050 amendment of 2026-12-19). Highest `v147`, so the granule is 18; single-precision subnormals kept (the fused multiply-adds are IEEE's).
+fn q4k_int8_t32_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-t32-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 120,
+        compute_pgm_rsrc1: 0xe00f_0012,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t32\0", 256, 120).canonical_bytes(),
+        program: q4k_int8_t32_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's per-token INT8 `Q4_K` product at 64 tokens (ADR-0050 amendment of 2026-12-19). Highest `v199`, so the granule is 24; single-precision subnormals kept (the fused multiply-adds are IEEE's).
+fn q4k_int8_t64_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-t64-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 120,
+        compute_pgm_rsrc1: 0xe00f_0018,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t64\0", 256, 120).canonical_bytes(),
+        program: q4k_int8_t64_program().to_vec(),
+    }
+}
+
+/// Muse Glimmer's per-token INT8 `Q4_K` product at 128 tokens (ADR-0050 amendment of 2026-12-19). Highest `v244`, so the granule is 30; single-precision subnormals kept (the fused multiply-adds are IEEE's).
+fn q4k_int8_t128_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-t128-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 120,
+        compute_pgm_rsrc1: 0xe00f_001e,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t128", 256, 120).canonical_bytes(),
+        program: q4k_int8_t128_program().to_vec(),
     }
 }
 
@@ -8695,6 +8779,11 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-q4k-step-gemm-f16-v1" => Ok(q4k_step_gemm_f16_spec()),
         "gfx1201-q4k-step-gemm-f16-t32-v1" => Ok(q4k_step_gemm_f16_t32_spec()),
         "gfx1201-q4k-step-gemm-f16-t16-v1" => Ok(q4k_step_gemm_f16_t16_spec()),
+        "gfx1201-q4k-int8-quantize-v1" => Ok(q4k_int8_quantize_spec()),
+        "gfx1201-q4k-int8-d16-v1" => Ok(q4k_int8_d16_spec()),
+        "gfx1201-q4k-int8-t32-v1" => Ok(q4k_int8_t32_spec()),
+        "gfx1201-q4k-int8-t64-v1" => Ok(q4k_int8_t64_spec()),
+        "gfx1201-q4k-int8-t128-v1" => Ok(q4k_int8_t128_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t1-v1" => Ok(mlx_affine_q4_gemm_f16_t1_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t1c-v1" => Ok(mlx_affine_q4_gemm_f16_t1c_spec()),
         "gfx1201-mlx-affine-q5-gemm-f16-v1" => Ok(mlx_affine_q5_gemm_f16_spec()),

@@ -232,6 +232,9 @@ name = "working-set-prediction"
 required-features = ["amd", "conformance"]
 
 [dependencies]
+# **The per-token INT8 definition and the one-run plane rule** (`tenta_quant::token_int8`, ADR-0050 amendment of
+# 2026-12-19): the Q4_K x INT8 tiles' shapes and the load's admission of a plane read them.
+tenta-quant = { path = "../../crates/quant" }
 # The capacity descriptor only. `default-features = false` leaves the cache runtime — classes,
 # keys, namespaces, the radix tree — out of the execution path, which needs the shape of its cache
 # and nothing else.
@@ -347,7 +350,6 @@ tenta-reference = { path = "../../crates/reference" }
 tenta-backend-cpu = { path = "../cpu", features = ["matrix", "drift-control"] }
 # The JFK clip's log-mel for the Whisper engine's on-card checks (TF-P02-129), as the host computes it.
 tenta-audio = { path = "../../crates/audio" }
-tenta-quant = { path = "../../crates/quant" }
 # The vision tower's CPU oracle (ADR-0065): the on-card checks load the real mmproj through it (its
 # GGUF reading is the workspace's one reader) and compare the engine's rows with its rows; the host
 # builders' unit tests hold the merge order and the position interpolation to its own. A development

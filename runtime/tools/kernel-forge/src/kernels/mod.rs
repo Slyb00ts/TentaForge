@@ -65,6 +65,7 @@ pub mod norm_row;
 pub mod phases;
 pub mod post_norm;
 pub mod q4_0_w4a8;
+pub mod q4k_int8;
 pub mod q4k_step;
 pub mod qsa;
 pub mod recurrence;

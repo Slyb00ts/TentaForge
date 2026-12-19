@@ -377,6 +377,11 @@ mod q4_gemv_rows;
 mod q4_gemv_wave32;
 mod q4_lone_row;
 mod q4_lone_row_c;
+mod q4k_int8_d16;
+mod q4k_int8_quantize;
+mod q4k_int8_t128;
+mod q4k_int8_t32;
+mod q4k_int8_t64;
 mod q4k_step_gemm_f16;
 mod q4k_step_gemm_f16_t16;
 mod q4k_step_gemm_f16_t32;
@@ -640,6 +645,11 @@ pub enum Instruction {
     Q4kStepGemmF16Program,
     Q4kStepGemmF16T32Program,
     Q4kStepGemmF16T16Program,
+    Q4kInt8QuantizeProgram,
+    Q4kInt8D16Program,
+    Q4kInt8T32Program,
+    Q4kInt8T64Program,
+    Q4kInt8T128Program,
     MlxAffineQ4GemmF16T1Program,
     MlxAffineQ4GemmF16T1cProgram,
     MlxAffineQ5GemmF16Program,
@@ -7857,6 +7867,26 @@ impl Emitter {
                 output.extend_from_slice(&q4k_step_gemm_f16_t16::program());
                 return Ok(());
             }
+            Instruction::Q4kInt8QuantizeProgram => {
+                output.extend_from_slice(&q4k_int8_quantize::program());
+                return Ok(());
+            }
+            Instruction::Q4kInt8D16Program => {
+                output.extend_from_slice(&q4k_int8_d16::program());
+                return Ok(());
+            }
+            Instruction::Q4kInt8T32Program => {
+                output.extend_from_slice(&q4k_int8_t32::program());
+                return Ok(());
+            }
+            Instruction::Q4kInt8T64Program => {
+                output.extend_from_slice(&q4k_int8_t64::program());
+                return Ok(());
+            }
+            Instruction::Q4kInt8T128Program => {
+                output.extend_from_slice(&q4k_int8_t128::program());
+                return Ok(());
+            }
             Instruction::MlxAffineQ4GemmF16T1Program => {
                 output.extend_from_slice(&mlx_affine_q4_gemm_f16_t1::program());
                 return Ok(());
@@ -9786,6 +9816,26 @@ impl Emitter {
 
     pub fn emit_q4k_step_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
         object::build_q4k_step_gemm_f16_t16(self)
+    }
+
+    pub fn emit_q4k_int8_quantize(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_quantize(self)
+    }
+
+    pub fn emit_q4k_int8_d16(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_d16(self)
+    }
+
+    pub fn emit_q4k_int8_t32(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_t32(self)
+    }
+
+    pub fn emit_q4k_int8_t64(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_t64(self)
+    }
+
+    pub fn emit_q4k_int8_t128(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_t128(self)
     }
 
     pub fn emit_mlx_affine_q4_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
@@ -11893,6 +11943,26 @@ fn q4k_step_gemm_f16_t32_program() -> [Instruction; 1] {
 
 fn q4k_step_gemm_f16_t16_program() -> [Instruction; 1] {
     [Instruction::Q4kStepGemmF16T16Program]
+}
+
+fn q4k_int8_quantize_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8QuantizeProgram]
+}
+
+fn q4k_int8_d16_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8D16Program]
+}
+
+fn q4k_int8_t32_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8T32Program]
+}
+
+fn q4k_int8_t64_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8T64Program]
+}
+
+fn q4k_int8_t128_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8T128Program]
 }
 
 fn mlx_affine_q4_gemm_f16_t1_program() -> [Instruction; 1] {

@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 259] = [
+pub const COMPARED_ELSEWHERE: [&str; 264] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -230,6 +230,12 @@ pub const COMPARED_ELSEWHERE: [&str; 259] = [
     "Q4kStepGemmF16",
     "Q4kStepGemmF16T32",
     "Q4kStepGemmF16T16",
+    // Muse Glimmer's Q4_K x INT8 products: `q4k_int8_device_tests` holds them to `tenta_quant::token_int8`
+    "Q4kInt8Quantize",
+    "Q4kInt8T32",
+    "Q4kInt8T64",
+    "Q4kInt8T128",
+    "Q4kInt8D16",
     "MlxAffineQ4GemmF16T1",
     "MlxAffineQ4GemmF16T1c",
     "MlxAffineQ5GemmF16",
