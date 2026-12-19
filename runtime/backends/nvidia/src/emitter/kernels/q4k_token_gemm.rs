@@ -37,6 +37,8 @@
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+use super::elementwise::{emit_exp, emit_silu_gate, exp_reference, silu_gate_reference};
+
 use tenta_quant::{Q4_K_BLOCK_BYTES, q4_k_one_run};
 
 /// Elements of a super-block, a run.
@@ -78,6 +80,8 @@ pub enum RunsRefusal {
     IndexOverflow,
     /// More row blocks than a grid's y extent holds.
     TooManyRowBlocks,
+    /// A fused quantiser's row past [`TOKEN_ROW_MOST`] elements.
+    RowTooWide(u32),
 }
 
 fn check_k(k: u32) -> Result<(), RunsRefusal> {
@@ -186,7 +190,6 @@ pub fn quantize_launch_config(k: u32, m: u32) -> Result<LaunchConfig, RunsRefusa
 ///
 /// # Errors
 /// A builder error.
-#[allow(clippy::too_many_lines)]
 pub fn q4k_token_quantize(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "q4k_token_quantize")?;
     k.exact_block([QUANTIZE_THREADS, 1, 1])?;
@@ -204,33 +207,20 @@ pub fn q4k_token_quantize(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("xs")?,
     );
     let kk = k.ld_param("k")?;
-    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
-    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
-    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
-    let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
-    let (tid, tok, lane, warp, i, tmp) = (
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-    );
-    k.line(format!("mov.u32 {tid}, %tid.x;"));
-    k.line(format!("mov.u32 {tok}, %ctaid.x;"));
-    k.line(format!("and.b32 {lane}, {tid}, 31;"));
-    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
-    let (row, at) = (rd(&mut k), rd(&mut k));
-    k.line(format!("mul.wide.u32 {row}, {tok}, {kk};"));
+    let token = emit_token(&mut k, kk);
     // the row's f32 at x + 4 * (tok * K)
-    let xrow = rd(&mut k);
-    k.line(format!("shl.b64 {at}, {row}, 2;"));
+    let (at, xrow) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    k.line(format!("shl.b64 {at}, {}, 2;", token.row));
     k.line(format!("add.u64 {xrow}, {x}, {at};"));
     // ---- amax: each thread its elements tid, tid + 256, ..; NaN kept ----
-    let (amax, v) = (fr(&mut k), fr(&mut k));
-    let more = pr(&mut k);
+    let (amax, v, i) = (
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::B32),
+    );
+    let more = k.reg(RegClass::Pred);
     k.line(format!("mov.b32 {amax}, 0f00000000;"));
-    k.line(format!("mov.u32 {i}, {tid};"));
+    k.line(format!("mov.u32 {i}, {};", token.tid));
     k.line(format!("setp.lt.u32 {more}, {i}, {kk};"));
     k.line(format!("@!{more} bra AMAX_DONE;"));
     k.label("AMAX")?;
@@ -242,43 +232,201 @@ pub fn q4k_token_quantize(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.lt.u32 {more}, {i}, {kk};"));
     k.line(format!("@{more} bra AMAX;"));
     k.label("AMAX_DONE")?;
+    emit_block_max(&mut k, amax, &token, 0, QUANTIZE_THREADS);
+    let s = emit_token_scale(&mut k, amax, &token, xs);
+    emit_units(
+        &mut k,
+        RowSource::Global(xrow),
+        s,
+        kk,
+        &token,
+        [xq, xa],
+        QUANTIZE_THREADS,
+    )?;
+    k.line("ret;");
+    k.finish()
+}
+
+/// A token's block: `tid`, `tok` (`%ctaid.x`), `lane`, `warp` and `row` (`tok * K`, the token's first code).
+struct TokenBlock {
+    tid: Reg,
+    tok: Reg,
+    lane: Reg,
+    warp: Reg,
+    row: Reg,
+}
+
+/// The registers of a token's block over rows of `kk` elements.
+fn emit_token(k: &mut KernelBuilder, kk: Reg) -> TokenBlock {
+    let token = TokenBlock {
+        tid: k.reg(RegClass::B32),
+        tok: k.reg(RegClass::B32),
+        lane: k.reg(RegClass::B32),
+        warp: k.reg(RegClass::B32),
+        row: k.reg(RegClass::B64),
+    };
+    k.line(format!("mov.u32 {}, %tid.x;", token.tid));
+    k.line(format!("mov.u32 {}, %ctaid.x;", token.tok));
+    k.line(format!("and.b32 {}, {}, 31;", token.lane, token.tid));
+    k.line(format!("shr.u32 {}, {}, 5;", token.warp, token.tid));
+    k.line(format!("mul.wide.u32 {}, {}, {kk};", token.row, token.tok));
+    token
+}
+
+/// Every thread's `amax` folded into the block's maximum, a NaN kept: the warp's butterfly, then the eight warps' words
+/// through the shared words at `slot` in ascending order; every thread holds it after.
+fn emit_block_max(k: &mut KernelBuilder, amax: Reg, token: &TokenBlock, slot: u32, threads: u32) {
+    let v = k.reg(RegClass::F32);
     for off in [16, 8, 4, 2, 1] {
         k.line(format!(
             "shfl.sync.bfly.b32 {v}, {amax}, {off}, 31, 0xffffffff;"
         ));
         k.line(format!("max.NaN.f32 {amax}, {amax}, {v};"));
     }
-    let (sb, first) = (r(&mut k), pr(&mut k));
+    let (sb, tmp, first) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::Pred),
+    );
     k.line(format!("mov.u32 {sb}, smem;"));
-    k.line(format!("setp.eq.u32 {first}, {lane}, 0;"));
-    k.line(format!("mad.lo.u32 {tmp}, {warp}, 4, {sb};"));
-    k.line(format!("@{first} st.shared.f32 [{tmp}], {amax};"));
+    k.line(format!("setp.eq.u32 {first}, {}, 0;", token.lane));
+    k.line(format!("mad.lo.u32 {tmp}, {}, 4, {sb};", token.warp));
+    k.line(format!("@{first} st.shared.f32 [{tmp}+{slot}], {amax};"));
     k.line("bar.sync 0;");
-    k.line(format!("ld.shared.f32 {amax}, [{sb}];"));
-    for w in 1..QUANTIZE_THREADS / 32 {
-        k.line(format!("ld.shared.f32 {v}, [{sb}+{}];", 4 * w));
+    k.line(format!("ld.shared.f32 {amax}, [{sb}+{slot}];"));
+    for w in 1..threads / 32 {
+        k.line(format!("ld.shared.f32 {v}, [{sb}+{}];", slot + 4 * w));
         k.line(format!("max.NaN.f32 {amax}, {amax}, {v};"));
     }
-    // s = f32(f16(max(amax / 127, 2^-24)))
-    let (s, h) = (fr(&mut k), k.reg(RegClass::B16));
+}
+
+/// The token's scale `s = f32(f16(max(amax / 127, 2^-24)))` (`tenta_quant::token_int8_scale`), stored by thread 0 at
+/// `xs[tok]`; its register.
+fn emit_token_scale(k: &mut KernelBuilder, amax: Reg, token: &TokenBlock, xs: Reg) -> Reg {
+    let (s, h) = (k.reg(RegClass::F32), k.reg(RegClass::B16));
+    let (first, at) = (k.reg(RegClass::Pred), k.reg(RegClass::B64));
     k.line(format!("div.rn.f32 {s}, {amax}, 0f42FE0000;"));
     k.line(format!("max.NaN.f32 {s}, {s}, 0f33800000;"));
     k.line(format!("cvt.rn.f16.f32 {h}, {s};"));
     k.line(format!("cvt.f32.f16 {s}, {h};"));
-    k.line(format!("setp.eq.u32 {first}, {tid}, 0;"));
-    k.line(format!("mul.wide.u32 {at}, {tok}, 4;"));
+    k.line(format!("setp.eq.u32 {first}, {}, 0;", token.tid));
+    k.line(format!("mul.wide.u32 {at}, {}, 4;", token.tok));
     k.line(format!("add.u64 {at}, {at}, {xs};"));
     k.line(format!("@{first} st.global.f32 [{at}], {s};"));
-    // ---- the pieces: unit u (16 bytes) of K / 16, tid + 256 j; a run's sixteen units are sixteen aligned lanes ----
-    let (units, u, ok, piece, run, t4, base) = (
-        r(&mut k),
-        r(&mut k),
-        pr(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
-        r(&mut k),
+    s
+}
+
+/// The inverse root of a row's mean square from every thread's `partial` (its elements' squares in ascending order): the
+/// warp's butterfly by `add.rn`, the [`FUSED_THREADS`]` / 32` warp sums through the shared words at `slot` added in
+/// ascending order from `+0`, `div.rn` by `float(W)`, `add.rn eps`, `sqrt.rn`, `div.rn 1 / root`
+/// ([`token_rms_reference`]'s order); every thread holds it after.
+fn emit_norm_inverse(
+    k: &mut KernelBuilder,
+    partial: Reg,
+    token: &TokenBlock,
+    count: Reg,
+    eps: Reg,
+    slot: u32,
+) -> Reg {
+    let (peer, total, value, inverse) = (
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
     );
+    let (at, leader) = (k.reg(RegClass::B32), k.reg(RegClass::Pred));
+    for offset in [16, 8, 4, 2, 1] {
+        k.line(format!(
+            "shfl.sync.bfly.b32 {peer}, {partial}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("add.rn.f32 {partial}, {partial}, {peer};"));
+    }
+    k.line(format!("setp.eq.u32 {leader}, {}, 0;", token.lane));
+    k.line(format!("mov.u32 {at}, smem;"));
+    k.line(format!("mad.lo.u32 {at}, {}, 4, {at};", token.warp));
+    k.line(format!("@{leader} st.shared.f32 [{at}+{slot}], {partial};"));
+    k.line("bar.sync 0;");
+    k.line(format!("mov.u32 {at}, smem;"));
+    k.line(format!("mov.b32 {total}, 0f00000000;"));
+    for word in 0..FUSED_THREADS / 32 {
+        k.line(format!(
+            "ld.shared.f32 {value}, [{at}+{}];",
+            slot + 4 * word
+        ));
+        k.line(format!("add.rn.f32 {total}, {total}, {value};"));
+    }
+    k.line(format!("cvt.rn.f32.u32 {value}, {count};"));
+    k.line(format!("div.rn.f32 {total}, {total}, {value};"));
+    k.line(format!("add.rn.f32 {total}, {total}, {eps};"));
+    k.line(format!("sqrt.rn.f32 {total}, {total};"));
+    k.line(format!("div.rn.f32 {inverse}, 0f3F800000, {total};"));
+    inverse
+}
+
+/// **A row's norm as the fused quantisers form it**: thread `t` of [`FUSED_THREADS`] sums the squares of elements
+/// `t, t + T, ..` in ascending order (each square rounded, then added), each warp's 32 partials folded by the butterfly
+/// (offsets 16, 8, 4, 2, 1), the warp sums added in ascending order from `+0`, the mean `total / W`, then
+/// `1 / sqrt(mean + eps)`, and each element `v * inverse`, then times its gain where one is given.
+#[must_use]
+pub fn token_rms_reference(row: &[f32], gain: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let threads = FUSED_THREADS as usize;
+    let partial: Vec<f32> = (0..threads)
+        .map(|t| {
+            row.iter()
+                .skip(t)
+                .step_by(threads)
+                .fold(0.0_f32, |sum, v| sum + v * v)
+        })
+        .collect();
+    let total = partial
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .fold(0.0_f32, |total, warp| {
+            let mut lanes = warp.to_vec();
+            for offset in [16usize, 8, 4, 2, 1] {
+                let before = lanes.clone();
+                for (l, lane) in lanes.iter_mut().enumerate() {
+                    *lane = before[l] + before[l ^ offset];
+                }
+            }
+            total + lanes[0]
+        });
+    let inverse = 1.0 / (total / row.len() as f32 + eps).sqrt();
+    match gain {
+        Some(gain) => row.iter().zip(gain).map(|(v, g)| v * inverse * g).collect(),
+        None => row.iter().map(|v| v * inverse).collect(),
+    }
+}
+
+/// Where a quantiser's units read the row's `f32` values.
+#[derive(Clone, Copy)]
+enum RowSource {
+    /// The row's first element in global memory.
+    Global(Reg),
+    /// The row's first element in shared memory (a 32-bit shared address).
+    Shared(Reg),
+}
+
+/// The row's codes and run sums under scale `s` (the module's *Layouts*): unit `u` (16 bytes) of `K / 16`, `tid + T j`
+/// over the block's `threads` `T`,
+/// a run's sixteen units sixteen aligned lanes, each code `clamp(rni(x / s), ±127)` (`tenta_quant::token_int8_code`),
+/// each run's sum reduced over its sixteen lanes.
+fn emit_units(
+    k: &mut KernelBuilder,
+    source: RowSource,
+    s: Reg,
+    kk: Reg,
+    token: &TokenBlock,
+    [xq, xa]: [Reg; 2],
+    threads: u32,
+) -> Result<(), EmitError> {
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let (units, u, piece, run, t4, base, tmp) = (r(k), r(k), r(k), r(k), r(k), r(k), r(k));
+    let (ok, more) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    let at = k.reg(RegClass::B64);
+    let tid = token.tid;
     k.line(format!("shr.u32 {units}, {kk}, 4;"));
     k.line(format!("mov.u32 {u}, {tid};"));
     k.label("UNIT")?;
@@ -291,23 +439,30 @@ pub fn q4k_token_quantize(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("shl.b32 {base}, {run}, 8;"));
     k.line(format!("mad.lo.u32 {base}, {tmp}, 64, {base};"));
     k.line(format!("mad.lo.u32 {base}, {t4}, 4, {base};"));
-    let words = [0; 4].map(|_| r(&mut k));
-    let sum = r(&mut k);
+    let words = [0; 4].map(|_| r(k));
+    let sum = r(k);
+    let shared_at = r(k);
     k.line(format!("mov.u32 {sum}, 0;"));
+    match source {
+        RowSource::Global(xrow) => k.line(format!("mad.wide.u32 {at}, {base}, 4, {xrow};")),
+        RowSource::Shared(srow) => k.line(format!("mad.lo.u32 {shared_at}, {base}, 4, {srow};")),
+    };
     for (wi, word) in words.iter().enumerate() {
-        let vals = [0; 4].map(|_| fr(&mut k));
-        k.line(format!("mad.wide.u32 {at}, {base}, 4, {xrow};"));
-        k.line(format!(
-            "@{ok} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{at}+{}];",
-            vals[0],
-            vals[1],
-            vals[2],
-            vals[3],
-            64 * wi
-        ));
+        let vals = [0; 4].map(|_| fr(k));
+        let list = format!("{{{}, {}, {}, {}}}", vals[0], vals[1], vals[2], vals[3]);
+        match source {
+            RowSource::Global(_) => k.line(format!(
+                "@{ok} ld.global.nc.v4.f32 {list}, [{at}+{}];",
+                64 * wi
+            )),
+            RowSource::Shared(_) => k.line(format!(
+                "@{ok} ld.shared.v4.f32 {list}, [{shared_at}+{}];",
+                64 * wi
+            )),
+        };
         k.line(format!("mov.u32 {word}, 0;"));
         for (bi, val) in vals.iter().enumerate() {
-            let (y, q) = (fr(&mut k), r(&mut k));
+            let (y, q) = (fr(k), r(k));
             k.line(format!("div.rn.f32 {y}, {val}, {s};"));
             k.line(format!("cvt.rni.s32.f32 {q}, {y};"));
             k.line(format!("min.s32 {q}, {q}, 127;"));
@@ -319,35 +474,397 @@ pub fn q4k_token_quantize(target: Target) -> Result<PtxKernel, EmitError> {
     }
     // the unit's 16 bytes at xq + tok * K + 16 u
     k.line(format!("mul.wide.u32 {at}, {u}, 16;"));
-    k.line(format!("add.u64 {at}, {at}, {row};"));
+    k.line(format!("add.u64 {at}, {at}, {};", token.row));
     k.line(format!("add.u64 {at}, {at}, {xq};"));
     k.line(format!(
         "@{ok} st.global.v4.u32 [{at}], {{{}, {}, {}, {}}};",
         words[0], words[1], words[2], words[3]
     ));
-    let other = r(&mut k);
+    let other = r(k);
     for off in [8, 4, 2, 1] {
         k.line(format!(
             "shfl.sync.bfly.b32 {other}, {sum}, {off}, 31, 0xffffffff;"
         ));
         k.line(format!("add.s32 {sum}, {sum}, {other};"));
     }
-    let (lead, sf) = (pr(&mut k), fr(&mut k));
+    let (lead, sf) = (k.reg(RegClass::Pred), fr(k));
     k.line(format!("and.b32 {tmp}, {u}, 15;"));
     k.line(format!("setp.eq.and.u32 {lead}, {tmp}, 0, {ok};"));
     k.line(format!("cvt.rn.f32.s32 {sf}, {sum};"));
     // xa[tok * (K / 256) + run]
     k.line(format!("shr.u32 {tmp}, {kk}, 8;"));
-    k.line(format!("mad.lo.u32 {tmp}, {tok}, {tmp}, {run};"));
+    k.line(format!("mad.lo.u32 {tmp}, {}, {tmp}, {run};", token.tok));
     k.line(format!("mad.wide.u32 {at}, {tmp}, 4, {xa};"));
     k.line(format!("@{lead} st.global.f32 [{at}], {sf};"));
     // every thread turns together, so the shuffles see whole warps: the loop runs while any unit of the warp's turn is left
-    k.line(format!("add.u32 {u}, {u}, {QUANTIZE_THREADS};"));
+    k.line(format!("add.u32 {u}, {u}, {threads};"));
     k.line(format!("sub.u32 {tmp}, {u}, {tid};"));
     k.line(format!("setp.lt.u32 {more}, {tmp}, {units};"));
     k.line(format!("@{more} bra UNIT;"));
+    Ok(())
+}
+
+/// The most elements of a row the fused quantisers ([`token_norm_quantize`], [`token_gate_quantize`]) hold in shared
+/// memory: 24,576 (96 KiB beside the 384 bytes of reduction words, within sm_86's 99 KiB a block).
+pub const TOKEN_ROW_MOST: u32 = 24_576;
+
+/// Threads of a fused quantiser's block (one block a token): 32 warps, so a lone decode token's row is walked by a whole
+/// SM's warps and a prompt's blocks fill an SM though each holds its row in shared memory.
+pub const FUSED_THREADS: u32 = 1024;
+
+/// Bytes of one reduction's words: a word a warp of [`FUSED_THREADS`].
+const WARP_WORDS: u32 = 4 * FUSED_THREADS / 32;
+
+/// Bytes of reduction words ahead of a fused quantiser's row in shared memory: the two norms' (at 0 and
+/// [`WARP_WORDS`]) and the maximum's (at `2 WARP_WORDS`).
+const FUSED_WORDS: u32 = 3 * WARP_WORDS;
+
+/// What [`token_norm_quantize`] quantises: a residual row's norm, after what update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenNorm {
+    /// `rms(x, eps) * gain`: the output norm before the head, or a layer's input norm of a stream already formed.
+    Plain,
+    /// `x = rms(x, eps)` written back (Muse's normed embedding, no gain), then `rms(x, eps) * gain`: the first layer.
+    Entry,
+    /// `x += rms(u, post_eps) * post_gain` written back (a sandwich norm's output added to the stream), then
+    /// `rms(x, eps) * gain`: after the attention's output projection and after the feed-forward's down projection.
+    Sandwich,
+}
+
+impl TokenNorm {
+    const fn mark(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Entry => "entry",
+            Self::Sandwich => "sandwich",
+        }
+    }
+}
+
+/// What [`token_gate_quantize`] quantises: a gated row of two operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenGate {
+    /// `(g * sigmoid(g)) * v`: the feed-forward's SwiGLU, `g` the gate's and `v` the up projection's row
+    /// (`super::elementwise::silu_gate_reference`).
+    Silu,
+    /// `v * sigmoid(g)`, `sigmoid(g) = 1 / (1 + exp(-g))`: the attention's output gate, `v` the attended row and `g` the
+    /// gate projection's.
+    Sigmoid,
+}
+
+impl TokenGate {
+    const fn mark(self) -> &'static str {
+        match self {
+            Self::Silu => "silu",
+            Self::Sigmoid => "sigmoid",
+        }
+    }
+}
+
+/// The launch of a fused quantiser over `m` tokens of `w` elements: block `(1024, 1, 1)`, grid `(M, 1, 1)`, the row and
+/// the reduction words in dynamic shared memory.
+///
+/// # Errors
+/// [`RunsRefusal`]: a `w` that is not whole runs or past [`TOKEN_ROW_MOST`], no token, or codes past a 32-bit index.
+pub fn fused_launch_config(w: u32, m: u32) -> Result<LaunchConfig, RunsRefusal> {
+    check_k(w)?;
+    if w > TOKEN_ROW_MOST {
+        return Err(RunsRefusal::RowTooWide(w));
+    }
+    let mut config = quantize_launch_config(w, m)?;
+    config.block = [FUSED_THREADS, 1, 1];
+    config.dynamic_shared_bytes = FUSED_WORDS + 4 * w;
+    Ok(config)
+}
+
+/// Builds `q4k_token_{plain,entry,sandwich}_norm` for `target`: parameters `x, u, post_gain, gain, xq, xa, xs, w, eps,
+/// post_eps` (`x` and `u` `[M][W]` f32, the gains `[W]`, the outputs the module's *Layouts* over `W`), one block of
+/// [`FUSED_THREADS`] threads a token. The norm's order is [`token_rms_reference`]'s (thread `t` sums the squares of
+/// elements `t, t + 1024, ..` by `mul.rn` then `add.rn`, each warp's butterfly, the 32 warp sums ascending, `div.rn` by
+/// `W`, `add.rn eps`, `sqrt.rn`, `div.rn 1 / root`, each element `(v * inverse) * gain`), so a row is its bits; the
+/// normed row is held in shared memory, its maximum taken, and it is
+/// quantised as [`q4k_token_quantize`] quantises a row: the shared definition's codes, run sums and scale of those
+/// values. `Plain` reads neither `u` nor `post_gain`; `Entry` reads no `u` and no `post_gain` and writes `x` back;
+/// `Sandwich` writes `x` back. Launch [`fused_launch_config`].
+///
+/// # Errors
+/// A builder error.
+pub fn token_norm_quantize(target: Target, form: TokenNorm) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, &format!("q4k_token_{}_norm", form.mark()))?;
+    k.exact_block([FUSED_THREADS, 1, 1])?;
+    k.shared(0, FUSED_WORDS + 4 * TOKEN_ROW_MOST);
+    for name in ["x", "u", "post_gain", "gain", "xq", "xa", "xs"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("w", ArgKind::U32)?;
+    k.param("eps", ArgKind::F32)?;
+    k.param("post_eps", ArgKind::F32)?;
+    let (x, u, post_gain, gain) = (
+        k.ld_param("x")?,
+        k.ld_param("u")?,
+        k.ld_param("post_gain")?,
+        k.ld_param("gain")?,
+    );
+    let (xq, xa, xs) = (k.ld_param("xq")?, k.ld_param("xa")?, k.ld_param("xs")?);
+    let (w, eps, post_eps) = (
+        k.ld_param("w")?,
+        k.ld_param("eps")?,
+        k.ld_param("post_eps")?,
+    );
+    let token = emit_token(&mut k, w);
+    let (xrow, urow, at, ga) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
+    k.line(format!("shl.b64 {at}, {}, 2;", token.row));
+    k.line(format!("add.u64 {xrow}, {x}, {at};"));
+    k.line(format!("add.u64 {urow}, {u}, {at};"));
+    let (srow, sat, i) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    k.line(format!("mov.u32 {srow}, smem;"));
+    k.line(format!("add.u32 {srow}, {srow}, {FUSED_WORDS};"));
+    let (partial, v, g, square) = (
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+    );
+    let more = k.reg(RegClass::Pred);
+    let tid = token.tid;
+    // one strided walk of the row: `body` at element `i` (`at` its byte offset in a row of f32, `sat` its shared address)
+    let walk = |k: &mut KernelBuilder,
+                name: &str,
+                body: &dyn Fn(&mut KernelBuilder)|
+     -> Result<(), EmitError> {
+        k.line(format!("mov.u32 {i}, {tid};"));
+        k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+        k.line(format!("@!{more} bra {name}_DONE;"));
+        k.label(name)?;
+        k.line(format!("mul.wide.u32 {at}, {i}, 4;"));
+        k.line(format!("mad.lo.u32 {sat}, {i}, 4, {srow};"));
+        body(k);
+        k.line(format!("add.u32 {i}, {i}, {FUSED_THREADS};"));
+        k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+        k.line(format!("@{more} bra {name};"));
+        k.label(&format!("{name}_DONE"))?;
+        Ok(())
+    };
+    // the squares of the row the first norm reads (`u` for a sandwich, `x` otherwise)
+    let first_row = if form == TokenNorm::Sandwich {
+        urow
+    } else {
+        xrow
+    };
+    k.line(format!("mov.b32 {partial}, 0f00000000;"));
+    walk(&mut k, "SQUARES", &|k| {
+        k.line(format!("add.u64 {ga}, {first_row}, {at};"));
+        k.line(format!("ld.global.f32 {v}, [{ga}];"));
+        k.line(format!("mul.rn.f32 {square}, {v}, {v};"));
+        k.line(format!("add.rn.f32 {partial}, {partial}, {square};"));
+    })?;
+    let first_eps = if form == TokenNorm::Sandwich {
+        post_eps
+    } else {
+        eps
+    };
+    let inverse = emit_norm_inverse(&mut k, partial, &token, w, first_eps, 0);
+    if form != TokenNorm::Plain {
+        // the stream's update, written back and held in shared memory, and its squares
+        k.line(format!("mov.b32 {partial}, 0f00000000;"));
+        walk(&mut k, "UPDATE", &|k| {
+            if form == TokenNorm::Sandwich {
+                k.line(format!("add.u64 {ga}, {urow}, {at};"));
+                k.line(format!("ld.global.f32 {v}, [{ga}];"));
+                k.line(format!("add.u64 {ga}, {post_gain}, {at};"));
+                k.line(format!("ld.global.nc.f32 {g}, [{ga}];"));
+                k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
+                k.line(format!("mul.rn.f32 {v}, {v}, {g};"));
+                k.line(format!("add.u64 {ga}, {xrow}, {at};"));
+                k.line(format!("ld.global.f32 {g}, [{ga}];"));
+                k.line(format!("add.rn.f32 {v}, {g}, {v};"));
+            } else {
+                k.line(format!("add.u64 {ga}, {xrow}, {at};"));
+                k.line(format!("ld.global.f32 {v}, [{ga}];"));
+                k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
+            }
+            k.line(format!("st.global.f32 [{ga}], {v};"));
+            k.line(format!("st.shared.f32 [{sat}], {v};"));
+            k.line(format!("mul.rn.f32 {square}, {v}, {v};"));
+            k.line(format!("add.rn.f32 {partial}, {partial}, {square};"));
+        })?;
+    }
+    let inverse = if form == TokenNorm::Plain {
+        inverse
+    } else {
+        emit_norm_inverse(&mut k, partial, &token, w, eps, WARP_WORDS)
+    };
+    // the normed row in shared memory and its maximum
+    let amax = k.reg(RegClass::F32);
+    k.line(format!("mov.b32 {amax}, 0f00000000;"));
+    walk(&mut k, "NORMED", &|k| {
+        if form == TokenNorm::Plain {
+            k.line(format!("add.u64 {ga}, {xrow}, {at};"));
+            k.line(format!("ld.global.f32 {v}, [{ga}];"));
+        } else {
+            k.line(format!("ld.shared.f32 {v}, [{sat}];"));
+        }
+        k.line(format!("add.u64 {ga}, {gain}, {at};"));
+        k.line(format!("ld.global.nc.f32 {g}, [{ga}];"));
+        k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
+        k.line(format!("mul.rn.f32 {v}, {v}, {g};"));
+        k.line(format!("st.shared.f32 [{sat}], {v};"));
+        k.line(format!("abs.f32 {v}, {v};"));
+        k.line(format!("max.NaN.f32 {amax}, {amax}, {v};"));
+    })?;
+    emit_block_max(&mut k, amax, &token, 2 * WARP_WORDS, FUSED_THREADS);
+    let s = emit_token_scale(&mut k, amax, &token, xs);
+    emit_units(
+        &mut k,
+        RowSource::Shared(srow),
+        s,
+        w,
+        &token,
+        [xq, xa],
+        FUSED_THREADS,
+    )?;
     k.line("ret;");
     k.finish()
+}
+
+/// Builds `q4k_token_{silu,sigmoid}_gate` for `target`: parameters `g, v, xq, xa, xs, w, g_row, v_row` (token `t`'s
+/// operands the `w` f32 at `g + 4 t g_row` and `v + 4 t v_row`, so a fused gate-and-up product's halves are read in
+/// place; the outputs the module's *Layouts* over `W`), one block of [`FUSED_THREADS`] threads a token: each element's gated value
+/// ([`TokenGate`]; the exponential `super::elementwise::exp_reference`'s instructions, a NaN kept) held in shared
+/// memory, its maximum taken, and the row quantised as [`q4k_token_quantize`] quantises it. Launch
+/// [`fused_launch_config`].
+///
+/// # Errors
+/// A builder error.
+pub fn token_gate_quantize(target: Target, gate: TokenGate) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, &format!("q4k_token_{}_gate", gate.mark()))?;
+    k.exact_block([FUSED_THREADS, 1, 1])?;
+    k.shared(0, FUSED_WORDS + 4 * TOKEN_ROW_MOST);
+    for name in ["g", "v", "xq", "xa", "xs"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["w", "g_row", "v_row"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (gp, vp) = (k.ld_param("g")?, k.ld_param("v")?);
+    let (xq, xa, xs) = (k.ld_param("xq")?, k.ld_param("xa")?, k.ld_param("xs")?);
+    let (w, g_row, v_row) = (k.ld_param("w")?, k.ld_param("g_row")?, k.ld_param("v_row")?);
+    let token = emit_token(&mut k, w);
+    let (grow, vrow, at) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
+    k.line(format!("mul.wide.u32 {at}, {}, {g_row};", token.tok));
+    k.line(format!("shl.b64 {at}, {at}, 2;"));
+    k.line(format!("add.u64 {grow}, {gp}, {at};"));
+    k.line(format!("mul.wide.u32 {at}, {}, {v_row};", token.tok));
+    k.line(format!("shl.b64 {at}, {at}, 2;"));
+    k.line(format!("add.u64 {vrow}, {vp}, {at};"));
+    let (srow, sat, i) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    k.line(format!("mov.u32 {srow}, smem;"));
+    k.line(format!("add.u32 {srow}, {srow}, {FUSED_WORDS};"));
+    let (gv, vv, amax, mag) = (
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+    );
+    let more = k.reg(RegClass::Pred);
+    k.line(format!("mov.b32 {amax}, 0f00000000;"));
+    k.line(format!("mov.u32 {i}, {};", token.tid));
+    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+    k.line(format!("@!{more} bra GATED_DONE;"));
+    k.label("GATED")?;
+    k.line(format!("mad.wide.u32 {at}, {i}, 4, {grow};"));
+    k.line(format!("ld.global.f32 {gv}, [{at}];"));
+    k.line(format!("mad.wide.u32 {at}, {i}, 4, {vrow};"));
+    k.line(format!("ld.global.f32 {vv}, [{at}];"));
+    let value = match gate {
+        TokenGate::Silu => emit_silu_gate(&mut k, gv, vv),
+        TokenGate::Sigmoid => {
+            let (t, sig, out) = (
+                k.reg(RegClass::F32),
+                k.reg(RegClass::F32),
+                k.reg(RegClass::F32),
+            );
+            k.line(format!("neg.f32 {t}, {gv};"));
+            let e = emit_exp(&mut k, t);
+            k.line(format!("add.rn.f32 {sig}, {e}, 0f3F800000;"));
+            k.line(format!("div.rn.f32 {sig}, 0f3F800000, {sig};"));
+            k.line(format!("mul.rn.f32 {out}, {vv}, {sig};"));
+            out
+        }
+    };
+    k.line(format!("mad.lo.u32 {sat}, {i}, 4, {srow};"));
+    k.line(format!("st.shared.f32 [{sat}], {value};"));
+    k.line(format!("abs.f32 {mag}, {value};"));
+    k.line(format!("max.NaN.f32 {amax}, {amax}, {mag};"));
+    k.line(format!("add.u32 {i}, {i}, {FUSED_THREADS};"));
+    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+    k.line(format!("@{more} bra GATED;"));
+    k.label("GATED_DONE")?;
+    emit_block_max(&mut k, amax, &token, 2 * WARP_WORDS, FUSED_THREADS);
+    let s = emit_token_scale(&mut k, amax, &token, xs);
+    emit_units(
+        &mut k,
+        RowSource::Shared(srow),
+        s,
+        w,
+        &token,
+        [xq, xa],
+        FUSED_THREADS,
+    )?;
+    k.line("ret;");
+    k.finish()
+}
+
+/// The gated row [`token_gate_quantize`] quantises, as the kernel forms it: [`TokenGate::Silu`]
+/// `super::elementwise::silu_gate_reference(g, v)`, [`TokenGate::Sigmoid`] `v * (1 / (1 + exp(-g)))` with
+/// `super::elementwise::exp_reference`.
+#[must_use]
+pub fn token_gate_reference(gate: TokenGate, g: &[f32], v: &[f32]) -> Vec<f32> {
+    g.iter()
+        .zip(v)
+        .map(|(&g, &v)| match gate {
+            TokenGate::Silu => silu_gate_reference(g, v),
+            TokenGate::Sigmoid => v * (1.0 / (exp_reference(-g) + 1.0)),
+        })
+        .collect()
+}
+
+/// The normed row [`token_norm_quantize`] quantises and the stream it leaves in `x`, as the kernel forms them
+/// ([`token_rms_reference`]'s order): `(normed, x after)`.
+#[must_use]
+pub fn token_norm_reference(
+    form: TokenNorm,
+    [x, u, post_gain, gain]: [&[f32]; 4],
+    eps: f32,
+    post_eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let stream = match form {
+        TokenNorm::Plain => x.to_vec(),
+        TokenNorm::Entry => token_rms_reference(x, None, eps),
+        TokenNorm::Sandwich => x
+            .iter()
+            .zip(token_rms_reference(u, Some(post_gain), post_eps))
+            .map(|(x, p)| x + p)
+            .collect(),
+    };
+    (token_rms_reference(&stream, Some(gain), eps), stream)
 }
 
 /// The ring of a tile of `row_tiles` warps and `groups` token groups: `[act, sums, weights, buffer, depth]` (byte offsets in a

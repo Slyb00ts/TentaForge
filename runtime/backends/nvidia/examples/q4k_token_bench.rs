@@ -1,8 +1,9 @@
 // =============================================================================
 // File: q4k_token_bench.rs
 // Description: Times Muse Glimmer's trained product (one-run Q4_K weights against per-token int8 activations,
-//              `q4k_token_gemm`) at its tilings and the per-token quantiser on the card's target at a shape (default Muse's fused gate and up, 39,936 rows of 6,656, 2,048
-//              tokens). Diagnostic.
+//              `q4k_token_gemm`) at its tilings, the per-token quantiser and the fused sandwich-norm and SwiGLU
+//              quantisers on the card's target at a shape (default Muse's fused gate and up, 39,936 rows of 6,656,
+//              2,048 tokens). Diagnostic.
 // Example: cargo run --release -p tenta-backend-nvidia --features nvidia --example q4k_token_bench -- 39936 6656 2048
 // =============================================================================
 
@@ -11,8 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Instant;
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::q4k_token_gemm::{
-        q4k_token_gemm, q4k_token_quantize, quantize_launch_config, repack_q4k_runs,
-        tile_launch_config,
+        TOKEN_ROW_MOST, TokenGate, TokenNorm, fused_launch_config, q4k_token_gemm,
+        q4k_token_quantize, quantize_launch_config, repack_q4k_runs, tile_launch_config,
+        token_gate_quantize, token_norm_quantize,
     };
     use tenta_backend_nvidia::kernel::Target;
     let args: Vec<usize> = std::env::args()
@@ -81,6 +83,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "quantiser {k} x {m}: {:.1} us",
         started.elapsed().as_secs_f64() / f64::from(reps) * 1e6
     );
+    // the fused quantisers over rows of K: the sandwich (x = u = the row, its gains ones) and the SwiGLU (g = v = the row)
+    if k <= TOKEN_ROW_MOST as usize {
+        let ones = card.alloc(k * 4)?;
+        ones.write(
+            &vec![1.0f32; k]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        let fc = fused_launch_config(k as u32, m as u32).map_err(|x| format!("{x:?}"))?;
+        let norm = token_norm_quantize(t, TokenNorm::Sandwich).map_err(e)?;
+        let gate = token_gate_quantize(t, TokenGate::Silu).map_err(e)?;
+        let (nm, gm) = (
+            card.load_ptx(norm.image.text())?,
+            card.load_ptx(gate.image.text())?,
+        );
+        let (nf, gf) = (
+            nm.function(&norm.descriptor.name)?,
+            gm.function(&gate.descriptor.name)?,
+        );
+        let eps = 1e-5f32.to_bits();
+        let sandwich = || {
+            nf.launch(
+                fc.grid,
+                fc.block,
+                fc.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(&xd),
+                    Arg::Ptr(&xd),
+                    Arg::Ptr(&ones),
+                    Arg::Ptr(&ones),
+                    Arg::Ptr(&xq),
+                    Arg::Ptr(&xa),
+                    Arg::Ptr(&xs),
+                    Arg::U32(k as u32),
+                    Arg::U32(eps),
+                    Arg::U32(eps),
+                ],
+                None,
+            )
+        };
+        let swiglu = || {
+            gf.launch(
+                fc.grid,
+                fc.block,
+                fc.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(&xd),
+                    Arg::Ptr(&xd),
+                    Arg::Ptr(&xq),
+                    Arg::Ptr(&xa),
+                    Arg::Ptr(&xs),
+                    Arg::U32(k as u32),
+                    Arg::U32(k as u32),
+                    Arg::U32(k as u32),
+                ],
+                None,
+            )
+        };
+        for (name, launch) in [
+            ("sandwich norm", &sandwich as &dyn Fn() -> Result<(), _>),
+            ("swiglu", &swiglu),
+        ] {
+            launch()?;
+            card.synchronize()?;
+            let started = Instant::now();
+            for _ in 0..reps {
+                launch()?;
+            }
+            card.synchronize()?;
+            println!(
+                "{name} quantiser {k} x {m}: {:.1} us",
+                started.elapsed().as_secs_f64() / f64::from(reps) * 1e6
+            );
+        }
+    }
     // a one-run plane: every block's sub-scales 1, its sub-mins one value
     let mut raw = vec![0u8; n * (k / 256) * 144];
     for block in raw.as_chunks_mut::<144>().0 {
