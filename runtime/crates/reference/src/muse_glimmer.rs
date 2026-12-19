@@ -388,8 +388,9 @@ impl Matrix {
 impl Matrix {
     /// **`W x` under per-token INT8 by the shared chain** (`tenta_quant::q4_k_runs_int8_product`, every backend's
     /// definition: the token's codes, one exact integer sum a run of 256, `fma(ws, S)` and `fma(wm, A)` over the runs in
-    /// order, then `rn(acc * s)`), where the matrix is a `Q4_K` plane of one-run blocks (Meta's file); `None` for any
-    /// other matrix (a re-rounded `Q4_K` such as unsloth's, `BF16`), which reads the codes times the scale through
+    /// order, then `rn(acc * s)`), where the matrix is a `Q4_K` plane of one-run blocks (Meta's file, and unsloth's, whose
+    /// re-rounded runs are still one a block); `None` for any other matrix (a `Q4_K` block of several runs, `BF16`), which
+    /// reads the codes times the scale through
     /// [`dot`] instead. Rows are spread over threads; a row's bits are the chain's alone.
     fn one_run_int8(&self, inputs: &[Vec<f32>]) -> Option<Result<Vec<Vec<f32>>, MuseGlimmerError>> {
         let Rows::Blocks {

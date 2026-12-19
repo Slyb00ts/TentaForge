@@ -252,6 +252,52 @@ fn the_unsloth_ggufs_goldens_hold() {
     let model = MuseGlimmerModel::load_gguf(&file).expect("the model");
     hold("ud-q4_k_xl", &goldens("ud-q4_k_xl", &model));
 }
+
+/// **What the shared INT8 admission answers on each GGUF** (`tenta_quant::q4_k_plane_runs`, ADR-0050 amendment of
+/// 2026-12-19, decision 4): every `Q4_K` plane of the file scanned, the planes it admits counted, and the first refusal
+/// printed. Meta's file is on the trained grid; unsloth's re-rounds its runs' values but keeps every block one run, so
+/// both are admitted whole.
+#[test]
+#[ignore = "reads both 15.7 GB GGUFs; run with --ignored --release"]
+fn the_one_run_rule_on_each_gguf() {
+    // (planes of Q4_K, planes admitted, the first refusal)
+    let scan = |path: &str| {
+        let file = ReferenceGguf::open(path).expect("the GGUF");
+        let names: Vec<String> = file.tensor_names().map(str::to_owned).collect();
+        let (mut planes, mut admitted, mut first) = (0_usize, 0_usize, None);
+        for name in names {
+            let tensor = file.tensor(&name).expect("the tensor");
+            if tensor.quantization != tenta_reference::gguf::ReferenceQuantization::Q4K {
+                continue;
+            }
+            let (rows, columns) = (
+                tensor.rows().expect("rows"),
+                tensor.columns().expect("columns"),
+            );
+            let bytes = file.read_rows(tensor, 0, rows).expect("the plane");
+            planes += 1;
+            match tenta_quant::q4_k_plane_runs(&bytes, rows, columns) {
+                Ok(_) => admitted += 1,
+                Err(refusal) => {
+                    first.get_or_insert_with(|| format!("{name}: {refusal:?}"));
+                }
+            }
+        }
+        println!(
+            "one-run {path}: {admitted} of {planes} Q4_K planes admitted; first refusal {first:?}"
+        );
+        (planes, admitted, first)
+    };
+    let (planes, admitted, _) = scan(meta_file());
+    assert!(planes > 0);
+    assert_eq!(admitted, planes, "Meta's file is on the trained grid");
+    let (planes, admitted, _) = scan(unsloth_file());
+    assert!(planes > 0);
+    assert_eq!(
+        admitted, planes,
+        "unsloth's re-rounded runs are still one run a block"
+    );
+}
 /// **The BF16 release's goldens** (about 62 GB of host memory: every matrix held as its BF16 words).
 #[test]
 #[ignore = "reads the 61 GB BF16 release and runs three prompts on the CPU oracle; run with --ignored --release"]

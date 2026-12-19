@@ -3785,8 +3785,9 @@ fn muse_glimmer_answers_the_oracles_goldens() {
 /// oracle's per-token INT8 reading with its attention in half: every product's input and the head's read
 /// as `tenta_quant::token_int8`, the attention's queries, keys and values as half, as this device reads them). A
 /// half-precision attention moves the products' codes and the move grows layer by layer, so no listed logit is held
-/// (the worst is printed): every greedy token is the golden's where its top-two gap is at least [`INT8_TIE`] (the
-/// coordinator's ruling of 2026-12-19; the per-class digests hold the road's bits, the quality texts its likelihood).
+/// (the worst is printed): every greedy token is the golden's where the golden's top-two gap and the device's own are
+/// both at least [`INT8_TIE`] (the coordinator's rulings of 2026-12-19; the per-class digests hold the road's bits, the
+/// quality texts its likelihood).
 ///
 /// **Mutation.** Turn the road off (the exact road's rows against the INT8 goldens), or quantise a group's input once
 /// for the whole layer: a greedy token changes.
@@ -3796,7 +3797,8 @@ fn muse_glimmer_answers_the_int8_oracles_goldens() {
     glimmer_answers_the_goldens("int4-q4_k-int8-half-kv", true);
 }
 
-/// The top-two gap under which the INT8 road's greedy token may differ from the golden's.
+/// The top-two gap (the golden's or the device's own) under which the INT8 road's greedy token may differ from the
+/// golden's.
 const INT8_TIE: f32 = 1.0;
 
 /// **Muse Glimmer's one-client decode step on each road, and on the INT8 road with a family of kernels left out**
@@ -4001,13 +4003,30 @@ fn glimmer_answers_the_goldens(release: &str, int8: bool) {
                 .fold(0.0_f32, f32::max);
             prompt_worst = prompt_worst.max(difference);
             let gap = line.top[0].1 - line.top[1].1;
+            // the INT8 road's own top two too: a device cannot hold a pick it ties on (the coordinator's ruling of
+            // 2026-12-19, the GB10's prompt 0 step 30)
+            let own_gap = if int8 {
+                let (first, second) = ours.iter().fold(
+                    (f32::NEG_INFINITY, f32::NEG_INFINITY),
+                    |(first, second), &logit| {
+                        if logit > first {
+                            (logit, first)
+                        } else {
+                            (first, second.max(logit))
+                        }
+                    },
+                );
+                first - second
+            } else {
+                f32::INFINITY
+            };
             if argmax(&ours) as u32 != line.token {
-                if gap >= tie {
+                if gap >= tie && own_gap >= tie {
                     differing.push((prompt, step, argmax(&ours) as u32, line.token, gap));
                 } else {
                     ties += 1;
                     println!(
-                        "prompt {prompt} step {step}: a near-tie (gap {gap:.4}), ours {} against {}",
+                        "prompt {prompt} step {step}: a near-tie (gap {gap:.4}, ours {own_gap:.4}), ours {} against {}",
                         argmax(&ours) as u32,
                         line.token
                     );
