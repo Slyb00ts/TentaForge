@@ -1,6 +1,6 @@
 // =============================================================================
 // File: voxcpm2_engine_tests.rs
-// Description: AMD's VoxCPM2 program on the dense engine, over the Q8_0 and the Q4_K releases, against the CPU oracle on the Polish station sentence (first patch's latents and samples, the patches to the stop), a row's patch the same bits alone and in rounds of 2, 5 and 8, a packed prompt each seat's own, a seat released and prefilled again speaking a cold seat's bits, a reference encoded as the oracle encodes it, and the round's time. Opens /dev/kfd and is ignored by the gate.
+// Description: AMD's VoxCPM2 program on the dense engine, over the Q8_0 and the Q4_K releases, against the CPU oracle on the Polish station sentence (first patch's latents and samples; the patches to the stop printed, a trajectory's), a row's patch the same bits alone and in rounds of 2, 5 and 8, a packed prompt each seat's own, a seat released and prefilled again speaking a cold seat's bits, a reference encoded as the oracle encodes it, and the round's time. Opens /dev/kfd and is ignored by the gate.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib voxcpm2_engine -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -187,7 +187,10 @@ fn bits(values: &[f32]) -> Vec<u32> {
 }
 
 /// **The station sentence as the oracle speaks it**: the first patch's latents within `3e-2` and its samples within
-/// `5e-2` of the CPU oracle's, and the patches to the stop within two of the oracle's.
+/// `5e-2` of the CPU oracle's. The patches to the stop are printed beside the oracle's and never asserted: a chaotic
+/// sampler's trajectory, compared across devices as text is (coordinator, 2026-12-19, the ADR-0071 `Q4_K` note's
+/// lever section). Every bit-exact tile of the shared bound leaves the oracle's trajectory somewhere; the served
+/// read-back and its durations against `Q8_0`'s are the gate on where it goes.
 #[test]
 #[ignore = "opens /dev/kfd and reads the voxcpm2 release and upstream's dump"]
 fn voxcpm2_engine_follows_the_oracle_on_the_station_sentence() {
@@ -268,14 +271,13 @@ fn voxcpm2_engine_follows_the_oracle_on_the_station_sentence() {
     let median = times[times.len() / 2];
     let audio = shape.patch_samples() as f64 / f64::from(shape.out_rate);
     eprintln!(
-        "patches: card {card_patches}, oracle {oracle_patches}; samples digest {digest:016x}; a round of one row {:.2} ms (RTF {:.3})",
+        "patches (a trajectory's, printed, never asserted): card {card_patches}, oracle {oracle_patches}; samples digest {digest:016x}; a round of one row {:.2} ms (RTF {:.3})",
         median * 1e3,
         median / audio
     );
     let (latents, samples) = first.expect("a first patch");
     assert!(latents < 3e-2, "the first patch's latents {latents}");
     assert!(samples < 5e-2, "the first patch's samples {samples}");
-    assert!(card_patches.abs_diff(oracle_patches) <= 2);
 }
 
 /// **A row's patch is its own**: eight seats of different prompts, guidance and seeds, prefilled in one packed call

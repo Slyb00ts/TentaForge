@@ -716,8 +716,10 @@ impl Placing<'_> {
         }
     }
 
-    /// A product plane: read in place where its rows are whole 128-row groups, else padded into the extra planes.
-    fn product(&mut self, p: &VoxProduct) -> io::Result<Mat> {
+    /// A product plane: read in place where its rows are whole 128-row groups, else padded into the extra planes; a
+    /// `Q4_K` plane the step tiles cannot run refused here, at the load, by its `name` ([`q4k_plane_runs`]).
+    fn product(&mut self, name: &str, p: &VoxProduct) -> io::Result<Mat> {
+        q4k_plane_runs(name, p)?;
         let (kind, block_bytes, shift) = match (p.form, p.group_shift) {
             (VoxPlaneForm::Q8Step, 5) => (Kind::Q8, 272, 5),
             (VoxPlaneForm::Q4kStep, 5) => (Kind::Q4, crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES, 5),
@@ -775,9 +777,9 @@ impl Placing<'_> {
         })
     }
 
-    fn linear(&mut self, l: &Linear) -> io::Result<CardLinear> {
+    fn linear(&mut self, name: &str, l: &Linear) -> io::Result<CardLinear> {
         Ok(CardLinear {
-            mat: self.product(&l.product)?,
+            mat: self.product(name, &l.product)?,
             bias: self.floats(l.bias),
         })
     }
@@ -798,14 +800,15 @@ impl Placing<'_> {
 
     fn stack(&mut self, s: &StackPlanes) -> io::Result<CardStack> {
         let mut layers = Vec::with_capacity(s.layers.len());
-        for layer in &s.layers {
+        for (index, layer) in s.layers.iter().enumerate() {
+            let name = |part: &str| format!("{}.layers.{index}.{part}", s.shape.stem);
             layers.push(CardLayer {
                 attn_norm: self.floats(layer.attn_norm),
-                qkv: self.product(&layer.qkv)?,
-                o: self.product(&layer.o)?,
+                qkv: self.product(&name("qkv"), &layer.qkv)?,
+                o: self.product(&name("o"), &layer.o)?,
                 ffn_norm: self.floats(layer.ffn_norm),
-                gate_up: self.product(&layer.gate_up)?,
-                down: self.product(&layer.down)?,
+                gate_up: self.product(&name("gate_up"), &layer.gate_up)?,
+                down: self.product(&name("down"), &layer.down)?,
             });
         }
         if layers.iter().any(|layer| {
@@ -1256,24 +1259,24 @@ impl VoxCard {
             rope: placing.floats(planes.rope),
             enc_in: placing.small(&planes.enc_in)?,
             cls: placing.floats(planes.cls),
-            enc_to_lm: placing.linear(&planes.enc_to_lm)?,
-            lm_to_dit: placing.linear(&planes.lm_to_dit)?,
-            res_to_dit: placing.linear(&planes.res_to_dit)?,
-            fusion: placing.linear(&planes.fusion)?,
-            fsq_in: placing.linear(&planes.fsq_in)?,
-            fsq_out: placing.linear(&planes.fsq_out)?,
-            stop_proj: placing.linear(&planes.stop_proj)?,
-            stop_head: placing.product(&planes.stop_head)?,
+            enc_to_lm: placing.linear("enc_to_lm", &planes.enc_to_lm)?,
+            lm_to_dit: placing.linear("lm_to_dit", &planes.lm_to_dit)?,
+            res_to_dit: placing.linear("res_to_dit", &planes.res_to_dit)?,
+            fusion: placing.linear("fusion", &planes.fusion)?,
+            fsq_in: placing.linear("fsq_in", &planes.fsq_in)?,
+            fsq_out: placing.linear("fsq_out", &planes.fsq_out)?,
+            stop_proj: placing.linear("stop_proj", &planes.stop_proj)?,
+            stop_head: placing.product("stop_head", &planes.stop_head)?,
             dit_in: placing.small(&planes.dit_in)?,
             dit_cond: placing.small(&planes.dit_cond)?,
-            dit_out: placing.linear(&planes.dit_out)?,
+            dit_out: placing.linear("dit_out", &planes.dit_out)?,
             time: [
-                placing.linear(&planes.time[0])?,
-                placing.linear(&planes.time[1])?,
+                placing.linear("time.0", &planes.time[0])?,
+                placing.linear("time.1", &planes.time[1])?,
             ],
             dt: [
-                placing.linear(&planes.dt[0])?,
-                placing.linear(&planes.dt[1])?,
+                placing.linear("dt.0", &planes.dt[0])?,
+                placing.linear("dt.1", &planes.dt[1])?,
             ],
             time_delta: placing.floats(resident.time_delta),
             vae,
@@ -1414,6 +1417,31 @@ fn record_stride(resident: &VoxResident) -> usize {
     resident
         .record_floats
         .next_multiple_of(resident.shape.base_lm.width)
+}
+
+/// **A `Q4_K` step plane the tiles run**: its columns a whole, nonzero number of step pairs
+/// ([`crate::kernels::product::Q4K_STEP_PAIR_COLUMNS`]; its rows are padded to whole groups at the load). Any other is refused by its name and
+/// step count when the model is priced and placed, so a release the tiles cannot run never loads, where it would
+/// load and be refused at its first prompt's dispatch. Every other plane form answers `Ok`.
+///
+/// # Errors
+///
+/// A `Q4_K` step plane of an odd, a partial or no step count.
+fn q4k_plane_runs(name: &str, p: &VoxProduct) -> io::Result<()> {
+    if matches!(p.form, VoxPlaneForm::Q4kStep)
+        && (p.cols == 0
+            || !p
+                .cols
+                .is_multiple_of(crate::kernels::product::Q4K_STEP_PAIR_COLUMNS))
+    {
+        return Err(refused(format!(
+            "the Q4_K plane `{name}` of {} columns ({} steps of 256): AMD's Q4_K step tiles read a whole, nonzero number \
+             of step pairs",
+            p.cols,
+            p.cols as f64 / 256.0
+        )));
+    }
+    Ok(())
 }
 
 /// **What a resident VoxCPM2 holds beside its pool** (`plan_working_set_bytes`): the weights span as the load writes
@@ -3559,4 +3587,38 @@ fn conv_window(
         None,
     )?;
     Ok(out_frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VoxPlaneForm, VoxProduct, q4k_plane_runs};
+
+    fn plane(form: VoxPlaneForm, cols: usize) -> VoxProduct {
+        VoxProduct {
+            offset: 0,
+            bytes: 0,
+            form,
+            group_shift: 5,
+            rows: 2048,
+            cols,
+        }
+    }
+
+    /// **A `Q4_K` plane the tiles cannot run is refused by its name and step count**: `fsq.out_proj`'s 2,048 x 768
+    /// (three steps), and a partial step, where 2,048 x 1,024 runs and a `Q8_0` plane of 768 columns is not this
+    /// check's.
+    #[test]
+    fn a_q4k_plane_of_an_odd_step_count_is_refused_by_name() {
+        let refusal = q4k_plane_runs("fsq_out", &plane(VoxPlaneForm::Q4kStep, 768))
+            .expect_err("three steps are refused")
+            .to_string();
+        assert!(
+            refusal.contains("`fsq_out`") && refusal.contains("768 columns (3 steps of 256)"),
+            "{refusal}"
+        );
+        assert!(q4k_plane_runs("partial", &plane(VoxPlaneForm::Q4kStep, 640)).is_err());
+        assert!(q4k_plane_runs("none", &plane(VoxPlaneForm::Q4kStep, 0)).is_err());
+        q4k_plane_runs("fsq_out", &plane(VoxPlaneForm::Q4kStep, 1024)).expect("four steps run");
+        q4k_plane_runs("fsq_out", &plane(VoxPlaneForm::Q8Step, 768)).expect("not a Q4_K plane");
+    }
 }

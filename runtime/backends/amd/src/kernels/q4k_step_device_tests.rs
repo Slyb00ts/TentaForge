@@ -12,7 +12,7 @@
 //! the same sub-blocks in the same order whatever the pass's width: a seat's row alone answers what it answers inside
 //! any round.
 
-use super::product::{Q4K_STEP_ROWS_PER_GROUP, q4k_step_product};
+use super::product::{q4k_step_product, q4k_step_rows_per_group};
 use super::program::{Dispatch, Program};
 use super::qwen::{DispatchRunner, GEMM_Q4_BLOCK_BYTES, gemm_arguments};
 use super::resident::{Kind, Plane};
@@ -96,8 +96,9 @@ fn differing(got: &[f32], want: &[f32]) -> usize {
 /// 1,024 tokens; each of the first eight tokens alone in a one-row pass's sixteen-row tile (other values past it), that
 /// token's row of the widest pass; every sampled row and token within `Q4kRowProduct::bound` of `row_product`; and
 /// three rows of each shape against their own `telling_activations` (one token a row in one sixteen-row pass), which a
-/// tile reading a weight rounded to half misses by two orders. A seat's row is then the same bits alone and inside any
-/// round.
+/// tile reading a weight rounded to half misses by two orders; and sixteen one-hot `probe` tokens over every row, within
+/// their bound and the same bits inside a 64-token pass. Each worst figure prints as its share of the row's own bound.
+/// A seat's row is then the same bits alone and inside any round.
 ///
 /// **Mutation caught.** A sub-block's minimum added without its activation sum, a scale read from the next sub-block,
 /// the high nibbles taken for the low or a weight rounded to half moves the products past the bound; a tile that summed
@@ -148,7 +149,7 @@ fn q4k_step_tiles_answer_one_bits() {
                 let x = &input[token * columns..(token + 1) * columns];
                 let want = q4k_step::row_product(&bytes, steps, row, x).expect("a row");
                 let got = widest[token * rows + row];
-                worst = worst.max(want.error(got));
+                worst = worst.max(want.error(got) / want.bound());
                 missed += usize::from(!want.holds(got));
             }
         }
@@ -168,8 +169,39 @@ fn q4k_step_tiles_answer_one_bits() {
             let x = &telling[token * columns..(token + 1) * columns];
             let want = q4k_step::row_product(&bytes, steps, row, x).expect("a row");
             let got = told_pass[token * rows + row];
-            worst_telling = worst_telling.max(want.error(got));
+            worst_telling = worst_telling.max(want.error(got) / want.bound());
             missed += usize::from(!want.holds(got));
+        }
+        // sixteen one-hot probe tokens, a column each, over every row: through the sixteen-token tile, and as the first
+        // sixteen tokens of a 64-token pass (noise past them) the same bits
+        let probed: Vec<usize> = (0..16).map(|i| (i * 389 + 5) % columns).collect();
+        let mut probes = Vec::with_capacity(64 * columns);
+        for &col in &probed {
+            probes.extend(q4k_step::probe(steps, col).expect("a column"));
+        }
+        let probe_tile_16 = upload(&runner, &tile(&probes, 16, columns));
+        let probe_pass = pass(&mut runner, &probe_tile_16, 16);
+        probes.extend((0..48 * columns).map(|index| pseudo_random(seed ^ 0x99, index)));
+        let probe_tile_64 = upload(&runner, &tile(&probes, 64, columns));
+        let probe_wide = pass(&mut runner, &probe_tile_64, 64);
+        let probes_differing = differing(&probe_wide[..16 * rows], &probe_pass);
+        let mut worst_probe = 0.0_f64;
+        for (token, &col) in probed.iter().enumerate() {
+            let x = &probes[token * columns..(token + 1) * columns];
+            for row in 0..rows {
+                let want = q4k_step::row_product(&bytes, steps, row, x).expect("a row");
+                let got = probe_pass[token * rows + row];
+                if want.size > 0.0 {
+                    worst_probe = worst_probe.max(want.error(got) / want.bound());
+                }
+                assert!(
+                    want.holds(got),
+                    "{name}: row {row} probed at {col}: {got} against {} ({:.2e} of {:.2e})",
+                    want.value,
+                    want.error(got),
+                    want.bound()
+                );
+            }
         }
         let finite = widest.iter().all(|value| value.is_finite());
         let mut widths_differing = 0_usize;
@@ -189,7 +221,7 @@ fn q4k_step_tiles_answer_one_bits() {
             runner
                 .submit(&[Dispatch {
                     program,
-                    workgroups: (rows / Q4K_STEP_ROWS_PER_GROUP * tiles) as u32,
+                    workgroups: (rows / q4k_step_rows_per_group(program) * tiles) as u32,
                     barrier: true,
                     arguments: gemm_arguments(
                         output.va(),
@@ -216,9 +248,10 @@ fn q4k_step_tiles_answer_one_bits() {
             alone_differing += differing(&got[..rows], &widest[token * rows..(token + 1) * rows]);
         }
         println!(
-            "q4k_step shape=\"{name}\" rows={rows} columns={columns} finite={finite} worst_noise={worst:.3e} \
-             worst_telling={worst_telling:.3e} bound={:.3e} missed={missed} widths_against_the_widest={widths_differing} \
-             tiles_against_the_widest={tiles_differing} row_alone_against_the_widest={alone_differing}",
+            "q4k_step shape=\"{name}\" rows={rows} columns={columns} finite={finite} noise_of_a_rows_bound={worst:.4} \
+             telling_of_a_rows_bound={worst_telling:.4} probes_of_theirs={worst_probe:.4} widest_bound={:.3e} \
+             missed={missed} widths_against_the_widest={widths_differing} tiles_against_the_widest={tiles_differing} \
+             row_alone_against_the_widest={alone_differing} probes_wide_against_alone={probes_differing}",
             q4k_step::widest_bound(columns)
         );
         assert!(finite, "{name}");
@@ -229,6 +262,10 @@ fn q4k_step_tiles_answer_one_bits() {
         assert_eq!(widths_differing, 0, "{name}: a width");
         assert_eq!(tiles_differing, 0, "{name}: a forced tile");
         assert_eq!(alone_differing, 0, "{name}: a token alone");
+        assert_eq!(
+            probes_differing, 0,
+            "{name}: the probes inside a wider pass"
+        );
     }
 }
 
@@ -327,7 +364,7 @@ fn q4k_step_tiles_timed() {
                     .iter()
                     .map(|weights| Dispatch {
                         program,
-                        workgroups: (rows / Q4K_STEP_ROWS_PER_GROUP * tiles) as u32,
+                        workgroups: (rows / q4k_step_rows_per_group(program) * tiles) as u32,
                         barrier: true,
                         arguments: gemm_arguments(
                             output.va(),

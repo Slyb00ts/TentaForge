@@ -4163,18 +4163,18 @@ fn mlx_affine_q4_gemm_f16_t32_spec() -> ModuleSpec {
     }
 }
 
-/// VoxCPM2's `Q4_K` step product at sixty-four tokens (ADR-0071 amendment of 2026-12-18). Highest `v196`, so the
-/// granule is twenty-four. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Four waves: two row
-/// waves over each half of the steps.
+/// VoxCPM2's `Q4_K` step product at sixty-four tokens (ADR-0071 amendment of 2026-12-18). Highest `v222`, so the
+/// granule is twenty-seven. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Eight waves: four row
+/// waves sharing the tokens' sums over each half of the steps.
 fn q4k_step_gemm_f16_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-step-gemm-f16-v1",
         kernel_abi_version: 1,
         kernarg_bytes: MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
-        compute_pgm_rsrc1: 0xe00c_0018,
+        compute_pgm_rsrc1: 0xe00c_001b,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.q4k.step\0\0\0\0\0",
-            128,
+            256,
             MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -4182,18 +4182,18 @@ fn q4k_step_gemm_f16_spec() -> ModuleSpec {
     }
 }
 
-/// VoxCPM2's `Q4_K` step product at thirty-two tokens (ADR-0071 amendment of 2026-12-18). Highest `v160`, so the
-/// granule is twenty. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Four waves: two row
-/// waves over each half of the steps.
+/// VoxCPM2's `Q4_K` step product at thirty-two tokens (ADR-0071 amendment of 2026-12-18). Highest `v182`, so the
+/// granule is twenty-two. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Eight waves: four row
+/// waves sharing the tokens' sums over each half of the steps.
 fn q4k_step_gemm_f16_t32_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-step-gemm-f16-t32-v1",
         kernel_abi_version: 1,
         kernarg_bytes: MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
-        compute_pgm_rsrc1: 0xe00c_0014,
+        compute_pgm_rsrc1: 0xe00c_0016,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.q4k.step.t32\0",
-            128,
+            256,
             MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
         )
         .canonical_bytes(),
@@ -4201,15 +4201,15 @@ fn q4k_step_gemm_f16_t32_spec() -> ModuleSpec {
     }
 }
 
-/// VoxCPM2's `Q4_K` step product at sixteen tokens (ADR-0071 amendment of 2026-12-18). Highest `v142`, so the
-/// granule is seventeen. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Four waves: two row
+/// VoxCPM2's `Q4_K` step product at sixteen tokens (ADR-0071 amendment of 2026-12-18). Highest `v168`, so the
+/// granule is twenty-one. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Four waves: two row
 /// waves over each half of the steps.
 fn q4k_step_gemm_f16_t16_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4k-step-gemm-f16-t16-v1",
         kernel_abi_version: 1,
         kernarg_bytes: MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
-        compute_pgm_rsrc1: 0xe00c_0011,
+        compute_pgm_rsrc1: 0xe00c_0015,
         source_bytes: MlxAffineKernelIr::new(
             b"tf.q4k.step.t16\0",
             128,

@@ -796,9 +796,26 @@ pub fn matrix_product(product: Product) -> std::io::Result<Dispatch> {
     Ok(build_product(product, tiles))
 }
 
-/// **Rows one workgroup of VoxCPM2's `Q4_K` step product answers** at every tile: two row waves of sixteen, each beside
-/// the wave that sums the other half of the steps (kernel-forge's `q4k_step::ROW_WAVES`).
+/// **Rows one workgroup of VoxCPM2's sixteen-token `Q4_K` step product answers**: two row waves of sixteen, each beside
+/// the wave that sums the other half of the steps (kernel-forge's `q4k_step::Shape::rows_per_group`).
 pub const Q4K_STEP_ROWS_PER_GROUP: usize = 32;
+
+/// **Rows one workgroup of the thirty-two- and sixty-four-token `Q4_K` step products answers**: four row waves of
+/// sixteen, which share the tokens' sub-block sums through local memory.
+pub const Q4K_STEP_SHARED_ROWS_PER_GROUP: usize = 64;
+
+/// **Columns a `Q4_K` step tile reads a unit**: two 256-column steps (kernel-forge's `q4k_step`), so a plane's columns
+/// are a whole, nonzero number of step pairs; VoxCPM2's load refuses any other plane by name.
+pub const Q4K_STEP_PAIR_COLUMNS: usize = 512;
+
+/// **The rows one workgroup of a `Q4_K` step program answers.**
+#[must_use]
+pub const fn q4k_step_rows_per_group(program: Program) -> usize {
+    match program {
+        Program::Q4kStepGemmF16T16 => Q4K_STEP_ROWS_PER_GROUP,
+        _ => Q4K_STEP_SHARED_ROWS_PER_GROUP,
+    }
+}
 
 /// **VoxCPM2's `Q4_K` step product** (kernel-forge's `q4k_step`, ADR-0071 amendment of 2026-12-18): `output (f32, the
 /// plane's rows a token) = activation tile · planeᵀ` over `tokens` tokens of the lane-major tile, written, never added.
@@ -824,7 +841,10 @@ pub fn q4k_step_product(
             plane.kind, plane.block_bytes
         )));
     }
-    if !plane.rows.is_multiple_of(128) || !plane.columns.is_multiple_of(512) || plane.columns == 0 {
+    if !plane.rows.is_multiple_of(128)
+        || !plane.columns.is_multiple_of(Q4K_STEP_PAIR_COLUMNS)
+        || plane.columns == 0
+    {
         return Err(invalid(format!(
             "a Q4_K step product over {} rows of {} columns: whole 128-row groups of an even count of 256-column steps",
             plane.rows, plane.columns
@@ -855,7 +875,7 @@ pub fn q4k_step_product(
     );
     Ok(Dispatch {
         program,
-        workgroups: u32::try_from(plane.rows / Q4K_STEP_ROWS_PER_GROUP * tiles)
+        workgroups: u32::try_from(plane.rows / q4k_step_rows_per_group(program) * tiles)
             .map_err(|_| invalid(format!("{} rows of {tokens} tokens", plane.rows)))?,
         barrier: true,
         arguments,

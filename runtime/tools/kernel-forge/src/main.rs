@@ -2387,14 +2387,14 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         instruction: "s_mul_i32 s17, s16,",
         shift: false,
         host: "backends/amd/src/kernels/product.rs",
-        constant: "Q4K_STEP_ROWS_PER_GROUP",
+        constant: "Q4K_STEP_SHARED_ROWS_PER_GROUP",
     },
     HostGeometry {
         source: "q4k_step_gemm_f16_t32_gfx1201_v1.s",
         instruction: "s_mul_i32 s17, s16,",
         shift: false,
         host: "backends/amd/src/kernels/product.rs",
-        constant: "Q4K_STEP_ROWS_PER_GROUP",
+        constant: "Q4K_STEP_SHARED_ROWS_PER_GROUP",
     },
     HostGeometry {
         source: "q4k_step_gemm_f16_t16_gfx1201_v1.s",

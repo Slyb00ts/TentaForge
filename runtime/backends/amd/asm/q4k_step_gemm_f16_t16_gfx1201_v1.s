@@ -1,6 +1,6 @@
 // =============================================================================
 // File: q4k_step_gemm_f16_t16_gfx1201_v1.s
-// Description: gfx1201 Q4_K step product on half-precision WMMA (VoxCPM2's Q4_K release, ADR-0071 amendment of 2026-12-18). The nibble codes enter the matrix instruction as exact integers, a sub-block of thirty-two values at a time; each sub-block's partial product is scaled by d * sc and its activation sum biased by -dmin * m in single precision, so the weights are exactly the registry's. Every unit's loads are issued one unit ahead.
+// Description: gfx1201 Q4_K step product on half-precision WMMA (VoxCPM2's Q4_K release, ADR-0071 amendment of 2026-12-18 and its note of 2026-12-19). A sub-block's scale enters the operand exactly (sc * q), one matrix chain a step is scaled once by d, and the minimum's term is a bfloat16 matrix product of the six-bit minimums with the token's exact sub-block sums split in three, scaled once by -dmin, so the weights are exactly the registry's. Every unit's loads are issued one unit ahead.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj q4k_step_gemm_f16_t16_gfx1201_v1.s
 // =============================================================================
 
@@ -33,927 +33,852 @@
         s_add_i32 s27, s27, -1
         // one tile of sixteen tokens: steps * 256 columns * 16 tokens * 2 bytes
         s_lshl_b32 s20, s10, 13
-        // the selectors that hand each lane its partner in the other half of the wave
+        // the selectors that hand each lane its partner in the other half of the wave, and the upper half's lanes
         s_mov_b32 s40, 0x76543210
         s_mov_b32 s41, 0xfedcba98
-        v_and_b32 v140, 1, v2
-        v_lshlrev_b32 v138, 4, v140
-        v_add_u32 v138, s17, v138
-        v_mov_b32 v139, s19
-        v_mov_b32 v132, 0x64006400
-        v_mov_b32 v133, 0xe400e400
-        v_mov_b32 v134, 0x3c003c00
-        // this lane's row, read through the epilogue's pairing, and its sixteen bytes of a chunk
-        v_add_u32 v140, v138, v3
+        s_mov_b32 s42, 0xffff0000
+        // 4 waves: the slice (the wave over 2) in s36, the row wave in s35
+        v_readfirstlane_b32 s36, v2
+        s_and_b32 s35, s36, 1
+        s_lshr_b32 s36, s36, 1
+        v_mov_b32 v164, s35
+        v_lshlrev_b32 v164, 4, v164
+        v_add_u32 v164, s17, v164
+        v_mov_b32 v165, s19
+        v_mov_b32 v155, 0x3c003c00
+        // local memory: this lane's eight words a token tile, and its own pairs' place among them
+        v_lshlrev_b32 v160, 5, v1
+        s_lshl_b32 s30, s35, 4
+        v_add_u32 v161, s30, v160
+        // this lane's row, read through the epilogue's pairing: its header, and its sixteen bytes of a chunk
+        v_add_u32 v166, v164, v3
         s_cmp_eq_u32 s58, 0
         s_cbranch_scc1 .Lrow_read0
         s_cmp_eq_u32 s58, 1
         s_cbranch_scc0 .Lrow_rotated0
         // the gate's row j and the up's j + width: j = 8 (row / 16) + 4 (row / 8 mod 2) + row mod 4
-        v_lshrrev_b32 v141, 4, v140
-        v_lshlrev_b32 v141, 3, v141
-        v_bfe_u32 v142, v140, 3, 1
-        v_lshl_add_u32 v141, v142, 2, v141
-        v_and_b32 v142, 3, v140
-        v_add_nc_u32 v141, v141, v142
-        v_bfe_u32 v142, v140, 2, 1
-        v_mul_u32_u24 v142, s48, v142
-        v_add_nc_u32 v140, v141, v142
+        v_lshrrev_b32 v167, 4, v166
+        v_lshlrev_b32 v167, 3, v167
+        v_bfe_u32 v168, v166, 3, 1
+        v_lshl_add_u32 v167, v168, 2, v167
+        v_and_b32 v168, 3, v166
+        v_add_nc_u32 v167, v167, v168
+        v_bfe_u32 v168, v166, 2, 1
+        v_mul_u32_u24 v168, s48, v168
+        v_add_nc_u32 v166, v167, v168
         s_branch .Lrow_read0
 .Lrow_rotated0:
         // a head's value i and i + 64, the same pattern inside each head of the rotated rows
-        v_and_b32 v141, 0xffffff80, v140
-        v_bfe_u32 v142, v140, 4, 3
-        v_lshl_add_u32 v141, v142, 3, v141
-        v_bfe_u32 v142, v140, 3, 1
-        v_lshl_add_u32 v141, v142, 2, v141
-        v_and_b32 v142, 3, v140
-        v_add_nc_u32 v141, v141, v142
-        v_bfe_u32 v142, v140, 2, 1
-        v_lshl_add_u32 v141, v142, 6, v141
-        v_cmp_gt_u32 vcc_lo, 2304, v140
-        v_cndmask_b32 v140, v140, v141, vcc_lo
+        v_and_b32 v167, 0xffffff80, v166
+        v_bfe_u32 v168, v166, 4, 3
+        v_lshl_add_u32 v167, v168, 3, v167
+        v_bfe_u32 v168, v166, 3, 1
+        v_lshl_add_u32 v167, v168, 2, v167
+        v_and_b32 v168, 3, v166
+        v_add_nc_u32 v167, v167, v168
+        v_bfe_u32 v168, v166, 2, 1
+        v_lshl_add_u32 v167, v168, 6, v167
+        v_cmp_gt_u32 vcc_lo, 2304, v166
+        v_cndmask_b32 v166, v166, v167, vcc_lo
 .Lrow_read0:
-        v_lshrrev_b32 v141, s24, v140
-        v_mul_lo_u32 v135, s23, v141
-        v_and_b32 v141, s27, v140
-        v_mul_u32_u24 v141, 144, v141
-        v_add_u32 v135, v135, v141
-        v_lshlrev_b32 v141, 4, v4
-        v_add_u32 v135, v135, v141
-        // the row whose scales this lane holds for the others: (lane + 8 * half) mod 16
-        v_lshlrev_b32 v140, 3, v4
-        v_add_u32 v140, v3, v140
-        v_and_b32 v140, 15, v140
-        v_add_u32 v140, v138, v140
+        v_lshrrev_b32 v167, s24, v166
+        v_mul_lo_u32 v158, s23, v167
+        v_and_b32 v167, s27, v166
+        v_mul_u32_u24 v167, 144, v167
+        v_add_u32 v158, v158, v167
+        v_lshlrev_b32 v167, 4, v4
+        v_add_u32 v156, v158, v167
+        // the row whose d and dmin this lane holds for the others: (lane + 8 * half) mod 16
+        v_lshlrev_b32 v166, 3, v4
+        v_add_u32 v166, v3, v166
+        v_and_b32 v166, 15, v166
+        v_add_u32 v166, v164, v166
         s_cmp_eq_u32 s58, 0
         s_cbranch_scc1 .Lrow_read1
         s_cmp_eq_u32 s58, 1
         s_cbranch_scc0 .Lrow_rotated1
         // the gate's row j and the up's j + width: j = 8 (row / 16) + 4 (row / 8 mod 2) + row mod 4
-        v_lshrrev_b32 v141, 4, v140
-        v_lshlrev_b32 v141, 3, v141
-        v_bfe_u32 v142, v140, 3, 1
-        v_lshl_add_u32 v141, v142, 2, v141
-        v_and_b32 v142, 3, v140
-        v_add_nc_u32 v141, v141, v142
-        v_bfe_u32 v142, v140, 2, 1
-        v_mul_u32_u24 v142, s48, v142
-        v_add_nc_u32 v140, v141, v142
+        v_lshrrev_b32 v167, 4, v166
+        v_lshlrev_b32 v167, 3, v167
+        v_bfe_u32 v168, v166, 3, 1
+        v_lshl_add_u32 v167, v168, 2, v167
+        v_and_b32 v168, 3, v166
+        v_add_nc_u32 v167, v167, v168
+        v_bfe_u32 v168, v166, 2, 1
+        v_mul_u32_u24 v168, s48, v168
+        v_add_nc_u32 v166, v167, v168
         s_branch .Lrow_read1
 .Lrow_rotated1:
         // a head's value i and i + 64, the same pattern inside each head of the rotated rows
-        v_and_b32 v141, 0xffffff80, v140
-        v_bfe_u32 v142, v140, 4, 3
-        v_lshl_add_u32 v141, v142, 3, v141
-        v_bfe_u32 v142, v140, 3, 1
-        v_lshl_add_u32 v141, v142, 2, v141
-        v_and_b32 v142, 3, v140
-        v_add_nc_u32 v141, v141, v142
-        v_bfe_u32 v142, v140, 2, 1
-        v_lshl_add_u32 v141, v142, 6, v141
-        v_cmp_gt_u32 vcc_lo, 2304, v140
-        v_cndmask_b32 v140, v140, v141, vcc_lo
+        v_and_b32 v167, 0xffffff80, v166
+        v_bfe_u32 v168, v166, 4, 3
+        v_lshl_add_u32 v167, v168, 3, v167
+        v_bfe_u32 v168, v166, 3, 1
+        v_lshl_add_u32 v167, v168, 2, v167
+        v_and_b32 v168, 3, v166
+        v_add_nc_u32 v167, v167, v168
+        v_bfe_u32 v168, v166, 2, 1
+        v_lshl_add_u32 v167, v168, 6, v167
+        v_cmp_gt_u32 vcc_lo, 2304, v166
+        v_cndmask_b32 v166, v166, v167, vcc_lo
 .Lrow_read1:
-        v_lshrrev_b32 v141, s24, v140
-        v_mul_lo_u32 v136, s23, v141
-        v_and_b32 v141, s27, v140
-        v_mul_u32_u24 v141, 144, v141
-        v_add_u32 v136, v136, v141
+        v_lshrrev_b32 v167, s24, v166
+        v_mul_lo_u32 v157, s23, v167
+        v_and_b32 v167, s27, v166
+        v_mul_u32_u24 v167, 144, v167
+        v_add_u32 v157, v157, v167
         // The activation tile is lane-major; this lane reads the tile's contraction step 2j + h, its half
         // A or B: sixteen times its column lane, 512 times its half.
-        v_lshlrev_b32 v142, 4, v3
-        v_lshl_add_u32 v142, v4, 9, v142
-        v_lshrrev_b32 v141, 4, v139
-        v_add_u32 v140, 0, v141
-        v_mul_lo_u32 v137, s20, v140
-        v_add_u32 v137, v137, v142
-        v_mov_b32 v106, 0
-        v_mov_b32 v107, 0
-        v_mov_b32 v108, 0
-        v_mov_b32 v109, 0
-        v_mov_b32 v110, 0
-        v_mov_b32 v111, 0
+        v_lshlrev_b32 v168, 4, v3
+        v_lshl_add_u32 v168, v4, 9, v168
+        v_lshrrev_b32 v167, 4, v165
+        v_add_u32 v166, 0, v167
+        v_mul_lo_u32 v159, s20, v166
+        v_add_u32 v159, v159, v168
         v_mov_b32 v112, 0
         v_mov_b32 v113, 0
+        v_mov_b32 v114, 0
+        v_mov_b32 v115, 0
+        v_mov_b32 v116, 0
+        v_mov_b32 v117, 0
+        v_mov_b32 v118, 0
+        v_mov_b32 v119, 0
         s_mov_b32 s21, 0
-        // **The contraction cut in two**: 4 waves, this wave's slice (its wave over 2) begins at its share of the steps; the second slice's totals cross 2048 bytes of local memory
-        v_readfirstlane_b32 s36, v2
-        s_lshr_b32 s36, s36, 1
+        // **The contraction cut in two**: this wave's slice begins at its share of the steps; the shared sums take 0 bytes of local memory and the second slice's totals 2048 more
         s_lshr_b32 s22, s10, 1
         s_mul_i32 s37, s36, s22
         s_mul_i32 s38, s37, s26
-        v_add_u32 v135, s38, v135
-        v_add_u32 v136, s38, v136
+        v_add_u32 v156, s38, v156
+        v_add_u32 v157, s38, v157
+        v_add_u32 v158, s38, v158
         s_lshl_b32 s39, s37, 13
-        v_add_u32 v137, s39, v137
+        v_add_u32 v159, s39, v159
         // **Every unit's loads are issued one unit ahead**: the next unit's (a half's codes with its first, the
-        // step's header with the step's first) while this one is spent, the next step's first with the last.
-        global_load_dwordx4 v[8:11], v135, s[6:7] offset:16
-        global_load_dwordx4 v[12:15], v135, s[6:7] offset:48
-        global_load_dwordx4 v[24:27], v136, s[6:7]
-        global_load_dwordx4 v[28:31], v137, s[8:9] offset:0
-        global_load_dwordx4 v[32:35], v137, s[8:9] offset:256
-        global_load_dwordx4 v[36:39], v137, s[8:9] offset:1024
-        global_load_dwordx4 v[40:43], v137, s[8:9] offset:1280
-        global_load_dwordx4 v[44:47], v137, s[8:9] offset:2048
-        global_load_dwordx4 v[48:51], v137, s[8:9] offset:2304
-        global_load_dwordx4 v[52:55], v137, s[8:9] offset:3072
-        global_load_dwordx4 v[56:59], v137, s[8:9] offset:3328
+        // step's headers with the step's first) while this one is spent, the next step's first with the last.
+        global_load_dwordx4 v[8:11], v156, s[6:7] offset:16
+        global_load_dwordx4 v[12:15], v156, s[6:7] offset:48
+        global_load_dwordx4 v[24:27], v158, s[6:7]
+        global_load_dword v28, v157, s[6:7]
+        global_load_dwordx4 v[32:35], v159, s[8:9] offset:0
+        global_load_dwordx4 v[36:39], v159, s[8:9] offset:256
+        global_load_dwordx4 v[40:43], v159, s[8:9] offset:1024
+        global_load_dwordx4 v[44:47], v159, s[8:9] offset:1280
+        global_load_dwordx4 v[48:51], v159, s[8:9] offset:2048
+        global_load_dwordx4 v[52:55], v159, s[8:9] offset:2304
+        global_load_dwordx4 v[56:59], v159, s[8:9] offset:3072
+        global_load_dwordx4 v[60:63], v159, s[8:9] offset:3328
 .Lstep:
-        global_load_dwordx4 v[16:19], v135, s[6:7] offset:80
-        global_load_dwordx4 v[20:23], v135, s[6:7] offset:112
-        global_load_dwordx4 v[60:63], v137, s[8:9] offset:4096
-        global_load_dwordx4 v[64:67], v137, s[8:9] offset:4352
-        global_load_dwordx4 v[68:71], v137, s[8:9] offset:5120
-        global_load_dwordx4 v[72:75], v137, s[8:9] offset:5376
-        global_load_dwordx4 v[76:79], v137, s[8:9] offset:6144
-        global_load_dwordx4 v[80:83], v137, s[8:9] offset:6400
-        global_load_dwordx4 v[84:87], v137, s[8:9] offset:7168
-        global_load_dwordx4 v[88:91], v137, s[8:9] offset:7424
+        global_load_dwordx4 v[16:19], v156, s[6:7] offset:80
+        global_load_dwordx4 v[20:23], v156, s[6:7] offset:112
+        global_load_dwordx4 v[64:67], v159, s[8:9] offset:4096
+        global_load_dwordx4 v[68:71], v159, s[8:9] offset:4352
+        global_load_dwordx4 v[72:75], v159, s[8:9] offset:5120
+        global_load_dwordx4 v[76:79], v159, s[8:9] offset:5376
+        global_load_dwordx4 v[80:83], v159, s[8:9] offset:6144
+        global_load_dwordx4 v[84:87], v159, s[8:9] offset:6400
+        global_load_dwordx4 v[88:91], v159, s[8:9] offset:7168
+        global_load_dwordx4 v[92:95], v159, s[8:9] offset:7424
         s_wait_loadcnt 0xa
-        // the partner row's header: d and -dmin in f32, then each sub-block's six-bit pair
-        v_cvt_f32_f16 v140, v24
-        v_lshrrev_b32 v141, 16, v24
-        v_cvt_f32_f16 v141, v141
-        v_xor_b32 v141, 0x80000000, v141
-        v_bfe_u32 v116, v25, 0, 6
-        v_bfe_u32 v124, v26, 0, 6
-        v_cvt_f32_u32 v116, v116
-        v_cvt_f32_u32 v124, v124
-        v_mul_f32 v116, v140, v116
-        v_mul_f32 v124, v141, v124
-        v_bfe_u32 v117, v25, 8, 6
-        v_bfe_u32 v125, v26, 8, 6
-        v_cvt_f32_u32 v117, v117
-        v_cvt_f32_u32 v125, v125
-        v_mul_f32 v117, v140, v117
-        v_mul_f32 v125, v141, v125
-        v_bfe_u32 v118, v25, 16, 6
-        v_bfe_u32 v126, v26, 16, 6
-        v_cvt_f32_u32 v118, v118
-        v_cvt_f32_u32 v126, v126
-        v_mul_f32 v118, v140, v118
-        v_mul_f32 v126, v141, v126
-        v_bfe_u32 v119, v25, 24, 6
-        v_bfe_u32 v127, v26, 24, 6
-        v_cvt_f32_u32 v119, v119
-        v_cvt_f32_u32 v127, v127
-        v_mul_f32 v119, v140, v119
-        v_mul_f32 v127, v141, v127
-        v_bfe_u32 v120, v27, 0, 4
-        v_bfe_u32 v142, v25, 6, 2
-        v_lshl_or_b32 v120, v142, 4, v120
-        v_bfe_u32 v128, v27, 4, 4
-        v_bfe_u32 v142, v26, 6, 2
-        v_lshl_or_b32 v128, v142, 4, v128
-        v_cvt_f32_u32 v120, v120
-        v_cvt_f32_u32 v128, v128
-        v_mul_f32 v120, v140, v120
-        v_mul_f32 v128, v141, v128
-        v_bfe_u32 v121, v27, 8, 4
-        v_bfe_u32 v142, v25, 14, 2
-        v_lshl_or_b32 v121, v142, 4, v121
-        v_bfe_u32 v129, v27, 12, 4
-        v_bfe_u32 v142, v26, 14, 2
-        v_lshl_or_b32 v129, v142, 4, v129
-        v_cvt_f32_u32 v121, v121
-        v_cvt_f32_u32 v129, v129
-        v_mul_f32 v121, v140, v121
-        v_mul_f32 v129, v141, v129
-        v_bfe_u32 v122, v27, 16, 4
-        v_bfe_u32 v142, v25, 22, 2
-        v_lshl_or_b32 v122, v142, 4, v122
-        v_bfe_u32 v130, v27, 20, 4
-        v_bfe_u32 v142, v26, 22, 2
-        v_lshl_or_b32 v130, v142, 4, v130
-        v_cvt_f32_u32 v122, v122
-        v_cvt_f32_u32 v130, v130
-        v_mul_f32 v122, v140, v122
-        v_mul_f32 v130, v141, v130
-        v_bfe_u32 v123, v27, 24, 4
-        v_bfe_u32 v142, v25, 30, 2
-        v_lshl_or_b32 v123, v142, 4, v123
-        v_bfe_u32 v131, v27, 28, 4
-        v_bfe_u32 v142, v26, 30, 2
-        v_lshl_or_b32 v131, v142, 4, v131
-        v_cvt_f32_u32 v123, v123
-        v_cvt_f32_u32 v131, v131
-        v_mul_f32 v123, v140, v123
-        v_mul_f32 v131, v141, v131
-        // sub-block 0's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v8
-        v_and_b32 v97, 0x0f0f0f0f, v9
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        // the partner row's d * 2^14 and -dmin in f32
+        v_cvt_f32_f16 v153, v28
+        v_mul_f32 v153, 0x46800000, v153
+        v_lshrrev_b32 v166, 16, v28
+        v_cvt_f32_f16 v154, v166
+        v_xor_b32 v154, 0x80000000, v154
+        // this lane's row's six-bit pairs: sc * 2^10 as two halves, m as bfloat16 pairs
+        v_bfe_u32 v166, v25, 0, 6
+        v_bfe_u32 v167, v26, 0, 6
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v128, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_mov_b32 v136, v167
+        v_bfe_u32 v166, v25, 8, 6
+        v_bfe_u32 v167, v26, 8, 6
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v129, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_perm_b32 v136, v167, v136, 0x07060302
+        v_bfe_u32 v166, v25, 16, 6
+        v_bfe_u32 v167, v26, 16, 6
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v130, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_mov_b32 v137, v167
+        v_bfe_u32 v166, v25, 24, 6
+        v_bfe_u32 v167, v26, 24, 6
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v131, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_perm_b32 v137, v167, v137, 0x07060302
+        v_bfe_u32 v166, v27, 0, 4
+        v_bfe_u32 v168, v25, 6, 2
+        v_lshl_or_b32 v166, v168, 4, v166
+        v_bfe_u32 v167, v27, 4, 4
+        v_bfe_u32 v168, v26, 6, 2
+        v_lshl_or_b32 v167, v168, 4, v167
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v132, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_mov_b32 v138, v167
+        v_bfe_u32 v166, v27, 8, 4
+        v_bfe_u32 v168, v25, 14, 2
+        v_lshl_or_b32 v166, v168, 4, v166
+        v_bfe_u32 v167, v27, 12, 4
+        v_bfe_u32 v168, v26, 14, 2
+        v_lshl_or_b32 v167, v168, 4, v167
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v133, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_perm_b32 v138, v167, v138, 0x07060302
+        v_bfe_u32 v166, v27, 16, 4
+        v_bfe_u32 v168, v25, 22, 2
+        v_lshl_or_b32 v166, v168, 4, v166
+        v_bfe_u32 v167, v27, 20, 4
+        v_bfe_u32 v168, v26, 22, 2
+        v_lshl_or_b32 v167, v168, 4, v167
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v134, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_mov_b32 v139, v167
+        v_bfe_u32 v166, v27, 24, 4
+        v_bfe_u32 v168, v25, 30, 2
+        v_lshl_or_b32 v166, v168, 4, v166
+        v_bfe_u32 v167, v27, 28, 4
+        v_bfe_u32 v168, v26, 30, 2
+        v_lshl_or_b32 v167, v168, 4, v167
+        v_lshlrev_b32 v166, 10, v166
+        v_cvt_f16_u16 v166, v166
+        v_perm_b32 v135, v166, v166, 0x01000100
+        v_cvt_f32_u32 v167, v167
+        v_perm_b32 v139, v167, v139, 0x07060302
+        // sub-block 0's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v8
+        v_and_b32 v101, 0x0f0f0f0f, v9
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v128
+        v_pk_mul_f16 v97, v97, v128
+        v_pk_mul_f16 v98, v98, v128
+        v_pk_mul_f16 v99, v99, v128
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[32:35], 0
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v28, v134, 0
-        v_dot2_f32_f16 v114, v29, v134, v114
-        v_dot2_f32_f16 v114, v30, v134, v114
-        v_dot2_f32_f16 v114, v31, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[28:31], 0
-        // sub-block 0's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v10
-        v_and_b32 v97, 0x0f0f0f0f, v11
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v32, v155, 0
+        v_dot2_f32_f16 v148, v33, v155, v148
+        v_dot2_f32_f16 v148, v34, v155, v148
+        v_dot2_f32_f16 v148, v35, v155, v148
+        // sub-block 0's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v10
+        v_and_b32 v101, 0x0f0f0f0f, v11
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v128
+        v_pk_mul_f16 v97, v97, v128
+        v_pk_mul_f16 v98, v98, v128
+        v_pk_mul_f16 v99, v99, v128
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[36:39], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v32, v134, v114
-        v_dot2_f32_f16 v114, v33, v134, v114
-        v_dot2_f32_f16 v114, v34, v134, v114
-        v_dot2_f32_f16 v114, v35, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[32:35], v[98:105]
-        // sub-block 0's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v116, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v116, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v116, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v116, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v116, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v116, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v116, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v116, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v124, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v124, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v124, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v124, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v124, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v124, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v124, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v124, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 1's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v8
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v9
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v36, v155, v148
+        v_dot2_f32_f16 v148, v37, v155, v148
+        v_dot2_f32_f16 v148, v38, v155, v148
+        v_dot2_f32_f16 v148, v39, v155, v148
+        // token tile 0's sum of sub-block 0 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v140, v150, v152, s42
+        v_cndmask_b32_e64 v144, v151, 0, s42
+        // sub-block 1's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v8
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v9
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v129
+        v_pk_mul_f16 v97, v97, v129
+        v_pk_mul_f16 v98, v98, v129
+        v_pk_mul_f16 v99, v99, v129
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[40:43], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v36, v134, 0
-        v_dot2_f32_f16 v114, v37, v134, v114
-        v_dot2_f32_f16 v114, v38, v134, v114
-        v_dot2_f32_f16 v114, v39, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[36:39], 0
-        // sub-block 1's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v10
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v11
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v40, v155, 0
+        v_dot2_f32_f16 v148, v41, v155, v148
+        v_dot2_f32_f16 v148, v42, v155, v148
+        v_dot2_f32_f16 v148, v43, v155, v148
+        // sub-block 1's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v10
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v11
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v129
+        v_pk_mul_f16 v97, v97, v129
+        v_pk_mul_f16 v98, v98, v129
+        v_pk_mul_f16 v99, v99, v129
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[44:47], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v40, v134, v114
-        v_dot2_f32_f16 v114, v41, v134, v114
-        v_dot2_f32_f16 v114, v42, v134, v114
-        v_dot2_f32_f16 v114, v43, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[40:43], v[98:105]
-        // sub-block 1's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v117, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v117, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v117, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v117, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v117, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v117, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v117, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v117, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v125, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v125, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v125, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v125, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v125, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v125, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v125, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v125, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 2's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v12
-        v_and_b32 v97, 0x0f0f0f0f, v13
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v44, v155, v148
+        v_dot2_f32_f16 v148, v45, v155, v148
+        v_dot2_f32_f16 v148, v46, v155, v148
+        v_dot2_f32_f16 v148, v47, v155, v148
+        // token tile 0's sum of sub-block 1 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v150, v150, v152, s42
+        v_cndmask_b32_e64 v151, v151, 0, s42
+        v_perm_b32 v140, v150, v140, 0x07060302
+        v_perm_b32 v144, v151, v144, 0x07060302
+        // sub-block 2's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v12
+        v_and_b32 v101, 0x0f0f0f0f, v13
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v130
+        v_pk_mul_f16 v97, v97, v130
+        v_pk_mul_f16 v98, v98, v130
+        v_pk_mul_f16 v99, v99, v130
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[48:51], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v44, v134, 0
-        v_dot2_f32_f16 v114, v45, v134, v114
-        v_dot2_f32_f16 v114, v46, v134, v114
-        v_dot2_f32_f16 v114, v47, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[44:47], 0
-        // sub-block 2's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v14
-        v_and_b32 v97, 0x0f0f0f0f, v15
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v48, v155, 0
+        v_dot2_f32_f16 v148, v49, v155, v148
+        v_dot2_f32_f16 v148, v50, v155, v148
+        v_dot2_f32_f16 v148, v51, v155, v148
+        // sub-block 2's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v14
+        v_and_b32 v101, 0x0f0f0f0f, v15
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v130
+        v_pk_mul_f16 v97, v97, v130
+        v_pk_mul_f16 v98, v98, v130
+        v_pk_mul_f16 v99, v99, v130
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[52:55], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v48, v134, v114
-        v_dot2_f32_f16 v114, v49, v134, v114
-        v_dot2_f32_f16 v114, v50, v134, v114
-        v_dot2_f32_f16 v114, v51, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[48:51], v[98:105]
-        // sub-block 2's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v118, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v118, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v118, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v118, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v118, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v118, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v118, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v118, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v126, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v126, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v126, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v126, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v126, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v126, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v126, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v126, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 3's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v12
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v13
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v52, v155, v148
+        v_dot2_f32_f16 v148, v53, v155, v148
+        v_dot2_f32_f16 v148, v54, v155, v148
+        v_dot2_f32_f16 v148, v55, v155, v148
+        // token tile 0's sum of sub-block 2 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v141, v150, v152, s42
+        v_cndmask_b32_e64 v145, v151, 0, s42
+        // sub-block 3's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v12
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v13
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v131
+        v_pk_mul_f16 v97, v97, v131
+        v_pk_mul_f16 v98, v98, v131
+        v_pk_mul_f16 v99, v99, v131
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[56:59], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v52, v134, 0
-        v_dot2_f32_f16 v114, v53, v134, v114
-        v_dot2_f32_f16 v114, v54, v134, v114
-        v_dot2_f32_f16 v114, v55, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[52:55], 0
-        // sub-block 3's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v14
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v15
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v56, v155, 0
+        v_dot2_f32_f16 v148, v57, v155, v148
+        v_dot2_f32_f16 v148, v58, v155, v148
+        v_dot2_f32_f16 v148, v59, v155, v148
+        // sub-block 3's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v14
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v15
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v131
+        v_pk_mul_f16 v97, v97, v131
+        v_pk_mul_f16 v98, v98, v131
+        v_pk_mul_f16 v99, v99, v131
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[60:63], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v56, v134, v114
-        v_dot2_f32_f16 v114, v57, v134, v114
-        v_dot2_f32_f16 v114, v58, v134, v114
-        v_dot2_f32_f16 v114, v59, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[56:59], v[98:105]
-        // sub-block 3's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v119, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v119, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v119, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v119, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v119, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v119, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v119, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v119, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v127, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v127, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v127, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v127, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v127, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v127, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v127, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v127, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        v_add_u32 v137, 8192, v137
-        v_add_u32 v135, s26, v135
-        v_add_u32 v136, s26, v136
+        v_dot2_f32_f16 v148, v60, v155, v148
+        v_dot2_f32_f16 v148, v61, v155, v148
+        v_dot2_f32_f16 v148, v62, v155, v148
+        v_dot2_f32_f16 v148, v63, v155, v148
+        // token tile 0's sum of sub-block 3 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v150, v150, v152, s42
+        v_cndmask_b32_e64 v151, v151, 0, s42
+        v_perm_b32 v141, v150, v141, 0x07060302
+        v_perm_b32 v145, v151, v145, 0x07060302
+        v_add_u32 v159, 8192, v159
+        v_add_u32 v156, s26, v156
+        v_add_u32 v157, s26, v157
+        v_add_u32 v158, s26, v158
         s_add_u32 s21, s21, 1
         s_cmp_lt_u32 s21, s22
         s_cbranch_scc0 .Llast
-        global_load_dwordx4 v[8:11], v135, s[6:7] offset:16
-        global_load_dwordx4 v[12:15], v135, s[6:7] offset:48
-        global_load_dwordx4 v[24:27], v136, s[6:7]
-        global_load_dwordx4 v[28:31], v137, s[8:9] offset:0
-        global_load_dwordx4 v[32:35], v137, s[8:9] offset:256
-        global_load_dwordx4 v[36:39], v137, s[8:9] offset:1024
-        global_load_dwordx4 v[40:43], v137, s[8:9] offset:1280
-        global_load_dwordx4 v[44:47], v137, s[8:9] offset:2048
-        global_load_dwordx4 v[48:51], v137, s[8:9] offset:2304
-        global_load_dwordx4 v[52:55], v137, s[8:9] offset:3072
-        global_load_dwordx4 v[56:59], v137, s[8:9] offset:3328
-        s_wait_loadcnt 0xb
-        // sub-block 0's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v16
-        v_and_b32 v97, 0x0f0f0f0f, v17
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        global_load_dwordx4 v[8:11], v156, s[6:7] offset:16
+        global_load_dwordx4 v[12:15], v156, s[6:7] offset:48
+        global_load_dwordx4 v[24:27], v158, s[6:7]
+        global_load_dword v28, v157, s[6:7]
+        global_load_dwordx4 v[32:35], v159, s[8:9] offset:0
+        global_load_dwordx4 v[36:39], v159, s[8:9] offset:256
+        global_load_dwordx4 v[40:43], v159, s[8:9] offset:1024
+        global_load_dwordx4 v[44:47], v159, s[8:9] offset:1280
+        global_load_dwordx4 v[48:51], v159, s[8:9] offset:2048
+        global_load_dwordx4 v[52:55], v159, s[8:9] offset:2304
+        global_load_dwordx4 v[56:59], v159, s[8:9] offset:3072
+        global_load_dwordx4 v[60:63], v159, s[8:9] offset:3328
+        s_wait_loadcnt 0xc
+        // sub-block 4's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v16
+        v_and_b32 v101, 0x0f0f0f0f, v17
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v132
+        v_pk_mul_f16 v97, v97, v132
+        v_pk_mul_f16 v98, v98, v132
+        v_pk_mul_f16 v99, v99, v132
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[64:67], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v60, v134, 0
-        v_dot2_f32_f16 v114, v61, v134, v114
-        v_dot2_f32_f16 v114, v62, v134, v114
-        v_dot2_f32_f16 v114, v63, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[60:63], 0
-        // sub-block 0's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v18
-        v_and_b32 v97, 0x0f0f0f0f, v19
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v64, v155, 0
+        v_dot2_f32_f16 v148, v65, v155, v148
+        v_dot2_f32_f16 v148, v66, v155, v148
+        v_dot2_f32_f16 v148, v67, v155, v148
+        // sub-block 4's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v18
+        v_and_b32 v101, 0x0f0f0f0f, v19
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v132
+        v_pk_mul_f16 v97, v97, v132
+        v_pk_mul_f16 v98, v98, v132
+        v_pk_mul_f16 v99, v99, v132
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[68:71], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v64, v134, v114
-        v_dot2_f32_f16 v114, v65, v134, v114
-        v_dot2_f32_f16 v114, v66, v134, v114
-        v_dot2_f32_f16 v114, v67, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[64:67], v[98:105]
-        // sub-block 4's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v120, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v120, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v120, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v120, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v120, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v120, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v120, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v120, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v128, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v128, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v128, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v128, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v128, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v128, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v128, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v128, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 1's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v16
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v17
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v68, v155, v148
+        v_dot2_f32_f16 v148, v69, v155, v148
+        v_dot2_f32_f16 v148, v70, v155, v148
+        v_dot2_f32_f16 v148, v71, v155, v148
+        // token tile 0's sum of sub-block 4 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v142, v150, v152, s42
+        v_cndmask_b32_e64 v146, v151, 0, s42
+        // sub-block 5's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v16
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v17
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v133
+        v_pk_mul_f16 v97, v97, v133
+        v_pk_mul_f16 v98, v98, v133
+        v_pk_mul_f16 v99, v99, v133
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[72:75], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v68, v134, 0
-        v_dot2_f32_f16 v114, v69, v134, v114
-        v_dot2_f32_f16 v114, v70, v134, v114
-        v_dot2_f32_f16 v114, v71, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[68:71], 0
-        // sub-block 1's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v18
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v19
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v72, v155, 0
+        v_dot2_f32_f16 v148, v73, v155, v148
+        v_dot2_f32_f16 v148, v74, v155, v148
+        v_dot2_f32_f16 v148, v75, v155, v148
+        // sub-block 5's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v18
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v19
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v133
+        v_pk_mul_f16 v97, v97, v133
+        v_pk_mul_f16 v98, v98, v133
+        v_pk_mul_f16 v99, v99, v133
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[76:79], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v72, v134, v114
-        v_dot2_f32_f16 v114, v73, v134, v114
-        v_dot2_f32_f16 v114, v74, v134, v114
-        v_dot2_f32_f16 v114, v75, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[72:75], v[98:105]
-        // sub-block 5's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v121, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v121, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v121, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v121, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v121, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v121, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v121, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v121, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v129, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v129, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v129, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v129, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v129, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v129, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v129, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v129, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 2's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v20
-        v_and_b32 v97, 0x0f0f0f0f, v21
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v76, v155, v148
+        v_dot2_f32_f16 v148, v77, v155, v148
+        v_dot2_f32_f16 v148, v78, v155, v148
+        v_dot2_f32_f16 v148, v79, v155, v148
+        // token tile 0's sum of sub-block 5 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v150, v150, v152, s42
+        v_cndmask_b32_e64 v151, v151, 0, s42
+        v_perm_b32 v142, v150, v142, 0x07060302
+        v_perm_b32 v146, v151, v146, 0x07060302
+        // sub-block 6's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v20
+        v_and_b32 v101, 0x0f0f0f0f, v21
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v134
+        v_pk_mul_f16 v97, v97, v134
+        v_pk_mul_f16 v98, v98, v134
+        v_pk_mul_f16 v99, v99, v134
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[80:83], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v76, v134, 0
-        v_dot2_f32_f16 v114, v77, v134, v114
-        v_dot2_f32_f16 v114, v78, v134, v114
-        v_dot2_f32_f16 v114, v79, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[76:79], 0
-        // sub-block 2's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v22
-        v_and_b32 v97, 0x0f0f0f0f, v23
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v80, v155, 0
+        v_dot2_f32_f16 v148, v81, v155, v148
+        v_dot2_f32_f16 v148, v82, v155, v148
+        v_dot2_f32_f16 v148, v83, v155, v148
+        // sub-block 6's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v22
+        v_and_b32 v101, 0x0f0f0f0f, v23
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v134
+        v_pk_mul_f16 v97, v97, v134
+        v_pk_mul_f16 v98, v98, v134
+        v_pk_mul_f16 v99, v99, v134
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[84:87], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v80, v134, v114
-        v_dot2_f32_f16 v114, v81, v134, v114
-        v_dot2_f32_f16 v114, v82, v134, v114
-        v_dot2_f32_f16 v114, v83, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[80:83], v[98:105]
-        // sub-block 6's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v122, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v122, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v122, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v122, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v122, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v122, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v122, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v122, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v130, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v130, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v130, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v130, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v130, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v130, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v130, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v130, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 3's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v20
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v21
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v84, v155, v148
+        v_dot2_f32_f16 v148, v85, v155, v148
+        v_dot2_f32_f16 v148, v86, v155, v148
+        v_dot2_f32_f16 v148, v87, v155, v148
+        // token tile 0's sum of sub-block 6 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v143, v150, v152, s42
+        v_cndmask_b32_e64 v147, v151, 0, s42
+        // sub-block 7's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v20
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v21
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v135
+        v_pk_mul_f16 v97, v97, v135
+        v_pk_mul_f16 v98, v98, v135
+        v_pk_mul_f16 v99, v99, v135
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[88:91], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v84, v134, 0
-        v_dot2_f32_f16 v114, v85, v134, v114
-        v_dot2_f32_f16 v114, v86, v134, v114
-        v_dot2_f32_f16 v114, v87, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[84:87], 0
-        // sub-block 3's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v22
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v23
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v88, v155, 0
+        v_dot2_f32_f16 v148, v89, v155, v148
+        v_dot2_f32_f16 v148, v90, v155, v148
+        v_dot2_f32_f16 v148, v91, v155, v148
+        // sub-block 7's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v22
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v23
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v135
+        v_pk_mul_f16 v97, v97, v135
+        v_pk_mul_f16 v98, v98, v135
+        v_pk_mul_f16 v99, v99, v135
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[92:95], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v88, v134, v114
-        v_dot2_f32_f16 v114, v89, v134, v114
-        v_dot2_f32_f16 v114, v90, v134, v114
-        v_dot2_f32_f16 v114, v91, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[88:91], v[98:105]
-        // sub-block 7's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v123, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v123, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v123, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v123, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v123, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v123, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v123, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v123, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v131, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v131, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v131, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v131, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v131, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v131, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v131, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v131, v114 row_share:7 row_mask:0xf bank_mask:0xf
+        v_dot2_f32_f16 v148, v92, v155, v148
+        v_dot2_f32_f16 v148, v93, v155, v148
+        v_dot2_f32_f16 v148, v94, v155, v148
+        v_dot2_f32_f16 v148, v95, v155, v148
+        // token tile 0's sum of sub-block 7 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v150, v150, v152, s42
+        v_cndmask_b32_e64 v151, v151, 0, s42
+        v_perm_b32 v143, v150, v143, 0x07060302
+        v_perm_b32 v147, v151, v147, 0x07060302
+        // the step's end: the minimum's product, then d * acc and -dmin * minimum
+        v_wmma_f32_16x16x16_bf16 v[120:127], v[136:139], v[140:143], 0
+        v_wmma_f32_16x16x16_bf16 v[120:127], v[136:139], v[144:147], v[120:127]
+        v_fmac_f32_dpp v112, v153, v104 row_share:0 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v113, v153, v105 row_share:1 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v114, v153, v106 row_share:2 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v115, v153, v107 row_share:3 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v116, v153, v108 row_share:4 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v117, v153, v109 row_share:5 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v118, v153, v110 row_share:6 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v119, v153, v111 row_share:7 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v112, v154, v120 row_share:0 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v113, v154, v121 row_share:1 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v114, v154, v122 row_share:2 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v115, v154, v123 row_share:3 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v116, v154, v124 row_share:4 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v117, v154, v125 row_share:5 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v118, v154, v126 row_share:6 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v119, v154, v127 row_share:7 row_mask:0xf bank_mask:0xf
         s_branch .Lstep
 .Llast:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
-        // sub-block 0's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v16
-        v_and_b32 v97, 0x0f0f0f0f, v17
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        // sub-block 4's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v16
+        v_and_b32 v101, 0x0f0f0f0f, v17
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v132
+        v_pk_mul_f16 v97, v97, v132
+        v_pk_mul_f16 v98, v98, v132
+        v_pk_mul_f16 v99, v99, v132
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[64:67], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v60, v134, 0
-        v_dot2_f32_f16 v114, v61, v134, v114
-        v_dot2_f32_f16 v114, v62, v134, v114
-        v_dot2_f32_f16 v114, v63, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[60:63], 0
-        // sub-block 0's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v18
-        v_and_b32 v97, 0x0f0f0f0f, v19
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v64, v155, 0
+        v_dot2_f32_f16 v148, v65, v155, v148
+        v_dot2_f32_f16 v148, v66, v155, v148
+        v_dot2_f32_f16 v148, v67, v155, v148
+        // sub-block 4's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v18
+        v_and_b32 v101, 0x0f0f0f0f, v19
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v132
+        v_pk_mul_f16 v97, v97, v132
+        v_pk_mul_f16 v98, v98, v132
+        v_pk_mul_f16 v99, v99, v132
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[68:71], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v64, v134, v114
-        v_dot2_f32_f16 v114, v65, v134, v114
-        v_dot2_f32_f16 v114, v66, v134, v114
-        v_dot2_f32_f16 v114, v67, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[64:67], v[98:105]
-        // sub-block 4's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v120, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v120, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v120, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v120, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v120, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v120, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v120, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v120, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v128, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v128, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v128, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v128, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v128, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v128, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v128, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v128, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 1's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v16
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v17
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v68, v155, v148
+        v_dot2_f32_f16 v148, v69, v155, v148
+        v_dot2_f32_f16 v148, v70, v155, v148
+        v_dot2_f32_f16 v148, v71, v155, v148
+        // token tile 0's sum of sub-block 4 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v142, v150, v152, s42
+        v_cndmask_b32_e64 v146, v151, 0, s42
+        // sub-block 5's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v16
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v17
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v133
+        v_pk_mul_f16 v97, v97, v133
+        v_pk_mul_f16 v98, v98, v133
+        v_pk_mul_f16 v99, v99, v133
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[72:75], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v68, v134, 0
-        v_dot2_f32_f16 v114, v69, v134, v114
-        v_dot2_f32_f16 v114, v70, v134, v114
-        v_dot2_f32_f16 v114, v71, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[68:71], 0
-        // sub-block 1's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v18
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v19
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v72, v155, 0
+        v_dot2_f32_f16 v148, v73, v155, v148
+        v_dot2_f32_f16 v148, v74, v155, v148
+        v_dot2_f32_f16 v148, v75, v155, v148
+        // sub-block 5's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v18
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v19
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v133
+        v_pk_mul_f16 v97, v97, v133
+        v_pk_mul_f16 v98, v98, v133
+        v_pk_mul_f16 v99, v99, v133
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[76:79], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v72, v134, v114
-        v_dot2_f32_f16 v114, v73, v134, v114
-        v_dot2_f32_f16 v114, v74, v134, v114
-        v_dot2_f32_f16 v114, v75, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[72:75], v[98:105]
-        // sub-block 5's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v121, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v121, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v121, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v121, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v121, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v121, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v121, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v121, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v129, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v129, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v129, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v129, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v129, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v129, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v129, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v129, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 2's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v20
-        v_and_b32 v97, 0x0f0f0f0f, v21
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v76, v155, v148
+        v_dot2_f32_f16 v148, v77, v155, v148
+        v_dot2_f32_f16 v148, v78, v155, v148
+        v_dot2_f32_f16 v148, v79, v155, v148
+        // token tile 0's sum of sub-block 5 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v150, v150, v152, s42
+        v_cndmask_b32_e64 v151, v151, 0, s42
+        v_perm_b32 v142, v150, v142, 0x07060302
+        v_perm_b32 v146, v151, v146, 0x07060302
+        // sub-block 6's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v20
+        v_and_b32 v101, 0x0f0f0f0f, v21
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v134
+        v_pk_mul_f16 v97, v97, v134
+        v_pk_mul_f16 v98, v98, v134
+        v_pk_mul_f16 v99, v99, v134
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[80:83], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v76, v134, 0
-        v_dot2_f32_f16 v114, v77, v134, v114
-        v_dot2_f32_f16 v114, v78, v134, v114
-        v_dot2_f32_f16 v114, v79, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[76:79], 0
-        // sub-block 2's low nibbles of eight bytes, each byte a code under the seed's exponent
-        v_and_b32 v96, 0x0f0f0f0f, v22
-        v_and_b32 v97, 0x0f0f0f0f, v23
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v80, v155, 0
+        v_dot2_f32_f16 v148, v81, v155, v148
+        v_dot2_f32_f16 v148, v82, v155, v148
+        v_dot2_f32_f16 v148, v83, v155, v148
+        // sub-block 6's low nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_and_b32 v100, 0x0f0f0f0f, v22
+        v_and_b32 v101, 0x0f0f0f0f, v23
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v134
+        v_pk_mul_f16 v97, v97, v134
+        v_pk_mul_f16 v98, v98, v134
+        v_pk_mul_f16 v99, v99, v134
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[84:87], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v80, v134, v114
-        v_dot2_f32_f16 v114, v81, v134, v114
-        v_dot2_f32_f16 v114, v82, v134, v114
-        v_dot2_f32_f16 v114, v83, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[80:83], v[98:105]
-        // sub-block 6's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v122, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v122, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v122, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v122, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v122, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v122, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v122, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v122, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v130, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v130, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v130, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v130, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v130, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v130, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v130, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v130, v114 row_share:7 row_mask:0xf bank_mask:0xf
-        // sub-block 3's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v20
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v21
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v84, v155, v148
+        v_dot2_f32_f16 v148, v85, v155, v148
+        v_dot2_f32_f16 v148, v86, v155, v148
+        v_dot2_f32_f16 v148, v87, v155, v148
+        // token tile 0's sum of sub-block 6 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v143, v150, v152, s42
+        v_cndmask_b32_e64 v147, v151, 0, s42
+        // sub-block 7's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v20
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v21
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v135
+        v_pk_mul_f16 v97, v97, v135
+        v_pk_mul_f16 v98, v98, v135
+        v_pk_mul_f16 v99, v99, v135
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[88:91], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v84, v134, 0
-        v_dot2_f32_f16 v114, v85, v134, v114
-        v_dot2_f32_f16 v114, v86, v134, v114
-        v_dot2_f32_f16 v114, v87, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[84:87], 0
-        // sub-block 3's high nibbles of eight bytes, each byte a code under the seed's exponent
-        v_lshrrev_b32 v96, 4, v22
-        v_and_b32 v96, 0x0f0f0f0f, v96
-        v_lshrrev_b32 v97, 4, v23
-        v_and_b32 v97, 0x0f0f0f0f, v97
-        v_perm_b32 v92, v132, v96, 0x05020500
-        v_perm_b32 v93, v132, v96, 0x05030501
-        v_perm_b32 v94, v132, v97, 0x05020500
-        v_perm_b32 v95, v132, v97, 0x05030501
-        // the codes are exact halves once the seed's 1024 is taken away
-        v_pk_add_f16 v92, v92, v133
-        v_pk_add_f16 v93, v93, v133
-        v_pk_add_f16 v94, v94, v133
-        v_pk_add_f16 v95, v95, v133
+        v_dot2_f32_f16 v148, v88, v155, 0
+        v_dot2_f32_f16 v148, v89, v155, v148
+        v_dot2_f32_f16 v148, v90, v155, v148
+        v_dot2_f32_f16 v148, v91, v155, v148
+        // sub-block 7's high nibbles of eight bytes, each a subnormal code, times sc * 2^10
+        v_lshrrev_b32 v100, 4, v22
+        v_and_b32 v100, 0x0f0f0f0f, v100
+        v_lshrrev_b32 v101, 4, v23
+        v_and_b32 v101, 0x0f0f0f0f, v101
+        v_perm_b32 v96, v100, v100, 0x0c020c00
+        v_perm_b32 v97, v100, v100, 0x0c030c01
+        v_perm_b32 v98, v101, v101, 0x0c020c00
+        v_perm_b32 v99, v101, v101, 0x0c030c01
+        v_pk_mul_f16 v96, v96, v135
+        v_pk_mul_f16 v97, v97, v135
+        v_pk_mul_f16 v98, v98, v135
+        v_pk_mul_f16 v99, v99, v135
+        v_wmma_f32_16x16x16_f16 v[104:111], v[96:99], v[92:95], v[104:111]
         // this lane's eight columns of the token's activations, summed for the minimum
-        v_dot2_f32_f16 v114, v88, v134, v114
-        v_dot2_f32_f16 v114, v89, v134, v114
-        v_dot2_f32_f16 v114, v90, v134, v114
-        v_dot2_f32_f16 v114, v91, v134, v114
-        v_wmma_f32_16x16x16_f16 v[98:105], v[92:95], v[88:91], v[98:105]
-        // sub-block 7's end: the token's sum, then s * P, then b * X
-        v_permlanex16_b32 v115, v114, s40, s41
-        v_add_f32 v114, v114, v115
-        v_fmac_f32_dpp v106, v123, v98 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v123, v99 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v123, v100 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v123, v101 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v123, v102 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v123, v103 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v123, v104 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v123, v105 row_share:7 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v106, v131, v114 row_share:0 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v107, v131, v114 row_share:1 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v108, v131, v114 row_share:2 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v109, v131, v114 row_share:3 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v110, v131, v114 row_share:4 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v111, v131, v114 row_share:5 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v112, v131, v114 row_share:6 row_mask:0xf bank_mask:0xf
-        v_fmac_f32_dpp v113, v131, v114 row_share:7 row_mask:0xf bank_mask:0xf
+        v_dot2_f32_f16 v148, v92, v155, v148
+        v_dot2_f32_f16 v148, v93, v155, v148
+        v_dot2_f32_f16 v148, v94, v155, v148
+        v_dot2_f32_f16 v148, v95, v155, v148
+        // token tile 0's sum of sub-block 7 and its three bfloat16 parts
+        v_permlanex16_b32 v149, v148, s40, s41
+        v_add_f32 v148, v148, v149
+        v_and_b32 v150, 0xffff0000, v148
+        v_sub_f32 v151, v148, v150
+        v_and_b32 v152, 0xffff0000, v151
+        v_sub_f32 v151, v151, v152
+        v_cndmask_b32_e64 v150, v150, v152, s42
+        v_cndmask_b32_e64 v151, v151, 0, s42
+        v_perm_b32 v143, v150, v143, 0x07060302
+        v_perm_b32 v147, v151, v147, 0x07060302
+        // the step's end: the minimum's product, then d * acc and -dmin * minimum
+        v_wmma_f32_16x16x16_bf16 v[120:127], v[136:139], v[140:143], 0
+        v_wmma_f32_16x16x16_bf16 v[120:127], v[136:139], v[144:147], v[120:127]
+        v_fmac_f32_dpp v112, v153, v104 row_share:0 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v113, v153, v105 row_share:1 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v114, v153, v106 row_share:2 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v115, v153, v107 row_share:3 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v116, v153, v108 row_share:4 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v117, v153, v109 row_share:5 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v118, v153, v110 row_share:6 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v119, v153, v111 row_share:7 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v112, v154, v120 row_share:0 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v113, v154, v121 row_share:1 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v114, v154, v122 row_share:2 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v115, v154, v123 row_share:3 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v116, v154, v124 row_share:4 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v117, v154, v125 row_share:5 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v118, v154, v126 row_share:6 row_mask:0xf bank_mask:0xf
+        v_fmac_f32_dpp v119, v154, v127 row_share:7 row_mask:0xf bank_mask:0xf
         // the second slice's totals to local memory, then the first slice's sum of the two: first + second
-        v_and_b32 v140, 63, v0
-        v_mul_u32_u24 v140, 32, v140
+        v_and_b32 v166, 63, v0
+        v_mul_u32_u24 v166, 32, v166
         s_cmp_eq_u32 s36, 0
         s_cbranch_scc1 .Lfirst_slice
-        ds_store_b128 v140, v[106:109] offset:0
-        ds_store_b128 v140, v[110:113] offset:16
+        ds_store_b128 v166, v[112:115] offset:0
+        ds_store_b128 v166, v[116:119] offset:16
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         s_barrier_signal -1
@@ -962,18 +887,18 @@
 .Lfirst_slice:
         s_barrier_signal -1
         s_barrier_wait -1
-        ds_load_b128 v[8:11], v140 offset:0
-        ds_load_b128 v[12:15], v140 offset:16
+        ds_load_b128 v[8:11], v166 offset:0
+        ds_load_b128 v[12:15], v166 offset:16
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        v_add_f32 v106, v106, v8
-        v_add_f32 v107, v107, v9
-        v_add_f32 v108, v108, v10
-        v_add_f32 v109, v109, v11
-        v_add_f32 v110, v110, v12
-        v_add_f32 v111, v111, v13
-        v_add_f32 v112, v112, v14
-        v_add_f32 v113, v113, v15
+        v_add_f32 v112, v112, v8
+        v_add_f32 v113, v113, v9
+        v_add_f32 v114, v114, v10
+        v_add_f32 v115, v115, v11
+        v_add_f32 v116, v116, v12
+        v_add_f32 v117, v117, v13
+        v_add_f32 v118, v118, v14
+        v_add_f32 v119, v119, v15
         s_cmp_eq_u32 s58, 0
         s_cbranch_scc1 .Lrows_out
         // VoxOps' denormal mode for the epilogue's arithmetic
@@ -982,46 +907,46 @@
         s_cmp_eq_u32 s58, 1
         s_cbranch_scc0 .Lepilogue_rope
         s_lshl_b32 s60, s48, 5
-        v_add_nc_u32 v8, v139, v3
+        v_add_nc_u32 v8, v165, v3
         v_cmp_gt_u32 vcc_lo, s45, v8
         s_and_b32 exec_lo, s59, vcc_lo
         // j: the tile's first pair, the lane's four from it
-        v_lshrrev_b32 v9, 4, v138
+        v_lshrrev_b32 v9, 4, v164
         v_lshlrev_b32 v9, 3, v9
         v_lshl_add_u32 v9, v4, 2, v9
-        v_mul_f32 v11, 0xbfb8aa3b, v106
+        v_mul_f32 v11, 0xbfb8aa3b, v112
         v_exp_f32 v11, v11
         v_add_f32 v11, 1.0, v11
         v_rcp_f32 v11, v11
-        v_mul_f32 v106, v106, v11
-        v_mul_f32 v106, v106, v110
-        v_cvt_f16_f32 v106, v106
-        v_mul_f32 v11, 0xbfb8aa3b, v107
+        v_mul_f32 v112, v112, v11
+        v_mul_f32 v112, v112, v116
+        v_cvt_f16_f32 v112, v112
+        v_mul_f32 v11, 0xbfb8aa3b, v113
         v_exp_f32 v11, v11
         v_add_f32 v11, 1.0, v11
         v_rcp_f32 v11, v11
-        v_mul_f32 v107, v107, v11
-        v_mul_f32 v107, v107, v111
-        v_cvt_f16_f32 v107, v107
-        v_mul_f32 v11, 0xbfb8aa3b, v108
+        v_mul_f32 v113, v113, v11
+        v_mul_f32 v113, v113, v117
+        v_cvt_f16_f32 v113, v113
+        v_mul_f32 v11, 0xbfb8aa3b, v114
         v_exp_f32 v11, v11
         v_add_f32 v11, 1.0, v11
         v_rcp_f32 v11, v11
-        v_mul_f32 v108, v108, v11
-        v_mul_f32 v108, v108, v112
-        v_cvt_f16_f32 v108, v108
-        v_mul_f32 v11, 0xbfb8aa3b, v109
+        v_mul_f32 v114, v114, v11
+        v_mul_f32 v114, v114, v118
+        v_cvt_f16_f32 v114, v114
+        v_mul_f32 v11, 0xbfb8aa3b, v115
         v_exp_f32 v11, v11
         v_add_f32 v11, 1.0, v11
         v_rcp_f32 v11, v11
-        v_mul_f32 v109, v109, v11
-        v_mul_f32 v109, v109, v113
-        v_cvt_f16_f32 v109, v109
+        v_mul_f32 v115, v115, v11
+        v_mul_f32 v115, v115, v119
+        v_cvt_f16_f32 v115, v115
         // j, j + 2 in the first word and j + 1, j + 3 in the second: the slots 0, 2, 1, 3
-        v_and_b32 v106, 0xffff, v106
-        v_lshl_or_b32 v12, v108, 16, v106
-        v_and_b32 v107, 0xffff, v107
-        v_lshl_or_b32 v13, v109, 16, v107
+        v_and_b32 v112, 0xffff, v112
+        v_lshl_or_b32 v12, v114, 16, v112
+        v_and_b32 v113, 0xffff, v113
+        v_lshl_or_b32 v13, v115, 16, v113
         v_lshrrev_b32 v10, 4, v8
         v_mul_lo_u32 v10, s60, v10
         v_and_b32 v11, 15, v8
@@ -1043,8 +968,8 @@
         s_mov_b32 exec_lo, s59
         s_branch .Lepilogue_done
 .Lepilogue_rope:
-        v_add_nc_u32 v13, 0, v138
-        v_add_nc_u32 v8, v139, v3
+        v_add_nc_u32 v13, 0, v164
+        v_add_nc_u32 v8, v165, v3
         v_cmp_gt_u32 vcc_lo, s45, v8
         s_and_b32 exec_lo, s59, vcc_lo
         // the token's record: its rotation's position, its block list's word, the position it writes
@@ -1076,30 +1001,30 @@
         global_load_dwordx4 v[20:23], v9, s[50:51]
         global_load_dwordx4 v[24:27], v9, s[50:51] offset:256
         s_wait_loadcnt 0x0
-        v_mul_f32 v28, v106, v20
-        v_fma_f32 v28, -v110, v24, v28
-        v_mul_f32 v32, v110, v20
-        v_fma_f32 v32, v106, v24, v32
-        v_mul_f32 v29, v107, v21
-        v_fma_f32 v29, -v111, v25, v29
-        v_mul_f32 v33, v111, v21
-        v_fma_f32 v33, v107, v25, v33
-        v_mul_f32 v30, v108, v22
-        v_fma_f32 v30, -v112, v26, v30
-        v_mul_f32 v34, v112, v22
-        v_fma_f32 v34, v108, v26, v34
-        v_mul_f32 v31, v109, v23
-        v_fma_f32 v31, -v113, v27, v31
-        v_mul_f32 v35, v113, v23
-        v_fma_f32 v35, v109, v27, v35
-        v_mov_b32 v106, v28
-        v_mov_b32 v110, v32
-        v_mov_b32 v107, v29
-        v_mov_b32 v111, v33
-        v_mov_b32 v108, v30
-        v_mov_b32 v112, v34
-        v_mov_b32 v109, v31
-        v_mov_b32 v113, v35
+        v_mul_f32 v28, v112, v20
+        v_fma_f32 v28, -v116, v24, v28
+        v_mul_f32 v32, v116, v20
+        v_fma_f32 v32, v112, v24, v32
+        v_mul_f32 v29, v113, v21
+        v_fma_f32 v29, -v117, v25, v29
+        v_mul_f32 v33, v117, v21
+        v_fma_f32 v33, v113, v25, v33
+        v_mul_f32 v30, v114, v22
+        v_fma_f32 v30, -v118, v26, v30
+        v_mul_f32 v34, v118, v22
+        v_fma_f32 v34, v114, v26, v34
+        v_mul_f32 v31, v115, v23
+        v_fma_f32 v31, -v119, v27, v31
+        v_mul_f32 v35, v119, v23
+        v_fma_f32 v35, v115, v27, v35
+        v_mov_b32 v112, v28
+        v_mov_b32 v116, v32
+        v_mov_b32 v113, v29
+        v_mov_b32 v117, v33
+        v_mov_b32 v114, v30
+        v_mov_b32 v118, v34
+        v_mov_b32 v115, v31
+        v_mov_b32 v119, v35
 .Lepilogue_still0_0:
         v_cmp_gt_u32 vcc_lo, 2048, v13
         s_and_saveexec_b32 s62, vcc_lo
@@ -1109,8 +1034,8 @@
         v_add_nc_u32 v9, v9, v11
         v_lshlrev_b32 v9, 2, v9
         v_lshl_add_u32 v9, v8, 13, v9
-        global_store_dwordx4 v9, v[106:109], s[46:47]
-        global_store_dwordx4 v9, v[110:113], s[46:47] offset:256
+        global_store_dwordx4 v9, v[112:115], s[46:47]
+        global_store_dwordx4 v9, v[116:119], s[46:47] offset:256
 .Lepilogue_keys0_0:
         s_xor_b32 exec_lo, s62, exec_lo
         s_cbranch_execz .Lepilogue_keyed0_0
@@ -1119,22 +1044,22 @@
         v_subrev_nc_u32 v9, 2048, v9
         v_add_nc_u32 v9, v9, v11
         v_lshl_add_u32 v9, v9, 1, v10
-        v_cvt_f16_f32 v106, v106
-        v_cvt_f16_f32 v107, v107
-        v_cvt_f16_f32 v108, v108
-        v_cvt_f16_f32 v109, v109
-        v_cvt_f16_f32 v110, v110
-        v_cvt_f16_f32 v111, v111
         v_cvt_f16_f32 v112, v112
         v_cvt_f16_f32 v113, v113
-        v_and_b32 v106, 0xffff, v106
-        v_lshl_or_b32 v36, v107, 16, v106
-        v_and_b32 v108, 0xffff, v108
-        v_lshl_or_b32 v37, v109, 16, v108
-        v_and_b32 v110, 0xffff, v110
-        v_lshl_or_b32 v38, v111, 16, v110
+        v_cvt_f16_f32 v114, v114
+        v_cvt_f16_f32 v115, v115
+        v_cvt_f16_f32 v116, v116
+        v_cvt_f16_f32 v117, v117
+        v_cvt_f16_f32 v118, v118
+        v_cvt_f16_f32 v119, v119
         v_and_b32 v112, 0xffff, v112
-        v_lshl_or_b32 v39, v113, 16, v112
+        v_lshl_or_b32 v36, v113, 16, v112
+        v_and_b32 v114, 0xffff, v114
+        v_lshl_or_b32 v37, v115, 16, v114
+        v_and_b32 v116, 0xffff, v116
+        v_lshl_or_b32 v38, v117, 16, v116
+        v_and_b32 v118, 0xffff, v118
+        v_lshl_or_b32 v39, v119, 16, v118
         global_store_dwordx2 v9, v[36:37], s[52:53]
         global_store_dwordx2 v9, v[38:39], s[52:53] offset:128
 .Lepilogue_keyed0_0:
@@ -1146,22 +1071,22 @@
         v_subrev_nc_u32 v9, 2304, v13
         v_lshl_add_u32 v9, v4, 3, v9
         v_lshl_add_u32 v9, v9, 1, v10
-        v_cvt_f16_f32 v106, v106
-        v_cvt_f16_f32 v107, v107
-        v_cvt_f16_f32 v108, v108
-        v_cvt_f16_f32 v109, v109
-        v_cvt_f16_f32 v110, v110
-        v_cvt_f16_f32 v111, v111
         v_cvt_f16_f32 v112, v112
         v_cvt_f16_f32 v113, v113
-        v_and_b32 v106, 0xffff, v106
-        v_lshl_or_b32 v36, v107, 16, v106
-        v_and_b32 v108, 0xffff, v108
-        v_lshl_or_b32 v37, v109, 16, v108
-        v_and_b32 v110, 0xffff, v110
-        v_lshl_or_b32 v38, v111, 16, v110
+        v_cvt_f16_f32 v114, v114
+        v_cvt_f16_f32 v115, v115
+        v_cvt_f16_f32 v116, v116
+        v_cvt_f16_f32 v117, v117
+        v_cvt_f16_f32 v118, v118
+        v_cvt_f16_f32 v119, v119
         v_and_b32 v112, 0xffff, v112
-        v_lshl_or_b32 v39, v113, 16, v112
+        v_lshl_or_b32 v36, v113, 16, v112
+        v_and_b32 v114, 0xffff, v114
+        v_lshl_or_b32 v37, v115, 16, v114
+        v_and_b32 v116, 0xffff, v116
+        v_lshl_or_b32 v38, v117, 16, v116
+        v_and_b32 v118, 0xffff, v118
+        v_lshl_or_b32 v39, v119, 16, v118
         global_store_dwordx4 v9, v[36:39], s[54:55]
 .Lepilogue_next0_0:
         s_mov_b32 exec_lo, s59
@@ -1170,14 +1095,14 @@
         s_branch .Lepilogue_end
 .Lrows_out:
         // the result, token major
-        v_lshlrev_b32 v142, 3, v4
-        v_add_u32 v140, v139, v3
-        v_mul_lo_u32 v140, s11, v140
-        v_add_u32 v141, v138, v142
-        v_add_u32 v140, v141, v140
-        v_lshlrev_b32 v140, 2, v140
-        global_store_dwordx4 v140, v[106:109], s[4:5]
-        global_store_dwordx4 v140, v[110:113], s[4:5] offset:16
+        v_lshlrev_b32 v168, 3, v4
+        v_add_u32 v166, v165, v3
+        v_mul_lo_u32 v166, s11, v166
+        v_add_u32 v167, v164, v168
+        v_add_u32 v166, v167, v166
+        v_lshlrev_b32 v166, 2, v166
+        global_store_dwordx4 v166, v[112:115], s[4:5]
+        global_store_dwordx4 v166, v[116:119], s[4:5] offset:16
 .Lepilogue_end:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
