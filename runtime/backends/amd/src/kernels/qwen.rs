@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 264] = [
+pub const COMPARED_ELSEWHERE: [&str; 266] = [
     // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
     // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
     "DeltaSplit",
@@ -279,6 +279,10 @@ pub const COMPARED_ELSEWHERE: [&str; 264] = [
     "AttentionFlashGemma4Dflash12bFullSeats",
     "AttentionFlashGemma4Dflash12bRankSlidingSeats",
     "AttentionFlashGemma4Dflash12bRankFullSeats",
+    // `kernels::muse_dflash_device_tests` (ADR-0016 amendment of 2026-12-19): every seat's rows held to a binary64
+    // reference of the non-causal window, its mask exact, each seat alone the batch's bits
+    "AttentionFlashMuseDflashSeats",
+    "AttentionFlashMuseDflashRankSeats",
     "AttentionFlashDspineSeatsH8",
     "AttentionFlashQwen4DflashSlidingSeats",
     "AttentionFlashQwen4DflashRankSlidingSeats",

@@ -3856,6 +3856,8 @@ mod dflash_plan_tests {
     /// **Mutation caught:** a buffer counted at its raw size.
     #[test]
     fn a_dflash2_drafter_is_counted_as_the_card_takes_it() {
+        const Q8: tenta_execution_artifact::DFlashEncoding =
+            tenta_execution_artifact::DFlashEncoding::Q8_0;
         let dflash2 = DFlashShape {
             never_proposed: Vec::new(),
             model_dim: 5120,
@@ -3891,16 +3893,17 @@ mod dflash_plan_tests {
         // **under the one byte budget no ring is in the load** (the memory plan's S4b): the sixteen
         // rings' ten buffers of 73 granules each leave it, a ring is one record of every layer's 9 MiB
         // halves and a tail block (92 MiB), and the fixed part is the same at 16 and 1,024 seats
-        let (fixed, record) =
-            crate::plugin::capability::dflash_drafter_one_budget_bytes(&dflash2, 89, 2_048, 40_960)
-                .expect("a layout");
+        let (fixed, record) = crate::plugin::capability::dflash_drafter_one_budget_bytes(
+            &dflash2, Q8, 89, 2_048, 40_960,
+        )
+        .expect("a layout");
         assert_eq!(counted - fixed, 16 * record);
         assert_eq!(16 * record, 10 * 73 * 2_097_152 + 12 * 1_048_576);
         assert_eq!(record, 92 * 1_048_576);
         for seats in [16, 1_024] {
             assert_eq!(
                 crate::plugin::capability::dflash_drafter_one_budget_bytes(
-                    &dflash2, seats, 2_048, 40_960
+                    &dflash2, Q8, seats, 2_048, 40_960
                 )
                 .expect("a layout"),
                 (fixed, record)
@@ -3908,12 +3911,13 @@ mod dflash_plan_tests {
         }
         // beside a group under the one byte budget the drafter's card holds the fixed part, rank zero
         // its feed-forward halves as beside a pool of seats
-        let group =
-            crate::plugin::capability::dflash_group_device_bytes(&dflash2, 89, 2_048, 2, 40_960)
-                .expect("the group");
+        let group = crate::plugin::capability::dflash_group_device_bytes(
+            &dflash2, Q8, 89, 2_048, 2, 40_960,
+        )
+        .expect("the group");
         assert_eq!(
             crate::plugin::capability::dflash_group_one_budget_bytes(
-                &dflash2, 89, 2_048, 2, 40_960
+                &dflash2, Q8, 89, 2_048, 2, 40_960
             )
             .expect("the group"),
             vec![group[0], fixed]
@@ -3949,8 +3953,10 @@ mod dflash_plan_tests {
             710_246_400_u64.div_ceil(granule) * granule
         );
         assert_eq!(
-            crate::plugin::capability::dflash_group_device_bytes(&dflash2, 89, 2_048, 2, 40_960)
-                .expect("a layout"),
+            crate::plugin::capability::dflash_group_device_bytes(
+                &dflash2, Q8, 89, 2_048, 2, 40_960
+            )
+            .expect("a layout"),
             vec![710_934_528, counted]
         );
         assert_eq!(granule_bytes(1), granule);

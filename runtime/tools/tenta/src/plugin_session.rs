@@ -14035,7 +14035,7 @@ mod drafter_candidate_tests {
         use crate::backend::{Backend, drafts_for_target, dspine_passed_over, serving_drafters};
         use tenta_serving::dflash::{
             DrafterKind, SERVING_DSPINE, SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH,
-            SERVING_QWEN4_DFLASH,
+            SERVING_MUSE_GLIMMER_DFLASH, SERVING_QWEN4_DFLASH,
         };
         for target in [mixed_target(), mxfp4_target()] {
             let targets = std::slice::from_ref(&target);
@@ -14062,6 +14062,7 @@ mod drafter_candidate_tests {
                     SERVING_GEMMA4_DFLASH,
                     SERVING_GEMMA4_12B_DFLASH,
                     SERVING_QWEN4_DFLASH,
+                    SERVING_MUSE_GLIMMER_DFLASH,
                     SERVING_DEFAULT,
                 ],
                 "{target:?}: {ids:?}"
@@ -14081,6 +14082,7 @@ mod drafter_candidate_tests {
                 SERVING_GEMMA4_DFLASH,
                 SERVING_GEMMA4_12B_DFLASH,
                 SERVING_QWEN4_DFLASH,
+                SERVING_MUSE_GLIMMER_DFLASH,
                 SERVING_DEFAULT,
             ]
         );

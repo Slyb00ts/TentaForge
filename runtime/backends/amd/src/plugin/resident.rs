@@ -9973,7 +9973,12 @@ pub(crate) struct LoadedVoice {
 /// its profile.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResidentDrafterShape {
-    DFlash(tenta_execution_artifact::DFlashShape),
+    /// A DFlash drafter's shape and how its image keeps its projections (interleaved `Q8_0`, or a GGUF drafter's `Q4_K`
+    /// blocks: Muse Glimmer's, ADR-0012 amendment of 2026-12-19).
+    DFlash(
+        tenta_execution_artifact::DFlashShape,
+        tenta_execution_artifact::DFlashEncoding,
+    ),
     DSpine(tenta_execution_artifact::DSpineShape),
 }
 
@@ -9981,9 +9986,11 @@ impl ResidentDrafterShape {
     /// The bytes of the image its layout cuts: the card part and the host tables.
     fn image_bytes(&self) -> Option<usize> {
         match self {
-            Self::DFlash(shape) => tenta_execution_artifact::DFlashLayout::of(shape)
-                .ok()
-                .map(|layout| layout.total_bytes()),
+            Self::DFlash(shape, projections) => {
+                tenta_execution_artifact::DFlashLayout::with_projections(shape, *projections)
+                    .ok()
+                    .map(|layout| layout.total_bytes())
+            }
             Self::DSpine(shape) => tenta_execution_artifact::DSpineLayout::of(shape)
                 .ok()
                 .map(|layout| layout.total_bytes()),
@@ -9993,9 +10000,11 @@ impl ResidentDrafterShape {
     /// Where the card part of its image ends.
     fn card_bytes(&self) -> Option<usize> {
         match self {
-            Self::DFlash(shape) => tenta_execution_artifact::DFlashLayout::of(shape)
-                .ok()
-                .map(|layout| layout.device_bytes()),
+            Self::DFlash(shape, projections) => {
+                tenta_execution_artifact::DFlashLayout::with_projections(shape, *projections)
+                    .ok()
+                    .map(|layout| layout.device_bytes())
+            }
             Self::DSpine(shape) => tenta_execution_artifact::DSpineLayout::of(shape)
                 .ok()
                 .map(|layout| layout.device_bytes()),
@@ -10007,14 +10016,15 @@ impl ResidentDrafterShape {
 /// **Whether `drafter` drafts inside Gemma 4's program**: a DFlash shape whose layers attend under their own windows
 /// (z-lab's Gemma 4 31B drafter, ADR-0016 amendment of 2026-12-07).
 fn drafts_in_gemma4(drafter: &LoadedDrafter) -> bool {
-    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape)
-        if shape.has_layer_windows() && !crate::kernels::gemma4::dflash::stream_geometry(shape))
+    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape, _)
+        if (shape.has_layer_windows() && !crate::kernels::gemma4::dflash::stream_geometry(shape))
+            || crate::kernels::gemma4::dflash::muse_geometry(shape))
 }
 
 /// **Whether `drafter` is the mixed engine's shared DFlash 2 drafter**: every layer sliding, its convolutions and its
 /// selector (RadixArk's Qwen4-35B-A3B drafter, ADR-0016 amendment of 2026-12-09), cut as Gemma 4's drafter is.
 fn drafts_in_the_stream(drafter: &LoadedDrafter) -> bool {
-    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape)
+    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape, _)
         if crate::kernels::gemma4::dflash::stream_geometry(shape))
 }
 
@@ -10043,7 +10053,10 @@ fn rank_drafter(
     drop(device);
     crate::kernels::gemma4::dflash::Gemma4Drafter::new(
         context,
-        shape.clone(),
+        (
+            shape.clone(),
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
+        ),
         (std::rc::Rc::new(buffer), tables),
         made,
     )
@@ -11044,15 +11057,20 @@ impl PendingLoad {
                     tenta_execution_artifact::DSPINE_IMAGE_TENSOR,
                 )
             } else {
-                let shape = tenta_execution_artifact::decode_dflash_shape(&self.metadata.bytes)
-                    .map_err(|error| manifest_refusal(&error))?;
-                if !tenta_execution_artifact::dflash_profile_fits(&shape, profile.version) {
+                let (shape, projections) =
+                    tenta_execution_artifact::decode_dflash_image_shape(&self.metadata.bytes)
+                        .map_err(|error| manifest_refusal(&error))?;
+                // (an image of `Q4_K` projections loads under its own version, `TFDFSH06`'s)
+                if tenta_execution_artifact::dflash_image_profile_version(&shape, projections)
+                    != profile.version
+                {
                     return Err(AmdPluginRefusal::ModelManifest(
-                        "the drafter's profile version is not its shape's".to_owned(),
+                        "the drafter's profile version is not the one its shape loads under"
+                            .to_owned(),
                     ));
                 }
                 (
-                    ResidentDrafterShape::DFlash(shape),
+                    ResidentDrafterShape::DFlash(shape, projections),
                     tenta_execution_artifact::DFLASH_IMAGE_TENSOR,
                 )
             };
@@ -11149,13 +11167,15 @@ impl PendingLoad {
                 };
                 // the rows of the target's prompt passes it appends: the plan's pass (ABI 22), which
                 // the host asks of the drafter's load as of its target's
-                // **Gemma 4's drafter** (its layers attend under their own windows): cut for Gemma's program
-                if let ResidentDrafterShape::DFlash(dflash) = &shape
-                    && dflash.has_layer_windows()
+                // **Gemma 4's drafter** (its layers attend under their own windows) and **Muse Glimmer's** (one radius,
+                // non-causal, its `Q4_K` projections the GGUF's own): cut for Gemma's program
+                if let ResidentDrafterShape::DFlash(dflash, projections) = &shape
+                    && (dflash.has_layer_windows()
+                        || crate::kernels::gemma4::dflash::muse_geometry(dflash))
                 {
                     let drafter = crate::kernels::gemma4::dflash::Gemma4Drafter::new(
                         &context,
-                        dflash.clone(),
+                        (dflash.clone(), *projections),
                         (std::rc::Rc::new(image), tables),
                         (
                             seats,
@@ -11180,7 +11200,16 @@ impl PendingLoad {
                     });
                 }
                 let drafter = match &shape {
-                    ResidentDrafterShape::DFlash(dflash) => {
+                    ResidentDrafterShape::DFlash(_, projections)
+                        if *projections != tenta_execution_artifact::DFlashEncoding::Q8_0 =>
+                    {
+                        return Err(AmdPluginRefusal::ModelManifest(
+                            "the mixed engine's DFlash drafter reads interleaved Q8_0 projections only: a GGUF \
+                             drafter's Q4_K image drafts in Gemma 4's program (Muse Glimmer's)"
+                                .to_owned(),
+                        ));
+                    }
+                    ResidentDrafterShape::DFlash(dflash, _) => {
                         crate::kernels::drafter::Drafter::DFlash(
                             crate::kernels::dflash::DFlashDrafter::with_rings(
                                 &context,

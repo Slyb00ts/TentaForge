@@ -76,6 +76,8 @@ mod attention_flash_int4_keys_fp8_values;
 mod attention_flash_mha128;
 mod attention_flash_mha128_h4;
 mod attention_flash_mha128_h8;
+mod attention_flash_muse_dflash_rank_seats;
+mod attention_flash_muse_dflash_seats;
 mod attention_flash_qwen4_dflash_rank_sliding_seats;
 mod attention_flash_qwen4_dflash_sliding_seats;
 mod attention_flash_vox_bidirectional_seats;
@@ -960,6 +962,8 @@ pub enum Instruction {
     AttentionFlashGemma4Dflash12bFullSeatsProgram,
     AttentionFlashGemma4Dflash12bRankSlidingSeatsProgram,
     AttentionFlashGemma4Dflash12bRankFullSeatsProgram,
+    AttentionFlashMuseDflashSeatsProgram,
+    AttentionFlashMuseDflashRankSeatsProgram,
     AttentionFlashDspineSeatsH8Program,
     AttentionFlashQwen4DflashSlidingSeatsProgram,
     AttentionFlashQwen4DflashRankSlidingSeatsProgram,
@@ -8658,6 +8662,14 @@ impl Emitter {
                 );
                 return Ok(());
             }
+            Instruction::AttentionFlashMuseDflashSeatsProgram => {
+                output.extend_from_slice(&attention_flash_muse_dflash_seats::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashMuseDflashRankSeatsProgram => {
+                output.extend_from_slice(&attention_flash_muse_dflash_rank_seats::program());
+                return Ok(());
+            }
             Instruction::AttentionFlashDspineSeatsH8Program => {
                 output.extend_from_slice(&attention_flash_dspine_seats_h8::program());
                 return Ok(());
@@ -10648,6 +10660,15 @@ impl Emitter {
         self,
     ) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_gemma4_dflash12b_rank_full_seats(self)
+    }
+    /// Muse Glimmer's DFlash 2 drafter: its block attention, no causal mask within its window of 2,047 either way, over
+    /// every seat of a draft (thirty-two heads of 128 over eight key heads).
+    pub fn emit_attention_flash_muse_dflash_seats(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_muse_dflash_seats(self)
+    }
+    /// A pair rank's share of Muse Glimmer's DFlash 2 drafter's block attention (sixteen heads of 128 over four key heads).
+    pub fn emit_attention_flash_muse_dflash_rank_seats(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_muse_dflash_rank_seats(self)
     }
 
     pub fn emit_attention_flash_dspine_seats_h8(self) -> Result<NativeModule, EmitterError> {
@@ -12721,6 +12742,12 @@ fn attention_flash_gemma4_dflash12b_rank_sliding_seats_program() -> [Instruction
 }
 fn attention_flash_gemma4_dflash12b_rank_full_seats_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashGemma4Dflash12bRankFullSeatsProgram]
+}
+fn attention_flash_muse_dflash_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashMuseDflashSeatsProgram]
+}
+fn attention_flash_muse_dflash_rank_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashMuseDflashRankSeatsProgram]
 }
 
 fn attention_flash_dspine_seats_h8_program() -> [Instruction; 1] {

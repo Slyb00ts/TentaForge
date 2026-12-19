@@ -8084,6 +8084,44 @@ pub(crate) fn load_shared_dflash_for_a_test(
     let image = tenta_serving::dflash::DFlashImage::convert_dflash2(&config, &weights, 16)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     drop(weights);
+    seal_gemma_drafter_for_a_test(
+        target,
+        &image,
+        (seats, window, crate::kernels::precision::FP8_PROMPT_PASS),
+    )
+}
+
+/// **The catalogue's pinned drafter `id`, fetched under `dir`** (`tenta_serving::dflash::load_pinned`: Meta's `Q4_K`
+/// GGUF drafter of Muse Glimmer kept in its blocks) loaded beside `target`'s Gemma program as the drafter load seals it,
+/// for `seats` seats over a window of `window` positions, capturing the target's 256-row prompt passes. Answers its seat
+/// context and its shape.
+#[cfg(test)]
+pub(crate) fn load_pinned_dflash_for_a_test(
+    target: &SeatContextRepr,
+    (id, dir): (&str, &std::path::Path),
+    seats: usize,
+    window: usize,
+) -> std::io::Result<(SeatContextRepr, tenta_execution_artifact::DFlashShape)> {
+    let entry = tenta_serving::dflash::drafter_by_id(tenta_serving::dflash::CATALOGUE, id)
+        .ok_or_else(|| std::io::Error::other("no such catalogue drafter"))?;
+    let image = tenta_serving::dflash::load_pinned(entry, dir, 8)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    seal_gemma_drafter_for_a_test(
+        target,
+        &image,
+        (seats, window, crate::kernels::working::CHUNK_TOKENS),
+    )
+}
+
+/// **`image` made a drafter on `target`'s last card** (`kernels::gemma4::dflash::Gemma4Drafter`, its card part written
+/// into a buffer there and its tables in host memory), as the drafter load seals it, for `(seats, window, capture rows)`.
+#[cfg(test)]
+fn seal_gemma_drafter_for_a_test(
+    target: &SeatContextRepr,
+    image: &tenta_serving::dflash::DFlashImage,
+    (seats, window, rows): (usize, usize, usize),
+) -> std::io::Result<(SeatContextRepr, tenta_execution_artifact::DFlashShape)> {
+    let projections = image.layout.projections();
     let mut guard = backend();
     let record = guard
         .workspaces
@@ -8094,12 +8132,15 @@ pub(crate) fn load_shared_dflash_for_a_test(
         .models
         .get_mut(&target.model.0.raw)
         .ok_or_else(|| std::io::Error::other("no such model"))?;
-    let resident::ResidentEngine::Mixed(engine) = model.last_stage_for_a_test() else {
-        return Err(std::io::Error::other("not the mixed engine"));
+    let card = match model.last_stage_for_a_test() {
+        resident::ResidentEngine::Mixed(engine) => engine.card().clone(),
+        resident::ResidentEngine::Dense(engine) => engine.card().clone(),
+        _ => {
+            return Err(std::io::Error::other(
+                "no engine a Gemma drafter drafts beside",
+            ));
+        }
     };
-    let card = engine.card().clone();
-    // (a capture of the drafter load's prompt pass, as wide as any of this engine's)
-    let rows = crate::kernels::precision::FP8_PROMPT_PASS;
     let (on_card, tables) = image.bytes.split_at(image.layout.device_bytes());
     let mut on = crate::memory::MemoryBuffer::allocate(
         &card,
@@ -8110,7 +8151,7 @@ pub(crate) fn load_shared_dflash_for_a_test(
     on.write(0, on_card)?;
     let drafter = crate::kernels::gemma4::dflash::Gemma4Drafter::new(
         &card,
-        image.shape.clone(),
+        (image.shape.clone(), projections),
         (std::rc::Rc::new(on), tables.to_vec()),
         (seats, window, rows),
     )?;
@@ -8121,7 +8162,7 @@ pub(crate) fn load_shared_dflash_for_a_test(
             device: record.0,
             physical: u64::from(card.gpu_id()),
             snapshot: ContentHashRepr::ZERO,
-            shape: resident::ResidentDrafterShape::DFlash(image.shape.clone()),
+            shape: resident::ResidentDrafterShape::DFlash(image.shape.clone(), projections),
             drafter: None,
             gemma4: Some(Box::new(drafter)),
         },
@@ -8134,7 +8175,7 @@ pub(crate) fn load_shared_dflash_for_a_test(
             workspace,
             ..*target
         },
-        image.shape,
+        image.shape.clone(),
     ))
 }
 

@@ -186,11 +186,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// a prompt pass's rows (2026-12-18) 317 in a hundred and seventy-nine, and the persistent program's stage 2 bodies and
 /// its load-only prefetch (TF-P02-140, 2026-12-19) 324 in a hundred and eighty-three, and VoxCPM2's `Q4_K` step
 /// products (ADR-0071 amendment of 2026-12-18) 327 in a hundred and eighty-four, and Muse Glimmer's per-token INT8
-/// quantizer and products (ADR-0050 amendment of 2026-12-19) 332 in a hundred and eighty-seven.
+/// quantizer and products (ADR-0050 amendment of 2026-12-19) 332 in a hundred and eighty-seven, and Muse Glimmer's DFlash 2
+/// drafter's attention, whole and a pair rank's (ADR-0016 amendment of 2026-12-19), 334 in a hundred and eighty-eight.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 187 * 65_536;
+pub const CODE_BYTES: u64 = 188 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -503,6 +504,12 @@ pub enum Program {
     /// **A pair rank's share of Gemma 4 12B's DFlash drafter's full block attention** (ADR-0016 amendment of 2026-12-16): sixteen heads of 128 over four key heads.
     /// No mask.
     AttentionFlashGemma4Dflash12bRankFullSeats,
+    /// **Muse Glimmer's DFlash 2 drafter's block attention** (ADR-0016 amendment of 2026-12-19): thirty-two heads of 128
+    /// over eight key heads, no causal mask, a key at most 2,047 positions from its query either way.
+    AttentionFlashMuseDflashSeats,
+    /// **A pair rank's share of Muse Glimmer's DFlash 2 drafter's block attention**: sixteen heads of 128 over four key
+    /// heads.
+    AttentionFlashMuseDflashRankSeats,
     /// **The DSpine code bridge's normalization** (TF-P02-104 S3): one row a workgroup, `out = x *
     /// scale / (norm + eps)` with `norm = sqrt(max(sum x^2 * inverse, FLT_MIN))` kept a row.
     DspineRowScale,
@@ -1101,7 +1108,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 332;
+    pub const COUNT: usize = 334;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1185,6 +1192,8 @@ impl Program {
         Self::AttentionFlashGemma4Dflash12bFullSeats,
         Self::AttentionFlashGemma4Dflash12bRankSlidingSeats,
         Self::AttentionFlashGemma4Dflash12bRankFullSeats,
+        Self::AttentionFlashMuseDflashSeats,
+        Self::AttentionFlashMuseDflashRankSeats,
         Self::AttentionFlashDspineSeatsH8,
         Self::AttentionFlashQwen4DflashSlidingSeats,
         Self::AttentionFlashQwen4DflashRankSlidingSeats,
@@ -1566,6 +1575,10 @@ impl Program {
             }
             Self::AttentionFlashGemma4Dflash12bRankFullSeats => {
                 "emit_attention_flash_gemma4_dflash12b_rank_full_seats"
+            }
+            Self::AttentionFlashMuseDflashSeats => "emit_attention_flash_muse_dflash_seats",
+            Self::AttentionFlashMuseDflashRankSeats => {
+                "emit_attention_flash_muse_dflash_rank_seats"
             }
             Self::AttentionFlashDspineSeatsH8 => "emit_attention_flash_dspine_seats_h8",
             Self::AttentionFlashQwen4DflashSlidingSeats => {
@@ -1950,6 +1963,10 @@ impl Program {
             }
             Self::AttentionFlashGemma4Dflash12bRankFullSeats => {
                 emitter.emit_attention_flash_gemma4_dflash12b_rank_full_seats()
+            }
+            Self::AttentionFlashMuseDflashSeats => emitter.emit_attention_flash_muse_dflash_seats(),
+            Self::AttentionFlashMuseDflashRankSeats => {
+                emitter.emit_attention_flash_muse_dflash_rank_seats()
             }
             Self::AttentionFlashDspineSeatsH8 => emitter.emit_attention_flash_dspine_seats_h8(),
             Self::AttentionFlashQwen4DflashSlidingSeats => {
@@ -2340,6 +2357,12 @@ impl Program {
             }
             Self::AttentionFlashGemma4Dflash12bRankFullSeats => {
                 Some("attention_flash_gemma4_dflash12b_rank_full_seats_gfx1201_v1.s")
+            }
+            Self::AttentionFlashMuseDflashSeats => {
+                Some("attention_flash_muse_dflash_seats_gfx1201_v1.s")
+            }
+            Self::AttentionFlashMuseDflashRankSeats => {
+                Some("attention_flash_muse_dflash_rank_seats_gfx1201_v1.s")
             }
             Self::AttentionFlashDspineSeatsH8 => {
                 Some("attention_flash_dspine_seats_h8_gfx1201_v1.s")
@@ -2741,6 +2764,8 @@ impl Program {
             | Self::AttentionFlashGemma4Dflash12bFullSeats
             | Self::AttentionFlashGemma4Dflash12bRankSlidingSeats
             | Self::AttentionFlashGemma4Dflash12bRankFullSeats
+            | Self::AttentionFlashMuseDflashSeats
+            | Self::AttentionFlashMuseDflashRankSeats
             | Self::AttentionFlashGemma4DflashRankFullSeats => 32,
             Self::AttentionFlashDspineSeatsH8 => 32,
             Self::AttentionFlashQwen4DflashSlidingSeats => 32,
@@ -3088,6 +3113,8 @@ impl Program {
             | Self::AttentionFlashGemma4Dflash12bFullSeats
             | Self::AttentionFlashGemma4Dflash12bRankSlidingSeats
             | Self::AttentionFlashGemma4Dflash12bRankFullSeats
+            | Self::AttentionFlashMuseDflashSeats
+            | Self::AttentionFlashMuseDflashRankSeats
             | Self::AttentionFlashGemma4DflashRankFullSeats => 0,
             Self::AttentionFlashDspineSeatsH8 => 0,
             Self::AttentionFlashQwen4DflashSlidingSeats => 0,

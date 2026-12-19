@@ -45,10 +45,19 @@
 //! so a packed prompt pass, a chunk run, a chained, deferred or verify pass all feed it in queue order. Its draft runs
 //! on the target's queue too, over the program's own word table and head ([`Gemma4Drafter::draft_layers_plan`],
 //! [`Gemma4Drafter::proposals_plan`]).
+//!
+//! **Muse Glimmer's drafter** ([`muse_geometry`], Meta's DFlash 2 drafter, ADR-0016 amendment of 2026-12-19) drafts in
+//! Gemma 4's program too: its file names no windows but one radius, so every layer is cut as a sliding layer of 2,047
+//! (`draft_contexts::layered_shape`) whose rows see the block's later rows ([`Program::AttentionFlashMuseDflashSeats`]),
+//! each mixer and MLP in its two convolutions, its `Q4_K` projections read as the GGUF stores them by the step product
+//! (laid out in groups of 32 rows at the attach), its block rows the target's raw `Q4_K` word rows, and its proposals the
+//! selector's walk over the target's head `W h` before the logit scale.
 
 use std::io;
 
-use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
+use tenta_execution_artifact::{
+    DFlashEncoding, DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector,
+};
 use tenta_pool_runtime::draft_contexts::{
     self, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContextImage, DraftContexts, DrafterBuffers,
     RING_BLOCKS, RINGS, RingCopy, drafter_image_bytes, ring_bytes,
@@ -57,8 +66,8 @@ use tenta_pool_runtime::draft_contexts::{
 use super::Gemma4Engine;
 use crate::kernels::chunk::RowVa;
 use crate::kernels::dflash::{
-    CACHE_ROW, DraftRequest, SELECTOR_TOP_K, Selector, add, conv, copy, gemm, half,
-    head_norm_rotary, q8_plane, rms, silu, vector_va,
+    CACHE_ROW, DraftRequest, SELECTOR_TOP_K, Selector, add, conv, copy, half, head_norm_rotary,
+    rms, silu, vector_va,
 };
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{
@@ -184,7 +193,93 @@ fn host(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
 /// the shared DFlash 2 geometry the mixed engine drafts with ([`stream_geometry`]).
 #[must_use]
 pub(crate) fn computes(shape: &DFlashShape) -> bool {
-    gemma4_geometry(shape) || stream_shape(shape)
+    gemma4_geometry(shape) || stream_shape(shape) || muse_geometry(shape)
+}
+
+/// **Muse Glimmer's width**, the one DFlash 2 drafter geometry that drafts in Gemma 4's program at its heads: the mixed
+/// engine's DFlash 2 drafters of the same heads (Qwen 3.8 27B's, 5,120 wide) stay its own.
+const MUSE_DRAFTER_WIDTH: usize = 6_656;
+
+/// **Whether a drafter shape is Meta's Muse Glimmer DFlash 2 drafter** (ADR-0016 amendment of 2026-12-19), drafted in
+/// Gemma 4's program: no windows of its own but one radius of 2,047 every layer attends under, non-causal, which the
+/// shared plan cuts as sliding layers (`draft_contexts::layered_shape`); thirty-two heads of 128 over eight (a cache row
+/// of 1,024), a block of sixteen, its two-tap convolutions over a power-of-two group, a selector of the top-sixteen
+/// program's width, at Muse Glimmer's width.
+#[must_use]
+pub(crate) fn muse_geometry(shape: &DFlashShape) -> bool {
+    let (layered, non_causal) = draft_contexts::layered_shape(shape);
+    non_causal
+        && shape.radius == draft_contexts::DRAFT_RADIUS
+        && draft_contexts::shared_drafter_shape(&layered)
+        && shape.model_dim == MUSE_DRAFTER_WIDTH
+        && shape.heads == 32
+        && shape.kv_heads == 8
+        && shape.kv_width() == CACHE_ROW
+        && shape.block_size == draft_contexts::DRAFT_BLOCK
+        && shape.has_convolutions()
+        && shape.conv_group.is_power_of_two()
+        && shape
+            .selector
+            .is_some_and(|selector| selector.top_k == SELECTOR_TOP_K && selector.rank > 0)
+}
+
+/// **The planes of `layout`'s `kind` matrix `index` as the drafter's products read it**: an interleaved `Q8_0` plane
+/// (the `Q8_0` products), or a GGUF drafter's `Q4_K` plane (the step product, `product::q4k_step_product`), whose rows
+/// [`Gemma4Engine::attach_dflash`] lays out in groups of 32 before any product reads them.
+fn drafter_plane(layout: &DFlashLayout, kind: DFlashMatrix, index: usize) -> io::Result<Plane> {
+    let placed = layout
+        .placed_matrix(kind, index)
+        .map_err(|error| refused(error.to_string()))?;
+    match placed.encoding {
+        DFlashEncoding::Q8_0 => crate::kernels::dflash::q8_plane(layout, kind, index),
+        DFlashEncoding::Q4K => Ok(Plane {
+            offset: placed.offset as u64,
+            scales: 0,
+            rows: placed.rows,
+            groups: placed.rows / 32,
+            columns: placed.columns,
+            kind: Kind::Q4,
+            bytes: placed.bytes(),
+            block_bytes: crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES,
+            group_shift: 32_u32.trailing_zeros(),
+            tensor_scale: 1.0,
+        }),
+    }
+}
+
+/// **One product of the drafter's**: `output = activation tile · planeᵀ` over `tokens` rows of the tile, by the plane's
+/// encoding (the `Q8_0` products, or the `Q4_K` step product, which keeps `d` and `dmin` in single precision).
+fn gemm(
+    plane: &Plane,
+    output: u64,
+    activation: u64,
+    base: u64,
+    tokens: usize,
+) -> io::Result<Dispatch> {
+    if plane.kind == Kind::Q4 {
+        return crate::kernels::product::q4k_step_product(
+            *plane,
+            base + plane.offset,
+            output,
+            activation,
+            tokens,
+        );
+    }
+    crate::kernels::dflash::gemm(plane, output, activation, base, tokens)
+}
+
+/// **Muse Glimmer's drafter's block attention** (both programs the one non-causal program) and its workgroups a seat as a
+/// shift, `None` another shape.
+fn muse_attention(shape: &DFlashShape) -> Option<(Program, Program, u32)> {
+    if !muse_geometry(shape) {
+        return None;
+    }
+    let program = Program::AttentionFlashMuseDflashSeats;
+    Some((
+        program,
+        program,
+        (shape.heads * KEY_SPLITS).trailing_zeros(),
+    ))
 }
 
 /// **Whether a drafter shape drafts inside the mixed engine's passes**: the whole DFlash 2 geometry
@@ -422,6 +517,12 @@ pub(crate) struct Gemma4Drafter {
     selector: Option<Selector>,
     /// The draft block's word ids, for the mixed engine's gather.
     ids: MemoryBuffer,
+    /// **The image's `Q4_K` planes still row-major as the file stores them** (a GGUF drafter's, Muse Glimmer's): laid
+    /// out in groups of 32 rows by [`Gemma4Engine::attach_dflash`], once, before any product reads them.
+    row_major: Vec<Plane>,
+    /// **Whether this is Muse Glimmer's drafter** ([`muse_geometry`]): its block rows are the target's raw `Q4_K` word
+    /// rows and its proposals the selector's walk over the target's untied head.
+    muse: bool,
     _image: std::rc::Rc<MemoryBuffer>,
     /// The seats, the served window and the capture rows it was made for (a rank's share is made for the same).
     made: (usize, usize, usize),
@@ -540,6 +641,8 @@ impl Gemma4Drafter {
         (seats, window): (usize, usize),
         feed: Feed,
     ) -> io::Result<u64> {
+        let (shape, _) = draft_contexts::layered_shape(shape);
+        let shape = &shape;
         let buffers = DeviceBuffers::of(shape, feed);
         let runner: u64 =
             DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind())
@@ -584,10 +687,12 @@ impl Gemma4Drafter {
     /// their seat's blocks on the dense engine).
     #[must_use]
     pub(crate) fn seat_ring_record_bytes(shape: &DFlashShape) -> Option<u64> {
-        if !stream_shape(shape) {
+        // (Muse Glimmer's drafter, every layer a ring of its radius, maps a ring a seat as the mixed engine's does)
+        if !(stream_shape(shape) || muse_geometry(shape)) {
             return None;
         }
-        draft_contexts::shared_drafter_seat_record_bytes(shape, DEVICE_GRANULE)
+        let (shape, _) = draft_contexts::layered_shape(shape);
+        draft_contexts::shared_drafter_seat_record_bytes(&shape, DEVICE_GRANULE)
     }
 
     /// **The bytes its context pool takes backed whole**: every extent of every layer's keys and values (beside a target
@@ -596,6 +701,8 @@ impl Gemma4Drafter {
     /// every extent is a record of `P`: none here.
     #[must_use]
     pub(crate) fn context_pool_bytes(shape: &DFlashShape) -> u64 {
+        let (shape, _) = draft_contexts::layered_shape(shape);
+        let shape = &shape;
         if shape.every_layer_slides() {
             return 0;
         }
@@ -627,7 +734,7 @@ impl Gemma4Drafter {
     /// empty without one), fed as [`Feed::of`] says for a target whose passes carry at most `rows` rows.
     pub(crate) fn new(
         context: &NativeContext,
-        shape: DFlashShape,
+        (shape, projections): (DFlashShape, DFlashEncoding),
         (image, tables): (std::rc::Rc<MemoryBuffer>, Vec<u8>),
         (seats, window, rows): (usize, usize, usize),
     ) -> io::Result<Self> {
@@ -635,19 +742,24 @@ impl Gemma4Drafter {
             return Err(refused(
                 "the drafter is neither a Gemma 4 DFlash geometry (the 31B's sixty-four heads of 128 over eight or the \
                  12B's thirty-two over eight, layers of radius 2047 or no mask, no convolution) nor the shared DFlash 2 geometry (every layer sliding, \
-                 sixteen heads of 128 over two, its convolutions and a selector of sixteen)",
+                 sixteen heads of 128 over two, its convolutions and a selector of sixteen) nor Muse Glimmer's (one radius \
+                 of 2047, non-causal, thirty-two heads of 128 over eight, its convolutions and a selector of sixteen)",
             ));
         }
+        // (the image is laid out by the shape its file names; the plan cuts Muse Glimmer's every layer as a ring)
+        let layout = DFlashLayout::with_projections(&shape, projections)
+            .map_err(|error| refused(error.to_string()))?;
+        let muse = muse_attention(&shape);
+        let (shape, _) = draft_contexts::layered_shape(&shape);
         let feed = Feed::of(&shape, rows);
         // (a pair rank's share of Gemma 4's drafter runs the rank programs at its four key heads)
-        let gemma = gemma4_attention(&shape);
+        let gemma = gemma4_attention(&shape).or(muse);
         let kv = shape.kv_width();
         let block = shape.block_size;
-        let layout = DFlashLayout::of(&shape).map_err(|error| refused(error.to_string()))?;
         let base = image.va();
         let mut layers = Vec::with_capacity(shape.layers);
         for (layer, window) in shape.windows.iter().enumerate() {
-            let plane = |kind| q8_plane(&layout, kind, layer);
+            let plane = |kind| drafter_plane(&layout, kind, layer);
             let vector = |kind| vector_va(base, &layout, kind, layer);
             layers.push(DraftLayer {
                 input_norm: vector(DFlashVector::PreMixerNorm)?,
@@ -691,8 +803,32 @@ impl Gemma4Drafter {
             });
         }
         let context_planes = (0..shape.target_layers.len())
-            .map(|index| q8_plane(&layout, DFlashMatrix::Context, index))
+            .map(|index| drafter_plane(&layout, DFlashMatrix::Context, index))
             .collect::<io::Result<Vec<_>>>()?;
+        // the `Q4_K` planes the attach lays out (each once: the context key and value planes may be a layer's own)
+        let mut row_major: Vec<Plane> = Vec::new();
+        for plane in layers
+            .iter()
+            .flat_map(|layer: &DraftLayer| {
+                [
+                    layer.query,
+                    layer.key,
+                    layer.value,
+                    layer.output,
+                    layer.gate,
+                    layer.up,
+                    layer.down,
+                    layer.context_key,
+                    layer.context_value,
+                ]
+            })
+            .chain(context_planes.iter().copied())
+            .filter(|plane| plane.kind == Kind::Q4)
+        {
+            if !row_major.iter().any(|laid| laid.offset == plane.offset) {
+                row_major.push(plane);
+            }
+        }
         let context_norm = vector_va(base, &layout, DFlashVector::ContextNorm, 0)?;
         let output_norm = vector_va(base, &layout, DFlashVector::OutputNorm, 0)?;
         let mut contexts = DraftContexts::new(seats, window, kv)?;
@@ -795,6 +931,8 @@ impl Gemma4Drafter {
             conv,
             selector,
             ids: host(context, draft_rows * 4)?,
+            row_major,
+            muse: muse.is_some(),
             capture: device(context, sizes.capture)?,
             second_capture: false,
             pass_appended: Vec::new(),
@@ -2512,6 +2650,38 @@ impl Gemma4Engine {
                 "the drafter's width, vocabulary or captured layers are not this model's",
             ));
         }
+        let mut drafter = drafter;
+        if drafter.muse != self.muse.is_some() {
+            return Err(refused(
+                "Muse Glimmer's drafter drafts only beside Muse Glimmer's program, and no other beside it",
+            ));
+        }
+        // **a GGUF drafter's `Q4_K` planes laid out in groups of 32 rows**, as the target's own are at its load, once
+        let row_major = std::mem::take(&mut drafter.row_major);
+        if !row_major.is_empty() {
+            let planes: Vec<super::Plane> = row_major
+                .iter()
+                .map(|plane| super::Plane {
+                    offset: plane.offset,
+                    rows: plane.rows,
+                    columns: plane.columns,
+                    kind: Kind::Q4,
+                    head: false,
+                    resident: false,
+                })
+                .collect();
+            let began = std::time::Instant::now();
+            let (laid, bytes) = super::interleave_planes(
+                &mut self.runner,
+                drafter._image.va(),
+                &planes,
+                &self.scratch.gate,
+            )?;
+            eprintln!(
+                "tenta-backend-amd gemma4_drafter_interleaved planes={laid} bytes={bytes} seconds={:.3}",
+                began.elapsed().as_secs_f64()
+            );
+        }
         self.dflash = Some(drafter);
         Ok(())
     }
@@ -2867,7 +3037,23 @@ impl Gemma4Engine {
             .tokens
             .write(0, &super::words(&tokens, u32::to_le_bytes))?;
         let ids = self.scratch.tokens.va();
-        if self.embedding.kind == Kind::Bf16 {
+        let muse_head = self.muse.as_ref().map(|muse| muse.head);
+        if muse_head.is_some() {
+            // Muse Glimmer's `Q4_K` word table through the dense engine's gather, its rows raw (the target's own `rms`
+            // of them is no part of the drafter's input)
+            self.dense(&Dispatch {
+                program: Program::EmbedGatherQ4,
+                barrier: true,
+                workgroups: tokens.len() as u32,
+                arguments: crate::kernels::qwen::embed_arguments(
+                    hidden_rows,
+                    self.weights.card + self.embedding.offset,
+                    ids,
+                    hidden,
+                    self.embedding.row_bytes() as usize,
+                ),
+            })?;
+        } else if self.embedding.kind == Kind::Bf16 {
             self.dense(&Dispatch {
                 program: Program::EmbedGatherBf16,
                 barrier: true,
@@ -2949,6 +3135,31 @@ impl Gemma4Engine {
                 .as_mut()
                 .ok_or_else(|| refused("the drafter left its program"))?
                 .layers_pass(&placed, want)?;
+        }
+        // **Muse Glimmer's proposals**: the target's untied head `W h` before the logit scale (Meta's assistant was trained
+        // on it, never capped), the exact `Q4_K` step product over the drafter's tile, then the selector's projection, each
+        // row's top sixteen and the walk, all on the drafter's queue
+        if let Some(head) = muse_head {
+            let weights = self.plane_address(head.offset);
+            let head = head.dense();
+            let read = drafting.len() * want;
+            let drafter = self
+                .dflash
+                .as_mut()
+                .ok_or_else(|| refused("the drafter left its program"))?;
+            let plan = drafter.proposals_plan(read, |logits, tile, rows| {
+                crate::kernels::product::q4k_step_product(head, weights, logits, tile, rows)
+            })?;
+            drafter.runner.submit(&plan)?;
+            let requests: Vec<DraftRequest> = drafting
+                .iter()
+                .map(|&(seat, position, anchor)| DraftRequest {
+                    seat,
+                    position,
+                    anchor,
+                })
+                .collect();
+            return drafter.walk_proposals(&requests, want);
         }
         // the proposal rows through the tied head, an argmax a row
         let read = drafting.len() * want;

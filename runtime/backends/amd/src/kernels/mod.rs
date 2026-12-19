@@ -127,6 +127,8 @@ mod exchange_bf16_device_tests;
 mod fp8_quantize_device_tests;
 #[cfg(test)]
 mod lone_row_device_tests;
+#[cfg(test)]
+mod muse_dflash_device_tests;
 #[cfg(all(test, feature = "amd"))]
 mod qwen4_attention_device_tests;
 #[cfg(all(test, feature = "amd"))]

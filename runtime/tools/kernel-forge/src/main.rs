@@ -429,6 +429,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_gemma4_dflash12b_rank_full_seats(),
             "attention_flash_gemma4_dflash12b_rank_full_seats_gfx1201_v1.s",
         ),
+        "attention-flash-muse-dflash-seats" => (
+            kernels::attention_flash_wide::write_muse_dflash_seats(),
+            "attention_flash_muse_dflash_seats_gfx1201_v1.s",
+        ),
+        "attention-flash-muse-dflash-rank-seats" => (
+            kernels::attention_flash_wide::write_muse_dflash_rank_seats(),
+            "attention_flash_muse_dflash_rank_seats_gfx1201_v1.s",
+        ),
         "attention-flash-dspine-seats" => (
             kernels::attention_flash_wide::write_dspine_seats(),
             "attention_flash_dspine_seats_gfx1201_v1.s",
@@ -1640,6 +1648,14 @@ const EVERY: &[(&str, &str)] = &[
     (
         "attention-flash-gemma4-dflash12b-rank-full-seats",
         "attention_flash_gemma4_dflash12b_rank_full_seats",
+    ),
+    (
+        "attention-flash-muse-dflash-seats",
+        "attention_flash_muse_dflash_seats",
+    ),
+    (
+        "attention-flash-muse-dflash-rank-seats",
+        "attention_flash_muse_dflash_rank_seats",
     ),
     (
         "attention-flash-dspine-seats-h16",

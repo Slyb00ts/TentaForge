@@ -719,6 +719,41 @@ pub fn write_gemma4_dflash12b_rank_full_seats() -> String {
     emit_with(GEMMA4_12B_DFLASH_RANK_FULL, false, true)
 }
 
+/// **Muse Glimmer's DFlash 2 drafter's block attention** (Meta's, ADR-0016 amendment of 2026-12-19): Gemma 4 12B's
+/// drafter geometry (thirty-two heads of 128 over eight key heads, a cache row of 1,024, [`GEMMA4_DFLASH_KEY_SPLITS`]
+/// splits) with no causal mask: every query of the block over the seat's drafter context and every row of the block, a
+/// key at most 2,047 positions from its query either way (`|k - q| <= 2047`), each layer's context a ring of that window.
+const MUSE_DFLASH: Geometry = Geometry {
+    causal: false,
+    ..GEMMA4_12B_DFLASH_SLIDING
+};
+
+/// **One rank's share of Muse Glimmer's DFlash 2 drafter over a pair** (the drafter split by key heads): sixteen heads
+/// over four key heads, a query row of 2,048 and a cache row of 512; everything else the whole drafter's program, so each
+/// head answers the bits it answers on one card.
+const MUSE_DFLASH_RANK: Geometry = Geometry {
+    causal: false,
+    ..GEMMA4_12B_DFLASH_RANK_SLIDING
+};
+
+/// Workgroups one seat of Muse Glimmer's all-seats DFlash attention takes, as a shift: thirty-two heads and
+/// [`GEMMA4_DFLASH_KEY_SPLITS`] splits; a pair rank's share sixteen heads.
+pub const MUSE_DFLASH_SEAT_SHIFT: u32 = 8;
+const _: () = assert!(MUSE_DFLASH_SEAT_SHIFT == MUSE_DFLASH.seat_shift());
+/// Workgroups one seat of a pair rank's share of it takes, as a shift: sixteen heads.
+pub const MUSE_DFLASH_RANK_SEAT_SHIFT: u32 = 7;
+const _: () = assert!(MUSE_DFLASH_RANK_SEAT_SHIFT == MUSE_DFLASH_RANK.seat_shift());
+
+/// Muse Glimmer's DFlash 2 drafter's block attention over every seat of a draft in one dispatch.
+pub fn write_muse_dflash_seats() -> String {
+    emit_with(MUSE_DFLASH, false, true)
+}
+
+/// A pair rank's share of Muse Glimmer's DFlash 2 drafter's block attention over every seat of a draft.
+pub fn write_muse_dflash_rank_seats() -> String {
+    emit_with(MUSE_DFLASH_RANK, false, true)
+}
+
 /// **Qwen4-35B-A3B's DFlash 2 drafter's attention** (`RadixArk/Qwen4-35B-A3B-Dflash2`, ADR-0016 amendment of
 /// 2026-12-09): every layer sliding, sixteen heads of one hundred and twenty-eight over two key heads, a query row of
 /// 2,048 and a cache row of 256, **causal** within the window of 2,048 (a key at most 2,047 positions behind its query),
@@ -2744,6 +2779,32 @@ fn emit_body(
                 } else {
                     "no mask, the seat's whole drafter context and every row of the block"
                 },
+                geometry.key_splits
+            ),
+        )
+    } else if HEAD_DIM == 128
+        && (HEADS == 32 || HEADS == 16)
+        && GROUP == 4
+        && !CAUSAL
+        && radius == Some(2047)
+        && geometry.key_splits == GEMMA4_DFLASH_KEY_SPLITS
+        && seats
+    {
+        let whole = HEADS == 32;
+        Source::new(
+            if whole {
+                "attention_flash_muse_dflash_seats_gfx1201_v1.s"
+            } else {
+                "attention_flash_muse_dflash_rank_seats_gfx1201_v1.s"
+            },
+            &format!(
+                "Project-owned gfx1201 block attention of {} over every seat of a draft in one dispatch: {HEADS} heads of one hundred and twenty-eight elements over {} key heads, four query heads to a key head, no causal mask, every query of the block over the seat's drafter context and every row of the block, a key at most 2047 positions from its query either way, the walk cut into {} splits folded in split order, scores scaled by one over the square root of the head width, a half-precision drafter cache row of {KV_ROW} through the seat's ring row: Gemma 4 12B's drafter program without its causal bound. A prologue reads each workgroup's seat record (the arguments a dispatch of that seat alone carries), so a seat's rows are the bits they are alone.",
+                if whole {
+                    "Muse Glimmer's DFlash 2 drafter"
+                } else {
+                    "one pair rank's share of Muse Glimmer's DFlash 2 drafter"
+                },
+                HEADS / GROUP,
                 geometry.key_splits
             ),
         )

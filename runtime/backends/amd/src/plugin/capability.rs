@@ -100,16 +100,37 @@ pub const AMD_TOTAL_MEMORY_BYTES: u64 = 6 * AMD_MAX_ALLOCATION_BYTES;
 /// capabilities.
 pub fn dflash_drafter_device_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
+    // How its image keeps its projections (a GGUF drafter's `Q4_K` blocks drafts in Gemma 4's program alone).
+    projections: tenta_execution_artifact::DFlashEncoding,
     seats: usize,
     // The prompt pass the drafter's load plans (ABI 22), its target's.
     append_rows: usize,
     // The target's served window (Gemma 4's drafter addresses it in its block table).
     window: usize,
 ) -> std::io::Result<u64> {
-    if shape.has_layer_windows() {
-        return gemma4_dflash_device_bytes(shape, (seats, window), append_rows);
+    if drafts_in_gemma4(shape) {
+        return gemma4_dflash_device_bytes((shape, projections), (seats, window), append_rows);
     }
+    q8_projections(projections)?;
     crate::kernels::dflash::DFlashDrafter::device_bytes(shape, seats, append_rows)
+}
+
+/// **Whether a DFlash drafter is cut by Gemma 4's drafter**: one whose layers attend under their own windows (Gemma 4's,
+/// the mixed engine's shared DFlash 2 drafter) or Muse Glimmer's (one radius, non-causal, ADR-0016 amendment of
+/// 2026-12-19).
+fn drafts_in_gemma4(shape: &tenta_execution_artifact::DFlashShape) -> bool {
+    shape.has_layer_windows() || crate::kernels::gemma4::dflash::muse_geometry(shape)
+}
+
+/// The mixed engine's own DFlash drafter reads interleaved `Q8_0` projections alone.
+fn q8_projections(projections: tenta_execution_artifact::DFlashEncoding) -> std::io::Result<()> {
+    if projections == tenta_execution_artifact::DFlashEncoding::Q8_0 {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "the mixed engine's DFlash drafter reads interleaved Q8_0 projections only",
+    ))
 }
 
 /// **The device bytes Gemma 4's DFlash drafter takes** (a shape whose layers attend under their own windows, ADR-0016
@@ -120,13 +141,17 @@ pub fn dflash_drafter_device_bytes(
 /// its pass buffers and block table are the shared plan's (`draft_contexts::shared_drafter_bytes`), its capture as wide
 /// as the target's widest pass (`append_rows`, the packed prompt pass at least), its rings records of `P`.
 fn gemma4_dflash_device_bytes(
-    shape: &tenta_execution_artifact::DFlashShape,
+    (shape, projections): (
+        &tenta_execution_artifact::DFlashShape,
+        tenta_execution_artifact::DFlashEncoding,
+    ),
     (seats, window): (usize, usize),
     append_rows: usize,
 ) -> std::io::Result<u64> {
-    let layout = tenta_execution_artifact::DFlashLayout::of(shape).map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    })?;
+    let layout = tenta_execution_artifact::DFlashLayout::with_projections(shape, projections)
+        .map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+        })?;
     // the drafter's own queue's save area is the card's: the selected card's topology names it (none on a host
     // without a card, where nothing is placed)
     let cwsr_size = crate::discovery::probe_primary().map_or(0, |profile| profile.cwsr_size);
@@ -169,18 +194,20 @@ pub fn dspine_drafter_device_bytes(
 /// A shape whose layout the drafter refuses.
 pub fn dflash_drafter_one_budget_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
+    projections: tenta_execution_artifact::DFlashEncoding,
     seats: usize,
     append_rows: usize,
     window: usize,
 ) -> std::io::Result<(u64, u64)> {
     use crate::kernels::dflash::DFlashDrafter;
     // Gemma 4's drafter holds its own context pool and no ring of the budget
-    if shape.has_layer_windows() {
+    if drafts_in_gemma4(shape) {
         return Ok((
-            gemma4_dflash_device_bytes(shape, (seats, window), append_rows)?,
+            gemma4_dflash_device_bytes((shape, projections), (seats, window), append_rows)?,
             0,
         ));
     }
+    q8_projections(projections)?;
     Ok((
         DFlashDrafter::device_bytes_in(
             shape,
@@ -278,6 +305,7 @@ pub fn dspine_split_one_budget_bytes(
 /// A shape whose layout the drafter refuses.
 pub fn dflash_group_one_budget_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
+    projections: tenta_execution_artifact::DFlashEncoding,
     seats: usize,
     append_rows: usize,
     ranks: usize,
@@ -288,9 +316,10 @@ pub fn dflash_group_one_budget_bytes(
     }
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
-    shares[last] = dflash_drafter_one_budget_bytes(shape, seats, append_rows, window)?.0;
+    shares[last] =
+        dflash_drafter_one_budget_bytes(shape, projections, seats, append_rows, window)?.0;
     // (Gemma 4's drafter drafts whole on the last card: no rank shares its feed-forwards)
-    if last > 0 && !shape.has_layer_windows() {
+    if last > 0 && !drafts_in_gemma4(shape) {
         shares[0] = crate::kernels::dflash::DFlashDrafter::mlp_shard_device_bytes(shape)?;
     }
     Ok(shares)
@@ -376,10 +405,11 @@ fn key_head_split_share(
     let rank = tenta_execution_artifact::dflash_rank_shape(shape, ranks).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
     })?;
-    Ok(
-        gemma4_dflash_device_bytes(&rank, (seats, window), append_rows)?
-            + crate::kernels::gemma4::dflash::Gemma4Drafter::context_pool_bytes(&rank),
-    )
+    Ok(gemma4_dflash_device_bytes(
+        (&rank, tenta_execution_artifact::DFlashEncoding::Q8_0),
+        (seats, window),
+        append_rows,
+    )? + crate::kernels::gemma4::dflash::Gemma4Drafter::context_pool_bytes(&rank))
 }
 
 /// **The bytes the drafter's card holds past its share of a DFlash drafter split by key heads, from the drafter's load
@@ -396,7 +426,12 @@ pub fn dflash_key_head_split_peak(
     window: usize,
 ) -> std::io::Result<u64> {
     let share = key_head_split_share(shape, (seats, window), append_rows, ranks)?;
-    let whole = gemma4_dflash_device_bytes(shape, (seats, window), append_rows)?;
+    // (a split drafter's image is interleaved `Q8_0`: Gemma 4's and the mixed engine's shared DFlash 2 drafter's)
+    let whole = gemma4_dflash_device_bytes(
+        (shape, tenta_execution_artifact::DFlashEncoding::Q8_0),
+        (seats, window),
+        append_rows,
+    )?;
     Ok(whole.saturating_sub(share))
 }
 
@@ -535,6 +570,7 @@ pub fn lossy_head_copy_device_bytes(vocabulary: u64, hidden: u64, ranks: u64) ->
 /// every card of the group.
 pub fn dflash_group_device_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
+    projections: tenta_execution_artifact::DFlashEncoding,
     seats: usize,
     append_rows: usize,
     ranks: usize,
@@ -545,9 +581,9 @@ pub fn dflash_group_device_bytes(
     }
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
-    shares[last] = dflash_drafter_device_bytes(shape, seats, append_rows, window)?;
+    shares[last] = dflash_drafter_device_bytes(shape, projections, seats, append_rows, window)?;
     // (Gemma 4's drafter drafts whole on the last card: no rank shares its feed-forwards)
-    if last > 0 && !shape.has_layer_windows() {
+    if last > 0 && !drafts_in_gemma4(shape) {
         shares[0] = crate::kernels::dflash::DFlashDrafter::mlp_shard_device_bytes(shape)?;
     }
     Ok(shares)
@@ -565,7 +601,7 @@ pub fn dflash_unlent_device_bytes(
     // Gemma 4's drafter appends from its own capture and buffers, which its device bytes already price; beside a target
     // that backs its pool whole at the cut (a stage, a rank, a member) its context pool is backed whole at the attach,
     // where one whole card maps it an extent at a time as records of `P` (the coordinator's design of 2026-12-08)
-    if shape.has_layer_windows() {
+    if drafts_in_gemma4(shape) {
         return Ok(crate::kernels::gemma4::dflash::Gemma4Drafter::context_pool_bytes(shape));
     }
     crate::kernels::dflash::DFlashDrafter::unlent_bytes(shape, append_rows)

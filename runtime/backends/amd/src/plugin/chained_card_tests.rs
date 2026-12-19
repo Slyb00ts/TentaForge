@@ -574,8 +574,12 @@ fn chained_greedy_picks_are_the_unchained_picks_of_the_dense_program_on_card_1()
 /// **A Gemma 4 group's chained rounds on the real pair** (ABI 44 group 41): each rank's pass queued on its own card behind
 /// the one it holds, met and gated through its lane's page of the bank, every row picked on each card and read by the next
 /// pass's `ChainIds` there; every pick is the unchained group step's, alone and in batches, and with every other collect
-/// waiting first (the round behind read while the next is queued or already running).
+/// waiting first (the round behind read while the next is queued or already running). Not `pair`: the same on one card.
 fn gemma4_pair_chains(name: &str, side: u32, sizes: &[usize], rounds: usize) {
+    gemma4_chains(name, (side, true), sizes, rounds);
+}
+
+fn gemma4_chains(name: &str, (side, pair): (u32, bool), sizes: &[usize], rounds: usize) {
     let file = std::path::PathBuf::from(tenta_test_models::path(name));
     if !file.exists() {
         eprintln!("SKIPPED: {} is absent", file.display());
@@ -584,7 +588,11 @@ fn gemma4_pair_chains(name: &str, side: u32, sizes: &[usize], rounds: usize) {
     let _lock = executor::plugin_lock();
     for pause in [None, Some(Duration::from_millis(7))] {
         executor::reset();
-        let mut host = Host::open_pair();
+        let mut host = if pair {
+            Host::open_pair()
+        } else {
+            Host::open()
+        };
         let context = (rounds as u64 + 160).next_multiple_of(256);
         let (text, vocabulary, prompts) =
             super::exchange_bf16_card_tests::try_load_gemma4_spanning(
@@ -592,7 +600,7 @@ fn gemma4_pair_chains(name: &str, side: u32, sizes: &[usize], rounds: usize) {
                 &file,
                 2 * side,
                 context,
-                true,
+                pair,
             )
             .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
         let (next, at) = twins(
@@ -615,6 +623,18 @@ fn gemma4_pair_chains(name: &str, side: u32, sizes: &[usize], rounds: usize) {
 #[ignore = "opens /dev/kfd on both cards and needs gemma-4-E2B_q4_0-it.gguf"]
 fn chained_greedy_picks_are_the_unchained_picks_of_a_gemma4_e2b_pair() {
     gemma4_pair_chains("bench/gemma-4-E2B_q4_0-it.gguf", 8, &[1, 2, 3, 8], 200);
+}
+
+/// **Gemma 4 E2B on one card**: 200 rounds over 8 pairs, batches of 1, 2, 3 and 8.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E2B_q4_0-it.gguf; card 0 under its lock"]
+fn chained_greedy_picks_are_the_unchained_picks_of_gemma4_e2b_on_one_card() {
+    gemma4_chains(
+        "bench/gemma-4-E2B_q4_0-it.gguf",
+        (8, false),
+        &[1, 2, 3, 8],
+        200,
+    );
 }
 
 /// **Gemma 4 31B as the real pair**: 64 rounds over 8 pairs, batches of 1, 2, 3 and 8.

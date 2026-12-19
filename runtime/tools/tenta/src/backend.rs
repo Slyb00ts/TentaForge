@@ -4303,15 +4303,6 @@ pub(crate) fn drafter_device_bytes(
     // rows), AMD's Gemma 4 drafter its block table over the window, and the Apple GPU's DFlash drafter reads whether its
     // target is recurrent (the stash); every other drafter's charge reads neither
     let _ = target;
-    // **AMD reads a DFlash image's interleaved `Q8_0` projections alone**: a GGUF drafter's `Q4_K` image (Muse Glimmer's,
-    // ADR-0012 amendment of 2026-12-19) is no drafter it runs, so the start leaves it out by name where its load would be
-    // refused
-    if backend == Backend::Amd
-        && matches!(drafter, DrafterSizing::DFlash(_, products)
-            if products.projections != tenta_serving::dflash::DFlashEncoding::Q8_0)
-    {
-        return None;
-    }
     // **The Apple GPU's engine keeps a verify's partials at the window where a drafter is attached** (the coordinator's
     // ruling of 2026-12-04): the growth past the target's own kept partials is the drafter's charge
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -4327,10 +4318,11 @@ pub(crate) fn drafter_device_bytes(
     // buffer but the rings, is charged here, and the backend maps a ring from the budget when a seat's drafting takes one
     if crate::precision::names_pool_accounting() {
         match (backend, drafter) {
-            (Backend::Amd, DrafterSizing::DFlash(shape, _)) => {
+            (Backend::Amd, DrafterSizing::DFlash(shape, products)) => {
                 return Some(
                     tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
                         shape,
+                        products.projections,
                         seats,
                         prefill_chunk_tokens(),
                         usize::try_from(target.window).unwrap_or(usize::MAX),
@@ -4408,9 +4400,10 @@ pub(crate) fn drafter_device_bytes(
         }
     }
     match (backend, drafter) {
-        (Backend::Amd, DrafterSizing::DFlash(shape, _)) => Some(
+        (Backend::Amd, DrafterSizing::DFlash(shape, products)) => Some(
             tenta_backend_amd::plugin::capability::dflash_drafter_device_bytes(
                 shape,
+                products.projections,
                 seats,
                 prefill_chunk_tokens(),
                 usize::try_from(target.window).unwrap_or(usize::MAX),
@@ -4549,12 +4542,15 @@ pub(crate) fn serving_drafters(
     // **Gemma 4 12B drafts with its own z-lab drafter on AMD by default** (ADR-0016 amendment of 2026-12-16, decision 8):
     // whole on one card and split by key heads over its sequence-sliced pair, the words it never proposes masked out of
     // its head; texts equal to speculation off, eight clients 27 % and 17 % faster
+    // **Muse Glimmer drafts with Meta's INT4 drafter in Gemma 4's program on AMD** (ADR-0016 amendment of 2026-12-19):
+    // its `Q4_K` projections as the GGUF stores them, on one card; the BF16 assistant is the operator's `--drafter-id`
     if backend == Backend::Amd {
         return if host.hosted() {
             &[
                 tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
                 tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH,
                 tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+                tenta_serving::dflash::SERVING_MUSE_GLIMMER_DFLASH,
                 SERVING_DEFAULT,
             ]
         } else {
@@ -4701,11 +4697,12 @@ pub(crate) fn drafter_group_device_bytes(
     match (backend, drafter) {
         // the drafter on the last card, the halves of its feed-forwards on rank zero (the pair's
         // first card held 710,246,400 bytes of them that no part counted, 2026-11-13)
-        (Backend::Amd, DrafterSizing::DFlash(shape, _)) if ranks > 1 => {
+        (Backend::Amd, DrafterSizing::DFlash(shape, products)) if ranks > 1 => {
             // under the one byte budget a ring is a record of a card's `P`: the fixed part alone is charged
             if crate::precision::names_pool_accounting() {
                 tenta_backend_amd::plugin::capability::dflash_group_one_budget_bytes(
                     shape,
+                    products.projections,
                     seats,
                     prefill_chunk_tokens(),
                     ranks,
@@ -4715,6 +4712,7 @@ pub(crate) fn drafter_group_device_bytes(
             } else {
                 tenta_backend_amd::plugin::capability::dflash_group_device_bytes(
                     shape,
+                    products.projections,
                     seats,
                     prefill_chunk_tokens(),
                     ranks,
@@ -7593,12 +7591,13 @@ pub(crate) mod drafter_sizing_tests {
     /// `Q8_0`, both drafting for Muse Glimmer, any other drafter as a `Q8_0` one for another target; the GGUF image's card
     /// part is smaller than a `Q8_0` image of its shape, and the Apple GPU's price is smaller by exactly the held
     /// difference; NVIDIA's is its layered drafter's under Muse's products (the codes its `Q4_K` products and Muse's head
-    /// keep), its sealed image the `Q4_K` image's bytes and its rotary tables mapped on the host; AMD, which reads no
-    /// `Q4_K` image, runs none of it and prices the `Q8_0` assistant.
+    /// keep), its sealed image the `Q4_K` image's bytes and its rotary tables mapped on the host; AMD prices both in
+    /// Gemma 4's program, the `Q4_K` image the smaller.
     ///
     /// **Mutation caught:** a GGUF entry read as `Q8_0`, Muse's drafters not marked as Muse's, the image priced at `Q8_0`
     /// on the Apple GPU, NVIDIA's Muse drafter priced through the stream or hybrid engine or without its codes, its load
-    /// peak taken from a `Q8_0` image, its tables left off the host, AMD pricing a `Q4_K` image.
+    /// peak taken from a `Q8_0` image, its tables left off the host, AMD pricing the `Q4_K` image as a `Q8_0` one or
+    /// refusing either.
     #[test]
     fn a_muse_glimmer_drafter_is_priced_by_its_encoding_and_its_products() {
         use tenta_serving::dflash::DFlashEncoding;
@@ -7639,15 +7638,18 @@ pub(crate) mod drafter_sizing_tests {
             shape: &target,
             unified: false,
         };
-        // AMD reads no `Q4_K` image: the GGUF drafter is none it runs, the assistant is priced
-        assert!(
-            drafter_device_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape, int4), 8, at)
-                .is_none()
-        );
-        assert!(
-            drafter_device_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape, bf16), 8, at)
-                .is_some()
-        );
+        // AMD drafts either in Gemma 4's program, the `Q4_K` image the smaller
+        let amd = |products| {
+            drafter_device_bytes(
+                Backend::Amd,
+                &DrafterSizing::DFlash(&shape, products),
+                8,
+                at,
+            )
+            .expect("a drafter AMD runs")
+            .expect("its price")
+        };
+        assert!(amd(int4) < amd(bf16), "{} {}", amd(int4), amd(bf16));
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             let price = |products| {
@@ -7791,11 +7793,20 @@ pub(crate) mod drafter_sizing_tests {
             "{rank_records:?}"
         );
         let shares = tenta_backend_amd::plugin::capability::dflash_group_one_budget_bytes(
-            &shape, 32, 2048, 2, 262_144,
+            &shape,
+            tenta_serving::dflash::DFlashEncoding::Q8_0,
+            32,
+            2048,
+            2,
+            262_144,
         )
         .expect("the pair's shares");
         let (whole, _) = tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
-            &shape, 32, 2048, 262_144,
+            &shape,
+            tenta_serving::dflash::DFlashEncoding::Q8_0,
+            32,
+            2048,
+            262_144,
         )
         .expect("the whole drafter");
         assert_eq!(shares.len(), 2);
@@ -7825,7 +7836,11 @@ pub(crate) mod drafter_sizing_tests {
             0
         );
         let (fixed, ring) = tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
-            &shape, 32, 2048, 262_144,
+            &shape,
+            tenta_serving::dflash::DFlashEncoding::Q8_0,
+            32,
+            2048,
+            262_144,
         )
         .expect("priced");
         assert_eq!(ring, 0, "its rings are records of P, asked a seat");

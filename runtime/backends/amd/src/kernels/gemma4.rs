@@ -2547,8 +2547,22 @@ pub(crate) fn gemma4_rank_spread_bytes(
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
+    if unrun_grid(shape, ranks) {
+        return Err(refused(GRID_UNRUN_REFUSED));
+    }
     Ok(spread_parts(whole.query_heads, &programs).0)
 }
+
+/// **Whether a group of `ranks` cuts `shape` into several key-head groups of sliced ranks (a grid) that has not run**
+/// (the coordinator's ruling of 2026-12-19 on `e8d89edff`): every grid the tiled programs answer, which since the grid's
+/// pool rule are E4B's groups of four and eight, is refused by name until it has run in emulation; the run lifts it.
+pub(crate) fn unrun_grid(shape: &ModelShape, ranks: usize) -> bool {
+    let slices = tenta_tensor_parallel::residency::layered_slices(&gemma4_facts(shape), ranks);
+    slices > 1 && slices < ranks
+}
+
+/// The refusal of a grid that has not run ([`unrun_grid`]).
+pub(crate) const GRID_UNRUN_REFUSED: &str = "a Gemma 4 group of several key-head groups (a grid: E4B's groups of four and eight) has not run in emulation";
 
 /// The refusal of a Gemma 4 layer the tiled attention's programs do not hold (kernel-forge's `GEMMA4_ATTENTION_PROGRAMS`:
 /// E2B's, E4B's and the 12B's shapes).
@@ -3766,6 +3780,10 @@ impl Gemma4Engine {
             MemoryKind::DeviceData,
         )?;
         records.zero()?;
+        // (a grid whose programs are written, refused by name until it has run: the placement refuses it alike)
+        if unrun_grid(&metadata.shape, ranks) {
+            return Err(refused(GRID_UNRUN_REFUSED));
+        }
         // the spread walks' region, its counters zero (each dispatch's last arrival sets its counter back); a group that
         // cuts its kinds differently gives its key-head layers the second part (`spread_parts`)
         let (spread_bytes, spread_keys_at) = spread_parts(whole.query_heads, &base_programs);
@@ -7769,10 +7787,19 @@ pub(crate) mod rank_tests {
                     }
                     match spread {
                         Ok(_) => {
-                            assert!(written, "{} layers, rank {rank} of {ranks}", shape.layers)
+                            assert!(written, "{} layers, rank {rank} of {ranks}", shape.layers);
+                            assert!(!super::unrun_grid(shape, ranks), "an unrun grid answered");
+                        }
+                        // (a grid whose programs are written, refused by name until it has run)
+                        Err(error) if written => {
+                            assert!(
+                                super::unrun_grid(shape, ranks),
+                                "{} layers of {ranks}",
+                                shape.layers
+                            );
+                            assert_eq!(error.to_string(), super::GRID_UNRUN_REFUSED);
                         }
                         Err(error) => {
-                            assert!(!written, "{} layers, rank {rank} of {ranks}", shape.layers);
                             assert_eq!(error.to_string(), super::TILED_SHAPE_REFUSED);
                         }
                     }

@@ -125,9 +125,10 @@ pub fn shared_drafter_ring_extent_blocks(shape: &DFlashShape, granule: usize) ->
 /// **The shape a layered drafter is cut by, and whether its windowed layers are non-causal**: a drafter that names no
 /// windows of its own but one radius every layer attends under, non-causal (a DFlash 2 drafter's `radius`, Meta's for Muse
 /// Glimmer: 2,047, ADR-0016 amendment of 2026-12-19), keeps each layer's window in a ring as a sliding layer does, its
-/// rows seeing the block's later rows too; any other shape is its own. The one normalisation the device that lays such a
-/// drafter (NVIDIA's dense engine) and the host that prices its rings ([`packed_ring_seat_record_bytes`]) both read (the
-/// review of 4c2748e3a, its H4: the host priced the shape before it, 80 MiB a Muse seat where the card lays 60).
+/// rows seeing the block's later rows too; any other shape is its own. The one normalisation the devices that lay such a
+/// drafter (NVIDIA's dense engine, AMD's Gemma drafter) and the host that prices its rings
+/// ([`packed_ring_seat_record_bytes`]) read (the review of 4c2748e3a, its H4: the host priced the shape before it, 80 MiB
+/// a Muse seat where the card lays 60).
 #[must_use]
 pub fn layered_shape(shape: &DFlashShape) -> (DFlashShape, bool) {
     if shape.has_layer_windows() || shape.radius == 0 {

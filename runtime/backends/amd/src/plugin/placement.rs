@@ -3102,8 +3102,9 @@ mod tests {
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (64 KiB more since VoxCPM2's three `Q4_K` step tiles, 2026-12-19)
         // (192 KiB more since Muse Glimmer's `Q4_K` x INT8 quantizer and its four tiles, 2026-12-19)
-        assert_eq!((card.bytes, card.allocations), (1_886_560_256, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_899_225_088, 54));
+        // (64 KiB more since Muse Glimmer's two DFlash2 drafter attentions, one card's and a rank's, 2026-12-19)
+        assert_eq!((card.bytes, card.allocations), (1_886_625_792, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_899_290_624, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -4379,7 +4380,8 @@ mod tests {
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (64 KiB more since VoxCPM2's three `Q4_K` step tiles, 2026-12-19)
         // (192 KiB more since Muse Glimmer's `Q4_K` x INT8 quantizer and its four tiles, 2026-12-19)
-        assert_eq!(qwen.bytes, 995_008_512);
+        // (64 KiB more since Muse Glimmer's two DFlash2 drafter attentions, one card's and a rank's, 2026-12-19)
+        assert_eq!(qwen.bytes, 995_074_048);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4407,7 +4409,7 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(one.bytes, 681_213_952);
+        assert_eq!(one.bytes, 681_279_488);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4469,7 +4471,7 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(bielik.bytes, 157_986_816);
+        assert_eq!(bielik.bytes, 158_052_352);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4623,7 +4625,8 @@ mod tests {
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
         // (64 KiB more since VoxCPM2's three `Q4_K` step tiles, 2026-12-19)
         // (192 KiB more since Muse Glimmer's `Q4_K` x INT8 quantizer and its four tiles, 2026-12-19)
-        assert_eq!(one_chunk, 88_264_704);
+        // (64 KiB more since Muse Glimmer's two DFlash2 drafter attentions, one card's and a rank's, 2026-12-19)
+        assert_eq!(one_chunk, 88_330_240);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4692,7 +4695,7 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 593_055_744);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 593_121_280);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

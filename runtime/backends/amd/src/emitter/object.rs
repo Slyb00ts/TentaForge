@@ -128,8 +128,9 @@ use super::{
     attention_flash_h128x32_h8_program, attention_flash_h128x32_h16_program,
     attention_flash_h128x32_program, attention_flash_int4_keys_fp8_values_program,
     attention_flash_int4_keys_program, attention_flash_mha128_h4_program,
-    attention_flash_mha128_h8_program, attention_flash_mha128_program, attention_flash_program,
-    attention_flash_qwen4_dflash_rank_sliding_seats_program,
+    attention_flash_mha128_h8_program, attention_flash_mha128_program,
+    attention_flash_muse_dflash_rank_seats_program, attention_flash_muse_dflash_seats_program,
+    attention_flash_program, attention_flash_qwen4_dflash_rank_sliding_seats_program,
     attention_flash_qwen4_dflash_sliding_seats_program,
     attention_flash_vox_bidirectional_seats_program, attention_flash_vox_seats_program,
     attention_flash_wide_grid_h6_program, attention_flash_wide_grid_h12_program,
@@ -1440,6 +1441,18 @@ pub(super) fn build_attention_flash_gemma4_dflash12b_rank_full_seats(
         emitter,
         attention_flash_gemma4_dflash12b_rank_full_seats_spec(),
     )
+}
+
+pub(super) fn build_attention_flash_muse_dflash_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_muse_dflash_seats_spec())
+}
+
+pub(super) fn build_attention_flash_muse_dflash_rank_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_muse_dflash_rank_seats_spec())
 }
 
 pub(super) fn build_attention_flash_dspine_seats_h8(
@@ -5899,6 +5912,33 @@ fn attention_flash_gemma4_dflash12b_rank_full_seats_spec() -> ModuleSpec {
     }
 }
 
+/// Muse Glimmer's DFlash 2 drafter's block attention, no causal mask within 2,047 positions of the query either way, Gemma 4
+/// 12B's drafter program at thirty-two heads of 128 over eight key heads without its causal bound, the same register file
+/// and seat records.
+fn attention_flash_muse_dflash_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-muse-dflash-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_muse_dflash_seats_program().to_vec(),
+    }
+}
+
+/// A pair rank's share of Muse Glimmer's DFlash 2 drafter's block attention: sixteen heads of 128 over four key heads, the
+/// same register file and seat records.
+fn attention_flash_muse_dflash_rank_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-muse-dflash-rank-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_muse_dflash_rank_seats_program().to_vec(),
+    }
+}
+
 /// Qwen4-35B-A3B's DFlash 2 drafter's sliding block attention over every seat of a draft: the DSpine seats
 /// program's body at sixteen heads over two key heads, the same register file and seat records.
 fn attention_flash_qwen4_dflash_sliding_seats_spec() -> ModuleSpec {
@@ -8786,6 +8826,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-attention-flash-gemma4-dflash12b-rank-full-seats-v1" => {
             Ok(attention_flash_gemma4_dflash12b_rank_full_seats_spec())
+        }
+        "gfx1201-attention-flash-muse-dflash-seats-v1" => {
+            Ok(attention_flash_muse_dflash_seats_spec())
+        }
+        "gfx1201-attention-flash-muse-dflash-rank-seats-v1" => {
+            Ok(attention_flash_muse_dflash_rank_seats_spec())
         }
         "gfx1201-dspine-row-scale-v1" => Ok(dspine_row_scale_spec()),
         "gfx1201-dspine-message-v1" => Ok(dspine_message_spec()),
