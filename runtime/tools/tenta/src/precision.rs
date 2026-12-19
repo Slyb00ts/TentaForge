@@ -41,6 +41,12 @@ pub(crate) enum Prompt {
     /// until the road holds oMLX's own bar against the oracle. Required in the plan, so a backend or a model that does not
     /// compute it refuses it by name.
     Bf16,
+    /// **The release's per-token INT8 activations** (`tenta_quant::token_int8`, Meta's recipe for Muse Glimmer's INT4
+    /// release): every product of a prompt pass, the head's included, reads each token's row as int8 codes under one
+    /// `f16` scale. The default of a profile kind a row of `backend::INT8_ACTIVATION_ROWS` lists (the owner's decision
+    /// of 2026-12-19, ADR-0050 amendment of 2026-12-19), never written by an option: asked preferred, so a backend
+    /// without the product answers exact; `--prompt-precision exact` is the opt-out.
+    Int8Token,
 }
 
 /// The decode passes' head and exchange.
@@ -56,6 +62,10 @@ pub(crate) enum Decode {
     /// matrices and the head, the head role itself native. Lossy (the guard's bar is missed: 0.33 to 0.84 against 0.108)
     /// and never a default; refused by name off one NVIDIA card serving Gemma 4 ([`q8_copy_refusal`]).
     Q8Copy,
+    /// **The release's per-token INT8 activations in a step and a verify pass** ([`Prompt::Int8Token`]'s products, a
+    /// `decode-activation` entry `INT8` asked preferred): the default of a listed profile kind, never written by an
+    /// option; `--decode-precision exact` is the opt-out.
+    Int8Token,
 }
 
 /// The key and value cache.
@@ -702,7 +712,7 @@ pub(crate) fn lone_decode_row_word(plan: &[Role]) -> &'static str {
 }
 
 /// **The `decode_activation=` word of a run's precision line**: an operator's `--decode-activation-precision`, else what
-/// the plan asks of the backend ([`integer_decode_entry`]), else `native`.
+/// the plan asks of the backend ([`integer_decode_entry`], or a listed profile kind's per-token INT8 road), else `native`.
 #[must_use]
 pub(crate) fn decode_activation_word(resolved: &Resolved, plan: &[Role]) -> &'static str {
     let asked = plan
@@ -713,6 +723,8 @@ pub(crate) fn decode_activation_word(resolved: &Resolved, plan: &[Role]) -> &'st
         (Some(DecodeActivationFormat::Exact), _) => "exact/option",
         (Some(DecodeActivationFormat::Fp8), _) => "fp8/option",
         (Some(DecodeActivationFormat::Q8), _) => "q8/option",
+        // a listed profile kind's per-token road (ADR-0050 amendment of 2026-12-19)
+        (None, Some(INT8)) => "int8-token/model",
         (None, Some(_)) => "q8/backend-default",
         (None, None) => "native",
     }
@@ -726,6 +738,15 @@ pub(crate) fn a_listed_default_may_replace(prompt: (Prompt, Chooser)) -> bool {
     prompt.0 == Prompt::Exact && prompt.1 != Chooser::Option
 }
 
+/// **Whether a listed profile kind's per-token INT8 decode may replace this resolution** (`backend::INT8_ACTIVATION_ROWS`):
+/// the decode no option wrote (neither `--decode-precision` nor `--precision`) and no `--decode-activation-precision`.
+#[must_use]
+pub(crate) fn a_listed_decode_may_replace(resolved: &Resolved) -> bool {
+    resolved.decode.0 == Decode::Exact
+        && resolved.decode.1 != Chooser::Option
+        && resolved.decode_activation.is_none()
+}
+
 #[must_use]
 pub(crate) fn plan_of(
     resolved: &Resolved,
@@ -737,7 +758,8 @@ pub(crate) fn plan_of(
         FP8_E4M3
     } else if resolved.prompt.0 == Prompt::Q8 {
         Q8_BLOCKS
-    } else if resolved.prompt.0 == Prompt::W8a8 {
+    } else if matches!(resolved.prompt.0, Prompt::W8a8 | Prompt::Int8Token) {
+        // within a listed profile kind (Muse Glimmer) `INT8` is the per-token road, elsewhere the W8A8 prompt product
         INT8
     } else if resolved.prompt.0 == Prompt::Bf16 {
         tenta_serving::plugin::PLAN_BF16
@@ -748,7 +770,10 @@ pub(crate) fn plan_of(
         Role::NATIVE
     };
     // the written `Q8_0` copy reads its head from the copy (role 26), never the MXFP4 head
-    let head = if matches!(resolved.decode.0, Decode::Exact | Decode::Q8Copy) {
+    let head = if matches!(
+        resolved.decode.0,
+        Decode::Exact | Decode::Q8Copy | Decode::Int8Token
+    ) {
         Role::NATIVE
     } else {
         MXFP4
@@ -773,6 +798,14 @@ pub(crate) fn plan_of(
                 DecodeActivationFormat::Fp8 => FP8_E4M3,
                 DecodeActivationFormat::Q8 => Q8_BLOCKS,
             },
+            [0; 4],
+        ));
+    } else if resolved.decode.0 == Decode::Int8Token {
+        // a listed profile kind's default: preferred, so a backend without the product answers exact
+        plan.push(Role::request(
+            role::DECODE_ACTIVATION,
+            requirement(resolved.decode.1),
+            INT8,
             [0; 4],
         ));
     }
@@ -1389,13 +1422,20 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
             .map(|entry| reason_word_static(entry.reason))
     };
     let prompt_entry = of(role::PROMPT_ACTIVATION);
-    let prompt = if prompt_entry.is_some_and(|entry| entry.encoding == FP8_E4M3) {
+    // a decode pass's `INT8` activations are only ever the per-token road (a listed profile kind's default), so an `INT8`
+    // prompt beside them is that road too
+    let decode_entry = of(role::DECODE_ACTIVATION);
+    let decode_int8 = decode_entry.is_some_and(|entry| entry.encoding == INT8);
+    let prompt = if decode_int8 && prompt_entry.is_some_and(|entry| entry.encoding == INT8) {
+        "int8-token"
+    } else if prompt_entry.is_some_and(|entry| entry.encoding == FP8_E4M3) {
         "fp8"
     } else if prompt_entry.is_some_and(|entry| entry.encoding == Q8_BLOCKS) {
         // the CPU decoders' integer products (activations quantised to Q8 blocks): not the exact path, and the line says so
         "q8"
     } else if prompt_entry.is_some_and(|entry| entry.encoding == INT8) {
-        // the Apple GPU's W8A8 prompt product (activations quantised to int8 under a scale a token)
+        // the Apple GPU's W8A8 prompt product (activations quantised to int8 under a scale a token); a listed profile
+        // kind's per-token road asked of the prompt alone where [`Effective::token_int8`] names it
         "w8a8"
     } else if prompt_entry.is_some_and(|entry| entry.encoding == tenta_serving::plugin::PLAN_BF16) {
         // bf16 operands in the prompt products (the Apple GPU Stream program's expert tiles by default, as MLX; ADR-0050
@@ -1418,6 +1458,7 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
         (true, true) => "fp8-exchange",
         (true, false) => "fp8",
         _ if layers_copied => "q8-copy",
+        _ if decode_int8 => "int8-token",
         _ => "exact",
     };
     let kv_cache = if of(role::KV_CACHE_KEY).is_some_and(|entry| entry.encoding == FP8_E4M3) {
@@ -1427,7 +1468,8 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
     };
     Effective {
         prompt: (prompt, reason(prompt_entry)),
-        decode: (decode, reason(head)),
+        // the head's reason, else the decode activations' (a listed kind's road a backend did not compute)
+        decode: (decode, reason(head).or_else(|| reason(decode_entry))),
         kv_cache,
         exchange: "none",
         chunk: of(role::PROMPT_PASS).map_or(0, |entry| entry.parameters[0] as usize),
@@ -1435,6 +1477,7 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
             Some(FP8_E4M3) => "fp8",
             // the CPU decoders' integer product for a decode token and the head: not the exact path, and the line says so
             Some(Q8_BLOCKS) => "q8",
+            Some(INT8) => "int8-token",
             _ => "exact",
         },
     }
@@ -1468,13 +1511,16 @@ pub(crate) fn served_mixed_plan(plan: Option<&[Role]>) -> ServedMixedPlan {
         },
         |plan| {
             let effective = effective_of(plan);
-            let decode_in_scope = matches!(effective.decode.0, "exact" | "q8-copy")
+            // the per-token INT8 road is a function of each row alone in every pass width (each backend's permanent
+            // card test), as the `Q8_0` copy is
+            let decode_in_scope = matches!(effective.decode.0, "exact" | "q8-copy" | "int8-token")
                 && effective.decode_activation != "q8";
             ServedMixedPlan {
                 // the layers' `Q8_0` copy (`q8-copy`) is lossy and a function of each row alone, in every row count
                 // (`a_copied_rows_product_is_its_own_alone_and_in_every_row_count`): a decode row beside a prompt is its
                 // bits alone, which is all the mixed-round proof reads
-                exact_compute: effective.prompt.0 == "exact" && decode_in_scope,
+                exact_compute: matches!(effective.prompt.0, "exact" | "int8-token")
+                    && decode_in_scope,
                 prompt_bf16: effective.prompt.0 == "bf16" && decode_in_scope,
                 kv_cache: effective.kv_cache,
                 offered_word: plan
@@ -1643,6 +1689,7 @@ impl Prompt {
             Self::Q8 => "q8",
             Self::W8a8 => "w8a8",
             Self::Bf16 => "bf16",
+            Self::Int8Token => "int8-token",
         }
     }
 }
@@ -1654,6 +1701,7 @@ impl Decode {
             Self::Fp8 => "fp8",
             Self::Fp8Exchange => "fp8-exchange",
             Self::Q8Copy => "q8-copy",
+            Self::Int8Token => "int8-token",
         }
     }
 }
@@ -2045,6 +2093,18 @@ pub(crate) struct Effective {
 }
 
 impl Effective {
+    /// **This answer read for a listed profile kind** (`listed`: every model a row of `backend::INT8_ACTIVATION_ROWS`
+    /// names): there an `INT8` prompt entry is the per-token road (`int8-token`), never the W8A8 product, as its backend
+    /// reads it (ADR-0050 amendment of 2026-12-19). [`effective_of`] names it so by itself beside an `INT8` decode; this
+    /// names a prompt asked it alone (`--decode-precision exact`).
+    #[must_use]
+    pub(crate) fn token_int8(mut self, listed: bool) -> Self {
+        if listed && self.prompt.0 == "w8a8" {
+            self.prompt.0 = "int8-token";
+        }
+        self
+    }
+
     /// This answer with the exchange the sealed model's composition (ABI 24) names: the group's wire, or `none` for a model
     /// that is no group.
     #[must_use]
@@ -2071,6 +2131,11 @@ const QUALITY_62: &str = "evidence/TF-P02-095/s21-precision/quality-62.md";
 
 /// The evaluation that measured the three parts together and the f16-cache variant.
 const QUALITY_CACHE: &str = "evidence/TF-P02-095/s21-precision/quality-cache-fp8.md";
+
+/// **The quality record of a listed profile kind's per-token INT8 road** (ADR-0050 amendment of 2026-12-19): the owner's
+/// decision with its teacher-forced NLL figures and the guard each device holds.
+const QUALITY_TOKEN_INT8: &str =
+    "decisions/ADR-0050-amendment-2026-12-19-muse-glimmer-int8-activations.md";
 
 /// **The quality profile that measured exactly this combination** (TF-P02-095 S21, M2), for the
 /// line a run prints: the W4A4 model's 62-problem records — the declared default's own profile
@@ -2106,6 +2171,10 @@ pub(crate) fn quality_profile(
         ("exact", "exact", "f16") => "none".to_owned(),
         ("exact", "exact", "fp8") => {
             "state-encoding:resident-key-fp8-e4m3,resident-value-fp8-e4m3".to_owned()
+        }
+        // a listed profile kind's per-token INT8 road, prompt and decode: the owner's default and its NLL guard
+        ("int8-token", "int8-token", "f16") => {
+            format!("{QUALITY_TOKEN_INT8}#prompt-decode-int8-token")
         }
         _ if !mxfp4 && declared.is_none() => "unmeasured".to_owned(),
         _ if declared.is_some() => declared.map_or_else(String::new, |lineage| {
@@ -5403,6 +5472,107 @@ mod tests {
         // the default asks nothing of it
         let plain = resolve(&Options::default(), &[Q4], true, false).expect("auto");
         let plan = plan_of(&plain, pass_of(&plain, None), false, false);
+        assert!(plan.iter().all(|entry| entry.encoding != INT8));
+    }
+
+    /// **A listed profile kind's per-token INT8 road is a preferred `INT8` pair** (the owner's decision of 2026-12-19,
+    /// ADR-0050 amendment of 2026-12-19): where nothing was written, the prompt and the decode each take it (as `tenta`'s
+    /// start applies `backend::INT8_ACTIVATION_ROWS`), the plan asks `INT8` of `prompt-activation` and
+    /// `decode-activation` preferred with a native head, the effective line names `int8-token` for both, the mixed-round
+    /// proof holds it in scope, and a backend that answers it exact says `not-computed`. Each opt-out keeps its own pass:
+    /// `--prompt-precision exact` the prompt, `--decode-precision exact` and `--decode-activation-precision` the decode,
+    /// `--precision exact` both.
+    ///
+    /// **Mutation caught:** the pair sent required (a backend without the product would refuse the load), the decode
+    /// entry left out, the head asked `MXFP4`, the prompt named `w8a8` on a listed kind, an opt-out replaced by the
+    /// default, or the decode's `not-computed` dropped.
+    #[test]
+    fn a_listed_kinds_int8_token_is_a_preferred_int8_pair() {
+        let listed = |written: &[(&str, &str)]| {
+            let mut resolved =
+                resolve(&options(written).unwrap(), &[Q4], true, false).expect("resolved");
+            if a_listed_default_may_replace(resolved.prompt) {
+                resolved.prompt = (Prompt::Int8Token, Chooser::Model);
+            }
+            if a_listed_decode_may_replace(&resolved) {
+                resolved.decode = (Decode::Int8Token, Chooser::Model);
+            }
+            resolved
+        };
+        let road = listed(&[]);
+        assert_eq!(road.prompt, (Prompt::Int8Token, Chooser::Model));
+        assert_eq!(road.decode, (Decode::Int8Token, Chooser::Model));
+        assert_eq!(
+            (road.prompt.0.as_str(), road.decode.0.as_str()),
+            ("int8-token", "int8-token")
+        );
+        let plan = plan_of(&road, pass_of(&road, None), false, false);
+        tenta_serving::plugin::admit_precision_plan(
+            &plan,
+            tenta_serving::plugin::GroupFunction::SetPrecisionPlan,
+        )
+        .expect("an admitted plan");
+        let of = |id: u32| *plan.iter().find(|entry| entry.role == id).expect("role");
+        let (prompt, decode) = (of(role::PROMPT_ACTIVATION), of(role::DECODE_ACTIVATION));
+        assert_eq!(
+            (prompt.encoding, prompt.requirement),
+            (INT8, Role::PREFERRED)
+        );
+        assert_eq!(
+            (decode.encoding, decode.requirement),
+            (INT8, Role::PREFERRED)
+        );
+        assert_eq!(of(role::VOCABULARY_HEAD).encoding, Role::NATIVE);
+        // honoured: both passes named `int8-token` on a listed kind, the W8A8 product's word elsewhere
+        let honoured = [
+            Role::answer(&prompt, INT8, [0; 4], Role::REASON_HONOURED),
+            Role::answer(&decode, INT8, [0; 4], Role::REASON_HONOURED),
+        ];
+        let effective = effective_of(&honoured).token_int8(true);
+        assert_eq!(effective.prompt, ("int8-token", None));
+        assert_eq!(effective.decode, ("int8-token", None));
+        assert_eq!(effective.decode_activation, "int8-token");
+        assert_eq!(effective_of(&honoured).prompt.0, "int8-token");
+        // asked of the prompt alone: the kind names it, the W8A8 product's word elsewhere
+        assert_eq!(
+            effective_of(&honoured[..1]).token_int8(true).prompt.0,
+            "int8-token"
+        );
+        assert_eq!(
+            effective_of(&honoured[..1]).token_int8(false).prompt.0,
+            "w8a8"
+        );
+        assert!(plan_honoured(&honoured).is_ok());
+        assert!(served_mixed_plan(Some(&honoured)).exact_compute);
+        assert!(
+            quality_profile("int8-token", "int8-token", "f16", &[])
+                .contains("ADR-0050-amendment-2026-12-19")
+        );
+        // a backend without the product answers exact, not computed, and the line says so
+        let exact = [
+            Role::answer(&prompt, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED),
+            Role::answer(&decode, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED),
+        ];
+        let effective = effective_of(&exact).token_int8(true);
+        assert_eq!(effective.prompt, ("exact", Some("not-computed")));
+        assert_eq!(effective.decode, ("exact", Some("not-computed")));
+        assert!(plan_honoured(&exact).is_ok());
+        assert_eq!(decode_activation_word(&road, &plan), "int8-token/model");
+        // each opt-out keeps its own pass
+        let prompt_exact = listed(&[("--prompt-precision", "exact")]);
+        assert_eq!(prompt_exact.prompt, (Prompt::Exact, Chooser::Option));
+        assert_eq!(prompt_exact.decode.0, Decode::Int8Token);
+        let decode_exact = listed(&[("--decode-precision", "exact")]);
+        assert_eq!(decode_exact.prompt.0, Prompt::Int8Token);
+        assert_eq!(decode_exact.decode, (Decode::Exact, Chooser::Option));
+        let activation = listed(&[("--decode-activation-precision", "exact")]);
+        assert_eq!(activation.decode.0, Decode::Exact);
+        let all_exact = listed(&[("--precision", "exact")]);
+        assert_eq!(
+            (all_exact.prompt.0, all_exact.decode.0),
+            (Prompt::Exact, Decode::Exact)
+        );
+        let plan = plan_of(&all_exact, pass_of(&all_exact, None), false, false);
         assert!(plan.iter().all(|entry| entry.encoding != INT8));
     }
 

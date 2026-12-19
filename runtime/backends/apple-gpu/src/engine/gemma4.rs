@@ -24,6 +24,15 @@
 //!   on (those layers write no state); a pass that answers nothing stops there.
 //! - The last rows' `rms(h)·w_out`, the tied `Q6_K` head and the engine's picks. The engine answers the raw head: the
 //!   soft cap is the pick definition's (decision 8), never the engine's.
+//!
+//! **Muse Glimmer's text decoder runs the same program** (ADR-0016 amendment of 2026-12-19, kind 18), its block read as a
+//! Gemma 4 sizing block of one head width, every layer owning its rows, no per-layer input
+//! ([`crate::placement::muse_glimmer_sizing`]), and these deltas: `h = rms(E[tok])` (the `Q4_K` word table, a norm with no weight, no
+//! scale); every matrix `Q4_K` as the file stores it; the query's norm weight is the file's (its 3.87 folded in), the
+//! value has no norm; the attention's scale is `head^−½`; a full layer turns nothing (NoPE), a sliding one turns adjacent
+//! pairs (a GGUF's); the attention's output is gated, `O·(a ⊙ σ(Ga·x))`; the feed-forward's gate is SiLU; the post norms
+//! take their own epsilon and no layer scales its sum; the head is the untied `Q4_K` `output` times the block's
+//! `logit_scale` (the soft cap still the pick definition's).
 
 use super::chained::PassOutcome;
 use super::{
@@ -33,7 +42,7 @@ use super::{
 };
 use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::hybrid::{DflashDrive, FLUSH_LAYERS, FLUSH_MAX_ROWS};
-use crate::kernels::GateOutput;
+use crate::kernels::{GateActivation, GateOutput};
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::{
     ElementwiseShape, GatherShape, Gemma4AttentionShape, RmsNormShape, RotaryPairing, RotaryShape,
@@ -41,7 +50,8 @@ use crate::shape::{
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_VALUES_FROM_KEYS,
-    Gemma4Metadata, ResidentMetadata,
+    Gemma4Metadata, MUSE_GLIMMER_FULL_ATTENTION, MUSE_GLIMMER_PAIRS_INTERLEAVED, MUSE_GLIMMER_Q4_K,
+    ResidentMetadata,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
 use tenta_schedule::plane::{Kind, Plane};
@@ -80,6 +90,9 @@ pub(crate) struct Figures {
 /// One layer of the program: its planes, its norms on the device and where it reads and writes the pool.
 struct Layer {
     sliding: bool,
+    /// Whether the layer turns its queries and keys (every Gemma 4 layer; a Muse Glimmer sliding layer, its full ones
+    /// NoPE).
+    rotates: bool,
     place: RowPlace,
     /// **The lane and the slot of the layer's row** (`KvLanes::of_row`): it binds arenas `2 · slot` and `2 · slot + 1` and
     /// reads the table row of (the run's seat, `lane`).
@@ -93,6 +106,10 @@ struct Layer {
     /// An owning layer's key plane, its value plane (none where its values are its keys' projection) and its key head
     /// norm.
     key_value: Option<(Plane, Option<Plane>, MetalBuffer)>,
+    /// Whether the values are normed (Gemma 4's `rms(v)`, no weight; Muse Glimmer's values have no norm).
+    value_normed: bool,
+    /// Muse Glimmer's attention gate `Ga` (`attn_gate`, queries rows of `hidden`): the attention's rows times `σ(Ga·x)`.
+    attention_gate: Option<Plane>,
     output: Plane,
     gate: Plane,
     up: Plane,
@@ -104,7 +121,8 @@ struct Layer {
     post_attention_norm: MetalBuffer,
     feed_forward_norm: MetalBuffer,
     post_feed_forward_norm: MetalBuffer,
-    output_scale: f32,
+    /// The layer's scale of its sum (Gemma 4's `layer_output_scale`); none for Muse Glimmer.
+    output_scale: Option<f32>,
 }
 
 /// The per-layer inputs' tables of a model that has them: the `Q6_K` per-layer token table (`vocabulary` rows of
@@ -123,14 +141,27 @@ pub(crate) struct Gemma4Program {
     layers: Vec<Layer>,
     /// **The lanes the pool is laid out by** (`KvRows::lanes`, ADR-0069 amendment of 2026-12-05).
     lanes: tenta_pool_runtime::KvLanes,
-    /// The `Q6_K` word table: the gather and the tied head.
+    /// The word table: Gemma 4's `Q6_K` (its tied head too), Muse Glimmer's `Q4_K`.
     embedding: Plane,
+    /// The head: Gemma 4's tied word table, Muse Glimmer's untied `output`.
+    head: Plane,
+    /// The head's factor (Muse Glimmer's `logit_scale`, the backend's `m · (W h)`); none for Gemma 4.
+    logit_scale: Option<f32>,
     /// The per-layer inputs' tables; none for a model with no per-layer input.
     per_layer_tables: Option<PerLayerTables>,
-    /// A widest head's worth of ones: the value norm, which has no weight.
+    /// A widest head's worth of ones (the value norm, which has no weight), a width's for Muse Glimmer's embedding norm.
     ones: MetalBuffer,
     epsilon: f32,
-    embedding_scale: f32,
+    /// The post norms' epsilon (Gemma 4's one epsilon; Muse Glimmer's 1e-8).
+    post_epsilon: f32,
+    /// The word embedding's scale (Gemma 4's); none where the embedding is normed instead (Muse Glimmer's `rms(E[tok])`).
+    embedding_scale: Option<f32>,
+    /// The rotary's pairing: Gemma 4's halves, a GGUF's adjacent pairs.
+    pairing: RotaryPairing,
+    /// The attention's scale: Gemma 4's one, Muse Glimmer's `head^−½`.
+    attention_scale: f32,
+    /// The feed-forward gate's activation.
+    activation: GateActivation,
     window: u32,
     sliding_frequencies: Vec<f64>,
     full_frequencies: Vec<f64>,
@@ -154,6 +185,10 @@ pub(crate) struct Gemma4Program {
 ///
 /// [`AppleRefusal::ModelManifest`] for an image whose block or planes are not Gemma 4's as the program reads them.
 pub(crate) fn gemma4_i8_candidates(metadata: &ResidentMetadata) -> AppleResult<Vec<Plane>> {
+    // Muse Glimmer's `Q4_K` planes are none of the block product's
+    if metadata.muse_glimmer.is_some() {
+        return Ok(Vec::new());
+    }
     let block = metadata
         .gemma4
         .as_ref()
@@ -237,6 +272,7 @@ impl Sources<'_> {
             Q4_0_SOURCE => Kind::Q40,
             GEMMA4_Q6_K => Kind::Q6,
             GEMMA4_F16 => Kind::F16,
+            MUSE_GLIMMER_Q4_K => Kind::Q4,
             _ => {
                 return Err(refused(format!(
                     "`{name}`: a Gemma 4 matrix encoding the Metal engine does not read"
@@ -329,13 +365,41 @@ impl Gemma4Program {
         metadata: &ResidentMetadata,
         constants: &[u8],
     ) -> AppleResult<(Self, MetalBuffer)> {
-        let block = metadata
-            .gemma4
-            .clone()
-            .ok_or_else(|| refused("a Gemma 4 image carries the Gemma 4 text block"))?;
-        block
-            .admit()
-            .map_err(|error| refused(format!("the Gemma 4 block: {error}")))?;
+        // **Muse Glimmer's block read as its Gemma 4 sizing** (every rule its own block's admission's)
+        let glimmer = metadata.muse_glimmer.as_ref();
+        let block = match glimmer {
+            Some(glimmer) => {
+                glimmer
+                    .admit()
+                    .map_err(|error| refused(format!("the Muse Glimmer block: {error}")))?;
+                if glimmer.rotary_pairs != MUSE_GLIMMER_PAIRS_INTERLEAVED
+                    || glimmer.layers.iter().any(|layer| {
+                        (layer.rotates == 1) != (layer.attention != MUSE_GLIMMER_FULL_ATTENTION)
+                    })
+                {
+                    return Err(refused(
+                        "the Metal program reads a Muse Glimmer GGUF's adjacent pairs, its sliding layers alone turning",
+                    ));
+                }
+                crate::placement::muse_glimmer_sizing(glimmer)
+            }
+            None => {
+                let block = metadata
+                    .gemma4
+                    .clone()
+                    .ok_or_else(|| refused("a Gemma 4 image carries the Gemma 4 text block"))?;
+                block
+                    .admit()
+                    .map_err(|error| refused(format!("the Gemma 4 block: {error}")))?;
+                block
+            }
+        };
+        // the layers' matrices: Gemma 4's `Q4_0` (or a release's affine planes), Muse Glimmer's `Q4_K`
+        let matrices = if glimmer.is_some() {
+            MUSE_GLIMMER_Q4_K
+        } else {
+            Q4_0_SOURCE
+        };
         let size = |value: u32| value as usize;
         let (hidden, vocabulary, per_layer) = (
             size(block.hidden),
@@ -388,10 +452,10 @@ impl Gemma4Program {
                 let value = if row.values == GEMMA4_VALUES_FROM_KEYS {
                     None
                 } else {
-                    Some(sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?)
+                    Some(sources.matrix(&name("attn_v.weight"), matrices, keys, hidden)?)
                 };
                 Some((
-                    sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?,
+                    sources.matrix(&name("attn_k.weight"), matrices, keys, hidden)?,
                     value,
                     sources.uploaded(device, &name("attn_k_norm.weight"), head)?,
                 ))
@@ -405,7 +469,7 @@ impl Gemma4Program {
                     refused("a Gemma 4 layer has no place of its width in the pool's rows")
                 })?;
             let matrix = |suffix: &str, rows: usize, columns: usize| {
-                sources.matrix(&name(suffix), Q4_0_SOURCE, rows, columns)
+                sources.matrix(&name(suffix), matrices, rows, columns)
             };
             // the upload order of `crate::placement::gemma4_vectors`
             let attention_norm = sources.uploaded(device, &name("attn_norm.weight"), hidden)?;
@@ -429,6 +493,7 @@ impl Gemma4Program {
                 .ok_or_else(|| refused("a Gemma 4 layer's row is in no lane"))?;
             layers.push(Layer {
                 sliding,
+                rotates: glimmer.is_none_or(|_| sliding),
                 place,
                 lane,
                 slot,
@@ -437,6 +502,12 @@ impl Gemma4Program {
                 feed_forward,
                 query: matrix("attn_q.weight", queries, hidden)?,
                 key_value,
+                value_normed: glimmer.is_none(),
+                attention_gate: if glimmer.is_some() {
+                    Some(matrix("attn_gate.weight", queries, hidden)?)
+                } else {
+                    None
+                },
                 output: matrix("attn_output.weight", hidden, queries)?,
                 gate: matrix("ffn_gate.weight", feed_forward, hidden)?,
                 up: matrix("ffn_up.weight", feed_forward, hidden)?,
@@ -447,7 +518,11 @@ impl Gemma4Program {
                 post_attention_norm,
                 feed_forward_norm,
                 post_feed_forward_norm,
-                output_scale: sources.vector(&name("layer_output_scale.weight"), 1)?[0],
+                output_scale: if glimmer.is_some() {
+                    None
+                } else {
+                    Some(sources.vector(&name("layer_output_scale.weight"), 1)?[0])
+                },
             });
         }
         // the shared layers read an owning layer's place, and a kernel instance exists for every head
@@ -459,7 +534,15 @@ impl Gemma4Program {
                 "a Gemma 4 layer's head width is not one the Metal program reads",
             ));
         }
-        let embedding = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
+        let (embedding, head) = if glimmer.is_some() {
+            (
+                sources.matrix("token_embd.weight", MUSE_GLIMMER_Q4_K, vocabulary, hidden)?,
+                sources.matrix("output.weight", MUSE_GLIMMER_Q4_K, vocabulary, hidden)?,
+            )
+        } else {
+            let tied = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
+            (tied, tied)
+        };
         let per_layer_tables = if per_layer > 0 {
             Some(PerLayerTables {
                 table: sources.matrix(
@@ -479,12 +562,20 @@ impl Gemma4Program {
         } else {
             None
         };
-        let ones = uploaded(device, &floats(&vec![1.0_f32; size(widest_head)]))?;
+        // a width's ones where the embedding is normed with no weight
+        let ones_width = if glimmer.is_some() {
+            hidden.max(size(widest_head))
+        } else {
+            size(widest_head)
+        };
+        let ones = uploaded(device, &floats(&vec![1.0_f32; ones_width]))?;
         let output_norm = sources.uploaded(device, "output_norm.weight", hidden)?;
         let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
             half_frequencies(head, f32::from_bits(block.sliding_rope_base_bits))
         });
         let full_frequencies = match full_head {
+            // Muse Glimmer's full layers turn nothing
+            Some(_) if glimmer.is_some() => Vec::new(),
             Some(head) => divided_frequencies(
                 head,
                 f32::from_bits(block.full_rope_base_bits),
@@ -516,10 +607,29 @@ impl Gemma4Program {
                 layers,
                 lanes,
                 embedding,
+                head,
+                logit_scale: glimmer.map(|glimmer| f32::from_bits(glimmer.logit_scale_bits)),
                 per_layer_tables,
                 ones,
                 epsilon: f32::from_bits(block.epsilon_bits),
-                embedding_scale: f32::from_bits(block.embedding_scale_bits),
+                post_epsilon: f32::from_bits(
+                    glimmer.map_or(block.epsilon_bits, |glimmer| glimmer.post_epsilon_bits),
+                ),
+                embedding_scale: glimmer
+                    .is_none()
+                    .then(|| f32::from_bits(block.embedding_scale_bits)),
+                pairing: if glimmer.is_some() {
+                    RotaryPairing::Adjacent
+                } else {
+                    RotaryPairing::Split
+                },
+                attention_scale: glimmer
+                    .map_or(1.0, |glimmer| 1.0 / (glimmer.head_width as f32).sqrt()),
+                activation: if glimmer.is_some() {
+                    GateActivation::Silu
+                } else {
+                    GateActivation::GeluTanh
+                },
                 window: block.sliding_window,
                 sliding_frequencies,
                 full_frequencies,
@@ -533,9 +643,14 @@ impl Gemma4Program {
         ))
     }
 
-    /// The tied embedding: the walk's table and its head, and a DFlash drafter's block rows and head.
+    /// The word table: the walk's and a DFlash drafter's block rows.
     pub(crate) const fn embedding_plane(&self) -> Plane {
         self.embedding
+    }
+
+    /// The head: Gemma 4's tied word table, Muse Glimmer's untied `output`; a DFlash drafter's head too.
+    pub(crate) const fn head_plane(&self) -> Plane {
+        self.head
     }
 
     pub(crate) const fn figures(&self) -> Figures {
@@ -550,6 +665,35 @@ impl Gemma4Program {
     /// The planes the W8A8 prompt product reads ([`gemma4_i8_candidates`]).
     pub(crate) fn i8_planes(&self) -> &[Plane] {
         &self.i8_planes
+    }
+
+    /// Whether the program runs Muse Glimmer (its head's `logit_scale`).
+    pub(crate) const fn muse_glimmer(&self) -> bool {
+        self.logit_scale.is_some()
+    }
+
+    /// **The planes Muse Glimmer's per-token INT8 road reads** (`tenta_quant::token_int8`, the owner's serving default):
+    /// every product of the layers and the head, each a row-major `Q4_K` plane; none for Gemma 4 or a release whose
+    /// matrices are not `Q4_K`.
+    pub(crate) fn token_int8_planes(&self) -> Vec<Plane> {
+        if self.logit_scale.is_none() {
+            return Vec::new();
+        }
+        let mut planes = Vec::new();
+        for layer in &self.layers {
+            planes.push(layer.query);
+            if let Some((key, value, _)) = &layer.key_value {
+                planes.push(*key);
+                planes.extend(*value);
+            }
+            planes.extend(layer.attention_gate);
+            planes.extend([layer.output, layer.gate, layer.up, layer.down]);
+        }
+        planes.push(self.head);
+        if planes.iter().any(|plane| plane.kind != Kind::Q4) {
+            return Vec::new();
+        }
+        planes
     }
 
     /// The image's Gemma 4 block, which the pass's scratch is priced from.
@@ -712,12 +856,13 @@ impl PromptCuts {
 
 /// The kept bound of a Gemma 4 pass role: the decode attention's partials up to `partials`, their priced figure
 /// (`DenseEngine::partials_kept`); the W8A8 product's roles at their placeholder, so a pass under the plan cuts them
-/// for itself alone as the Llama-family program's does; the drafter's capture up to `capture`
+/// for itself alone as the Llama-family program's does, except under Muse Glimmer's per-token INT8 road (`token_int8`),
+/// every pass's, whose roles are priced for the load and kept whatever they asked; the drafter's capture up to `capture`
 /// (`DenseEngine::capture_kept`); every other whatever it asked.
-const fn kept_bound(role: usize, partials: u64, capture: u64) -> u64 {
+const fn kept_bound(role: usize, partials: u64, capture: u64, token_int8: bool) -> u64 {
     if role == PARTIALS_ROLE {
         partials
-    } else if role == I8_ROLES[0] || role == I8_ROLES[1] || role == I8_ROLES[2] {
+    } else if !token_int8 && (role == I8_ROLES[0] || role == I8_ROLES[1] || role == I8_ROLES[2]) {
         crate::placement::PASS_PLACEHOLDER_BYTES
     } else if role == super::dflash::GEMMA4_CAPTURE_ROLE {
         capture
@@ -764,7 +909,7 @@ struct Span {
 /// ([`crate::placement::verify_partials_bytes`], role 13).
 fn layer_attention(
     paging: crate::shape::KvPaging,
-    (query_heads, kv_heads): (u32, u32),
+    (query_heads, kv_heads, scale): (u32, u32, f32),
     (width, offset, window): (u32, u32, Option<u32>),
     spans: &[Span],
     (verify, pieces): (bool, bool),
@@ -789,6 +934,7 @@ fn layer_attention(
                 offset,
                 window,
             )
+            .and_then(|shape| shape.with_scale(scale))
         };
         if !verify && span.count >= ATTENTION_PROMPT_MIN_ROWS {
             // a streamed pass walks a run whole: its carry is the run's, one region a walk
@@ -1151,6 +1297,7 @@ impl DenseEngine {
         self.half_ready.set(false);
         self.half_given.set(false);
         self.i8_ready.set(false);
+        self.token_int8_ready.set(false);
         self.rows_mode = verify || runs.len() > 1;
         self.one_row_pass = !verify && count == 1;
         let figures = self.gemma4()?.figures();
@@ -1262,7 +1409,7 @@ impl DenseEngine {
                 };
                 let (plan, bytes) = layer_attention(
                     paging,
-                    (query_heads, layer.kv_heads),
+                    (query_heads, layer.kv_heads, program.attention_scale),
                     (
                         layer.head,
                         narrow(layer.place.offset, "place")?,
@@ -1402,9 +1549,12 @@ impl DenseEngine {
         let (inputs_slot, wide_a, wide_b) = (slot(16), slot(17), slot(18));
         self.i8_slots
             .set((slot(I8_ROLES[0]), slot(I8_ROLES[1]), slot(I8_ROLES[2])));
-        let [i8_codes, i8_scales, i8_sums] = self.i8.as_ref().map_or([4; 3], |planes| {
-            planes.scratch(count).map(|bytes| bytes.max(4))
-        });
+        let [i8_codes, i8_scales, i8_sums] = match (&self.token_int8, &self.i8) {
+            (Some(planes), _) => planes.scratch(count),
+            (None, Some(planes)) => planes.scratch(count),
+            (None, None) => [4; 3],
+        }
+        .map(|bytes| bytes.max(4));
         // the drafter's capture (the stash where a short pass captures into it), then a streamed pass's carry, the set's
         // last
         let capture_slot = slot(super::dflash::GEMMA4_CAPTURE_ROLE);
@@ -1490,7 +1640,12 @@ impl DenseEngine {
                     device,
                     role,
                     bytes,
-                    kept_bound(role, self.partials_kept, self.capture_kept),
+                    kept_bound(
+                        role,
+                        self.partials_kept,
+                        self.capture_kept,
+                        self.token_int8.is_some(),
+                    ),
                 )?);
             }
             set.push(match stash_rows.and_then(|_| self.dflash_take_stash()) {
@@ -1522,6 +1677,7 @@ impl DenseEngine {
                         super::dflash::GEMMA4_CAPTURE_ROLE,
                         self.partials_kept,
                         self.capture_kept,
+                        self.token_int8.is_some(),
                     ),
                 )?,
             });
@@ -1614,16 +1770,33 @@ impl DenseEngine {
                 )?
                 .with_group_shift(program.embedding.group_shift)?;
                 let embedding = this.weights(arena, program.embedding)?;
-                let embedding_scale = program.embedding_scale;
                 let hidden_values = narrow(hidden * count, "hidden values")?;
-                batch.encode(move |set| {
-                    let ([tokens], [output]) = set.slots([token_slot], [hidden_slot])?;
-                    kernels.gather_rows_f32(gather, embedding, tokens, output)
-                })?;
-                batch.encode(move |set| {
-                    let ([], [output]) = set.slots([], [hidden_slot])?;
-                    kernels.scale_in_place(hidden_values, embedding_scale, output)
-                })?;
+                if let Some(embedding_scale) = program.embedding_scale {
+                    batch.encode(move |set| {
+                        let ([tokens], [output]) = set.slots([token_slot], [hidden_slot])?;
+                        kernels.gather_rows_f32(gather, embedding, tokens, output)
+                    })?;
+                    batch.encode(move |set| {
+                        let ([], [output]) = set.slots([], [hidden_slot])?;
+                        kernels.scale_in_place(hidden_values, embedding_scale, output)
+                    })?;
+                } else {
+                    // **Muse Glimmer's `rms(E[tok])`**: the rows gathered beside the stream, normed into it by ones
+                    let rows_norm = RmsNormShape::new(
+                        narrow(count, "rows")?,
+                        narrow(hidden, "width")?,
+                        epsilon,
+                    )?;
+                    let ones = MetalView::new(&program.ones, 0, hidden * 4)?;
+                    batch.encode(move |set| {
+                        let ([tokens], [output]) = set.slots([token_slot], [spare_slot])?;
+                        kernels.gather_rows_f32(gather, embedding, tokens, output)
+                    })?;
+                    batch.encode(move |set| {
+                        let ([input], [output]) = set.slots([spare_slot], [hidden_slot])?;
+                        kernels.rms_norm_f32(rows_norm, input, ones, output)
+                    })?;
+                }
                 // the per-layer inputs, where the model has them
                 if let Some(tables) = &program.per_layer_tables {
                     this.encode_product(
@@ -1804,27 +1977,55 @@ impl DenseEngine {
                         )?;
                     }
                 }
+                // Muse Glimmer's attention gate `Ga·x`, held in `activated` (free until the feed-forward) until the
+                // attention's rows are gated
+                if let Some(attention_gate) = layer.attention_gate {
+                    this.encode_product(
+                        &mut batch,
+                        arena,
+                        LayerSource::Arena,
+                        attention_gate,
+                        n_rows,
+                        normed,
+                        activated,
+                        (half_slot, false),
+                    )?;
+                }
                 // the query's head norm and rotary in one dispatch, and the queries' half copy where a run of the layer
                 // walks its prompt rows (the walk reads the copy)
                 let query_heads_norm = RmsNormShape::new(n_rows * query_heads, head, epsilon)?;
                 let query_norm = &layer.query_norm;
-                let query_rotary =
-                    RotaryShape::new(n_rows, query_heads, head, head, RotaryPairing::Split)?;
+                let pairing = program.pairing;
+                let query_rotary = RotaryShape::new(n_rows, query_heads, head, head, pairing)?;
                 let walks = plan
                     .iter()
                     .any(|attention| matches!(attention, RunAttention::Piece { .. }));
-                batch.encode(move |set| {
-                    let ([input, table], [output]) = set.slots([attended, angles], [query])?;
-                    kernels.gemma4_head_norm_rotary_f32(
-                        query_heads_norm,
-                        query_rotary,
-                        input,
-                        query_norm,
-                        MetalView::new(table, angles_at, angles_length)?,
-                        output,
-                        walks.then_some(query_half_at),
-                    )
-                })?;
+                if layer.rotates {
+                    batch.encode(move |set| {
+                        let ([input, table], [output]) = set.slots([attended, angles], [query])?;
+                        kernels.gemma4_head_norm_rotary_f32(
+                            query_heads_norm,
+                            query_rotary,
+                            input,
+                            query_norm,
+                            MetalView::new(table, angles_at, angles_length)?,
+                            output,
+                            walks.then_some(query_half_at),
+                        )
+                    })?;
+                } else {
+                    // a NoPE layer (Muse Glimmer's full attention): the norm alone
+                    batch.encode(move |set| {
+                        let ([input], [output]) = set.slots([attended], [query])?;
+                        kernels.gemma4_head_norm_nope_f32(
+                            query_heads_norm,
+                            input,
+                            query_norm,
+                            output,
+                            walks.then_some(query_half_at),
+                        )
+                    })?;
+                }
                 if let Some((_, value_plane, key_norm)) = &layer.key_value {
                     let kv_heads = layer.kv_heads;
                     // the values' projection: its own, or the keys' before their norm and rotary
@@ -1850,8 +2051,8 @@ impl DenseEngine {
                         )?;
                         let run_rows = narrow(info.count, "tokens")?;
                         let heads_norm = RmsNormShape::new(run_rows * kv_heads, head, epsilon)?;
-                        let key_rotary =
-                            RotaryShape::new(run_rows, kv_heads, head, head, RotaryPairing::Split)?;
+                        let key_rotary = RotaryShape::new(run_rows, kv_heads, head, head, pairing)?;
+                        let (rotates, value_normed) = (layer.rotates, layer.value_normed);
                         let table = tables[run];
                         let kv_row_bytes = kv_heads as usize * head_bytes;
                         let (at, length) = (info.offset * kv_row_bytes, info.count * kv_row_bytes);
@@ -1865,13 +2066,17 @@ impl DenseEngine {
                                 set.slots([gate, angles], [keys])?;
                             kernels.gemma4_head_norm_pool(
                                 heads_norm,
-                                Some((
-                                    key_rotary,
-                                    MetalView::new(angle_table, angles_run, angles_run_length)?,
-                                )),
+                                if rotates {
+                                    Some((
+                                        key_rotary,
+                                        MetalView::new(angle_table, angles_run, angles_run_length)?,
+                                    ))
+                                } else {
+                                    None
+                                },
                                 append,
                                 MetalView::new(source, at, length)?,
-                                key_norm,
+                                (key_norm, true),
                                 table,
                                 plane,
                             )
@@ -1883,7 +2088,7 @@ impl DenseEngine {
                                 None,
                                 append,
                                 MetalView::new(source, at, length)?,
-                                MetalView::new(ones, 0, head_bytes)?,
+                                (MetalView::new(ones, 0, head_bytes)?, value_normed),
                                 table,
                                 plane,
                             )
@@ -1892,10 +2097,12 @@ impl DenseEngine {
                 }
                 // the attention over the producer's place: the walks and the partials, then the combines
                 let (keys, values) = (2 * layer.slot, 2 * layer.slot + 1);
-                // a pass of prompt walks alone writes the half copy the output product reads
-                let given = plan
-                    .iter()
-                    .all(|attention| matches!(attention, RunAttention::Piece { .. }))
+                // a pass of prompt walks alone writes the half copy the output product reads (not of rows still to be
+                // gated: the gate writes it)
+                let given = layer.attention_gate.is_none()
+                    && plan
+                        .iter()
+                        .all(|attention| matches!(attention, RunAttention::Piece { .. }))
                     && this.arena_product_reads_half(layer.output, n_rows);
                 if let Some(stream) = pass_streams.get(layer.lane).and_then(Option::as_ref) {
                     let (Some(window), Some(store)) = (this.stream_window.as_ref(), store.as_mut())
@@ -2026,6 +2233,25 @@ impl DenseEngine {
                 if given {
                     this.half_given.set(true);
                 }
+                // **the attention's rows gated**: `a ⊙ σ(Ga·x)` in place, and its half copy where the output product
+                // reads one
+                if layer.attention_gate.is_some() {
+                    let queries = narrow(query_heads as usize * head_usize, "queries")?;
+                    let gated = crate::shape::GateShape::new(n_rows, queries, queries)?;
+                    if this.arena_product_reads_half(layer.output, n_rows) {
+                        batch.encode(move |set| {
+                            let ([gate], [values, copy]) =
+                                set.slots([activated], [attended, half_slot])?;
+                            kernels.sigmoid_gate_f16(gated, gate, values, copy)
+                        })?;
+                        this.half_given.set(true);
+                    } else {
+                        batch.encode(move |set| {
+                            let ([gate], [values]) = set.slots([activated], [attended])?;
+                            kernels.sigmoid_gate_f32(gated, gate, values)
+                        })?;
+                    }
+                }
                 this.encode_product(
                     &mut batch,
                     arena,
@@ -2040,6 +2266,9 @@ impl DenseEngine {
                 // dispatch with what follows it (`gemma4_post_norm_f32`): the layer's scale, and the norm the next
                 // product reads where the same rows go on
                 // where the product after it reads a half copy (`reader`), the dispatch writes that copy too
+                // the post norm takes its own epsilon, the next norm the model's
+                let post_shape =
+                    RmsNormShape::new(n_rows, narrow(hidden, "width")?, program.post_epsilon)?;
                 macro_rules! post_norm {
                     ($weight:expr, $scale:expr, $next:expr, $reader:expr) => {{
                         let weight: &MetalBuffer = $weight;
@@ -2052,13 +2281,13 @@ impl DenseEngine {
                             let ([input, stream], [sum, output, copy]) =
                                 set.slots([projected, sum_from], [sum_to, normed, half_slot])?;
                             kernels.gemma4_post_norm_f32(
-                                norm_shape,
+                                post_shape,
                                 input,
                                 weight,
                                 stream,
                                 sum,
                                 scale,
-                                next.map(|next| (next, output)),
+                                next.map(|next| (next, output, epsilon)),
                                 given.then_some(copy),
                             )
                         })?;
@@ -2144,6 +2373,7 @@ impl DenseEngine {
                     )?;
                 }
                 let gated = ElementwiseShape::new(narrow(layer.feed_forward * n, "gated")?)?;
+                let activation = program.activation;
                 let given = this.arena_product_reads_half(layer.down, n_rows);
                 // where the down product reads a half copy, the gate writes only that: its floats have no reader
                 batch.encode(move |set| {
@@ -2154,7 +2384,7 @@ impl DenseEngine {
                     } else {
                         GateOutput::Float(output)
                     };
-                    kernels.gemma4_gelu_gate_f32(gated, None, gate, up, written)
+                    kernels.gemma4_gate_f32(activation, gated, None, gate, up, written)
                 })?;
                 if given {
                     this.half_given.set(true);
@@ -2187,7 +2417,7 @@ impl DenseEngine {
                     // no per-layer input: the feed-forward's sum takes the layer's scale and the next norm
                     post_norm!(
                         &layer.post_feed_forward_norm,
-                        Some(layer.output_scale),
+                        layer.output_scale,
                         next_norm,
                         next_query
                     );
@@ -2224,7 +2454,8 @@ impl DenseEngine {
                     } else {
                         GateOutput::Float(output)
                     };
-                    kernels.gemma4_gelu_gate_f32(
+                    kernels.gemma4_gate_f32(
+                        GateActivation::GeluTanh,
                         per_layer_gated,
                         Some(strides),
                         gate,
@@ -2246,7 +2477,7 @@ impl DenseEngine {
                     projected,
                     (half_slot, true),
                 )?;
-                post_norm!(post_norm, Some(layer.output_scale), next_norm, next_query);
+                post_norm!(post_norm, layer.output_scale, next_norm, next_query);
                 capture!(2, hidden_slot);
                 tap!();
                 attention_normed = next_norm.is_some();
@@ -2291,12 +2522,20 @@ impl DenseEngine {
                     &mut batch,
                     arena,
                     LayerSource::Arena,
-                    program.embedding,
+                    program.head,
                     narrow(answered, "answered rows")?,
                     last_normed,
                     logits,
                     (half_slot, true),
                 )?;
+                // Muse Glimmer's head writes `m · (W h)` (the cap stays the pick definition's)
+                if let Some(logit_scale) = program.logit_scale {
+                    let values = narrow(answered * vocabulary, "logits")?;
+                    batch.encode(move |set| {
+                        let ([], [output]) = set.slots([], [logits])?;
+                        kernels.scale_in_place(values, logit_scale, output)
+                    })?;
+                }
                 encode_picks(
                     &mut batch,
                     kernels,
@@ -2436,7 +2675,12 @@ impl DenseEngine {
                 _ => self.scratch.keep_within(
                     role,
                     buffer,
-                    kept_bound(role, self.partials_kept, self.capture_kept),
+                    kept_bound(
+                        role,
+                        self.partials_kept,
+                        self.capture_kept,
+                        self.token_int8.is_some(),
+                    ),
                 ),
             }
         }

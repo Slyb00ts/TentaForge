@@ -454,6 +454,14 @@ mod real_model_tests;
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
+mod token_int8_tests;
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
 mod encoder_device_tests;
 
 #[cfg(all(

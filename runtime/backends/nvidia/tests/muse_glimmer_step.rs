@@ -22,7 +22,10 @@ use tenta_backend_nvidia::emitter::kernels::muse_glimmer_kernels::{
 use tenta_backend_nvidia::engine::{EngineLimits, StepRow};
 use tenta_backend_nvidia::kernel::Target;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
-use tenta_reference::muse_glimmer::{ORACLE_STEPS, ORACLE_SYSTEM, ORACLE_TURNS, QUALITY_TEXTS};
+use tenta_reference::muse_glimmer::{
+    ORACLE_STEPS, ORACLE_SYSTEM, ORACLE_TURNS, QUALITY_INT8_RATIO, QUALITY_ORACLE_EXACT_NLL,
+    QUALITY_TEXTS,
+};
 use tenta_schedule::shared_kv::RowsRead;
 
 /// **Meta's INT4 release as `Q4_K`**, the oracle's reference file (`muse_glimmer_oracle.rs` in `tenta-reference`).
@@ -37,15 +40,8 @@ const GOLDEN_SET: &str = "int4-q4_k-int8-half-kv";
 /// ruling of 2026-12-19).
 const NEAR_TIE: f32 = 1.0;
 
-/// **The oracle's exact reading's mean negative log-likelihood over [`QUALITY_TEXTS`]** (`the_quality_texts_mean_nll`
-/// in `tenta-reference`, 2026-12-19; the Apple GPU's guard reads the same figure).
-const QUALITY_ORACLE_EXACT_NLL: f64 = 1.095_44;
-
-/// **The most the INT8 road's mean NLL may be**, relative to the exact reading's (the owner's bound of 2026-12-19). The
-/// GB10 builds no exact road (`MUSE_GLIMMER_EXACT_REFUSED`), so the INT8 road is held to the oracle's exact figure; the
-/// owner's same-device comparison (exact within 0.1 % of the oracle's, INT8 within this ratio of the exact) waits for
-/// that road.
-const QUALITY_INT8_RATIO: f64 = 1.03;
+// the INT8 quality guard's figures are `tenta_reference::muse_glimmer`'s (ADR-0050 amendment of 2026-12-19); the GB10
+// builds no exact road (`MUSE_GLIMMER_EXACT_REFUSED`), so its INT8 road is held to the oracle's exact figure until it does
 
 /// The seats a test steps: one alone and a pass of 32 beside it.
 const SEATS: usize = 33;

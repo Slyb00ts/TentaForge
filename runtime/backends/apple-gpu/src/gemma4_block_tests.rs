@@ -22,7 +22,7 @@
 //! that read the file's weights skip by name where the E2B file is absent.
 
 use super::*;
-use crate::kernels::GateOutput;
+use crate::kernels::{GateActivation, GateOutput};
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_schedule::rotary::PerLayerScales;
 
@@ -323,7 +323,7 @@ fn the_gemma4_norm_answers_the_oracle_within_its_tolerance() {
     }
 }
 
-/// **The GELU-tanh gate answers the oracle's within 2^-20 of each value's own magnitude** (or `2^-20` absolute below
+/// **The GELU-tanh gate and Muse Glimmer's SiLU answer the oracle's within 2^-20 of each value's own magnitude** (or `2^-20` absolute below
 /// one), over gates from −12 to 12 and the activations' own spread; a value's bits are the same in any count, and an
 /// other operand read one layer's rows at a time inside wider rows answers the bits of the same values read whole.
 ///
@@ -331,7 +331,13 @@ fn the_gemma4_norm_answers_the_oracle_within_its_tolerance() {
 /// by the width instead of the stride reads the wrong rows.
 #[test]
 #[ignore = "opens the Metal device"]
-fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
+fn the_gemma4_gates_answer_the_oracle_within_their_tolerance() {
+    for activation in [GateActivation::GeluTanh, GateActivation::Silu] {
+        gate_answers_the_oracle_within_its_tolerance(activation);
+    }
+}
+
+fn gate_answers_the_oracle_within_its_tolerance(activation: GateActivation) {
     const TOLERANCE: f64 = 1.0 / (1 << 20) as f64;
     let Opened {
         device, kernels, ..
@@ -350,7 +356,8 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
         let mut out = nan_buffer(device, n);
         device
             .run(&[kernels
-                .gemma4_gelu_gate_f32(
+                .gemma4_gate_f32(
+                    activation,
                     ElementwiseShape::new(n as u32).expect("a shape"),
                     rows,
                     &gate_buffer,
@@ -363,7 +370,8 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
         let mut copy = filled(device, &vec![0xff_u8; n.next_multiple_of(4) * 2]);
         device
             .run(&[kernels
-                .gemma4_gelu_gate_f32(
+                .gemma4_gate_f32(
+                    activation,
                     ElementwiseShape::new(n as u32).expect("a shape"),
                     rows,
                     &gate_buffer,
@@ -395,7 +403,14 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
     let few = gated(37, &other_buffer, None);
     let mut worst = 0.0_f64;
     for ((g, o), got) in gate.iter().zip(&other).zip(&got) {
-        let want = f64::from(gemma4_oracle::gelu_tanh(*g) * *o);
+        let want = match activation {
+            GateActivation::GeluTanh => f64::from(gemma4_oracle::gelu_tanh(*g) * *o),
+            // SiLU in `f64`
+            GateActivation::Silu => {
+                let x = f64::from(*g);
+                x / (1.0 + (-x).exp()) * f64::from(*o)
+            }
+        };
         worst = worst.max((f64::from(*got) - want).abs() / want.abs().max(1.0));
     }
     // one layer's rows of a wider operand (the per-layer input): five rows of 256 at layer 3 of rows of 8,960 answer
@@ -416,7 +431,7 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
     let few_against_all = differing(&few, &got[..37]);
     let strided_against_whole = differing(&strided, &whole);
     println!(
-        "gemma4_gelu_gate values={} worst={worst:.3e} few_against_all={few_against_all} \
+        "gemma4_gate {activation:?} values={} worst={worst:.3e} few_against_all={few_against_all} \
          strided_against_whole={strided_against_whole}",
         gate.len()
     );
@@ -749,9 +764,10 @@ fn the_gemma4_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
 /// road), 1, 3 and 37 rows, the stream's values
 /// large beside the norm's so a fused multiply-add would show, the sum and the next norm are the bits of
 /// `rms_norm_f32`, `residual_add_f32`, `scale_in_place` and `rms_norm_f32` run in turn, each norm at the width the
-/// post norm runs (`rms_norm_f32_over` at `gemma4_post_norm_threads`).
+/// post norm runs (`rms_norm_f32_over` at `gemma4_post_norm_threads`); the post norm at the model's epsilon and at Muse
+/// Glimmer's 1e-8, the next norm at the model's.
 ///
-/// **Mutation.** Fuse the norm's product into the residual's sum (`fma(x * inverse, weight, h)`): a sum differs and
+/// **Mutation.** Take the next norm at the post norm's epsilon: a next norm differs and this fails. Fuse the norm's product into the residual's sum (`fma(x * inverse, weight, h)`): a sum differs and
 /// this fails. (`gemma4_added`'s contract pragma is a guard: without it this compiler leaves the sum unfused here.)
 /// The held road's next norm read from the row's `x` instead of its sum fails here and in the golden digests
 /// (`evidence/TF-P02-104/apple-gemma4-post-norm-held-20261204.md`).
@@ -783,116 +799,134 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
             );
             let weight_buffer = filled(device, &f32_bytes(&weight));
             let next_buffer = filled(device, &f32_bytes(&next_weight));
-            for scale in [None, Some(0.734_f32)] {
-                for next in [false, true] {
-                    // the kernels in turn
-                    let mut normed = filled(device, &vec![0_u8; count * 4]);
-                    let mut sum = filled(device, &vec![0_u8; count * 4]);
-                    let mut next_normed = filled(device, &vec![0_u8; count * 4]);
-                    device
-                        .run(&[kernels
-                            .rms_norm_f32_over(
-                                threads,
-                                shape,
-                                &x_buffer,
-                                &weight_buffer,
-                                &mut normed,
-                            )
-                            .expect("a norm")])
-                        .expect("it runs");
-                    device
-                        .run(&[kernels
-                            .residual_add_f32(elements, &h_buffer, &normed, &mut sum)
-                            .expect("a sum")])
-                        .expect("it runs");
-                    if let Some(scale) = scale {
+            // Muse Glimmer's post norm takes 1e-8 where the next norm takes the model's epsilon
+            for post_epsilon in [EPSILON, 1e-8] {
+                let post_shape =
+                    RmsNormShape::new(rows as u32, columns as u32, post_epsilon).expect("a shape");
+                for scale in [None, Some(0.734_f32)] {
+                    for next in [false, true] {
+                        // the kernels in turn
+                        let mut normed = filled(device, &vec![0_u8; count * 4]);
+                        let mut sum = filled(device, &vec![0_u8; count * 4]);
+                        let mut next_normed = filled(device, &vec![0_u8; count * 4]);
                         device
                             .run(&[kernels
-                                .scale_in_place(count as u32, scale, &mut sum)
-                                .expect("a scale")])
+                                .rms_norm_f32_over(
+                                    threads,
+                                    post_shape,
+                                    &x_buffer,
+                                    &weight_buffer,
+                                    &mut normed,
+                                )
+                                .expect("a norm")])
                             .expect("it runs");
-                    }
-                    device
-                        .run(&[kernels
-                            .rms_norm_f32_over(threads, shape, &sum, &next_buffer, &mut next_normed)
-                            .expect("a norm")])
-                        .expect("it runs");
-                    // the half copy the product after it reads: `f32_to_f16` of the value it reads
-                    let read = if next { &next_normed } else { &sum };
-                    let mut converted = filled(device, &vec![0_u8; count * 2]);
-                    device
-                        .run(&[kernels
-                            .convert_f16(count as u32, read, &mut converted)
-                            .expect("a conversion")])
-                        .expect("it runs");
-                    for copy in [false, true] {
-                        // the one dispatch
-                        let mut fused_sum = filled(device, &vec![0xff_u8; count * 4]);
-                        let mut fused_normed = filled(device, &vec![0xff_u8; count * 4]);
-                        let mut fused_copy = filled(device, &vec![0xff_u8; count * 2]);
-                        let copy_out = copy.then_some(&mut fused_copy);
-                        let dispatch = if next {
-                            kernels.gemma4_post_norm_f32(
-                                shape,
-                                &x_buffer,
-                                &weight_buffer,
-                                &h_buffer,
-                                &mut fused_sum,
-                                scale,
-                                Some((&next_buffer, &mut fused_normed)),
-                                copy_out,
-                            )
-                        } else {
-                            kernels.gemma4_post_norm_f32(
-                                shape,
-                                &x_buffer,
-                                &weight_buffer,
-                                &h_buffer,
-                                &mut fused_sum,
-                                scale,
-                                None::<(&MetalBuffer, &mut MetalBuffer)>,
-                                copy_out,
-                            )
-                        };
                         device
-                            .run(&[dispatch.expect("a post norm")])
+                            .run(&[kernels
+                                .residual_add_f32(elements, &h_buffer, &normed, &mut sum)
+                                .expect("a sum")])
                             .expect("it runs");
-                        let label =
-                            format!("{rows}x{columns} scale {scale:?} next {next} copy {copy}");
-                        if copy {
-                            assert_eq!(
-                                fused_copy.as_bytes(),
-                                converted.as_bytes(),
-                                "{label}: the half copy"
+                        if let Some(scale) = scale {
+                            device
+                                .run(&[kernels
+                                    .scale_in_place(count as u32, scale, &mut sum)
+                                    .expect("a scale")])
+                                .expect("it runs");
+                        }
+                        device
+                            .run(&[kernels
+                                .rms_norm_f32_over(
+                                    threads,
+                                    shape,
+                                    &sum,
+                                    &next_buffer,
+                                    &mut next_normed,
+                                )
+                                .expect("a norm")])
+                            .expect("it runs");
+                        // the half copy the product after it reads: `f32_to_f16` of the value it reads
+                        let read = if next { &next_normed } else { &sum };
+                        let mut converted = filled(device, &vec![0_u8; count * 2]);
+                        device
+                            .run(&[kernels
+                                .convert_f16(count as u32, read, &mut converted)
+                                .expect("a conversion")])
+                            .expect("it runs");
+                        for copy in [false, true] {
+                            // the one dispatch
+                            let mut fused_sum = filled(device, &vec![0xff_u8; count * 4]);
+                            let mut fused_normed = filled(device, &vec![0xff_u8; count * 4]);
+                            let mut fused_copy = filled(device, &vec![0xff_u8; count * 2]);
+                            let copy_out = copy.then_some(&mut fused_copy);
+                            let dispatch = if next {
+                                kernels.gemma4_post_norm_f32(
+                                    post_shape,
+                                    &x_buffer,
+                                    &weight_buffer,
+                                    &h_buffer,
+                                    &mut fused_sum,
+                                    scale,
+                                    Some((&next_buffer, &mut fused_normed, shape.epsilon())),
+                                    copy_out,
+                                )
+                            } else {
+                                kernels.gemma4_post_norm_f32(
+                                    post_shape,
+                                    &x_buffer,
+                                    &weight_buffer,
+                                    &h_buffer,
+                                    &mut fused_sum,
+                                    scale,
+                                    None::<(&MetalBuffer, &mut MetalBuffer, f32)>,
+                                    copy_out,
+                                )
+                            };
+                            device
+                                .run(&[dispatch.expect("a post norm")])
+                                .expect("it runs");
+                            let label = format!(
+                                "{rows}x{columns} post epsilon {post_epsilon:e} scale {scale:?} next {next} copy {copy}"
                             );
-                        }
-                        let (want, got) = (read_f32s(&sum), read_f32s(&fused_sum));
-                        assert!(
-                            want.iter().all(|value| value.is_finite()),
-                            "{label}: finite"
-                        );
-                        for (index, (a, b)) in want.iter().zip(&got).enumerate() {
-                            assert_eq!(a.to_bits(), b.to_bits(), "{label}: sum {index}");
-                        }
-                        if next {
-                            let (want, got) = (read_f32s(&next_normed), read_f32s(&fused_normed));
-                            for (index, (a, b)) in want.iter().zip(&got).enumerate() {
-                                assert_eq!(a.to_bits(), b.to_bits(), "{label}: next norm {index}");
+                            if copy {
+                                assert_eq!(
+                                    fused_copy.as_bytes(),
+                                    converted.as_bytes(),
+                                    "{label}: the half copy"
+                                );
                             }
+                            let (want, got) = (read_f32s(&sum), read_f32s(&fused_sum));
+                            assert!(
+                                want.iter().all(|value| value.is_finite()),
+                                "{label}: finite"
+                            );
+                            for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                                assert_eq!(a.to_bits(), b.to_bits(), "{label}: sum {index}");
+                            }
+                            if next {
+                                let (want, got) =
+                                    (read_f32s(&next_normed), read_f32s(&fused_normed));
+                                for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                                    assert_eq!(
+                                        a.to_bits(),
+                                        b.to_bits(),
+                                        "{label}: next norm {index}"
+                                    );
+                                }
+                            }
+                            checked += 1;
                         }
-                        checked += 1;
                     }
                 }
             }
         }
     }
-    assert_eq!(checked, 216);
+    assert_eq!(checked, 432);
 }
 
 /// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**
 /// (`gemma4_head_norm_rotary_f32`, the pool's variants by the engine's tests): the query's eight heads and a key's one, of the sliding width (256) and the full
 /// (512), and Muse Glimmer's 128, at 1, 3 and 17 rows of positions far apart, against `rms_norm_f32` and then
-/// `gemma4_rotary_f32`; the variant that also writes the queries' half copy past the floats
+/// `gemma4_rotary_f32` (a GGUF's adjacent pairs, Muse Glimmer's, against the same rounded products on the host); the
+/// variant that also writes the queries' half copy past the floats
 /// (`gemma4_head_norm_rotary_half_f32`) writes the same floats and `f32_to_f16` of them. The norm with no rotary (a NoPE
 /// layer's, `gemma4_head_norm_nope_f32` and its half copy's variant) answers `rms_norm_f32` alone the same way.
 ///
@@ -910,130 +944,156 @@ fn gemma4_head_norm_answers_the_kernels_it_replaces() {
     for width in [128_usize, 256, 512] {
         for heads in [8_usize, 1] {
             for rows in [1_usize, 3, 17] {
-                let count = rows * heads * width;
-                let input: Vec<f32> = (0..count).map(|_| numbers.signed_unit() * 6.0).collect();
-                let weight: Vec<f32> = (0..width).map(|_| 1.0 + numbers.signed_unit()).collect();
-                let frequencies: Vec<f64> = (0..width / 2)
-                    .map(|pair| 10_000_f64.powf(-2.0 * pair as f64 / width as f64))
-                    .collect();
-                let positions: Vec<u32> = (0..rows as u32).map(|row| 37 + row * 4_099).collect();
-                let rotary = RotaryShape::new(
-                    rows as u32,
-                    heads as u32,
-                    width as u32,
-                    width as u32,
-                    RotaryPairing::Split,
-                )
-                .expect("a shape");
-                let table = rotary.table_of(&frequencies, &positions).expect("a table");
-                let norm = RmsNormShape::new((rows * heads) as u32, width as u32, EPSILON)
+                for pairing in [RotaryPairing::Split, RotaryPairing::Adjacent] {
+                    let count = rows * heads * width;
+                    let input: Vec<f32> = (0..count).map(|_| numbers.signed_unit() * 6.0).collect();
+                    let weight: Vec<f32> =
+                        (0..width).map(|_| 1.0 + numbers.signed_unit()).collect();
+                    let frequencies: Vec<f64> = (0..width / 2)
+                        .map(|pair| 10_000_f64.powf(-2.0 * pair as f64 / width as f64))
+                        .collect();
+                    let positions: Vec<u32> =
+                        (0..rows as u32).map(|row| 37 + row * 4_099).collect();
+                    let rotary = RotaryShape::new(
+                        rows as u32,
+                        heads as u32,
+                        width as u32,
+                        width as u32,
+                        pairing,
+                    )
                     .expect("a shape");
-                let (input, weight, table) = (
-                    filled(device, &f32_bytes(&input)),
-                    filled(device, &f32_bytes(&weight)),
-                    filled(device, &f32_bytes(&table)),
-                );
-                let mut turned = filled(device, &vec![0_u8; count * 4]);
-                device
-                    .run(&[kernels
-                        .rms_norm_f32(norm, &input, &weight, &mut turned)
-                        .expect("a norm")])
-                    .expect("it runs");
-                let plain = turned.as_bytes().to_vec();
-                // the norm with no rotary: `rms_norm_f32`'s bits, and with its half copy the same floats and
-                // `f32_to_f16` of them
-                let mut still = filled(device, &vec![0xff_u8; count * 6]);
-                device
-                    .run(&[kernels
-                        .gemma4_head_norm_nope_f32(norm, &input, &weight, &mut still, None)
-                        .expect("the norm alone")])
-                    .expect("it runs");
-                assert_eq!(
-                    &still.as_bytes()[..count * 4],
-                    plain.as_slice(),
-                    "{rows} rows of {heads} heads of {width}: the norm with no rotary"
-                );
-                device
-                    .run(&[kernels
-                        .gemma4_head_norm_nope_f32(
-                            norm,
-                            &input,
-                            &weight,
-                            &mut still,
-                            Some(count * 4),
-                        )
-                        .expect("the norm alone with its copy")])
-                    .expect("it runs");
-                let mut plain_copy = filled(device, &vec![0_u8; count * 2]);
-                device
-                    .run(&[kernels
-                        .convert_f16(count as u32, &turned, &mut plain_copy)
-                        .expect("a conversion")])
-                    .expect("it runs");
-                assert_eq!(
-                    (
-                        &still.as_bytes()[..count * 4],
-                        &still.as_bytes()[count * 4..]
-                    ),
-                    (plain.as_slice(), plain_copy.as_bytes()),
-                    "{rows} rows of {heads} heads of {width}: the norm with no rotary, with its copy"
-                );
-                device
-                    .run(&[kernels
-                        .gemma4_rotary_f32(rotary, &mut turned, &table)
-                        .expect("a rotary")])
-                    .expect("it runs");
-                let mut fused = filled(device, &vec![0xff_u8; count * 4]);
-                device
-                    .run(&[kernels
-                        .gemma4_head_norm_rotary_f32(
-                            norm, rotary, &input, &weight, &table, &mut fused, None,
-                        )
-                        .expect("the one dispatch")])
-                    .expect("it runs");
-                let (want, got) = (read_f32s(&turned), read_f32s(&fused));
-                assert!(want.iter().all(|value| value.is_finite()), "finite");
-                for (index, (a, b)) in want.iter().zip(&got).enumerate() {
-                    assert_eq!(
-                        a.to_bits(),
-                        b.to_bits(),
-                        "{rows} rows of {heads} heads of {width}: element {index}"
+                    let table = rotary.table_of(&frequencies, &positions).expect("a table");
+                    let angles = table.clone();
+                    let norm = RmsNormShape::new((rows * heads) as u32, width as u32, EPSILON)
+                        .expect("a shape");
+                    let (input, weight, table) = (
+                        filled(device, &f32_bytes(&input)),
+                        filled(device, &f32_bytes(&weight)),
+                        filled(device, &f32_bytes(&table)),
                     );
+                    let mut turned = filled(device, &vec![0_u8; count * 4]);
+                    device
+                        .run(&[kernels
+                            .rms_norm_f32(norm, &input, &weight, &mut turned)
+                            .expect("a norm")])
+                        .expect("it runs");
+                    let plain = turned.as_bytes().to_vec();
+                    // the norm with no rotary: `rms_norm_f32`'s bits, and with its half copy the same floats and
+                    // `f32_to_f16` of them
+                    let mut still = filled(device, &vec![0xff_u8; count * 6]);
+                    device
+                        .run(&[kernels
+                            .gemma4_head_norm_nope_f32(norm, &input, &weight, &mut still, None)
+                            .expect("the norm alone")])
+                        .expect("it runs");
+                    assert_eq!(
+                        &still.as_bytes()[..count * 4],
+                        plain.as_slice(),
+                        "{rows} rows of {heads} heads of {width}: the norm with no rotary"
+                    );
+                    device
+                        .run(&[kernels
+                            .gemma4_head_norm_nope_f32(
+                                norm,
+                                &input,
+                                &weight,
+                                &mut still,
+                                Some(count * 4),
+                            )
+                            .expect("the norm alone with its copy")])
+                        .expect("it runs");
+                    let mut plain_copy = filled(device, &vec![0_u8; count * 2]);
+                    device
+                        .run(&[kernels
+                            .convert_f16(count as u32, &turned, &mut plain_copy)
+                            .expect("a conversion")])
+                        .expect("it runs");
+                    assert_eq!(
+                        (
+                            &still.as_bytes()[..count * 4],
+                            &still.as_bytes()[count * 4..]
+                        ),
+                        (plain.as_slice(), plain_copy.as_bytes()),
+                        "{rows} rows of {heads} heads of {width}: the norm with no rotary, with its copy"
+                    );
+                    if pairing == RotaryPairing::Split {
+                        device
+                            .run(&[kernels
+                                .gemma4_rotary_f32(rotary, &mut turned, &table)
+                                .expect("a rotary")])
+                            .expect("it runs");
+                    } else {
+                        // a GGUF's adjacent pairs (Muse Glimmer's file): `gemma4_rotary_f32`'s rounded products and sums on
+                        // the host, pair `p` the elements `2p` and `2p + 1`
+                        let mut values = read_f32s(&turned);
+                        let pairs = width / 2;
+                        for row in 0..rows {
+                            for head in 0..heads {
+                                let base = (row * heads + head) * width;
+                                for pair in 0..pairs {
+                                    let entry = (row * pairs + pair) * 2;
+                                    let (cosine, sine) = (angles[entry], angles[entry + 1]);
+                                    let (low, high) =
+                                        (values[base + 2 * pair], values[base + 2 * pair + 1]);
+                                    values[base + 2 * pair] = low * cosine - high * sine;
+                                    values[base + 2 * pair + 1] = high * cosine + low * sine;
+                                }
+                            }
+                        }
+                        turned = filled(device, &f32_bytes(&values));
+                    }
+                    let mut fused = filled(device, &vec![0xff_u8; count * 4]);
+                    device
+                        .run(&[kernels
+                            .gemma4_head_norm_rotary_f32(
+                                norm, rotary, &input, &weight, &table, &mut fused, None,
+                            )
+                            .expect("the one dispatch")])
+                        .expect("it runs");
+                    let (want, got) = (read_f32s(&turned), read_f32s(&fused));
+                    assert!(want.iter().all(|value| value.is_finite()), "finite");
+                    for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{rows} rows of {heads} heads of {width}: element {index}"
+                        );
+                    }
+                    // with the half copy past the floats: the same floats, and the copy `f32_to_f16` of them
+                    let mut both = filled(device, &vec![0xff_u8; count * 6]);
+                    device
+                        .run(&[kernels
+                            .gemma4_head_norm_rotary_f32(
+                                norm,
+                                rotary,
+                                &input,
+                                &weight,
+                                &table,
+                                &mut both,
+                                Some(count * 4),
+                            )
+                            .expect("the one dispatch with its copy")])
+                        .expect("it runs");
+                    assert_eq!(
+                        &both.as_bytes()[..count * 4],
+                        fused.as_bytes(),
+                        "{rows} rows of {heads} heads of {width}: the floats with the copy"
+                    );
+                    let mut converted = filled(device, &vec![0_u8; count * 2]);
+                    device
+                        .run(&[kernels
+                            .convert_f16(count as u32, &fused, &mut converted)
+                            .expect("a conversion")])
+                        .expect("it runs");
+                    assert_eq!(
+                        &both.as_bytes()[count * 4..],
+                        converted.as_bytes(),
+                        "{rows} rows of {heads} heads of {width}: the half copy"
+                    );
+                    checked += 1;
                 }
-                // with the half copy past the floats: the same floats, and the copy `f32_to_f16` of them
-                let mut both = filled(device, &vec![0xff_u8; count * 6]);
-                device
-                    .run(&[kernels
-                        .gemma4_head_norm_rotary_f32(
-                            norm,
-                            rotary,
-                            &input,
-                            &weight,
-                            &table,
-                            &mut both,
-                            Some(count * 4),
-                        )
-                        .expect("the one dispatch with its copy")])
-                    .expect("it runs");
-                assert_eq!(
-                    &both.as_bytes()[..count * 4],
-                    fused.as_bytes(),
-                    "{rows} rows of {heads} heads of {width}: the floats with the copy"
-                );
-                let mut converted = filled(device, &vec![0_u8; count * 2]);
-                device
-                    .run(&[kernels
-                        .convert_f16(count as u32, &fused, &mut converted)
-                        .expect("a conversion")])
-                    .expect("it runs");
-                assert_eq!(
-                    &both.as_bytes()[count * 4..],
-                    converted.as_bytes(),
-                    "{rows} rows of {heads} heads of {width}: the half copy"
-                );
-                checked += 1;
             }
         }
     }
-    assert_eq!(checked, 18);
+    assert_eq!(checked, 36);
 }

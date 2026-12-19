@@ -35,6 +35,7 @@ mod dflash;
 pub(crate) mod gemma4;
 pub(crate) mod picks;
 mod seat_image;
+mod token_int8;
 mod transfer;
 
 pub(crate) use crate::platform::{PassAnswers, Pick};
@@ -260,6 +261,10 @@ pub(crate) struct DenseEngine {
     i8: Option<Box<crate::hybrid::i8::I8Planes>>,
     i8_ready: std::cell::Cell<bool>,
     i8_slots: std::cell::Cell<(usize, usize, usize)>,
+    /// **Muse Glimmer's per-token INT8 road** ([`Self::set_token_int8`]): the planes it reads, and whether the current
+    /// group's input is quantised already (its scratch is the W8A8 road's slots, [`Self::i8_slots`]).
+    token_int8: Option<Box<token_int8::TokenInt8Planes>>,
+    token_int8_ready: std::cell::Cell<bool>,
     /// Per seat: the verify pass it has not committed yet — the positions it held before and the
     /// rows that were run.
     pending: Vec<Option<(usize, usize)>>,
@@ -415,7 +420,7 @@ impl DenseEngine {
         seats: crate::placement::SeatPlan,
         streaming: Option<&tenta_pool_runtime::weights::WeightPlan>,
     ) -> AppleResult<Self> {
-        if metadata.gemma4.is_some() {
+        if metadata.gemma4.is_some() || metadata.muse_glimmer.is_some() {
             // **no Gemma 4 layer streams yet** (no prompt part of its program reads a staging slot): refused by name
             // before anything is allocated
             if streaming.is_some_and(tenta_pool_runtime::weights::WeightPlan::streams) {
@@ -611,6 +616,8 @@ impl DenseEngine {
             i8: None,
             i8_ready: std::cell::Cell::new(false),
             i8_slots: std::cell::Cell::new((0, 0, 0)),
+            token_int8: None,
+            token_int8_ready: std::cell::Cell::new(false),
             pending: vec![None; seats_total],
             picks: Some(picks),
             chain_lanes: chained::ChainLanes::default(),
@@ -679,8 +686,12 @@ impl DenseEngine {
             if let EngineProgram::Gemma4(program) = &self.program {
                 (
                     &crate::placement::GEMMA4_PASS_SCRATCH_ROLES,
-                    crate::placement::gemma4_pass_scratch_buffers(program.block(), chunk)
-                        .ok_or(AppleRefusal::OutOfRange)?,
+                    crate::placement::gemma4_pass_scratch_buffers(
+                        program.block(),
+                        chunk,
+                        program.muse_glimmer(),
+                    )
+                    .ok_or(AppleRefusal::OutOfRange)?,
                 )
             } else {
                 (
@@ -812,6 +823,14 @@ impl DenseEngine {
     /// many, and a product given none converts. Gemma 4's GELU gates write only the copy where it answers yes
     /// (`floats_absent`): a product that would read the floats there refuses instead.
     pub(super) fn arena_product_reads_half(&self, plane: Plane, rows: u32) -> bool {
+        // the per-token INT8 road quantises the floats
+        if self
+            .token_int8
+            .as_ref()
+            .is_some_and(|planes| planes.shape_of(plane).is_some())
+        {
+            return false;
+        }
         let int8 = self.i8.as_ref().is_some_and(|i8| {
             !(self.rows_mode || (rows < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows))
                 && i8.rows_of(plane.offset).is_some()
@@ -863,6 +882,16 @@ impl DenseEngine {
         match source {
             LayerSource::Arena => {
                 let weights = self.weights(arena, plane)?;
+                // Muse Glimmer's per-token INT8 road, at every row count: one order whatever the pass
+                if self.encode_token_int8_product(
+                    batch, weights, plane, rows, input, output, convert,
+                )? {
+                    floats_read("per-token int8")?;
+                    if convert {
+                        self.half_ready.set(false);
+                    }
+                    return Ok(());
+                }
                 if self.encode_i8_product(batch, weights, plane, rows, input, output, convert)? {
                     floats_read("int8")?;
                     if convert {
@@ -2062,6 +2091,7 @@ impl DenseEngine {
         self.half_ready.set(false);
         self.half_given.set(false);
         self.i8_ready.set(false);
+        self.token_int8_ready.set(false);
         self.rows_mode = verify || runs.len() > 1;
         self.one_row_pass = !verify && count == 1;
         let rows = narrow(count, "tokens")?;

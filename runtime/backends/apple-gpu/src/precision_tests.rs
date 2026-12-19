@@ -61,9 +61,10 @@ fn the_w8a8_prompt_product_is_a_required_int8_entry_on_a_decoder() {
     let row = |id: u32| *rows.iter().find(|row| row.role == id).expect("a row");
     assert!(row(role::PROMPT_ACTIVATION).computes(PLAN_INT8));
     assert!(row(role::PROMPT_ACTIVATION).computes(Role::NATIVE));
+    // the decode's `int8` is Muse Glimmer's per-token road alone (`muse_glimmers_int8_road_is_a_preferred_int8_pair`)
+    assert!(row(role::DECODE_ACTIVATION).computes(PLAN_INT8));
     for id in [
         role::WEIGHT_STORAGE,
-        role::DECODE_ACTIVATION,
         role::VOCABULARY_HEAD,
         role::ATTENTION_QK,
         role::ATTENTION_PV,
@@ -851,6 +852,80 @@ fn gemma4_admits_the_w8a8_prompt_and_the_disk_tier_in_its_plan() {
         .expect("Gemma 4 reads the disk tier through its stream window");
         resolve_plan(&[], Some(&repr)).expect("a plan naming neither");
     }
+}
+
+/// **Muse Glimmer's per-token INT8 road is a preferred `int8` pair** (ADR-0050 amendment of 2026-12-19): on its shape a
+/// preferred `int8` `decode-activation` entry is taken beside the prompt's and answered honoured at plan time; the
+/// effective plan answers both `int8` where the cut engine runs the road and both `NATIVE`, `not-computed`, where it does
+/// not; a required decode entry is refused by name, and on a Gemma 4 shape the decode entry is answered not computed.
+///
+/// **Mutation caught:** the decode row's `INT8` dropped from the capabilities (the entry answered not computed on Muse
+/// Glimmer), the decode ask taken off its shape, a required one admitted, or the effective plan answering the decode
+/// `int8` where the road does not run.
+#[test]
+fn muse_glimmers_int8_road_is_a_preferred_int8_pair() {
+    use crate::precision::{PromptProduct, resolve_plan};
+    use tenta_core_types::encoding_code::PLAN_INT8;
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let block = tenta_execution_artifact::muse_glimmer_30b_block();
+    let repr = crate::placement::shape_repr(&block.model_shape().expect("the closed shape"));
+    let pair = |decode: u32| {
+        [
+            Role::request(role::PROMPT_ACTIVATION, Role::PREFERRED, PLAN_INT8, [0; 4]),
+            Role::request(role::DECODE_ACTIVATION, decode, PLAN_INT8, [0; 4]),
+        ]
+    };
+    let road = resolve_plan(&pair(Role::PREFERRED), Some(&repr)).expect("the road's plan");
+    assert!(road.prompt_int8 && road.decode_int8 && !road.prompt_int8_required);
+    assert!(
+        road.answers
+            .iter()
+            .all(|answer| (answer.encoding, answer.reason) == (PLAN_INT8, Role::REASON_HONOURED))
+    );
+    let answered = |runs: bool| {
+        road.effective(
+            512,
+            if runs {
+                PromptProduct::Int8
+            } else {
+                PromptProduct::Native
+            },
+            0,
+        )
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                entry.role,
+                role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
+            )
+        })
+        .map(|entry| (entry.encoding, entry.reason))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(answered(true), vec![(PLAN_INT8, Role::REASON_HONOURED); 2]);
+    assert_eq!(
+        answered(false),
+        vec![(Role::NATIVE, Role::REASON_NOT_COMPUTED); 2]
+    );
+    let refused =
+        resolve_plan(&pair(Role::REQUIRED), Some(&repr)).expect_err("a required decode entry");
+    assert!(refused.contains("decode-activation"), "{refused}");
+    // a Gemma 4 shape takes the W8A8 prompt and answers the decode entry not computed
+    let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .into_iter()
+        .next()
+        .expect("a Gemma 4 shape");
+    let gemma4 = resolve_plan(
+        &pair(Role::PREFERRED),
+        Some(&crate::placement::shape_repr(&shape)),
+    )
+    .expect("Gemma 4's plan");
+    assert!(gemma4.prompt_int8 && !gemma4.decode_int8);
+    assert_eq!(
+        (gemma4.answers[1].encoding, gemma4.answers[1].reason),
+        (Role::NATIVE, Role::REASON_NOT_COMPUTED)
+    );
 }
 
 /// **The Stream program's prompt roads in the plan** (ADR-0050 amendment of 2026-12-10, proposed): the default prompt entry

@@ -27,7 +27,14 @@
 //!   is honoured on a Gemma 4 decoder (the host sends one only for a layout its table lists); the cut computes the
 //!   half product where the engine cannot run it, says so on stderr, and the effective plan answers it `not-computed`.
 //!   Elsewhere a preferred entry is answered native (`not-computed`);
-//! - `weight-storage`, `decode-activation`, `vocabulary-head`, `attention-qk` and `attention-pv`:
+//!   **Within Muse Glimmer (profile kind 18) `int8` is the per-token INT8 road** (`tenta_quant::token_int8`, the owner's
+//!   default of 2026-12-19, ADR-0050 amendment of 2026-12-19), never the W8A8 product: every product of the layers and
+//!   the head on each token's int8 codes under one `f16` scale, beside a preferred `int8` `decode-activation` entry. The
+//!   dense engine runs it for every pass or none: one of the two asked alone runs the exact products, says so on stderr
+//!   and is answered `not-computed`;
+//! - `decode-activation`: native, or `int8` preferred on a Muse Glimmer load (the per-token road above); a required one
+//!   is refused;
+//! - `weight-storage`, `vocabulary-head`, `attention-qk` and `attention-pv`:
 //!   native only. The Metal kernels read the quantized weights in the manifest's own formats
 //!   against `f32` or half activations; there is no W4A8 product, no MXFP4 head and no FP8 prompt
 //!   attention to ask for;
@@ -73,7 +80,8 @@ pub(crate) fn capability_rows() -> Vec<Row> {
     vec![
         Row::native(role::WEIGHT_STORAGE),
         Row::native(role::PROMPT_ACTIVATION).with(INT8).with(BF16),
-        Row::native(role::DECODE_ACTIVATION),
+        // Muse Glimmer's per-token INT8 road in its steps and verifies (ADR-0050 amendment of 2026-12-19)
+        Row::native(role::DECODE_ACTIVATION).with(INT8),
         Row::native(role::VOCABULARY_HEAD),
         Row::native(role::ATTENTION_QK),
         Row::native(role::ATTENTION_PV),
@@ -126,6 +134,10 @@ pub(crate) struct LoadPrecision {
     /// **Whether that ask is required**: the engine then refuses the seal by name where it cannot compute the product;
     /// a preferred one computes the half product instead and says so on stderr.
     pub(crate) prompt_int8_required: bool,
+    /// **Whether the plan asks Muse Glimmer's per-token INT8 road in its steps and verifies** (a preferred `int8`
+    /// `decode-activation` entry on a Muse Glimmer load, ADR-0050 amendment of 2026-12-19): with [`Self::prompt_int8`]
+    /// the engine is cut on the road (`engine::DenseEngine::set_token_int8`).
+    pub(crate) decode_int8: bool,
     /// **Whether the plan names the one-budget accounting** (`pool-accounting`, ABI 50): the working
     /// set it prices is [`PoolMode::OneBudget`]'s.
     pub(crate) one_budget: bool,
@@ -236,6 +248,8 @@ impl LoadPrecision {
         verify_lanes: u64,
     ) -> Vec<Role> {
         let int8_runs = prompt == PromptProduct::Int8;
+        // the per-token road runs every pass of a Muse Glimmer engine or none
+        let decode_int8_runs = self.decode_int8 && int8_runs;
         capability_rows()
             .iter()
             // `pool-accounting` has no zero (absent is the other accounting): a plan that did not
@@ -262,6 +276,12 @@ impl LoadPrecision {
                             PromptProduct::Native => Role::NATIVE,
                         };
                         if self.prompt_int8 && !int8_runs {
+                            entry.reason = Role::REASON_NOT_COMPUTED;
+                        }
+                    }
+                    role::DECODE_ACTIVATION if self.decode_int8 => {
+                        entry.encoding = if decode_int8_runs { INT8 } else { Role::NATIVE };
+                        if !decode_int8_runs {
                             entry.reason = Role::REASON_NOT_COMPUTED;
                         }
                     }
@@ -580,16 +600,26 @@ pub(crate) fn resolve_plan_of(
             && entry.requirement == Role::PREFERRED
             && entry.parameters == [0; 4]
             && shape.is_some_and(|shape| {
-                matches!(
-                    tenta_pool_runtime::layered_of(shape)
-                        .and_then(tenta_pool_runtime::gemma4_or_refused),
-                    Ok(Some(_))
-                )
+                matches!(crate::placement::program_block_of(shape), Ok(Some(_)))
             })
     };
     let prompt_int8_required = named(role::PROMPT_ACTIVATION).is_some_and(|entry| {
         entry.encoding == INT8 && entry.requirement == Role::REQUIRED && entry.parameters == [0; 4]
     });
+    // **Muse Glimmer's per-token INT8 road in its steps** (a preferred `int8` `decode-activation` entry, the host's row of
+    // the kind); a required one is no host's word and is refused, any other format of the role is native
+    let decode_int8 = match named(role::DECODE_ACTIVATION) {
+        Some(entry) if entry.encoding == INT8 && entry.parameters == [0; 4] => {
+            if entry.requirement == Role::REQUIRED {
+                return refuse(
+                    entry,
+                    "does not compute as a required entry (the per-token INT8 road is Muse Glimmer's preferred default)",
+                );
+            }
+            shape.is_some_and(crate::placement::takes_token_int8)
+        }
+        _ => false,
+    };
     let prompt_int8 = match named(role::PROMPT_ACTIVATION) {
         Some(entry) if preferred_on_gemma4(entry) => true,
         Some(entry)
@@ -605,10 +635,7 @@ pub(crate) fn resolve_plan_of(
                      hybrid decoders' prompt pass)",
                 );
             }
-            if let Some(Err(why)) = shape.map(|shape| {
-                tenta_pool_runtime::layered_of(shape)
-                    .and_then(tenta_pool_runtime::gemma4_or_refused)
-            }) {
+            if let Some(Err(why)) = shape.map(crate::placement::program_block_of) {
                 return refuse(entry, why);
             }
             true
@@ -754,7 +781,7 @@ pub(crate) fn resolve_plan_of(
                 cache,
                 (pass, offered),
                 not_in_model,
-                (prompt_int8, prompt_bf16),
+                (prompt_int8, prompt_bf16, decode_int8),
             ),
         };
         if entry.requirement == Role::REQUIRED && !answer.honoured() {
@@ -768,6 +795,7 @@ pub(crate) fn resolve_plan_of(
         offered,
         prompt_int8,
         prompt_int8_required,
+        decode_int8,
         one_budget,
         account_cap,
         kv_disk_bytes,
@@ -786,9 +814,17 @@ fn planned_answer(
     cache: CacheKind,
     (pass, offered): (Option<u64>, Option<u64>),
     not_in_model: bool,
-    (prompt_int8, prompt_bf16): (bool, bool),
+    (prompt_int8, prompt_bf16, decode_int8): (bool, bool, bool),
 ) -> Role {
     match entry.role {
+        // Muse Glimmer's per-token INT8 road in its steps ([`resolve_plan`])
+        role::DECODE_ACTIVATION if entry.encoding == INT8 => {
+            if decode_int8 {
+                Role::answer(entry, INT8, [0; 4], Role::REASON_HONOURED)
+            } else {
+                Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+            }
+        }
         // the bf16 activation road where it runs; a preferred entry it declined (off the Stream program, beside the FP8
         // cache) runs no part of it ([`resolve_plan_of`] refused a required one)
         role::PROMPT_ACTIVATION if entry.encoding == BF16 => {

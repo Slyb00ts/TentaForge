@@ -66,6 +66,10 @@ const PROBE_SOURCE: &str = include_str!("matrix_probe.metal");
 const WIDE_STEPS_SOURCE: &str = include_str!("wide_steps_probe.metal");
 const NARROW_TILE_SOURCE: &str = include_str!("narrow_tile_probe.metal");
 
+// The token-int8 products (Muse Glimmer's int8 activations against one-run `Q4_K` planes), compiled after [`MPP_SOURCE`].
+mod token_int8;
+pub use token_int8::{TOKEN_INT8_SOURCE, TokenInt8Kernel};
+
 /// **The weight rows a SIMD group of the lone-row `Q4_0` product answers** (`LONE_ROW_WEIGHT_ROWS` of
 /// `kernels_mpp.metal`): four, the fastest of 1, 2, 4 and 8 on the M5 Max (2026-12-05). It moves no bit: each row's sum
 /// is its own lanes' alone.
@@ -884,14 +888,15 @@ impl ExpertOperands {
 }
 
 /// **The matrix-unit source for `device`** with `defines` put in front: the device's cooperative tensors' layout, wide
-/// steps and narrow tile baked in (`MATRIX_*`, answered beside it), then [`KERNEL_SOURCE`] and [`MPP_SOURCE`].
+/// steps and narrow tile baked in (`MATRIX_*`, answered beside it), then [`KERNEL_SOURCE`], [`MPP_SOURCE`] and
+/// [`TOKEN_INT8_SOURCE`].
 fn mpp_source(device: &MetalDevice, defines: &str) -> Result<(String, [bool; 3]), MetalError> {
     let hand_layout = hand_layout_of(device)?;
     let wide_steps = hand_layout && wide_steps_of(device)?;
     let narrow_tile = narrow_tile_of(device, hand_layout)?;
     Ok((
         format!(
-            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n#define NAXE_TILE_BM {}\n#define NAXE_TILE_RF {}\n#define NAXE_TILE_WN {}\n#define NAXE_TILE_GX {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}",
+            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n#define NAXE_TILE_BM {}\n#define NAXE_TILE_RF {}\n#define NAXE_TILE_WN {}\n#define NAXE_TILE_GX {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}\n{TOKEN_INT8_SOURCE}",
             u32::from(hand_layout),
             u32::from(wide_steps),
             u32::from(narrow_tile),
@@ -1175,6 +1180,8 @@ struct MppKernels {
     quantize_act_q8_blocks: MetalPipeline,
     /// `i8_block_gemm_<format>_<tile>`: `Q4_0`, `Q4_K`, `Q6_K`, affine, each at 64 and 128 tokens.
     i8_block_gemm: [[MetalPipeline; 2]; 4],
+    /// The token-int8 products and their quantiser (`token_int8.metal`, [`KernelSet::token_int8_product`]).
+    token_int8: token_int8::TokenInt8Pipelines,
 }
 
 /// What [`KernelSet::norm_add_norm_f32`] writes after the sum: nothing, the next norm (with its half
@@ -1218,7 +1225,7 @@ pub struct KernelSet {
     gemma4_post_norm: [MetalPipeline; 16],
     /// `gemma4_head_norm_f32`: the rotary into rows, the rotary into the pool, the pool alone, the rotary with the half
     /// copy, no rotary (a NoPE layer's), no rotary with the half copy.
-    gemma4_head_norm: [MetalPipeline; 6],
+    gemma4_head_norm: [MetalPipeline; 7],
     residual_rms_norm_f16_f32: MetalPipeline,
     rms_norm_f16_f32: MetalPipeline,
     norm_add_norm_f32: MetalPipeline,
@@ -1255,7 +1262,7 @@ pub struct KernelSet {
     encoder_rotary_f32: MetalPipeline,
     kv_append_rows_f16: MetalPipeline,
     encoder_elementwise_f32: MetalPipeline,
-    gemma4_gelu_gate_f32: [MetalPipeline; 2],
+    gemma4_gate_f32: [MetalPipeline; 4],
     #[cfg(test)]
     gemma4_rotary_f32: MetalPipeline,
     #[cfg(test)]
@@ -1512,10 +1519,22 @@ pub(crate) fn hand_layout_of(device: &MetalDevice) -> Result<bool, MetalError> {
         .all(|word| u32::from_le_bytes(*word) == 1))
 }
 
-/// What [`KernelSet::gemma4_gelu_gate_f32`] writes: the float values, or only their half copy.
+/// What [`KernelSet::gemma4_gate_f32`] writes: the float values, or only their half copy.
 pub(crate) enum GateOutput<O> {
     Float(O),
     Half(O),
+}
+
+/// **The head norm's pairing word** (`Gemma4HeadNormParams::adjacent`): 1 where the rotary turns adjacent elements.
+fn adjacent(rotary: RotaryShape) -> u32 {
+    u32::from(rotary.pairing() == RotaryPairing::Adjacent)
+}
+
+/// **The activation of [`KernelSet::gemma4_gate_f32`]'s gate**: Gemma 4's GELU-tanh or Muse Glimmer's SiLU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateActivation {
+    GeluTanh,
+    Silu,
 }
 
 impl KernelSet {
@@ -1788,6 +1807,7 @@ impl KernelSet {
                         };
                         [pair("q40")?, pair("q4k")?, pair("q6k")?, pair("affine")?]
                     },
+                    token_int8: token_int8::TokenInt8Pipelines::build(pipeline)?,
                 })
             })()?
         };
@@ -1827,6 +1847,7 @@ impl KernelSet {
                 pipeline("gemma4_head_norm_rotary_half_f32")?,
                 pipeline("gemma4_head_norm_nope_f32")?,
                 pipeline("gemma4_head_norm_nope_half_f32")?,
+                pipeline("gemma4_pool_append_f32")?,
             ],
             gemma4_post_norm: [
                 pipeline("gemma4_post_norm_f32")?,
@@ -1883,9 +1904,11 @@ impl KernelSet {
             encoder_rotary_f32: pipeline("encoder_rotary_f32")?,
             kv_append_rows_f16: pipeline("kv_append_rows_f16")?,
             encoder_elementwise_f32: pipeline("encoder_elementwise_f32")?,
-            gemma4_gelu_gate_f32: [
+            gemma4_gate_f32: [
                 pipeline("gemma4_gelu_gate_f32")?,
                 pipeline("gemma4_gelu_gate_f16")?,
+                pipeline("gemma4_silu_gate_f32")?,
+                pipeline("gemma4_silu_gate_f16")?,
             ],
             #[cfg(test)]
             gemma4_rotary_f32: pipeline("gemma4_rotary_f32")?,
@@ -2133,14 +2156,16 @@ impl KernelSet {
         ))
     }
 
-    /// **Gemma 4's GELU-tanh gate**: `output[i] = gelu_tanh(gate[i]) · other[j]` over `shape`'s values, `j = i`, or
+    /// **Gemma 4's GELU-tanh gate** (Muse Glimmer's SiLU under [`GateActivation::Silu`], `x / (1 + e^(-x))` in the same
+    /// form, the exponent's argument `-2 · (x / 2)`, exact): `output[i] = act(gate[i]) · other[j]` over `shape`'s values, `j = i`, or
     /// with `other_rows` `(width, stride)` element `i % width` of row `i / width` of an operand whose rows are `stride`
     /// values apart (one layer's rows of the per-layer input). Every value is its own, so a value's bits are the same
     /// in any count. [`GateOutput::Half`] writes each value only as its half copy (`f32_to_f16`'s rounding of the float
     /// [`GateOutput::Float`] writes), the copy the next matrix-unit product reads in place of a conversion, for a value
     /// whose float nothing reads.
-    pub(crate) fn gemma4_gelu_gate_f32<'a, O: KernelOutput<'a>>(
+    pub(crate) fn gemma4_gate_f32<'a, O: KernelOutput<'a>>(
         &'a self,
+        activation: GateActivation,
         shape: ElementwiseShape,
         other_rows: Option<(u32, u32)>,
         gate: impl KernelInput<'a>,
@@ -2153,7 +2178,7 @@ impl KernelSet {
             Some((width, stride)) => {
                 if width == 0 || stride < width || !shape.count().is_multiple_of(width) {
                     return Err(MetalError::InvalidShape {
-                        kernel: "gemma4_gelu_gate_f32",
+                        kernel: "gemma4_gate_f32",
                         reason: format!(
                             "{} values in rows of {width} read {stride} apart",
                             shape.count()
@@ -2166,12 +2191,13 @@ impl KernelSet {
         };
         at_least("gate", gate.byte_len(), shape.bytes())?;
         at_least("other", other.byte_len(), other_bytes)?;
+        let silu = 2 * usize::from(activation == GateActivation::Silu);
         // the variant that writes one of the two binds a placeholder in the other's place
         let (pipeline, output, half) = match output {
             GateOutput::Float(output) => {
                 at_least("output", output.byte_len(), shape.bytes())?;
                 (
-                    &self.gemma4_gelu_gate_f32[0],
+                    &self.gemma4_gate_f32[silu],
                     output.bind(),
                     MetalBinding::Inline(vec![0; 2]),
                 )
@@ -2179,7 +2205,7 @@ impl KernelSet {
             GateOutput::Half(half) => {
                 at_least("half copy", half.byte_len(), shape.bytes() / 2)?;
                 (
-                    &self.gemma4_gelu_gate_f32[1],
+                    &self.gemma4_gate_f32[silu + 1],
                     MetalBinding::Inline(vec![0; 4]),
                     half.bind(),
                 )
@@ -2311,7 +2337,8 @@ impl KernelSet {
     /// registers and is slower where sixteen hold the row; a wider one is walked by the loop. The form is a function of
     /// the row's width alone, and every form answers the same bits. Contiguous rows.
     /// Under `half` the value the next product reads (the next norm under `next`, else the sum) is also written as its
-    /// half copy, `f32_to_f16`'s rounding of the same float.
+    /// half copy, `f32_to_f16`'s rounding of the same float. `shape`'s epsilon is the post norm's and `next`'s third the
+    /// next norm's (Gemma 4's one epsilon twice; Muse Glimmer's post norms take their own).
     #[allow(clippy::too_many_arguments)]
     pub fn gemma4_post_norm_f32<'a, W: KernelInput<'a>, N: KernelOutput<'a>>(
         &'a self,
@@ -2321,7 +2348,7 @@ impl KernelSet {
         h: impl KernelInput<'a>,
         sum: impl KernelOutput<'a>,
         scale: Option<f32>,
-        next: Option<(W, N)>,
+        next: Option<(W, N, f32)>,
         half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         if shape.input_stride() != shape.columns() {
@@ -2353,16 +2380,17 @@ impl KernelSet {
             // a variant without the copy writes none
             None => MetalBinding::Inline(vec![0; 2]),
         };
-        let (next_weight, normed) = match next {
-            Some((next_weight, normed)) => {
+        let (next_weight, normed, next_epsilon) = match next {
+            Some((next_weight, normed, next_epsilon)) => {
                 at_least("next weight", next_weight.byte_len(), shape.weight_bytes())?;
                 at_least("normed", normed.byte_len(), shape.matrix_bytes())?;
-                (next_weight.bind(), normed.bind())
+                (next_weight.bind(), normed.bind(), next_epsilon)
             }
             // a variant without the next norm reads neither
             None => (
                 MetalBinding::Inline(vec![0; 4]),
                 MetalBinding::Inline(vec![0; 4]),
+                shape.epsilon(),
             ),
         };
         if pipeline.max_threads_per_threadgroup() < threads {
@@ -2387,6 +2415,7 @@ impl KernelSet {
                     shape.columns(),
                     shape.epsilon().to_bits(),
                     scale.unwrap_or(1.0).to_bits(),
+                    next_epsilon.to_bits(),
                 ])),
                 half,
             ],
@@ -2444,7 +2473,15 @@ impl KernelSet {
         self.head_norm_dispatch(
             variant,
             norm,
-            [rotary.heads(), rotary.pairs(), 0, half_offset, 0, 0],
+            [
+                rotary.heads(),
+                rotary.pairs(),
+                0,
+                half_offset,
+                0,
+                0,
+                adjacent(rotary),
+            ],
             input,
             weight,
             [
@@ -2498,7 +2535,7 @@ impl KernelSet {
         self.head_norm_dispatch(
             variant,
             norm,
-            [0, 0, 0, half_offset, 0, 0],
+            [0, 0, 0, half_offset, 0, 0, 0],
             input,
             weight,
             [
@@ -2515,7 +2552,8 @@ impl KernelSet {
     /// `gemma4_head_norm_pool_f32`): [`Self::rms_norm_f32`] of each head of `input` (one run's `append.tokens()` rows of
     /// `append.kv_heads()` heads), under `rotary` then `gemma4_rotary_f32`, then `gemma4_kv_append`'s
     /// rounding to half at the rows of the seat's `table` from `append`'s first position: one dispatch where the key
-    /// took three and the value two, every element the bits they write.
+    /// took three and the value two, every element the bits they write. Under `normed` false (`gemma4_pool_append_f32`,
+    /// no rotary: Muse Glimmer's values, which have no norm) each head is written as it is, `weight` bound and unread.
     #[allow(clippy::too_many_arguments)]
     pub fn gemma4_head_norm_pool<'a>(
         &'a self,
@@ -2523,7 +2561,7 @@ impl KernelSet {
         rotary: Option<(RotaryShape, crate::device::MetalView<'a>)>,
         append: Gemma4AttentionShape,
         input: impl KernelInput<'a>,
-        weight: impl KernelInput<'a>,
+        (weight, normed): (impl KernelInput<'a>, bool),
         table: impl KernelInput<'a>,
         plane: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
@@ -2544,7 +2582,13 @@ impl KernelSet {
                 ),
             });
         }
-        let (variant, pairs, angles) = match rotary {
+        let (variant, pairs, angles, adjacent) = match rotary {
+            Some(_) if !normed => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "gemma4_head_norm_pool",
+                    reason: "a rotary over heads that are not normed".to_owned(),
+                });
+            }
             Some((rotary, angles)) => {
                 Self::admit_head_rotary(norm, rotary)?;
                 if rotary.heads() != append.kv_heads() || rotary.rows() != append.tokens() {
@@ -2560,9 +2604,14 @@ impl KernelSet {
                     });
                 }
                 at_least("angles", angles.byte_len(), rotary.table_bytes())?;
-                (1, rotary.pairs(), angles.bind())
+                (1, rotary.pairs(), angles.bind(), adjacent(rotary))
             }
-            None => (2, 0, MetalBinding::Inline(vec![0; 4])),
+            None => (
+                if normed { 2 } else { 6 },
+                0,
+                MetalBinding::Inline(vec![0; 4]),
+                0,
+            ),
         };
         self.head_norm_dispatch(
             variant,
@@ -2574,6 +2623,7 @@ impl KernelSet {
                 append.offset(),
                 append.history(),
                 paging.block_positions(),
+                adjacent,
             ],
             input,
             weight,
@@ -2586,10 +2636,9 @@ impl KernelSet {
         )
     }
 
-    /// A head norm's rows against its rotary: split pairs of the norm's width, as many rows of heads.
+    /// A head norm's rows against its rotary: pairs (split or adjacent) of the norm's width, as many rows of heads.
     fn admit_head_rotary(norm: RmsNormShape, rotary: RotaryShape) -> Result<(), MetalError> {
-        if rotary.pairing() != RotaryPairing::Split
-            || norm.input_stride() != norm.columns()
+        if norm.input_stride() != norm.columns()
             || norm.columns() != rotary.head_width()
             || rotary.head_width() != 2 * rotary.pairs()
             || norm.rows() != rotary.rows() * rotary.heads()
@@ -2611,13 +2660,14 @@ impl KernelSet {
         Ok(())
     }
 
-    /// One `gemma4_head_norm_f32` dispatch of `variant` (rows, rotary pool, pool): the words after the width and the
+    /// One `gemma4_head_norm_f32` dispatch of `variant` (rows, rotary pool, pool, ..., the pool append with no norm): the
+    /// words after the width and the
     /// epsilon, and the bindings after the input and the weight.
     fn head_norm_dispatch<'a>(
         &'a self,
         variant: usize,
         norm: RmsNormShape,
-        words_after: [u32; 6],
+        words_after: [u32; 7],
         input: impl KernelInput<'a>,
         weight: impl KernelInput<'a>,
         rest: [MetalBinding<'a>; 4],

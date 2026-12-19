@@ -928,7 +928,9 @@ mod imp {
                 .map(|engine| Self::Dense(Box::new(engine))),
                 // **Gemma 4's text decoder runs its program of the dense engine** (ADR-0016 amendment of 2026-12-02,
                 // slice 7): its class is the mixed schedule's, its seats, pool and words the dense engine's
-                tenta_schedule::mixed::SCHEDULE_MIXED if metadata.gemma4.is_some() => {
+                tenta_schedule::mixed::SCHEDULE_MIXED
+                    if metadata.gemma4.is_some() || metadata.muse_glimmer.is_some() =>
+                {
                     crate::engine::DenseEngine::new(
                         device.metal(),
                         metadata,
@@ -1033,12 +1035,33 @@ mod imp {
             }
         }
 
-        /// Whether the engine runs the W8A8 prompt product.
+        /// Whether the engine runs the W8A8 prompt product, or Muse Glimmer's per-token INT8 road (within its kind the
+        /// plan's `int8`).
         pub(crate) fn prompt_int8_runs(&self) -> bool {
             match self {
-                Self::Dense(engine) => engine.prompt_int8_runs(),
+                Self::Dense(engine) => engine.prompt_int8_runs() || engine.token_int8_runs(),
                 Self::Hybrid(engine) => engine.prompt_int8_runs(),
                 _ => false,
+            }
+        }
+
+        /// **Muse Glimmer's per-token INT8 road from the load's plan** (ADR-0050 amendment of 2026-12-19): the dense
+        /// engine's, its planes admitted from the sealed `arena`; off is no change on any engine.
+        ///
+        /// # Errors
+        ///
+        /// [`crate::refusal::AppleRefusal::PrecisionRefused`] naming why the engine cannot run it, nothing changed.
+        pub(crate) fn set_token_int8(
+            &mut self,
+            on: bool,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.set_token_int8(on, &view_of(arena)?),
+                _ if !on => Ok(()),
+                _ => Err(crate::refusal::AppleRefusal::PrecisionRefused(
+                    "the per-token INT8 road is the dense engine's (Muse Glimmer)".to_owned(),
+                )),
             }
         }
 
@@ -4024,6 +4047,14 @@ mod imp {
         }
 
         pub(crate) fn set_prompt_int8(&mut self, _on: bool) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn set_token_int8(
+            &mut self,
+            _on: bool,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
             match *self {}
         }
 

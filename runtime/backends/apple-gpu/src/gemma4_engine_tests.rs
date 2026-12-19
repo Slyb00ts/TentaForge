@@ -27,6 +27,10 @@ use crate::refusal::AppleRefusal;
 use std::sync::OnceLock;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
+use tenta_reference::muse_glimmer::{
+    ORACLE_STEPS, ORACLE_SYSTEM, ORACLE_TURNS, QUALITY_EXACT_SPREAD, QUALITY_INT8_RATIO,
+    QUALITY_ORACLE_EXACT_NLL, QUALITY_TEXTS,
+};
 
 /// The model files under the test-models directory: E2B, E4B (the same program at its own widths, two key heads) and the
 /// 12B (each layer its own key heads, a full layer's values its keys' projection, no per-layer input, a window of 1,024).
@@ -34,6 +38,9 @@ const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
 const MODEL_E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
 const MODEL_12B: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
 const MODEL_31B: &str = "bench/gemma-4-31B_q4_0-it.gguf";
+/// **Muse Glimmer 1.5 30B, Meta's INT4 Q4_K GGUF** (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, revision `916bf4e6`), the
+/// reference file of its goldens (ADR-0016 amendment of 2026-12-19): the same program reads it.
+const MODEL_GLIMMER: &str = "muse-glimmer/meta-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 
 /// **The 31B's MLX releases** (safetensors directories served through the release door, affine group 64, `BF16` norms):
 /// their matrices are affine resident steps, their vectors widened at upload.
@@ -152,9 +159,17 @@ impl Image {
             version: schema.version().get(),
             hash: schema.canonical_hash().clone(),
         };
-        let metadata = tenta_serving::gemma4_artifact::gemma4_resident_of(&model, &binding)
-            .expect("the resident metadata")
-            .metadata;
+        // Muse Glimmer's text decoder runs Gemma 4's program (ADR-0016 amendment of 2026-12-19)
+        let metadata =
+            if model.recognised().family == tenta_core_types::ModelFamily::MuseGlimmerText {
+                tenta_serving::muse_glimmer_artifact::muse_glimmer_resident_of(&model, &binding)
+                    .expect("the resident metadata")
+                    .metadata
+            } else {
+                tenta_serving::gemma4_artifact::gemma4_resident_of(&model, &binding)
+                    .expect("the resident metadata")
+                    .metadata
+            };
         let length = usize::try_from(produced.weight_arena_bytes()).expect("a usize");
         let mut weights = HostWeights::zeroed(length);
         let mut constants = Vec::new();
@@ -235,12 +250,27 @@ impl Image {
         Self::kept(&IMAGE, MODEL_31B)
     }
 
-    /// The sliding layers' window (E2B's and E4B's 512, the 12B's and the 31B's 1,024).
+    /// Muse Glimmer's image, as [`Self::get`].
+    fn glimmer() -> Option<&'static Self> {
+        static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
+        Self::kept(&IMAGE, MODEL_GLIMMER)
+    }
+
+    /// The block the program reads: Gemma 4's, or Muse Glimmer's sizing of it.
+    fn block(&self) -> tenta_execution_artifact::Gemma4Metadata {
+        match &self.metadata.muse_glimmer {
+            Some(glimmer) => crate::placement::muse_glimmer_sizing(glimmer),
+            None => self.metadata.gemma4.clone().expect("the block"),
+        }
+    }
+
+    /// The sliding layers' window (E2B's and E4B's 512, the 12B's and the 31B's 1,024, Muse Glimmer's 2,048).
     fn sliding_window(&self) -> usize {
-        self.metadata
-            .gemma4
-            .as_ref()
-            .map_or(0, |block| block.sliding_window as usize)
+        self.block().sliding_window as usize
+    }
+
+    fn hidden(&self) -> usize {
+        self.block().hidden as usize
     }
 
     fn kept(cell: &'static OnceLock<Option<Image>>, model: &str) -> Option<&'static Self> {
@@ -254,7 +284,7 @@ impl Image {
     }
 
     fn vocabulary(&self) -> usize {
-        self.metadata.gemma4.as_ref().expect("the block").vocabulary as usize
+        self.block().vocabulary as usize
     }
 }
 
@@ -279,7 +309,7 @@ fn load(
     seats: usize,
     window: usize,
 ) -> (DenseEngine, MetalBuffer) {
-    let engine = DenseEngine::new(
+    let mut engine = DenseEngine::new(
         device,
         &image.metadata,
         &image.constants,
@@ -288,7 +318,14 @@ fn load(
         None,
     )
     .expect("the engine");
-    (engine, image.weights.on(device))
+    let weights = image.weights.on(device);
+    // Muse Glimmer's serving default: the per-token INT8 road (the exact road's test turns it off)
+    if image.metadata.muse_glimmer.is_some() {
+        engine
+            .set_token_int8(true, &arena(&weights))
+            .expect("the per-token INT8 road");
+    }
+    (engine, weights)
 }
 
 fn arena(weights: &MetalBuffer) -> ArenaView<'_> {
@@ -1305,7 +1342,7 @@ fn a_drafted_gemma4_prompt_on_the_pipelined_road_follows_as_pass_by_pass() {
     use crate::hybrid::DflashDrive as _;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let hidden = image.hidden();
     let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
         image.vocabulary(),
         crate::real_model_tests::SyntheticHead::Finite,
@@ -1444,7 +1481,7 @@ fn a_drafted_gemma4_prompts_unread_rows_are_skipped_bit_for_bit() {
     use crate::hybrid::DflashDrive as _;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let hidden = image.hidden();
     let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
         image.vocabulary(),
         crate::real_model_tests::SyntheticHead::Finite,
@@ -1593,7 +1630,7 @@ fn a_drafted_seat_let_go_and_restarted_in_place_is_fed_again() {
     use crate::hybrid::DflashDrive as _;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let hidden = image.hidden();
     let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
         image.vocabulary(),
         crate::real_model_tests::SyntheticHead::Finite,
@@ -1680,7 +1717,7 @@ fn a_seat_the_gate_let_go_goes_at_the_next_pass() {
     use crate::hybrid::DflashDrive as _;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let hidden = image.hidden();
     let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
         image.vocabulary(),
         crate::real_model_tests::SyntheticHead::Finite,
@@ -1765,7 +1802,7 @@ fn a_seat_the_gate_let_go_is_drafted_no_more() {
     const GONE: usize = 1;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let hidden = image.hidden();
     let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
         image.vocabulary(),
         crate::real_model_tests::SyntheticHead::Finite,
@@ -1896,7 +1933,7 @@ fn prompt_pass_cut_answers_the_uncut_bits(drafted: bool) {
     const OTHER: usize = 1;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+    let hidden = image.hidden();
     let drafter = drafted.then(|| {
         crate::real_model_tests::synthetic_dflash_of(
             image.vocabulary(),
@@ -3612,7 +3649,7 @@ fn failed_prompt_pass_leaves_its_seat(drafted: bool) {
     let (mut engine, weights) = load(device, image, 1, window);
     let arena = arena(&weights);
     if drafted {
-        let hidden = image.metadata.gemma4.as_ref().expect("the block").hidden as usize;
+        let hidden = image.hidden();
         let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
             image.vocabulary(),
             crate::real_model_tests::SyntheticHead::Finite,
@@ -3681,6 +3718,365 @@ fn failed_prompt_pass_leaves_its_seat(drafted: bool) {
         println!(
             "a fault at prompt pass {fault}: refused, the seat held {} positions, the resumed prompt bit for bit",
             fault * PASS
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// **Muse Glimmer 1.5 30B on the same program** (ADR-0016 amendment of 2026-12-19): Meta's INT4 Q4_K GGUF against the
+// oracle's goldens (`tenta-reference`'s `muse_glimmer_oracle` test, `evidence/TF-P02-141/muse-glimmer-oracle-goldens.txt`:
+// three chat prompts over the template's 135-token system turn, fed whole, then 32 greedy steps, each line the step's
+// greedy token and its eight highest capped logits, `20 · tanh(z / 20)`), and its rows' bits alone and in any pass.
+// ---------------------------------------------------------------------------------------------
+
+const GOLDENS: &str =
+    include_str!("../../../../evidence/TF-P02-141/muse-glimmer-oracle-goldens.txt");
+
+/// The head's cap (the block's `soft_cap`, ABI 71's word).
+const CAP: f32 = 20.0;
+
+/// **The largest difference of a capped logit from the golden's**, of the eight it lists. The engine's products read
+/// their activations rounded to half (the matrix units' operand) where the oracle's are `f32`, so a row moves by the
+/// rounding of 52 layers' inputs; a dropped gate, norm, scale or rotary pairing moves it by whole units.
+const BOUND: f32 = 0.1;
+
+/// One golden line: the step's greedy token and its eight highest `(id, capped logit)`.
+struct Golden {
+    token: u32,
+    top: Vec<(usize, f32)>,
+}
+
+fn goldens(release: &str, prompt: usize) -> Vec<Golden> {
+    GOLDENS
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .filter(|fields| fields[0] == release && fields[1] == prompt.to_string())
+        .map(|fields| Golden {
+            token: fields[3].parse().expect("a token"),
+            top: fields[4..]
+                .iter()
+                .map(|pair| {
+                    let (id, logit) = pair.split_once(':').expect("an id and a logit");
+                    (id.parse().expect("an id"), logit.parse().expect("a logit"))
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn capped(row: &[f32]) -> Vec<f32> {
+    row.iter().map(|z| CAP * (z / CAP).tanh()).collect()
+}
+
+/// **Meta's file on the exact road against the `int4-q4_k` goldens**: each prompt's last row and 32 decode rows, each
+/// decode token the golden's own (so a row's input is the oracle's); every listed logit within [`BOUND`] of the
+/// golden's, and every greedy token the golden's where its top-two gap exceeds twice [`BOUND`] (a nearer tie is reported).
+///
+/// **Mutation.** Leave out the attention gate, the embedding norm or the head's `logit_scale`, turn the halves instead
+/// of the adjacent pairs, rotate a full layer, norm the values, take the post norms at the model's epsilon instead of
+/// 1e-8 or run GELU for SiLU: a listed logit moves past the bound or a greedy token changes.
+#[test]
+#[ignore = "opens the Metal device"]
+fn muse_glimmer_answers_the_oracles_goldens() {
+    glimmer_answers_the_goldens("int4-q4_k", false);
+}
+
+/// **Meta's file on the per-token INT8 road, its serving default, against the `int4-q4_k-int8-half-kv` goldens** (the
+/// oracle's per-token INT8 reading with its attention in half: every product's input and the head's read
+/// as `tenta_quant::token_int8`, the attention's queries, keys and values as half, as this device reads them). A
+/// half-precision attention moves the products' codes and the move grows layer by layer, so no listed logit is held
+/// (the worst is printed): every greedy token is the golden's where its top-two gap is at least [`INT8_TIE`] (the
+/// coordinator's ruling of 2026-12-19; the per-class digests hold the road's bits, the quality texts its likelihood).
+///
+/// **Mutation.** Turn the road off (the exact road's rows against the INT8 goldens), or quantise a group's input once
+/// for the whole layer: a greedy token changes.
+#[test]
+#[ignore = "opens the Metal device"]
+fn muse_glimmer_answers_the_int8_oracles_goldens() {
+    glimmer_answers_the_goldens("int4-q4_k-int8-half-kv", true);
+}
+
+/// The top-two gap under which the INT8 road's greedy token may differ from the golden's.
+const INT8_TIE: f32 = 1.0;
+
+/// **Muse Glimmer's one-client decode step on each road, and on the INT8 road with a family of kernels left out**
+/// (diagnostic, never a gate; no instrument): after a prompt of 1,024 tokens, 48 greedy steps picked on the card a round,
+/// the mean wall time and device time a step; the rows are wrong where a family is left out, only the time is read.
+#[test]
+#[ignore = "opens the Metal device"]
+fn muse_glimmer_decode_step_split() {
+    const STEPS: usize = 48;
+    let families: [(&str, &[&str]); 6] = [
+        ("whole step", &[]),
+        ("int8 quantiser", &["token_int8_quantize"]),
+        (
+            "int8 products",
+            &["token_int8_q4k_vec", "token_int8_q4k_gemm"],
+        ),
+        (
+            "attention",
+            &["gemma4_attention_partials", "gemma4_attention_combine"],
+        ),
+        (
+            "norms, rotary and pool",
+            &[
+                "gemma4_post_norm",
+                "gemma4_head_norm",
+                "rms_norm_f32",
+                "gemma4_pool_append",
+            ],
+        ),
+        (
+            "gates",
+            &["sigmoid_gate", "gemma4_gate_f32", "scale_in_place"],
+        ),
+    ];
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    let Opened { device, .. } = &open!();
+    for int8 in [false, true] {
+        let rounds: &[(&str, &[&str])] = if int8 { &families } else { &families[..1] };
+        let (mut engine, weights) =
+            load(device, image, 1, 1_024 + 2 * (rounds.len() + 1) * STEPS + 2);
+        let arena = arena(&weights);
+        engine
+            .set_token_int8(int8, &arena)
+            .expect("the road asked for");
+        engine
+            .step_from(device, &arena, 0, 0, &prompt(9, 1_024), PASS, Pick::Nothing)
+            .expect("the prompt");
+        let mut token = 1_000_u32;
+        for warm in [true, false] {
+            for (family, names) in rounds {
+                crate::device::ABLATED.with(|ablated| {
+                    *ablated.borrow_mut() = names.iter().map(|name| (*name).to_owned()).collect();
+                });
+                let (mut wall, mut device_nanos) = (0.0_f64, 0_u64);
+                for _ in 0..STEPS {
+                    let started = std::time::Instant::now();
+                    let answer = engine
+                        .step(device, &arena, 0, &[token], Pick::Greedy)
+                        .expect("a decode step");
+                    if names.is_empty() {
+                        token = answer.picks[0].token;
+                    }
+                    wall += started.elapsed().as_secs_f64();
+                    device_nanos += crate::pool_view::ArenaHost::pool(&engine).occupancy(0);
+                }
+                if !warm {
+                    println!(
+                        "GLIMMERDECODE {} {family}: wall {:.3} ms a step ({:.1} t/s), device {:.3} ms",
+                        if int8 { "int8" } else { "exact" },
+                        wall / STEPS as f64 * 1e3,
+                        STEPS as f64 / wall,
+                        device_nanos as f64 / STEPS as f64 / 1e6
+                    );
+                }
+            }
+        }
+        crate::device::ABLATED.with(|ablated| ablated.borrow_mut().clear());
+    }
+}
+
+/// **The INT8 road's quality guard** (`tenta_reference::muse_glimmer::QUALITY_TEXTS`, the coordinator's provisional bound
+/// of 2026-12-19): each text's first token a prompt, every later one the decode step that was asked to predict it, the
+/// mean negative log-likelihood of the next token on the exact road and on the per-token INT8 road. The exact road
+/// stands within [`QUALITY_EXACT_SPREAD`] of the oracle's exact reading ([`QUALITY_ORACLE_EXACT_NLL`]), and the INT8
+/// road's mean is at most the exact road's times [`QUALITY_INT8_RATIO`]. Measured on 2026-12-19: exact 1.09546, INT8
+/// 1.11645 (the oracle's exact 1.09544, its INT8 1.11201, its INT8 with half attention 1.12360).
+///
+/// **Mutation.** Quantise a product's input with a scale twice as coarse, or read the INT8 codes of the input before
+/// the one the product reads: the INT8 road's mean passes the bound.
+#[test]
+#[ignore = "opens the Metal device"]
+fn muse_glimmer_int8_road_holds_the_quality_guard() {
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    let Opened { device, .. } = &open!();
+    let mut means = Vec::new();
+    for (name, int8) in [("exact", false), ("int8", true)] {
+        let (mut engine, weights) = load(device, image, 1, 1_024);
+        let arena = arena(&weights);
+        engine
+            .set_token_int8(int8, &arena)
+            .expect("the road asked for");
+        let mut nll = Vec::new();
+        for text in QUALITY_TEXTS {
+            engine.set_prompt_rows(true);
+            let mut row = engine
+                .step_from(
+                    device,
+                    &arena,
+                    0,
+                    0,
+                    &text[..1],
+                    crate::placement::METAL_PROMPT_PASS as usize,
+                    Pick::Logits,
+                )
+                .expect("the first token")
+                .rows;
+            engine.set_prompt_rows(false);
+            let mut total = 0.0_f64;
+            for (at, next) in text.iter().enumerate().skip(1) {
+                let logits = capped(&row);
+                let most = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f64 = logits
+                    .iter()
+                    .map(|logit| f64::from(logit - most).exp())
+                    .sum();
+                total += f64::from(most) + sum.ln() - f64::from(logits[*next as usize]);
+                if at + 1 < text.len() {
+                    row = engine
+                        .step(device, &arena, 0, &[*next], Pick::Logits)
+                        .expect("the step")
+                        .rows;
+                }
+            }
+            nll.push(total / (text.len() - 1) as f64);
+        }
+        let mean = nll.iter().sum::<f64>() / nll.len() as f64;
+        println!(
+            "muse-glimmer quality apple-gpu {name}: mean_nll english={:.5} polish={:.5} python={:.5} mean={mean:.5}",
+            nll[0], nll[1], nll[2]
+        );
+        means.push(mean);
+    }
+    let (exact, int8) = (means[0], means[1]);
+    assert!(
+        (exact - QUALITY_ORACLE_EXACT_NLL).abs() <= QUALITY_EXACT_SPREAD * QUALITY_ORACLE_EXACT_NLL,
+        "the exact road's mean NLL {exact} stands off the oracle's {QUALITY_ORACLE_EXACT_NLL}"
+    );
+    assert!(
+        int8 <= exact * QUALITY_INT8_RATIO,
+        "the INT8 road's mean NLL {int8} passes the exact road's {exact} times {QUALITY_INT8_RATIO}"
+    );
+}
+
+/// Meta's file against `release`'s goldens, on the per-token INT8 road where `int8`, else the exact road.
+fn glimmer_answers_the_goldens(release: &str, int8: bool) {
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    let Opened { device, .. } = &open!();
+    let window = (ORACLE_SYSTEM.len() + 32 + ORACLE_STEPS + 1).next_multiple_of(1_024);
+    let tie = if int8 { INT8_TIE } else { 2.0 * BOUND };
+    let (mut engine, weights) = load(device, image, 1, window);
+    let arena = arena(&weights);
+    engine
+        .set_token_int8(int8, &arena)
+        .expect("the road asked for");
+    assert_eq!(engine.token_int8_runs(), int8);
+    let (mut worst, mut ties, mut differing) = (0.0_f32, 0_usize, Vec::new());
+    for (prompt, turn) in ORACLE_TURNS.iter().enumerate() {
+        let tokens: Vec<u32> = ORACLE_SYSTEM.iter().chain(turn.iter()).copied().collect();
+        let golden = goldens(release, prompt);
+        assert_eq!(
+            golden.len(),
+            ORACLE_STEPS + 1,
+            "prompt {prompt}'s golden lines"
+        );
+        engine.set_prompt_rows(true);
+        let mut row = engine
+            .step_from(
+                device,
+                &arena,
+                0,
+                0,
+                &tokens,
+                crate::placement::METAL_PROMPT_PASS as usize,
+                Pick::Logits,
+            )
+            .expect("the prompt")
+            .rows;
+        engine.set_prompt_rows(false);
+        let mut prompt_worst = 0.0_f32;
+        for (step, line) in golden.iter().enumerate() {
+            let ours = capped(&row);
+            let difference = line
+                .top
+                .iter()
+                .map(|(id, logit)| (ours[*id] - logit).abs())
+                .fold(0.0_f32, f32::max);
+            prompt_worst = prompt_worst.max(difference);
+            let gap = line.top[0].1 - line.top[1].1;
+            if argmax(&ours) as u32 != line.token {
+                if gap >= tie {
+                    differing.push((prompt, step, argmax(&ours) as u32, line.token, gap));
+                } else {
+                    ties += 1;
+                    println!(
+                        "prompt {prompt} step {step}: a near-tie (gap {gap:.4}), ours {} against {}",
+                        argmax(&ours) as u32,
+                        line.token
+                    );
+                }
+            }
+            if step < ORACLE_STEPS {
+                row = engine
+                    .step(device, &arena, 0, &[line.token], Pick::Logits)
+                    .expect("the decode step")
+                    .rows;
+            }
+        }
+        println!("prompt {prompt}: worst listed logit {prompt_worst:.4} from the golden's");
+        worst = worst.max(prompt_worst);
+    }
+    println!(
+        "{release}: worst {worst:.4}, near-ties {ties} (gap under {tie}), differing {differing:?}"
+    );
+    assert!(
+        differing.is_empty(),
+        "greedy tokens off the golden's: {differing:?}"
+    );
+    assert!(
+        int8 || worst <= BOUND,
+        "a listed logit {worst} from the golden's"
+    );
+}
+
+/// [`a_gemma4_rows_bits_do_not_depend_on_the_pass`] on Muse Glimmer.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_muse_glimmer_rows_bits_do_not_depend_on_the_pass() {
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    rows_bits_do_not_depend_on_the_pass(image);
+}
+
+/// [`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on Muse Glimmer.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_muse_glimmer_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
+}
+
+/// [`gemma4_e2b_answers_its_device_classs_golden_digests`] on Muse Glimmer's serving default (the per-token INT8 road),
+/// against `evidence/TF-P02-141/muse-glimmer-30b-q4k-int8-digests-apple-<class>.txt`: one file for the tile and the lone
+/// decode row, since a `Q4_K` plane's lone row reads the same product.
+#[test]
+#[ignore = "opens the Metal device"]
+fn muse_glimmer_answers_its_device_classs_golden_digests() {
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    let Opened { device, .. } = &open!();
+    let class = crate::capability::opened_device_class().expect("a device with matrix units");
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../evidence/TF-P02-141/muse-glimmer-30b-q4k-int8-digests-apple-{class}.txt"
+    ));
+    for lone in [false, true] {
+        golden_digests(
+            device,
+            image,
+            ("muse-glimmer-30b-q4k-int8", lone),
+            class,
+            &file,
         );
     }
 }

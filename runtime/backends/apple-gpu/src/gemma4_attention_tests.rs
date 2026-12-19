@@ -136,8 +136,9 @@ fn layout_glimmer(layers: usize) -> (ModelShape, KvRows) {
     (shape, rows)
 }
 
-/// Muse Glimmer's scores' scale: its query's multiplier 3.87 over `√128`.
-const GLIMMER_SCALE: f64 = 3.87 / 11.313_708_498_984_761;
+/// Muse Glimmer's scores' scale, the served program's word: `128^-0.5` on the sum `Σ q·k` (the oracle's order; the
+/// query's 3.87 is its norm's gain, read from the file before the rotation, never folded into this word).
+const GLIMMER_SCALE: f64 = 1.0 / 11.313_708_498_984_761;
 
 /// **One layer's reading**: its place in the pool's rows, its key heads, head and window, and the scores' scale.
 #[derive(Clone, Copy, Debug)]
@@ -1046,10 +1047,12 @@ fn the_gemma4_kv_write_stores_half_rows_at_their_place() {
 /// into one copy of the pool, the one dispatch into another, and the two whole planes compared, so a write outside
 /// the run's rows shows too. E2B's second sliding layer (one key head of 256) and the two-key-head layout's full layer
 /// (two of 512), runs of three seats whose blocks lie shuffled, from position zero and from far into a seat, the
-/// source and the angle table read through views that begin past rows of other values.
+/// source and the angle table read through views that begin past rows of other values. Muse Glimmer's sliding layer
+/// (two key heads of 128) writes its values with no norm (`gemma4_pool_append_f32`): `gemma4_kv_append`'s rounding of the
+/// projection's rows as they are.
 ///
 /// **Mutation.** Write a head at the next position's row, or read the angles of the run's first row for every row:
-/// a plane differs and this fails.
+/// a plane differs and this fails; norm Muse Glimmer's values, and its values plane differs.
 #[test]
 #[ignore = "opens the Metal device"]
 fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
@@ -1065,10 +1068,16 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
         (2, 900, 916),
     ];
     let mut checked = 0;
-    for (layers, owning, key_heads, layer) in
-        [(35_usize, 15_usize, 1_usize, 1_usize), (10, 6, 2, 4)]
-    {
-        let (shape, rows) = layout(layers, owning, key_heads);
+    for (layers, owning, key_heads, layer, glimmer) in [
+        (35_usize, 15_usize, 1_usize, 1_usize, false),
+        (10, 6, 2, 4, false),
+        (8, 8, 2, 0, true),
+    ] {
+        let (shape, rows) = if glimmer {
+            layout_glimmer(layers)
+        } else {
+            layout(layers, owning, key_heads)
+        };
         let reading = reading(&shape, &rows, layer);
         let pool = Pool::new(rows.row_elements(), 128, &[8, 50, 70], 0x6e4a_a410);
         let (mut want, mut got) = (
@@ -1121,22 +1130,29 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
             let angles = filled(device, &f32_bytes(&angles));
             let (angles_at, angles_length) = (skipped * head * 4, tokens * head * 4);
             for side in [true, false] {
-                let source: Vec<f32> = (0..(skipped + tokens) * width)
+                // Muse Glimmer's values have no norm
+                let values_normed = side || !glimmer;
+                let source_values: Vec<f32> = (0..(skipped + tokens) * width)
                     .map(|_| numbers.signed_unit() * 5.0)
                     .collect();
                 let weight: Vec<f32> = (0..head).map(|_| 1.0 + numbers.signed_unit()).collect();
                 let (source, weight) = (
-                    filled(device, &f32_bytes(&source)),
+                    filled(device, &f32_bytes(&source_values)),
                     filled(device, &f32_bytes(&weight)),
                 );
                 let (at, length) = (skipped * width * 4, tokens * width * 4);
                 let input = MetalView::new(&source, at, length).expect("a view");
-                let mut normed = filled(device, &vec![0_u8; length]);
-                device
-                    .run(&[kernels
-                        .rms_norm_f32(norm, input, &weight, &mut normed)
-                        .expect("a norm")])
-                    .expect("it runs");
+                let mut normed = if values_normed {
+                    let mut normed = filled(device, &vec![0_u8; length]);
+                    device
+                        .run(&[kernels
+                            .rms_norm_f32(norm, input, &weight, &mut normed)
+                            .expect("a norm")])
+                        .expect("it runs");
+                    normed
+                } else {
+                    filled(device, &f32_bytes(&source_values[skipped * width..]))
+                };
                 if side {
                     device
                         .run(&[kernels
@@ -1171,7 +1187,7 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
                             }),
                             append,
                             MetalView::new(&source, at, length).expect("a view"),
-                            &weight,
+                            (&weight, values_normed),
                             &got.tables[seat],
                             got_plane,
                         )
@@ -1196,7 +1212,7 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
             );
         }
     }
-    assert_eq!(checked, 16);
+    assert_eq!(checked, 24);
 }
 
 /// **The prompt walk's speed at every served Gemma 4 head layout** (diagnostic, prints `PROMPTWALK`; never a gate): E2B

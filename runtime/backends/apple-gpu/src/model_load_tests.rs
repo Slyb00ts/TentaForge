@@ -273,6 +273,33 @@ fn the_gemma4_text_profile_is_computed() {
     );
 }
 
+/// **Muse Glimmer's text decoder is computed** (ADR-0016 amendment of 2026-12-19): `computed_profile` admits profile
+/// `muse-glimmer-text`, run by Gemma 4's program; its row advertises exactly the F32 (0) and row-major `Q4_K` (3) codes
+/// its file stores, on the mixed schedule's class 1, and the host admits the row.
+///
+/// **Mutation caught:** the profile left out of `RUN_PROFILES` (refused as not run), the row cut on the dense class or
+/// on every computed class, or a code the file does not store advertised (the computed codes' row).
+#[test]
+fn the_muse_glimmer_text_profile_is_computed() {
+    let reference = reference(tenta_execution_artifact::MUSE_GLIMMER_TEXT_PROFILE_NAME);
+    model_load::computed_profile(&reference).expect("the Muse Glimmer text profile is computed");
+    let row = capability_row(&reference).expect("its row");
+    row.validate(&reference).expect("a row the host admits");
+    assert_eq!(
+        row.supported_encodings,
+        (1 << tenta_execution_artifact::MUSE_GLIMMER_F32)
+            | (1 << tenta_execution_artifact::MUSE_GLIMMER_Q4_K)
+    );
+    assert_eq!(
+        row.supported_registry_encodings,
+        [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
+    );
+    assert_eq!(
+        row.supported_schedule_classes,
+        1 << tenta_execution_artifact::MUSE_GLIMMER_SCHEDULE_CLASS
+    );
+}
+
 /// **A profile this backend has no run of is refused**: every registered profile has a run
 /// recorded in `RUN_PROFILES` (the 27B's `amd-qwen38-mixed` since its frozen sequence ran on Metal),
 /// so the refusal is shown on a reference that names no registered profile, and the list is shown
@@ -283,17 +310,12 @@ fn the_gemma4_text_profile_is_computed() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
+    const NOT_YET_ON_METAL: [(&str, &str); 2] = [
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
         ),
         ("qwen3-asr", "no Metal engine for the Qwen3-ASR audio tower"),
-        // ADR-0016 amendment of 2026-12-19: the profile is registered; the Apple GPU's dense program is slice 3
-        (
-            "muse-glimmer-text",
-            "no Metal engine for Muse Glimmer's text decoder yet",
-        ),
     ];
     for profile in resident_profiles().expect("the registry") {
         let run = model_load::RUN_PROFILES

@@ -283,11 +283,13 @@ impl Gemma4PassWidths {
 /// activated feed-forward (the gated per-layer input too); the last normed rows and the logits at the widest answer
 /// ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the decode attention's partials at their kept
 /// bound; the half copy of the widest product input; the full layers' angle table; the per-layer inputs and the two
-/// per-layer rows they are made in; the placeholders of the W8A8 product's three roles and of a drafter's capture. `None`
-/// past sixty-four bits.
+/// per-layer rows they are made in; the W8A8 product's three roles (placeholders, or under Muse Glimmer's per-token INT8
+/// road, `token_int8`, its codes, scales and run sums at the widest product input, kept from pass to pass) and the
+/// placeholder of a drafter's capture. `None` past sixty-four bits.
 pub(crate) fn gemma4_pass_scratch_buffers(
     block: &tenta_execution_artifact::Gemma4Metadata,
     chunk: u64,
+    token_int8: bool,
 ) -> Option<Vec<u64>> {
     let widths = Gemma4PassWidths::of(block)?;
     let pass = pass_rows(chunk);
@@ -324,14 +326,19 @@ pub(crate) fn gemma4_pass_scratch_buffers(
         rows(widths.per_layer_inputs)?,
         rows(widths.per_layer_inputs)?,
         rows(widths.per_layer_inputs)?,
-        // the placeholders of the W8A8 product's activations, scales and sums, which a pass under the plan cuts for
-        // itself alone
-        PASS_PLACEHOLDER_BYTES,
-        PASS_PLACEHOLDER_BYTES,
-        PASS_PLACEHOLDER_BYTES,
-        // the placeholder of a DFlash drafter's capture, which the drafter's charge prices once one is attached
-        PASS_PLACEHOLDER_BYTES,
     ];
+    let mut buffers = buffers;
+    // the W8A8 product's activations, scales and sums: placeholders a pass under the plan cuts for itself alone, or
+    // Muse Glimmer's per-token INT8 codes, scales and run sums, every pass's
+    if token_int8 {
+        let widest = usize::try_from(widths.widest_input()).ok()?;
+        let pass = usize::try_from(pass).ok()?;
+        buffers.extend(token_int8_scratch(widest, pass).map(|bytes| bytes as u64));
+    } else {
+        buffers.extend([PASS_PLACEHOLDER_BYTES; 3]);
+    }
+    // the placeholder of a DFlash drafter's capture, which the drafter's charge prices once one is attached
+    buffers.push(PASS_PLACEHOLDER_BYTES);
     debug_assert_eq!(buffers.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
     Some(buffers)
 }
@@ -398,6 +405,7 @@ fn gemma4_engine_buffers(
     seats: u64,
     positions: u64,
     chunk: u64,
+    token_int8: bool,
 ) -> Option<Vec<u64>> {
     let rows = tenta_pool_runtime::KvRows::of(shape)?;
     // **laid out by lanes** (ADR-0069 amendment of 2026-12-05): a keys and a values buffer a lane slot, each holding the
@@ -419,9 +427,93 @@ fn gemma4_engine_buffers(
         positions,
     )?);
     buffers.extend(pick_buffers(seats)?);
-    buffers.extend(gemma4_pass_scratch_buffers(block, chunk)?);
+    buffers.extend(gemma4_pass_scratch_buffers(block, chunk, token_int8)?);
     buffers.extend(gemma4_cut_spare_buffers(block, chunk)?);
     Some(buffers)
+}
+
+/// **The block Gemma 4's program reads of a layered shape** (`tenta_pool_runtime::layered_of`, the one recognition before
+/// a load): a Gemma 4 size's sizing block, or Muse Glimmer's read as one ([`muse_glimmer_sizing`]); the Metal dense engine
+/// runs both by Gemma 4's program, so every road that prices it prices either. `Ok(None)` for a shape with no layout.
+///
+/// # Errors
+///
+/// `layered_of`'s sentences: a layout of no size, or a rotary base that is not positive.
+pub(crate) fn program_block_of(
+    shape: &ModelShapeRepr,
+) -> Result<
+    Option<(
+        tenta_core_types::ModelShape,
+        tenta_execution_artifact::Gemma4Metadata,
+    )>,
+    &'static str,
+> {
+    Ok(
+        tenta_pool_runtime::layered_of(shape)?.map(|found| match found {
+            tenta_pool_runtime::LayeredShape::Gemma4 { shape, block } => (shape, block),
+            tenta_pool_runtime::LayeredShape::MuseGlimmer { shape, block } => {
+                (shape, muse_glimmer_sizing(&block))
+            }
+        }),
+    )
+}
+
+/// **The scratch Muse Glimmer's per-token INT8 road reads in a pass of `count` rows over inputs of `widest` columns**,
+/// in the W8A8 roles' order: the codes, the scales and the run sums (what the pass's pricing keeps before a load admits
+/// any plane, and what the engine's pass cuts).
+pub(crate) const fn token_int8_scratch(widest: usize, count: usize) -> [usize; 3] {
+    let codes = count * widest;
+    [codes, count * 4, codes / 256 * 4]
+}
+
+/// **Whether a layered shape's loads price Muse Glimmer's per-token INT8 scratch** (its serving default, kept from pass
+/// to pass: `engine::TokenInt8Planes`): a Muse Glimmer shape's, whatever road its plan names.
+pub(crate) fn takes_token_int8(shape: &ModelShapeRepr) -> bool {
+    matches!(
+        tenta_pool_runtime::layered_of(shape),
+        Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { .. }))
+    )
+}
+
+/// **Muse Glimmer's block as the Gemma 4 sizing block the program and its pricing read** (ADR-0016 amendment of
+/// 2026-12-19): its widths, one head width and its key/value heads on every layer, every layer owning its keys and values,
+/// no per-layer input, both kinds' rotary base the block's one (a full layer turns nothing: the program reads no full
+/// table), the embedding scale one (the program norms the embedding instead).
+pub(crate) fn muse_glimmer_sizing(
+    block: &tenta_execution_artifact::MuseGlimmerMetadata,
+) -> tenta_execution_artifact::Gemma4Metadata {
+    tenta_execution_artifact::Gemma4Metadata {
+        hidden: block.hidden,
+        query_heads: block.query_heads,
+        vocabulary: block.vocabulary,
+        context: block.context,
+        sliding_window: block.sliding_window,
+        per_layer_input: 0,
+        sliding_rope_base_bits: block.rope_base_bits,
+        full_rope_base_bits: block.rope_base_bits,
+        soft_cap_bits: block.soft_cap_bits,
+        embedding_scale_bits: 1.0_f32.to_bits(),
+        epsilon_bits: block.epsilon_bits,
+        layers: block
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| tenta_execution_artifact::Gemma4Layer {
+                attention: if layer.attention
+                    == tenta_execution_artifact::MUSE_GLIMMER_FULL_ATTENTION
+                {
+                    tenta_execution_artifact::GEMMA4_FULL_ATTENTION
+                } else {
+                    tenta_execution_artifact::GEMMA4_SLIDING_ATTENTION
+                },
+                producer: u32::try_from(index).unwrap_or(u32::MAX),
+                feed_forward: block.feed_forward,
+                head_width: block.head_width,
+                kv_heads: block.kv_heads,
+                values: tenta_execution_artifact::GEMMA4_VALUES_OWN,
+            })
+            .collect(),
+    }
 }
 
 /// **The lane blocks a Gemma 4 pool of `blocks` whole-position blocks is cut for** (ADR-0069 amendment of 2026-12-05): a
@@ -497,9 +589,8 @@ pub fn kv_block_bytes(
     value_encoding: u32,
 ) -> AppleResult<KvBlockBytesRepr> {
     // a layout of no size is refused by the shared sentence, never priced by its widest figures
-    if let Some((shape, _)) = tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(AppleRefusal::PlacementUnanswered)?
+    if let Some((shape, _)) =
+        crate::placement::program_block_of(shape).map_err(AppleRefusal::PlacementUnanswered)?
     {
         return gemma4_block_bytes(&shape, key_encoding, value_encoding);
     }
@@ -772,12 +863,18 @@ pub(crate) fn engine_buffers(
     }
     // **A Gemma 4 text shape runs Gemma 4's program of the dense engine**: its own list, priced from its honest shape
     // and block (`tenta_pool_runtime::layered_of`, the one recognition)
-    if let Some((honest, block)) = tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(AppleRefusal::PlacementUnanswered)?
+    if let Some((honest, block)) =
+        crate::placement::program_block_of(shape).map_err(AppleRefusal::PlacementUnanswered)?
     {
-        return gemma4_engine_buffers(&honest, &block, seats, positions, chunk)
-            .ok_or_else(unanswered);
+        return gemma4_engine_buffers(
+            &honest,
+            &block,
+            seats,
+            positions,
+            chunk,
+            takes_token_int8(shape),
+        )
+        .ok_or_else(unanswered);
     }
     if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
         return crate::encoder_layout::encoder_buffers(shape, seats, positions)
@@ -837,9 +934,8 @@ pub(crate) fn verify_partials_kept_bytes(
     shape: &ModelShapeRepr,
     positions: u64,
 ) -> AppleResult<u64> {
-    let gemma = tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(AppleRefusal::PlacementUnanswered)?;
+    let gemma =
+        crate::placement::program_block_of(shape).map_err(AppleRefusal::PlacementUnanswered)?;
     let kept = (|| {
         if let Some((_, block)) = gemma {
             let widths = Gemma4PassWidths::of(&block)?;
@@ -1847,9 +1943,8 @@ fn working_set_and_parts_of(
     .cache_layers;
     // a Gemma 4 text shape's list holds its caches first, a keys and a values buffer a lane slot (its pool laid out by
     // lanes, `gemma4_engine_buffers`)
-    let gemma_of = tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(AppleRefusal::PlacementUnanswered)?;
+    let gemma_of =
+        crate::placement::program_block_of(shape).map_err(AppleRefusal::PlacementUnanswered)?;
     let gemma_slots = gemma_of.as_ref().map(|(honest, _)| {
         tenta_pool_runtime::KvRows::of(honest).map_or(0, |rows| rows.lanes().width() as u64)
     });
@@ -2305,11 +2400,11 @@ mod gemma4_text_tests {
                 2 * rows.rows() as u64 * rows.row_elements() as u64 * 4096 * 2,
                 "a pool of lanes holds the bytes of its rows"
             );
-            let (_, block) = tenta_pool_runtime::layered_of(&repr)
-                .and_then(tenta_pool_runtime::gemma4_or_refused)
+            let (_, block) = crate::placement::program_block_of(&repr)
                 .expect("a size")
                 .expect("a Gemma 4 shape");
-            let mut scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");
+            let mut scratch = gemma4_pass_scratch_buffers(&block, 256, takes_token_int8(&repr))
+                .expect("the scratch");
             assert_eq!(scratch.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
             // the spares of a cut pass's kept rows close the list: the residual and its norm, and the per-layer inputs
             // where the model has them

@@ -1939,3 +1939,61 @@ impl GemmShape {
         self.tokens as usize * self.matrix.rows() as usize * ELEMENT_BYTES
     }
 }
+
+/// **A one-run `Q4_K` plane the token-int8 products read** (`tenta_quant::token_int8`, Muse Glimmer's serving default):
+/// `rows` of `columns` ggml `block_q4_K`, row-major, every block one affine run. Made only by [`Self::admit`], which
+/// reads the plane through the shared load rule `tenta_quant::q4_k_plane_runs`: the kernels read a run's `(ws, wm)` off
+/// its block's first sub-block, which only an admitted plane makes the run's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q4kRunsShape {
+    rows: u32,
+    columns: u32,
+}
+
+impl Q4kRunsShape {
+    /// **Admits `plane` as `rows` one-run rows of `columns`**: refused by name for an empty shape, a width that is not
+    /// whole runs of 256, a plane of another size, the first block that is not one run (by its row and block), or a
+    /// shape past the kernels' 32-bit indices.
+    pub fn admit(plane: &[u8], rows: u32, columns: u32) -> Result<Self, MetalError> {
+        let refuse = invalid("token_int8_product");
+        if rows == 0 {
+            return Err(refuse("no rows".to_owned()));
+        }
+        tenta_quant::q4_k_plane_runs(plane, rows as usize, columns as usize).map_err(
+            |refusal| match refusal {
+                tenta_quant::Q4kRunsRefusal::NotWholeRuns { k } => {
+                    refuse(format!("{k} columns are not whole runs of 256"))
+                }
+                tenta_quant::Q4kRunsRefusal::PlaneSize { bytes, want } => {
+                    refuse(format!("a plane of {bytes} bytes where {want} are needed"))
+                }
+                tenta_quant::Q4kRunsRefusal::NotOneRun { row, block } => refuse(format!(
+                    "row {row}'s block {block} is not one run (its eight scales or minima differ)"
+                )),
+            },
+        )?;
+        indexed(
+            "token_int8_product",
+            &[rows, columns / K_QUANT_ELEMENTS as u32],
+        )?;
+        Ok(Self { rows, columns })
+    }
+
+    pub const fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub const fn columns(self) -> u32 {
+        self.columns
+    }
+
+    /// The runs of a row, `columns / 256`.
+    pub const fn runs(self) -> u32 {
+        self.columns / K_QUANT_ELEMENTS as u32
+    }
+
+    /// The plane's bytes.
+    pub const fn weight_bytes(self) -> usize {
+        self.rows as usize * self.runs() as usize * Q4_K_BLOCK_BYTES
+    }
+}

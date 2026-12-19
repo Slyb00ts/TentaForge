@@ -3508,21 +3508,49 @@ struct FitFigures {
 /// `int8` prompt activations (`--prompt-precision w8a8`), refused by name — and the seal with it —
 /// where the engine cannot compute it, so a model that asked for it never runs half precision instead; where the
 /// model's default preferred it (ADR-0050 amendment of 2026-12-07), the half product and a line on stderr naming why;
-/// and a lone decode row's order where the plan names `lone-decode-row` (role 23).
+/// Muse Glimmer's per-token INT8 road where its plan asks `int8` of the prompt and the decode (its default, ADR-0050
+/// amendment of 2026-12-19); and a lone decode row's order where the plan names `lone-decode-row` (role 23).
 fn with_prompt_int8(
     mut engine: PlatformEngine,
     model: &SealedModel<PlatformBuffer>,
 ) -> AppleResult<PlatformEngine> {
-    match engine.set_prompt_int8(model.precision.prompt_int8) {
-        Err(AppleRefusal::PrecisionRefused(why))
-            if model.precision.prompt_int8 && !model.precision.prompt_int8_required =>
-        {
+    let precision = &model.precision;
+    if placement::takes_token_int8(&placement::shape_repr(&model.metadata.shape)) {
+        // **Muse Glimmer: `int8` is its per-token road** (ADR-0050 amendment of 2026-12-19), for every pass or none
+        let both = precision.prompt_int8 && precision.decode_int8;
+        if precision.prompt_int8 != precision.decode_int8 {
+            if precision.prompt_int8_required {
+                return Err(AppleRefusal::PrecisionRefused(
+                    "Muse Glimmer's per-token INT8 road runs every pass or none, and the plan requires it of the \
+                     prompt alone (--prompt-precision w8a8 beside --decode-precision exact): write one of the two"
+                        .to_owned(),
+                ));
+            }
             eprintln!(
-                "tenta-backend-apple-gpu: the model's W8A8 prompt default is not computed here ({why}); the half-precision product runs"
+                "tenta-backend-apple-gpu: Muse Glimmer's per-token INT8 road runs every pass or none, and the plan asks it \
+                 of one pass alone; the exact products run"
             );
-            engine.set_prompt_int8(false)?;
         }
-        other => other?,
+        match engine.set_token_int8(both, &model.arena) {
+            Err(AppleRefusal::PrecisionRefused(why)) if both && !precision.prompt_int8_required => {
+                eprintln!(
+                    "tenta-backend-apple-gpu: Muse Glimmer's per-token INT8 default is not computed here ({why}); the exact products run"
+                );
+            }
+            other => other?,
+        }
+    } else {
+        match engine.set_prompt_int8(precision.prompt_int8) {
+            Err(AppleRefusal::PrecisionRefused(why))
+                if precision.prompt_int8 && !precision.prompt_int8_required =>
+            {
+                eprintln!(
+                    "tenta-backend-apple-gpu: the model's W8A8 prompt default is not computed here ({why}); the half-precision product runs"
+                );
+                engine.set_prompt_int8(false)?;
+            }
+            other => other?,
+        }
     }
     engine.set_lone_decode_row(model.precision.lone_decode_row);
     engine.set_prompt_exact(model.precision.prompt_exact);

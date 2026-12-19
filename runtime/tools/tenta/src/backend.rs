@@ -3637,6 +3637,30 @@ const APPLE_BF16_PROMPT: &[[u8; 32]] = &[
 /// **The layouts [`apple_w8a8_prompt`] lists**, a row each, keyed on the whole layout as [`APPLE_512_PASS_TESTED`] is.
 const APPLE_W8A8_PROMPT: &[[u8; 32]] = &[];
 
+/// **The profile kinds whose products run the release's per-token INT8 activations by default** (`token_int8`, the
+/// owner's decision of 2026-12-19, ADR-0050 amendment of 2026-12-19): a load whose every model is of a listed kind asks
+/// a PREFERRED `INT8` `prompt-activation` and `decode-activation` entry where nothing was written, on every backend: a
+/// backend that computes the product (`tenta_quant::token_int8`, admitted plane by plane through
+/// `tenta_quant::q4_k_plane_runs`) honours it, any other answers exact. Within a listed kind `INT8` is that road, never the
+/// W8A8 prompt product. `--prompt-precision exact` keeps the prompt pass's products exact, `--decode-precision exact` the
+/// step's and verify's, `--precision exact` both. The guard (the same amendment): on one device the road's teacher-forced
+/// mean NLL over `tenta_reference::muse_glimmer::QUALITY_TEXTS` is at most the exact road's times 1.03, and the exact
+/// road's within 0.1 % of the oracle's.
+///
+/// | kind | release |
+/// |---|---|
+/// | 18 `muse-glimmer-text` | Meta's INT4 `Q4_K` GGUF (one-run blocks, its trained grid); unsloth's `UD-Q4_K_XL` too (one-run blocks, some scales re-rounded) |
+pub(crate) const INT8_ACTIVATION_ROWS: &[tenta_serving::ResidentProfileKind] =
+    &[tenta_serving::ResidentProfileKind::MuseGlimmerText];
+
+/// **Whether every model of a load is of a kind [`INT8_ACTIVATION_ROWS`] lists** (none for no model).
+pub(crate) fn int8_activation_listed(classes: &[tenta_serving::ModelClass]) -> bool {
+    !classes.is_empty()
+        && classes
+            .iter()
+            .all(|class| INT8_ACTIVATION_ROWS.contains(&class.kind))
+}
+
 /// **The rows of the load-time `Q8_0` copy of a release's 16-bit matrices** (`weight-copy`, plan role 26; the owner's decision
 /// of 2026-12-12, ADR-0050 amendment of 2026-12-12): a load of a layout a row lists, on the backend and target the row
 /// names, reads the scopes the row names from a `Q8_0` copy made at load (`tenta_quant::encode_q8_0_block`), where nothing

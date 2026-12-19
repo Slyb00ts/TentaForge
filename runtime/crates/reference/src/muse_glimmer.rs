@@ -1064,6 +1064,17 @@ pub const ORACLE_TURNS: [&[u32]; 3] = [
 /// The oracle's greedy steps after each prompt.
 pub const ORACLE_STEPS: usize = 32;
 
+/// **The oracle's exact reading's mean negative log-likelihood over [`QUALITY_TEXTS`]** (`the_quality_texts_mean_nll`,
+/// 2026-12-19): the figure every device's INT8 quality guard is held beside (ADR-0050 amendment of 2026-12-19).
+pub const QUALITY_ORACLE_EXACT_NLL: f64 = 1.095_44;
+
+/// **The most a device's INT8 road's mean NLL over [`QUALITY_TEXTS`] may be**, relative to the same device's exact road's
+/// (the guard of ADR-0050's amendment of 2026-12-19).
+pub const QUALITY_INT8_RATIO: f64 = 1.03;
+
+/// **How far a device's exact road's mean NLL may stand off [`QUALITY_ORACLE_EXACT_NLL`]**, relative (the same guard).
+pub const QUALITY_EXACT_SPREAD: f64 = 0.001;
+
 /// **The quality texts** (`evidence/TF-P02-141/muse-glimmer-quality-texts.txt`): an English passage (212 tokens), a Polish
 /// one (243) and a Python module (252), tokenized by the GGUF's own tokenizer, no special token. A road is judged by the
 /// mean negative log-likelihood of each text's next token, teacher forced (the coordinator's ruling of 2026-12-19: the

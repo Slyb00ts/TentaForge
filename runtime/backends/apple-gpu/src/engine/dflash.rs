@@ -478,7 +478,7 @@ impl DrafterHost for DenseEngine {
         // Gemma 4's head is its tied embedding (the drafter's soft cap changes no greedy proposal)
         let head = match &self.program {
             EngineProgram::Dense(plan) => plan.head,
-            EngineProgram::Gemma4(program) => program.embedding_plane(),
+            EngineProgram::Gemma4(program) => program.head_plane(),
         };
         self.encode_product(
             batch,

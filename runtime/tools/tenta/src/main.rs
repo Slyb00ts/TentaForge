@@ -21843,6 +21843,16 @@ fn precision_of(
     {
         resolved.prompt = (precision::Prompt::Bf16, precision::Chooser::Model);
     }
+    // **a listed profile kind's per-token INT8 activations** (Muse Glimmer, the owner's decision of 2026-12-19, ADR-0050
+    // amendment of 2026-12-19): its prompt and its decode each take the road where nothing was written of it
+    if backend::int8_activation_listed(&classes) {
+        if precision::a_listed_default_may_replace(resolved.prompt) {
+            resolved.prompt = (precision::Prompt::Int8Token, precision::Chooser::Model);
+        }
+        if precision::a_listed_decode_may_replace(&resolved) {
+            resolved.decode = (precision::Decode::Int8Token, precision::Chooser::Model);
+        }
+    }
     let withdrawn =
         may_stream && resolved.prompt == (precision::Prompt::Fp8, precision::Chooser::Model);
     // **the line and the record of one resolution** (`auto_prompt` what the line says of a model-chosen prompt): built
@@ -22060,7 +22070,9 @@ fn confirm_precision(
         precision::record_effective(fields);
         return Ok(());
     };
-    let effective = precision::effective_of(&plan).composed(session.composition()?.as_ref());
+    let effective = precision::effective_of(&plan)
+        .composed(session.composition()?.as_ref())
+        .token_int8(backend::int8_activation_listed(&startup.models));
     let fields = precision::effective_fields(&startup.resolved, &effective, &startup.models);
     println!(
         "tenta precision_effective {fields} source=abi22 plan=\"{}\"",

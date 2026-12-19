@@ -231,7 +231,8 @@ struct Gemma4GeluParams {
 // Under HALF the value is written only as the half copy the next matrix-unit product reads (`f32_to_f16`'s rounding of
 // the float the other variant stores, so the copy is the bits that conversion of it gives): the float itself has no
 // reader there.
-template <bool HALF>
+// Under SILU the gate is Muse Glimmer's `x / (1 + e^(-x))` instead of the GELU.
+template <bool HALF, bool SILU>
 kernel void gemma4_gelu_gate_f32(device const float *gate [[buffer(0)]],
                                  device const float *other [[buffer(1)]],
                                  device float *output [[buffer(2)]],
@@ -248,7 +249,7 @@ kernel void gemma4_gelu_gate_f32(device const float *gate [[buffer(0)]],
     // for a negative `x`, so every value is within a few roundings of its own magnitude (`gemma4_oracle::gelu_tanh`
     // computes it in `f64`), where the encoder's form loses up to 2^-18 of a large one.
     const float x = gate[index];
-    const float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    const float u = SILU ? 0.5f * x : 0.7978845608028654f * (x + 0.044715f * x * x * x);
     const float value = x / (1.0f + exp(-2.0f * u)) * other[at];
     if (HALF) {
         half_out[index] = half(value);
@@ -256,11 +257,19 @@ kernel void gemma4_gelu_gate_f32(device const float *gate [[buffer(0)]],
         output[index] = value;
     }
 }
-template [[host_name("gemma4_gelu_gate_f32")]] kernel void gemma4_gelu_gate_f32<false>(
+template [[host_name("gemma4_gelu_gate_f32")]] kernel void gemma4_gelu_gate_f32<false, false>(
     device const float *gate [[buffer(0)]], device const float *other [[buffer(1)]], device float *output [[buffer(2)]],
     constant Gemma4GeluParams &params [[buffer(3)]], device half *half_out [[buffer(4)]],
     uint index [[thread_position_in_grid]]);
-template [[host_name("gemma4_gelu_gate_f16")]] kernel void gemma4_gelu_gate_f32<true>(
+template [[host_name("gemma4_gelu_gate_f16")]] kernel void gemma4_gelu_gate_f32<true, false>(
+    device const float *gate [[buffer(0)]], device const float *other [[buffer(1)]], device float *output [[buffer(2)]],
+    constant Gemma4GeluParams &params [[buffer(3)]], device half *half_out [[buffer(4)]],
+    uint index [[thread_position_in_grid]]);
+template [[host_name("gemma4_silu_gate_f32")]] kernel void gemma4_gelu_gate_f32<false, true>(
+    device const float *gate [[buffer(0)]], device const float *other [[buffer(1)]], device float *output [[buffer(2)]],
+    constant Gemma4GeluParams &params [[buffer(3)]], device half *half_out [[buffer(4)]],
+    uint index [[thread_position_in_grid]]);
+template [[host_name("gemma4_silu_gate_f16")]] kernel void gemma4_gelu_gate_f32<true, true>(
     device const float *gate [[buffer(0)]], device const float *other [[buffer(1)]], device float *output [[buffer(2)]],
     constant Gemma4GeluParams &params [[buffer(3)]], device half *half_out [[buffer(4)]],
     uint index [[thread_position_in_grid]]);
@@ -392,8 +401,11 @@ inline float gemma4_row_inverse(float sum, threadgroup float *partial, uint lane
 
 struct Gemma4PostNormParams {
     uint columns;
+    // the post norm's
     float epsilon;
     float scale;
+    // the next norm's (Gemma 4's one epsilon; Muse Glimmer's post norms take 1e-8 and the norms before a product 1e-5)
+    float next_epsilon;
 };
 
 // The columns a thread of the post norm holds in registers (`HELD`): a row of at most this many a thread is read once,
@@ -474,7 +486,7 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
         }
         if (NEXT) {
             const float next_inverse =
-                gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
+                gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, params.columns, params.next_epsilon);
             #pragma unroll
             for (uint i = 0; i < HELD; ++i) {
                 const uint column = thread_index + i * threads;
@@ -512,7 +524,7 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
     }
     if (NEXT) {
         const float next_inverse =
-            gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
+            gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, params.columns, params.next_epsilon);
         // a thread reads back the sums it wrote itself
         for (uint column = thread_index; column < params.columns; column += threads) {
             const float next_value = sum_out[base + column] * next_inverse * next_weight[column];
@@ -3028,9 +3040,14 @@ struct Gemma4HeadNormParams {
     uint offset;
     uint first_position;
     uint block_positions;
+    // the rotary's pairing: 0 pair `p` the elements `p` and `p + pairs` (Gemma 4, a release's halves), 1 the elements
+    // `2p` and `2p + 1` (a GGUF's adjacent pairs, Muse Glimmer's file)
+    uint adjacent;
 };
 
-template <bool ROTATE, bool POOL, bool HALF_COPY>
+// Under NORM false (POOL alone, Muse Glimmer's values, which have no norm) the head is written as it is: no square is
+// summed and `weight` is not read, every value `gemma4_kv_append_f16`'s rounding of the input.
+template <bool ROTATE, bool POOL, bool HALF_COPY, bool NORM>
 kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
                                  device const float *weight [[buffer(1)]],
                                  device const float *angles [[buffer(2)]],
@@ -3048,24 +3065,31 @@ kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
     threadgroup float normed[512];
     const uint width = params.head_width;
     const ulong base = ulong(segment) * width;
-    float sum = 0.0f;
-    for (uint column = thread_index; column < width; column += threads) {
-        float value = input[base + column];
-        sum += value * value;
-    }
-    const float inverse = gemma4_row_inverse(sum, partial, lane, simd_group, simd_groups, width, params.epsilon);
-    for (uint column = thread_index; column < width; column += threads) {
-        normed[column] = input[base + column] * inverse * weight[column];
+    if (NORM) {
+        float sum = 0.0f;
+        for (uint column = thread_index; column < width; column += threads) {
+            float value = input[base + column];
+            sum += value * value;
+        }
+        const float inverse = gemma4_row_inverse(sum, partial, lane, simd_group, simd_groups, width, params.epsilon);
+        for (uint column = thread_index; column < width; column += threads) {
+            normed[column] = input[base + column] * inverse * weight[column];
+        }
+    } else {
+        for (uint column = thread_index; column < width; column += threads) {
+            normed[column] = input[base + column];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ROTATE) {
         const ulong row = segment / params.heads;
         for (uint pair = thread_index; pair < params.pairs; pair += threads) {
             const ulong entry = (row * params.pairs + pair) * 2;
-            const float2 turned =
-                gemma4_turned(normed[pair], normed[pair + params.pairs], angles[entry], angles[entry + 1]);
-            normed[pair] = turned.x;
-            normed[pair + params.pairs] = turned.y;
+            const uint low = params.adjacent != 0 ? 2 * pair : pair;
+            const uint high = params.adjacent != 0 ? 2 * pair + 1 : pair + params.pairs;
+            const float2 turned = gemma4_turned(normed[low], normed[high], angles[entry], angles[entry + 1]);
+            normed[low] = turned.x;
+            normed[high] = turned.y;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -3087,8 +3111,8 @@ kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
     }
 }
 
-#define GEMMA4_HEAD_NORM(name, rotate, pool, half_copy)                                                            \
-    template [[host_name(name)]] kernel void gemma4_head_norm_f32<rotate, pool, half_copy>(                       \
+#define GEMMA4_HEAD_NORM(name, rotate, pool, half_copy, norm)                                                      \
+    template [[host_name(name)]] kernel void gemma4_head_norm_f32<rotate, pool, half_copy, norm>(                 \
         device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]],                        \
         device const float *angles [[buffer(2)]], device float *output [[buffer(3)]],                             \
         device const uint *table [[buffer(4)]], device half *cache [[buffer(5)]],                                 \
@@ -3096,12 +3120,13 @@ kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
         uint thread_index [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],               \
         uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]],              \
         uint simd_groups [[simdgroups_per_threadgroup]]);
-GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_f32", true, false, false)
-GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_pool_f32", true, true, false)
-GEMMA4_HEAD_NORM("gemma4_head_norm_pool_f32", false, true, false)
-GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_half_f32", true, false, true)
-GEMMA4_HEAD_NORM("gemma4_head_norm_nope_f32", false, false, false)
-GEMMA4_HEAD_NORM("gemma4_head_norm_nope_half_f32", false, false, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_f32", true, false, false, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_pool_f32", true, true, false, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_pool_f32", false, true, false, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_half_f32", true, false, true, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_nope_f32", false, false, false, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_nope_half_f32", false, false, true, true)
+GEMMA4_HEAD_NORM("gemma4_pool_append_f32", false, true, false, false)
 
 // ---------------------------------------------------------------------------------------------
 // kv_append_paged_fp8:`positions` rows of `row_elements` from `source` as E4M3 codes into a paged

@@ -211,7 +211,7 @@ fn fp_profile_bits(
 /// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
 /// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
 /// a profile of that kind is refused by name until a run of it is recorded here.
-pub(crate) const RUN_PROFILES: [(&str, &str); 15] = [
+pub(crate) const RUN_PROFILES: [(&str, &str); 16] = [
     (
         tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME,
         "device_tests::stream_engine::qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program",
@@ -271,6 +271,10 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 15] = [
     (
         tenta_execution_artifact::VOXCPM2_PROFILE_NAME,
         "voxcpm2_tests::voxcpm2_follows_the_oracle_on_the_station_sentence",
+    ),
+    (
+        tenta_execution_artifact::MUSE_GLIMMER_TEXT_PROFILE_NAME,
+        "gemma4_engine::muse_glimmer_answers_the_oracles_goldens",
     ),
 ];
 
@@ -457,6 +461,9 @@ pub(crate) fn capability_row(
     let post_norm = profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME;
     // Gemma 4's text decoder (kind 16, class 1) stores each tensor in its file's encoding: its row names exactly those
     let gemma4 = profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME;
+    // Muse Glimmer's text decoder (kind 18, class 1) is Gemma 4's program over F32 vectors and row-major `Q4_K`: its row
+    // names exactly the codes its file stores
+    let glimmer = profile.name == tenta_execution_artifact::MUSE_GLIMMER_TEXT_PROFILE_NAME;
     // the routed stream (kind 14, class 5) lists every code its releases store; the Stream program's plan refuses by
     // tensor what it does not read
     let stream = profile.name == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME;
@@ -478,7 +485,7 @@ pub(crate) fn capability_row(
             } else {
                 (1 << 0) | (1 << 6)
             }
-        } else if fp4_profile || gemma4 || stream || patches {
+        } else if fp4_profile || gemma4 || glimmer || stream || patches {
             fp_profile_bits(profile)?.0
         } else if qwen3 {
             (1 << 0) | (1 << 6) | (1 << 8)
@@ -493,6 +500,8 @@ pub(crate) fn capability_row(
             1 << tenta_schedule::mixed::SCHEDULE_MIXED
         } else if gemma4 {
             1 << tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS
+        } else if glimmer {
+            1 << tenta_execution_artifact::MUSE_GLIMMER_SCHEDULE_CLASS
         } else if stream {
             1 << tenta_execution_artifact::STREAM_SCHEDULE_CLASS
         } else if patches {
@@ -509,7 +518,7 @@ pub(crate) fn capability_row(
             words
         } else if encoder || speech || voice || post_norm {
             [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
-        } else if fp4_profile || gemma4 || stream || patches {
+        } else if fp4_profile || gemma4 || glimmer || stream || patches {
             fp_profile_bits(profile)?.1
         } else if qwen3 {
             // the dense `qwen3` encoder reads a release kept as released: BF16 resident planes
