@@ -76,7 +76,9 @@ pub use dflash::{
     DrafterProducts, drafter_buffer_sizes, drafter_device_bytes, drafter_table_bytes,
     layered_seat_ring_record_bytes,
 };
-pub(crate) use dflash::{LayeredDrafter, drafter_allocations, replace_whole};
+pub(crate) use dflash::{
+    LayeredDrafter, drafter_allocations, replace_whole, replacement_fits, replacement_room,
+};
 
 #[path = "dense_muse_glimmer.rs"]
 pub(crate) mod muse_glimmer;

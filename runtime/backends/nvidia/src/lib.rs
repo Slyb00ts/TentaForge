@@ -107,6 +107,10 @@ pub mod engine;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod row_staging;
 
+// the drafters' one road for a Q8_0 product at every row count
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod half_products;
+
 // the engines' cut at a load's first weights write fills its destinations through it (the load series' step ii)
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[allow(dead_code)]

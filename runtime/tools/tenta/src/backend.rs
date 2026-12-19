@@ -7528,9 +7528,9 @@ pub(crate) mod drafter_sizing_tests {
                 unified,
             )
         };
-        assert_eq!(price(memory_shared_by(None, sm86)), 2_308_964_352);
-        assert_eq!(price(memory_shared_by(Some(false), sm86)), 2_308_964_352);
-        assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_296_381_440);
+        assert_eq!(price(memory_shared_by(None, sm86)), 2_315_255_808);
+        assert_eq!(price(memory_shared_by(Some(false), sm86)), 2_315_255_808);
+        assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_301_624_320);
     }
 
     /// RadixArk's Qwen4 35B-A3B DFlash 2 drafter's shape (every layer sliding, its convolutions and its selector).
@@ -8070,9 +8070,10 @@ pub(crate) mod drafter_sizing_tests {
         // at attach (32 x 12,030,233 bytes) are charged nowhere
         assert_eq!(tenta_backend_nvidia::engine::pass_graph_bytes(1), 0);
         // every buffer the attach allocates as the card holds it, over a 262,144-position window at 256 rows: the card
-        // test's reading of the attached drafter on one 3090 (`plugin::memory_parts_tests`), to the byte
+        // test's reading of the attached drafter on one 3090 (`plugin::memory_parts_tests`), to the byte, and since
+        // 2026-12-19 the products' half rows beside it (4 MiB at the granule, `half_products`)
         let fixed = dflash_device_bytes(&shape, 1, 256, 262_144, false) - ring;
-        assert_eq!(fixed, 2_267_021_312);
+        assert_eq!(fixed, 2_271_215_616);
         assert_eq!(
             dflash_device_bytes(&shape, dflash_pool_rings(92), 256, 262_144, false),
             fixed + dflash_pool_rings(92) as u64 * ring
@@ -8363,12 +8364,12 @@ pub(crate) mod drafter_sizing_tests {
         assert!(shares[0] < whole, "a share is not the drafter");
         // at 256 pass rows and 8 rings: the share's attach buffers as a card holds them (its image of 650,040,320, the
         // context projection, the coefficient projections, the selector's projection and the vectors whole, its work,
-        // capture, staging and rotary tables), rings 167,772,160, and the rank's own set of the drafter's pass's decode
+        // capture, staging, half rows and rotary tables), rings 167,772,160, and the rank's own set of the drafter's pass's decode
         // graphs (its two widths, recorded at their first use)
         let at_256 =
             tenta_backend_nvidia::engine::dflash_group_device_bytes(&shape, 8, 256, 4, 262_144)
                 .expect("shares at 256 rows");
-        assert_eq!(at_256, vec![1_056_964_608 + graphs(4); 4]);
+        assert_eq!(at_256, vec![1_061_158_912 + graphs(4); 4]);
         // the host's shares follow the machine's pass rows (256 on a card of 64 GiB or less, 1,024 beside a larger memory)
         let rings = tenta_backend_nvidia::engine::dflash_pool_rings(92);
         let target = qwen38_27b();

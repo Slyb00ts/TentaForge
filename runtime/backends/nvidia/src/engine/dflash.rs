@@ -320,8 +320,17 @@ pub const DFLASH_KEPT_POSITIONS: usize = 2560;
 pub const DFLASH_CONTEXT_POSITIONS: usize = 2048;
 /// The most requests one draft pass carries.
 pub const DFLASH_MAX_REQUESTS: usize = 8;
-/// The most rows the small-batch product runs (a draft pass of eight requests); a prompt pass's rows use the tile.
-const SMALL_PRODUCT_ROWS: u32 = 64;
+/// **The half rows the drafter's products are rounded into** (`crate::half_products`, one road at every row count): the
+/// widest product of a follow (the target's pass rows, or the staged steps', over the model's width) and of a draft (its
+/// rows over the widest input, the feed-forward's).
+fn half_elements(shape: &DFlashShape, rows: usize) -> usize {
+    let draft = DFLASH_MAX_REQUESTS * shape.block_size;
+    let widest = shape
+        .model_dim
+        .max(shape.query_width())
+        .max(shape.hidden_dim);
+    (rows.max(DFLASH_STAGE_ROWS).max(draft) * shape.model_dim).max(draft * widest)
+}
 
 /// One seat asked to draft: the seat and the committed token not yet fed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,10 +478,8 @@ pub(crate) fn take_ring_room(
 
 struct DflashKernels {
     _modules: Vec<std::sync::Arc<crate::driver::LoadedModule>>,
-    q8: Function,
-    /// The product for up to [`SMALL_PRODUCT_ROWS`] rows (a draft pass): the contraction split over the block's warps.
-    q8_small: Function,
-    q8_small_paired: Function,
+    /// Every `Q8_0` product, one road at every row count (`crate::half_products`).
+    products: crate::half_products::HalfProducts,
     conv: Function,
     append: Function,
     append_many: Function,
@@ -509,6 +516,8 @@ struct Work {
     selected: DeviceBuffer,
     top_indices: DeviceBuffer,
     top_values: DeviceBuffer,
+    /// Every product's rows rounded to half ([`half_elements`]).
+    half: DeviceBuffer,
 }
 
 /// The drafter and its seats, attached to an engine.
@@ -730,7 +739,9 @@ impl DraftState {
             .map_err(fail)
     }
 
-    /// The resident product of matrix `kind`/`index` over `rows` rows of `input`, into `out`.
+    /// **The resident product of matrix `kind`/`index` over `rows` rows of `input`**, into `out`: the rows rounded to half and
+    /// multiplied on the matrix unit at every row count (`crate::half_products`; the coordinator's ruling of 2026-12-19:
+    /// up to 64 rows ran a small `f32` kernel and past them `q8_step_gemm`, so a row's bits followed the pass's rows).
     fn product(
         &self,
         stream: &Stream,
@@ -740,61 +751,15 @@ impl DraftState {
         out: Arg<'_>,
         rows: u32,
     ) -> R<()> {
-        self.product_with(
+        let (view, n, k) = self.matrix(kind, index)?;
+        self.kernels.products.product(
             stream,
-            kind,
-            index,
+            (&view, n, k),
             input,
+            Arg::Ptr(&self.work.half),
             out,
             rows,
-            rows <= SMALL_PRODUCT_ROWS,
         )
-    }
-
-    /// [`Self::product`] with the kernel named (`small`: the one that splits the contraction over a block's warps, for up to eight rows a block): a run of rows
-    /// staged from steps that each used the small kernel goes through it whatever their number, which is what keeps their products equal to the steps' own.
-    #[allow(clippy::too_many_arguments)]
-    fn product_with(
-        &self,
-        stream: &Stream,
-        kind: DFlashMatrix,
-        index: usize,
-        input: Arg<'_>,
-        out: Arg<'_>,
-        rows: u32,
-        small: bool,
-    ) -> R<()> {
-        let (view, n, k) = self.matrix(kind, index)?;
-        let (kernel, c) = if small {
-            (
-                if dk::q8_small_paired(n) {
-                    &self.kernels.q8_small_paired
-                } else {
-                    &self.kernels.q8_small
-                },
-                dk::q8_small_launch_config(k, n, rows).ok_or("q8 launch")?,
-            )
-        } else {
-            (
-                &self.kernels.q8,
-                dk::q8_launch_config(k, n, rows).ok_or("q8 launch")?,
-            )
-        };
-        kernel.launch(
-            c.grid,
-            c.block,
-            0,
-            &[
-                Arg::View(&view),
-                input,
-                out,
-                Arg::U32(k),
-                Arg::U32(n),
-                Arg::U32(rows),
-            ],
-            Some(stream),
-        )?;
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1143,17 +1108,7 @@ impl Engine {
         let t = super::target_of(&self.card)?;
         let mut modules = Vec::new();
         let kernels = DflashKernels {
-            q8: super::load_kernel(&self.card, super::e(dk::q8_step_gemm(t))?, &mut modules)?,
-            q8_small: super::load_kernel(
-                &self.card,
-                super::e(dk::q8_step_gemm_small(t, false))?,
-                &mut modules,
-            )?,
-            q8_small_paired: super::load_kernel(
-                &self.card,
-                super::e(dk::q8_step_gemm_small(t, true))?,
-                &mut modules,
-            )?,
+            products: crate::half_products::HalfProducts::load(&self.card, &mut modules)?,
             conv: super::load_kernel(&self.card, super::e(dk::dflash_conv_f32(t))?, &mut modules)?,
             append: super::load_kernel(
                 &self.card,
@@ -1220,6 +1175,10 @@ impl Engine {
             selected: fb(compact_rows * selector.rank)?,
             top_indices: fb(compact_rows * SELECTOR_TOP_K)?,
             top_values: fb(compact_rows * SELECTOR_TOP_K)?,
+            half: super::held::drafter_alloc(
+                &self.card,
+                crate::half_products::half_rows_bytes(half_elements(shape, rows), 1),
+            )?,
         };
         let seats = self.limits.seats;
         // **Under the one byte budget a ring is a record of the card's `P`** (TF-P02-104, 2026-11-16, as AMD's and the Apple
@@ -2424,7 +2383,6 @@ impl Engine {
             &buffers.pos,
             total,
             &ready,
-            &[(0, total, total <= SMALL_PRODUCT_ROWS as usize)],
         )?;
         card.synchronize().map_err(fail)?;
         Ok(())
@@ -3144,8 +3102,6 @@ struct FollowItem {
 struct FollowQueue {
     rows: usize,
     items: Vec<FollowItem>,
-    /// The staged steps: the first staged row and the rows of each, so the flush runs each product with the kernel the step itself would have used.
-    steps: Vec<(usize, usize)>,
 }
 
 /// **The projections and appends of a follow**: the target's captured residual rows (`total` rows of each captured layer, `capture_stride` rows apart) through
@@ -3160,7 +3116,6 @@ fn follow_launch(
     positions: &DeviceBuffer,
     total: usize,
     placed: &[FollowItem],
-    segments: &[(usize, usize, bool)],
 ) -> R<()> {
     let shape = state.shape.clone();
     let (d, kv) = (shape.model_dim, shape.kv_width());
@@ -3218,23 +3173,19 @@ fn follow_launch(
     };
     for index in 0..shape.target_layers.len() {
         let target = if index == 0 { &work.acc } else { &work.part };
-        // each run of staged steps of one kernel class goes through that kernel: a row's product does not depend on the rows beside it within a kernel,
-        // so it equals the product of its own step
-        for &(start, count, small) in segments {
-            let input = capture
-                .view((index * capture_stride + start) * d * 4, count * d * 4)
-                .map_err(fail)?;
-            let output = target.view(start * d * 4, count * d * 4).map_err(fail)?;
-            state.product_with(
-                stream,
-                DFlashMatrix::Context,
-                index,
-                Arg::View(&input),
-                Arg::View(&output),
-                count as u32,
-                small,
-            )?;
-        }
+        // the staged steps' rows in one product: a row's product does not depend on the rows beside it, so it equals the
+        // product of its own step
+        let input = capture
+            .view(index * capture_stride * d * 4, total * d * 4)
+            .map_err(fail)?;
+        state.product(
+            stream,
+            DFlashMatrix::Context,
+            index,
+            Arg::View(&input),
+            Arg::Ptr(target),
+            rows,
+        )?;
         if index > 0 {
             add(&work.acc, &work.part, rows * d as u32)?;
         }
@@ -3264,26 +3215,18 @@ fn follow_launch(
     rms(&work.acc, &context_norm, &work.normed, d as u32, rows)?;
     let half = shape.head_dim as u32 / 2;
     for layer in 0..layers {
-        for &(start, count, small) in segments {
-            let input = work
-                .normed
-                .view(start * d * 4, count * d * 4)
-                .map_err(fail)?;
-            for (kind, target) in [
-                (DFlashMatrix::ContextKey, &work.key),
-                (DFlashMatrix::ContextValue, &work.value),
-            ] {
-                let output = target.view(start * kv * 4, count * kv * 4).map_err(fail)?;
-                state.product_with(
-                    stream,
-                    kind,
-                    layer,
-                    Arg::View(&input),
-                    Arg::View(&output),
-                    count as u32,
-                    small,
-                )?;
-            }
+        for (kind, target) in [
+            (DFlashMatrix::ContextKey, &work.key),
+            (DFlashMatrix::ContextValue, &work.value),
+        ] {
+            state.product(
+                stream,
+                kind,
+                layer,
+                Arg::Ptr(&work.normed),
+                Arg::Ptr(target),
+                rows,
+            )?;
         }
         let key_norm = state.vector(DFlashVector::KeyNorm, layer)?;
         rms(
@@ -3377,7 +3320,6 @@ fn stage_follow(
             ..*item
         });
     }
-    queue.steps.push((at, total));
     queue.rows += total;
     Ok(())
 }
@@ -3390,25 +3332,15 @@ fn flush_queue(
     kernels: &super::Kernels,
     card: &crate::driver::Card,
 ) -> R<()> {
-    let (rows, items, steps) = {
+    let (rows, items) = {
         let mut queue = state.queue.borrow_mut();
         (
             std::mem::take(&mut queue.rows),
             std::mem::take(&mut queue.items),
-            std::mem::take(&mut queue.steps),
         )
     };
     if rows == 0 || items.is_empty() {
         return Ok(());
-    }
-    // the staged steps in runs of one kernel class (up to `SMALL_PRODUCT_ROWS` rows: the small kernel, more: the wide one)
-    let mut segments: Vec<(usize, usize, bool)> = Vec::new();
-    for &(start, count) in &steps {
-        let small = count <= SMALL_PRODUCT_ROWS as usize;
-        match segments.last_mut() {
-            Some((_, length, last)) if *last == small => *length += count,
-            _ => segments.push((start, count, small)),
-        }
     }
     follow_launch(
         state,
@@ -3418,7 +3350,6 @@ fn flush_queue(
         &state.staged_pos,
         rows,
         &items,
-        &segments,
     )?;
     card.synchronize().map_err(fail)
 }
@@ -3564,6 +3495,7 @@ fn attach_sizes(shape: &DFlashShape, rows: usize, logit_columns: u64, window: u6
         floats(compact * rank),
         floats(compact * SELECTOR_TOP_K),
         floats(compact * SELECTOR_TOP_K),
+        crate::half_products::half_rows_bytes(half_elements(shape, rows), 1) as u64,
         table,
         table,
         APPEND_ITEMS_BYTES as u64,
@@ -4082,18 +4014,74 @@ mod tests {
         // every buffer the attach allocates, each as the card holds it (`held`: a granule or more rounded to the
         // granule, the smaller ones packed and rounded once), over a 262,144-position window at 1,024 rows
         let fixed = dflash_fixed_device_bytes(&pinned, 1024, 262_144, false);
-        assert_eq!(fixed, 2_399_141_888);
+        assert_eq!(fixed, 2_409_627_648);
         assert_eq!(dflash_host_bytes(&pinned), 254_279_680);
         // the load's peak past the steady charge, from the seal to the attach: the sealed image
         assert_eq!(dflash_sealed_image_bytes(&pinned), 2_220_364_800);
-        assert_eq!(fixed + dflash_sealed_image_bytes(&pinned), 4_619_506_688);
+        assert_eq!(fixed + dflash_sealed_image_bytes(&pinned), 4_629_992_448);
+    }
+
+    /// **Every product of the drafter runs the one half road at every row count** (`crate::half_products`, the coordinator's
+    /// ruling of 2026-12-19): each matrix of the pinned 27B drafter, whole and as a share of two, four and eight cards, and
+    /// of a shape that splits unevenly, has a launch on both of the road's kernels at one row, a seat's sixteen, five
+    /// seats' eighty, 200, the staged rows and a 512-row pass, so no row count falls to another kernel; and the half rows
+    /// a product stages fit [`half_elements`] (a follow's rows over the model's width, a draft's over any input).
+    ///
+    /// **Mutation.** Shrink [`half_elements`] to the follow's rows alone: the draft's feed-forward input fails.
+    #[test]
+    fn every_drafter_product_has_the_half_road_at_every_row_count() {
+        use crate::emitter::kernels::q8_gemm_f16::{
+            f16_launch_config, f16_step_wide_launch_config,
+        };
+        let pinned = pinned_27b_shape();
+        let split = split_shape();
+        let mut shapes = vec![pinned.clone(), split.clone()];
+        for (shape, ranks) in [
+            (&pinned, 2),
+            (&pinned, 4),
+            (&pinned, 8),
+            (&split, 2),
+            (&split, 4),
+        ] {
+            for rank in 0..ranks {
+                shapes.push(
+                    DrafterShare::of(shape, rank, ranks)
+                        .expect("a share")
+                        .shape()
+                        .clone(),
+                );
+            }
+        }
+        for shape in &shapes {
+            let layout = DFlashLayout::of(shape).expect("a layout");
+            let draft = DFLASH_MAX_REQUESTS * shape.block_size;
+            for (kind, index, placed) in layout.matrices() {
+                let (n, k) = (placed.rows as u32, placed.columns as u32);
+                for rows in [1, 16, 80, 200, DFLASH_STAGE_ROWS as u32, 512] {
+                    assert!(
+                        f16_launch_config(k, n, rows).is_some()
+                            && f16_step_wide_launch_config(k, n, rows).is_some(),
+                        "{kind:?} {index} ({n} x {k}) at {rows} rows"
+                    );
+                }
+                // the engine's pass rows, a seat's few or a prompt chunk's
+                for pass in [16, 512] {
+                    let half = half_elements(shape, pass);
+                    assert!(draft * placed.columns <= half, "{kind:?} {index}");
+                    if placed.columns == shape.model_dim {
+                        assert!(pass.max(DFLASH_STAGE_ROWS) * placed.columns <= half);
+                    }
+                }
+            }
+        }
     }
 
     /// **The drafter's fixed part is priced at the granule of the card it is asked for** (TF-P02-104, 2026-11-24): the
     /// 27B's pinned drafter at 512 rows over a 262,144-position window, the card test's reading on the GB10. A discrete
-    /// card prices its 15 own allocations at 2 MiB as before, to the byte; the integrated card at 64 KiB, which is what the
-    /// GB10 holds after the attach (seven allocations 983,040 to 2,031,616 B lower, 12,582,912 B together). The small
-    /// buffers' one reservation is the same 10,485,760 B on both.
+    /// card prices its 16 own allocations at 2 MiB as before, to the byte; the integrated card at 64 KiB, which is what the
+    /// GB10 holds after the attach (eight allocations 983,040 to 2,031,616 B lower, 13,631,488 B together; the products'
+    /// half rows, 5,242,880 B, among them since 2026-12-19). The small buffers' one reservation is the same 10,485,760 B on
+    /// both.
     ///
     /// **Mutation.** Price the integrated card at the discrete granule (the flag dropped in `body_bytes`): the second
     /// figure fails.
@@ -4102,18 +4090,18 @@ mod tests {
         let pinned = pinned_27b_shape();
         assert_eq!(
             dflash_fixed_device_bytes(&pinned, 512, 262_144, false),
-            2_308_964_352
+            2_315_255_808
         );
         assert_eq!(
             dflash_fixed_device_bytes(&pinned, 512, 262_144, true),
-            2_296_381_440
+            2_301_624_320
         );
         let sizes = attach_sizes(&pinned, 512, u64::from(pinned.vocabulary), 262_144);
         let (discrete, integrated) = (
             super::super::held::held_allocations(sizes.clone(), false),
             super::super::held::held_allocations(sizes, true),
         );
-        assert_eq!((discrete.len(), integrated.len()), (16, 16));
+        assert_eq!((discrete.len(), integrated.len()), (17, 17));
         let over: Vec<u64> = discrete
             .iter()
             .zip(&integrated)
@@ -4123,7 +4111,8 @@ mod tests {
         assert_eq!(
             over,
             [
-                983_040, 1_835_008, 1_835_008, 1_835_008, 983_040, 2_031_616, 2_031_616, 1_048_576
+                983_040, 1_835_008, 1_835_008, 1_835_008, 983_040, 1_048_576, 2_031_616, 2_031_616,
+                1_048_576
             ]
         );
     }

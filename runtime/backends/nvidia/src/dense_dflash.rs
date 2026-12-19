@@ -79,9 +79,7 @@ use crate::emitter::kernels::q4k_token_gemm::{
     TileEpilogue, TileInput, q4k_token_gemm, q4k_token_quantize, quantize_launch_config,
     repack_q4k_runs, tile_launch_config,
 };
-use crate::emitter::kernels::{
-    elementwise, encoder_flash, greedy_pick, q8_gemm_f16, rms_norm, rotary, top_candidates,
-};
+use crate::emitter::kernels::{elementwise, greedy_pick, rms_norm, rotary, top_candidates};
 use crate::engine::{EngineError, StepRow, e, f, fail, held, load_kernel, target_of};
 
 /// **Rows the narrow `f32` capture holds at most** (a decode or verify pass's taps, [`CaptureTo::Narrow`]); a wider pass
@@ -475,6 +473,38 @@ pub(crate) fn replace_whole<T>(
     Ok(())
 }
 
+/// **A replacement's peak admitted before any effect** (the review of 4c2748e3a, its H1, and the coordinator's ruling of
+/// 2026-12-19): [`replace_whole`] builds the new drafter while the old one stands, so for that while the card holds both.
+/// The old one's bytes are held already, so the new one's (`new_bytes`, the host's own price of it) must fit `room`, what
+/// the card and its budget leave beside the old one ([`replacement_room`]); a first attach (`replacing` false) was priced
+/// by the host's plan and is not asked. A refusal is named and nothing has moved: the old drafter, its graphs and the
+/// host's link stand.
+///
+/// # Errors
+/// A replacement whose new drafter does not fit beside the old one.
+pub(crate) fn replacement_fits(replacing: bool, new_bytes: u64, room: u64) -> R<()> {
+    if !replacing || new_bytes <= room {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "a drafter replaced while another is attached is built beside it: the new drafter's {new_bytes} B do not fit \
+         the {room} B the card and its budget leave beside the old one; detach the old drafter first"
+    )))
+}
+
+/// **The room a replacement is built in**: the card's free memory, and under the one byte budget (`ledger`) no more than
+/// the budget still admits, so the new drafter takes no byte `P` was promised.
+///
+/// # Errors
+/// A driver refusal of the card's free memory.
+pub(crate) fn replacement_room(
+    card: &Card,
+    ledger: Option<&Arc<tenta_cache::device_ledger::Account>>,
+) -> R<u64> {
+    let free = card.free_memory().map_err(fail)?;
+    Ok(ledger.map_or(free, |account| free.min(account.free())))
+}
+
 /// **The rows the `f32` capture holds**: a pass of at most [`NARROW_CAPTURE_ROWS`] rows that is not a prompt's captures
 /// there; every other pass captures in half into a prompt slot.
 fn narrow_rows(rows: usize) -> usize {
@@ -506,13 +536,8 @@ const SLOT_GRANULE: usize = 2 << 20;
 /// The drafter's kernels, loaded for its card's target.
 struct DrafterKernels {
     _modules: Vec<Arc<LoadedModule>>,
-    /// `q8_step_gemm_f16` and `f32_to_f16_rows`: every `Q8_0` product ([`NARROW_CAPTURE_ROWS`]).
-    q8_half: Function,
-    /// `q8_step_gemm_f16_wide`: those of them whose grid fills the card ([`q8_gemm_f16::step_wide`]), the same bits.
-    q8_half_wide: Function,
-    /// The card's multiprocessors, which [`q8_gemm_f16::step_wide`] reads.
-    multiprocessors: u32,
-    to_half: Function,
+    /// Every `Q8_0` product, one road at every row count ([`NARROW_CAPTURE_ROWS`]; the hybrid engine's drafter shares it).
+    products: crate::half_products::HalfProducts,
     append: Function,
     attention: Function,
     copy: Function,
@@ -575,10 +600,7 @@ impl DrafterKernels {
             conv,
             top,
             token,
-            q8_half: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(t))?, &mut keep)?,
-            q8_half_wide: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16_wide(t))?, &mut keep)?,
-            multiprocessors: card.info().multiprocessors,
-            to_half: load_kernel(card, e(encoder_flash::f32_to_f16_rows(t))?, &mut keep)?,
+            products: crate::half_products::HalfProducts::load(card, &mut keep)?,
             append: load_kernel(card, e(dk::dflash_append_many_f16(t))?, &mut keep)?,
             attention: load_kernel(
                 card,
@@ -1852,16 +1874,7 @@ impl LayeredDrafter {
 
     /// `count` values of `input`, `f32`, into `out` in half precision (round to nearest even).
     fn to_half(&self, stream: &Stream, input: Arg<'_>, out: Arg<'_>, count: u32) -> R<()> {
-        let c =
-            encoder_flash::convert_launch_config(count).ok_or("the drafter's half rows launch")?;
-        self.kernels.to_half.launch(
-            c.grid,
-            c.block,
-            0,
-            &[input, out, Arg::U32(count)],
-            Some(stream),
-        )?;
-        Ok(())
+        self.kernels.products.to_half(stream, input, out, count)
     }
 
     /// The product of matrix `kind`/`index` on the matrix unit over `rows` half rows of `input`, into `out` (`f32`), read
@@ -1875,33 +1888,9 @@ impl LayeredDrafter {
         rows: u32,
     ) -> R<()> {
         let (matrix, n, k) = self.matrix(kind, index)?;
-        let (kernel, g) = if q8_gemm_f16::step_wide(n, rows, self.kernels.multiprocessors) {
-            (
-                &self.kernels.q8_half_wide,
-                q8_gemm_f16::f16_step_wide_launch_config(k, n, rows),
-            )
-        } else {
-            (
-                &self.kernels.q8_half,
-                q8_gemm_f16::f16_launch_config(k, n, rows),
-            )
-        };
-        let g = g.ok_or("the drafter's half product launch")?;
-        kernel.launch(
-            g.grid,
-            g.block,
-            g.dynamic_shared_bytes,
-            &[
-                Arg::View(&matrix),
-                input,
-                out,
-                Arg::U32(k),
-                Arg::U32(n),
-                Arg::U32(rows),
-            ],
-            Some(stream),
-        )?;
-        Ok(())
+        self.kernels
+            .products
+            .half_product(stream, (&matrix, n, k), input, out, rows)
     }
 
     /// `out = rms(input) * gain`, `rows` rows of `width`.
@@ -3521,8 +3510,6 @@ impl super::DenseEngine {
                 "the drafter's width, vocabulary or captured layers are not this model's",
             ));
         }
-        // a cut prompt pass captured its first segments for no drafter: it runs again from its first layer
-        self.give_up_cut();
         let share = self
             .group
             .as_ref()
@@ -3533,6 +3520,24 @@ impl super::DenseEngine {
             self.limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
         );
         let card = self.card.clone();
+        // a replacement holds both drafters while the new one is built: admitted before any effect
+        if self.layered_drafter().is_some() {
+            let new_bytes = drafter_device_bytes(
+                shape,
+                products,
+                (seats, rows, window),
+                share,
+                card.info().integrated,
+                self.ledger.is_some(),
+            )?;
+            replacement_fits(
+                true,
+                new_bytes,
+                replacement_room(&card, self.ledger.as_ref())?,
+            )?;
+        }
+        // a cut prompt pass captured its first segments for no drafter: it runs again from its first layer
+        self.give_up_cut();
         // the old drafter stands until the new one is whole (a Llama program was refused above)
         let built = LayeredDrafter::new(
             &card,
@@ -4130,7 +4135,7 @@ pub(crate) fn plan_leaving_out(
 mod tests {
     use super::*;
     use crate::driver::Driver;
-    use crate::emitter::kernels::q8_gemm;
+    use crate::emitter::kernels::{q8_gemm, q8_gemm_f16};
 
     /// **A drafter is replaced whole or not at all** (the review of 4c2748e3a, its H1, [`replace_whole`]): a refused build
     /// leaves the old drafter in its slot, alive, and the recorded graphs unrecorded-over (they still name its live
@@ -4172,6 +4177,36 @@ mod tests {
         );
         assert_eq!(slot.as_ref().map(|drafter| drafter.0), Some("b"));
         assert_eq!(*events.borrow(), ["graphs", "dropped a"]);
+    }
+
+    /// **A replacement is admitted against the room beside the old drafter, a first attach is not asked** (the review of
+    /// 4c2748e3a, its H1, the coordinator's ruling of 2026-12-19): a replacement whose new drafter takes more than the room
+    /// is refused by name; one that fits, and a first attach whatever its bytes, go on. The room is the card's free memory
+    /// and the budget's admission, the smaller.
+    ///
+    /// **Mutation caught:** a replacement admitted past the room, or a first attach asked (the host already priced it).
+    #[test]
+    fn a_replacement_is_refused_by_name_where_both_drafters_do_not_fit() {
+        let muse = muse_drafter_shape();
+        let new_bytes = drafter_device_bytes(
+            &muse,
+            DrafterProducts::muse_glimmer(DFlashEncoding::Q4K),
+            (8, 512, 32_768),
+            (0, 1),
+            false,
+            true,
+        )
+        .expect("one card");
+        assert!(replacement_fits(true, new_bytes, new_bytes).is_ok());
+        assert!(replacement_fits(false, new_bytes, 0).is_ok());
+        let refusal = replacement_fits(true, new_bytes, new_bytes - 1)
+            .expect_err("both drafters do not fit")
+            .0;
+        assert!(
+            refusal.starts_with("a drafter replaced while another is attached is built beside it")
+                && refusal.contains(&format!("{new_bytes} B")),
+            "{refusal}"
+        );
     }
 
     /// **Muse Glimmer's ring is asked what the drafter charges** (the review of 4c2748e3a, its H4): the host's ask

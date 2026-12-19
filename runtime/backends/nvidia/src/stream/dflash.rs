@@ -148,6 +148,21 @@ impl NvidiaStreamEngine {
         let card = Arc::clone(&self._card);
         let rows = drafter_rows(self.limits.max_rows);
         let window = self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+        // a replacement holds both drafters while the new one is built: admitted before any effect
+        if self.drafter.is_some() {
+            let new_bytes = stream_drafter_device_bytes(
+                shape,
+                (self.limits.seats, self.limits.max_rows, window),
+                card.info().integrated,
+                self.ledger.is_some(),
+            )
+            .ok_or_else(|| EngineError("the drafter's layout refuses its shape".into()))?;
+            crate::dense::replacement_fits(
+                true,
+                new_bytes,
+                crate::dense::replacement_room(&card, self.ledger.as_ref())?,
+            )?;
+        }
         let built: R<Box<StreamDrafter>> = (|| {
             let mut drafter = LayeredDrafter::new(
                 &card,
