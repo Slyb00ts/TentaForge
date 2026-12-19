@@ -302,6 +302,29 @@ struct Landed {
     files: Shared,
 }
 
+/// **A device buffer as a stream program's arena** (`tenta_pool_runtime::weights::ArenaBuffer`), written in place.
+struct DeviceArena(MetalBuffer);
+
+impl tenta_pool_runtime::weights::ArenaBuffer for DeviceArena {
+    fn length(&self) -> u64 {
+        self.0.as_bytes().len() as u64
+    }
+
+    fn read(&self, at: usize, length: usize) -> Option<&[u8]> {
+        self.0.as_bytes().get(at..at.checked_add(length)?)
+    }
+
+    fn write(&mut self, at: usize, bytes: &[u8]) -> std::io::Result<()> {
+        at.checked_add(bytes.len())
+            .and_then(|end| self.0.as_bytes_mut().get_mut(at..end))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "a write past the buffer")
+            })?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
 fn land(device: &MetalDevice, directory: &std::path::Path) -> Landed {
     let started = std::time::Instant::now();
     let (document, files) = tenta_model_formats::read_release(directory).expect("the release");
@@ -318,9 +341,13 @@ fn land(device: &MetalDevice, directory: &std::path::Path) -> Landed {
     let program = crate::stream_program::stream_program_plan(&metadata).expect("the plan");
     let bytes = usize::try_from(program.weights_bytes().expect("bytes")).expect("a usize");
     let vectors_at = usize::try_from(program.vectors_at()).expect("a usize");
-    let mut weights =
-        crate::stream_program::StreamWeights::new(&program, &metadata, vec![0_u8; bytes])
-            .expect("the program's arena");
+    // the program's arena is one buffer of the device, landed in place as a load lands it: the release is held once
+    let mut weights = crate::stream_program::StreamWeights::new(
+        &program,
+        &metadata,
+        DeviceArena(device.allocate(bytes).expect("the program's arena")),
+    )
+    .expect("the program's arena");
     const PIECE: u64 = 64 << 20;
     let mut sources: Vec<_> = metadata
         .sources
@@ -344,10 +371,8 @@ fn land(device: &MetalDevice, directory: &std::path::Path) -> Landed {
         }
     }
     assert!(weights.whole(), "every destination landed");
-    let host = weights.into_arena().expect("the arena");
-    let arena = filled(device, &host[..vectors_at]);
-    let constants = host[vectors_at..].to_vec();
-    drop(host);
+    let DeviceArena(arena) = weights.into_arena().expect("the arena");
+    let constants = arena.as_bytes()[vectors_at..bytes].to_vec();
     eprintln!(
         "landed {} bytes of planes and {} of vectors in {:.1} s",
         vectors_at,

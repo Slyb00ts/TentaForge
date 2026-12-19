@@ -8,8 +8,9 @@
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_engine -- --include-ignored
 // =============================================================================
 
-//! **What is held, as NVIDIA's `gemma4_step` holds its engine.** The E2B file is read as a load would carry it (the
-//! serving crate's resident metadata, every source's bytes as stored) and cut into the dense engine directly
+//! **What is held, as NVIDIA's `gemma4_step` holds its engine.** The E2B file is produced as a load carries it (the
+//! server's producer: the serving crate's resident metadata and its upload's writes, the weights held once in memory
+//! the device wraps in place) and cut into the dense engine directly
 //! (`DenseEngine::new` over the image's metadata, an arena of its weights); prompts run through the engine's own roads
 //! (`step_from` in passes of the given width, `step` and `step_batch`), several multi-row runs through one pass by the
 //! test road `gemma4_runs`. Every test opens the Metal device and reads the E2B file; three run on the E4B file as well,
@@ -23,7 +24,6 @@ use crate::engine::{ArenaView, DenseEngine, Pick};
 use crate::hybrid::DrafterHost as _;
 use crate::placement::{CacheKind, SeatPlan};
 use crate::refusal::AppleRefusal;
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::OnceLock;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
@@ -71,161 +71,116 @@ const DRIFT_FACTOR: f32 = 2.0;
 /// The real-text prompt of the ruling (E2B's tokens of a short English sentence, the beginning of text first).
 const TEXT_PROMPT: [u32; 8] = [2, 818, 5279, 529, 7001, 563, 236_764, 236_743];
 
-/// **The image a load of a Gemma 4 file carries**: its resident metadata (the serving crate's, the decoder binding) and
-/// its weights and constants spans, every source's bytes read from the file as stored.
+/// **The image a load of a Gemma 4 file carries**, made by the server's own producer
+/// (`ManifestProducer::admit_and_produce`, then `ProducedManifest::upload`, the writes a load's `write_model_chunk`
+/// receives): its resident metadata (the serving crate's, the decoder binding), its constants span on the host, and its
+/// weights span written once into [`HostWeights`], which every test's device wraps in place. A release is held once,
+/// never as a host image beside a device copy (a 34.5 GB release twice did not fit beside the owner's services).
 struct Image {
     metadata: ResidentMetadata,
-    weights: Vec<u8>,
+    weights: HostWeights,
     constants: Vec<u8>,
 }
 
-impl Image {
-    fn read(model: &str) -> Option<Self> {
-        use tenta_model_formats::{
-            GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
-        };
-        let path = tenta_test_models::path(model);
-        if !std::path::Path::new(path).exists() {
-            return None;
-        }
-        let mut read = GgufReadConstruction::<std::io::Empty>::holding(
-            GgufReadInput::Path {
-                path: path.to_owned().into(),
-            },
-            GgufLimits::default(),
-        );
-        GgufDocument::read(&mut read, None).expect("read");
-        let GgufReadOutcome::Ready(ready) = read.into_ready() else {
-            panic!("not read");
-        };
-        let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
-        let binding = BindingSchemaExpectation {
-            id: schema.id().as_str().to_owned(),
-            version: schema.version().get(),
-            hash: schema.canonical_hash().clone(),
-        };
-        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(ready.document(), &binding)
-            .expect("the resident metadata")
-            .metadata;
-        let end = |span: u32| {
-            metadata
-                .sources
-                .iter()
-                .filter(|source| source.destination_span == span)
-                .map(|source| (source.destination_offset + source.destination_length) as usize)
-                .max()
-                .unwrap_or(0)
-        };
-        let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
-        let mut file = std::fs::File::open(path).expect("the file");
-        for source in &metadata.sources {
-            assert_eq!(
-                source.source_byte_length, source.destination_length,
-                "{}",
-                source.name
-            );
-            let into = if source.destination_span == 0 {
-                &mut weights
-            } else {
-                &mut constants
-            };
-            let at = source.destination_offset as usize;
-            file.seek(SeekFrom::Start(source.source_byte_offset))
-                .expect("seek");
-            file.read_exact(&mut into[at..at + source.destination_length as usize])
-                .expect("the source's bytes");
-        }
-        Some(Self {
-            metadata,
-            weights,
-            constants,
-        })
+/// **Page-aligned host memory a device reads in place** (`newBufferWithBytesNoCopy`, [`MetalDevice::wrap_mapped`]): the
+/// one copy of an image's weights, fresh anonymous pages kept for the process where the image is, wrapped by each test's
+/// own device.
+struct HostWeights {
+    pages: crate::ffi::AnonymousPages,
+    length: usize,
+}
+
+impl HostWeights {
+    /// `length` zero bytes, mapped in whole pages.
+    fn zeroed(length: usize) -> Self {
+        let bytes = length.max(1).next_multiple_of(crate::ffi::page_bytes());
+        let pages = crate::ffi::AnonymousPages::map(bytes / 8).expect("the image's pages");
+        Self { pages, length }
     }
 
-    /// **The image of a release directory**: its resident metadata through the release door, each affine matrix written
-    /// into its resident steps from its codes and sidecars (`write_affine_resident`, exact), every other source copied as
-    /// stored; `None` where the directory is absent.
-    fn read_release(model: &str) -> Option<Self> {
-        let path = tenta_test_models::path(model);
-        if !std::path::Path::new(path).is_dir() {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.pages.bytes_mut()[..self.length]
+    }
+
+    /// **The weights as a buffer of `device`**, no copy: the buffer reads these pages, so it must drop before them. The
+    /// pages are not a file's, so they stay out of `MAPPED_FILE_BYTES`: the device counts them as the memory they hold.
+    fn on(&self, device: &MetalDevice) -> MetalBuffer {
+        device
+            .wrap_mapped(self.pages.address(), self.pages.bytes().len())
+            .expect("the device wraps the image's weights")
+    }
+}
+
+impl std::ops::Deref for HostWeights {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.pages.bytes()[..self.length]
+    }
+}
+
+impl Image {
+    /// **The image of a file or a release directory** under the test-models directory, through the server's producer
+    /// for this backend; `None` where it is absent.
+    fn read(model: &str) -> Option<Self> {
+        let path = std::path::Path::new(tenta_test_models::path(model));
+        if !path.exists() {
             return None;
         }
-        let (document, files) =
-            tenta_model_formats::read_release(std::path::Path::new(path)).expect("the release");
         let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
+        let mut original = tenta_serving::producer::OriginalModelProduction::prepare(
+            tenta_serving::moe_artifact::RoutedEngine::Absent {
+                backend: "apple-gpu",
+            },
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::APPLE_GPU_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges {
+                    fp8_channel_to_q8_0: true,
+                    bf16_to_q8_0: true,
+                },
+            ),
+        );
+        assert!(
+            tenta_serving::ManifestProducer::admit_and_produce(&mut original, path, &schema),
+            "admitted and produced: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = std::rc::Rc::clone(original.model().expect("the admitted model"));
+        let produced = original.produced().expect("a manifest");
         let binding = BindingSchemaExpectation {
             id: schema.id().as_str().to_owned(),
             version: schema.version().get(),
             hash: schema.canonical_hash().clone(),
         };
-        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(&document, &binding)
+        let metadata = tenta_serving::gemma4_artifact::gemma4_resident_of(&model, &binding)
             .expect("the resident metadata")
             .metadata;
-        let end = |span: u32| {
-            metadata
-                .sources
-                .iter()
-                .filter(|source| source.destination_span == span)
-                .map(|source| (source.destination_offset + source.destination_length) as usize)
-                .max()
-                .unwrap_or(0)
-        };
-        let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
-        let stored = |name: &str| -> (Vec<u8>, &tenta_execution_artifact::ResidentMetadataSource) {
-            let source = metadata
-                .sources
-                .iter()
-                .find(|source| source.name == name)
-                .expect("a source");
-            let mut bytes = vec![0_u8; source.source_byte_length as usize];
-            files
-                .read_exact_at(&mut bytes, source.source_byte_offset)
-                .expect("the source's bytes");
-            (bytes, source)
-        };
-        for source in &metadata.sources {
-            if source.destination_length == 0 {
-                continue;
-            }
-            let into = if source.destination_span == 0 {
-                &mut weights
-            } else {
-                &mut constants
-            };
-            let at = source.destination_offset as usize;
-            let destination = &mut into[at..at + source.destination_length as usize];
-            let (codes, _) = stored(&source.name);
-            if source.source_encoding == tenta_core_types::encoding_code::MLX_AFFINE_SOURCE {
-                let (scales_name, biases_name) =
-                    tenta_execution_artifact::affine_sidecar_names(&source.name).expect("a matrix");
-                let ((scales, scale_source), (biases, _)) =
-                    (stored(&scales_name), stored(&biases_name));
-                let encoding = match scale_source.source_encoding {
-                    0 => tenta_execution_artifact::AffineScaleEncoding::F32,
-                    1 => tenta_execution_artifact::AffineScaleEncoding::Bf16,
-                    _ => tenta_execution_artifact::AffineScaleEncoding::F16,
-                };
-                let layout = tenta_schedule::dense::affine_of(
-                    source,
-                    tenta_execution_artifact::AffineScaleEncoding::F32,
-                )
-                .expect("an affine setting");
-                tenta_execution_artifact::write_affine_resident(
-                    &tenta_execution_artifact::AffineSource {
-                        layout,
-                        rows: source.source_dimensions[1] as usize,
-                        columns: source.destination_columns as usize,
-                        words: &codes,
-                        scales: &scales,
-                        biases: &biases,
-                        encoding,
+        let length = usize::try_from(produced.weight_arena_bytes()).expect("a usize");
+        let mut weights = HostWeights::zeroed(length);
+        let mut constants = Vec::new();
+        {
+            let into = weights.as_mut_slice();
+            produced
+                .upload(
+                    &model,
+                    |chunk| -> Result<(), tenta_serving::ServingRefusal> {
+                        let at = chunk.offset as usize;
+                        match chunk.component {
+                            tenta_serving::producer::COMPONENT_WEIGHTS => {
+                                into[at..at + chunk.bytes.len()].copy_from_slice(chunk.bytes);
+                            }
+                            tenta_serving::producer::COMPONENT_CONSTANTS => {
+                                if constants.len() < at + chunk.bytes.len() {
+                                    constants.resize(at + chunk.bytes.len(), 0);
+                                }
+                                constants[at..at + chunk.bytes.len()].copy_from_slice(chunk.bytes);
+                            }
+                            _ => {}
+                        }
+                        Ok(())
                     },
-                    destination,
                 )
-                .expect("the affine steps");
-            } else {
-                destination.copy_from_slice(&codes);
-            }
+                .expect("uploaded");
         }
         Some(Self {
             metadata,
@@ -247,7 +202,7 @@ impl Image {
     }
 
     fn release_named(model: &str) -> Option<Self> {
-        let image = Self::read_release(model);
+        let image = Self::read(model);
         if image.is_none() {
             eprintln!(
                 "\n!!!!!! SKIPPED, NOT PASSED: {model} is not under the test-models directory\n"
@@ -333,7 +288,7 @@ fn load(
         None,
     )
     .expect("the engine");
-    (engine, filled(device, &image.weights))
+    (engine, image.weights.on(device))
 }
 
 fn arena(weights: &MetalBuffer) -> ArenaView<'_> {

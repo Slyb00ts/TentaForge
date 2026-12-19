@@ -340,6 +340,22 @@ mod metal {
             // SAFETY: the mapping is `words` page-aligned words, writable, and borrowed through `self` alone.
             unsafe { std::slice::from_raw_parts_mut(self.at as *mut u64, self.words) }
         }
+
+        /// The mapping's first byte, as a number (a device buffer made over the pages in place).
+        pub(crate) const fn address(&self) -> usize {
+            self.at
+        }
+
+        /// The mapping's bytes.
+        pub(crate) fn bytes(&self) -> &[u8] {
+            // SAFETY: the mapping is `words * 8` readable bytes, kept until `self` drops; a shared borrow only reads.
+            unsafe { std::slice::from_raw_parts(self.at as *const u8, self.words * 8) }
+        }
+
+        pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: the mapping is `words * 8` writable bytes, borrowed through `self` alone.
+            unsafe { std::slice::from_raw_parts_mut(self.at as *mut u8, self.words * 8) }
+        }
     }
 
     #[cfg(test)]
