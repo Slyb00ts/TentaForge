@@ -30,7 +30,9 @@
 
 use super::*;
 use crate::shape::{PickRecord, PickShape};
-use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
+use tenta_execution_artifact::{
+    DFlashEncoding, DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector,
+};
 
 pub(crate) use crate::dspine::{DFLASH_KEPT, DFLASH_POOL_RINGS, DFLASH_RING, dflash_pool_rings};
 
@@ -101,6 +103,7 @@ impl DflashWeights {
         widths: &DrafterWidths,
         source: DflashImage<'_>,
         declared: &DFlashShape,
+        projections: DFlashEncoding,
     ) -> AppleResult<Self> {
         let image: &[u8] = match &source {
             DflashImage::Bytes(bytes) => bytes,
@@ -108,7 +111,9 @@ impl DflashWeights {
                 .bytes(*offset as u64, *length as u64)
                 .ok_or(AppleRefusal::OutOfRange)?,
         };
-        let layout = DFlashLayout::of(declared).map_err(|error| malformed(error.to_string()))?;
+        // the projections as the image keeps them: interleaved `Q8_0`, or a GGUF drafter's `Q4_K` blocks row-major
+        let layout = DFlashLayout::with_projections(declared, projections)
+            .map_err(|error| malformed(error.to_string()))?;
         if let Some(selector) = declared.selector
             && selector.top_k != SELECTOR_TOP_K
         {
@@ -206,8 +211,15 @@ impl DflashWeights {
             .placed_matrix(kind, index)
             .map_err(|error| malformed(error.to_string()))?;
         let (buffer, base) = self.store.buffer();
+        // a matrix's own encoding: interleaved `Q8_0` steps in groups of 32 rows, or `Q4_K` blocks a row at a time
+        let (format, shift) = match placed.encoding {
+            DFlashEncoding::Q8_0 => (BlockFormat::Q8Step, 5),
+            DFlashEncoding::Q4K => (BlockFormat::Q4K, 0),
+        };
         Ok(Product {
             view: MetalView::new(buffer, base + placed.offset, placed.bytes())?,
+            format,
+            shift,
             rows: narrow(placed.rows, "drafter rows")?,
             columns: narrow(placed.columns, "drafter columns")?,
         })
@@ -227,9 +239,12 @@ impl DflashWeights {
     }
 }
 
-/// A matrix of the image as a view with its geometry.
+/// A matrix of the image as a view with its encoding and geometry.
 struct Product<'w> {
     view: MetalView<'w>,
+    format: BlockFormat,
+    /// The rows a step group holds, as a power of two ([`GemvShape::with_group_shift`]).
+    shift: u32,
     rows: u32,
     columns: u32,
 }
@@ -940,11 +955,12 @@ pub(crate) trait DflashDrive: DrafterHost {
         device: &MetalDevice,
         image: DflashImage<'_>,
         declared: &DFlashShape,
+        projections: DFlashEncoding,
     ) -> AppleResult<()> {
         self.attach_dflash_from(
             device,
             image,
-            declared,
+            (declared, projections),
             (DFLASH_RING, DFLASH_KEPT),
             DFLASH_POOL_RINGS,
         )
@@ -964,7 +980,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         self.attach_dflash_from(
             device,
             DflashImage::Bytes(image),
-            declared,
+            (declared, DFlashEncoding::Q8_0),
             (ring, kept),
             DFLASH_POOL_RINGS,
         )
@@ -983,7 +999,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         self.attach_dflash_from(
             device,
             DflashImage::Bytes(image),
-            declared,
+            (declared, DFlashEncoding::Q8_0),
             (ring, kept),
             rings,
         )
@@ -993,7 +1009,7 @@ pub(crate) trait DflashDrive: DrafterHost {
         &mut self,
         device: &MetalDevice,
         image: DflashImage<'_>,
-        declared: &DFlashShape,
+        (declared, projections): (&DFlashShape, DFlashEncoding),
         (ring, kept): (usize, usize),
         rings: usize,
     ) -> AppleResult<()> {
@@ -1030,7 +1046,13 @@ pub(crate) trait DflashDrive: DrafterHost {
                 "the DFlash drafter names a layer this target does not have".to_owned(),
             ));
         }
-        let weights = DflashWeights::from_image(device, &self.drafter_widths(), image, declared)?;
+        let weights = DflashWeights::from_image(
+            device,
+            &self.drafter_widths(),
+            image,
+            declared,
+            projections,
+        )?;
         let seats = self.drafter_seats();
         let row = declared.kv_width() * 2;
         // The pool's rings, never more than the seats (`dflash_pool_rings`, the host's charge).
@@ -2214,8 +2236,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                 this.drafter_product_view(
                     &mut batch,
                     context.view,
-                    BlockFormat::Q8Step,
-                    (context.rows, context.columns, 5),
+                    context.format,
+                    (context.rows, context.columns, context.shift),
                     rows,
                     slot(INPUT),
                     slot(target),
@@ -2252,8 +2274,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                     this.drafter_product_view(
                         &mut batch,
                         plane.view,
-                        BlockFormat::Q8Step,
-                        (plane.rows, plane.columns, 5),
+                        plane.format,
+                        (plane.rows, plane.columns, plane.shift),
                         rows,
                         slot(NORMED),
                         slot(output),
@@ -2605,8 +2627,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                     this.drafter_product_view(
                         &mut batch,
                         coefficients.view,
-                        BlockFormat::Q8Step,
-                        (coefficients.rows, coefficients.columns, 5),
+                        coefficients.format,
+                        (coefficients.rows, coefficients.columns, coefficients.shift),
                         rows,
                         slot(NORMED),
                         slot(COEF),
@@ -2638,8 +2660,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                     this.drafter_product_view(
                         &mut batch,
                         plane.view,
-                        BlockFormat::Q8Step,
-                        (plane.rows, plane.columns, 5),
+                        plane.format,
+                        (plane.rows, plane.columns, plane.shift),
                         rows,
                         slot(mixer_in),
                         slot(output),
@@ -2706,8 +2728,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                 this.drafter_product_view(
                     &mut batch,
                     output.view,
-                    BlockFormat::Q8Step,
-                    (output.rows, output.columns, 5),
+                    output.format,
+                    (output.rows, output.columns, output.shift),
                     rows,
                     slot(ATTENDED),
                     slot(PROJECTED),
@@ -2745,8 +2767,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                     this.drafter_product_view(
                         &mut batch,
                         coefficients.view,
-                        BlockFormat::Q8Step,
-                        (coefficients.rows, coefficients.columns, 5),
+                        coefficients.format,
+                        (coefficients.rows, coefficients.columns, coefficients.shift),
                         rows,
                         slot(NORMED),
                         slot(COEF),
@@ -2774,8 +2796,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                     this.drafter_product_view(
                         &mut batch,
                         plane.view,
-                        BlockFormat::Q8Step,
-                        (plane.rows, plane.columns, 5),
+                        plane.format,
+                        (plane.rows, plane.columns, plane.shift),
                         rows,
                         slot(mlp_in),
                         slot(output),
@@ -2792,8 +2814,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                 this.drafter_product_view(
                     &mut batch,
                     down.view,
-                    BlockFormat::Q8Step,
-                    (down.rows, down.columns, 5),
+                    down.format,
+                    (down.rows, down.columns, down.shift),
                     rows,
                     slot(ACTIVATED),
                     slot(PROJECTED),
@@ -2853,8 +2875,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                 this.drafter_product_view(
                     &mut batch,
                     projection.view,
-                    BlockFormat::Q8Step,
-                    (projection.rows, projection.columns, 5),
+                    projection.format,
+                    (projection.rows, projection.columns, projection.shift),
                     narrow(compact_rows, "proposal rows")?,
                     slot(COMPACT),
                     slot(SELECTED),

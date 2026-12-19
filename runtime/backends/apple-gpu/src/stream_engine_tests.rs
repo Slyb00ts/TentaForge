@@ -3887,6 +3887,7 @@ fn qwen4_35b_a3b_dflash_drafts_are_their_seats_own_on_every_road() {
             device,
             crate::hybrid::DflashImage::Bytes(&image.bytes),
             &image.shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
         )
         .expect("the drafter attached");
     engine
@@ -4263,6 +4264,7 @@ fn diagnostic_qwen4_35b_a3b_dflash_plain_pass_cost() {
             device,
             crate::hybrid::DflashImage::Bytes(&image.bytes),
             &image.shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
         )
         .expect("the drafter attached");
     engine
@@ -4456,6 +4458,7 @@ fn diagnostic_qwen4_35b_a3b_dflash_tap_dump() {
                 device,
                 crate::hybrid::DflashImage::Bytes(&image.bytes),
                 &image.shape,
+                tenta_execution_artifact::DFlashEncoding::Q8_0,
             )
             .expect("the drafter attached");
         let mut side =
@@ -4612,6 +4615,7 @@ fn diagnostic_qwen4_35b_a3b_dflash_teacher_forced() {
                     device,
                     crate::hybrid::DflashImage::Bytes(&image.bytes),
                     &image.shape,
+                    tenta_execution_artifact::DFlashEncoding::Q8_0,
                 )
                 .expect("the drafter attached");
             let mut side = tenta_serving::side_rows::side_rows_of_document(
@@ -4776,6 +4780,7 @@ fn qwen4_35b_a3b_chained_rounds_feed_the_drafter() {
                 device,
                 crate::hybrid::DflashImage::Bytes(&image.bytes),
                 &image.shape,
+                tenta_execution_artifact::DFlashEncoding::Q8_0,
             )
             .expect("the drafter attached");
         engine

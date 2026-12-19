@@ -265,6 +265,11 @@ pub(crate) struct DenseEngine {
     /// group's input is quantised already (its scratch is the W8A8 road's slots, [`Self::i8_slots`]).
     token_int8: Option<Box<token_int8::TokenInt8Planes>>,
     token_int8_ready: std::cell::Cell<bool>,
+    /// **Whether the set being encoded holds no INT8 scratch** (a DFlash draft pass's own set, whose head is the
+    /// target's): its products take neither INT8 road, whose codes live in the target pass's slots ([`Self::i8_slots`]),
+    /// and run the exact road; a drafter's activations are each backend's speed choice (ADR-0050 amendment of
+    /// 2026-12-19, decision 8).
+    no_int8_scratch: std::cell::Cell<bool>,
     /// Per seat: the verify pass it has not committed yet — the positions it held before and the
     /// rows that were run.
     pending: Vec<Option<(usize, usize)>>,
@@ -618,6 +623,7 @@ impl DenseEngine {
             i8_slots: std::cell::Cell::new((0, 0, 0)),
             token_int8: None,
             token_int8_ready: std::cell::Cell::new(false),
+            no_int8_scratch: std::cell::Cell::new(false),
             pending: vec![None; seats_total],
             picks: Some(picks),
             chain_lanes: chained::ChainLanes::default(),
@@ -882,17 +888,23 @@ impl DenseEngine {
         match source {
             LayerSource::Arena => {
                 let weights = self.weights(arena, plane)?;
+                let int8_scratch = !self.no_int8_scratch.get();
                 // Muse Glimmer's per-token INT8 road, at every row count: one order whatever the pass
-                if self.encode_token_int8_product(
-                    batch, weights, plane, rows, input, output, convert,
-                )? {
+                if int8_scratch
+                    && self.encode_token_int8_product(
+                        batch, weights, plane, rows, input, output, convert,
+                    )?
+                {
                     floats_read("per-token int8")?;
                     if convert {
                         self.half_ready.set(false);
                     }
                     return Ok(());
                 }
-                if self.encode_i8_product(batch, weights, plane, rows, input, output, convert)? {
+                if int8_scratch
+                    && self
+                        .encode_i8_product(batch, weights, plane, rows, input, output, convert)?
+                {
                     floats_read("int8")?;
                     if convert {
                         self.half_ready.set(false);

@@ -480,7 +480,9 @@ impl DrafterHost for DenseEngine {
             EngineProgram::Dense(plan) => plan.head,
             EngineProgram::Gemma4(program) => program.head_plane(),
         };
-        self.encode_product(
+        // the draft pass's set holds none of the target pass's INT8 scratch, so the head runs the exact road
+        self.no_int8_scratch.set(true);
+        let encoded = self.encode_product(
             batch,
             arena,
             LayerSource::Arena,
@@ -489,7 +491,9 @@ impl DrafterHost for DenseEngine {
             input,
             output,
             (half, true),
-        )
+        );
+        self.no_int8_scratch.set(false);
+        encoded
     }
 
     fn drafter_embedding<'a>(

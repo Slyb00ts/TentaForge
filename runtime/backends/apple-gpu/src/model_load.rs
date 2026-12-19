@@ -958,7 +958,11 @@ pub(crate) struct SealedModel<A: tenta_pool_runtime::weights::ArenaBuffer> {
 #[derive(Clone, Debug)]
 pub(crate) enum DrafterShape {
     Mtp(tenta_execution_artifact::MtpShape),
-    DFlash(tenta_execution_artifact::DFlashShape),
+    /// A DFlash drafter's shape and how its projections are resident (interleaved `Q8_0`, or a GGUF drafter's `Q4_K`).
+    DFlash(
+        tenta_execution_artifact::DFlashShape,
+        tenta_execution_artifact::DFlashEncoding,
+    ),
     DSpine(tenta_execution_artifact::DSpineShape),
 }
 
@@ -1812,15 +1816,17 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             ));
         }
         let shape = if self.manifest.profile.name == tenta_execution_artifact::DFLASH_PROFILE_NAME {
-            let shape = tenta_execution_artifact::decode_dflash_shape(&self.metadata)
-                .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
-            if !tenta_execution_artifact::dflash_profile_fits(&shape, self.manifest.profile.version)
+            let (shape, projections) =
+                tenta_execution_artifact::decode_dflash_image_shape(&self.metadata)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+            if tenta_execution_artifact::dflash_image_profile_version(&shape, projections)
+                != self.manifest.profile.version
             {
                 return Err(AppleRefusal::ModelManifest(
                     "the drafter's profile version is not the one its shape loads under".to_owned(),
                 ));
             }
-            DrafterShape::DFlash(shape)
+            DrafterShape::DFlash(shape, projections)
         } else if tenta_execution_artifact::is_dspine_profile(
             &self.manifest.profile.name,
             self.manifest.profile.version,

@@ -51,7 +51,8 @@ pub fn device_image_bytes(shape: &DFlashShape) -> ServingResult<u64> {
 pub use tenta_speculative::drafter::{
     CATALOGUE, CurlTransport, DraftClass, DraftTarget, DrafterEntry, DrafterError, DrafterKind,
     GEMMA4_DFLASH, LISTED_BY_BACKEND, SERVING_BIELIK_DFLASH, SERVING_DEFAULT, SERVING_DSPINE,
-    SERVING_DSPINE_STOCK, SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH,
+    SERVING_DSPINE_STOCK, SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH,
+    SERVING_MUSE_GLIMMER_DFLASH, SERVING_MUSE_GLIMMER_EXACT_DFLASH, SERVING_QWEN4_DFLASH,
     Transport, drafter_by_id, drafters_for, fetch,
 };
 

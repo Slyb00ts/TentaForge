@@ -1365,6 +1365,7 @@ fn a_drafted_gemma4_prompt_on_the_pipelined_road_follows_as_pass_by_pass() {
                 device,
                 crate::hybrid::DflashImage::Bytes(&drafter_image),
                 &drafter_shape,
+                tenta_execution_artifact::DFlashEncoding::Q8_0,
             )
             .expect("the drafter attached");
         let last = if pipelined {
@@ -1504,6 +1505,7 @@ fn a_drafted_gemma4_prompts_unread_rows_are_skipped_bit_for_bit() {
                 device,
                 crate::hybrid::DflashImage::Bytes(&drafter_image),
                 &drafter_shape,
+                tenta_execution_artifact::DFlashEncoding::Q8_0,
             )
             .expect("the drafter attached");
         let end = noted.then_some(length);
@@ -1647,6 +1649,7 @@ fn a_drafted_seat_let_go_and_restarted_in_place_is_fed_again() {
             device,
             crate::hybrid::DflashImage::Bytes(&drafter_image),
             &drafter_shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
         )
         .expect("the drafter attached");
     let held = |engine: &DenseEngine| {
@@ -1732,6 +1735,7 @@ fn a_seat_the_gate_let_go_goes_at_the_next_pass() {
             device,
             crate::hybrid::DflashImage::Bytes(&drafter_image),
             &drafter_shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
         )
         .expect("the drafter attached");
     let held = |engine: &DenseEngine| {
@@ -1817,6 +1821,7 @@ fn a_seat_the_gate_let_go_is_drafted_no_more() {
             device,
             crate::hybrid::DflashImage::Bytes(&drafter_image),
             &drafter_shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
         )
         .expect("the drafter attached");
     let state = |engine: &DenseEngine| -> (Option<usize>, bool) {
@@ -1963,6 +1968,7 @@ fn prompt_pass_cut_answers_the_uncut_bits(drafted: bool) {
                     device,
                     crate::hybrid::DflashImage::Bytes(drafter_image),
                     drafter_shape,
+                    tenta_execution_artifact::DFlashEncoding::Q8_0,
                 )
                 .expect("the drafter attached");
         }
@@ -3660,6 +3666,7 @@ fn failed_prompt_pass_leaves_its_seat(drafted: bool) {
                 device,
                 crate::hybrid::DflashImage::Bytes(&drafter_image),
                 &drafter_shape,
+                tenta_execution_artifact::DFlashEncoding::Q8_0,
             )
             .expect("the drafter attached");
     }
@@ -4052,6 +4059,115 @@ fn glimmer_answers_the_goldens(release: &str, int8: bool) {
     assert!(
         int8 || worst <= BOUND,
         "a listed logit {worst} from the golden's"
+    );
+}
+
+/// The fewest tokens of the greedy continuation a draft of Muse Glimmer's drafter proposes on average: 2.44 on the M5
+/// Max, 1.27 where the drafter's query and key rows were rotated by adjacent pairs.
+const GLIMMER_DRAFTED_FLOOR: f64 = 2.0;
+
+/// **Muse Glimmer's own DFlash2 drafter drafts its greedy continuation** (Meta's `Q4_K` GGUF drafter, its projections
+/// kept in their blocks, its query and key rows laid out by halves and rotated so, its head the target's on the exact
+/// road): attached beside the INT8 road, it follows each oracle prompt and the greedy steps after it, and a draft
+/// before every fourth step proposes on average at least [`GLIMMER_DRAFTED_FLOOR`] tokens of the continuation. A
+/// drafter rotated by adjacent pairs, the wrong layout, proposes about half of that (TF-P02-141).
+#[test]
+#[ignore = "opens the Metal device"]
+fn muse_glimmer_q4k_drafter_proposes_the_greedy_continuation() {
+    use crate::hybrid::DflashDrive as _;
+    const STEPS: usize = 64;
+    const EVERY: usize = 4;
+    let Some(image) = Image::glimmer() else {
+        return;
+    };
+    let entry = tenta_serving::dflash::drafter_by_id(
+        tenta_serving::dflash::CATALOGUE,
+        tenta_serving::dflash::SERVING_MUSE_GLIMMER_DFLASH,
+    )
+    .expect("the entry");
+    let directory = std::path::PathBuf::from(tenta_test_models::path("muse-glimmer/meta-gguf"));
+    let drafter = match tenta_serving::dflash::load_pinned(entry, &directory, 8) {
+        Ok(drafter) => drafter,
+        Err(error) => {
+            eprintln!(
+                "\n!!!!!! SKIPPED, NOT PASSED: Muse Glimmer's drafter under muse-glimmer/meta-gguf: {error}\n"
+            );
+            return;
+        }
+    };
+    let Opened { device, .. } = &open!();
+    let window = (ORACLE_SYSTEM.len() + 32 + STEPS + 1).next_multiple_of(1_024);
+    let (mut engine, weights) = load(device, image, 1, window);
+    let arena = arena(&weights);
+    assert!(engine.token_int8_runs(), "the served road");
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&drafter.bytes),
+            &drafter.shape,
+            drafter.layout.projections(),
+        )
+        .expect("the drafter attached");
+    let (mut drafts, mut proposed) = (0_usize, 0_usize);
+    for (prompt, turn) in ORACLE_TURNS.iter().enumerate() {
+        let tokens: Vec<u32> = ORACLE_SYSTEM.iter().chain(turn.iter()).copied().collect();
+        engine.set_prompt_rows(true);
+        let mut row = engine
+            .step_from(
+                device,
+                &arena,
+                0,
+                0,
+                &tokens,
+                crate::placement::METAL_PROMPT_PASS as usize,
+                Pick::Logits,
+            )
+            .expect("the prompt")
+            .rows;
+        engine.set_prompt_rows(false);
+        let mut continuation = Vec::with_capacity(STEPS + 1);
+        let mut asked = Vec::new();
+        for step in 0..STEPS {
+            let token = argmax(&row) as u32;
+            continuation.push(token);
+            if step % EVERY == 0 {
+                let proposals = engine
+                    .dflash_draft_one(device, &arena, 0, token, 15)
+                    .expect("a draft");
+                assert!(
+                    !proposals.is_empty(),
+                    "prompt {prompt} step {step}: no proposal"
+                );
+                asked.push((step, proposals));
+            }
+            row = engine
+                .step(device, &arena, 0, &[token], Pick::Logits)
+                .expect("the decode step")
+                .rows;
+        }
+        continuation.push(argmax(&row) as u32);
+        let mut prompt_proposed = 0;
+        for (step, proposals) in &asked {
+            prompt_proposed += proposals
+                .iter()
+                .zip(&continuation[step + 1..])
+                .take_while(|(proposal, token)| proposal == token)
+                .count();
+        }
+        println!(
+            "prompt {prompt}: {prompt_proposed} tokens of the continuation over {} drafts",
+            asked.len()
+        );
+        drafts += asked.len();
+        proposed += prompt_proposed;
+    }
+    let mean = proposed as f64 / drafts as f64;
+    println!(
+        "Muse Glimmer's drafter: {mean:.3} tokens of the continuation a draft over {drafts} drafts"
+    );
+    assert!(
+        mean >= GLIMMER_DRAFTED_FLOOR,
+        "{mean:.3} tokens a draft, under {GLIMMER_DRAFTED_FLOOR}"
     );
 }
 

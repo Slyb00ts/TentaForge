@@ -10499,7 +10499,10 @@ fn qwen35_a_shared_dflash_image_drafts_as_a_copied_one_and_outlives_either_holde
         .with_engine(model, |engine, _, _| engine.dflash_vocabulary())
         .expect("an engine");
     let (shape, image) = synthetic_dflash(vocabulary, SyntheticHead::Finite);
-    let declared = crate::model_load::DrafterShape::DFlash(shape.clone());
+    let declared = crate::model_load::DrafterShape::DFlash(
+        shape.clone(),
+        tenta_execution_artifact::DFlashEncoding::Q8_0,
+    );
     // The arena of a sealed drafter: the image at an offset past a word-aligned prefix.
     let arena_of = |device: &crate::platform::PlatformDevice| {
         let prefix = 64_usize;

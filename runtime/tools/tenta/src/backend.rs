@@ -4434,7 +4434,9 @@ pub(crate) fn serving_drafters(
         // 2026-12-07); the catalogue matches it to the 31B's classes alone. **Qwen4 35B-A3B drafts with its DFlash 2
         // drafter beside the Metal Stream program** (TF-P02-140), its taps captured inside every pass; the catalogue
         // matches it to its own classes alone. **Gemma 4 12B drafts with z-lab's drafter** here too, its head masking the
-        // words a draft never proposes (ADR-0016 amendment of 2026-12-16)
+        // words a draft never proposes (ADR-0016 amendment of 2026-12-16). **Muse Glimmer drafts with Meta's INT4 drafter**
+        // inside the same program, its `Q4_K` projections as the file stores them (ADR-0012 amendment of 2026-12-19); the
+        // BF16 assistant is the operator's `--drafter-id`
         return &[
             SERVING_DSPINE_STOCK,
             SERVING_DSPINE,
@@ -4443,6 +4445,7 @@ pub(crate) fn serving_drafters(
             tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
             tenta_serving::dflash::SERVING_GEMMA4_12B_DFLASH,
             tenta_serving::dflash::SERVING_QWEN4_DFLASH,
+            tenta_serving::dflash::SERVING_MUSE_GLIMMER_DFLASH,
             SERVING_DEFAULT,
         ];
     }

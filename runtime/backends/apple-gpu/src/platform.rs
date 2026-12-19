@@ -2835,7 +2835,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             // (TF-P02-140) the Stream program follows a DFlash drafter alone
             if let Self::Hybrid(engine) = &*self
-                && !matches!(declared, crate::model_load::DrafterShape::DFlash(_))
+                && !matches!(declared, crate::model_load::DrafterShape::DFlash(..))
             {
                 engine.refuse_for_stream("a drafter other than a DFlash one")?;
             }
@@ -2846,11 +2846,13 @@ mod imp {
                         crate::hybrid::DflashImage::Bytes(image),
                         shape,
                     ),
-                    crate::model_load::DrafterShape::DFlash(shape) => engine.attach_dflash_image(
-                        device.metal(),
-                        crate::hybrid::DflashImage::Bytes(image),
-                        shape,
-                    ),
+                    crate::model_load::DrafterShape::DFlash(shape, projections) => engine
+                        .attach_dflash_image(
+                            device.metal(),
+                            crate::hybrid::DflashImage::Bytes(image),
+                            shape,
+                            *projections,
+                        ),
                     // its walk tables are built beside the target's head, which only the shared
                     // attach is handed
                     crate::model_load::DrafterShape::DSpine(_) => {
@@ -2861,11 +2863,13 @@ mod imp {
                     }
                 },
                 Self::Dense(engine) => match declared {
-                    crate::model_load::DrafterShape::DFlash(shape) => engine.attach_dflash_image(
-                        device.metal(),
-                        crate::hybrid::DflashImage::Bytes(image),
-                        shape,
-                    ),
+                    crate::model_load::DrafterShape::DFlash(shape, projections) => engine
+                        .attach_dflash_image(
+                            device.metal(),
+                            crate::hybrid::DflashImage::Bytes(image),
+                            shape,
+                            *projections,
+                        ),
                     _ => Err(crate::refusal::AppleRefusal::NoEngine(
                         "a dense Metal engine has no MTP head or DSpine bridge; it lends only a DFlash drafter",
                     )),
@@ -2936,7 +2940,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             // (TF-P02-140) the Stream program follows a DFlash drafter alone
             if let Self::Hybrid(engine) = &*self
-                && !matches!(declared, crate::model_load::DrafterShape::DFlash(_))
+                && !matches!(declared, crate::model_load::DrafterShape::DFlash(..))
             {
                 engine.refuse_for_stream("a drafter other than a DFlash one")?;
             }
@@ -2950,18 +2954,24 @@ mod imp {
                         shape,
                     )
                 }
-                (Self::Hybrid(engine), crate::model_load::DrafterShape::DFlash(shape)) => engine
-                    .attach_dflash_image(
-                        device.metal(),
-                        crate::hybrid::DflashImage::Shared(arena, image),
-                        shape,
-                    ),
-                (Self::Dense(engine), crate::model_load::DrafterShape::DFlash(shape)) => engine
-                    .attach_dflash_image(
-                        device.metal(),
-                        crate::hybrid::DflashImage::Shared(arena, image),
-                        shape,
-                    ),
+                (
+                    Self::Hybrid(engine),
+                    crate::model_load::DrafterShape::DFlash(shape, projections),
+                ) => engine.attach_dflash_image(
+                    device.metal(),
+                    crate::hybrid::DflashImage::Shared(arena, image),
+                    shape,
+                    *projections,
+                ),
+                (
+                    Self::Dense(engine),
+                    crate::model_load::DrafterShape::DFlash(shape, projections),
+                ) => engine.attach_dflash_image(
+                    device.metal(),
+                    crate::hybrid::DflashImage::Shared(arena, image),
+                    shape,
+                    *projections,
+                ),
                 // the head's matrices are read in place from the drafter's arena, not copied a second time
                 (Self::Hybrid(engine), crate::model_load::DrafterShape::Mtp(shape)) => engine
                     .attach_mtp_image(
