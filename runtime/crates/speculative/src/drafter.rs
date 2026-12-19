@@ -206,12 +206,17 @@ pub struct DrafterEntry {
 ///   2026-12-09): five causal sliding layers of 2,048 (window 2,048) with the convolutions and a top-16 selector, a block
 ///   of eight, conditioned on the attention reads of the target's layers 20, 24, 28, 32 and 36 (its ids 19 to 35, each
 ///   the next layer's read), the target's embedding and head. Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
+/// - `meta-muse-glimmer-1.5-30b-dflash2-int4-q4k`: Meta's INT4 DFlash 2 drafter for Muse Glimmer 1.5 30B as its GGUF
+///   (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` of `meta-models/Muse-Glimmer-1.5-30B-GGUF`, Apache-2.0), resolved
+///   2026-12-19 (TF-P02-141, ADR-0012 amendment of 2026-12-19): the INT4 assistant's codes and scales as `Q4_K`, the
+///   BF16 assistant's shape, its image keeping the file's `Q4_K` blocks. First of the two for the Muse Glimmer files, so
+///   it is their default. Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
 /// - `meta-muse-glimmer-1.5-30b-dflash2`: Meta's DFlash 2 assistant for Muse Glimmer 1.5 30B
 ///   (`meta-models/Muse-Glimmer-1.5-30B-assistant`, Apache-2.0, BF16), resolved 2026-12-19 (TF-P02-141, ADR-0016
 ///   amendment of 2026-12-19): five non-causal sliding Qwen 3 layers of 6,656 (window 2,048) with the convolutions and a
 ///   top-16 selector, a block of sixteen, conditioned on the target's residuals after its layers 1, 13, 25, 37 and 49,
-///   the target's raw embedding and its head before the logit scale and the cap. Taken only where a backend lists it
-///   ([`LISTED_BY_BACKEND`]).
+///   the target's raw embedding and its head before the logit scale and the cap. The exact road's drafter
+///   ([`SERVING_MUSE_GLIMMER_EXACT_DFLASH`]). Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
 pub const CATALOGUE: &[DrafterEntry] = &[
     MIRAI_QWEN38_27B,
     INCOAI_QWEN38_27B_FP8,
@@ -226,6 +231,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     ZLAB_GEMMA4_31B,
     RADIXARK_QWEN4_35B_A3B,
     ZLAB_GEMMA4_12B,
+    META_MUSE_GLIMMER_30B_INT4,
     META_MUSE_GLIMMER_30B,
 ];
 
@@ -275,20 +281,27 @@ pub const GEMMA4_DFLASH: [&str; 2] = [SERVING_GEMMA4_DFLASH, SERVING_GEMMA4_12B_
 /// `Stream` engine on one card, TF-P02-140; ADR-0016 amendment of 2026-12-09).
 pub const SERVING_QWEN4_DFLASH: &str = RADIXARK_QWEN4_35B_A3B.id;
 
-/// **Muse Glimmer 1.5 30B's drafter** (TF-P02-141): its publisher's DFlash 2 assistant, taken where a backend lists it.
-pub const SERVING_MUSE_GLIMMER_DFLASH: &str = META_MUSE_GLIMMER_30B.id;
+/// **Muse Glimmer 1.5 30B's drafter** (TF-P02-141): its publisher's INT4 DFlash 2 drafter GGUF, the default of the INT4
+/// target, taken where a backend lists it; its image keeps the file's `Q4_K` blocks, which a backend whose drafter pass
+/// reads `Q8_0` only refuses by name at its load.
+pub const SERVING_MUSE_GLIMMER_DFLASH: &str = META_MUSE_GLIMMER_30B_INT4.id;
+
+/// **Muse Glimmer 1.5 30B's exact road's drafter** (TF-P02-141): its publisher's BF16 DFlash 2 assistant, its image
+/// interleaved `Q8_0` as every BF16 drafter's, the drafter of a target served under the exact activation road.
+pub const SERVING_MUSE_GLIMMER_EXACT_DFLASH: &str = META_MUSE_GLIMMER_30B.id;
 
 /// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
 /// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
 /// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
 /// fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 6] = [
+pub const LISTED_BY_BACKEND: [&str; 7] = [
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
     SERVING_GEMMA4_DFLASH,
     SERVING_QWEN4_DFLASH,
     SERVING_GEMMA4_12B_DFLASH,
     SERVING_MUSE_GLIMMER_DFLASH,
+    SERVING_MUSE_GLIMMER_EXACT_DFLASH,
 ];
 
 /// The resident kinds and encodings the catalogue's classes name.
@@ -501,6 +514,36 @@ const MUSE_GLIMMER_30B_Q4K: DraftClass = DraftClass {
 const MUSE_GLIMMER_VOCABULARY: &str =
     "8a714a963992603463dcac3bfad25088ad5c95692a13ba01a2043bf11613ef1c";
 
+/// The target of both Muse Glimmer drafters: Meta's INT4 release and unsloth's `UD-Q4_K_XL`, by their names or a base.
+const MUSE_GLIMMER_30B_TARGET: TargetMatch = TargetMatch {
+    architecture: "muse-glimmer",
+    vocabularies: &[MUSE_GLIMMER_VOCABULARY],
+    classes: &[MUSE_GLIMMER_30B_Q4K],
+    lineages: &[
+        "meta-models/Muse-Glimmer-1.5-30B",
+        "Muse-Glimmer-1.5-30B",
+        "Muse-Glimmer-1.5",
+    ],
+};
+
+/// **Meta's INT4 DFlash 2 drafter for Muse Glimmer 1.5 30B, as its GGUF**: the INT4 assistant's codes and scales as `Q4_K`
+/// (`evidence/TF-P02-141/gb10-muse-glimmer-skeleton-20261219.md`, section 3), the BF16 assistant's shape; its
+/// `dflash.target_layers` `[2, 14, 26, 38, 50]` count from one, the assistant's layers 1, 13, 25, 37 and 49. The hub
+/// listed the file at the target release's commit on 2026-12-19 (`x-linked-size` and `x-linked-etag` equal to the pin).
+const META_MUSE_GLIMMER_30B_INT4: DrafterEntry = DrafterEntry {
+    id: "meta-muse-glimmer-1.5-30b-dflash2-int4-q4k",
+    kind: DrafterKind::DFlash,
+    target: MUSE_GLIMMER_30B_TARGET,
+    repository: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+    revision: "916bf4e6737f6e99751310a7d4c569f21da516aa",
+    license: "Apache-2.0",
+    files: &[PinnedFile {
+        path: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        bytes: 1_883_980_192,
+        sha256: "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+    }],
+};
+
 /// **Meta's DFlash 2 assistant for Muse Glimmer 1.5 30B**: its target ids name layers 1, 13, 25, 37 and 49 (the GGUF
 /// export's `dflash.target_layers` are the same layers counted from one). Meta's GGUF names itself
 /// `Muse Glimmer 1.5 30B INT4 (Q4_K)` with the basename `Muse-Glimmer-1.5`, unsloth's `Muse-Glimmer-1.5-30B`; neither
@@ -508,16 +551,7 @@ const MUSE_GLIMMER_VOCABULARY: &str =
 const META_MUSE_GLIMMER_30B: DrafterEntry = DrafterEntry {
     id: "meta-muse-glimmer-1.5-30b-dflash2",
     kind: DrafterKind::DFlash,
-    target: TargetMatch {
-        architecture: "muse-glimmer",
-        vocabularies: &[MUSE_GLIMMER_VOCABULARY],
-        classes: &[MUSE_GLIMMER_30B_Q4K],
-        lineages: &[
-            "meta-models/Muse-Glimmer-1.5-30B",
-            "Muse-Glimmer-1.5-30B",
-            "Muse-Glimmer-1.5",
-        ],
-    },
+    target: MUSE_GLIMMER_30B_TARGET,
     repository: "meta-models/Muse-Glimmer-1.5-30B-assistant",
     revision: "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
     license: "Apache-2.0",
@@ -1570,12 +1604,12 @@ mod drafter_tests {
         assert!(LISTED_BY_BACKEND.contains(&SERVING_GEMMA4_12B_DFLASH));
     }
 
-    /// **Meta's assistant drafts for both Muse Glimmer 1.5 30B GGUFs and for nothing else** (their headers as they read
-    /// on 2026-12-19: `muse-glimmer`, no base, one vocabulary, 52 layers of 6,656; Meta's names
+    /// **Meta's two drafters draft for both Muse Glimmer 1.5 30B GGUFs and for nothing else, the INT4 GGUF first** (their
+    /// headers as they read on 2026-12-19: `muse-glimmer`, no base, one vocabulary, 52 layers of 6,656; Meta's names
     /// `Muse Glimmer 1.5 30B INT4 (Q4_K)` and `Muse-Glimmer-1.5`, unsloth's `Muse-Glimmer-1.5-30B`).
     ///
-    /// **Mutation caught:** another architecture, class, vocabulary or lineage matched, or the entry left out of the
-    /// listed ones.
+    /// **Mutation caught:** another architecture, class, vocabulary or lineage matched, the BF16 assistant first (the
+    /// default), or either entry left out of the listed ones.
     #[test]
     fn the_muse_glimmer_drafter_drafts_for_both_ggufs_alone() {
         let muse = |names: &[&str]| {
@@ -1596,11 +1630,12 @@ mod drafter_tests {
             }
         };
         let meta = muse(&["Muse Glimmer 1.5 30B INT4 (Q4_K)", "Muse-Glimmer-1.5"]);
-        assert_eq!(ids(&meta), [SERVING_MUSE_GLIMMER_DFLASH]);
-        assert_eq!(
-            ids(&muse(&["Muse-Glimmer-1.5-30B"])),
-            [SERVING_MUSE_GLIMMER_DFLASH]
-        );
+        let both = [
+            SERVING_MUSE_GLIMMER_DFLASH,
+            SERVING_MUSE_GLIMMER_EXACT_DFLASH,
+        ];
+        assert_eq!(ids(&meta), both);
+        assert_eq!(ids(&muse(&["Muse-Glimmer-1.5-30B"])), both);
         assert!(ids(&muse(&["Other-30B"])).is_empty());
         let mut wider = meta.clone();
         wider.class.decoder_layers = 60;
@@ -1612,7 +1647,11 @@ mod drafter_tests {
         other.architecture = "gemma4".to_owned();
         assert!(ids(&other).is_empty());
         assert!(LISTED_BY_BACKEND.contains(&SERVING_MUSE_GLIMMER_DFLASH));
+        assert!(LISTED_BY_BACKEND.contains(&SERVING_MUSE_GLIMMER_EXACT_DFLASH));
         META_MUSE_GLIMMER_30B.admit().expect("a well-formed entry");
+        META_MUSE_GLIMMER_30B_INT4
+            .admit()
+            .expect("a well-formed entry");
     }
 
     /// **RadixArk's drafter drafts for the Qwen4 35B-A3B `Q4_K_M` file and for nothing else** (its header as it reads on

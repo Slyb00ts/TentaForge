@@ -110,6 +110,12 @@ pub const DFLASH2_BF16_TRANSFORMATION: &str = "hf-bf16-dflash2-to-q8_0/1";
 /// drafters, TF-P02-104): every matrix re-encoded to resident `Q8_0` from its BF16 value, every
 /// vector widened exactly to `f32`.
 pub const DFLASH_BF16_TRANSFORMATION: &str = "hf-bf16-to-q8_0/1";
+/// The conversion of a GGUF DFlash 2 drafter whose projections are `Q4_K` (Meta's INT4 drafter of Muse Glimmer 1.5 30B,
+/// ADR-0012 amendment of 2026-12-19): every projection's `Q4_K` blocks kept byte for byte, row-major; the convolutions'
+/// and the selector's BF16 projections re-encoded as `Q8_0`; the `f32` vectors and the BF16 codebooks as stored.
+pub const DFLASH2_GGUF_Q4K_TRANSFORMATION: &str = "gguf-dflash2-q4_k-kept-bf16-to-q8_0/1";
+
+mod gguf;
 
 fn refused(reason: impl Into<String>) -> ServingRefusal {
     ServingRefusal::ModelAdmissionRefused {
@@ -127,10 +133,10 @@ pub struct DFlashImage {
     /// SHA-256 of the weights file the image was converted from.
     pub source_sha256: [u8; 32],
     /// The conversion that made it: [`DFLASH_TRANSFORMATION`], [`DFLASH2_FP8_TRANSFORMATION`],
-    /// [`DFLASH2_BF16_TRANSFORMATION`] or [`DFLASH_BF16_TRANSFORMATION`].
+    /// [`DFLASH2_BF16_TRANSFORMATION`], [`DFLASH_BF16_TRANSFORMATION`] or [`DFLASH2_GGUF_Q4K_TRANSFORMATION`].
     pub transformation: &'static str,
-    /// **The largest distance any re-encoded weight moved**, over every weight of every matrix:
-    /// the `Q8_0` step's own error, recorded as the image's lineage.
+    /// **The largest distance any re-encoded weight moved**, over every weight of every matrix it re-encoded (a kept
+    /// `Q4_K` block moves none): the `Q8_0` step's own error, recorded as the image's lineage.
     pub largest_reencode_error: f32,
 }
 
@@ -434,7 +440,11 @@ impl DFlashImage {
             ]);
         }
         let mut bytes = vec![0_u8; layout.total_bytes()];
-        write_dflash2_vectors(&source, &shape, &layout, &mut bytes)?;
+        write_dflash2_vectors(&shape, &layout, &mut bytes, |vector, dimensions| {
+            source
+                .bf16_tensor(&dflash2_vector_name(vector)?, dimensions)
+                .map_err(|error| refused(error.to_string()))
+        })?;
         let largest_reencode_error = encode_matrices(&plans, &layout, &mut bytes, threads.max(1))?;
         Ok(Self {
             shape,
@@ -563,7 +573,11 @@ impl DFlashImage {
         });
 
         let mut bytes = vec![0_u8; layout.total_bytes()];
-        write_dflash2_vectors(&source, &shape, &layout, &mut bytes)?;
+        write_dflash2_vectors(&shape, &layout, &mut bytes, |vector, dimensions| {
+            source
+                .bf16_tensor(&dflash2_vector_name(vector)?, dimensions)
+                .map_err(|error| refused(error.to_string()))
+        })?;
         for (table, name) in [
             (
                 DFlashTable::PredecessorCodebook,
@@ -602,13 +616,22 @@ impl DFlashImage {
     }
 }
 
-/// A DFlash 2 drafter's vectors: its norms widened and its convolutions' base kernels laid out per
-/// channel as `[previous, current]`.
+/// **A vector of a DFlash 2 drafter as its export names it**, whichever container holds it.
+#[derive(Clone, Copy, Debug)]
+enum Dflash2Vector {
+    /// A norm of the image, `index` its layer (zero for the context and output norms).
+    Norm(DFlashVector, usize),
+    /// A convolution's base kernel `[side, tap, channel]` (`2 × 2 × model_dim`): the mixer's or the MLP's of `layer`.
+    ConvBase { layer: usize, mlp: bool },
+}
+
+/// A DFlash 2 drafter's vectors, each read by `read` as `f32` values of the dimensions it is handed (outermost first):
+/// its norms as stored and its convolutions' base kernels laid out per channel as `[previous, current]`.
 fn write_dflash2_vectors(
-    source: &DFlashSource<'_>,
     shape: &DFlashShape,
     layout: &DFlashLayout,
     bytes: &mut [u8],
+    read: impl Fn(Dflash2Vector, &[u64]) -> ServingResult<Vec<f32>>,
 ) -> ServingResult<()> {
     let d = shape.model_dim;
     let mut put = |kind: DFlashVector, index: usize, values: &[f32]| -> ServingResult<()> {
@@ -629,59 +652,35 @@ fn write_dflash2_vectors(
         }
         Ok(())
     };
-    let vector = |name: &str, length: usize| {
-        source
-            .bf16_tensor(name, &[length as u64])
-            .map_err(|error| refused(error.to_string()))
+    let norm = |kind: DFlashVector, index: usize, length: usize| {
+        read(Dflash2Vector::Norm(kind, index), &[length as u64])
     };
-    put(
-        DFlashVector::ContextNorm,
-        0,
-        &vector("hidden_norm.weight", d)?,
-    )?;
-    put(DFlashVector::OutputNorm, 0, &vector("norm.weight", d)?)?;
+    for kind in [DFlashVector::ContextNorm, DFlashVector::OutputNorm] {
+        put(kind, 0, &norm(kind, 0, d)?)?;
+    }
     for layer in 0..shape.layers {
-        let name = |part: &str| format!("layers.{layer}.{part}");
-        put(
-            DFlashVector::PreMixerNorm,
-            layer,
-            &vector(&name("input_layernorm.weight"), d)?,
-        )?;
-        put(
-            DFlashVector::PreMlpNorm,
-            layer,
-            &vector(&name("post_attention_layernorm.weight"), d)?,
-        )?;
-        put(
-            DFlashVector::QueryNorm,
-            layer,
-            &vector(&name("self_attn.q_norm.weight"), shape.head_dim)?,
-        )?;
-        put(
-            DFlashVector::KeyNorm,
-            layer,
-            &vector(&name("self_attn.k_norm.weight"), shape.head_dim)?,
-        )?;
-        for (conv, pre, post) in shape
+        for (kind, length) in [
+            (DFlashVector::PreMixerNorm, d),
+            (DFlashVector::PreMlpNorm, d),
+            (DFlashVector::QueryNorm, shape.head_dim),
+            (DFlashVector::KeyNorm, shape.head_dim),
+        ] {
+            put(kind, layer, &norm(kind, layer, length)?)?;
+        }
+        for (mlp, pre, post) in shape
             .has_convolutions()
             .then_some([
                 (
-                    "attention_conv",
+                    false,
                     DFlashVector::MixerPreConv,
                     DFlashVector::MixerPostConv,
                 ),
-                (
-                    "mlp_conv",
-                    DFlashVector::MlpPreConv,
-                    DFlashVector::MlpPostConv,
-                ),
+                (true, DFlashVector::MlpPreConv, DFlashVector::MlpPostConv),
             ])
             .into_iter()
             .flatten()
         {
-            let kernel = source
-                .bf16_tensor(&name(&format!("{conv}.base_kernel")), &[2, 2, d as u64])
-                .map_err(|error| refused(error.to_string()))?;
+            let kernel = read(Dflash2Vector::ConvBase { layer, mlp }, &[2, 2, d as u64])?;
             for (side, kind) in [(0, pre), (1, post)] {
                 let tap = |offset: usize, channel: usize| {
                     kernel
@@ -699,17 +698,50 @@ fn write_dflash2_vectors(
     Ok(())
 }
 
+/// The name a Hugging Face DFlash 2 export gives `vector`.
+fn dflash2_vector_name(vector: Dflash2Vector) -> ServingResult<String> {
+    Ok(match vector {
+        Dflash2Vector::Norm(DFlashVector::ContextNorm, _) => "hidden_norm.weight".to_owned(),
+        Dflash2Vector::Norm(DFlashVector::OutputNorm, _) => "norm.weight".to_owned(),
+        Dflash2Vector::Norm(DFlashVector::PreMixerNorm, layer) => {
+            format!("layers.{layer}.input_layernorm.weight")
+        }
+        Dflash2Vector::Norm(DFlashVector::PreMlpNorm, layer) => {
+            format!("layers.{layer}.post_attention_layernorm.weight")
+        }
+        Dflash2Vector::Norm(DFlashVector::QueryNorm, layer) => {
+            format!("layers.{layer}.self_attn.q_norm.weight")
+        }
+        Dflash2Vector::Norm(DFlashVector::KeyNorm, layer) => {
+            format!("layers.{layer}.self_attn.k_norm.weight")
+        }
+        Dflash2Vector::ConvBase { layer, mlp } => format!(
+            "layers.{layer}.{}.base_kernel",
+            if mlp { "mlp_conv" } else { "attention_conv" }
+        ),
+        Dflash2Vector::Norm(kind, _) => {
+            return Err(refused(format!("a DFlash 2 export holds no {kind:?}")));
+        }
+    })
+}
+
 /// **Reads a fetched pinned drafter from `directory` and converts it** (TF-P02-021): each file the
 /// conversion reads is read once into memory, its length and SHA-256 are computed over exactly
 /// those bytes and compared with the catalogue pin, and the conversion reads the same buffer — so
 /// the bytes verified are the bytes converted, with no window between a check and a use. Answers
 /// the image and the SHA-256 of the weights file it came from.
+///
+/// An entry that pins a GGUF drafter ([`gguf`]) is that one file, converted with its projections' `Q4_K` blocks kept.
 pub fn load_pinned(
     entry: &tenta_speculative::drafter::DrafterEntry,
     directory: &std::path::Path,
     threads: usize,
 ) -> ServingResult<DFlashImage> {
     entry.admit().map_err(|error| refused(error.to_string()))?;
+    if let Ok(file) = pinned(entry, ".gguf") {
+        let bytes = read_verified(directory, file)?;
+        return DFlashImage::convert_gguf(&bytes, gguf::target_layers_of(entry)?, threads);
+    }
     let config = read_verified(directory, pinned(entry, "config.json")?)?;
     let weights = read_verified(directory, pinned(entry, ".safetensors")?)?;
     DFlashImage::convert_published(&config, &weights, threads)
@@ -718,11 +750,16 @@ pub fn load_pinned(
 /// **The shape of a fetched pinned drafter**, read from its verified `config.json` alone — what
 /// placement needs before anything is loaded (TF-P02-021). The conversion verifies every file
 /// again in the read it converts.
+///
+/// An entry that pins a GGUF drafter is read for its header and tensor directory alone ([`gguf::header_shape`]).
 pub fn pinned_shape(
     entry: &tenta_speculative::drafter::DrafterEntry,
     directory: &std::path::Path,
 ) -> ServingResult<DFlashShape> {
     entry.admit().map_err(|error| refused(error.to_string()))?;
+    if let Ok(file) = pinned(entry, ".gguf") {
+        return gguf::header_shape(&directory.join(file.path), gguf::target_layers_of(entry)?);
+    }
     let config = read_verified(directory, pinned(entry, "config.json")?)?;
     shape_of_config(&config)
 }
@@ -874,14 +911,25 @@ pub struct DFlashLoad {
 const DRAFTER_UPLOAD_BYTES: usize = crate::producer::UPLOAD_CHUNK_BYTES;
 
 impl DFlashImage {
+    /// **The destination encoding the image's one weights tensor declares**: interleaved `Q8_0`, or `Q4_K` row-major
+    /// for an image whose projections keep a GGUF drafter's blocks (ADR-0012 amendment of 2026-12-19).
+    #[must_use]
+    pub const fn destination_encoding(&self) -> u32 {
+        self.layout.projections().image_encoding()
+    }
+
     /// **The load this image is written through**: a manifest whose one weights tensor is the
     /// image, and a snapshot naming the drafter's shape for a seat context of `context` positions.
     pub fn load(&self, context: u64) -> ServingResult<DFlashLoad> {
         let shape = &self.shape;
         let words = |value: usize| value as u64;
+        let projections = self.layout.projections();
         image_load(
             &ImageLoadParts {
-                shape_bytes: &tenta_execution_artifact::encode_dflash_shape(shape),
+                shape_bytes: &tenta_execution_artifact::encode_dflash_image_shape(
+                    shape,
+                    projections,
+                ),
                 source_sha256: self.source_sha256,
                 transformation: self.transformation,
                 image: &self.bytes,
@@ -897,7 +945,14 @@ impl DFlashImage {
                 context,
             },
             |length, leaves, snapshot, binding| {
-                tenta_execution_artifact::dflash_artifact(shape, length, leaves, snapshot, binding)
+                tenta_execution_artifact::dflash_artifact(
+                    shape,
+                    projections,
+                    length,
+                    leaves,
+                    snapshot,
+                    binding,
+                )
             },
         )
     }

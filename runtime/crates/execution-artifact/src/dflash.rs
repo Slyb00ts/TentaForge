@@ -32,6 +32,17 @@
 //! out as version 1 does and encodes as metadata `TFDFSH05` under profile version 4: `TFDFSH03`'s fields, then the
 //! words' count and the words, ascending. Only a drafter without a selector whose layers name their windows (z-lab's
 //! Gemma 4 drafters) carries one.
+//!
+//! **An image whose projections keep a GGUF drafter's `Q4_K` blocks** (Meta's INT4 drafter of Muse Glimmer 1.5 30B,
+//! ADR-0012 amendment of 2026-12-19): every projection (the context projection's parts, the context key and value, the
+//! query, key, value and output, gate, up and down) is ggml's `block_q4_K` exactly as the file stores it, row-major
+//! ([`DFlashEncoding::Q4K`]: `columns / 256` blocks of 144 bytes a row, rows one after another), the convolutions' and
+//! the selector's projections stay interleaved `Q8_0`, the vectors `f32` and the tables `BF16`. Each backend repacks
+//! the blocks at its load (`tenta_quant::q4_k_plane_runs`); which precision its activations meet them in is its own
+//! choice. Such an image's metadata is `TFDFSH06` then the encoding of its shape as a `Q8_0` image writes it, under
+//! profile version 5 ([`DFLASH_Q4K_PROFILE_VERSION`]), and its one tensor declares fixed code 3, `Q4_K` row-major
+//! ([`DFLASH_Q4K_IMAGE_ENCODING`]). A backend whose drafter pass reads `Q8_0` projections only refuses it by name at its
+//! load ([`decode_dflash_shape`]); one that reads it decodes it through [`decode_dflash_image_shape`].
 
 use sha2::{Digest, Sha256};
 use tenta_core_types::{ContentHash, SchemaId};
@@ -199,18 +210,64 @@ pub enum DFlashVector {
     MlpPostConv,
 }
 
+/// **How one matrix of the image is resident.** Either way a row is cut in steps of [`DFLASH_Q8_STEP_COLUMNS`] columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DFlashEncoding {
+    /// Interleaved `Q8_0`: [`DFLASH_Q8_STEP_BYTES`]-byte steps, rows in groups of [`INTERLEAVE_ROWS`]
+    /// ([`dflash_q8_step_offset`]).
+    Q8_0,
+    /// ggml's `block_q4_K` as a GGUF file stores it, row-major: [`DFLASH_Q4K_BLOCK_BYTES`]-byte blocks, a row's blocks
+    /// together and the rows one after another, every byte the file's.
+    Q4K,
+}
+
+/// Bytes of one ggml `block_q4_K` (256 columns of one row): its `f16` scale and minimum, twelve bytes of six-bit sub-block
+/// scales and minima, and 128 bytes of four-bit codes.
+pub const DFLASH_Q4K_BLOCK_BYTES: usize = 144;
+
+impl DFlashEncoding {
+    /// Bytes one step of 256 columns of one row occupies.
+    #[must_use]
+    pub const fn step_bytes(self) -> usize {
+        match self {
+            Self::Q8_0 => DFLASH_Q8_STEP_BYTES,
+            Self::Q4K => DFLASH_Q4K_BLOCK_BYTES,
+        }
+    }
+
+    /// The rows whose steps stand together, step by step: an interleave group, or one row of a row-major plane.
+    #[must_use]
+    pub const fn group_rows(self) -> usize {
+        match self {
+            Self::Q8_0 => INTERLEAVE_ROWS,
+            Self::Q4K => 1,
+        }
+    }
+
+    /// **The destination encoding an image whose projections are `self` declares** for its one tensor: interleaved
+    /// `Q8_0` ([`DFLASH_IMAGE_ENCODING`]) or `Q4_K` row-major ([`DFLASH_Q4K_IMAGE_ENCODING`]).
+    #[must_use]
+    pub const fn image_encoding(self) -> u32 {
+        match self {
+            Self::Q8_0 => DFLASH_IMAGE_ENCODING,
+            Self::Q4K => DFLASH_Q4K_IMAGE_ENCODING,
+        }
+    }
+}
+
 /// Where one matrix lies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DFlashPlacedMatrix {
     pub offset: usize,
     pub rows: usize,
     pub columns: usize,
+    pub encoding: DFlashEncoding,
 }
 
 impl DFlashPlacedMatrix {
     #[must_use]
     pub const fn bytes(&self) -> usize {
-        self.rows * (self.columns / DFLASH_Q8_STEP_COLUMNS) * DFLASH_Q8_STEP_BYTES
+        self.rows * (self.columns / DFLASH_Q8_STEP_COLUMNS) * self.encoding.step_bytes()
     }
 }
 
@@ -230,6 +287,8 @@ pub struct DFlashLayout {
     /// Where the card's part of the image ends: every matrix and vector lies before it.
     device: usize,
     total: usize,
+    /// How the projections are resident (every matrix but the convolutions' and the selector's).
+    projections: DFlashEncoding,
 }
 
 fn refused(reason: &str) -> ExecutionArtifactRefusal {
@@ -239,9 +298,18 @@ fn refused(reason: &str) -> ExecutionArtifactRefusal {
 }
 
 impl DFlashLayout {
-    /// Lays the image out for `shape`, refusing a shape the resident products cannot read: every
-    /// matrix's columns a whole number of steps and its rows a whole number of interleave groups.
+    /// Lays an image of interleaved `Q8_0` matrices out for `shape` ([`Self::with_projections`]).
     pub fn of(shape: &DFlashShape) -> ExecutionArtifactResult<Self> {
+        Self::with_projections(shape, DFlashEncoding::Q8_0)
+    }
+
+    /// Lays the image out for `shape` with its projections resident as `projections` (the convolutions' and the
+    /// selector's projections always `Q8_0`), refusing a shape the resident products cannot read: every matrix's
+    /// columns a whole number of steps and its rows a whole number of interleave groups.
+    pub fn with_projections(
+        shape: &DFlashShape,
+        projections: DFlashEncoding,
+    ) -> ExecutionArtifactResult<Self> {
         let d = shape.model_dim;
         let shaped = shape.layers > 0
             && !shape.target_layers.is_empty()
@@ -295,6 +363,7 @@ impl DFlashLayout {
             tables: Vec::new(),
             device: 0,
             total: 0,
+            projections,
         };
         for index in 0..shape.target_layers.len() {
             layout.matrix(DFlashMatrix::Context, index, d, d);
@@ -357,10 +426,17 @@ impl DFlashLayout {
 
     fn matrix(&mut self, kind: DFlashMatrix, index: usize, rows: usize, columns: usize) {
         let offset = self.align();
+        let encoding = match kind {
+            DFlashMatrix::MixerConv | DFlashMatrix::MlpConv | DFlashMatrix::SelectorProjection => {
+                DFlashEncoding::Q8_0
+            }
+            _ => self.projections,
+        };
         let placed = DFlashPlacedMatrix {
             offset,
             rows,
             columns,
+            encoding,
         };
         self.total += placed.bytes();
         self.matrices.push((kind, index, placed));
@@ -371,6 +447,12 @@ impl DFlashLayout {
         self.total += elements * 4;
         self.vectors
             .push((kind, index, DFlashPlacedVector { offset, elements }));
+    }
+
+    /// How the image's projections are resident.
+    #[must_use]
+    pub const fn projections(&self) -> DFlashEncoding {
+        self.projections
     }
 
     /// The image's length in bytes.
@@ -461,6 +543,15 @@ pub const DFLASH_SELECTOR_PROFILE_VERSION: u32 = 2;
 pub const DFLASH_IMAGE_TENSOR: &str = "dflash.image";
 /// The destination encoding the image declares: resident interleaved `Q8_0`.
 pub const DFLASH_IMAGE_ENCODING: u32 = 6;
+/// The destination encoding an image whose projections keep a GGUF file's `Q4_K` blocks declares: fixed code 3, `Q4_K`
+/// row-major (ADR-0012 amendment of 2026-12-19).
+pub const DFLASH_Q4K_IMAGE_ENCODING: u32 = 3;
+/// The profile version of an image whose projections are `Q4_K` row-major (ADR-0012 amendment of 2026-12-19): the layout
+/// rule of the version its shape alone names, every projection a `Q4_K` plane; its shape `TFDFSH06`.
+pub const DFLASH_Q4K_PROFILE_VERSION: u32 = 5;
+/// The metadata of an image whose projections are `Q4_K` row-major: this magic, then the shape as a `Q8_0` image's
+/// metadata encodes it (`TFDFSH01` to `TFDFSH05`).
+const Q4K_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH06";
 const SHAPE_MAGIC: &[u8; 8] = b"TFDFSH01";
 /// The metadata of a shape with a selector: version 1's fields, then the selector's rank and top k.
 const SELECTOR_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH02";
@@ -522,6 +613,16 @@ pub fn dflash_profile_version_of(shape: &DFlashShape) -> u32 {
     }
 }
 
+/// **The profile version an image of `shape` whose projections are `projections` loads under**: its shape's
+/// ([`dflash_profile_version_of`]) for `Q8_0` projections, [`DFLASH_Q4K_PROFILE_VERSION`] for `Q4_K` ones.
+#[must_use]
+pub fn dflash_image_profile_version(shape: &DFlashShape, projections: DFlashEncoding) -> u32 {
+    match projections {
+        DFlashEncoding::Q8_0 => dflash_profile_version_of(shape),
+        DFlashEncoding::Q4K => DFLASH_Q4K_PROFILE_VERSION,
+    }
+}
+
 /// **The profile a drafter of `shape` loads under** ([`dflash_profile_version_of`]).
 pub fn dflash_profile_of(shape: &DFlashShape) -> ExecutionArtifactResult<ProfileDescriptor> {
     dflash_profile_version(dflash_profile_version_of(shape))
@@ -541,6 +642,18 @@ pub fn dflash_profile_version(version: u32) -> ExecutionArtifactResult<ProfileDe
                 "tentaforge-dflash-profile",
                 4,
                 b"amd-dflash-drafter/4: amd-dflash-drafter/1's layout; shape TFDFSH05: TFDFSH03's fields, then a u32 count and the u32 words a draft never proposes, ascending",
+            )?,
+            schema_ref: content_hash("tentaforge-profile-schema", 1, DFLASH_PROFILE_NAME.as_bytes())?,
+        });
+    }
+    if version == DFLASH_Q4K_PROFILE_VERSION {
+        return Ok(ProfileDescriptor {
+            name: DFLASH_PROFILE_NAME.to_owned(),
+            version: DFLASH_Q4K_PROFILE_VERSION,
+            body_hash: content_hash(
+                "tentaforge-dflash-profile",
+                5,
+                b"amd-dflash-drafter/5: shape TFDFSH06, then a TFDFSH01 to TFDFSH05 shape; that shape's layout with every projection (context parts, context key and value, query, key, value, output, gate, up, down) ggml block_q4_K row-major, 144-byte blocks of 256 columns as the GGUF file stores them; convolution and selector projections q8_0 interleaved; f32 vectors; bf16 tables; 256-byte alignment",
             )?,
             schema_ref: content_hash("tentaforge-profile-schema", 1, DFLASH_PROFILE_NAME.as_bytes())?,
         });
@@ -582,6 +695,7 @@ pub fn is_dflash_profile(name: &str, version: u32) -> bool {
                 | DFLASH_SELECTOR_PROFILE_VERSION
                 | DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION
                 | DFLASH_UNPROPOSED_PROFILE_VERSION
+                | DFLASH_Q4K_PROFILE_VERSION
         )
 }
 
@@ -649,9 +763,50 @@ pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
     out
 }
 
-/// **Decodes a drafter load's metadata**, refusing anything that is not exactly one encoded shape
-/// whose layout the resident products can read.
+/// **Encodes the metadata of an image of `shape` whose projections are `projections`**: the shape's own encoding
+/// ([`encode_dflash_shape`]) for `Q8_0` projections, behind `TFDFSH06` for `Q4_K` ones.
+#[must_use]
+pub fn encode_dflash_image_shape(shape: &DFlashShape, projections: DFlashEncoding) -> Vec<u8> {
+    match projections {
+        DFlashEncoding::Q8_0 => encode_dflash_shape(shape),
+        DFlashEncoding::Q4K => {
+            let mut out = Q4K_SHAPE_MAGIC.to_vec();
+            out.extend_from_slice(&encode_dflash_shape(shape));
+            out
+        }
+    }
+}
+
+/// **Decodes a drafter load's metadata for a drafter pass that reads `Q8_0` projections only**: an image whose
+/// projections are `Q4_K` (`TFDFSH06`, profile version 5) is refused by name, anything else as
+/// [`decode_dflash_image_shape`] refuses it.
 pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape> {
+    match decode_dflash_image_shape(bytes)? {
+        (shape, DFlashEncoding::Q8_0) => Ok(shape),
+        (_, DFlashEncoding::Q4K) => Err(refused(
+            "the drafter's projections are resident Q4_K (TFDFSH06, profile version 5, a GGUF drafter's own blocks): \
+             this backend's drafter pass reads Q8_0 projections only",
+        )),
+    }
+}
+
+/// **Decodes a drafter load's metadata and how its projections are resident**, refusing anything that is not exactly one
+/// encoded shape whose layout the resident products can read.
+pub fn decode_dflash_image_shape(
+    bytes: &[u8],
+) -> ExecutionArtifactResult<(DFlashShape, DFlashEncoding)> {
+    match bytes.strip_prefix(Q4K_SHAPE_MAGIC.as_slice()) {
+        Some(inner) => {
+            let shape = decode_shape(inner)?;
+            DFlashLayout::with_projections(&shape, DFlashEncoding::Q4K)?;
+            Ok((shape, DFlashEncoding::Q4K))
+        }
+        None => Ok((decode_shape(bytes)?, DFlashEncoding::Q8_0)),
+    }
+}
+
+/// Decodes one encoded shape (`TFDFSH01` to `TFDFSH05`).
+fn decode_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape> {
     let malformed = || refused("the drafter metadata is malformed");
     let mut at = 0_usize;
     let mut take = |length: usize| -> ExecutionArtifactResult<&[u8]> {
@@ -795,25 +950,26 @@ pub struct DFlashBinding {
 /// metadata section.
 pub fn dflash_artifact(
     shape: &DFlashShape,
+    projections: DFlashEncoding,
     image_length: u64,
     leaves: Vec<ChunkDigest>,
     snapshot_hash: ContentHash,
     binding: &DFlashBinding,
 ) -> ExecutionArtifactResult<DFlashArtifact> {
-    let layout = DFlashLayout::of(shape)?;
+    let layout = DFlashLayout::with_projections(shape, projections)?;
     if image_length != layout.total_bytes() as u64 {
         return Err(refused("the image is not its layout's length"));
     }
-    let metadata = encode_dflash_shape(shape);
+    let metadata = encode_dflash_image_shape(shape, projections);
     let manifest = image_manifest(&ImageManifest {
-        profile: dflash_profile_of(shape)?,
+        profile: dflash_profile_version(dflash_image_profile_version(shape, projections))?,
         metadata: &metadata,
         image_length,
         leaves,
         snapshot_hash,
         binding,
         tensor_name: DFLASH_IMAGE_TENSOR,
-        encoding: DFLASH_IMAGE_ENCODING,
+        encoding: projections.image_encoding(),
         provenance: "dflash",
     })?;
     Ok(DFlashArtifact { manifest, metadata })
@@ -1000,17 +1156,20 @@ impl DFlashLayout {
         if rank.matrices.len() != self.matrices.len()
             || rank.vectors.len() != self.vectors.len()
             || rank.tables.len() != self.tables.len()
+            || rank.projections != self.projections
         {
             return Err(refused("the rank layout is not this layout's"));
         }
-        let group = INTERLEAVE_ROWS * DFLASH_Q8_STEP_BYTES;
         let mut copies = Vec::new();
         for ((kind, index, whole), (rank_kind, rank_index, cut)) in
             self.matrices.iter().zip(&rank.matrices)
         {
-            if kind != rank_kind || index != rank_index {
+            if kind != rank_kind || index != rank_index || whole.encoding != cut.encoding {
                 return Err(refused("the rank layout is not this layout's"));
             }
+            // an interleave group of `Q8_0` steps, or one row of a `Q4_K` plane, a step's bytes each
+            let rows_a_group = whole.encoding.group_rows();
+            let group = rows_a_group * whole.encoding.step_bytes();
             let steps = |placed: &DFlashPlacedMatrix| placed.columns / DFLASH_Q8_STEP_COLUMNS;
             let first_row = match kind {
                 DFlashMatrix::Query => share.query_rows.start,
@@ -1034,7 +1193,7 @@ impl DFlashLayout {
                     return Err(refused("a plane cut by columns names other rows"));
                 }
                 let first_step = first_column / DFLASH_Q8_STEP_COLUMNS;
-                for row_group in 0..whole.rows / INTERLEAVE_ROWS {
+                for row_group in 0..whole.rows / rows_a_group {
                     copies.push(DFlashCopy {
                         source: whole.offset + (row_group * steps(whole) + first_step) * group,
                         destination: cut.offset + row_group * steps(cut) * group,
@@ -1046,7 +1205,7 @@ impl DFlashLayout {
                     return Err(refused("a plane cut by rows past its rows"));
                 }
                 copies.push(DFlashCopy {
-                    source: whole.offset + (first_row / INTERLEAVE_ROWS) * steps(whole) * group,
+                    source: whole.offset + (first_row / rows_a_group) * steps(whole) * group,
                     destination: cut.offset,
                     length: cut.bytes(),
                 });
@@ -1472,7 +1631,7 @@ mod dflash_layout_tests {
                 .expect("version 2")
                 .body_hash
         );
-        assert!(dflash_profile_version(5).is_err());
+        assert!(dflash_profile_version(6).is_err());
         // the card's part: about 0.43 GB of `Q8_0` matrices; the two codebooks, 254 MB, stay on the host
         let layout = DFlashLayout::of(&shape).expect("a layout");
         assert_eq!(
@@ -1600,6 +1759,7 @@ mod dflash_layout_tests {
         };
         let artifact = dflash_artifact(
             &shape,
+            DFlashEncoding::Q8_0,
             length,
             leaves,
             hash(1),
@@ -1624,6 +1784,7 @@ mod dflash_layout_tests {
         assert!(
             dflash_artifact(
                 &shape,
+                DFlashEncoding::Q8_0,
                 length - 256,
                 Vec::new(),
                 hash(1),
@@ -1635,6 +1796,191 @@ mod dflash_layout_tests {
             )
             .is_err()
         );
+    }
+
+    /// **An image whose projections are `Q4_K` lays every projection out as row-major ggml blocks and crosses the
+    /// metadata whole** (ADR-0012 amendment of 2026-12-19): the context parts, the context key and value, the attention's
+    /// and the feed-forward's projections are `rows × columns / 256` blocks of 144 bytes, the convolutions' and the
+    /// selector's projections stay `Q8_0`; the metadata is `TFDFSH06` then the shape's own bytes, decoded back to the
+    /// shape and `Q4_K`; a drafter pass that reads `Q8_0` only is refused by name; the manifest names profile version 5
+    /// and fixed code 3, and an image of the `Q8_0` layout's length is refused.
+    ///
+    /// **Mutation caught:** a projection laid out as `Q8_0` (its bytes), a convolution laid out as `Q4_K`, the magic
+    /// dropped (the shape decodes as a `Q8_0` image), the refusal lost, or the manifest naming code 6 or version 2.
+    #[test]
+    fn a_q4k_image_lays_its_projections_out_as_the_files_blocks() {
+        let shape = DFlashShape {
+            conv_group: 16,
+            ..inco()
+        };
+        let q8 = DFlashLayout::of(&shape).expect("the Q8_0 layout");
+        let q4k =
+            DFlashLayout::with_projections(&shape, DFlashEncoding::Q4K).expect("the Q4_K layout");
+        assert_eq!(q8.projections(), DFlashEncoding::Q8_0);
+        assert_eq!(q4k.projections(), DFlashEncoding::Q4K);
+        assert_eq!(q8.matrices().len(), q4k.matrices().len());
+        for ((kind, index, eight), (_, _, four)) in q8.matrices().iter().zip(q4k.matrices()) {
+            let kept = matches!(
+                kind,
+                DFlashMatrix::MixerConv | DFlashMatrix::MlpConv | DFlashMatrix::SelectorProjection
+            );
+            assert_eq!((four.rows, four.columns), (eight.rows, eight.columns));
+            assert_eq!(eight.encoding, DFlashEncoding::Q8_0);
+            if kept {
+                assert_eq!(four.encoding, DFlashEncoding::Q8_0, "{kind:?} {index}");
+                assert_eq!(four.bytes(), eight.bytes());
+            } else {
+                assert_eq!(four.encoding, DFlashEncoding::Q4K, "{kind:?} {index}");
+                assert_eq!(four.bytes(), four.rows * four.columns / 256 * 144);
+            }
+            assert_eq!(four.offset % DFLASH_ALIGNMENT, 0);
+        }
+        assert!(q4k.device_bytes() < q8.device_bytes());
+        assert_eq!(
+            q4k.total_bytes() - q4k.device_bytes(),
+            q8.total_bytes() - q8.device_bytes()
+        );
+        let metadata = encode_dflash_image_shape(&shape, DFlashEncoding::Q4K);
+        assert_eq!(&metadata[..8], b"TFDFSH06");
+        assert_eq!(&metadata[8..], encode_dflash_shape(&shape).as_slice());
+        assert_eq!(
+            encode_dflash_image_shape(&shape, DFlashEncoding::Q8_0),
+            encode_dflash_shape(&shape)
+        );
+        assert_eq!(
+            decode_dflash_image_shape(&metadata).expect("decoded"),
+            (shape.clone(), DFlashEncoding::Q4K)
+        );
+        assert_eq!(
+            decode_dflash_image_shape(&encode_dflash_shape(&shape)).expect("decoded"),
+            (shape.clone(), DFlashEncoding::Q8_0)
+        );
+        let refusal = decode_dflash_shape(&metadata).expect_err("a Q8_0 reader refuses it");
+        assert!(refusal.to_string().contains("resident Q4_K"), "{refusal}");
+        let mut nested = Q4K_SHAPE_MAGIC.to_vec();
+        nested.extend_from_slice(&metadata);
+        assert!(decode_dflash_image_shape(&nested).is_err());
+        assert_eq!(
+            dflash_image_profile_version(&shape, DFlashEncoding::Q4K),
+            DFLASH_Q4K_PROFILE_VERSION
+        );
+        assert_eq!(
+            dflash_image_profile_version(&shape, DFlashEncoding::Q8_0),
+            DFLASH_SELECTOR_PROFILE_VERSION
+        );
+        let hash = |value: u8| {
+            ContentHash::new(
+                SchemaId::new("tentaforge-model-snapshot", 1).expect("id"),
+                [value; 32],
+            )
+        };
+        let binding = DFlashBinding {
+            id: "draft-v1".to_owned(),
+            version: 1,
+            hash: hash(2),
+        };
+        let length = q4k.total_bytes() as u64;
+        let leaves = vec![[7_u8; 32]; crate::chunk_count(length).expect("count")];
+        let artifact = dflash_artifact(
+            &shape,
+            DFlashEncoding::Q4K,
+            length,
+            leaves,
+            hash(1),
+            &binding,
+        )
+        .expect("an artifact");
+        let decoded = ExecutionManifest::decode(&artifact.manifest.encode().expect("encoded"))
+            .expect("decoded");
+        assert_eq!(decoded.profile.version, DFLASH_Q4K_PROFILE_VERSION);
+        assert!(is_dflash_profile(
+            &decoded.profile.name,
+            decoded.profile.version
+        ));
+        assert_eq!(
+            decoded.profile,
+            dflash_profile_version(DFLASH_Q4K_PROFILE_VERSION).expect("version 5")
+        );
+        assert_eq!(decoded.tensors[0].encoding, DFLASH_Q4K_IMAGE_ENCODING);
+        assert_eq!(artifact.metadata, metadata);
+        let q8_length = q8.total_bytes() as u64;
+        let leaves = vec![[7_u8; 32]; crate::chunk_count(q8_length).expect("count")];
+        assert!(
+            dflash_artifact(
+                &shape,
+                DFlashEncoding::Q4K,
+                q8_length,
+                leaves,
+                hash(1),
+                &binding
+            )
+            .is_err()
+        );
+    }
+
+    /// **A rank's cut of a `Q4_K` image copies its rows' and columns' whole blocks** (the drafter split by key heads
+    /// over a pair): every block of a query, key or value plane's rank rows, and every block of the output and down
+    /// planes' rank columns, is the whole image's same block; a rank layout of the other encoding is refused.
+    #[test]
+    fn a_rank_cut_of_a_q4k_image_copies_whole_blocks() {
+        let mut shape = mirai();
+        shape.model_dim = 512;
+        shape.hidden_dim = 1024;
+        shape.heads = 8;
+        shape.kv_heads = 2;
+        shape.head_dim = 64;
+        shape.target_layers = vec![1, 2];
+        shape.layers = 2;
+        shape.conv_group = 16;
+        let whole = DFlashLayout::with_projections(&shape, DFlashEncoding::Q4K).expect("whole");
+        let image: Vec<u8> = (0..whole.total_bytes())
+            .map(|at| (at.wrapping_mul(2_654_435_761) >> 7) as u8)
+            .collect();
+        let rank_shape = dflash_rank_shape(&shape, 2).expect("rank shape");
+        let rank = DFlashLayout::with_projections(&rank_shape, DFlashEncoding::Q4K).expect("rank");
+        let q8_rank = DFlashLayout::of(&rank_shape).expect("rank");
+        let shares = dflash_rank_shares(&shape, 2).expect("a pair");
+        assert!(whole.rank_copies(&q8_rank, &shares[0]).is_err());
+        let block = DFLASH_Q4K_BLOCK_BYTES;
+        for share in &shares {
+            let cut = cut_dflash_rank_image(&whole, &rank, share, &image).expect("cut");
+            assert_eq!(cut.len(), rank.total_bytes());
+            for layer in 0..2 {
+                let at = |layout: &DFlashLayout, kind| {
+                    layout.placed_matrix(kind, layer).expect("placed")
+                };
+                for (kind, first_row) in [
+                    (DFlashMatrix::Query, share.query_rows.start),
+                    (DFlashMatrix::Key, share.kv_rows.start),
+                    (DFlashMatrix::ContextValue, share.kv_rows.start),
+                ] {
+                    let (w, c) = (at(&whole, kind), at(&rank, kind));
+                    let row_bytes = w.columns / 256 * block;
+                    for row in 0..c.rows {
+                        assert_eq!(
+                            &cut[c.offset + row * row_bytes..][..row_bytes],
+                            &image[w.offset + (first_row + row) * row_bytes..][..row_bytes],
+                            "{kind:?} row {row}"
+                        );
+                    }
+                }
+                for (kind, first_column) in [
+                    (DFlashMatrix::Output, share.query_rows.start),
+                    (DFlashMatrix::Down, share.hidden.start),
+                ] {
+                    let (w, c) = (at(&whole, kind), at(&rank, kind));
+                    let (whole_blocks, cut_blocks) = (w.columns / 256, c.columns / 256);
+                    for row in 0..c.rows {
+                        assert_eq!(
+                            &cut[c.offset + row * cut_blocks * block..][..cut_blocks * block],
+                            &image[w.offset + (row * whole_blocks + first_column / 256) * block..]
+                                [..cut_blocks * block],
+                            "{kind:?} row {row}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

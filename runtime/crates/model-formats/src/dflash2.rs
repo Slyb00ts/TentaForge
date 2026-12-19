@@ -466,6 +466,17 @@ impl<'a> Bf16Matrix<'a> {
         }
     }
 
+    /// **A matrix over `bytes` another container holds** (a GGUF drafter's BF16 tensors): `rows × columns`
+    /// little-endian BF16 words, row-major, or nothing where `bytes` is not exactly that long.
+    #[must_use]
+    pub fn over(rows: usize, columns: usize, bytes: &'a [u8]) -> Option<Self> {
+        (rows.checked_mul(columns)?.checked_mul(2)? == bytes.len()).then_some(Self {
+            rows,
+            columns,
+            bytes,
+        })
+    }
+
     #[must_use]
     pub const fn rows(&self) -> usize {
         self.rows

@@ -1074,7 +1074,8 @@ impl DrafterImage {
     /// The destination encoding the image's one weights tensor declares.
     const fn destination(&self) -> u32 {
         match self {
-            Self::DFlash(_) | Self::DSpine(_) => tenta_serving::dflash::DFLASH_IMAGE_ENCODING,
+            Self::DFlash(image) => image.destination_encoding(),
+            Self::DSpine(_) => tenta_serving::dflash::DFLASH_IMAGE_ENCODING,
             Self::Mtp(_) => tenta_serving::mtp::MTP_IMAGE_ENCODING,
         }
     }
