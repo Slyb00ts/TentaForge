@@ -383,6 +383,20 @@ impl MuseGlimmerShare {
         (self.feed_forward.end - self.feed_forward.start) as u32
     }
 
+    /// **The rank's sequence slice on the grid** (`None` where the group is cut by key heads alone, and on one card): its
+    /// slice of its key-head group's two, and the heads whose slices' records it folds and projects; every layer is cut
+    /// alike (Muse Glimmer's two kinds have one key-head count), so both kinds are sliced.
+    pub(crate) fn rank_slice(&self) -> Option<super::RankSlice> {
+        let place = &self.attention;
+        place.sliced().then(|| super::RankSlice {
+            slice: place.slice as u32,
+            slices: place.slices as u32,
+            own_first: place.output.start as u32,
+            own_heads: self.projected_heads(),
+            kinds: [true, true],
+        })
+    }
+
     /// **The rows of the q|k|v|gate plane and where each part begins**: `(rows, key, value, gate)` (on one card of the
     /// 30B: 8,704, 4,096, 4,352 and 4,608).
     pub(crate) const fn query_plane(&self) -> (u32, u32, u32, u32) {
@@ -704,6 +718,7 @@ pub(crate) fn muse_glimmer_step_buffer_sizes(
         ..*limits
     };
     let mut sizes = buffer_sizes(&widths, limits, target, rows).to_vec();
+    sizes.extend(slice_buffer_sizes(&share, rows));
     for lane in 1..lanes.lanes().len() {
         sizes.extend(super::layered::lane_buffer_sizes(&at, stride(lane)?));
     }
@@ -766,6 +781,46 @@ pub(crate) fn muse_glimmer_weight_sizes(
     Some(sizes)
 }
 
+/// **A grid rank's slice records and their fold** (ADR-0049 amendment of 2026-12-19, decision 1): each layer's attention
+/// over the rank's slice leaves every (row, head)'s record of its key-head group's sixteen query heads, the heads it
+/// projects in `own` (`[row][own_heads][record]`) and its pair peer's in `peer`; the pair's gather by columns lays both
+/// ranks' `peer` rows side by side in `whole` (rank `2k + c`'s at `c` times a `peer` row), and the fold
+/// (`paged_flash_split::paged_flash_fold_slices_f32`, `fold`) reads the rank's own heads of each slice in slice order.
+#[expect(
+    dead_code,
+    reason = "the four-card grid (TF-P02-141) folds its slices by them once its attention runs sliced"
+)]
+struct MuseGlimmerSlices {
+    rank: super::RankSlice,
+    own: DeviceBuffer,
+    peer: DeviceBuffer,
+    whole: DeviceBuffer,
+    fold: Function,
+    _modules: Vec<Arc<LoadedModule>>,
+}
+
+/// **The bytes of a grid rank's record arrays for `rows` rows** ([`MuseGlimmerSlices`]: `own`, `peer`, `whole`), a
+/// record a head of the share's width (`paged_flash_split::slice_record_floats`), the share's attended query heads less
+/// the heads it projects its peer's; none for a share that is not sliced. What the build allocates and the working set
+/// prices beside [`buffer_sizes`].
+fn slice_buffer_sizes(share: &MuseGlimmerShare, rows: usize) -> Vec<u64> {
+    if !share.attention.sliced() {
+        return Vec::new();
+    }
+    let record = 4 * u64::from(
+        crate::emitter::kernels::paged_flash_split::slice_record_floats(share.head_width),
+    );
+    let own = u64::from(share.projected_heads());
+    let peer = u64::from(share.query_heads()).saturating_sub(own);
+    let rows = rows as u64;
+    let slices = share.attention.slices as u64;
+    vec![
+        rows * own * record,
+        rows * peer * record,
+        rows * peer * record * slices,
+    ]
+}
+
 /// **Muse Glimmer's own part of a dense engine** ([`DenseProgram::MuseGlimmer`]).
 #[expect(
     dead_code,
@@ -794,6 +849,8 @@ pub(super) struct MuseGlimmerPart {
     logit_scale: f32,
     skip_from: usize,
     buffers: MuseGlimmerBuffers,
+    /// A grid rank's slice records and fold (`None` on one card and on a pair).
+    slices: Option<MuseGlimmerSlices>,
     lanes: LayeredLanes,
     shape: DenseShape,
 }
@@ -1029,6 +1086,75 @@ impl DenseEngine {
         }
     }
 
+    /// **A grid rank's fold of a layer's attention** (ADR-0049 amendment of 2026-12-19, decision 1) over `m` rows: the
+    /// pair's gather by columns of each rank's records of the other's heads (ranks `2k` and `2k + 1` alone), then the
+    /// fold of the rank's own heads' records of both slices in slice order
+    /// (`paged_flash_split::paged_flash_fold_slices_f32`) into its attended rows (`[m][own_heads · head]` of the
+    /// attention buffer), the bits of the shared rule's `partition::combine_slice_records` over the base-2 maxima, as a
+    /// Gemma 4 pair's. The forward pass calls it after a layer's sliced attention, before the gate product.
+    ///
+    /// # Errors
+    /// A rank not cut in slices, or what the exchange or the driver refuses.
+    #[expect(
+        dead_code,
+        reason = "the four-card grid (TF-P02-141) folds each layer's slices by it once its attention runs sliced"
+    )]
+    pub(super) fn muse_glimmer_fold_slices(&self, muse: &MuseGlimmerPart, m: u32) -> R<()> {
+        use crate::driver::Arg;
+        use crate::emitter::kernels::paged_flash_split;
+        let records = muse
+            .slices
+            .as_ref()
+            .ok_or("a fold of slices on a rank not cut in sequence slices")?;
+        let group = self
+            .group
+            .as_ref()
+            .ok_or("a layer cut in sequence slices off a tensor group")?;
+        let head = muse.share.head_width;
+        let words = paged_flash_split::slice_record_floats(head);
+        let own_heads = records.rank.own_heads;
+        let peer_heads = muse.share.query_heads() - own_heads;
+        let peer_bytes = peer_heads * words * 4;
+        group.exchange.borrow_mut().gather_columns(
+            &[crate::engine::ColumnField {
+                own: &records.peer,
+                whole: &records.whole,
+                bytes: peer_bytes,
+            }],
+            m,
+            Some(&self.stream),
+        )?;
+        // the pair peer's records of this rank's heads: its block of each gathered row
+        let theirs = super::layered::view_from(
+            &records.whole,
+            muse.share.peer_slice() * peer_bytes as usize,
+        )?;
+        let own = super::layered::view_from(&records.own, 0)?;
+        let (own_pitch, whole_pitch) = (own_heads * words, 2 * peer_heads * words);
+        let ((first, first_pitch), (second, second_pitch)) = if records.rank.slice == 0 {
+            ((&own, own_pitch), (&theirs, whole_pitch))
+        } else {
+            ((&theirs, whole_pitch), (&own, own_pitch))
+        };
+        let config = paged_flash_split::paged_flash_combine_launch_config(m, own_heads, head)
+            .ok_or("the fold of slices' launch")?;
+        records.fold.launch(
+            config.grid,
+            config.block,
+            0,
+            &[
+                Arg::View(first),
+                Arg::View(second),
+                Arg::Ptr(&muse.buffers.attention),
+                Arg::U32(first_pitch),
+                Arg::U32(second_pitch),
+                Arg::U32(own_heads),
+            ],
+            Some(&self.stream),
+        )?;
+        Ok(())
+    }
+
     /// **Muse Glimmer's program cut, for its weights to be placed as they arrive** ([`EngineCut`]): every buffer
     /// allocated and the engine assembled on `card` under `limits`, its matrices named in the cut's fill as one-run
     /// planes (the q|k|v|gate and gate|up planes fused), its word table as stored and its vectors as `f32`; a pool of
@@ -1084,8 +1210,17 @@ impl DenseEngine {
                     return Err(EngineError(MUSE_GLIMMER_RANK_REFUSED.to_owned()));
                 }
                 let share = MuseGlimmerShare::of(block, place.exchange.ranks(), place.rank)?;
+                if place.slice != share.rank_slice() {
+                    return Err(EngineError(format!(
+                        "rank {} of {} is placed in slice {:?}, not its share's {:?}",
+                        place.rank,
+                        place.exchange.ranks(),
+                        place.slice,
+                        share.rank_slice()
+                    )));
+                }
                 // a rank of the grid (past two cards) attends a sequence slice its peer's records are folded with
-                if place.slice.is_some() || share.attention.slices > 1 {
+                if share.attention.sliced() {
                     return Err(EngineError(MUSE_GLIMMER_SLICES_REFUSED.to_owned()));
                 }
                 share
@@ -1248,6 +1383,40 @@ impl DenseEngine {
         let at = |rows: usize| buffer_sizes(&widths, &limits, Some(t), rows);
         let buffers =
             MuseGlimmerBuffers::new(card, &at(floor.max_rows), &at(limits.max_rows), &mut tails)?;
+        let slices = share
+            .rank_slice()
+            .map(|rank| -> R<MuseGlimmerSlices> {
+                let (low, high) = (
+                    slice_buffer_sizes(&share, floor.max_rows),
+                    slice_buffer_sizes(&share, limits.max_rows),
+                );
+                let mut each = low
+                    .iter()
+                    .zip(&high)
+                    .map(|(low, bytes)| tails.zeros(card, *low, *bytes));
+                let mut next =
+                    || -> R<DeviceBuffer> { each.next().ok_or("a record array past the sizes")? };
+                let (own, peer, whole) = (next()?, next()?, next()?);
+                let mut modules = Vec::new();
+                let fold = load_kernel(
+                    card,
+                    e(
+                        crate::emitter::kernels::paged_flash_split::paged_flash_fold_slices_f32(
+                            t, head,
+                        ),
+                    )?,
+                    &mut modules,
+                )?;
+                Ok(MuseGlimmerSlices {
+                    rank,
+                    own,
+                    peer,
+                    whole,
+                    fold,
+                    _modules: modules,
+                })
+            })
+            .transpose()?;
         let layered_lanes = LayeredLanes::cut(card, &lanes, tiles, (&floor, &limits), &mut tails)?;
         let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let frequencies = half_frequencies(head as usize, f32::from_bits(block.rope_base_bits));
@@ -1278,6 +1447,7 @@ impl DenseEngine {
             logit_scale: f32::from_bits(block.logit_scale_bits),
             skip_from: skip_from(&metadata.shape).unwrap_or(count),
             buffers,
+            slices,
             lanes: layered_lanes,
             shape,
         };

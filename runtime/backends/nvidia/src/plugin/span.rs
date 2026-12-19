@@ -4996,7 +4996,8 @@ pub(crate) fn muse_glimmer_tensor_placement(
     )
     .map_err(|e| e.to_string())?;
     let exchange =
-        crate::tp::muse_glimmer_group::muse_glimmer_exchange_bytes(&whole, &limits, ranks);
+        crate::tp::muse_glimmer_group::muse_glimmer_exchange_bytes(&whole, &limits, &block, ranks)
+            .map_err(|e| e.0)?;
     let rows_of = |shape: &tenta_core_types::ModelShape| {
         tenta_pool_runtime::KvRows::of(shape)
             .and_then(|rows| {

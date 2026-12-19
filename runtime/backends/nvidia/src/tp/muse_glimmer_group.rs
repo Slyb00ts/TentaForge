@@ -17,11 +17,12 @@
 
 use std::sync::Arc;
 
-use tenta_execution_artifact::ResidentMetadata;
+use tenta_execution_artifact::{MuseGlimmerMetadata, ResidentMetadata};
 use tenta_tensor_parallel::residency::ShardModel;
 
 use super::layered_group::LayeredRankCut;
 use super::{TensorGroup, exchange, exchange_capacity};
+use crate::dense::muse_glimmer::MuseGlimmerShare;
 use crate::dense::{DenseEngine, DenseRankPlace, Gemma4Source};
 use crate::driver::Card;
 use crate::engine::{EngineError, EngineLimits};
@@ -29,14 +30,44 @@ use crate::weight_fill::Pulled;
 
 type R<T> = Result<T, EngineError>;
 
-/// **The device bytes one rank's exchange of a Muse Glimmer group allocates**: a partial row of the hidden width at the
-/// pass's rows ([`exchange_capacity`]), as [`TensorGroup::from_muse_glimmer`] cuts it.
+/// **The elements one rank's exchange of a Muse Glimmer group carries**: a partial row of the hidden width at the
+/// pass's rows ([`exchange_capacity`]), and on the grid of four a row's records of the heads its pair peer projects
+/// (`paged_flash_split::slice_record_floats`), which the pair's gather by columns moves.
+///
+/// # Errors
+/// A rank the shared partition refuses.
+pub(crate) fn muse_glimmer_exchange_capacity(
+    shape: &crate::engine::EngineShape,
+    limits: &EngineLimits,
+    block: &MuseGlimmerMetadata,
+    ranks: usize,
+) -> R<usize> {
+    let partials = exchange_capacity(shape, limits);
+    let share = MuseGlimmerShare::of(block, ranks, 0)?;
+    if !share.attention.sliced() {
+        return Ok(partials);
+    }
+    let peer = (share.query_heads() - share.projected_heads()) as usize;
+    let record =
+        crate::emitter::kernels::paged_flash_split::slice_record_floats(block.head_width) as usize;
+    Ok(partials.max(limits.max_rows * peer * record))
+}
+
+/// **The device bytes one rank's exchange of a Muse Glimmer group allocates** ([`muse_glimmer_exchange_capacity`]), as
+/// [`TensorGroup::from_muse_glimmer`] cuts it.
+///
+/// # Errors
+/// A rank the shared partition refuses.
 pub(crate) fn muse_glimmer_exchange_bytes(
     shape: &crate::engine::EngineShape,
     limits: &EngineLimits,
+    block: &MuseGlimmerMetadata,
     ranks: usize,
-) -> u64 {
-    exchange::rank_bytes(exchange_capacity(shape, limits), ranks)
+) -> R<u64> {
+    Ok(exchange::rank_bytes(
+        muse_glimmer_exchange_capacity(shape, limits, block, ranks)?,
+        ranks,
+    ))
 }
 
 impl TensorGroup<DenseEngine> {
@@ -70,7 +101,11 @@ impl TensorGroup<DenseEngine> {
         let shape = crate::plugin::muse_glimmer_engine_of(&metadata.shape, block)
             .map_err(|refusal| EngineError(refusal.to_string()))?;
         let wire = exchange::wire_for(ranks, wanted);
-        let exchanges = exchange::flag_group(cards, exchange_capacity(&shape, &limits), wire)?;
+        let exchanges = exchange::flag_group(
+            cards,
+            muse_glimmer_exchange_capacity(&shape, &limits, block, ranks)?,
+            wire,
+        )?;
         let mut built = Vec::with_capacity(ranks);
         for (rank, (card, exchange)) in cards.iter().zip(exchanges).enumerate() {
             let cut = LayeredRankCut::of(model, metadata, rank, ranks)?;
@@ -79,7 +114,8 @@ impl TensorGroup<DenseEngine> {
                 whole_attention: None,
                 rank,
                 replicated_key_heads: false,
-                slice: None,
+                // the grid's sequence slice, the share's own (none on a pair)
+                slice: MuseGlimmerShare::of(block, ranks, rank)?.rank_slice(),
             };
             let mut held = Vec::new();
             let engine = DenseEngine::cut_muse_glimmer(
