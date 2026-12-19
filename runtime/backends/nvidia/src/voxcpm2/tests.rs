@@ -1292,8 +1292,8 @@ fn launch_of(q4k: bool, tile: StepTile, k: u32, n: u32, m: u32) -> Option<Launch
 /// **Each weight form's step tiles answer the same bits** (the Q8 step product's and its `Q4_K` form's `tiny`, `small`,
 /// narrow, `wide`, `pairs`, `pairs half`, `pairs half short` and `pairs long` tiles) on VoxCPM2's shapes, so a row's answer is its own
 /// whatever rows its launch holds and whichever tile its row count picks; the `Q4_K` form's answers are the shared
-/// definition's (`tenta_voxcpm2::q4k_step::row_product`) within its bound, on noise and on the telling activations of
-/// the rows sampled, so no tile reads a weight rounded to half.
+/// definition's (`tenta_voxcpm2::q4k_step::row_product`) within its bound, on noise, on the telling activations of
+/// the rows sampled and on sixteen one-hot probe columns over every row, so no tile reads a weight rounded to half.
 #[test]
 #[ignore = "a card test"]
 fn the_step_tiles_answer_the_same_bits() {
@@ -1362,7 +1362,9 @@ fn the_step_tiles_answer_the_same_bits() {
             );
             if q4k {
                 // the definition, on a sample of tokens and rows
-                use tenta_voxcpm2::q4k_step::{Q4kRowProduct, row_product, telling_activations};
+                use tenta_voxcpm2::q4k_step::{
+                    probe, row_product, telling_activations, widest_bound,
+                };
                 let steps_a_row = k / 256;
                 let mut worst = 0.0f64;
                 for token in [0usize, 1, 37, 300, m - 1] {
@@ -1373,7 +1375,7 @@ fn the_step_tiles_answer_the_same_bits() {
                     for row in (0..n).step_by(97).chain([n - 1]) {
                         let want = row_product(&steps, steps_a_row, row, &token_x).expect("a row");
                         let got = reference[token * n + row];
-                        worst = worst.max(want.error(got));
+                        worst = worst.max(want.error(got) / want.bound());
                         assert!(
                             want.holds(got),
                             "q4k k {k} n {n}: token {token} row {row} {got} against {} ({:.2e} of {})",
@@ -1419,7 +1421,7 @@ fn the_step_tiles_answer_the_same_bits() {
                         telling_activations(&steps, steps_a_row, *row).expect("the activations");
                     let want = row_product(&steps, steps_a_row, *row, &x).expect("a row");
                     let got = told_got[slot * n + row];
-                    worst = worst.max(want.error(got));
+                    worst = worst.max(want.error(got) / want.bound());
                     assert!(
                         want.holds(got),
                         "q4k k {k} n {n}: row {row} on its telling activations {got} against {} ({:.2e})",
@@ -1427,9 +1429,53 @@ fn the_step_tiles_answer_the_same_bits() {
                         want.error(got)
                     );
                 }
+                // sixteen one-hot tokens, a column each: every row answers its weight within the probe's bound
+                let columns: Vec<usize> = (0..16).map(|i| (i * 389 + 5) % k).collect();
+                let mut probed = vec![0u8; columns.len() * k * 2];
+                for (slot, col) in columns.iter().enumerate() {
+                    let at = (slot * k + col) * 2;
+                    probed[at..at + 2].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+                }
+                let probed_x = upload(&card, &probed).expect("probed");
+                let probed_out = card.alloc(columns.len() * n * 4).expect("probed out");
+                launch(
+                    tile_of(&kernels, q4k, StepTile::Narrow),
+                    q8_gemm_f16::f16_launch_config(k as u32, n as u32, columns.len() as u32),
+                    &[
+                        Arg::Ptr(&weights),
+                        Arg::Ptr(&probed_x),
+                        Arg::Ptr(&probed_out),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(columns.len() as u32),
+                    ],
+                    &stream,
+                )
+                .expect("launch");
+                stream.synchronize().expect("sync");
+                let probed_got = read_at(&probed_out, 0, columns.len() * n);
+                let mut worst_probe = 0.0f64;
+                for (slot, col) in columns.iter().enumerate() {
+                    let x = probe(steps_a_row, *col).expect("a column");
+                    for row in 0..n {
+                        let want = row_product(&steps, steps_a_row, row, &x).expect("a row");
+                        let got = probed_got[slot * n + row];
+                        if want.size > 0.0 {
+                            worst_probe = worst_probe.max(want.error(got) / want.bound());
+                        }
+                        assert!(
+                            want.holds(got),
+                            "q4k k {k} n {n}: row {row} probed at {col} {got} against {} ({:.2e} of {:.2e})",
+                            want.value,
+                            want.error(got),
+                            want.bound()
+                        );
+                    }
+                }
                 eprintln!(
-                    "q4k k {k} n {n}: within {worst:.2e} of the definition's size (bound {:.2e})",
-                    Q4kRowProduct::BOUND
+                    "q4k k {k} n {n}: at most {worst:.3} of a row's bound (the widest {:.2e}), probes at most \
+                     {worst_probe:.3} of theirs",
+                    widest_bound(k)
                 );
             }
             let wide = run(

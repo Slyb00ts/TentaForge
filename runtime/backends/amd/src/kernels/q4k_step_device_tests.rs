@@ -94,7 +94,7 @@ fn differing(got: &[f32], want: &[f32]) -> usize {
 /// product shapes over the shared `q4k_step::sample_plane`, at 16, 32, 64, 128, 256 and 1,024 tokens through
 /// `q4k_step_product`, each pass's rows the bits of the 1,024-token pass; the micro and narrow tiles forced over the
 /// 1,024 tokens; each of the first eight tokens alone in a one-row pass's sixteen-row tile (other values past it), that
-/// token's row of the widest pass; every sampled row and token within `Q4kRowProduct::BOUND` of `row_product`; and
+/// token's row of the widest pass; every sampled row and token within `Q4kRowProduct::bound` of `row_product`; and
 /// three rows of each shape against their own `telling_activations` (one token a row in one sixteen-row pass), which a
 /// tile reading a weight rounded to half misses by two orders. A seat's row is then the same bits alone and inside any
 /// round.
@@ -219,7 +219,7 @@ fn q4k_step_tiles_answer_one_bits() {
             "q4k_step shape=\"{name}\" rows={rows} columns={columns} finite={finite} worst_noise={worst:.3e} \
              worst_telling={worst_telling:.3e} bound={:.3e} missed={missed} widths_against_the_widest={widths_differing} \
              tiles_against_the_widest={tiles_differing} row_alone_against_the_widest={alone_differing}",
-            q4k_step::Q4kRowProduct::BOUND
+            q4k_step::widest_bound(columns)
         );
         assert!(finite, "{name}");
         assert_eq!(
