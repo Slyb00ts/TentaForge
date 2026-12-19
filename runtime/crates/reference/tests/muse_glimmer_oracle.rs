@@ -1,29 +1,43 @@
 // =============================================================================
 // File: muse_glimmer_oracle.rs
-// Description: The Muse Glimmer f32 oracle on the real Muse Glimmer 1.5 30B releases: the UD-Q4_K_XL GGUF's greedy
-//              continuation of a short prompt, llama.cpp's on the same file, and the goldens of three chat prompts on
-//              the BF16 release and the GGUF (each step's token and its eight highest logits).
+// Description: The Muse Glimmer f32 oracle on the real Muse Glimmer 1.5 30B releases: each GGUF's greedy continuation
+//              of a short prompt, llama.cpp's on the same file, and the goldens of three chat prompts on Meta's INT4
+//              GGUF, the BF16 release and unsloth's UD-Q4_K_XL GGUF (each step's token and its eight highest logits).
 // Example: cargo test --release -p tenta-reference --test muse_glimmer_oracle -- --ignored --nocapture
 // =============================================================================
 
 //! **The goldens** (`evidence/TF-P02-141/muse-glimmer-oracle-goldens.txt`) are what a backend's port is checked
-//! against: on the GGUF it serves, its greedy tokens beside the oracle's and its logits within the oracle bound of
-//! its products; on the BF16 release, how far a quantized release's answer stands from the model's own. Each line is
-//! `<release> <prompt> <step> <token> <id>:<logit> ...` (the eight highest capped logits, highest first, to six
-//! significant digits), step 0 the prompt's last position. The prompts are the release's chat template over one user
-//! turn (`transformers` 5.26, `current_date=None`, `reasoning_effort="low"`): a capital, a Polish poem, a Python
-//! function; they share the template's 135-token system turn.
+//! against. **The reference file is Meta's** `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`: the quantization-aware-trained INT4
+//! weights stored as `Q4_K` without loss. Four sets:
+//!
+//! - `int4-q4_k`: Meta's file, exact activations, the golden of a backend's exact road;
+//! - `int4-q4_k-int8`: Meta's file under per-token INT8 activations (Meta's recipe, the owner's serving default);
+//! - `ud-q4_k_xl`: unsloth's `UD-Q4_K_XL`, which rounds the same scales again, a second file's check;
+//! - `bf16`: the release, the teacher of the quantization-aware training: how far a quantized answer stands from it.
+//!
+//! On the GGUF a backend serves, its greedy tokens are held beside the oracle's and its logits within the oracle bound
+//! of its products. Each line is `<release> <prompt> <step> <token> <id>:<logit> ...` (the eight highest capped logits,
+//! highest first, to six decimals), step 0 the prompt's last position. The prompts are the release's chat template over
+//! one user turn (`transformers` 5.26, `current_date=None`, `reasoning_effort="low"`): a capital, a Polish poem, a
+//! Python function; they share the template's 135-token system turn.
 
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
 use tenta_reference::gguf::ReferenceGguf;
-use tenta_reference::muse_glimmer::MuseGlimmerModel;
+use tenta_reference::muse_glimmer::{ActivationReading, MuseGlimmerModel};
 use tenta_reference::safetensors::ReferenceSafetensors;
 
+/// **The reference GGUF**, Meta's INT4 release as `Q4_K` (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, revision
+/// `916bf4e6737f6e99751310a7d4c569f21da516aa`, 15,686,273,440 bytes, SHA-256
+/// `ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91`).
+fn meta_file() -> &'static str {
+    tenta_test_models::path("muse-glimmer/meta-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+}
+
 /// The UD-Q4_K_XL release (unsloth, revision `2f2d818a542e31d00203291df69713c8fbbf11bf`, 15,686,273,120 bytes).
-fn gguf_file() -> &'static str {
+fn unsloth_file() -> &'static str {
     tenta_test_models::path("muse-glimmer/gguf/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
 }
 
@@ -38,8 +52,8 @@ const GOLDENS: &str =
 /// `<|begin_of_text|>The capital of France is`, as the release's `tokenizer.json` encodes it.
 const PROMPT: [u32; 6] = [200_000, 954, 7963, 323, 11698, 373];
 
-/// **The greedy continuation**, ` Paris. The capital of France is Paris`: llama.cpp 8f3abefc's on the same file
-/// (`llama-completion --temp 0 -n 8`) is the same text, token for token.
+/// **The greedy continuation**, ` Paris. The capital of France is Paris`, on either GGUF: llama.cpp 8f3abefc's on the
+/// same file (`llama-completion --temp 0 -n 8`) is the same text, token for token.
 const GREEDY: [u32; 8] = [13_796, 26, 589, 7963, 323, 11_698, 373, 13_796];
 
 /// The template's system turn, which every chat prompt begins with.
@@ -72,6 +86,13 @@ const TURNS: [&[u32]; 3] = [
 
 /// Greedy steps after each prompt.
 const STEPS: usize = 32;
+
+/// The gap between a row's two highest logits.
+fn margin(row: &[f32]) -> f32 {
+    let mut sorted = row.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    sorted[0] - sorted[1]
+}
 
 fn argmax(row: &[f32]) -> u32 {
     let best = row
@@ -158,38 +179,87 @@ fn hold(release: &str, computed: &[String]) {
     }
 }
 
-#[test]
-#[ignore = "reads the 15.7 GB GGUF and runs the 30B model on the CPU oracle; run with --ignored --release"]
-fn the_oracle_continues_a_prompt_on_the_gguf() {
+/// Each GGUF's greedy continuation of [`PROMPT`], its products' inputs read as `activations`.
+fn continuation(path: &str, activations: ActivationReading) -> Vec<u32> {
     let start = Instant::now();
-    let file = ReferenceGguf::open(gguf_file()).expect("the GGUF");
-    let model = MuseGlimmerModel::load_gguf(&file).expect("the model");
-    eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f64());
+    let file = ReferenceGguf::open(path).expect("the GGUF");
+    let model = MuseGlimmerModel::load_gguf(&file)
+        .expect("the model")
+        .with_activations(activations);
     let mut session = model.session();
     let steps = session.feed(&model, &PROMPT).expect("the prompt");
-    let mut token = argmax(&steps.last().expect("a step").logits);
+    let last = &steps.last().expect("a step").logits;
+    let mut token = argmax(last);
     let mut picked = vec![token];
+    let mut margins = vec![margin(last)];
     for _ in 1..8 {
         let step = session.feed(&model, &[token]).expect("a step");
         token = argmax(&step[0].logits);
         picked.push(token);
+        margins.push(margin(&step[0].logits));
     }
     eprintln!(
-        "greedy {picked:?} after {:.1} s",
+        "{path} ({activations:?}): greedy {picked:?}, top-two margins {margins:?}, after {:.1} s",
         start.elapsed().as_secs_f64()
     );
-    assert_eq!(picked, GREEDY);
+    picked
 }
 
-/// **The GGUF's goldens.**
+#[test]
+#[ignore = "reads both 15.7 GB GGUFs and runs the 30B model on the CPU oracle; run with --ignored --release"]
+fn the_oracle_continues_a_prompt_on_each_gguf() {
+    assert_eq!(continuation(meta_file(), ActivationReading::Exact), GREEDY);
+    assert_eq!(
+        continuation(unsloth_file(), ActivationReading::Exact),
+        GREEDY
+    );
+}
+
+/// **Meta's recipe's continuation**, ` Paris. The capital of Italy is Rome`: the reference GGUF under per-token INT8
+/// activations (the owner's serving default, 2026-12-19) parts from [`GREEDY`] at its sixth token, where the exact
+/// reading's two highest logits stand 0.0175 apart (`France` before `Italy`); INT8's stand 0.112 apart the other way.
+const GREEDY_INT8: [u32; 8] = [13_796, 26, 589, 7963, 323, 26_049, 373, 30_827];
+
+/// **Meta's recipe continues as frozen** ([`GREEDY_INT8`]): a backend serving the INT8 road holds its greedy tokens to
+/// these, the exact road's to [`GREEDY`].
+#[test]
+#[ignore = "reads the 15.7 GB GGUF and runs the 30B model on the CPU oracle; run with --ignored --release"]
+fn the_int8_reading_continues_a_prompt_as_frozen() {
+    assert_eq!(
+        continuation(meta_file(), ActivationReading::Int8PerToken),
+        GREEDY_INT8
+    );
+}
+
+/// **The reference GGUF's goldens.**
 #[test]
 #[ignore = "reads the 15.7 GB GGUF and runs three prompts on the CPU oracle; run with --ignored --release"]
-fn the_ggufs_goldens_hold() {
-    let file = ReferenceGguf::open(gguf_file()).expect("the GGUF");
+fn the_reference_ggufs_goldens_hold() {
+    let file = ReferenceGguf::open(meta_file()).expect("the GGUF");
+    let model = MuseGlimmerModel::load_gguf(&file).expect("the model");
+    hold("int4-q4_k", &goldens("int4-q4_k", &model));
+}
+
+/// **The reference GGUF's goldens under Meta's recipe** (`int4-q4_k-int8`, [`ActivationReading::Int8PerToken`]): what a backend
+/// serving the INT8 road, the owner's default, holds its logits to.
+#[test]
+#[ignore = "reads the 15.7 GB GGUF and runs three prompts on the CPU oracle; run with --ignored --release"]
+fn the_int8_goldens_hold() {
+    let file = ReferenceGguf::open(meta_file()).expect("the GGUF");
+    let model = MuseGlimmerModel::load_gguf(&file)
+        .expect("the model")
+        .with_activations(ActivationReading::Int8PerToken);
+    hold("int4-q4_k-int8", &goldens("int4-q4_k-int8", &model));
+}
+
+/// **The second GGUF's goldens**, unsloth's.
+#[test]
+#[ignore = "reads the 15.7 GB GGUF and runs three prompts on the CPU oracle; run with --ignored --release"]
+fn the_unsloth_ggufs_goldens_hold() {
+    let file = ReferenceGguf::open(unsloth_file()).expect("the GGUF");
     let model = MuseGlimmerModel::load_gguf(&file).expect("the model");
     hold("ud-q4_k_xl", &goldens("ud-q4_k_xl", &model));
 }
-
 /// **The BF16 release's goldens** (about 62 GB of host memory: every matrix held as its BF16 words).
 #[test]
 #[ignore = "reads the 61 GB BF16 release and runs three prompts on the CPU oracle; run with --ignored --release"]

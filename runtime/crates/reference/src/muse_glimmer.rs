@@ -438,10 +438,62 @@ pub enum RotaryPairs {
     Interleaved,
 }
 
+/// **How a product reads its input row.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationReading {
+    /// As the `f32` row it is: the release's arithmetic, the goldens'.
+    Exact,
+    /// **Meta's recipe for the INT4 release**, dynamic per-token symmetric INT8 before every linear product, the head
+    /// included: the row's `amax`, its scale `s = f32(f16(max(amax / 127, 2^-24)))` (a NaN anywhere makes it NaN), its
+    /// codes `clamp(rni(x / s), ±127)`, and the product taken over `q · s` ([`int8_per_token`]). The definition NVIDIA's
+    /// `q4k_token_gemm` holds its bits to; a backend's integer sums answer the same values in another order.
+    Int8PerToken,
+}
+
+/// **A row read as per-token INT8** ([`ActivationReading::Int8PerToken`]): each element `q · s`.
+#[must_use]
+pub fn int8_per_token(row: &[f32]) -> Vec<f32> {
+    let amax = row.iter().fold(0.0_f32, |amax, value| {
+        if amax.is_nan() || value.is_nan() {
+            f32::NAN
+        } else {
+            amax.max(value.abs())
+        }
+    });
+    // the floor 2^-24, a NaN kept (`f32::max` would drop it)
+    let raw = amax / 127.0;
+    let raw = if raw.is_nan() {
+        raw
+    } else {
+        raw.max(f32::from_bits(0x3380_0000))
+    };
+    let scale = round_to_half(raw);
+    row.iter()
+        .map(|value| (value / scale).round_ties_even().clamp(-127.0, 127.0) * scale)
+        .collect()
+}
+
+/// An `f32` rounded to the nearest half-precision value, ties to even (past the half range, infinity).
+fn round_to_half(value: f32) -> f32 {
+    if !value.is_finite() || value == 0.0 {
+        return value;
+    }
+    let magnitude = value.abs();
+    if magnitude >= 65_520.0 {
+        return f32::INFINITY.copysign(value);
+    }
+    // a half's quantum: 2^-24 below the normal range, 2^(e - 10) within it; every step is exact
+    let exponent = i32::try_from((magnitude.to_bits() >> 23) & 0xff).unwrap_or(0) - 127;
+    let quantum_exponent = (exponent - 10).max(-24);
+    let quantum = f32::from_bits(u32::try_from(quantum_exponent + 127).unwrap_or(0) << 23);
+    (value / quantum).round_ties_even() * quantum
+}
+
 /// **The loaded text model.**
 pub struct MuseGlimmerModel {
     config: MuseGlimmerConfig,
     pairs: RotaryPairs,
+    activations: ActivationReading,
     embed: Matrix,
     layers: Vec<Layer>,
     norm: Vec<f32>,
@@ -562,6 +614,7 @@ impl MuseGlimmerModel {
         }
         Ok(Self {
             pairs: RotaryPairs::Halves,
+            activations: ActivationReading::Exact,
             embed: safetensors_matrix(file, &name("embed_tokens.weight"), config.vocabulary, h)?,
             norm: file.vector(&name("norm.weight"), h)?,
             head: safetensors_matrix(file, "lm_head.weight", config.vocabulary, h)?,
@@ -604,6 +657,7 @@ impl MuseGlimmerModel {
         }
         Ok(Self {
             pairs: RotaryPairs::Interleaved,
+            activations: ActivationReading::Exact,
             embed: gguf_matrix(file, "token_embd.weight", config.vocabulary, h)?,
             norm: gguf_vector(file, "output_norm.weight", h)?,
             head: gguf_matrix(file, "output.weight", config.vocabulary, h)?,
@@ -621,6 +675,31 @@ impl MuseGlimmerModel {
     #[must_use]
     pub const fn pairs(&self) -> RotaryPairs {
         self.pairs
+    }
+
+    /// **The same model with its products' inputs read as `activations`**: [`ActivationReading::Exact`] by default, the
+    /// release's arithmetic; [`ActivationReading::Int8PerToken`] the owner's default for serving (2026-12-19).
+    #[must_use]
+    pub const fn with_activations(mut self, activations: ActivationReading) -> Self {
+        self.activations = activations;
+        self
+    }
+
+    /// `W x` for every input, each input first read as the model's [`ActivationReading`].
+    fn product(
+        &self,
+        matrix: &Matrix,
+        inputs: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, MuseGlimmerError> {
+        match self.activations {
+            ActivationReading::Exact => matrix.apply(inputs),
+            ActivationReading::Int8PerToken => matrix.apply(
+                &inputs
+                    .iter()
+                    .map(|input| int8_per_token(input))
+                    .collect::<Vec<_>>(),
+            ),
+        }
     }
 
     /// A new sequence with nothing fed.
@@ -745,7 +824,7 @@ impl MuseGlimmerSession {
                 .map(|h| rms_norm(h, Some(&layer.input_gain), config.epsilon))
                 .collect();
             let attended = self.attend(model, index, layer, &normed)?;
-            let gates = layer.gate.apply(&normed)?;
+            let gates = model.product(&layer.gate, &normed)?;
             let gated: Vec<Vec<f32>> = attended
                 .iter()
                 .zip(&gates)
@@ -759,15 +838,15 @@ impl MuseGlimmerSession {
                 .collect();
             add(
                 &mut hidden,
-                &layer.o.apply(&gated)?,
+                &model.product(&layer.o, &gated)?,
                 &layer.post_attention_gain,
             );
             let normed: Vec<Vec<f32>> = hidden
                 .iter()
                 .map(|h| rms_norm(h, Some(&layer.pre_feed_forward_gain), config.epsilon))
                 .collect();
-            let gates = layer.ffn_gate.apply(&normed)?;
-            let ups = layer.ffn_up.apply(&normed)?;
+            let gates = model.product(&layer.ffn_gate, &normed)?;
+            let ups = model.product(&layer.ffn_up, &normed)?;
             let glu: Vec<Vec<f32>> = gates
                 .iter()
                 .zip(&ups)
@@ -780,7 +859,7 @@ impl MuseGlimmerSession {
                 .collect();
             add(
                 &mut hidden,
-                &layer.ffn_down.apply(&glu)?,
+                &model.product(&layer.ffn_down, &glu)?,
                 &layer.post_feed_forward_gain,
             );
             for (stream, hidden) in streams.iter_mut().zip(&hidden) {
@@ -791,7 +870,7 @@ impl MuseGlimmerSession {
             .iter()
             .map(|h| rms_norm(h, Some(&model.norm), config.epsilon))
             .collect();
-        let heads = model.head.apply(&normed)?;
+        let heads = model.product(&model.head, &normed)?;
         self.position += tokens.len();
         Ok(heads
             .into_iter()
@@ -826,9 +905,9 @@ impl MuseGlimmerSession {
         let d = config.head_dim;
         let theta = config.rope_theta[index];
         let start = self.position;
-        let mut queries = layer.q.apply(normed)?;
-        let mut keys = layer.k.apply(normed)?;
-        let values = layer.v.apply(normed)?;
+        let mut queries = model.product(&layer.q, normed)?;
+        let mut keys = model.product(&layer.k, normed)?;
+        let values = model.product(&layer.v, normed)?;
         for (offset, (q, k)) in queries.iter_mut().zip(&mut keys).enumerate() {
             for (heads, gain) in [(q, &layer.q_gain), (k, &layer.k_gain)] {
                 for head in heads.chunks_mut(d) {
@@ -886,5 +965,36 @@ impl MuseGlimmerSession {
             outputs.push(out);
         }
         Ok(outputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// **The per-token INT8 reading is the sm_86 tile's definition**: the scale rounded to half, the codes clamped to
+    /// ±127 and rounded to even, a zero row at the floor scale, a NaN carried.
+    ///
+    /// **Mutation caught:** the scale left in `f32`, the codes rounded away from zero, the clamp at 128, or a NaN
+    /// dropped by `max`.
+    #[test]
+    fn a_row_reads_as_per_token_int8() {
+        let scale = 1.007_812_5_f32; // f16(128 / 127)
+        assert_eq!(
+            super::int8_per_token(&[-128.0, 1.0, 64.0, 0.0]),
+            [-127.0 * scale, scale, 64.0 * scale, 0.0]
+        );
+        // at s = 1 (amax 127) the halves tie to even
+        assert_eq!(
+            super::int8_per_token(&[127.0, 2.5, 3.5, -0.5]),
+            [127.0, 2.0, 4.0, -0.0]
+        );
+        assert_eq!(super::int8_per_token(&[0.0, 0.0]), [0.0, 0.0]);
+        assert!(
+            super::int8_per_token(&[1.0, f32::NAN])
+                .iter()
+                .all(|v| v.is_nan())
+        );
+        assert_eq!(super::round_to_half(1.0 / 3.0), 0.333_251_95);
+        assert_eq!(super::round_to_half(1e-7), 1.192_092_9e-7);
+        assert_eq!(super::round_to_half(70_000.0), f32::INFINITY);
     }
 }

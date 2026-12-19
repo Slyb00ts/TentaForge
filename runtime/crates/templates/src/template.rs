@@ -186,6 +186,9 @@ pub struct RenderOptions {
     /// Extra named values for the template (`enable_thinking`, `reasoning_effort`, …). A name that
     /// is one of the template environment's own (`messages`, `bos_token`, …) is refused.
     pub variables: Vec<(String, TemplateData)>,
+    /// **The date `strftime_now` writes** ([`crate::TemplateDate`]): the caller's, never a clock this crate reads.
+    /// `None` leaves `strftime_now` unsupplied, so a template that asks for it first takes its branch for none.
+    pub today: Option<crate::TemplateDate>,
 }
 
 impl RenderOptions {
@@ -200,6 +203,7 @@ impl RenderOptions {
             modality_inputs: Vec::new(),
             tools: Vec::new(),
             variables: Vec::new(),
+            today: None,
         }
     }
 
@@ -211,6 +215,7 @@ impl RenderOptions {
             modality_inputs: Vec::new(),
             tools: Vec::new(),
             variables: Vec::new(),
+            today: None,
         }
     }
 
@@ -225,6 +230,13 @@ impl RenderOptions {
     #[must_use]
     pub fn with_variables(mut self, variables: Vec<(String, TemplateData)>) -> Self {
         self.variables = variables;
+        self
+    }
+
+    /// The same options with today's date supplied to `strftime_now`.
+    #[must_use]
+    pub const fn with_today(mut self, today: crate::TemplateDate) -> Self {
+        self.today = Some(today);
         self
     }
 
@@ -660,8 +672,25 @@ impl ConversationTemplate {
                     .to_owned(),
             });
         }
+        // **`strftime_now` is the caller's date, never a request's value**: a variable of that name would stand where the
+        // template calls a function
+        if options
+            .variables
+            .iter()
+            .any(|(name, _)| name == "strftime_now")
+        {
+            return Err(TemplateRefusal::UnknownVariable {
+                path: "strftime_now (a template variable cannot replace the environment's date)"
+                    .to_owned(),
+            });
+        }
         for (name, reason) in DECLARED_OPTIONAL_NAMES {
-            if *name == "tools" && !options.tools.is_empty() {
+            if *name == "strftime_now" {
+                scope.push((
+                    (*name).to_owned(),
+                    options.today.map_or(Value::Unset(reason), Value::Clock),
+                ));
+            } else if *name == "tools" && !options.tools.is_empty() {
                 scope.push((
                     "tools".to_owned(),
                     Value::List(options.tools.iter().map(Value::of).collect()),
@@ -723,13 +752,13 @@ const DECLARED_OPTIONAL_NAMES: &[(&str, &str)] = &[
     // Muse Glimmer 1.5 30B's template reads the five below, each with `default` or `is defined`
     (
         "strftime_now",
-        "this build hands a template no wall clock: a prompt is a function of its request, so a \
-         template writes no date unless the request names its `current_date`",
+        "the caller handed this rendering no date (`RenderOptions::with_today`), so a template that \
+         asks for today's takes its branch for none",
     ),
     (
         "current_date",
-        "the request names no current date, and this build hands a template no wall clock to \
-         read one from",
+        "the request names no current date, so a template that offers one reads today's from \
+         `strftime_now` where the caller handed it one",
     ),
     (
         "cutoff_date",

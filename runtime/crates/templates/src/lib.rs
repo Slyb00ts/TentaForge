@@ -61,6 +61,7 @@
 //! ```
 
 pub mod chat;
+pub mod date;
 pub mod error;
 pub mod policy;
 pub mod template;
@@ -78,6 +79,7 @@ pub use chat::{
     MAX_SEGMENTS_PER_MESSAGE, MAX_TOOL_NAME_BYTES, MessageSegment, Modality, ModalityInput,
     MultimodalPlaceholder, ResolvedPlaceholder, RoleSet, TemplateData, ToolCall,
 };
+pub use date::TemplateDate;
 pub use error::{TemplateRefusal, TemplateResult};
 /// The template engine's depth bounds: what a thread that renders a template needs its stack to hold.
 pub use jinja::{MAX_CALL_DEPTH, MAX_EXPRESSION_DEPTH, MAX_NESTING_DEPTH};

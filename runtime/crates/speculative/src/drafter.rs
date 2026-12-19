@@ -488,7 +488,8 @@ const RADIXARK_QWEN4_35B_A3B: DrafterEntry = DrafterEntry {
     ],
 };
 
-/// The UD-Q4_K_XL GGUF of Muse Glimmer 1.5 30B (`muse-glimmer`, 52 layers of 6,656, every matrix `Q4_K`).
+/// A `Q4_K` GGUF of Muse Glimmer 1.5 30B (`muse-glimmer`, 52 layers of 6,656, every matrix `Q4_K`): Meta's INT4 release
+/// and unsloth's `UD-Q4_K_XL`.
 const MUSE_GLIMMER_30B_Q4K: DraftClass = DraftClass {
     kind: Kind::MuseGlimmerText,
     bulk: Encoding::Q4K,
@@ -501,8 +502,9 @@ const MUSE_GLIMMER_VOCABULARY: &str =
     "8a714a963992603463dcac3bfad25088ad5c95692a13ba01a2043bf11613ef1c";
 
 /// **Meta's DFlash 2 assistant for Muse Glimmer 1.5 30B**: its target ids name layers 1, 13, 25, 37 and 49 (the GGUF
-/// export's `dflash.target_layers` are the same layers counted from one). The GGUF names itself `Muse-Glimmer-1.5-30B` and
-/// declares no base; a fine-tune names the hub repository as its base.
+/// export's `dflash.target_layers` are the same layers counted from one). Meta's GGUF names itself
+/// `Muse Glimmer 1.5 30B INT4 (Q4_K)` with the basename `Muse-Glimmer-1.5`, unsloth's `Muse-Glimmer-1.5-30B`; neither
+/// declares a base, and a fine-tune names the hub repository as its base.
 const META_MUSE_GLIMMER_30B: DrafterEntry = DrafterEntry {
     id: "meta-muse-glimmer-1.5-30b-dflash2",
     kind: DrafterKind::DFlash,
@@ -510,7 +512,11 @@ const META_MUSE_GLIMMER_30B: DrafterEntry = DrafterEntry {
         architecture: "muse-glimmer",
         vocabularies: &[MUSE_GLIMMER_VOCABULARY],
         classes: &[MUSE_GLIMMER_30B_Q4K],
-        lineages: &["meta-models/Muse-Glimmer-1.5-30B", "Muse-Glimmer-1.5-30B"],
+        lineages: &[
+            "meta-models/Muse-Glimmer-1.5-30B",
+            "Muse-Glimmer-1.5-30B",
+            "Muse-Glimmer-1.5",
+        ],
     },
     repository: "meta-models/Muse-Glimmer-1.5-30B-assistant",
     revision: "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
@@ -1562,6 +1568,51 @@ mod drafter_tests {
         ZLAB_GEMMA4_31B.admit().expect("a well-formed entry");
         ZLAB_GEMMA4_12B.admit().expect("a well-formed entry");
         assert!(LISTED_BY_BACKEND.contains(&SERVING_GEMMA4_12B_DFLASH));
+    }
+
+    /// **Meta's assistant drafts for both Muse Glimmer 1.5 30B GGUFs and for nothing else** (their headers as they read
+    /// on 2026-12-19: `muse-glimmer`, no base, one vocabulary, 52 layers of 6,656; Meta's names
+    /// `Muse Glimmer 1.5 30B INT4 (Q4_K)` and `Muse-Glimmer-1.5`, unsloth's `Muse-Glimmer-1.5-30B`).
+    ///
+    /// **Mutation caught:** another architecture, class, vocabulary or lineage matched, or the entry left out of the
+    /// listed ones.
+    #[test]
+    fn the_muse_glimmer_drafter_drafts_for_both_ggufs_alone() {
+        let muse = |names: &[&str]| {
+            let mut vocabulary = [0_u8; 32];
+            for (at, byte) in vocabulary.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&MUSE_GLIMMER_VOCABULARY[2 * at..2 * at + 2], 16)
+                    .expect("hex");
+            }
+            DraftTarget {
+                architecture: "muse-glimmer".to_owned(),
+                vocabulary,
+                class: MUSE_GLIMMER_30B_Q4K,
+                predicts: false,
+                lineage: tenta_model_formats::Lineage {
+                    base_models: Vec::new(),
+                    names: names.iter().map(|name| (*name).to_owned()).collect(),
+                },
+            }
+        };
+        let meta = muse(&["Muse Glimmer 1.5 30B INT4 (Q4_K)", "Muse-Glimmer-1.5"]);
+        assert_eq!(ids(&meta), [SERVING_MUSE_GLIMMER_DFLASH]);
+        assert_eq!(
+            ids(&muse(&["Muse-Glimmer-1.5-30B"])),
+            [SERVING_MUSE_GLIMMER_DFLASH]
+        );
+        assert!(ids(&muse(&["Other-30B"])).is_empty());
+        let mut wider = meta.clone();
+        wider.class.decoder_layers = 60;
+        assert!(ids(&wider).is_empty());
+        let mut other = meta.clone();
+        other.vocabulary[0] ^= 1;
+        assert!(ids(&other).is_empty());
+        other = meta.clone();
+        other.architecture = "gemma4".to_owned();
+        assert!(ids(&other).is_empty());
+        assert!(LISTED_BY_BACKEND.contains(&SERVING_MUSE_GLIMMER_DFLASH));
+        META_MUSE_GLIMMER_30B.admit().expect("a well-formed entry");
     }
 
     /// **RadixArk's drafter drafts for the Qwen4 35B-A3B `Q4_K_M` file and for nothing else** (its header as it reads on

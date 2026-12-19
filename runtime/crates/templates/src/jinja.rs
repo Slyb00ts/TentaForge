@@ -75,7 +75,7 @@
 //! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` `dictsort` `map` `list` `sort` `replace` `join` `unique` | [`TemplateRefusal::UnknownFilter`] |
 //! | filter arguments | `default(value, boolean)`, `map(filter)`, `replace(old, new)`, `join(separator)`, `sort(attribute=…, case_sensitive=…)`, `unique(case_sensitive=…)` | [`TemplateRefusal::FilterArity`], and a named argument outside these [`TemplateRefusal::UnknownFilter`] naming it (`sort(reverse=…)`) |
 //! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `sequence` `true` `false` `boolean`, and `sameas` against `true`, `false` or `none` | [`TemplateRefusal::UnknownTest`] |
-//! | functions | `namespace` `raise_exception` `range` | [`TemplateRefusal::UnknownCallable`] |
+//! | functions | `namespace` `raise_exception` `range` `strftime_now` (the caller's date) | [`TemplateRefusal::UnknownCallable`] |
 //! | methods | `startswith` `endswith` `split` `strip` `lstrip` `rstrip` on text, `get` and `items` on a map; `strftime` parsed and refused where reached (no value is a date) | [`TemplateRefusal::UnknownCallable`] |
 //! | `loop` | `index0` `index` `first` `last` `length` `previtem` `nextitem` | [`TemplateRefusal::UnknownVariable`] |
 //!
@@ -210,6 +210,9 @@ pub(crate) enum Value {
     /// — `{% set ns.flag = false %}` inside a loop has to be visible after the loop — and an index
     /// keeps that lifetime explicit without interior mutability.
     Namespace(usize),
+    /// `strftime_now`, supplied where the caller handed the rendering a date ([`crate::TemplateDate`]): a template calls
+    /// it with a format, asks whether it is defined, or tests it for truth, and nothing else.
+    Clock(crate::TemplateDate),
 }
 
 impl Value {
@@ -292,6 +295,7 @@ impl Value {
             Self::None => "none",
             Self::Unset(_) => "a declared-optional name that was not supplied",
             Self::Namespace(_) => "a namespace",
+            Self::Clock(_) => "a clock (`strftime_now`)",
         }
     }
 
@@ -311,7 +315,7 @@ impl Value {
                 Self::Bool(_) => total = total.saturating_add(1),
                 // A namespace's bytes are charged where the store holds them, not here, or a
                 // namespace passed around would be charged once per copy of the index.
-                Self::None | Self::Unset(_) | Self::Namespace(_) => {}
+                Self::None | Self::Unset(_) | Self::Namespace(_) | Self::Clock(_) => {}
                 Self::List(items) => {
                     for item in items {
                         stack.push(item);
@@ -343,7 +347,7 @@ impl Value {
             Self::List(items) => !items.is_empty(),
             Self::Map(entries) => !entries.is_empty(),
             Self::None | Self::Unset(_) => false,
-            Self::Namespace(_) => true,
+            Self::Namespace(_) | Self::Clock(_) => true,
         }
     }
 
@@ -370,7 +374,7 @@ impl Value {
                 path: path.to_owned(),
                 reason,
             }),
-            Self::List(_) | Self::Map(_) | Self::None | Self::Namespace(_) => {
+            Self::List(_) | Self::Map(_) | Self::None | Self::Namespace(_) | Self::Clock(_) => {
                 Err(TemplateRefusal::TypeMismatch {
                     path: path.to_owned(),
                     expected: "something printable",
@@ -437,7 +441,7 @@ impl Value {
                     reason,
                 });
             }
-            Self::Namespace(_) => {
+            Self::Namespace(_) | Self::Clock(_) => {
                 return Err(TemplateRefusal::TypeMismatch {
                     path: path.to_owned(),
                     expected: "something with a JSON encoding",
@@ -693,6 +697,9 @@ enum Function {
     /// `range(stop)` and `range(start, stop)`: the integers from `start` (zero) below `stop`, at most
     /// [`MAX_RANGE`] of them. Gemma 4's template scans the turns after one by position this way.
     Range,
+    /// `strftime_now(format)`: the date the caller handed the rendering, written by the format
+    /// ([`crate::TemplateDate::format`]); where none was handed, the name is unsupplied and the call refused by it.
+    StrftimeNow,
 }
 
 impl Function {
@@ -701,6 +708,7 @@ impl Function {
             "namespace" => Some(Self::Namespace),
             "raise_exception" => Some(Self::RaiseException),
             "range" => Some(Self::Range),
+            "strftime_now" => Some(Self::StrftimeNow),
             _ => None,
         }
     }
@@ -3396,6 +3404,46 @@ impl Machine<'_> {
                     message: value.render(spelling)?,
                 })
             }
+            Some(Function::StrftimeNow) => {
+                let date = match self.lookup(name, spelling)?.used(spelling)? {
+                    Value::Clock(date) => *date,
+                    other => {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: spelling.to_owned(),
+                            expected: "a clock, which `strftime_now` is",
+                            found: other.kind(),
+                        });
+                    }
+                };
+                let [argument] = arguments else {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "calls `strftime_now` with something other than one format",
+                    });
+                };
+                if argument.name.is_some() {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "calls `strftime_now` with something other than one format",
+                    });
+                }
+                let format = match self.eval(&argument.value, spelling)?.used(spelling)? {
+                    Value::Text(text, _) => text.clone(),
+                    other => {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: spelling.to_owned(),
+                            expected: "a format, which `strftime_now` takes as text",
+                            found: other.kind(),
+                        });
+                    }
+                };
+                let written =
+                    date.format(&format)
+                        .map_err(|reason| TemplateRefusal::UnknownCallable {
+                            name: format!("strftime_now with {reason}"),
+                        })?;
+                Ok(Value::Text(written, Provenance::none()))
+            }
             Some(Function::Range) => {
                 let mut bounds = Vec::with_capacity(arguments.len());
                 for argument in arguments {
@@ -3922,7 +3970,8 @@ fn held_has_content(value: &Value) -> bool {
             | Value::Bool(_)
             | Value::None
             | Value::Unset(_)
-            | Value::Namespace(_) => {}
+            | Value::Namespace(_)
+            | Value::Clock(_) => {}
         }
     }
     false

@@ -1689,6 +1689,91 @@ fn every_construct_muse_glimmers_template_added_is_evaluated() {
     assert_eq!(rendered.text, "\"a\\b\\f\\u0001\u{7f}ł\"");
 }
 
+/// **`strftime_now` writes the caller's date, and a request's `current_date` comes first** (the coordinator's word of
+/// 2026-12-19: the date as `transformers` and llama.cpp write it): Muse Glimmer's line
+/// `current_date | default(strftime_now(..) if strftime_now is defined else none)` takes the handed date where the
+/// request names none, the request's own date or its `none` where it names one, and nothing where no date was handed; a
+/// request's variable named `strftime_now` is refused, and so are a call with no date handed and a directive this build
+/// does not write.
+///
+/// **Mutation, `template.rs`: supply `strftime_now` from the request's variables, or leave it unsupplied under
+/// `with_today`.** The first row or the refusal row. **Mutation, `jinja.rs`: let `default` replace a defined `none`.**
+/// The `none` row writes the date.
+#[test]
+fn strftime_now_writes_the_callers_date_after_the_requests_own() {
+    use crate::chat::TemplateData;
+    const LINE: &str = "{%- set day = current_date | default(strftime_now('%Y-%m-%d') if strftime_now is defined \
+                        else none) -%}{{ day if day else '-' }}";
+    let today = crate::TemplateDate::new(2026, 12, 19).expect("a date");
+    let rendered = |source: &str, options: RenderOptions| {
+        let template = jinja_template(source, BosEosPolicy::none());
+        let coverage = coverage_for(&[&template]);
+        render(
+            &template,
+            &coverage,
+            &two_turns(),
+            options,
+            SandboxBudget::strict(),
+        )
+        .map(|prompt| prompt.text)
+    };
+    let date = |value: TemplateData| vec![("current_date".to_owned(), value)];
+    assert_eq!(
+        rendered(LINE, RenderOptions::plain().with_today(today)).as_deref(),
+        Ok("2026-12-19")
+    );
+    assert_eq!(
+        rendered(
+            LINE,
+            RenderOptions::plain()
+                .with_today(today)
+                .with_variables(date(TemplateData::Text("2026-01-02".to_owned())))
+        )
+        .as_deref(),
+        Ok("2026-01-02")
+    );
+    assert_eq!(
+        rendered(
+            LINE,
+            RenderOptions::plain()
+                .with_today(today)
+                .with_variables(date(TemplateData::Null))
+        )
+        .as_deref(),
+        Ok("-")
+    );
+    assert_eq!(rendered(LINE, RenderOptions::plain()).as_deref(), Ok("-"));
+    assert_eq!(
+        rendered(
+            "{{ strftime_now('%d %b %Y') }}",
+            RenderOptions::plain().with_today(today)
+        )
+        .as_deref(),
+        Ok("19 Dec 2026")
+    );
+    assert!(matches!(
+        rendered("{{ strftime_now('%d %b %Y') }}", RenderOptions::plain()),
+        Err(TemplateRefusal::OptionalNotSupplied { .. })
+    ));
+    assert!(matches!(
+        rendered(
+            "{{ strftime_now('%H:%M') }}",
+            RenderOptions::plain().with_today(today)
+        ),
+        Err(TemplateRefusal::UnknownCallable { .. })
+    ));
+    assert!(matches!(
+        rendered(
+            LINE,
+            RenderOptions::plain().with_variables(vec![(
+                "strftime_now".to_owned(),
+                TemplateData::Text("2026-01-02".to_owned())
+            )])
+        ),
+        Err(TemplateRefusal::UnknownVariable { .. })
+    ));
+}
+
 /// A Gemma-4-shaped template: every namespace pattern the file's template has, a namespace a message (a tool
 /// response flag, the next non-tool turn's scan), one a tool call's arguments, and one a macro call that strips a
 /// model turn's thinking.

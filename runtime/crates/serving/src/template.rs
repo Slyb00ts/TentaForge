@@ -52,8 +52,8 @@ use tenta_core_types::ContentHash;
 use tenta_processors::{AssertedBundleCoverage, Sandbox, SandboxBudget, SignedComponentRole};
 use tenta_templates::{
     BosEosPolicy, ChatMessage, ChatRole, Conversation, ConversationTemplate, MessageSegment,
-    Modality, ModalityInput, PromptOrigin, RenderOptions, RoleSet, TemplateData, TemplateFormat,
-    TemplateRefusal, TemplateVersion,
+    Modality, ModalityInput, PromptOrigin, RenderOptions, RoleSet, TemplateData, TemplateDate,
+    TemplateFormat, TemplateRefusal, TemplateVersion,
 };
 
 /// The metadata key a GGUF file declares its conversation template under, and the name the template
@@ -390,7 +390,10 @@ impl ModelDeclaredTemplate {
         }
         .with_inputs(inputs)
         .with_tools(context.tools.to_vec())
-        .with_variables(variables);
+        .with_variables(variables)
+        // today's UTC date, which a template reads through `strftime_now` where the request names no `current_date` of
+        // its own (the coordinator's word of 2026-12-19: the date as `transformers` and llama.cpp write it)
+        .with_today(TemplateDate::today());
         // the budget follows the content the client sent (a message the window holds renders): `SandboxBudget::for_content`
         let content_bytes = turns
             .iter()
@@ -866,8 +869,9 @@ mod tests {
     /// **Muse Glimmer 1.5 30B's own template** (the GGUF's `tokenizer.chat_template`, byte for byte the release's
     /// `chat_template.jinja`, revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`) renders the pinned conversations as
     /// `transformers` 5.26's `apply_chat_template(.., add_generation_prompt=True, current_date=None)` does: the template's
-    /// own defaults (reasoning effort `xhigh`, knowledge cutoff 2026-02-28), and no date, since this build hands a template
-    /// no wall clock (`strftime_now` is declared and not supplied; a request names its `current_date` itself).
+    /// own defaults (reasoning effort `xhigh`, knowledge cutoff 2026-02-28), and no date, since the request names its
+    /// `current_date` as `none`; a request that names none is written today's
+    /// (`muse_glimmers_template_writes_todays_date_where_the_request_names_none`).
     #[test]
     fn muse_glimmers_template_renders_as_transformers_renders_it() {
         const MUSE_GLIMMER: &str =
@@ -887,10 +891,61 @@ mod tests {
             "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nYou are a helpful assistant.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant to=user<|message|>Paris.<|eot|><|start|>user<|message|>And of Poland?<|eot|><|start|>assistant",
             "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant",
         ];
+        let variables = vec![("current_date".to_owned(), TemplateData::Null)];
+        let context = RenderContext {
+            tools: &[],
+            variables: &variables,
+        };
         for (turns, expected) in pinned_conversations().iter().zip(expected) {
-            let prompt = template.render(turns).expect("rendered");
+            let prompt = template.render_with(turns, &context).expect("rendered");
             assert_eq!(prompt.as_str(), expected);
         }
+    }
+
+    /// **Muse Glimmer's template is written today's UTC date where the request names no `current_date`**, as
+    /// `transformers` and llama.cpp write the host's (the coordinator's word of 2026-12-19), and the request's own
+    /// where it names one.
+    ///
+    /// **Mutation caught:** the rendering handed no date, or a request's date written after today's.
+    #[test]
+    fn muse_glimmers_template_writes_todays_date_where_the_request_names_none() {
+        let bundle = ContentHash::new(
+            tenta_core_types::SchemaId::new("test-bundle", 1).expect("schema"),
+            [7; 32],
+        );
+        let template = ModelDeclaredTemplate::from_source(
+            include_str!("testdata/muse-glimmer-1.5-30b.chat_template.jinja"),
+            "<|begin_of_text|>",
+            "<|eot|>",
+            bundle,
+        )
+        .expect("the declared template renders");
+        let turns = [PromptTurn::of("user", "What is the capital of France?")];
+        let line = |date: TemplateDate| {
+            format!(
+                "Current date: {}.",
+                date.format("%Y-%m-%d").expect("a date")
+            )
+        };
+        let before = TemplateDate::today();
+        let prompt = template.render(&turns).expect("rendered");
+        let after = TemplateDate::today();
+        assert!(
+            prompt.as_str().contains(&line(before)) || prompt.as_str().contains(&line(after)),
+            "{}",
+            prompt.as_str()
+        );
+        let variables = vec![(
+            "current_date".to_owned(),
+            TemplateData::Text("2026-01-02".to_owned()),
+        )];
+        let context = RenderContext {
+            tools: &[],
+            variables: &variables,
+        };
+        let prompt = template.render_with(&turns, &context).expect("rendered");
+        assert!(prompt.as_str().contains("Current date: 2026-01-02."));
+        assert_eq!(prompt.as_str().matches("Current date:").count(), 1);
     }
 
     /// One conversation of `testdata/muse-glimmer-chat-v1.json`: its turns, tools, template variables, whether it asks
@@ -986,7 +1041,7 @@ mod tests {
                     .and_then(JsonValue::as_array)
                     .map(|tools| tools.iter().map(data_of).collect())
                     .unwrap_or_default();
-                let variables = field(chat, "variables")
+                let mut variables: Vec<(String, TemplateData)> = field(chat, "variables")
                     .and_then(JsonValue::as_object)
                     .map(|variables| {
                         variables
@@ -995,6 +1050,10 @@ mod tests {
                             .collect()
                     })
                     .unwrap_or_default();
+                // the fixture renders `current_date=None` where a chat names no date: the request's own `none`
+                if !variables.iter().any(|(name, _)| name == "current_date") {
+                    variables.push(("current_date".to_owned(), TemplateData::Null));
+                }
                 let rendered = match (text(chat, "text"), text(chat, "refusal")) {
                     (Some(text), None) => Ok(text.to_owned()),
                     (None, Some(refusal)) => Err(refusal.to_owned()),

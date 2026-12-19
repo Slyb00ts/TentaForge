@@ -808,6 +808,10 @@ fn every_former_release_recognises_by_its_metadata() {
     };
     let releases = [
         (
+            "muse-glimmer/meta-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            MuseGlimmerText,
+        ),
+        (
             "muse-glimmer/gguf/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
             MuseGlimmerText,
         ),
