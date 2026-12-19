@@ -1113,6 +1113,8 @@ pub enum SequentialCause {
     /// Gemma 4's text decoder (ADR-0016 amendment of 2026-12-02): its producer places the file's tensors by its own
     /// table after admission, so no overlapped pass runs (by design, not a fallback).
     Gemma4Text,
+    /// Muse Glimmer's text decoder, placed by its own table (ADR-0016 amendment of 2026-12-19): no overlapped pass.
+    MuseGlimmerText,
     /// A llama.cpp `qwen4exp` file (ADR-0068 amendment of 2026-12-08): its producer places the file's tensors by its own
     /// table after admission, so no overlapped pass runs (by design, not a fallback).
     Qwen4Exp,
@@ -1273,6 +1275,10 @@ fn overlap_admission<M, E>(
                 }
                 if family == tenta_core_types::ModelFamily::Gemma4Text {
                     cause = SequentialCause::Gemma4Text;
+                    return;
+                }
+                if family == tenta_core_types::ModelFamily::MuseGlimmerText {
+                    cause = SequentialCause::MuseGlimmerText;
                     return;
                 }
                 if family == tenta_core_types::ModelFamily::Qwen4Exp {
