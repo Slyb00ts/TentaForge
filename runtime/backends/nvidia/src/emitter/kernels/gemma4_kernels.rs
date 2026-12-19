@@ -846,6 +846,83 @@ pub fn gemma4_head_prep_fp8(
     build_gemma4_head_prep(target, head, true, (bf16_in, true), false)
 }
 
+/// **A key or value head's place in a position-major pool** (the layered programs' head preparations, Gemma 4's and Muse
+/// Glimmer's): reads the parameters `k_pool, v_pool, table, positions, origins, pitch, head_stride, slot_stride,
+/// max_blocks` (and, on a slice's build where `writes` is given, `slice_first` and `slice_shift`) and answers the
+/// address of element 0 of head `index` (the head's place among its kind's) of row `row`: block `table[row * max_blocks +
+/// position / 16 - origins[row]]` (placed in 64 bits), at `block * 16 * pitch + (position % 16) * slot_stride + index *
+/// head_stride` elements of `codes` (a byte) or halves, in the key pool where `is_key` holds and the value pool
+/// elsewhere. A query head's block (`is_query`) branches past it to `PLACED`.
+pub(super) fn emit_pool_place(
+    k: &mut KernelBuilder,
+    (row, index): (Reg, Reg),
+    (is_query, is_key): (Reg, Reg),
+    writes: Option<Reg>,
+    codes: bool,
+) -> Result<Reg, EmitError> {
+    let element_bytes = if codes { 1 } else { 2 };
+    let (k_pool, v_pool, table, positions, origins) = (
+        k.ld_param("k_pool")?,
+        k.ld_param("v_pool")?,
+        k.ld_param("table")?,
+        k.ld_param("positions")?,
+        k.ld_param("origins")?,
+    );
+    let (pitch, head_stride, slot_stride, max_blocks) = (
+        k.ld_param("pitch")?,
+        k.ld_param("head_stride")?,
+        k.ld_param("slot_stride")?,
+        k.ld_param("max_blocks")?,
+    );
+    let w = regs(k, RegClass::B32, 5);
+    let (pos, origin, blk, slot, first) = (w[0], w[1], w[2], w[3], w[4]);
+    let (a, place) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    k.line(format!("@{is_query} bra.uni PLACED;"));
+    k.line(format!("mad.wide.u32 {a}, {row}, 4, {positions};"));
+    k.line(format!("ld.global.u32 {pos}, [{a}];"));
+    if let Some(writes) = writes {
+        // the card's slice holds `position mod 2^shift` from `slice_first` for 16 rows; its compact place is
+        // `16 (position >> shift) + position mod 16`
+        let (first_word, shift) = (k.ld_param("slice_first")?, k.ld_param("slice_shift")?);
+        let (low, high) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+        k.line(format!("shl.b32 {low}, 1, {shift};"));
+        k.line(format!("sub.u32 {low}, {low}, 1;"));
+        k.line(format!("and.b32 {low}, {pos}, {low};"));
+        k.line(format!("sub.u32 {low}, {low}, {first_word};"));
+        k.line(format!("setp.lt.u32 {writes}, {low}, 16;"));
+        k.line(format!("shr.u32 {high}, {pos}, {shift};"));
+        k.line(format!("shl.b32 {high}, {high}, 4;"));
+        k.line(format!("and.b32 {low}, {pos}, 15;"));
+        k.line(format!("or.b32 {pos}, {high}, {low};"));
+    }
+    k.line(format!("mad.wide.u32 {a}, {row}, 4, {origins};"));
+    k.line(format!("ld.global.u32 {origin}, [{a}];"));
+    k.line(format!("shr.u32 {blk}, {pos}, 4;"));
+    k.line(format!("sub.u32 {blk}, {blk}, {origin};"));
+    k.line(format!("mad.lo.u32 {blk}, {row}, {max_blocks}, {blk};"));
+    k.line(format!("mad.wide.u32 {a}, {blk}, 4, {table};"));
+    k.line(format!("ld.global.u32 {blk}, [{a}];"));
+    k.line(format!("and.b32 {slot}, {pos}, 15;"));
+    // a block's bytes: 16 positions of `pitch` elements
+    k.line(format!(
+        "shl.b32 {first}, {pitch}, {};",
+        if codes { 4 } else { 5 }
+    ));
+    k.line(format!("mul.wide.u32 {place}, {blk}, {first};"));
+    k.line(format!("mul.lo.u32 {first}, {slot}, {slot_stride};"));
+    k.line(format!(
+        "mad.lo.u32 {first}, {index}, {head_stride}, {first};"
+    ));
+    k.line(format!(
+        "mad.wide.u32 {place}, {first}, {element_bytes}, {place};"
+    ));
+    k.line(format!("add.u64 {a}, {place}, {v_pool};"));
+    k.line(format!("@{is_key} add.u64 {a}, {place}, {k_pool};"));
+    k.line(format!("mov.u64 {place}, {a};"));
+    k.label("PLACED")?;
+    Ok(place)
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_gemma4_head_prep(
     target: Target,
@@ -869,7 +946,6 @@ fn build_gemma4_head_prep(
         if codes { "_fp8" } else { "" },
         if sliced { "_slc" } else { "" }
     );
-    let element_bytes = if codes { 1 } else { 2 };
     let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([ROW_THREADS, 1, 1])?;
     // the warp sums, then the normed head where a 256-wide head's pairs cross threads
@@ -958,66 +1034,13 @@ fn build_gemma4_head_prep(
     k.line(format!("@{is_value} sub.u32 {index}, {index}, {kv_heads};"));
     // a key or value head's place in the pool: the row's block (64 bits) and the head's first element in it
     let placed = if owning {
-        let (k_pool, v_pool, table, positions, origins) = (
-            k.ld_param("k_pool")?,
-            k.ld_param("v_pool")?,
-            k.ld_param("table")?,
-            k.ld_param("positions")?,
-            k.ld_param("origins")?,
-        );
-        let (pitch, head_stride, slot_stride, max_blocks) = (
-            k.ld_param("pitch")?,
-            k.ld_param("head_stride")?,
-            k.ld_param("slot_stride")?,
-            k.ld_param("max_blocks")?,
-        );
-        let w = regs(&mut k, RegClass::B32, 5);
-        let (pos, origin, blk, slot, first) = (w[0], w[1], w[2], w[3], w[4]);
-        let (a, place) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
-        k.line(format!("@{is_query} bra.uni PLACED;"));
-        k.line(format!("mad.wide.u32 {a}, {row}, 4, {positions};"));
-        k.line(format!("ld.global.u32 {pos}, [{a}];"));
-        if let Some(writes) = writes {
-            // the card's slice holds `position mod 2^shift` from `slice_first` for 16 rows; its compact place is
-            // `16 (position >> shift) + position mod 16`
-            let (first_word, shift) = (k.ld_param("slice_first")?, k.ld_param("slice_shift")?);
-            let (low, high) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
-            k.line(format!("shl.b32 {low}, 1, {shift};"));
-            k.line(format!("sub.u32 {low}, {low}, 1;"));
-            k.line(format!("and.b32 {low}, {pos}, {low};"));
-            k.line(format!("sub.u32 {low}, {low}, {first_word};"));
-            k.line(format!("setp.lt.u32 {writes}, {low}, 16;"));
-            k.line(format!("shr.u32 {high}, {pos}, {shift};"));
-            k.line(format!("shl.b32 {high}, {high}, 4;"));
-            k.line(format!("and.b32 {low}, {pos}, 15;"));
-            k.line(format!("or.b32 {pos}, {high}, {low};"));
-        }
-        k.line(format!("mad.wide.u32 {a}, {row}, 4, {origins};"));
-        k.line(format!("ld.global.u32 {origin}, [{a}];"));
-        k.line(format!("shr.u32 {blk}, {pos}, 4;"));
-        k.line(format!("sub.u32 {blk}, {blk}, {origin};"));
-        k.line(format!("mad.lo.u32 {blk}, {row}, {max_blocks}, {blk};"));
-        k.line(format!("mad.wide.u32 {a}, {blk}, 4, {table};"));
-        k.line(format!("ld.global.u32 {blk}, [{a}];"));
-        k.line(format!("and.b32 {slot}, {pos}, 15;"));
-        // a block's bytes: 16 positions of `pitch` elements
-        k.line(format!(
-            "shl.b32 {first}, {pitch}, {};",
-            if codes { 4 } else { 5 }
-        ));
-        k.line(format!("mul.wide.u32 {place}, {blk}, {first};"));
-        k.line(format!("mul.lo.u32 {first}, {slot}, {slot_stride};"));
-        k.line(format!(
-            "mad.lo.u32 {first}, {index}, {head_stride}, {first};"
-        ));
-        k.line(format!(
-            "mad.wide.u32 {place}, {first}, {element_bytes}, {place};"
-        ));
-        k.line(format!("add.u64 {a}, {place}, {v_pool};"));
-        k.line(format!("@{is_key} add.u64 {a}, {place}, {k_pool};"));
-        k.line(format!("mov.u64 {place}, {a};"));
-        k.label("PLACED")?;
-        Some(place)
+        Some(emit_pool_place(
+            &mut k,
+            (row, index),
+            (is_query, is_key),
+            writes,
+            codes,
+        )?)
     } else {
         None
     };

@@ -2112,7 +2112,9 @@ impl StepEngine for Engine {
 }
 
 /// An engine call that failed, as the refusal it crosses as: the card's state behind the call is
-/// unknown. The engine's message is not carried by `NvidiaRefusal`; the call is named.
+/// unknown, and the call is named, the engine's own words on standard error. **A road the program refuses by name**
+/// (`dense::refused_road`, raised before any effect) crosses as `NotComputed` with the engine's whole sentence, the
+/// group 39 record the host reads, never as a lost card.
 pub(crate) fn engine_failed(call: &'static str) -> impl Fn(EngineError) -> NvidiaRefusal {
     move |error| {
         if error.0.starts_with(crate::engine::NO_STATE_PAGE_ROOM) {
@@ -2120,6 +2122,8 @@ pub(crate) fn engine_failed(call: &'static str) -> impl Fn(EngineError) -> Nvidi
             NvidiaRefusal::OutOfDeviceMemory
         } else if error.0.starts_with(crate::engine::NO_STATE_PAGE) {
             NvidiaRefusal::StatePagesDry
+        } else if crate::dense::refused_road(&error.0) {
+            NvidiaRefusal::NotComputed(error.0)
         } else {
             // the refusal that crosses names only the call: the engine's own words go to standard error
             eprintln!("tenta-backend-nvidia {call} refused: {}", error.0);
@@ -12790,6 +12794,38 @@ mod tests {
                 Some("staged-request: the staged request holds the room")
             )
         );
+    }
+
+    /// **A road a program refuses by name crosses whole** (`engine_failed` over `dense::refused_road`): Gemma 4's and Muse
+    /// Glimmer's road refusals and Muse Glimmer's staged pass answer `NotComputed` with the engine's sentence, class
+    /// `Invalid`, where they crossed as a lost card (`Driver`, code -1); any other engine sentence still does.
+    ///
+    /// **Mutation.** Drop the `refused_road` branch: the three answer `Driver`.
+    #[test]
+    fn a_road_refused_by_name_crosses_as_its_sentence() {
+        let failed = engine_failed("engine-step");
+        for sentence in [
+            format!("{} E4M3 key/value cache", crate::dense::GEMMA4_ROAD_REFUSED),
+            format!(
+                "{} key/value disk tier on this engine",
+                crate::dense::muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED
+            ),
+            crate::dense::muse_glimmer::MUSE_GLIMMER_STAGED_PASS_REFUSED.to_owned(),
+        ] {
+            let refused = failed(EngineError(sentence.clone()));
+            assert!(
+                matches!(&refused, NvidiaRefusal::NotComputed(why) if *why == sentence),
+                "{refused:?}"
+            );
+            assert_eq!(
+                refused.refusal_class(),
+                tenta_device::plugin::refusal::RefusalClass::Invalid
+            );
+        }
+        assert!(matches!(
+            failed(EngineError("cuLaunchKernel failed".to_owned())),
+            NvidiaRefusal::Driver { code: -1, .. }
+        ));
     }
 
     /// **A step of the seat staged from the disk tier is refused by name before anything moves where the engine runs no

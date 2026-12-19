@@ -32,8 +32,8 @@
 //! feed-forward columns from it, never from the block. One card is the whole share; a tensor group's ranks (the 3090's
 //! TP2 and TP4 grid, ADR-0049 amendment of 2026-12-19) take theirs from [`rank_heads`] and `feed_forward_shares`.
 //!
-//! **The forward pass is not written yet**: a step is refused by name ([`MUSE_GLIMMER_STEP_NOT_WRITTEN`]); the cut, the
-//! weights' fill, the kernels and every buffer are the program's, priced as the build holds them.
+//! **The forward pass** ([`step`]) walks [`muse_glimmer_step_plan`]'s launches in order: the plan is the one statement of
+//! which kernel runs where, and the walk adds only each launch's operands.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -67,9 +67,13 @@ use crate::engine::{
 use crate::kernel::Target;
 use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 
-/// **The refusal of a Muse Glimmer step** while its forward pass is not written (stage 1 of TF-P02-141): the engine is
-/// cut, filled and priced, and refuses every pass by this sentence.
-pub(crate) const MUSE_GLIMMER_STEP_NOT_WRITTEN: &str = "a Muse Glimmer step is not written yet";
+#[path = "dense_muse_glimmer_step.rs"]
+mod step;
+
+/// **The refusal of a staged pass on Muse Glimmer's program** (a request served from the disk tier): the program takes
+/// no store below the card, so no pass of it is staged.
+pub(crate) const MUSE_GLIMMER_STAGED_PASS_REFUSED: &str =
+    "Muse Glimmer's program takes no staged pass: it takes no store below the card";
 
 /// **The refusal of the exact road on Muse Glimmer's program** (`--prompt-precision exact`, `--decode-precision
 /// exact`): its matrices are read by the per-token INT8 product alone, and no `f32`-activation `Q4_K` product is built
@@ -190,34 +194,41 @@ pub(crate) enum MuseLaunch {
     /// The word table's rows gathered, the weightless embedding norm written back, the first attention norm quantised.
     Entry,
     /// A product of `plane` by `tile`.
-    Product {
-        plane: MusePlane,
-        tile: MuseTile,
-    },
+    Product { plane: MusePlane, tile: MuseTile },
     /// The q and k norms (the q gain 3.87, ADR-0016 amendment), the rotation by the block's pairs on a rotating layer,
     /// and the key/value rows written to the pool.
     HeadPrep,
     /// The attention over the layer's lane (its window on a sliding layer).
     Attention,
+    /// **A sliced rank's fold of its attention's slice records** into its own heads' attended rows (TP4's, the 3090's
+    /// `muse_glimmer_fold_slices`); nothing on one card or an unsliced rank.
+    FoldSlices,
     /// The fused plane's gate rows over the attended rows, sigmoid-gated and quantised (`token_sigmoid_gate_quantize`).
     SigmoidGateQuantize,
     /// The SwiGLU's rows quantised by their raised maxima (`q4k_token_quantize_known`).
     KnownQuantize,
+    /// **A group's sum of a rank's partial update** (an output or down product over the rank's own columns; the 3090's
+    /// `muse_glimmer_group_sum`), before the sandwich reads it; nothing on one card.
+    GroupSum,
     /// A post norm added to the residual, then the next norm quantised (the last layer's next norm the output norm).
     Sandwich,
-    /// The head's `m · z`, one multiply after its product.
+    /// **The rows the head reads**: a prompt pass reading each seat's last row gathers those rows of the state and norms
+    /// them by the output norm (the last sandwich's second norm, the same bits); every other reading's rows are the
+    /// pass's, already normed. A pass that reads no row stops here.
+    HeadRows,
+    /// The head's `m · z`, one multiply after its product, then the model's suppressed words out of every row.
     LogitScale,
-    Pick,
 }
 
 /// **The launches of a pass of `m` tokens over `layers` layers**: one memset of the maximum words, the entry, each
-/// layer's attention and feed-forward, the head and the pick. A pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens gates
+/// layer's attention and feed-forward (a group's sum before each sandwich), the head's rows and the head (the pick is
+/// the engine's). A pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens gates
 /// the attention in the gate rows' epilogue and reads both gated rows by the rows tile; a wider one runs the fused plane
 /// whole, the sigmoid gate's quantiser and the known-maximum quantiser before the codes tile.
 pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
     use MuseLaunch::{
-        Attention, Entry, HeadPrep, KnownQuantize, LogitScale, Pick, Product, Sandwich,
-        SigmoidGateQuantize, ZeroMaxima,
+        Attention, Entry, FoldSlices, GroupSum, HeadPrep, HeadRows, KnownQuantize, LogitScale,
+        Product, Sandwich, SigmoidGateQuantize, ZeroMaxima,
     };
     let tiling = product_tiling(m);
     let codes = |epilogue| MuseTile::codes(tiling, epilogue);
@@ -235,6 +246,7 @@ pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
                 product(MusePlane::QueryKeyValue, codes(TileEpilogue::Plain)),
                 HeadPrep,
                 Attention,
+                FoldSlices,
                 product(MusePlane::Gate, codes(TileEpilogue::Sigmoid)),
                 product(MusePlane::Output, rows),
             ]);
@@ -243,11 +255,13 @@ pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
                 product(MusePlane::QueryKeyValueGate, codes(TileEpilogue::Plain)),
                 HeadPrep,
                 Attention,
+                FoldSlices,
                 SigmoidGateQuantize,
                 product(MusePlane::Output, codes(TileEpilogue::Plain)),
             ]);
         }
         plan.extend([
+            GroupSum,
             Sandwich,
             product(MusePlane::GateUp, codes(TileEpilogue::Silu)),
         ]);
@@ -259,12 +273,12 @@ pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
                 product(MusePlane::Down, codes(TileEpilogue::Plain)),
             ]);
         }
-        plan.push(Sandwich);
+        plan.extend([GroupSum, Sandwich]);
     }
     plan.extend([
+        HeadRows,
         product(MusePlane::Head, codes(TileEpilogue::Plain)),
         LogitScale,
-        Pick,
     ]);
     plan
 }
@@ -352,13 +366,6 @@ impl MuseGlimmerShare {
 
     /// **The rank whose slice records this rank's slice is folded with** (a key-head group of two sequence slices): the
     /// other slice of the pair, `(rank & 1) ^ 1` within it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the 3090's tensor group (TF-P02-141) folds its slices by it"
-        )
-    )]
     pub(crate) const fn peer_slice(&self) -> usize {
         (self.rank & 1) ^ 1
     }
@@ -414,10 +421,6 @@ impl MuseGlimmerShare {
 
 /// **A one-run `Q4_K` plane on the card** ([`WeightForm::Q4kRuns`]): `n` rows of `k` columns in the per-token tile's
 /// runs, read by `q4k_token_gemm` as its `w`.
-#[expect(
-    dead_code,
-    reason = "the forward pass (stage 2 of TF-P02-141) reads the weights and their width"
-)]
 pub(crate) struct RunsPlane {
     pub(crate) weights: DeviceBuffer,
     pub(crate) n: u32,
@@ -426,10 +429,6 @@ pub(crate) struct RunsPlane {
 
 /// **One layer of the program**: its attention kind and rotation, its place in the pool (lane, slot, element offset in a
 /// row), its four planes and its six vectors.
-#[expect(
-    dead_code,
-    reason = "the forward pass (stage 2 of TF-P02-141) reads every field"
-)]
 pub(crate) struct MuseGlimmerLayerPlanes {
     /// A sliding layer attends the last `window` positions (a ring lane); a full layer every earlier one.
     pub(crate) sliding: bool,
@@ -459,10 +458,6 @@ pub(crate) struct MuseGlimmerLayerPlanes {
 /// **The program's kernels**, every one built for the card's target: the 3090's per-token INT8 tiles ([`MUSE_TILES`])
 /// and its quantisers, the word gather of the table's stored rows, the row gathers, the head's multiplier, the pick and
 /// the chained ids, and the layered programs' attention over heads of 128.
-#[expect(
-    dead_code,
-    reason = "the forward pass (stage 2 of TF-P02-141) launches every kernel"
-)]
 pub(crate) struct MuseGlimmerKernels {
     _modules: Vec<Arc<LoadedModule>>,
     /// `x = rms(x)` (the weightless embedding norm) written back, then the first layer's attention norm, quantised.
@@ -482,6 +477,9 @@ pub(crate) struct MuseGlimmerKernels {
     pub(crate) word_gather: Function,
     pub(crate) gather_rows: Function,
     pub(crate) gather_last: Function,
+    /// The q and k norms, the rotary and the key/value write of heads of 128
+    /// (`muse_glimmer_kernels::muse_glimmer_head_prep_f32`).
+    pub(crate) head_prep: Function,
     /// The head's `m · z`, one multiply after its product ([`muse_glimmer_kernels`]).
     pub(crate) logit_scale: Function,
     pub(crate) greedy_pick: Function,
@@ -492,10 +490,12 @@ pub(crate) struct MuseGlimmerKernels {
 }
 
 impl MuseGlimmerKernels {
-    /// The kernels for a share of `query_heads` over `kv_heads` heads of `head_width` on `card` at `limits`.
+    /// The kernels for a share of `query_heads` over `kv_heads` heads of `head_width` on `card` at `limits`, the
+    /// attention's slice forms where the share is `sliced` (a grid rank's, [`MuseGlimmerShare::rank_slice`]).
     fn load(
         card: &Arc<Card>,
         (head_width, query_heads, kv_heads): (u32, u32, u32),
+        sliced: bool,
         limits: &EngineLimits,
     ) -> R<Self> {
         let t = target_of(card)?;
@@ -503,7 +503,7 @@ impl MuseGlimmerKernels {
         let attention = layered_flash(
             card,
             (head_width, query_heads, kv_heads),
-            (true, false, false),
+            (true, sliced, false),
             ActivationBlocks::F32,
             limits,
             &mut keep,
@@ -538,6 +538,7 @@ impl MuseGlimmerKernels {
             word_gather: load(kquant_gemm::q4k_embedding_gather(t))?,
             gather_rows: load(elementwise::gather_indexed_rows_f32(t))?,
             gather_last: load(elementwise::gather_last_rows_f32(t))?,
+            head_prep: load(muse_glimmer_kernels::muse_glimmer_head_prep_f32(t))?,
             logit_scale: load(muse_glimmer_kernels::muse_glimmer_logit_scale_f32(t))?,
             greedy_pick: load(greedy_pick::greedy_pick_f32(t))?,
             chain_ids: load(elementwise::chain_ids_u32(t))?,
@@ -591,10 +592,6 @@ const MUSE_GLIMMER_BUFFERS: usize = 13;
 /// prepared queries, the attended rows, the SwiGLU's rows, the per-token INT8 codes, run sums and scales one quantiser
 /// writes and one product reads, every layer's maximum words (its sigmoid gate's and its SwiGLU's, a token each, zeroed
 /// by one memset a step), a pass's angle rows, the attention's workspace and lane 0's origins.
-#[expect(
-    dead_code,
-    reason = "the forward pass (stage 2 of TF-P02-141) reads every buffer but the origins"
-)]
 struct MuseGlimmerBuffers {
     x: DeviceBuffer,
     update: DeviceBuffer,
@@ -786,10 +783,6 @@ pub(crate) fn muse_glimmer_weight_sizes(
 /// projects in `own` (`[row][own_heads][record]`) and its pair peer's in `peer`; the pair's gather by columns lays both
 /// ranks' `peer` rows side by side in `whole` (rank `2k + c`'s at `c` times a `peer` row), and the fold
 /// (`paged_flash_split::paged_flash_fold_slices_f32`, `fold`) reads the rank's own heads of each slice in slice order.
-#[expect(
-    dead_code,
-    reason = "the four-card grid (TF-P02-141) folds its slices by them once its attention runs sliced"
-)]
 struct MuseGlimmerSlices {
     rank: super::RankSlice,
     own: DeviceBuffer,
@@ -822,10 +815,6 @@ fn slice_buffer_sizes(share: &MuseGlimmerShare, rows: usize) -> Vec<u64> {
 }
 
 /// **Muse Glimmer's own part of a dense engine** ([`DenseProgram::MuseGlimmer`]).
-#[expect(
-    dead_code,
-    reason = "the forward pass (stage 2 of TF-P02-141) reads the tables, the norms and the constants"
-)]
 pub(super) struct MuseGlimmerPart {
     kernels: MuseGlimmerKernels,
     /// The rank's share of the model (one card: the whole).
@@ -1071,10 +1060,6 @@ impl DenseEngine {
     ///
     /// # Errors
     /// What the exchange or the driver refuses.
-    #[expect(
-        dead_code,
-        reason = "the forward pass (stage 2 of TF-P02-141) sums each row-parallel partial by it"
-    )]
     pub(super) fn muse_glimmer_group_sum(&self, partial: &DeviceBuffer, elements: u32) -> R<()> {
         match &self.group {
             Some(rank) => {
@@ -1095,10 +1080,6 @@ impl DenseEngine {
     ///
     /// # Errors
     /// A rank not cut in slices, or what the exchange or the driver refuses.
-    #[expect(
-        dead_code,
-        reason = "the four-card grid (TF-P02-141) folds each layer's slices by it once its attention runs sliced"
-    )]
     pub(super) fn muse_glimmer_fold_slices(&self, muse: &MuseGlimmerPart, m: u32) -> R<()> {
         use crate::driver::Arg;
         use crate::emitter::kernels::paged_flash_split;
@@ -1366,8 +1347,12 @@ impl DenseEngine {
             hidden,
         )?;
         let output_norm = records.vector_on(card, &mut fill, "output_norm.weight", hidden)?;
-        let kernels =
-            MuseGlimmerKernels::load(card, (head, share.query_heads(), share.kv_heads()), &limits)?;
+        let kernels = MuseGlimmerKernels::load(
+            card,
+            (head, share.query_heads(), share.kv_heads()),
+            share.attention.sliced(),
+            &limits,
+        )?;
         let widths = MuseGlimmerWidths::of(block, &share);
         let tiles = vec![1; lanes.lanes().len()];
         let stride = |lane: usize| {
@@ -1485,20 +1470,6 @@ impl DenseEngine {
         engine.pool_arena = pool_arena;
         engine.group = group;
         Ok(EngineCut::of(engine, fill))
-    }
-
-    /// **Queues Muse Glimmer's forward pass** for `m` rows of `per_seat` a seat: refused by name until it is written
-    /// ([`MUSE_GLIMMER_STEP_NOT_WRITTEN`]), before anything is launched.
-    pub(super) fn muse_glimmer_launches(
-        &self,
-        muse: &MuseGlimmerPart,
-        m: u32,
-        _per_seat: usize,
-    ) -> R<()> {
-        // the pass's launches are laid ([`muse_glimmer_step_plan`]); stage 2 of TF-P02-141 walks them
-        let plan = muse_glimmer_step_plan(m, muse.layers.len());
-        debug_assert_eq!(plan.first(), Some(&MuseLaunch::ZeroMaxima));
-        Err(EngineError(MUSE_GLIMMER_STEP_NOT_WRITTEN.to_owned()))
     }
 }
 
@@ -1642,6 +1613,14 @@ mod tests {
             assert_eq!(plan[0], MuseLaunch::ZeroMaxima, "{m}");
             assert_eq!(count(MuseLaunch::ZeroMaxima), 1);
             assert_eq!(count(MuseLaunch::Sandwich), 2 * layers);
+            assert_eq!(count(MuseLaunch::GroupSum), 2 * layers);
+            assert_eq!(count(MuseLaunch::FoldSlices), layers);
+            // every sandwich reads a summed update
+            for (at, launch) in plan.iter().enumerate() {
+                if *launch == MuseLaunch::Sandwich {
+                    assert_eq!(plan[at - 1], MuseLaunch::GroupSum, "{m}: {at}");
+                }
+            }
             let few = m <= ROWS_INPUT_TOKENS_MOST;
             let quantisers = usize::from(!few) * layers;
             assert_eq!(count(MuseLaunch::KnownQuantize), quantisers, "{m}");

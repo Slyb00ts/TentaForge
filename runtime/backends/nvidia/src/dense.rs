@@ -917,6 +917,19 @@ enum DenseProgram {
     MuseGlimmer(Box<MuseGlimmerPart>),
 }
 
+/// **The words of a road Gemma 4's program does not take** ([`DenseProgram::refuse_for_layered`]), the road named after.
+pub(crate) const GEMMA4_ROAD_REFUSED: &str = "Gemma 4's program on this engine takes no";
+
+/// **Whether an engine's sentence refuses a road by name**: a road a layered program does not take
+/// ([`DenseProgram::refuse_for_layered`]: Gemma 4's [`GEMMA4_ROAD_REFUSED`], Muse Glimmer's
+/// [`muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED`], whose staged pass's sentence begins with the same words). Such a refusal
+/// is raised before the call has any effect, so it crosses as a refusal of what the backend does not compute, its whole
+/// sentence the group 39 record (`plugin::serving::engine_failed`), never as a lost card.
+pub(crate) fn refused_road(sentence: &str) -> bool {
+    sentence.starts_with(GEMMA4_ROAD_REFUSED)
+        || sentence.starts_with(muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED)
+}
+
 impl DenseProgram {
     /// **The layered program this is** (Gemma 4's and Muse Glimmer's: a pool laid out by lanes,
     /// [`layered::LayeredProgram`]); `None` for the Llama-family program, a pool of one lane.
@@ -943,12 +956,11 @@ impl DenseProgram {
     }
 
     /// **The refusal of a road a layered program does not take** (`what`, named), `Ok` for the Llama-family program.
+    /// Raised before the call has any effect, so it crosses whole ([`refused_road`]).
     fn refuse_for_layered(&self, what: &str) -> R<()> {
         match self {
             Self::Llama(_) => Ok(()),
-            Self::Gemma4(_) => Err(EngineError(format!(
-                "Gemma 4's program on this engine takes no {what}"
-            ))),
+            Self::Gemma4(_) => Err(EngineError(format!("{GEMMA4_ROAD_REFUSED} {what}"))),
             Self::MuseGlimmer(_) => Err(EngineError(format!(
                 "{} {what} on this engine",
                 muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED
