@@ -144,33 +144,41 @@ impl NvidiaStreamEngine {
                     .into(),
             ));
         }
-        self.drafter = None;
+        // the old drafter stands until the new one is whole (`replace_whole`, the review of 4c2748e3a, its H1)
         let card = Arc::clone(&self._card);
         let rows = drafter_rows(self.limits.max_rows);
         let window = self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
-        let mut drafter = LayeredDrafter::new(
-            &card,
-            shape,
-            (image, crate::dense::DrafterProducts::Q8),
-            (self.limits.seats, rows, window),
-            (0, 1),
-        )?;
-        drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
-        let [codes, scales] = head_activation_bytes(shape.model_dim, shape.block_size);
-        let staging = RowStaging::new(
-            &card,
-            crate::row_staging::region_bytes(rows, self.limits.max_blocks, 1),
+        let built: R<Box<StreamDrafter>> = (|| {
+            let mut drafter = LayeredDrafter::new(
+                &card,
+                shape,
+                (image, crate::dense::DrafterProducts::Q8),
+                (self.limits.seats, rows, window),
+                (0, 1),
+            )?;
+            drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
+            let [codes, scales] = head_activation_bytes(shape.model_dim, shape.block_size);
+            let staging = RowStaging::new(
+                &card,
+                crate::row_staging::region_bytes(rows, self.limits.max_blocks, 1),
+            )
+            .map_err(fail)?;
+            Ok(Box::new(StreamDrafter {
+                drafter,
+                staging,
+                head_codes: held::drafter_alloc(&card, codes)?,
+                head_scale: held::drafter_alloc(&card, scales)?,
+            }))
+        })();
+        let (graphs, verify_graphs) = (&mut self.graph_set, &mut self.verify_graphs);
+        crate::dense::replace_whole(
+            built,
+            || {
+                graphs.clear();
+                verify_graphs.clear();
+            },
+            &mut self.drafter,
         )
-        .map_err(fail)?;
-        self.drafter = Some(Box::new(StreamDrafter {
-            drafter,
-            staging,
-            head_codes: held::drafter_alloc(&card, codes)?,
-            head_scale: held::drafter_alloc(&card, scales)?,
-        }));
-        self.graph_set.clear();
-        self.verify_graphs.clear();
-        Ok(())
     }
 
     /// Gives up the drafter (its seats' contexts with it); the recorded graphs, which capture its taps, are dropped.

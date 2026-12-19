@@ -4801,20 +4801,28 @@ pub(crate) fn drafter_seat_record_bytes(
         DrafterRingKind, drafter_ring_record_bytes_by_rank,
     };
     match (backend, drafter) {
-        // a shared drafter whose every layer slides maps a ring a seat (Qwen4's DFlash 2: 11,141,120 B packed, six
-        // granules), every other DFlash drafter its ring
+        // Muse Glimmer's drafter, laid by the dense engine as five non-causal sliding layers whose rings pack its arenas'
+        // extents, asks what that drafter charges a seat (62,914,560 B; the review of 4c2748e3a, its H4: priced as the
+        // hybrid ring before, 83,886,080); a shared drafter whose every layer slides maps a ring a seat (Qwen4's DFlash
+        // 2: 11,141,120 B packed, six granules); every other DFlash drafter its ring
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) => Some(vec![
-            tenta_backend_nvidia::engine::shared_dflash_seat_record_bytes(
-                shape,
-                NVIDIA_MAP_GRANULE_BYTES,
-            )
-            .unwrap_or_else(|| {
-                tenta_backend_nvidia::engine::dflash_ring_record_bytes(
-                    shape,
-                    NVIDIA_MAP_GRANULE_BYTES,
-                )
-            }),
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, products)) => Some(vec![
+            products
+                .muse_glimmer
+                .then(|| tenta_backend_nvidia::dense::layered_seat_ring_record_bytes(shape))
+                .flatten()
+                .or_else(|| {
+                    tenta_backend_nvidia::engine::shared_dflash_seat_record_bytes(
+                        shape,
+                        NVIDIA_MAP_GRANULE_BYTES,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    tenta_backend_nvidia::engine::dflash_ring_record_bytes(
+                        shape,
+                        NVIDIA_MAP_GRANULE_BYTES,
+                    )
+                }),
         ]),
         // the mixed engine's shared DFlash 2 drafter (every layer sliding, Qwen4's) maps a ring a seat in a piece of its
         // own over every layer; every other DFlash drafter its ring
@@ -7699,6 +7707,43 @@ pub(crate) mod drafter_sizing_tests {
                 tenta_backend_nvidia::dense::drafter_table_bytes(&shape, 65_536)
             );
         }
+    }
+
+    /// **A Muse Glimmer drafting seat asks NVIDIA's dense engine's ring, not the hybrid ring** (the review of 4c2748e3a,
+    /// its H4): Meta's drafter, cut as five non-causal sliding layers whose rings pack the arenas' 2 MiB extents, asks
+    /// 62,914,560 bytes a seat under either image (the backend's own figure, one function both read), where the hybrid
+    /// ring of its shape before the cut is 83,886,080 and still what a drafter of that shape for another target asks.
+    ///
+    /// **Mutation caught:** Muse's ask priced as the hybrid ring (20 MiB a seat over what the card lays, a fitting request
+    /// refused), or another target's radius drafter priced as Muse's.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn a_muse_glimmer_seat_asks_the_dense_engines_ring() {
+        use tenta_serving::dflash::DFlashEncoding;
+        let shape = muse_glimmer_drafter();
+        for projections in [DFlashEncoding::Q4K, DFlashEncoding::Q8_0] {
+            let products = DFlashProducts {
+                projections,
+                muse_glimmer: true,
+            };
+            assert_eq!(
+                drafter_seat_record_bytes(
+                    Backend::Nvidia,
+                    &DrafterSizing::DFlash(&shape, products),
+                    None
+                ),
+                Some(vec![62_914_560]),
+                "{projections:?}"
+            );
+        }
+        assert_eq!(
+            drafter_seat_record_bytes(
+                Backend::Nvidia,
+                &DrafterSizing::DFlash(&shape, DFlashProducts::Q8),
+                None
+            ),
+            Some(vec![83_886_080])
+        );
     }
 
     /// **AMD offers Qwen4 35B-A3B's DFlash 2 drafter where the mixed engine hosts it, and prices it as the engine

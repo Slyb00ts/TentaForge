@@ -39,6 +39,10 @@ const MATRIX_TILES: [(u32, u32); 5] = [(16, 16), (32, 16), (32, 32), (64, 64), (
 /// A plane of at most this many rows is narrow: its products have too few rows to fill the device a row a lane group.
 const NARROW_ROWS: u32 = 1024;
 
+/// A plane past the narrow ones of at most this many rows is short: its one-token product takes 8 lanes a row (a row
+/// a lane group fills the device there), and its vector product runs to 3 tokens.
+const SHORT_ROWS: u32 = 4096;
+
 /// A plane of at least this many rows is a head: its few-token products take the 32-token tile.
 const HEAD_ROWS: u32 = 100_000;
 
@@ -93,20 +97,22 @@ pub enum TokenInt8Kernel {
 impl TokenInt8Kernel {
     /// **The kernel [`KernelSet::token_int8_product`] runs for `tokens` of `shape`**, a function of the shape and the
     /// count alone; every choice gives the same bits. Chosen from `token_int8_tests::token_int8_kernel_grid` on the M5
-    /// Max over Muse Glimmer's shapes (2026-12-19, diagnostic, ms):
-    /// - one token: the vector product, 32 lanes a row on a narrow plane (k 6,656 -> 256: 0.0066 against 0.0146 at 8),
-    ///   8 elsewhere (q 0.032, o 0.035, ffn 0.142, down 0.146, head 1.32; the best matrix tile 0.041 to 1.47);
-    /// - a narrow plane: the vector product, 32 lanes, up to 8 tokens (0.033 at 8 against 0.043), then the 32 x 16 tile
+    /// Max over Muse Glimmer's shapes (2026-12-19, the vector product's codes made halves by their bits; diagnostic,
+    /// sustained, the least of three grids, ms):
+    /// - one token: the vector product, 8 lanes a row on a short plane (q 6,656 -> 4,096: 0.0307 against 0.0352 at
+    ///   32), 32 lanes elsewhere (k 6,656 -> 256 0.0065 against 0.0144, ffn 0.1355 against 0.1387, down 0.1400 against
+    ///   0.1445, the head 1.277 against 1.293, o a tie at 0.0326; the best matrix tile 0.040 to 1.46);
+    /// - a narrow plane: the vector product, 32 lanes, up to 8 tokens (0.034 at 8 against 0.042), then the 32 x 16 tile
     ///   to 16 tokens and the 32 x 32 tile past them (512 tokens 0.053 against 0.070 on 128 x 64);
-    /// - two tokens where the plane is deeper than it is wide (q, down): the vector product, 8 lanes (q 0.047 against
-    ///   0.058, down 0.203 against 0.262; o, ffn and the head take the matrix units: o tie, ffn 0.169 against 0.193);
-    /// - up to 16 tokens: the 16 x 16 tile (o 0.048, ffn 0.205, down 0.304 at 16 against 0.237 to 1.16 on the vector
-    ///   product), the head the 32 x 16 tile (1.69 against 2.09);
+    /// - two tokens, and three on a short plane: the vector product, 8 lanes (two: q 0.035, o 0.038, ffn 0.157, down
+    ///   0.192, the head 1.34 against 0.043 to 1.59 on the best tile; three: q 0.049 against 0.059, o and down a tie);
+    /// - up to 16 tokens: the 16 x 16 tile (o 0.047, ffn 0.197, down 0.289 at 8 against 0.109 to 0.620 on the vector
+    ///   product), the head the 32 x 16 tile (1.94 against 2.24 on 16 x 16);
     /// - up to 32 the 32 x 32 tile, up to 64 the 64 x 64 tile (the head 32 x 32: 2.56 against 2.99), and the 128 x 64
     ///   tile past 64 (ffn 512 tokens 1.48, down 1.57; the 64 x 64 tile 1.53, 1.64).
     #[must_use]
     pub fn of(shape: Q4kRunsShape, tokens: u32) -> Self {
-        let (rows, columns) = (shape.rows(), shape.columns());
+        let rows = shape.rows();
         let vector = |lanes: u32| Self::Vector {
             tokens: VECTOR_TOKEN_TILES
                 .into_iter()
@@ -116,16 +122,17 @@ impl TokenInt8Kernel {
         };
         let matrix = |tokens: u32, rows: u32| Self::Matrix { tokens, rows };
         let narrow = rows <= NARROW_ROWS;
+        let short = !narrow && rows <= SHORT_ROWS;
         let head = rows >= HEAD_ROWS;
         if tokens <= 1 {
-            vector(if narrow { 32 } else { 8 })
+            vector(if short { 8 } else { 32 })
         } else if narrow {
             match tokens {
                 0..=8 => vector(32),
                 9..=16 => matrix(32, 16),
                 _ => matrix(32, 32),
             }
-        } else if tokens == 2 && columns > rows {
+        } else if tokens == 2 || (tokens == 3 && short) {
             vector(8)
         } else {
             match tokens {

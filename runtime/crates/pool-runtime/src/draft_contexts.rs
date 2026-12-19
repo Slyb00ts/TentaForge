@@ -122,6 +122,49 @@ pub fn shared_drafter_ring_extent_blocks(shape: &DFlashShape, granule: usize) ->
     (row > 0).then(|| (piece / row).max(RING_BLOCKS))
 }
 
+/// **The shape a layered drafter is cut by, and whether its windowed layers are non-causal**: a drafter that names no
+/// windows of its own but one radius every layer attends under, non-causal (a DFlash 2 drafter's `radius`, Meta's for Muse
+/// Glimmer: 2,047, ADR-0016 amendment of 2026-12-19), keeps each layer's window in a ring as a sliding layer does, its
+/// rows seeing the block's later rows too; any other shape is its own. The one normalisation the device that lays such a
+/// drafter (NVIDIA's dense engine) and the host that prices its rings ([`packed_ring_seat_record_bytes`]) both read (the
+/// review of 4c2748e3a, its H4: the host priced the shape before it, 80 MiB a Muse seat where the card lays 60).
+#[must_use]
+pub fn layered_shape(shape: &DFlashShape) -> (DFlashShape, bool) {
+    if shape.has_layer_windows() || shape.radius == 0 {
+        return (shape.clone(), false);
+    }
+    let mut layered = shape.clone();
+    layered.windows = vec![Some(shape.radius); shape.layers];
+    (layered, true)
+}
+
+/// **The bytes of one extent of one arena of a drafter's contexts**: `extent_blocks` blocks of a key row of `kv_width`
+/// halves.
+#[must_use]
+pub const fn extent_bytes(kv_width: usize, extent_blocks: usize) -> usize {
+    extent_blocks * DRAFT_BLOCK * kv_width * 2
+}
+
+/// **The bytes of `P` one drafting seat's ring takes where the rings pack the pool's extents** (a drafter whose every
+/// layer slides on a device that backs its rings' pool in extents of `extent_blocks` blocks a ringed arena and states no
+/// piece a ring, [`DraftContexts::ring_promised_extents`]'s packed road): a whole ring's [`RING_BLOCKS`] blocks span at
+/// most `RING_BLOCKS.div_ceil(extent_blocks)` extents not yet backed, each one extent of every layer's keys and values
+/// ([`extent_bytes`]). Muse Glimmer's layered drafter on NVIDIA's dense engine: three extents of ten 2 MiB arenas,
+/// 62,914,560 bytes. `None` for a drafter with a full layer (its contexts are promised with their seat's blocks).
+#[must_use]
+pub fn packed_ring_seat_record_bytes(shape: &DFlashShape, extent_blocks: usize) -> Option<u64> {
+    if !shape.every_layer_slides() {
+        return None;
+    }
+    let extent_blocks = extent_blocks.max(1);
+    Some(
+        (shape.layers
+            * 2
+            * RING_BLOCKS.div_ceil(extent_blocks)
+            * extent_bytes(shape.kv_width(), extent_blocks)) as u64,
+    )
+}
+
 /// **The radius of the drafter's sliding layers** ([`gemma4_drafter_shape`] admits this one): a query at `q` attends the
 /// positions from `q - 2047` on.
 pub const DRAFT_RADIUS: usize = 2047;
@@ -3145,6 +3188,90 @@ mod tests {
         );
         assert_eq!(contexts.ring_promised_extents([0, 0]), 1);
         assert_eq!(contexts.ring_promised_extents([100; 32]), 17);
+    }
+
+    /// Meta's Muse Glimmer 30B DFlash 2 drafter as its file names it: five layers of one radius and no windows, 32 heads
+    /// over eight, a block of sixteen, the convolutions and a selector.
+    fn muse_glimmer_shape() -> DFlashShape {
+        DFlashShape {
+            never_proposed: Vec::new(),
+            model_dim: 6656,
+            hidden_dim: 19_968,
+            block_size: 16,
+            mask_token: 201_818,
+            target_layers: vec![1, 13, 25, 37, 49],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 5.0e5,
+            epsilon: 1e-5,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 202_048,
+            selector: Some(tenta_execution_artifact::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: Vec::new(),
+        }
+    }
+
+    /// **A seat's ring is priced as the packed rings' pool charges it** (the review of 4c2748e3a, its H4): Muse Glimmer's
+    /// drafter, cut as five non-causal sliding layers ([`layered_shape`]), asks 62,914,560 bytes a drafting seat (three
+    /// 2 MiB extents of its ten arenas), where the shape before the cut was priced as a hybrid ring (83,886,080); the
+    /// contexts' own count agrees: one seat's whole ring spans three extents, and each further seat at most three more,
+    /// so no promise of up to eight seats charges more than its seats' asks. A drafter with a full layer (Gemma 4's) and
+    /// a shape before the cut answer none; Gemma 4's own windows and a shape of no radius are their own.
+    ///
+    /// **Mutation caught:** the shape priced before its cut, a ring's extents rounded down, the keys or the values left
+    /// out, a seat whose ring spans more extents than its ask.
+    #[test]
+    fn a_layered_seats_ring_is_priced_as_the_packed_pool_charges_it() {
+        let muse = muse_glimmer_shape();
+        let (layered, non_causal) = layered_shape(&muse);
+        assert!(non_causal && layered.every_layer_slides() && shared_drafter_shape(&layered));
+        assert_eq!(layered.windows, vec![Some(DRAFT_RADIUS); 5]);
+        assert_eq!(
+            DFlashShape {
+                windows: Vec::new(),
+                ..layered.clone()
+            },
+            muse
+        );
+        let gemma = gemma4_shape();
+        assert_eq!(layered_shape(&gemma), (gemma.clone(), false));
+        let unbounded = DFlashShape {
+            radius: 0,
+            ..muse.clone()
+        };
+        assert_eq!(layered_shape(&unbounded), (unbounded.clone(), false));
+        let asked = packed_ring_seat_record_bytes(&layered, CONTEXT_EXTENT_BLOCKS);
+        assert_eq!(asked, Some(62_914_560));
+        assert_eq!(
+            packed_ring_seat_record_bytes(&muse, CONTEXT_EXTENT_BLOCKS),
+            None
+        );
+        assert_eq!(
+            packed_ring_seat_record_bytes(&gemma, CONTEXT_EXTENT_BLOCKS),
+            None
+        );
+        let kv = layered.kv_width();
+        let charge = (layered.layers * 2 * extent_bytes(kv, CONTEXT_EXTENT_BLOCKS)) as u64;
+        let mut contexts = DraftContexts::new(8, 131_072, kv).unwrap();
+        contexts.ring_windows(ring_count(&layered, 8));
+        let mut before = 0;
+        for seats in 1..=8 {
+            let extents = contexts.ring_promised_extents(vec![4096; seats]);
+            if seats == 1 {
+                assert_eq!(Some(extents as u64 * charge), asked);
+            }
+            assert!(
+                Some((extents - before) as u64 * charge) <= asked,
+                "{seats} seats"
+            );
+            before = extents;
+        }
     }
 
     /// **A growing ring keeps its entries** (2026-12-10): a ring that takes blocks as its context's reach grows, beside

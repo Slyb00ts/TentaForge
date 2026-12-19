@@ -26,10 +26,10 @@
 //! (the card test `a_deferred_prompt_append_writes_the_contexts_bits_of_one_in_line`), and the target never reads them.
 //!
 //! **A narrow pass none of whose seats asked a draft waits too** (2026-12-10): a decode or chained step of at most
-//! [`SMALL_PRODUCT_ROWS`] rows behind which the host's gate drafted nothing (`DraftContexts::asked`) captures its `f32`
+//! [`NARROW_CAPTURE_ROWS`] rows behind which the host's gate drafted nothing (`DraftContexts::asked`) captures its `f32`
 //! taps as every narrow pass does, and the capture is copied behind the pass into a prompt slot, packed after the narrow
 //! passes already waiting there ([`CaptureTo::Packed`]), its append planned and uploaded and its launches left to wait in
-//! the same order as a prompt pass's. They run over the pass's own rows on the same `f32` kernels, so each position's
+//! the same order as a prompt pass's. They run over the pass's own rows on the same kernels, so each position's
 //! keys and values are the bits of the append behind its pass, and every append still runs in the order it was planned
 //! (a block given back and taken by another seat is written by the later append last). A seat released, started again or
 //! let go takes its rows out (an append whose seats are all gone is never queued): at 32 clients on the 31B's pair the gate
@@ -64,7 +64,7 @@ use tenta_execution_artifact::{
 };
 use tenta_pool_runtime::draft_contexts::{
     self, CONTEXT_EXTENT_BLOCKS, ContextAppend, DRAFT_BLOCK, DRAFT_REQUESTS, DraftContexts,
-    DrafterBuffers, ring_bytes, ring_count,
+    DrafterBuffers, layered_shape, ring_bytes, ring_count,
 };
 
 use super::R;
@@ -84,15 +84,18 @@ use crate::emitter::kernels::{
 };
 use crate::engine::{EngineError, StepRow, e, f, fail, held, load_kernel, target_of};
 
-/// **Rows a product runs through the small `f32` kernel at most** (the contraction split over a block's warps), which keep
-/// its bits (one client's draft, a decode round's append). **A product past them runs on the matrix unit** (a prompt
-/// chunk's append, a wide verify round's, a draft pass of more than four seats) over its activations rounded to half,
-/// reading the matrix where the image holds it (`q8_step_gemm_f16`: each tile's codes and block scales taken from the
-/// image's steps in the kernel, no second copy of the weights), as AMD's drafter runs its products over half rows. At
-/// eight clients on the GB10 the draft pass of eight seats took 76 ms on the `f32` kernels, the verify round beside it
-/// 170 ms against a plain step of 121, and the round gate stepped plain. A draft's proposals are the only thing that reads
-/// them: the target's bits never do.
-const SMALL_PRODUCT_ROWS: u32 = 64;
+/// **Rows the narrow `f32` capture holds at most** (a decode or verify pass's taps, [`CaptureTo::Narrow`]); a wider pass
+/// captures in half into a prompt slot.
+///
+/// **Every `Q8_0` product of the drafter runs on the matrix unit over its rows rounded to half, whatever their count** (the
+/// review of 4c2748e3a, its H3): `q8_step_gemm_f16` reads the matrix where the image holds it (each tile's codes and block
+/// scales taken from the image's steps in the kernel, no second copy of the weights), as AMD's drafter runs its products
+/// over half rows, and a row's bits are the same alone and beside any other rows (the card test
+/// `the_product_over_the_images_steps_answers_the_tile_major_copys_bits`: 16 rows the first 16 of 80, 130 the first 130 of
+/// 200). The products of at most 64 rows ran a small `f32` kernel before, so one seat's 16 rows and five seats' 80
+/// computed the same row to other bits and proposed other drafts. So the narrow capture's `f32` taps are rounded to
+/// half where a product reads them, the bits of the same taps captured in half.
+const NARROW_CAPTURE_ROWS: u32 = 64;
 /// **The vocabulary words a window of Gemma 4's drafter's head takes** (`Gemma4Part::head_rows`): the head runs over every
 /// proposal row of a draft at once, a window of the vocabulary at a time, and each window's rows are picked before the
 /// next window takes the logits; the host joins the windows' picks in order (`greedy_pick::join_picks`, the whole row's
@@ -226,22 +229,6 @@ impl DrafterProducts {
             None
         }
     }
-}
-
-/// **The shape the shared plan cuts a drafter by** (`draft_contexts::shared_drafter_shape`), and whether its windowed
-/// layers are non-causal: a drafter that names no windows of its own but one radius every layer attends under,
-/// non-causal (a DFlash 2 drafter's `radius`, Meta's for Muse Glimmer: 2,047, ADR-0016 amendment of 2026-12-19), keeps
-/// each layer's window in a ring as a sliding layer does, its rows seeing the block's later rows too
-/// (`dflash_paged_attention_f16`'s mode 2, the hybrid engine's `|k - q| <= radius` wherever a block lies within its
-/// radius, which Muse Glimmer's attach asks); any other shape is its own.
-#[must_use]
-pub(crate) fn layered_shape(shape: &DFlashShape) -> (DFlashShape, bool) {
-    if shape.has_layer_windows() || shape.radius == 0 {
-        return (shape.clone(), false);
-    }
-    let mut layered = shape.clone();
-    layered.windows = vec![Some(shape.radius); shape.layers];
-    (layered, true)
 }
 
 /// **The bytes of `rows` per-token INT8 rows of `columns`**: the codes, their runs' sums and their scales.
@@ -453,15 +440,45 @@ fn arena_reserved(shape: &DFlashShape, arena: usize, rings: Option<usize>) -> us
     bytes.div_ceil(extent) * extent
 }
 
-/// The bytes of one extent of one arena at a key row of `kv_width`, half precision.
+/// The bytes of one extent of one arena at a key row of `kv_width`, half precision (the shared definition at
+/// [`CONTEXT_EXTENT_BLOCKS`] blocks, which this drafter's rings' pool is backed in).
 const fn context_extent_bytes(kv_width: usize) -> usize {
-    CONTEXT_EXTENT_BLOCKS * DRAFT_BLOCK * kv_width * 2
+    draft_contexts::extent_bytes(kv_width, CONTEXT_EXTENT_BLOCKS)
 }
 
-/// **The rows the `f32` capture holds**: a pass of at most [`SMALL_PRODUCT_ROWS`] rows that is not a prompt's captures there
-/// (its products run the `f32` kernels); every other pass captures in half into a prompt slot.
+/// **The bytes of `P` one drafting seat's ring takes on this drafter** (the host's ask beside the seat's promise, and what
+/// [`LayeredDrafter::record_bytes_wanted`] charges a whole ring): the shared packed rings' figure
+/// (`draft_contexts::packed_ring_seat_record_bytes`) over the shape the drafter is cut by ([`layered_shape`]) at the
+/// extents its rings' pool is backed in ([`CONTEXT_EXTENT_BLOCKS`]); Muse Glimmer's 62,914,560 bytes. `None` for a drafter
+/// with a full layer (Gemma 4's contexts are promised with their seat's blocks).
+#[must_use]
+pub fn layered_seat_ring_record_bytes(shape: &DFlashShape) -> Option<u64> {
+    draft_contexts::packed_ring_seat_record_bytes(&layered_shape(shape).0, CONTEXT_EXTENT_BLOCKS)
+}
+
+/// **A drafter replaced whole or not at all** (the review of 4c2748e3a, its H1): `built` is the new drafter, built while
+/// the one in `slot` still stands. A refusal leaves `slot` and the recorded graphs as they were, so the host's restored
+/// link names the drafter the engine still holds and every graph still names live buffers; a drafter built first drops
+/// the recorded graphs (`invalidate`: they name the old drafter's buffers), then takes the slot, which drops the old one
+/// last. Every engine that attaches a [`LayeredDrafter`] replaces it here (the dense engine's, the `Stream` engine's).
+///
+/// # Errors
+/// `built`'s refusal.
+pub(crate) fn replace_whole<T>(
+    built: R<T>,
+    invalidate: impl FnOnce(),
+    slot: &mut Option<T>,
+) -> R<()> {
+    let built = built?;
+    invalidate();
+    *slot = Some(built);
+    Ok(())
+}
+
+/// **The rows the `f32` capture holds**: a pass of at most [`NARROW_CAPTURE_ROWS`] rows that is not a prompt's captures
+/// there; every other pass captures in half into a prompt slot.
 fn narrow_rows(rows: usize) -> usize {
-    rows.min(SMALL_PRODUCT_ROWS as usize)
+    rows.min(NARROW_CAPTURE_ROWS as usize)
 }
 
 /// Bytes of one prompt slot's capture: the six taps of `rows` rows in half precision.
@@ -489,9 +506,7 @@ const SLOT_GRANULE: usize = 2 << 20;
 /// The drafter's kernels, loaded for its card's target.
 struct DrafterKernels {
     _modules: Vec<Arc<LoadedModule>>,
-    q8_small: Function,
-    q8_small_paired: Function,
-    /// `q8_step_gemm_f16` and `f32_to_f16_rows`: the products past [`SMALL_PRODUCT_ROWS`] rows.
+    /// `q8_step_gemm_f16` and `f32_to_f16_rows`: every `Q8_0` product ([`NARROW_CAPTURE_ROWS`]).
     q8_half: Function,
     /// `q8_step_gemm_f16_wide`: those of them whose grid fills the card ([`q8_gemm_f16::step_wide`]), the same bits.
     q8_half_wide: Function,
@@ -560,8 +575,6 @@ impl DrafterKernels {
             conv,
             top,
             token,
-            q8_small: load_kernel(card, e(dk::q8_step_gemm_small(t, false))?, &mut keep)?,
-            q8_small_paired: load_kernel(card, e(dk::q8_step_gemm_small(t, true))?, &mut keep)?,
             q8_half: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(t))?, &mut keep)?,
             q8_half_wide: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16_wide(t))?, &mut keep)?,
             multiprocessors: card.info().multiprocessors,
@@ -597,7 +610,7 @@ struct PromptSlot {
 /// **Where the pass being queued captures its taps** ([`LayeredDrafter::before_pass`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureTo {
-    /// The `f32` capture ([`Work::capture`]): a pass of at most [`SMALL_PRODUCT_ROWS`] rows that is not a prompt's.
+    /// The `f32` capture ([`Work::capture`]): a pass of at most [`NARROW_CAPTURE_ROWS`] rows that is not a prompt's.
     Narrow,
     /// Prompt slot `slot` in half precision; `waits` an append that waits for the drafter's next use (a prompt pass's).
     Slot { slot: usize, waits: bool },
@@ -1634,8 +1647,9 @@ impl LayeredDrafter {
         self.token_matrix(DFlashMatrix::Context, 0)
     }
 
-    /// The resident product of matrix `kind`/`index` over `rows` rows of `input`, into `out`: a `Q8_0` matrix's on the
-    /// `f32` kernel or the matrix unit, a `Q4_K` plane's on the per-token INT8 tile ([`Self::token_products`]).
+    /// The resident product of matrix `kind`/`index` over `rows` rows of `input` (`f32`), into `out`: a `Q8_0` matrix's on
+    /// the matrix unit over the rows rounded to half at every row count ([`NARROW_CAPTURE_ROWS`]), a `Q4_K` plane's on the
+    /// per-token INT8 tile ([`Self::token_products`]).
     fn product(
         &self,
         stream: &Stream,
@@ -1647,39 +1661,14 @@ impl LayeredDrafter {
         if self.token_matrix(kind, index)? {
             return self.token_products(stream, input, &[((kind, index), out)], rows);
         }
-        let (matrix, n, k) = self.matrix(kind, index)?;
-        // past the small kernel's rows a product runs on the matrix unit over the rows rounded to half (AMD's drafter)
-        if rows > SMALL_PRODUCT_ROWS {
-            self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
-            return self.half_product(stream, (kind, index), Arg::Ptr(&self.work.half), out, rows);
-        }
-        let c = dk::q8_small_launch_config(k, n, rows).ok_or("the drafter's product launch")?;
-        let kernel = if dk::q8_small_paired(n) {
-            &self.kernels.q8_small_paired
-        } else {
-            &self.kernels.q8_small
-        };
-        kernel.launch(
-            c.grid,
-            c.block,
-            0,
-            &[
-                Arg::View(&matrix),
-                input,
-                out,
-                Arg::U32(k),
-                Arg::U32(n),
-                Arg::U32(rows),
-            ],
-            Some(stream),
-        )?;
-        Ok(())
+        let (_, _, k) = self.matrix(kind, index)?;
+        self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
+        self.half_product(stream, (kind, index), Arg::Ptr(&self.work.half), out, rows)
     }
 
-    /// **The products of `matrices` over the same `rows` rows of `input`** (`f32`), each into its output: past
-    /// [`SMALL_PRODUCT_ROWS`] rows the input is rounded to half once for all of them, the same values each product rounded
-    /// before, so the same bits. Matrices of different input widths cannot share an input on either road: refused before
-    /// anything is queued.
+    /// **The products of `matrices` over the same `rows` rows of `input`** (`f32`), each into its output: a `Q8_0`
+    /// matrix's input is rounded to half once for all of them, the values each [`Self::product`] rounds, so the same bits.
+    /// Matrices of different input widths cannot share an input on either road: refused before anything is queued.
     fn products(
         &self,
         stream: &Stream,
@@ -1702,15 +1691,9 @@ impl LayeredDrafter {
         if tokens {
             return self.token_products(stream, input, matrices, rows);
         }
-        if rows > SMALL_PRODUCT_ROWS {
-            self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
-            for &(matrix, out) in matrices {
-                self.half_product(stream, matrix, Arg::Ptr(&self.work.half), out, rows)?;
-            }
-            return Ok(());
-        }
+        self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
         for &(matrix, out) in matrices {
-            self.product(stream, matrix, input, out, rows)?;
+            self.half_product(stream, matrix, Arg::Ptr(&self.work.half), out, rows)?;
         }
         Ok(())
     }
@@ -2132,7 +2115,7 @@ impl LayeredDrafter {
     /// **Where the pass of `rows` about to be queued captures** (before its launches): a prompt pass into a free prompt slot,
     /// its append to wait (the oldest waiting appends queued first where every slot is taken); a narrow pass none of whose
     /// seats asked a draft into the narrow capture, its append to wait ([`Self::append`] packs it); any other pass behind
-    /// every waiting append, into the narrow capture, or into slot 0 past [`SMALL_PRODUCT_ROWS`] rows. A pass wider than a
+    /// every waiting append, into the narrow capture, or into slot 0 past [`NARROW_CAPTURE_ROWS`] rows. A pass wider than a
     /// capture captures nothing.
     pub(crate) fn before_pass(&mut self, stream: &Stream, rows: &[StepRow], prompt: bool) -> R<()> {
         self.defer = false;
@@ -2214,7 +2197,7 @@ impl LayeredDrafter {
 
     /// **Where a decode graph of `rows` rows being recorded captures** (a graph records the copies where a decode pass of as
     /// many rows puts them): behind every waiting append, into the narrow capture, or into slot 0 past
-    /// [`SMALL_PRODUCT_ROWS`] rows. A pass whose append waits ([`Self::before_pass`]) captures into the narrow capture
+    /// [`NARROW_CAPTURE_ROWS`] rows. A pass whose append waits ([`Self::before_pass`]) captures into the narrow capture
     /// too, so a replay of the graph is its pass either way.
     ///
     /// # Errors
@@ -2664,7 +2647,7 @@ impl LayeredDrafter {
 
     /// **The launches of an append** of `m` rows captured at `capture`, its positions and its items in `positions` and
     /// `items` (`spans`, each layer's, [`Self::items`]): `fc` over the six taps (on the matrix unit over a slot's half taps,
-    /// as over the narrow capture's `f32` rows by their count), `hidden_norm`, and each layer's context key and value
+    /// as over the narrow capture's `f32` rows rounded to half), `hidden_norm`, and each layer's context key and value
     /// products, key norm, rotary and writes.
     fn queue_append(
         &self,
@@ -2719,17 +2702,14 @@ impl LayeredDrafter {
         self.rms(stream, (&w.accumulated, &w.normed), &context_norm, d, m)?;
         let kv_heads = self.shape.kv_heads as u32;
         // every layer's context key and value read the same normed rows: a `Q4_K` drafter's quantised once to per-token
-        // codes, else past the small kernel's rows rounded to half once (nothing else writes the codes or the half rows
-        // before the last layer's products)
+        // codes, else rounded to half once (nothing else writes the codes or the half rows before the last layer's
+        // products)
         let codes = if self.token_matrix(DFlashMatrix::ContextKey, 0)? {
             Some(self.quantize(stream, Arg::Ptr(&w.normed), d as u32, m)?)
         } else {
+            self.to_half(stream, Arg::Ptr(&w.normed), Arg::Ptr(&w.half), m * d as u32)?;
             None
         };
-        let halved = codes.is_none() && m > SMALL_PRODUCT_ROWS;
-        if halved {
-            self.to_half(stream, Arg::Ptr(&w.normed), Arg::Ptr(&w.half), m * d as u32)?;
-        }
         for layer in 0..self.shape.layers {
             for (kind, out) in [
                 (DFlashMatrix::ContextKey, &w.key),
@@ -2738,10 +2718,8 @@ impl LayeredDrafter {
                 if let Some(codes) = codes {
                     let codes = codes.map(Arg::Ptr);
                     self.token_tile(stream, (kind, layer), codes, Arg::Ptr(out), m)?;
-                } else if halved {
-                    self.half_product(stream, (kind, layer), Arg::Ptr(&w.half), Arg::Ptr(out), m)?;
                 } else {
-                    self.product(stream, (kind, layer), Arg::Ptr(&w.normed), Arg::Ptr(out), m)?;
+                    self.half_product(stream, (kind, layer), Arg::Ptr(&w.half), Arg::Ptr(out), m)?;
                 }
             }
             let key_norm = self.vector(DFlashVector::KeyNorm, layer)?;
@@ -3555,22 +3533,24 @@ impl super::DenseEngine {
             self.limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
         );
         let card = self.card.clone();
-        let slot = self
-            .program
-            .drafter_slot_mut()
-            .ok_or_else(|| refused("a program that drafts with no drafter"))?;
-        *slot = None;
-        let mut drafter = LayeredDrafter::new(
+        // the old drafter stands until the new one is whole (a Llama program was refused above)
+        let built = LayeredDrafter::new(
             &card,
             shape,
             (image, products),
             (seats, rows, window),
             share,
-        )?;
-        drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
-        *slot = Some(Box::new(drafter));
-        self.graph_set.clear();
-        Ok(())
+        )
+        .and_then(|mut drafter| {
+            drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
+            Ok(Box::new(drafter))
+        });
+        let graphs = &mut self.graph_set;
+        let slot = self
+            .program
+            .drafter_slot_mut()
+            .ok_or_else(|| refused("a program that drafts with no drafter"))?;
+        replace_whole(built, || graphs.clear(), slot)
     }
 
     /// **The bytes of `P` Gemma 4's drafter's contexts of the promised seats still want mapped** (`promised`, each seat's
@@ -4152,6 +4132,76 @@ mod tests {
     use crate::driver::Driver;
     use crate::emitter::kernels::q8_gemm;
 
+    /// **A drafter is replaced whole or not at all** (the review of 4c2748e3a, its H1, [`replace_whole`]): a refused build
+    /// leaves the old drafter in its slot, alive, and the recorded graphs unrecorded-over (they still name its live
+    /// buffers); a build that succeeds drops the graphs first, then the old drafter, and stands in the slot.
+    ///
+    /// **Mutation caught:** the old drafter dropped before the build (a refusal then leaves the graphs naming freed
+    /// buffers and the slot empty under the host's restored link), or the graphs dropped after the old drafter.
+    #[test]
+    fn a_drafter_is_replaced_whole_or_not_at_all() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        struct Drafter(&'static str, Rc<RefCell<Vec<String>>>);
+        impl Drop for Drafter {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(format!("dropped {}", self.0));
+            }
+        }
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut slot = Some(Drafter("a", Rc::clone(&events)));
+        let refused_build: R<Drafter> = Err(refused("an allocation refused"));
+        assert!(
+            replace_whole(
+                refused_build,
+                || events.borrow_mut().push("graphs".into()),
+                &mut slot
+            )
+            .is_err()
+        );
+        assert_eq!(slot.as_ref().map(|drafter| drafter.0), Some("a"));
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        let built = Ok(Drafter("b", Rc::clone(&events)));
+        assert!(
+            replace_whole(
+                built,
+                || events.borrow_mut().push("graphs".into()),
+                &mut slot
+            )
+            .is_ok()
+        );
+        assert_eq!(slot.as_ref().map(|drafter| drafter.0), Some("b"));
+        assert_eq!(*events.borrow(), ["graphs", "dropped a"]);
+    }
+
+    /// **Muse Glimmer's ring is asked what the drafter charges** (the review of 4c2748e3a, its H4): the host's ask
+    /// ([`layered_seat_ring_record_bytes`]) is the shared packed rings' figure over the shape the drafter is cut by, and a
+    /// whole ring's extents times the drafter's own charge of an extent of every ringed arena (two arenas a layer, each
+    /// extent [`context_extent_bytes`], [`LayeredDrafter::record_bytes_wanted`]'s figure): 62,914,560 bytes, where the
+    /// hybrid ring it was priced as is 83,886,080; Gemma 4's drafter, which keeps a full layer, answers none.
+    ///
+    /// **Mutation caught:** the shape priced before its cut, or an extent other than the one the arenas are reserved in.
+    #[test]
+    fn muse_glimmers_ring_is_asked_what_the_drafter_charges() {
+        let shape = muse_drafter_shape();
+        let (layered, _) = layered_shape(&shape);
+        let charge = (2 * layered.layers * context_extent_bytes(layered.kv_width())) as u64;
+        let mut contexts = DraftContexts::new(4, 131_072, layered.kv_width()).unwrap();
+        contexts.ring_windows(ring_count(&layered, 4));
+        let one_ring = contexts.ring_promised_extents([131_072]) as u64;
+        assert_eq!(
+            layered_seat_ring_record_bytes(&shape),
+            Some(one_ring * charge)
+        );
+        assert_eq!(layered_seat_ring_record_bytes(&shape), Some(62_914_560));
+        assert_eq!(
+            crate::engine::dflash_ring_record_bytes(&shape, 2 << 20),
+            83_886_080
+        );
+        let (gemma, _) = test_drafter(5_376, 262_144);
+        assert_eq!(layered_seat_ring_record_bytes(&gemma), None);
+    }
+
     /// **A seat the host's gate let go is drafted on no road until its next request** (ABI 86's `let_go_drafting`, the
     /// review of 736e5e318, [`plan_leaving_out`]): seat 1, whose last verify named its next draft and for which a draft was
     /// run ahead and kept, is let go while a copy in flight pins its context, so the shared plan alone could still draft
@@ -4426,36 +4476,6 @@ mod tests {
         }
     }
 
-    /// **A drafter that names no window of its own but one radius is cut as sliding layers that see the block's later
-    /// rows**: Muse Glimmer's every layer a window of 2,047 and non-causal (`dflash_paged_attention_f16`'s mode 2), a
-    /// shape the shared plan cuts, nothing else of it changed; Gemma 4's own windows and a shape of no radius are their
-    /// own.
-    ///
-    /// **Mutation caught:** a radius shape left without windows (the shared plan refuses it), launched causal, or cut
-    /// with another field moved; Gemma 4's sliding layers launched non-causal or its full layer given a window.
-    #[test]
-    fn a_drafter_of_one_radius_is_cut_as_non_causal_sliding_layers() {
-        let muse = muse_drafter_shape();
-        let (layered, non_causal) = layered_shape(&muse);
-        assert!(non_causal);
-        assert_eq!(layered.windows, vec![Some(2_047); 5]);
-        assert!(
-            layered.every_layer_slides()
-                && tenta_pool_runtime::draft_contexts::shared_drafter_shape(&layered)
-        );
-        assert_eq!(
-            DFlashShape {
-                windows: Vec::new(),
-                ..layered
-            },
-            muse
-        );
-        let (gemma, _) = test_drafter(5_376, 262_144);
-        assert_eq!(layered_shape(&gemma), (gemma.clone(), false));
-        let unbounded = DFlashShape { radius: 0, ..muse };
-        assert_eq!(layered_shape(&unbounded), (unbounded.clone(), false));
-    }
-
     /// **Muse Glimmer's drafter is priced by its own products**: its `Q4_K` image takes less of the card than its `Q8_0`
     /// one, by the two images' difference less the wider per-token codes the `Q4_K` products keep; the `Q8_0` drafter
     /// keeps the codes of the head's proposal rows, Gemma 4's none; and a `Q4_K` drafter's share of a tensor group is
@@ -4602,8 +4622,10 @@ mod tests {
     /// `q8_gemm_f16_tiled` over [`tile_major_plane`], the copy the drafter held before): a drafter's feed-forward shape and
     /// a small odd one (row groups, steps and token tiles cut part way, scales over the half's range with subnormals), the
     /// same half activations; every output equal bit for bit, and a product of 130 rows equal to the first 130 rows of one
-    /// of 200 (a row's bits are the same beside other rows). `q8_step_gemm_f16_wide` answers the same bits, so
-    /// [`q8_gemm_f16::step_wide`]'s choice by a product's rows moves none.
+    /// of 200, and one of 16 rows (one seat's draft) the first 16 of 80 (five seats') and of 200 (a row's bits are the same
+    /// beside other rows: the drafter's every `Q8_0` product runs here, [`NARROW_CAPTURE_ROWS`]).
+    /// `q8_step_gemm_f16_wide` answers the same bits, so [`q8_gemm_f16::step_wide`]'s choice by a product's rows moves
+    /// none.
     ///
     /// **Mutation caught:** a word of another row or column, a step's scale of the neighbouring block, the codes' bias
     /// taken twice, a step stride of another row group.
@@ -4735,6 +4757,18 @@ mod tests {
                     &wide[..m * n * 4],
                     &got[..],
                     "road {road}: a row's bits beside other rows"
+                );
+                // one seat's sixteen draft rows against five seats' eighty, across the 64 rows a small `f32` kernel
+                // once took (the review of 4c2748e3a, its H3)
+                assert_eq!(
+                    &run(road, 80)[..16 * n * 4],
+                    &run(road, 16)[..],
+                    "road {road}: one seat's rows beside four other seats'"
+                );
+                assert_eq!(
+                    &wide[..16 * n * 4],
+                    &run(road, 16)[..],
+                    "road {road}: one seat's rows beside other rows"
                 );
             }
         }

@@ -140,6 +140,38 @@ kernel void token_int8_quantize(device const float *input [[buffer(0)]],
     }
 }
 
+// **A run's codes as halves by their bits** (`0x6400 | n` is the half 1024 + n, exact; a code's byte with its sign
+// flipped is 128 + c, so `0x6400` over it is 1152 + c): integer-to-float conversions are what the vector product spends
+// its time on, and two masks, an `or` and a half subtraction make two values.
+struct Ti8WordNibbles {
+    half2 low_even;
+    half2 low_odd;
+    half2 high_even;
+    half2 high_odd;
+};
+
+static inline Ti8WordNibbles ti8_word_nibbles(uint q) {
+    return Ti8WordNibbles{as_type<half2>((q & 0x000F000Fu) | 0x64006400u) - half2(1024.0h),
+                          as_type<half2>(((q >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h),
+                          as_type<half2>(((q >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h),
+                          as_type<half2>(((q >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h)};
+}
+
+// **A word's exact dot**: its eight nibbles against their low codes (`low`, the word's four bytes in order) and high
+// codes (`high`), each product exact in half (at most 15 x 127 = 1,905 < 2^11) and the eight summed in `f32`: exact
+// integers, so the order is free and the sum is the integer dot's.
+static inline float ti8_word_dot(Ti8WordNibbles n, uint low, uint high) {
+    const uint cl = low ^ 0x80808080u;
+    const uint ch = high ^ 0x80808080u;
+    const half2 c0 = as_type<half2>((cl & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+    const half2 c1 = as_type<half2>(((cl >> 8) & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+    const half2 c2 = as_type<half2>((ch & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+    const half2 c3 = as_type<half2>(((ch >> 8) & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+    const float2 p = float2(n.low_even * c0) + float2(n.low_odd * c1) + float2(n.high_even * c2) +
+                     float2(n.high_odd * c3);
+    return p.x + p.y;
+}
+
 struct TokenInt8ProductParams {
     uint tokens;
     uint rows;
@@ -149,11 +181,13 @@ struct TokenInt8ProductParams {
 // The SIMD groups of a vector product's threadgroup.
 constant uint TI8_VEC_SIMD_GROUPS = 2;
 
-// **The few-row vector product** (one token, or up to eight over a narrow plane): `8 G` lanes a weight row, eight lanes
+// **The few-row vector product** (one token, two or three, or up to eight over a narrow plane): `8 G` lanes a weight row, eight lanes
 // a run and `G` runs a step (1 or 4: `G` 2 is written and measured no faster; four lanes a run measured slower on every
 // shape), so a SIMD group holds `4 / G` rows. A lane reads 16 code bytes of its run's block where the file lays them (32
-// codes) and the block's header in one load. Each token's dot of a run is summed in `f32` (exact integers) over its eight
-// lanes, and every lane of the row then runs the chain over the step's runs in K order, each run's dot and terms read
+// codes) and the block's header in one load, makes its nibbles halves once (`ti8_word_nibbles`) and each token's codes
+// halves by their bits (`ti8_word_dot`: no integer-to-float conversion, the work this product was bound by; 4 to 33 %
+// off every shape against `float4(uchar4)` conversions, the same bits). Each token's dot of a run is summed in `f32`
+// (exact integers) over its eight lanes, and every lane of the row then runs the chain over the step's runs in K order, each run's dot and terms read
 // from its eight lanes' first. `TB` tokens a threadgroup: the weights are read once for all of them. A token's output
 // is the same chain whatever `TB` and `G` are.
 template <uint TB, uint G>
@@ -191,23 +225,19 @@ kernel void token_int8_q4k_vec(device const uchar *weights [[buffer(0)]],
         device const uchar *block = plane + b * TI8_BLOCK_BYTES;
         const float2 terms = ti8_header_terms(uint4(*(device const packed_uint4 *)block));
         const uint4 q = uint4(*(device const packed_uint4 *)(block + byte_at));
-        float4 low[4];
-        float4 high[4];
+        Ti8WordNibbles nibbles[4];
         _Pragma("unroll") for (uint i = 0; i < 4; ++i) {
-            const uchar4 bytes = as_type<uchar4>(q[i]);
-            low[i] = float4(bytes & uchar4(15));
-            high[i] = float4(bytes >> 4);
+            nibbles[i] = ti8_word_nibbles(q[i]);
         }
         _Pragma("unroll") for (uint t = 0; t < TB; ++t) {
             if (t < count) {
                 const ulong token = first_token + t;
                 device const char *a = codes + token * params.columns + b * TI8_RUN + code_at;
-                const int4 al = *(device const int4 *)a;
-                const int4 ah = *(device const int4 *)(a + 32);
+                const uint4 al = *(device const uint4 *)a;
+                const uint4 ah = *(device const uint4 *)(a + 32);
                 float dot_run = 0.0f;
                 _Pragma("unroll") for (uint i = 0; i < 4; ++i) {
-                    dot_run += dot(low[i], float4(as_type<char4>(al[i])));
-                    dot_run += dot(high[i], float4(as_type<char4>(ah[i])));
+                    dot_run += ti8_word_dot(nibbles[i], al[i], ah[i]);
                 }
                 dot_run += simd_shuffle_xor(dot_run, ushort(4));
                 dot_run += simd_shuffle_xor(dot_run, ushort(2));
