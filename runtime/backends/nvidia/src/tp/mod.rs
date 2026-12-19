@@ -81,6 +81,8 @@ pub(crate) mod gemma4_group;
 mod pool;
 mod shard;
 mod stream_group;
+#[cfg(test)]
+mod sync_probe_tests;
 pub(crate) use dense_group::{DenseWeights, dense_exchange_bytes, dense_facts};
 pub(crate) use dense_shard::DenseCut;
 pub(crate) use shard::ROW_TILE;

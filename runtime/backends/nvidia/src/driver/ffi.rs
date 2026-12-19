@@ -292,6 +292,7 @@ entry_points! {
     func_set_attribute: "cuFuncSetAttribute" => fn(CuFunction, c_int, c_int);
     tensor_map_encode_tiled: "cuTensorMapEncodeTiled" => fn(*mut c_void, c_int, c_uint, CuDevicePtr, *const u64, *const u64, *const c_uint, *const c_uint, c_int, c_int, c_int, c_int);
     launch_kernel: "cuLaunchKernel" => fn(CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CuStream, *mut *mut c_void, *mut *mut c_void);
+    launch_cooperative_kernel: "cuLaunchCooperativeKernel" => fn(CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CuStream, *mut *mut c_void);
     stream_create_with_priority: "cuStreamCreateWithPriority" => fn(*mut CuStream, c_uint, c_int);
     ctx_get_stream_priority_range: "cuCtxGetStreamPriorityRange" => fn(*mut c_int, *mut c_int);
     stream_destroy: "cuStreamDestroy_v2" => fn(CuStream);
@@ -2723,6 +2724,58 @@ impl Function {
             crate::driver::profile::finish(self.handle as usize, started, stream)?;
         }
         launched
+    }
+}
+
+impl Function {
+    /// **A cooperative launch** (`cuLaunchCooperativeKernel`): every block of `grid` resident at once, or the driver's
+    /// refusal, so a grid-wide barrier inside the kernel cannot wait on a block that never ran. Arguments as
+    /// [`Self::launch`]'s, of this card's own memory or raw addresses; no dynamic shared memory. A diagnostic's (the
+    /// persistent kernel's stage 0, `tp::sync_probe_tests`).
+    #[cfg_attr(not(test), allow(dead_code))] // a diagnostic's: `tp::sync_probe_tests` alone launches it
+    pub(crate) fn launch_cooperative(
+        &self,
+        grid: [u32; 3],
+        block: [u32; 3],
+        args: &[Arg<'_>],
+        stream: &Stream,
+    ) -> Result<(), DriverError> {
+        let card = &self.module.card;
+        if !Arc::ptr_eq(&stream.card, card) {
+            return Err(refusal(
+                "cuLaunchCooperativeKernel",
+                "the stream belongs to another card",
+            ));
+        }
+        card.bind()?;
+        let mut slots: Vec<u64> = args
+            .iter()
+            .map(|arg| match arg {
+                Arg::U32(value) => u64::from(*value),
+                Arg::U64(value) => *value,
+                Arg::Ptr(buffer) => buffer.pointer,
+                Arg::View(view) => view.address(),
+            })
+            .collect();
+        let mut pointers: Vec<*mut c_void> = slots
+            .iter_mut()
+            .map(|slot| (slot as *mut u64).cast())
+            .collect();
+        // SAFETY: as `launch`: each pointer names a live slot holding its argument; function, stream and context live.
+        card.driver.check("cuLaunchCooperativeKernel", unsafe {
+            (card.driver.entries.launch_cooperative_kernel)(
+                self.handle,
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                0,
+                stream.handle,
+                pointers.as_mut_ptr(),
+            )
+        })
     }
 }
 
