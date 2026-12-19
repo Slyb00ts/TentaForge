@@ -497,8 +497,9 @@ pub fn kv_block_bytes(
     value_encoding: u32,
 ) -> AppleResult<KvBlockBytesRepr> {
     // a layout of no size is refused by the shared sentence, never priced by its widest figures
-    if let Some((shape, _)) =
-        tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?
+    if let Some((shape, _)) = tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(AppleRefusal::PlacementUnanswered)?
     {
         return gemma4_block_bytes(&shape, key_encoding, value_encoding);
     }
@@ -770,9 +771,10 @@ pub(crate) fn engine_buffers(
         return Err(unanswered());
     }
     // **A Gemma 4 text shape runs Gemma 4's program of the dense engine**: its own list, priced from its honest shape
-    // and block (`tenta_pool_runtime::gemma4_of`, the one recognition)
-    if let Some((honest, block)) =
-        tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?
+    // and block (`tenta_pool_runtime::layered_of`, the one recognition)
+    if let Some((honest, block)) = tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(AppleRefusal::PlacementUnanswered)?
     {
         return gemma4_engine_buffers(&honest, &block, seats, positions, chunk)
             .ok_or_else(unanswered);
@@ -829,13 +831,15 @@ pub(crate) const PASS_PARTIALS_KEPT_BYTES: u64 = 4 << 20;
 ///
 /// # Errors
 ///
-/// A layout of no Gemma 4 size by the shared sentence (`tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE`), and
+/// A layout of no Gemma 4 size by the shared sentence (`tenta_pool_runtime::LAYOUT_OF_NO_SIZE`), and
 /// `OutOfRange` past sixty-four bits.
 pub(crate) fn verify_partials_kept_bytes(
     shape: &ModelShapeRepr,
     positions: u64,
 ) -> AppleResult<u64> {
-    let gemma = tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?;
+    let gemma = tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(AppleRefusal::PlacementUnanswered)?;
     let kept = (|| {
         if let Some((_, block)) = gemma {
             let widths = Gemma4PassWidths::of(&block)?;
@@ -1843,8 +1847,9 @@ fn working_set_and_parts_of(
     .cache_layers;
     // a Gemma 4 text shape's list holds its caches first, a keys and a values buffer a lane slot (its pool laid out by
     // lanes, `gemma4_engine_buffers`)
-    let gemma_of =
-        tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?;
+    let gemma_of = tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(AppleRefusal::PlacementUnanswered)?;
     let gemma_slots = gemma_of.as_ref().map(|(honest, _)| {
         tenta_pool_runtime::KvRows::of(honest).map_or(0, |rows| rows.lanes().width() as u64)
     });
@@ -2300,7 +2305,8 @@ mod gemma4_text_tests {
                 2 * rows.rows() as u64 * rows.row_elements() as u64 * 4096 * 2,
                 "a pool of lanes holds the bytes of its rows"
             );
-            let (_, block) = tenta_pool_runtime::gemma4_of(&repr)
+            let (_, block) = tenta_pool_runtime::layered_of(&repr)
+                .and_then(tenta_pool_runtime::gemma4_or_refused)
                 .expect("a size")
                 .expect("a Gemma 4 shape");
             let mut scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");

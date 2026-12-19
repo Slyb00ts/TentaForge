@@ -350,7 +350,8 @@ pub(crate) fn stream_window_bytes(
         .and_then(|both| both.checked_mul(slots))
         .and_then(|one| one.checked_mul(tenta_pool_runtime::stream_plan::STREAM_WINDOWS as u64));
     // Gemma 4's walk keeps its own carry, priced at the widest head (the shape's `head_dim`)
-    let carry_bytes = if tenta_pool_runtime::gemma4_of(shape)
+    let carry_bytes = if tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
         .map_err(AppleRefusal::PlacementUnanswered)?
         .is_some()
     {

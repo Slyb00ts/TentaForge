@@ -150,10 +150,11 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
     // **A Gemma 4 text shape is priced by its rows, never by these figures** (ADR-0016 amendment of 2026-12-02):
     // `ModelShapeRepr` carries its widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning
     // layers hold), so the words that answer it ([`kv_block_bytes`], the plan's working set over the image's metadata)
-    // read `tenta_pool_runtime::KvRows` of the shape `tenta_pool_runtime::gemma4_of` recognises by its layout (ABI 75)
+    // read `tenta_pool_runtime::KvRows` of the shape `tenta_pool_runtime::layered_of` recognises by its layout (ABI 75)
     // first, and every other word refuses a shape that states one: a size by the roads it has, a layout of no size by
-    // the shared sentence (`tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE`)
-    if tenta_pool_runtime::gemma4_of(repr)
+    // the shared sentence (`tenta_pool_runtime::LAYOUT_OF_NO_SIZE`)
+    if tenta_pool_runtime::layered_of(repr)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
         .map_err(unanswered)?
         .is_some()
     {
@@ -366,7 +367,8 @@ pub(crate) const GEMMA4_PRICED_BY_ITS_ROWS: &str = "a Gemma 4 text shape (profil
 /// **The shape a precision plan is resolved against** (ABI 22): a Gemma 4 shape's honest one, every other shape as
 /// [`shape_of`] reads it.
 pub(crate) fn plan_shape(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
-    tenta_pool_runtime::gemma4_of(repr)
+    tenta_pool_runtime::layered_of(repr)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
         .map_err(unanswered)?
         .map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
 }
@@ -568,7 +570,10 @@ pub(crate) fn kv_block_bytes(
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
-    if let Some((shape, block)) = tenta_pool_runtime::gemma4_of(repr).map_err(unanswered)? {
+    if let Some((shape, block)) = tenta_pool_runtime::layered_of(repr)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(unanswered)?
+    {
         // a shape a layer of which no tiled attention program is written for is refused by name before any pool is cut
         let rows = tenta_pool_runtime::KvRows::of(&shape)
             .ok_or_else(|| unanswered("the Gemma 4 shape states no key/value rows"))?;
@@ -998,8 +1003,11 @@ fn gemma4_tensor_placement(
     use tenta_device::plugin::repr::TensorPlacementRepr as Rank;
     let refused = |why: String| AmdPluginRefusal::SpanRefused(why);
     let word = |value: usize| u32::try_from(value).map_err(|_| unanswered("a figure past u32"));
-    let Some((shape, block)) = tenta_pool_runtime::gemma4_of(repr).map_err(unanswered)? else {
-        return Err(unanswered(tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE));
+    let Some((shape, block)) = tenta_pool_runtime::layered_of(repr)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(unanswered)?
+    else {
+        return Err(unanswered(tenta_pool_runtime::LAYOUT_OF_NO_SIZE));
     };
     let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(manifest, facts)
         .map_err(|error| refused(error.to_string()))?;
@@ -3692,7 +3700,7 @@ mod tests {
     }
 
     /// **A fine-tune of a closed Gemma 4 shape is priced as the closed shape** (ABI 75, the review of 07c963e22): a file
-    /// with another vocabulary, context, rotary base and epsilon (the file's own, ADR-0070; `tenta_pool_runtime::gemma4_of`
+    /// with another vocabulary, context, rotary base and epsilon (the file's own, ADR-0070; `tenta_pool_runtime::layered_of`
     /// recognises its size by its layout) carries its layout through `plan_shape`, its block word answers the closed
     /// shape's block, and `shape_of` refuses it by the same sentence. A layout beside figures of no size is refused by
     /// the shared sentence on every word.
@@ -3736,7 +3744,7 @@ mod tests {
             ] {
                 match answer {
                     Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
-                        assert_eq!(why, tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE);
+                        assert_eq!(why, tenta_pool_runtime::LAYOUT_OF_NO_SIZE);
                     }
                     other => panic!("{other:?}"),
                 }

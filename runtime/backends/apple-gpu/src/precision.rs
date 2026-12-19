@@ -579,8 +579,13 @@ pub(crate) fn resolve_plan_of(
         entry.encoding == INT8
             && entry.requirement == Role::PREFERRED
             && entry.parameters == [0; 4]
-            && shape
-                .is_some_and(|shape| matches!(tenta_pool_runtime::gemma4_of(shape), Ok(Some(_))))
+            && shape.is_some_and(|shape| {
+                matches!(
+                    tenta_pool_runtime::layered_of(shape)
+                        .and_then(tenta_pool_runtime::gemma4_or_refused),
+                    Ok(Some(_))
+                )
+            })
     };
     let prompt_int8_required = named(role::PROMPT_ACTIVATION).is_some_and(|entry| {
         entry.encoding == INT8 && entry.requirement == Role::REQUIRED && entry.parameters == [0; 4]
@@ -600,7 +605,10 @@ pub(crate) fn resolve_plan_of(
                      hybrid decoders' prompt pass)",
                 );
             }
-            if let Some(Err(why)) = shape.map(tenta_pool_runtime::gemma4_of) {
+            if let Some(Err(why)) = shape.map(|shape| {
+                tenta_pool_runtime::layered_of(shape)
+                    .and_then(tenta_pool_runtime::gemma4_or_refused)
+            }) {
                 return refuse(entry, why);
             }
             true

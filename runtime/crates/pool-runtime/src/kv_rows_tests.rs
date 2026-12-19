@@ -5,7 +5,8 @@
 // =============================================================================
 
 use super::{
-    GEMMA4_LAYOUT_OF_NO_SIZE, GEMMA4_ROPE_BASE_NOT_POSITIVE, KvLane, KvRows, RowPlace, gemma4_of,
+    KvLane, KvRows, LAYOUT_OF_NO_SIZE, LAYOUT_ROPE_BASE_NOT_POSITIVE, LayeredShape,
+    MUSE_GLIMMER_PRICED_BY_NO_ROAD, RowPlace, gemma4_or_refused, layered_of,
 };
 use tenta_cache::kv_extents::budget_range_blocks;
 use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
@@ -275,7 +276,7 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
     }
 }
 
-/// **A kind-16 shape is recognised from its placement words alone, and no other registered shape is**: E2B's wire shape
+/// **A kind-16 or kind-18 shape is recognised from its placement words alone, and no other registered shape is**: E2B's wire shape
 /// answers its honest shape (its layout, so 9 rows of 512) and its block; every other registered shape answers `None`.
 /// A fine-tune's vocabulary, context, rotary base and epsilon are its own (ADR-0070); a layout beside figures of no
 /// size is refused by name.
@@ -285,29 +286,32 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
 /// from its widest layer alone), a fine-tune's rotary base or epsilon held to the size's, a layout of no size
 /// answered `None` (priced by its widest figures), or a rotary base that is not positive refused as a size's miss.
 #[test]
-fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
+fn a_layered_shape_is_found_from_its_placement_words_alone() {
     let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
     for (shape, block) in &closed {
         // every closed shape crosses the placement words: its wire figures hold `ModelShapeRepr`'s rules
         repr_of(shape).admit().expect("a wire shape the words read");
-        let (honest, found) = gemma4_of(&repr_of(shape))
+        let (honest, found) = gemma4(&repr_of(shape))
             .expect("a size")
             .expect("a closed shape");
         assert_eq!(&honest, shape);
         assert_eq!(&found, block);
     }
     // E2B, the first file: its honest shape's layout, never the wire shape's 35 rows
-    let (e2b, _) = gemma4_of(&repr_of(&closed[0].0))
+    let (e2b, _) = gemma4(&repr_of(&closed[0].0))
         .expect("a size")
         .expect("E2B is closed");
     let rows = KvRows::of(&e2b).expect("rows");
     assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
+    let muse_glimmer = tenta_execution_artifact::muse_glimmer_30b_block()
+        .model_shape()
+        .expect("Muse Glimmer's shape");
     let mut others = 0;
     for (name, shape) in tenta_execution_artifact::registered_shapes().expect("the registry") {
-        if closed.iter().any(|(known, _)| *known == shape) {
+        if closed.iter().any(|(known, _)| *known == shape) || shape == muse_glimmer {
             continue;
         }
-        assert_eq!(gemma4_of(&repr_of(&shape)), Ok(None), "{name}");
+        assert_eq!(layered_of(&repr_of(&shape)), Ok(None), "{name}");
         others += 1;
     }
     assert!(others > 10, "{others} other shapes");
@@ -320,7 +324,7 @@ fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
         tuned.context /= 2;
         tuned.rope_base *= 2.0;
         tuned.epsilon *= 10.0;
-        let (honest, found) = gemma4_of(&repr_of(&tuned))
+        let (honest, found) = gemma4(&repr_of(&tuned))
             .expect("a size")
             .expect("a fine-tune");
         assert_eq!(honest, tuned);
@@ -332,17 +336,84 @@ fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
         assert_eq!(found.layers, block.layers);
         let mut bare = repr_of(&tuned);
         bare.kv_layout = tenta_device::plugin::repr::KvLayoutRepr::NONE;
-        assert_eq!(gemma4_of(&bare), Ok(None));
+        assert_eq!(gemma4(&bare), Ok(None));
         let mut other = repr_of(&tuned);
         other.hidden += 256;
-        assert_eq!(gemma4_of(&other), Err(GEMMA4_LAYOUT_OF_NO_SIZE));
+        assert_eq!(gemma4(&other), Err(LAYOUT_OF_NO_SIZE));
         // a rotary base that is not positive is refused by its own sentence, before any size is looked for
         for base in [0.0_f32, -10_000.0, f32::NAN] {
             let mut unrotated = repr_of(&tuned);
             unrotated.rope_base_bits = base.to_bits();
-            assert_eq!(gemma4_of(&unrotated), Err(GEMMA4_ROPE_BASE_NOT_POSITIVE));
+            assert_eq!(gemma4(&unrotated), Err(LAYOUT_ROPE_BASE_NOT_POSITIVE));
         }
     }
+}
+
+/// [`layered_of`] on a road that prices Gemma 4 alone, as every backend's placement asks it today.
+fn gemma4(
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+) -> Result<Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)>, &'static str> {
+    layered_of(shape).and_then(gemma4_or_refused)
+}
+
+/// **Muse Glimmer's shape (kind 18) is recognised from its placement words alone, by the one dispatch** (ADR-0016
+/// amendment of 2026-12-19): its wire shape answers its honest shape (its layout: 52 layers, 13 full, every one of one
+/// width) and its sizing block, a fine-tune's vocabulary, context, rotary base and epsilon the wire's; the same figures
+/// with no layout answer none, another width beside its layout is refused by the shared sentence, and a road that prices
+/// Gemma 4 alone refuses it by its own sentence, never as a layout of no size.
+///
+/// **Mutation caught:** the Muse Glimmer arm dropped (its layout refused as no size, the blocker of 2026-12-19), the
+/// wire's four figures held to the closed block's, or [`gemma4_or_refused`] answering `None` for it (priced as one
+/// lane by its widest figures).
+#[test]
+fn a_muse_glimmer_shape_is_found_by_the_one_dispatch() {
+    let block = tenta_execution_artifact::muse_glimmer_30b_block();
+    let shape = block.model_shape().expect("the closed shape");
+    repr_of(&shape)
+        .admit()
+        .expect("a wire shape the words read");
+    let Ok(Some(LayeredShape::MuseGlimmer {
+        shape: honest,
+        block: found,
+    })) = layered_of(&repr_of(&shape))
+    else {
+        panic!("Muse Glimmer's shape is recognised");
+    };
+    assert_eq!(honest, shape);
+    assert_eq!(found, block);
+    let rows = KvRows::of(&honest).expect("rows");
+    assert!(rows.rows() > 0);
+    assert_eq!(
+        gemma4(&repr_of(&shape)),
+        Err(MUSE_GLIMMER_PRICED_BY_NO_ROAD)
+    );
+    let mut tuned = shape;
+    tuned.vocabulary += 256;
+    tuned.context /= 2;
+    tuned.rope_base *= 2.0;
+    tuned.epsilon *= 10.0;
+    let Ok(Some(LayeredShape::MuseGlimmer {
+        shape: honest,
+        block: found,
+    })) = layered_of(&repr_of(&tuned))
+    else {
+        panic!("a fine-tune of Muse Glimmer is recognised");
+    };
+    assert_eq!(honest, tuned);
+    assert_eq!(found.vocabulary as usize, tuned.vocabulary);
+    assert_eq!(found.context as usize, tuned.context);
+    assert_eq!(found.rope_base_bits, tuned.rope_base.to_bits());
+    assert_eq!(found.epsilon_bits, tuned.epsilon.to_bits());
+    assert_eq!(found.layers, block.layers);
+    let mut bare = repr_of(&tuned);
+    bare.kv_layout = tenta_device::plugin::repr::KvLayoutRepr::NONE;
+    assert_eq!(layered_of(&bare), Ok(None));
+    let mut other = repr_of(&tuned);
+    other.hidden += 256;
+    assert_eq!(layered_of(&other), Err(LAYOUT_OF_NO_SIZE));
+    let mut unrotated = repr_of(&tuned);
+    unrotated.rope_base_bits = 0.0_f32.to_bits();
+    assert_eq!(layered_of(&unrotated), Err(LAYOUT_ROPE_BASE_NOT_POSITIVE));
 }
 
 /// **Every Gemma 4 shape's rows can be staged** (the review of 2026-12-05): a staged pass reads a row its layers share

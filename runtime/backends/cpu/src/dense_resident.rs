@@ -78,14 +78,17 @@ impl DenseWidths {
 }
 
 /// Whether a shape is one of the profiles' closed shapes (the Bielik 7B or 11B), or a shape that states its layer kinds
-/// (`tenta_pool_runtime::gemma4_of`: a Gemma 4 size, a fine-tune included, or a layout it refuses by name): a shape with
+/// (`tenta_pool_runtime::layered_of`: a Gemma 4 size, a fine-tune included, or a layout it refuses by name): a shape with
 /// a layout is the dense decoder's to answer, so its words ([`declared_shape`]) refuse a layout of no size by the shared
 /// sentence and never hand it to the encoders' sizing at its widest figures.
 pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
     dense_native_shapes()
         .iter()
         .any(|known| shape.is_exactly(known))
-        || !matches!(tenta_pool_runtime::gemma4_of(shape), Ok(None))
+        || !matches!(
+            tenta_pool_runtime::layered_of(shape).and_then(tenta_pool_runtime::gemma4_or_refused),
+            Ok(None)
+        )
 }
 
 /// **The widths a snapshot's shape declares**, held to the profiles' closed shapes. A Gemma 4 shape's key/value pool is
@@ -93,7 +96,10 @@ pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
 /// widest owning layer's width (E2B: 9 rows of 512), its shared layers holding none.
 pub(crate) fn declared_shape(shape: &ModelShapeRepr) -> Result<DenseWidths, CpuResidentError> {
     // a layout of no size is refused by the shared sentence, never read as a closed shape's widths
-    if let Some((honest, block)) = tenta_pool_runtime::gemma4_of(shape).map_err(invalid)? {
+    if let Some((honest, block)) = tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(invalid)?
+    {
         let rows = tenta_pool_runtime::KvRows::of(&honest)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         return Ok(DenseWidths {
@@ -593,7 +599,7 @@ mod tests {
     /// **A shape that states its layer kinds is the dense decoder's, and a layout of no Gemma 4 size is refused by the
     /// shared sentence** (the review of d4328c14c): E2B's wire shape is dense and its block word answers; the same
     /// figures with another hidden width are still the dense decoder's, whose block and working-set words refuse them
-    /// by `GEMMA4_LAYOUT_OF_NO_SIZE`, never the encoders' sizing at the widest figures; a rotary base of zero by its
+    /// by `LAYOUT_OF_NO_SIZE`, never the encoders' sizing at the widest figures; a rotary base of zero by its
     /// own sentence.
     ///
     /// **Mutation caught:** `is_dense_shape` reading only `Ok(Some(_))` (the shape goes to `encoder_sizing::kv`).
@@ -610,11 +616,11 @@ mod tests {
         for (change, sentence) in [
             (
                 (|shape: &mut ModelShapeRepr| shape.hidden += 256) as fn(&mut ModelShapeRepr),
-                tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE,
+                tenta_pool_runtime::LAYOUT_OF_NO_SIZE,
             ),
             (
                 |shape| shape.rope_base_bits = 0.0_f32.to_bits(),
-                tenta_pool_runtime::GEMMA4_ROPE_BASE_NOT_POSITIVE,
+                tenta_pool_runtime::LAYOUT_ROPE_BASE_NOT_POSITIVE,
             ),
         ] {
             let mut refused = wire;

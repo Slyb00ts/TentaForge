@@ -450,43 +450,15 @@ pub enum ActivationReading {
     Int8PerToken,
 }
 
-/// **A row read as per-token INT8** ([`ActivationReading::Int8PerToken`]): each element `q · s`.
+/// **A row read as per-token INT8** ([`ActivationReading::Int8PerToken`]): each element `q · s`, the codes and scale of
+/// the one shared definition (`tenta_quant::quantize_token_int8`).
 #[must_use]
 pub fn int8_per_token(row: &[f32]) -> Vec<f32> {
-    let amax = row.iter().fold(0.0_f32, |amax, value| {
-        if amax.is_nan() || value.is_nan() {
-            f32::NAN
-        } else {
-            amax.max(value.abs())
-        }
-    });
-    // the floor 2^-24, a NaN kept (`f32::max` would drop it)
-    let raw = amax / 127.0;
-    let raw = if raw.is_nan() {
-        raw
-    } else {
-        raw.max(f32::from_bits(0x3380_0000))
-    };
-    let scale = round_to_half(raw);
-    row.iter()
-        .map(|value| (value / scale).round_ties_even().clamp(-127.0, 127.0) * scale)
+    let (codes, _, scale) = tenta_quant::quantize_token_int8(row);
+    codes
+        .into_iter()
+        .map(|code| f32::from(code) * scale)
         .collect()
-}
-
-/// An `f32` rounded to the nearest half-precision value, ties to even (past the half range, infinity).
-fn round_to_half(value: f32) -> f32 {
-    if !value.is_finite() || value == 0.0 {
-        return value;
-    }
-    let magnitude = value.abs();
-    if magnitude >= 65_520.0 {
-        return f32::INFINITY.copysign(value);
-    }
-    // a half's quantum: 2^-24 below the normal range, 2^(e - 10) within it; every step is exact
-    let exponent = i32::try_from((magnitude.to_bits() >> 23) & 0xff).unwrap_or(0) - 127;
-    let quantum_exponent = (exponent - 10).max(-24);
-    let quantum = f32::from_bits(u32::try_from(quantum_exponent + 127).unwrap_or(0) << 23);
-    (value / quantum).round_ties_even() * quantum
 }
 
 /// **The loaded text model.**
@@ -970,11 +942,10 @@ impl MuseGlimmerSession {
 
 #[cfg(test)]
 mod tests {
-    /// **The per-token INT8 reading is the sm_86 tile's definition**: the scale rounded to half, the codes clamped to
-    /// ±127 and rounded to even, a zero row at the floor scale, a NaN carried.
+    /// **The per-token INT8 reading is the shared definition's** (`tenta_quant::quantize_token_int8`): the scale rounded
+    /// to half, the codes clamped to ±127 and rounded to even, a zero row at the floor scale, a NaN carried.
     ///
-    /// **Mutation caught:** the scale left in `f32`, the codes rounded away from zero, the clamp at 128, or a NaN
-    /// dropped by `max`.
+    /// **Mutation caught:** the reading taking another definition's codes or scale, or the codes not multiplied back.
     #[test]
     fn a_row_reads_as_per_token_int8() {
         let scale = 1.007_812_5_f32; // f16(128 / 127)
@@ -993,8 +964,5 @@ mod tests {
                 .iter()
                 .all(|v| v.is_nan())
         );
-        assert_eq!(super::round_to_half(1.0 / 3.0), 0.333_251_95);
-        assert_eq!(super::round_to_half(1e-7), 1.192_092_9e-7);
-        assert_eq!(super::round_to_half(70_000.0), f32::INFINITY);
     }
 }

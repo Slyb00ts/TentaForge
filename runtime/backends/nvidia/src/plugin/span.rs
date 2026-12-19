@@ -4233,7 +4233,8 @@ pub(crate) fn tensor_placement_with(
     compute_capability: Option<(u32, u32)>,
     verify_lanes: Option<u64>,
 ) -> Result<Vec<TensorPlacementRepr>, String> {
-    if tenta_pool_runtime::gemma4_of(shape)
+    if tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
         .map_err(str::to_owned)?
         .is_some()
     {
@@ -4599,7 +4600,7 @@ pub(crate) fn gemma4_group_registered(
                 limits,
                 None,
             )
-            .ok_or_else(|| tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE.to_owned())?,
+            .ok_or_else(|| tenta_pool_runtime::LAYOUT_OF_NO_SIZE.to_owned())?,
         );
         // and the rank's two page-locked stop records (`dense::DenseRank`'s `records`)
         registered.extend([crate::tp::STOP_RECORD_BYTES as u64; 2]);
@@ -4654,8 +4655,10 @@ pub(crate) fn gemma4_tensor_placement(
     {
         return Err(why.to_owned());
     }
-    let Some((honest, block)) = tenta_pool_runtime::gemma4_of(shape)? else {
-        return Err(tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE.to_owned());
+    let Some((honest, block)) =
+        tenta_pool_runtime::layered_of(shape).and_then(tenta_pool_runtime::gemma4_or_refused)?
+    else {
+        return Err(tenta_pool_runtime::LAYOUT_OF_NO_SIZE.to_owned());
     };
     let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(
         manifest,
@@ -5180,7 +5183,9 @@ extern "C" fn get_tensor_placement(
                 Err(refusal) => return refusal.cross(),
             };
         // a dense model's ranks are the residency rule's cut of its manifest, a Gemma 4 model's its layered cut
-        let gemma4 = tenta_pool_runtime::gemma4_of(&shape).is_ok_and(|gemma| gemma.is_some());
+        let gemma4 = tenta_pool_runtime::layered_of(&shape)
+            .and_then(tenta_pool_runtime::gemma4_or_refused)
+            .is_ok_and(|gemma| gemma.is_some());
         let dense =
             !gemma4 && placement::engine_shape(&shape).is_ok_and(|engine| engine.is_dense());
         let routed_stream = shape.stream.stream_present != 0;

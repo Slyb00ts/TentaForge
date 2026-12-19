@@ -14597,14 +14597,14 @@ pub fn request_blocks_of(
 }
 
 /// **The key/value lanes a placement shape lays its pool out by on one card** (ADR-0069 amendment of 2026-12-05): a
-/// shape that states its layer kinds (ABI 75, a Gemma 4 load's, `tenta_pool_runtime::gemma4_of`) answers its rows grouped
+/// shape that states its layer kinds (ABI 75, a Gemma 4 or a Muse Glimmer load's, `tenta_pool_runtime::layered_of`) answers its rows grouped
 /// by window; `None` for any other shape, priced as one lane.
 #[must_use]
 pub fn placement_lanes(shape: &tenta_device::plugin::repr::ModelShapeRepr) -> Option<KvLanes> {
-    tenta_pool_runtime::gemma4_of(shape)
+    tenta_pool_runtime::layered_of(shape)
         .ok()
         .flatten()
-        .and_then(|(shape, _)| tenta_pool_runtime::KvRows::of(&shape))
+        .and_then(|found| tenta_pool_runtime::KvRows::of(found.shape()))
         .map(|rows| rows.lanes())
 }
 

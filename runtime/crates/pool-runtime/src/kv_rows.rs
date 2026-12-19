@@ -1,7 +1,7 @@
 // =============================================================================
 // File: kv_rows.rs
 // Description: The one per-layer layout of a key/value pool's rows (ADR-0016 amendment of 2026-12-02, slice 4), and the one recognition of a Gemma 4 size from its placement words by its layout block (ABI 75; a fine-tune's vocabulary, context, rotary base and epsilon its own, a layout of no size refused by name): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset, the first row with room for it), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width; each row of one kind, the rows grouped into lanes of one width (ADR-0069 amendment of 2026-12-05).
-// Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); gemma4_of(&repr)? finds a Gemma 4 size's honest shape by its layout.
+// Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); layered_of(&repr)? finds a layered size's honest shape by its layout.
 // =============================================================================
 
 //! **What a pool's row is.** A pool is cut into arenas of one row width each (a position's keys, or its values, of one
@@ -337,52 +337,85 @@ const fn greatest_common_divisor(a: usize, b: usize) -> usize {
     a
 }
 
-/// **Why a shape that states layer kinds is refused where it names no Gemma 4 size** (ABI 75): the layout block is a
-/// Gemma 4 load's alone, and a shape whose other figures are none of the supported sizes' would otherwise be priced by
-/// its widest figures (E2B's 35 layers of 512, 3.9 times its rows). Every backend's placement words answer this
-/// sentence.
-pub const GEMMA4_LAYOUT_OF_NO_SIZE: &str = "the shape states its layer kinds (ABI 75) but its figures are none of \
-     Gemma 4's supported sizes (E2B, E4B, 12B, 31B): no road prices a layout of attention kinds by its widest figures";
+/// **Why a shape that states layer kinds is refused where it names no supported size** (ABI 75): the layout block is a
+/// layered model's alone (Gemma 4's, Muse Glimmer's), and a shape whose other figures are none of the supported sizes'
+/// would otherwise be priced by its widest figures (E2B's 35 layers of 512, 3.9 times its rows). Every backend's
+/// placement words answer this sentence.
+pub const LAYOUT_OF_NO_SIZE: &str = "the shape states its layer kinds (ABI 75) but its figures are none of the \
+     supported sizes (Gemma 4's E2B, E4B, 12B and 31B; Muse Glimmer's 30B): no road prices a layout of attention kinds by \
+     its widest figures";
 
-/// **Why a shape that states layer kinds is refused where its rotary base is not positive** (ABI 75): Gemma 4 rotates
-/// every layer, and a fine-tune's rotary base is the file's own (ADR-0070), so a base of zero, below zero or not a number
-/// is no Gemma 4 file's, refused by its own sentence before any size is looked for.
-pub const GEMMA4_ROPE_BASE_NOT_POSITIVE: &str = "the shape states its layer kinds (ABI 75) with a rotary base that is \
-     not a positive number: every Gemma 4 layer rotates its heads";
+/// **Why a shape that states layer kinds is refused where its rotary base is not positive** (ABI 75): every layered
+/// model rotates its sliding layers, and a fine-tune's rotary base is the file's own (ADR-0070), so a base of zero, below
+/// zero or not a number is no supported file's, refused by its own sentence before any size is looked for.
+pub const LAYOUT_ROPE_BASE_NOT_POSITIVE: &str = "the shape states its layer kinds (ABI 75) with a rotary base that is \
+     not a positive number: every layered model rotates its sliding layers";
 
-/// **The Gemma 4 text shape a placement shape names, with a sizing block** (ADR-0016 amendment of 2026-12-02; by its
-/// layout since ABI 75, the a2 review's M3): a shape whose layout block is present and whose every figure is one of
-/// `tenta_execution_artifact::gemma4_text_shapes`' files' but its vocabulary, context, rotary base and epsilon (a
-/// fine-tune or a quantization of a supported size; ADR-0070: those are the file's own) answers that size's honest
-/// shape, those four figures the wire's, and its block. **The block is a sizing block, not a load's**: its figures are
-/// the size's but the four the wire states, so its sliding rotary base, soft-cap and embedding scale are the closed
-/// size's, never read from the file; a load reads its own block from the resident metadata.
+/// **Why a road that prices Gemma 4 alone refuses a Muse Glimmer shape** ([`gemma4_or_refused`]): the backend's road
+/// for kind 18 has not landed at that word, so it prices none, never Gemma 4's figures.
+pub const MUSE_GLIMMER_PRICED_BY_NO_ROAD: &str = "the shape is Muse Glimmer's (kind 18), which this word of the \
+     backend's placement does not price yet: it prices Gemma 4's layout alone";
+
+/// **A shape that states its layer kinds** (ABI 75), recognised by its closed size ([`layered_of`]): its honest shape and
+/// a sizing block. **The block is a sizing block, not a load's**: its figures are the size's but the four the wire states
+/// (vocabulary, context, rotary base, epsilon: the file's own, ADR-0070), so every other word of it (Gemma 4's sliding
+/// rotary base, soft-cap and embedding scale; Muse Glimmer's rotary pairs, post-norm epsilon, logit scale and soft cap)
+/// is the closed size's, never read from the file; a load reads its own block from the resident metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayeredShape {
+    /// A Gemma 4 text size (profile kind 16; ADR-0016 amendment of 2026-12-02).
+    Gemma4 {
+        shape: ModelShape,
+        block: tenta_execution_artifact::Gemma4Metadata,
+    },
+    /// Muse Glimmer 1.5 30B's text (profile kind 18; ADR-0016 amendment of 2026-12-19).
+    MuseGlimmer {
+        shape: ModelShape,
+        block: tenta_execution_artifact::MuseGlimmerMetadata,
+    },
+}
+
+impl LayeredShape {
+    /// The honest shape: its layout, its widths and the four figures the wire states.
+    #[must_use]
+    pub const fn shape(&self) -> &ModelShape {
+        match self {
+            Self::Gemma4 { shape, .. } | Self::MuseGlimmer { shape, .. } => shape,
+        }
+    }
+}
+
+/// **The one recognition of a layered shape before a load, every backend's** (ABI 75): a shape whose layout block is
+/// present and whose every figure is a closed size's but its vocabulary, context, rotary base and epsilon (a fine-tune or
+/// a quantization of a supported size) answers that size's honest shape, those four figures the wire's, and its sizing
+/// block ([`LayeredShape`]); Gemma 4's sizes are looked for first, then Muse Glimmer's, in this one order.
 ///
-/// `Ok(None)` for a shape with no layout; [`GEMMA4_ROPE_BASE_NOT_POSITIVE`] for a layout beside a rotary base that is not
-/// positive; [`GEMMA4_LAYOUT_OF_NO_SIZE`] for a shape with a layout that names no size.
-/// The one recognition of a kind-16 shape before a load, every backend's.
+/// `Ok(None)` for a shape with no layout; [`LAYOUT_ROPE_BASE_NOT_POSITIVE`] for a layout beside a rotary base that is not
+/// positive; [`LAYOUT_OF_NO_SIZE`] for a shape with a layout that names no size.
 ///
 /// # Errors
 ///
-/// [`GEMMA4_ROPE_BASE_NOT_POSITIVE`] or [`GEMMA4_LAYOUT_OF_NO_SIZE`], which every backend's placement words surface by
-/// name.
-pub fn gemma4_of(
+/// [`LAYOUT_ROPE_BASE_NOT_POSITIVE`] or [`LAYOUT_OF_NO_SIZE`], which every backend's placement words surface by name.
+pub fn layered_of(
     shape: &tenta_device::plugin::repr::ModelShapeRepr,
-) -> Result<Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)>, &'static str> {
+) -> Result<Option<LayeredShape>, &'static str> {
     if shape.kv_layout.layout_present != 1 {
         return Ok(None);
     }
     let rope_base = f32::from_bits(shape.rope_base_bits);
     if rope_base.is_nan() || rope_base <= 0.0 {
-        return Err(GEMMA4_ROPE_BASE_NOT_POSITIVE);
+        return Err(LAYOUT_ROPE_BASE_NOT_POSITIVE);
     }
-    let found = (|| {
-        let vocabulary = u32::try_from(shape.vocabulary).ok()?;
-        let context = u32::try_from(shape.context).ok()?;
-        tenta_execution_artifact::gemma4_text_shapes()
-            .ok()?
-            .into_iter()
-            .find_map(|(_, mut block)| {
+    let (Ok(vocabulary), Ok(context)) = (
+        u32::try_from(shape.vocabulary),
+        u32::try_from(shape.context),
+    ) else {
+        return Err(LAYOUT_OF_NO_SIZE);
+    };
+    let gemma4 = tenta_execution_artifact::gemma4_text_shapes()
+        .ok()
+        .and_then(|sizes| {
+            sizes.into_iter().find_map(|(_, mut block)| {
                 block.vocabulary = vocabulary;
                 block.context = context;
                 if block.has_full_layer() {
@@ -392,10 +425,46 @@ pub fn gemma4_of(
                 }
                 block.epsilon_bits = shape.epsilon_bits;
                 let honest = block.model_shape().ok()?;
-                shape.is_exactly(&honest).then_some((honest, block))
+                shape.is_exactly(&honest).then_some(LayeredShape::Gemma4 {
+                    shape: honest,
+                    block,
+                })
             })
-    })();
-    found.map(Some).ok_or(GEMMA4_LAYOUT_OF_NO_SIZE)
+        });
+    let muse_glimmer = || {
+        let mut block = tenta_execution_artifact::muse_glimmer_30b_block();
+        block.vocabulary = vocabulary;
+        block.context = context;
+        block.rope_base_bits = shape.rope_base_bits;
+        block.epsilon_bits = shape.epsilon_bits;
+        let honest = block.model_shape().ok()?;
+        shape
+            .is_exactly(&honest)
+            .then_some(LayeredShape::MuseGlimmer {
+                shape: honest,
+                block,
+            })
+    };
+    gemma4
+        .or_else(muse_glimmer)
+        .map(Some)
+        .ok_or(LAYOUT_OF_NO_SIZE)
+}
+
+/// **[`layered_of`]'s answer on a road that prices Gemma 4 alone**: Gemma 4's honest shape and block, none for a shape
+/// with no layout, and a Muse Glimmer shape refused by [`MUSE_GLIMMER_PRICED_BY_NO_ROAD`] until the road prices kind 18.
+///
+/// # Errors
+///
+/// [`MUSE_GLIMMER_PRICED_BY_NO_ROAD`].
+pub fn gemma4_or_refused(
+    found: Option<LayeredShape>,
+) -> Result<Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)>, &'static str> {
+    match found {
+        None => Ok(None),
+        Some(LayeredShape::Gemma4 { shape, block }) => Ok(Some((shape, block))),
+        Some(LayeredShape::MuseGlimmer { .. }) => Err(MUSE_GLIMMER_PRICED_BY_NO_ROAD),
+    }
 }
 
 #[cfg(test)]

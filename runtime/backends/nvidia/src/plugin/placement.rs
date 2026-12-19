@@ -95,7 +95,7 @@ pub fn rider_rows(shape: &ModelShapeRepr, ranks: u64) -> u64 {
 #[must_use]
 pub fn dense_mixed_pass(shape: &ModelShapeRepr) -> bool {
     matches!(
-        tenta_pool_runtime::gemma4_of(shape),
+        tenta_pool_runtime::layered_of(shape).and_then(tenta_pool_runtime::gemma4_or_refused),
         Ok(Some((_, block))) if block.per_layer_input == 0
     )
 }
@@ -589,10 +589,12 @@ pub(crate) fn gemma4_codes_built(compute_capability: Option<(u32, u32)>) -> bool
 /// hold), so the dense engine's figures are its `tenta_pool_runtime::KvRows` (a pool pair, a slot of the lanes
 /// `KvRows::lanes` lays the pool out by, a "layer" of one key/value head of the row's elements: E2B's lane is 3 rows of
 /// 512) beside the block's widths, the shape `DenseEngine::from_gemma4` gives its program; `None` for a shape with no
-/// layout, and a layout of no size refused by the shared sentence (`tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE`), never
+/// layout, and a layout of no size refused by the shared sentence (`tenta_pool_runtime::LAYOUT_OF_NO_SIZE`), never
 /// priced by its widest figures.
 fn gemma4_engine_shape(shape: &ModelShapeRepr) -> Option<NvidiaResult<EngineShape>> {
-    let (honest, block) = match tenta_pool_runtime::gemma4_of(shape) {
+    let (honest, block) = match tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+    {
         Ok(found) => found?,
         Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
     };
@@ -727,8 +729,9 @@ pub(crate) fn kv_block_bytes(
     }
     // **a Gemma 4 pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
     // row's block a side), never the wire shape's widest figures
-    if let Some((honest, _)) =
-        tenta_pool_runtime::gemma4_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)?
+    if let Some((honest, _)) = tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(NvidiaRefusal::PlacementUnanswered)?
     {
         let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
             NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
@@ -1682,8 +1685,9 @@ fn card_working_parts(
         integrated,
         ref beside,
     } = *query;
-    if let Some((honest, block)) =
-        tenta_pool_runtime::gemma4_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)?
+    if let Some((honest, block)) = tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+        .map_err(NvidiaRefusal::PlacementUnanswered)?
     {
         return gemma4_working_parts((&honest, &block), query);
     }
@@ -1909,7 +1913,9 @@ pub(crate) fn gemma4_working_bytes(
     target: Option<crate::kernel::Target>,
     integrated: bool,
 ) -> Option<NvidiaResult<u64>> {
-    let (honest, block) = match tenta_pool_runtime::gemma4_of(shape) {
+    let (honest, block) = match tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
+    {
         Ok(found) => found?,
         Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
     };
@@ -1959,7 +1965,8 @@ pub(crate) fn stream_working_bytes(
 /// **The lanes a Gemma 4 pool of `shape` is laid out by** (`KvRows::lanes`, a seat's table regions); `None` for every
 /// other shape and for a shape that states no key/value rows.
 pub(crate) fn gemma4_kv_lanes(shape: &ModelShapeRepr) -> Option<tenta_pool_runtime::KvLanes> {
-    tenta_pool_runtime::gemma4_of(shape)
+    tenta_pool_runtime::layered_of(shape)
+        .and_then(tenta_pool_runtime::gemma4_or_refused)
         .ok()
         .flatten()
         .and_then(|(honest, _)| tenta_pool_runtime::KvRows::of(&honest))
@@ -4255,7 +4262,7 @@ mod tests {
         // figures (E2B's 35 layers of 512)
         let mut no_size_shape = shape;
         no_size_shape.hidden += 256;
-        let no_size = tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE;
+        let no_size = tenta_pool_runtime::LAYOUT_OF_NO_SIZE;
         assert!(matches!(
             kv_block_bytes(&no_size_shape, fp16, fp16, true),
             Err(NvidiaRefusal::PlacementUnanswered(why)) if why == no_size
@@ -4281,7 +4288,8 @@ mod tests {
     #[test]
     fn the_gemma4_working_set_prices_its_angle_tables_and_buffers() {
         let (shape, block) = gemma4_e2b();
-        let (honest, _) = tenta_pool_runtime::gemma4_of(&shape)
+        let (honest, _) = tenta_pool_runtime::layered_of(&shape)
+            .and_then(tenta_pool_runtime::gemma4_or_refused)
             .expect("a layout of its size")
             .expect("a Gemma 4 shape");
         let query = |seats: u64, positions: u64| NvidiaCardQuery {
