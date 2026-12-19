@@ -410,6 +410,22 @@ impl GapClock {
             self.round_cost,
         )
     }
+
+    /// **Whether a packed call yields to a decode round first at `now`** (ABI 82, a backend that states a packed cut):
+    /// where the gap leaves it no more than [`tenta_schedule::planner::CUT_FLOOR`], and only where a round would leave
+    /// the call more. The gap is counted from the round's offer, so right after a round the call is left the gap less two
+    /// rounds' cost: where that is the floor or less (a round of 68 ms beside a gap of 125 ms, Muse Glimmer's one decoder
+    /// on the GB10, TF-P02-141), every turn yielded, each round cleared the yield, and no prompt was written until the
+    /// decoders ended (seven 1K clients waited 22 s beside an eighth's 256 tokens). There the call goes now, as a call
+    /// that cannot be cut goes.
+    fn yields_a_round(&self, now: Instant) -> bool {
+        let floor = tenta_schedule::planner::CUT_FLOOR;
+        let left = self
+            .gap
+            .saturating_sub(now.saturating_duration_since(self.offer))
+            .saturating_sub(self.round_cost);
+        left <= floor && self.gap.saturating_sub(self.round_cost.saturating_mul(2)) > floor
+    }
 }
 
 /// The wall clock in milliseconds since the Unix epoch, for a diagnostic line a client's own clock can be read beside.
@@ -2922,12 +2938,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // waited both); the slice stays open and goes on after the round
         if self.rules.packed_cut.is_some()
             && !self.gap_yielded
-            && gap.is_some_and(|gap| {
-                gap.gap
-                    .saturating_sub(now.saturating_duration_since(gap.offer))
-                    .saturating_sub(gap.round_cost)
-                    <= tenta_schedule::planner::CUT_FLOOR
-            })
+            && gap.is_some_and(|gap| gap.yields_a_round(now))
         {
             self.gap_yielded = true;
             return Ok(None);
@@ -5193,6 +5204,34 @@ impl OutputTransport for TimedTransport<'_> {
 /// for a seat its batch did not carry; a round of more ran its seats' passes one after another.
 const fn round_was_walked(passes: u64) -> bool {
     passes > 2
+}
+
+#[cfg(test)]
+mod gap_yield_tests {
+    use super::GapClock;
+    use std::time::{Duration, Instant};
+
+    /// **A packed call yields to a decode round only where the round leaves it more than the floor** (TF-P02-141): a
+    /// 125 ms gap beside rounds of 30 ms yields once the gap is spent (the Apple GPU's served burst of 2026-12-11), and
+    /// not before; beside rounds of 68 ms (the GB10's Muse Glimmer decoder), where a round leaves the next call 125 - 2 x
+    /// 68 ms, it never yields, so the burst's prompts are written.
+    ///
+    /// **Mutation.** Drop the second clause: the 68 ms case yields on every turn and fails.
+    #[test]
+    fn a_packed_call_yields_only_where_a_round_leaves_it_room() {
+        let offer = Instant::now();
+        let clock = |round_ms| GapClock {
+            gap: Duration::from_millis(125),
+            offer,
+            segment: offer,
+            round_cost: Duration::from_millis(round_ms),
+        };
+        let at = |ms| offer + Duration::from_millis(ms);
+        assert!(!clock(30).yields_a_round(at(30)), "the gap leaves 65 ms");
+        assert!(clock(30).yields_a_round(at(80)), "the gap leaves 15 ms");
+        assert!(!clock(68).yields_a_round(at(68)), "a round leaves -11 ms");
+        assert!(!clock(68).yields_a_round(at(100)));
+    }
 }
 
 #[cfg(test)]

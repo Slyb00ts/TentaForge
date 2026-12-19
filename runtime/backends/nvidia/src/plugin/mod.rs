@@ -53,9 +53,9 @@ pub(crate) use placement::planned_streamed_cut;
 pub use placement::{
     GEMMA4_RIDER_ROWS, HYBRID_WIDE_MIN_CARD, NVIDIA_LONGEST_PROMPT_PASS,
     SEAT_RECORD_STATE_VALUE_BYTES, dense_mixed_pass, encoder_step_allocations, engine_pass_rows,
-    one_budget_seat_records, packed_pass_ceiling, packed_pass_rows, pool_extent_blocks,
-    prefill_call_rows, prefill_call_rule, prompt_cut_grid, rider_rows, seat_record_bytes,
-    wide_pass_ceiling,
+    one_budget_seat_records, packed_pass_ceiling, packed_pass_rows, packs_rewinding_prompts,
+    pool_extent_blocks, prefill_call_rows, prefill_call_rule, prompt_cut_grid, rider_rows,
+    seat_record_bytes, wide_pass_ceiling,
 };
 #[cfg(test)]
 pub(crate) use placement::{StreamedCut, shape_repr_of, working_set_in_mode};

@@ -145,16 +145,27 @@ impl Image {
     /// **The engine of [`SEATS`] seats**, each region (a seat's lane, `seat * lanes + lane`) its own run of
     /// [`MAX_BLOCKS`] blocks from origin 0, every row of a pass's logits kept.
     fn engine(&self, card: &Arc<Card>) -> DenseEngine {
+        self.engine_of(card, (SEATS, MAX_BLOCKS, MAX_ROWS), MAX_ROWS)
+    }
+
+    /// **The engine of `seats` seats of `max_blocks` blocks a lane and passes of `max_rows` rows**, laid out as
+    /// [`Self::engine`]'s, `kept` rows of a pass's logits kept.
+    fn engine_of(
+        &self,
+        card: &Arc<Card>,
+        (seats, max_blocks, max_rows): (usize, usize, usize),
+        kept: usize,
+    ) -> DenseEngine {
         let lanes = tenta_pool_runtime::KvRows::of(&self.metadata.shape)
             .expect("the rows")
             .lanes()
             .lanes()
             .len();
         let limits = EngineLimits {
-            seats: SEATS,
-            pool_blocks: SEATS * lanes * MAX_BLOCKS,
-            max_blocks: MAX_BLOCKS,
-            max_rows: MAX_ROWS,
+            seats,
+            pool_blocks: seats * lanes * max_blocks,
+            max_blocks,
+            max_rows,
             verify_lanes: 0,
             state_pages: 0,
             attention_accumulate: None,
@@ -166,12 +177,10 @@ impl Image {
             limits,
         )
         .expect("the engine");
-        engine
-            .keep_logits_for(MAX_ROWS)
-            .expect("every row's logits");
-        for region in 0..SEATS * lanes {
-            let blocks: Vec<u32> = (0..MAX_BLOCKS)
-                .map(|block| (region * MAX_BLOCKS + block) as u32)
+        engine.keep_logits_for(kept).expect("the rows' logits");
+        for region in 0..seats * lanes {
+            let blocks: Vec<u32> = (0..max_blocks)
+                .map(|block| (region * max_blocks + block) as u32)
                 .collect();
             engine
                 .set_table_row(region, &blocks)
@@ -715,6 +724,71 @@ fn a_rows_bits_are_the_same_alone_and_in_passes_of_8_and_32() {
             );
         }
         println!("{seats} seats: {length} prompt rows and 2 decode rows are their bits alone");
+    }
+}
+
+/// **A prompt chunk's bits are its own alone and inside the packed passes a Muse Glimmer call runs** (ignored: a card and
+/// Meta's file). The serving host packs a chunk of each of eight seats into one call (`MUSE_GLIMMER_CALL_ROWS`, 2,048
+/// rows; TF-P02-141, eight own 1K clients) and the device runs its equal chunks as passes of the rows its buffers hold:
+/// a 256-row chunk written alone on seat 0 answers its last row, and then one decode row, with the same bits as the same
+/// chunk in the middle of a pass of 4 x 256 rows and of 8 x 256 rows (seats 1 to 8, every other seat its own prompt),
+/// and as that seat's decode row in a decode pass of every seat.
+#[test]
+#[ignore = "a card and Meta's INT4 Q4_K file"]
+fn a_chunk_is_its_bits_alone_and_in_packed_passes_of_4_and_8_chunks() {
+    const CHUNK: usize = 256;
+    const CHUNKS: usize = 8;
+    let image = Image::held();
+    let card = card();
+    // nine seats of 512 positions, passes of eight chunks, a seat's last row read
+    let mut engine = image.engine_of(&card, (CHUNKS + 1, 32, CHUNKS * CHUNK), CHUNKS);
+    let prompts: Vec<Vec<u32>> = (0..CHUNKS)
+        .map(|seat| random_prompt(301 + seat as u32, CHUNK))
+        .collect();
+    let decode = 4_242_u32;
+    for seats in [4_usize, CHUNKS] {
+        let middle = seats / 2;
+        engine
+            .step_prompt(&rows_of(0, &prompts[middle], 0), CHUNK)
+            .expect("the chunk alone");
+        let alone = bits(&engine.logits(CHUNK - 1).expect("the chunk's last row"));
+        engine
+            .step(&rows_of(0, &[decode], CHUNK), 1)
+            .expect("a decode alone");
+        let alone_decode = bits(&engine.logits(0).expect("the decode's row"));
+        let rows: Vec<StepRow> = prompts[..seats]
+            .iter()
+            .enumerate()
+            .flat_map(|(at, prompt)| rows_of(at as u32 + 1, prompt, 0))
+            .collect();
+        engine.step_prompt(&rows, CHUNK).expect("the packed pass");
+        let packed = bits(
+            &engine
+                .logits(middle * CHUNK + CHUNK - 1)
+                .expect("the middle chunk's last row"),
+        );
+        assert!(
+            packed == alone,
+            "{seats} x {CHUNK}: the chunk's last row differs from its row alone"
+        );
+        let rows: Vec<StepRow> = (0..seats)
+            .map(|at| StepRow {
+                slot: at as u32 + 1,
+                token: if at == middle {
+                    decode
+                } else {
+                    1_000 + (at * 37) as u32
+                },
+                position: CHUNK as u32,
+            })
+            .collect();
+        engine.step(&rows, 1).expect("a decode pass");
+        let got = bits(&engine.logits(middle).expect("the pass's row"));
+        assert!(
+            got == alone_decode,
+            "{seats} x {CHUNK}: the decode after the chunk differs from its row alone"
+        );
+        println!("{seats} x {CHUNK}: the chunk's last row and its decode are their bits alone");
     }
 }
 

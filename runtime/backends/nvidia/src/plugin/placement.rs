@@ -66,6 +66,37 @@ pub const fn prompt_cut_grid(gemma4: bool) -> u64 {
 pub(crate) const PACKED_PROMPT_ROWS: u64 = 1024;
 /// The narrowest packed pass: a lone prefill chunk's rows.
 const PACKED_PROMPT_ROWS_FLOOR: u64 = 256;
+/// **The seats one packed prompt call of Muse Glimmer's dense program carries on one card** (TF-P02-141, ABI 30 group 31):
+/// a chunk of each of eight seats, [`MUSE_GLIMMER_CALL_ROWS`] rows. Eight clients seated at once each write their prompt in
+/// the same calls and answer their first tokens together, so they decode together as llama.cpp's eight slots do; with one
+/// chunk a call the prompts were written one after another beside the earlier seats' decode, which stretched those seats'
+/// decode (the median client 13.0 against llama.cpp's 14.4 t/s, `evidence/TF-P02-141/gb10-glimmer-cells-20261219.md`).
+pub(crate) const MUSE_GLIMMER_CALL_SEATS: u64 = 8;
+/// **The rows of a Muse Glimmer packed call**: [`MUSE_GLIMMER_CALL_SEATS`] prompt chunks of [`NVIDIA_PROMPT_PASS`]. The
+/// program's pass buffers stay at [`packed_prompt_rows`] (1,024 rows on the GB10, the 420 MB pass scratch the start
+/// prices), so the device runs such a call as passes of four seats' chunks (`ServedModel::prefill_greedy_rows` groups a
+/// call's equal chunks by the pass's rows), each chunk's bits its own alone; no buffer grows for the call.
+pub(crate) const MUSE_GLIMMER_CALL_ROWS: u64 = MUSE_GLIMMER_CALL_SEATS * NVIDIA_PROMPT_PASS;
+
+/// **Whether `shape` is Muse Glimmer's text shape** (profile kind 18, its layered block present): the one dense program
+/// whose prompt calls pack ([`prefill_call_rows`]), though its seats rewind.
+#[must_use]
+pub fn packs_rewinding_prompts(shape: &ModelShapeRepr) -> bool {
+    matches!(
+        tenta_pool_runtime::layered_of(shape),
+        Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { .. }))
+    )
+}
+
+/// The rows of a Muse Glimmer packed call on a known card, one card only (zero: one chunk a call): the program runs no
+/// packed call over a tensor group.
+fn muse_glimmer_call_rows(card_total: Option<u64>, ranks: u64) -> u64 {
+    if card_total.is_some() && ranks == 1 {
+        MUSE_GLIMMER_CALL_ROWS
+    } else {
+        0
+    }
+}
 /// **The decode rows a Gemma 4 program's pass holds past a whole prompt chunk** (ADR-0062's riders: a mixed pass carries a
 /// chunk of the prompt grid and the decode rows of the seats beside it, `DenseEngine::step_runs`): the host's mixed rounds
 /// need room for at least 32 riders beside a chunk (`tenta`'s `MIXED_RIDERS_MIN`), and 64 hold every seat of an
@@ -241,8 +272,9 @@ fn wide_pass_rows(
 }
 
 /// **The rows one batched prefill call carries for a model of `shape`** on a card of `card_total` bytes and
-/// `compute_capability`: a Stream engine's on one card its architecture's [`WidePass::stream_call_rows`], the wide pass of
-/// a hybrid shape that fits it, zero (one chunk a call) otherwise.
+/// `compute_capability`: Muse Glimmer's on one card [`MUSE_GLIMMER_CALL_ROWS`] on every architecture, a Stream engine's on
+/// one card its architecture's [`WidePass::stream_call_rows`], the wide pass of a hybrid shape that fits it, zero (one
+/// chunk a call) otherwise.
 #[must_use]
 pub fn prefill_call_rows(
     shape: &ModelShapeRepr,
@@ -250,6 +282,9 @@ pub fn prefill_call_rows(
     compute_capability: Option<(u32, u32)>,
     ranks: u64,
 ) -> u64 {
+    if packs_rewinding_prompts(shape) {
+        return muse_glimmer_call_rows(card_total, ranks);
+    }
     if shape.stream.stream_present != 0 {
         return stream_call_rows(card_total, compute_capability, ranks);
     }
@@ -280,6 +315,17 @@ pub fn prefill_call_rule(
     compute_capability: Option<(u32, u32)>,
     ranks: u64,
 ) -> String {
+    if packs_rewinding_prompts(shape) {
+        let rows = muse_glimmer_call_rows(card_total, ranks);
+        return format!(
+            "pass_rule={} prefill_call_rows={rows} call_seats={MUSE_GLIMMER_CALL_SEATS}",
+            if rows > 0 {
+                "muse-glimmer-packed-call"
+            } else {
+                "one-chunk-a-call-muse-glimmer-group"
+            }
+        );
+    }
     let Some(entry) = wide_pass_of(compute_capability) else {
         return "pass_rule=one-chunk-a-call-architecture".to_owned();
     };
@@ -4454,6 +4500,36 @@ mod tests {
         let doubled: Vec<u64> = large.iter().chain(&large).copied().collect();
         assert_eq!(replica, 37);
         assert_eq!(pages(doubled, None), 37);
+    }
+
+    /// **Muse Glimmer's dense program packs a chunk of each of eight seats a call on one card** (TF-P02-141): 2,048 rows
+    /// on every architecture of a known card, its start-line rule naming them; none over a tensor group or on an unknown
+    /// card; Gemma 4's dense program keeps one chunk a call.
+    ///
+    /// **Mutation caught:** the Muse arm dropped (the call falls to the dense engine's zero), its rule left to the
+    /// architecture's table (the GB10 has no entry), Gemma 4 recognised as Muse, a group packed.
+    #[test]
+    fn muse_glimmer_packs_eight_chunks_a_call_on_one_card() {
+        let muse = crate::plugin::model_load::shape_repr(
+            &tenta_execution_artifact::muse_glimmer_30b_block()
+                .model_shape()
+                .expect("the 30B's shape"),
+        );
+        let card = Some(128_u64 << 30);
+        assert!(packs_rewinding_prompts(&muse));
+        for capability in [Some((12, 1)), Some((8, 6)), Some((8, 9))] {
+            assert_eq!(prefill_call_rows(&muse, card, capability, 1), 2048);
+            assert_eq!(
+                prefill_call_rule(&muse, card, capability, 1),
+                "pass_rule=muse-glimmer-packed-call prefill_call_rows=2048 call_seats=8"
+            );
+        }
+        assert_eq!(prefill_call_rows(&muse, card, Some((12, 1)), 2), 0);
+        assert_eq!(prefill_call_rows(&muse, None, Some((12, 1)), 1), 0);
+        let (gemma4, _) = gemma4_e2b();
+        assert!(!packs_rewinding_prompts(&gemma4));
+        assert_eq!(prefill_call_rows(&gemma4, card, Some((12, 1)), 1), 0);
+        assert_eq!(prefill_call_rows(&gemma4, card, Some((8, 6)), 1), 0);
     }
 
     /// The closed Gemma 4 E2B shape as the wire carries it, and its block.

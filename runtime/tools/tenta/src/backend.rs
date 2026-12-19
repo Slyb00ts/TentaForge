@@ -1458,7 +1458,9 @@ pub(crate) struct DrafterTarget<'a> {
 /// 11.3 s to 14.1 s with calls of 512 rows and 16.0 s with 1,024 (`evidence/TF-P02-105/spark-baselines.md`). The other
 /// backends are bound by their matrix units at a chunk's width (ADR-0058 section 1: two full chunks gain about 2 %) and
 /// keep one chunk a call. Only a model whose seats cannot rewind (the hybrid engines, the ones measured) packs; a dense
-/// model's engine keeps one chunk a call. AMD's mixed engine packs a routed-stream model's whole chunks (Qwen4-35B-A3B
+/// model's engine keeps one chunk a call, but for Muse Glimmer's dense program on one NVIDIA card, whose calls carry a
+/// chunk of each of eight seats (`plugin::packs_rewinding_prompts`, `plugin::prefill_call_rows`; TF-P02-141, eight own 1K
+/// clients on the GB10, `evidence/TF-P02-141/gb10-muse-glimmer-c8-packing-20261219.md`). AMD's mixed engine packs a routed-stream model's whole chunks (Qwen4-35B-A3B
 /// on one card, and on every rank of an in-process tensor group, each its share of the same pass) into one pass of
 /// `PACKED_PROMPT_ROWS`, and a call carries that many rows (`evidence/TF-P02-140/amd-qwen4-packed-prompts-20261211.md`);
 /// a rank that packs nothing (a grid, a remote rank, a compressed exchange) runs the call's chunks one a pass.
@@ -1471,7 +1473,9 @@ pub(crate) fn packed_prefill_rows(
     let _ = (seats_rewind, shape, cards);
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia if !seats_rewind => {
+        Backend::Nvidia
+            if !seats_rewind || tenta_backend_nvidia::plugin::packs_rewinding_prompts(shape) =>
+        {
             usize::try_from(tenta_backend_nvidia::plugin::prefill_call_rows(
                 shape,
                 nvidia_card_total(),
@@ -1498,7 +1502,11 @@ pub(crate) fn packed_prefill_rule(
     let _ = (seats_rewind, shape, cards);
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia if seats_rewind => "pass_rule=one-chunk-a-call-dense".to_owned(),
+        Backend::Nvidia
+            if seats_rewind && !tenta_backend_nvidia::plugin::packs_rewinding_prompts(shape) =>
+        {
+            "pass_rule=one-chunk-a-call-dense".to_owned()
+        }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => tenta_backend_nvidia::plugin::prefill_call_rule(
             shape,
@@ -3157,8 +3165,11 @@ pub(crate) const AMD_LED_WHOLE_TOKENS: usize = 16_384;
 /// (`ScheduleEngine::prefill_packed_answers`), its drafter attached or not; it cuts a packed call on one whole card only
 /// (`cards`), so a tensor group, whose packed calls run whole, states no cut and its call stays capped at what the
 /// budget writes (the review of the pair's wide passes, its first Medium). NVIDIA cuts a lone chunk's pass only and
-/// runs a packed call whole, so its stays capped at what the budget writes; so does every other Apple GPU engine's. A call
-/// carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU). **The Apple
+/// runs a packed call whole (its `prefill_rows_cut` cuts a call of one chunk alone), so its call stays capped at what the
+/// budget writes, **but for Muse Glimmer's dense program on one card** ([`NVIDIA_MUSE_GLIMMER_CUT`]): that row cuts
+/// nothing either, it keeps the burst whole beside decoders, so eight clients seated together answer together and the
+/// eight-client median client is not stretched by prompts written one after another. Every other Apple GPU engine's call
+/// stays capped at what the budget writes. A call carries at most the backend's seats ([`AMD_PACKED_CUT_SEATS`] on AMD; every run's seat on the Apple GPU). **The Apple
 /// GPU's row leads a burst with its shortest prompt** ([`tenta_serving::concurrent::PackedCut::burst_lead`]): under the
 /// 4,096-row word eight 1K clients seated at once filled both of the first two calls with eight chunks, so the first
 /// answered at 1.29 s against 0.70 s under 2,048 and the median 1.50 s
@@ -3168,6 +3179,21 @@ pub(crate) const AMD_LED_WHOLE_TOKENS: usize = 16_384;
 /// tokens only beside decoders, so eight 2K clients seated at once on one R9700, no decoder waiting, rode one call of
 /// every seat's chunks and all eight answered at 3.09 s where llama.cpp answered its first at 2.03 s (the scoreboard of
 /// 2026-12-15, `evidence/TF-P02-140/raw/amd-scoreboard-20261215/qwen4-35b-a3b/`); the head now crosses first, alone.
+/// **NVIDIA's row for Muse Glimmer's dense program on one card** ([`packed_cut`], TF-P02-141): it cuts no packed pass (the
+/// row is no cut: the program runs a packed call whole, in passes of the rows its buffers hold); it states one so that
+/// beside decoders the host still carries a chunk of every waiting seat (`runs` 8, `seats` 8: the call's eight chunks of
+/// 256 rows, `plugin::prefill_call_rows`), none shorter than a whole chunk (`least` 256: a tail chunk takes a pass of
+/// its own, the program packs equal chunks alone), and no burst is led (`burst_lead` 0, so `led_whole` is never read).
+/// Eight own 1K clients on the GB10: `evidence/TF-P02-141/gb10-muse-glimmer-c8-packing-20261219.md`.
+pub(crate) const NVIDIA_MUSE_GLIMMER_CUT: tenta_serving::concurrent::PackedCut =
+    tenta_serving::concurrent::PackedCut {
+        runs: 8,
+        least: 256,
+        seats: 8,
+        burst_lead: 0,
+        led_whole: 0,
+    };
+
 pub(crate) fn packed_cut(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -3206,6 +3232,12 @@ pub(crate) fn packed_cut(
                 burst_lead: AMD_BURST_LEAD_TOKENS,
                 led_whole: AMD_LED_WHOLE_TOKENS,
             })
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia
+            if cards <= 1 && tenta_backend_nvidia::plugin::packs_rewinding_prompts(shape) =>
+        {
+            Some(NVIDIA_MUSE_GLIMMER_CUT)
         }
         _ => {
             let _ = (shape, chunk, offered, cards);
