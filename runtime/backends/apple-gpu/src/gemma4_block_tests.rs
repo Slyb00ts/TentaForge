@@ -891,12 +891,14 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
 
 /// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**
 /// (`gemma4_head_norm_rotary_f32`, the pool's variants by the engine's tests): the query's eight heads and a key's one, of the sliding width (256) and the full
-/// (512), at 1, 3 and 17 rows of positions far apart, against `rms_norm_f32` and then `gemma4_rotary_f32`; the variant
-/// that also writes the queries' half copy past the floats (`gemma4_head_norm_rotary_half_f32`) writes the same floats
-/// and `f32_to_f16` of them.
+/// (512), and Muse Glimmer's 128, at 1, 3 and 17 rows of positions far apart, against `rms_norm_f32` and then
+/// `gemma4_rotary_f32`; the variant that also writes the queries' half copy past the floats
+/// (`gemma4_head_norm_rotary_half_f32`) writes the same floats and `f32_to_f16` of them. The norm with no rotary (a NoPE
+/// layer's, `gemma4_head_norm_nope_f32` and its half copy's variant) answers `rms_norm_f32` alone the same way.
 ///
 /// **Mutation.** Fuse the rotary's products into its sums (`fma(low, cosine, -high * sine)`), or read the pairs of
-/// another row of the table: a bit differs and this fails.
+/// another row of the table: a bit differs and this fails; a NoPE variant instantiated with the rotary on turns its
+/// pairs by angles past its placeholder table, and fails.
 #[test]
 #[ignore = "opens the Metal device"]
 fn gemma4_head_norm_answers_the_kernels_it_replaces() {
@@ -905,7 +907,7 @@ fn gemma4_head_norm_answers_the_kernels_it_replaces() {
     } = &open!();
     let mut numbers = Numbers(0x6e4a_4041);
     let mut checked = 0;
-    for width in [256_usize, 512] {
+    for width in [128_usize, 256, 512] {
         for heads in [8_usize, 1] {
             for rows in [1_usize, 3, 17] {
                 let count = rows * heads * width;
@@ -937,6 +939,45 @@ fn gemma4_head_norm_answers_the_kernels_it_replaces() {
                         .rms_norm_f32(norm, &input, &weight, &mut turned)
                         .expect("a norm")])
                     .expect("it runs");
+                let plain = turned.as_bytes().to_vec();
+                // the norm with no rotary: `rms_norm_f32`'s bits, and with its half copy the same floats and
+                // `f32_to_f16` of them
+                let mut still = filled(device, &vec![0xff_u8; count * 6]);
+                device
+                    .run(&[kernels
+                        .gemma4_head_norm_nope_f32(norm, &input, &weight, &mut still, None)
+                        .expect("the norm alone")])
+                    .expect("it runs");
+                assert_eq!(
+                    &still.as_bytes()[..count * 4],
+                    plain.as_slice(),
+                    "{rows} rows of {heads} heads of {width}: the norm with no rotary"
+                );
+                device
+                    .run(&[kernels
+                        .gemma4_head_norm_nope_f32(
+                            norm,
+                            &input,
+                            &weight,
+                            &mut still,
+                            Some(count * 4),
+                        )
+                        .expect("the norm alone with its copy")])
+                    .expect("it runs");
+                let mut plain_copy = filled(device, &vec![0_u8; count * 2]);
+                device
+                    .run(&[kernels
+                        .convert_f16(count as u32, &turned, &mut plain_copy)
+                        .expect("a conversion")])
+                    .expect("it runs");
+                assert_eq!(
+                    (
+                        &still.as_bytes()[..count * 4],
+                        &still.as_bytes()[count * 4..]
+                    ),
+                    (plain.as_slice(), plain_copy.as_bytes()),
+                    "{rows} rows of {heads} heads of {width}: the norm with no rotary, with its copy"
+                );
                 device
                     .run(&[kernels
                         .gemma4_rotary_f32(rotary, &mut turned, &table)
@@ -994,5 +1035,5 @@ fn gemma4_head_norm_answers_the_kernels_it_replaces() {
             }
         }
     }
-    assert_eq!(checked, 12);
+    assert_eq!(checked, 18);
 }

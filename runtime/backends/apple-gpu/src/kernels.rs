@@ -1216,8 +1216,9 @@ pub struct KernelSet {
     /// `SCALED`, both, then the same four writing the half copy; the narrow form (16 columns a thread held) first, then
     /// the wide one (24).
     gemma4_post_norm: [MetalPipeline; 16],
-    /// `gemma4_head_norm_f32`: the rotary into rows, the rotary into the pool, the pool alone.
-    gemma4_head_norm: [MetalPipeline; 4],
+    /// `gemma4_head_norm_f32`: the rotary into rows, the rotary into the pool, the pool alone, the rotary with the half
+    /// copy, no rotary (a NoPE layer's), no rotary with the half copy.
+    gemma4_head_norm: [MetalPipeline; 6],
     residual_rms_norm_f16_f32: MetalPipeline,
     rms_norm_f16_f32: MetalPipeline,
     norm_add_norm_f32: MetalPipeline,
@@ -1824,6 +1825,8 @@ impl KernelSet {
                 pipeline("gemma4_head_norm_rotary_pool_f32")?,
                 pipeline("gemma4_head_norm_pool_f32")?,
                 pipeline("gemma4_head_norm_rotary_half_f32")?,
+                pipeline("gemma4_head_norm_nope_f32")?,
+                pipeline("gemma4_head_norm_nope_half_f32")?,
             ],
             gemma4_post_norm: [
                 pipeline("gemma4_post_norm_f32")?,
@@ -2449,6 +2452,60 @@ impl KernelSet {
                 output.bind(),
                 MetalBinding::Inline(vec![0; 4]),
                 // an unread half: the placeholder of one element
+                MetalBinding::Inline(vec![0; 2]),
+            ],
+        )
+    }
+
+    /// **A head norm with no rotary** (`gemma4_head_norm_nope_f32`): [`Self::gemma4_head_norm_rotary_f32`] on a layer whose
+    /// positions turn nothing (a NoPE layer, Muse Glimmer's full attention): each head of `input` by `weight`, written as
+    /// it is, every value the bits the norm gives; with `half_at` (`gemma4_head_norm_nope_half_f32`) also rounded to half
+    /// `half_at` bytes into `output`, the queries' half copy the prompt walk reads. A NoPE key or value takes
+    /// [`Self::gemma4_head_norm_pool`] with no rotary.
+    pub fn gemma4_head_norm_nope_f32<'a>(
+        &'a self,
+        norm: RmsNormShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        half_at: Option<usize>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("output", output.byte_len(), norm.matrix_bytes())?;
+        let (variant, half_offset) = match half_at {
+            Some(at) => {
+                if at < norm.matrix_bytes() || !at.is_multiple_of(crate::device::VIEW_ALIGNMENT) {
+                    return Err(MetalError::InvalidShape {
+                        kernel: "gemma4_head_norm_nope_half_f32",
+                        reason: format!(
+                            "a half copy at byte {at}, within the {} bytes of floats or off a word",
+                            norm.matrix_bytes()
+                        ),
+                    });
+                }
+                at_least(
+                    "output with its half copy",
+                    output.byte_len(),
+                    at + norm.matrix_bytes() / 2,
+                )?;
+                let halves = u32::try_from(at / 2).map_err(|_| MetalError::InvalidShape {
+                    kernel: "gemma4_head_norm_nope_half_f32",
+                    reason: format!("a half copy at byte {at}, past a word of halves"),
+                })?;
+                (5, halves)
+            }
+            None => (4, 0),
+        };
+        self.head_norm_dispatch(
+            variant,
+            norm,
+            [0, 0, 0, half_offset, 0, 0],
+            input,
+            weight,
+            [
+                // an unread angle table: the placeholder of one element
+                MetalBinding::Inline(vec![0; 4]),
+                output.bind(),
+                MetalBinding::Inline(vec![0; 4]),
                 MetalBinding::Inline(vec![0; 2]),
             ],
         )
@@ -5424,19 +5481,19 @@ impl KernelSet {
             })
     }
 
-    /// The words of `ChunkParams` for `shape` (scale one, every chunk).
+    /// The words of `ChunkParams` for `shape` (its scale, every chunk).
     fn gemma4_chunk_words(shape: Gemma4AttentionShape) -> Vec<u8> {
         Self::gemma4_chunk_words_in(shape, (0, u32::MAX))
     }
 
-    /// The words of `ChunkParams` for `shape` (scale one), the chunks of positions `[begin, end)` alone.
+    /// The words of `ChunkParams` for `shape` (its scale), the chunks of positions `[begin, end)` alone.
     fn gemma4_chunk_words_in(shape: Gemma4AttentionShape, (begin, end): (u32, u32)) -> Vec<u8> {
         words(&[
             shape.query_heads(),
             shape.kv_heads(),
             shape.width(),
             shape.history(),
-            1.0_f32.to_bits(),
+            shape.scale().to_bits(),
             shape.tokens(),
             shape.paging().block_positions(),
             shape.chunks() as u32,
@@ -5594,7 +5651,7 @@ impl KernelSet {
                     shape.kv_heads(),
                     shape.width(),
                     shape.history(),
-                    1.0_f32.to_bits(),
+                    shape.scale().to_bits(),
                     shape.tokens(),
                     shape.paging().block_positions(),
                 ])),

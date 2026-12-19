@@ -112,7 +112,34 @@ fn layout_large(
     (shape, rows)
 }
 
-/// **One layer's reading**: its place in the pool's rows, its key heads, head and window.
+/// **Muse Glimmer's layout** (`evidence/TF-P02-104/muse-glimmer-reference-deltas-20261219.md`): `layers` layers, three
+/// sliding then one full repeated, every one owning its keys and values, thirty-two query heads over two key heads of
+/// 128 on both kinds. The sliding window is E2B's 512 here, not the model's 2,048, so [`RUNS`] cross its edge.
+fn layout_glimmer(layers: usize) -> (ModelShape, KvRows) {
+    let (mut shape, _) = layout(layers, layers, 1);
+    let widths = |window| AttentionWidths {
+        kv_elements: 2 * 128,
+        head_dim: 128,
+        rotated_pairs: 64,
+        window,
+    };
+    let windowed: Vec<bool> = (0..layers).map(|layer| layer % 4 != 3).collect();
+    shape.query_heads = 32;
+    shape.kv_heads = 2;
+    shape.head_dim = 128;
+    shape.kv_elements = 2 * 128;
+    shape.rotary_dim = 128;
+    shape.kv_layout = Some(
+        KvLayout::new(&windowed, layers, widths(Some(512)), widths(None)).expect("the layout"),
+    );
+    let rows = KvRows::of(&shape).expect("the rows");
+    (shape, rows)
+}
+
+/// Muse Glimmer's scores' scale: its query's multiplier 3.87 over `√128`.
+const GLIMMER_SCALE: f64 = 3.87 / 11.313_708_498_984_761;
+
+/// **One layer's reading**: its place in the pool's rows, its key heads, head and window, and the scores' scale.
 #[derive(Clone, Copy, Debug)]
 struct Reading {
     place: RowPlace,
@@ -121,6 +148,8 @@ struct Reading {
     key_heads: usize,
     head: usize,
     window: Option<usize>,
+    /// The scores' scale: one (Gemma 4's), or Muse Glimmer's.
+    scale: f64,
 }
 
 /// `layer`'s reading of `shape`'s pool.
@@ -132,6 +161,11 @@ fn reading(shape: &ModelShape, rows: &KvRows, layer: usize) -> Reading {
         key_heads: kv.widths.kv_elements / kv.widths.head_dim,
         head: kv.widths.head_dim,
         window: kv.widths.window,
+        scale: if kv.widths.head_dim == 128 {
+            GLIMMER_SCALE
+        } else {
+            1.0
+        },
     }
 }
 
@@ -245,6 +279,7 @@ fn shape_of(pool: &Pool, reading: Reading, first: usize, tokens: usize) -> Gemma
         reading.place.offset as u32,
         reading.window.map(|window| window as u32),
     )
+    .and_then(|shape| shape.with_scale(reading.scale as f32))
     .expect("a shape")
 }
 
@@ -401,7 +436,7 @@ fn decode_rows(
 
 /// **The reference**: every head of each row `first ..= last` of `seat` over its visible positions, the query rounded
 /// to half, scores, weights and sums in `f64`, query head `h` reading key head `h / (heads / key_heads)` at the place's
-/// offset, scale one.
+/// offset, every score scaled by the reading's scale.
 fn reference(
     pool: &Pool,
     reading: Reading,
@@ -426,7 +461,8 @@ fn reference(
                 .map(|at| {
                     (0..head)
                         .map(|d| q[d] * pool.at(&pool.keys, seat, at, base + d))
-                        .sum()
+                        .sum::<f64>()
+                        * reading.scale
                 })
                 .collect();
             let largest = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -505,7 +541,8 @@ const RUNS: [(usize, usize, usize); 4] =
 /// every road**, every layer read at the place `KvRows` gives it on E2B's layout (35 layers, 15 owning, one key head:
 /// 9 rows of 512, two sliding layers a row at elements 0 and 256, a full layer a row whole): owning layers of both
 /// kinds and shared layers at their producer's place, the sliding window of 512; then the same layout with two key
-/// heads, where a one-row run's spread partials take a threadgroup a key head.
+/// heads, where a one-row run's spread partials take a threadgroup a key head; then the 12B's and the 31B's, and Muse
+/// Glimmer's 128-wide heads under its scale (its spread partials leave half the SIMD groups without a column pair).
 ///
 /// **Mutation.** A window one position longer (`visible − window` read as `visible − window − 1`) moves the rows past
 /// the window's first edge; a layer read at offset 0 whatever its place answers another layer's keys; a one-row run's
@@ -520,15 +557,17 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
     let (two_heads, two_rows) = layout(35, 15, 2);
     let (large, large_rows) = layout_12b(12);
     let (largest, largest_rows) = layout_31b(12);
+    let (glimmer, glimmer_rows) = layout_glimmer(8);
     // E2B's one key head at every kind of layer, then two key heads (a threadgroup a key head of the one-row runs), then
-    // the 12B's sixteen query heads over eight sliding key heads and over one full key head, and the 31B's thirty-two
-    // over sixteen and over four
+    // the 12B's sixteen query heads over eight sliding key heads and over one full key head, the 31B's thirty-two
+    // over sixteen and over four, and Muse Glimmer's thirty-two over two of 128 under its scale
     for (shape, rows, layer) in [0_usize, 1, 4, 13, 14, 15, 19]
         .map(|layer| (&shape, &rows, layer))
         .into_iter()
         .chain([0_usize, 4, 19].map(|layer| (&two_heads, &two_rows, layer)))
         .chain([0_usize, 1, 5, 6, 11].map(|layer| (&large, &large_rows, layer)))
         .chain([0_usize, 5, 11].map(|layer| (&largest, &largest_rows, layer)))
+        .chain([0_usize, 3, 6].map(|layer| (&glimmer, &glimmer_rows, layer)))
     {
         let kv = shape.layer_kv(layer).expect("an attention layer");
         let reading = reading(shape, rows, layer);
@@ -554,14 +593,15 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
             moved += differing;
         }
         println!(
-            "gemma4_attention heads={} key_heads={} layer={layer} owns={} place={}+{} head={} window={:?} worst_relative={worst_relative:.3e} roads_differing={moved}",
+            "gemma4_attention heads={} key_heads={} layer={layer} owns={} place={}+{} head={} window={:?} scale={:.6} worst_relative={worst_relative:.3e} roads_differing={moved}",
             reading.heads,
             reading.key_heads,
             kv.owns(layer),
             reading.place.row,
             reading.place.offset,
             reading.head,
-            reading.window
+            reading.window,
+            reading.scale
         );
         assert!(
             worst_relative <= TOLERANCE,
@@ -576,8 +616,8 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
 /// and holds them to the same bits): 37 rows (a last threadgroup of five rows, its second row group past the pass) across
 /// a sliding window's first edge, where the second row group of the first threadgroup starts a chunk later than its first
 /// (under E2B's window of 512, rows 576 on see from 65, rows 560 to 575 from 49; under the 31B's 1,024, rows 1,088 on and
-/// 1,072 to 1,087 alike), and 517 rows (512 and 5), on E2B's sliding and full layers and the 31B's sliding and full
-/// layers (widths 256 and 512): within 2^-7 of the reference, and each row the bits of the decode road, alone and in one
+/// 1,072 to 1,087 alike), and 517 rows (512 and 5), on E2B's sliding and full layers, the 31B's sliding and full
+/// layers (widths 256 and 512) and Muse Glimmer's (width 128, its scale): within 2^-7 of the reference, and each row the bits of the decode road, alone and in one
 /// run.
 ///
 /// **Mutation.** A second row group that takes the first row group's first chunk merges a chunk below its window
@@ -588,10 +628,12 @@ fn a_pass_of_any_row_count_answers_each_row_its_own_bits() {
     let opened = &open!();
     let (shape, rows) = layout(35, 15, 1);
     let (largest, largest_rows) = layout_31b(12);
+    let (glimmer, glimmer_rows) = layout_glimmer(8);
     for (shape, rows, layer) in [0_usize, 4]
         .map(|layer| (&shape, &rows, layer))
         .into_iter()
         .chain([0_usize, 5].map(|layer| (&largest, &largest_rows, layer)))
+        .chain([0_usize, 3].map(|layer| (&glimmer, &glimmer_rows, layer)))
     {
         let reading = reading(shape, rows, layer);
         let pool = Pool::new(rows.row_elements(), 128, &[8, 50, 70], 0x6e4a_a400);

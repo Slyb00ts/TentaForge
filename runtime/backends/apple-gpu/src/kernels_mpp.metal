@@ -3277,6 +3277,7 @@ kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
     GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_f16_" #width, width, true, 1)                  \
     GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_" #width, width, false)                    \
     GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_spread_" #width, width, true)
+GEMMA4_ATTENTION_INSTANCES(128)
 GEMMA4_ATTENTION_INSTANCES(256)
 GEMMA4_ATTENTION_INSTANCES(512)
 // the walks of two row groups a threadgroup: the hand layout's alone (`ROW_GROUPS`)
@@ -3284,6 +3285,7 @@ GEMMA4_ATTENTION_INSTANCES(512)
 #define GEMMA4_ATTENTION_TWO_ROW_GROUPS(width)                                                       \
     GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_32_" #width, width, false, 2)                  \
     GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_32_f16_" #width, width, true, 2)
+GEMMA4_ATTENTION_TWO_ROW_GROUPS(128)
 GEMMA4_ATTENTION_TWO_ROW_GROUPS(256)
 GEMMA4_ATTENTION_TWO_ROW_GROUPS(512)
 #endif

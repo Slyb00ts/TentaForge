@@ -3100,6 +3100,8 @@ GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_f32", true, false, false)
 GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_pool_f32", true, true, false)
 GEMMA4_HEAD_NORM("gemma4_head_norm_pool_f32", false, true, false)
 GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_half_f32", true, false, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_nope_f32", false, false, false)
+GEMMA4_HEAD_NORM("gemma4_head_norm_nope_half_f32", false, false, true)
 
 // ---------------------------------------------------------------------------------------------
 // kv_append_paged_fp8:`positions` rows of `row_elements` from `source` as E4M3 codes into a paged

@@ -1207,10 +1207,12 @@ impl KvPaging {
 }
 
 /// **One Gemma 4 attention dispatch over a pool laid out by `tenta_pool_runtime::KvRows`** (ADR-0016 amendment of
-/// 2026-12-02, slice 7): `tokens` rows of one seat at positions `history ..`, `query_heads` heads of `width` (256 for a
-/// sliding layer, 512 for a full one) over `kv_heads` key heads read at `offset` elements into the pool's rows of
+/// 2026-12-02, slice 7): `tokens` rows of one seat at positions `history ..`, `query_heads` heads of `width` (Gemma 4's 256 for
+/// a sliding layer and 512 for a full one, Muse Glimmer's 128 for both) over `kv_heads` key heads read at `offset` elements into the pool's rows of
 /// `paging.row_elements()` halves, a row at position `p` seeing `max(0, p + 1 − window) ..= p` (`window` `None`: from
-/// position 0). The cache is half precision; the scale is Gemma's, one.
+/// position 0). The cache is half precision; the scores' scale is one (Gemma's) unless [`Self::with_scale`] names
+/// another (Muse Glimmer's): the kernels multiply every score by `scale · log2 e` either way, so a scale of one is the
+/// bits it always was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gemma4AttentionShape {
     paging: KvPaging,
@@ -1221,10 +1223,13 @@ pub struct Gemma4AttentionShape {
     history: u32,
     offset: u32,
     window: Option<u32>,
+    /// The scores' scale, as its bits (one unless [`Self::with_scale`]).
+    scale: u32,
 }
 
-/// The head widths Gemma 4's attention instances are compiled for (`GEMMA4_ATTENTION_INSTANCES`).
-pub const GEMMA4_ATTENTION_WIDTHS: [u32; 2] = [256, 512];
+/// The head widths Gemma 4's attention instances are compiled for (`GEMMA4_ATTENTION_INSTANCES`): Gemma 4's 256 and
+/// 512, Muse Glimmer's 128.
+pub const GEMMA4_ATTENTION_WIDTHS: [u32; 3] = [128, 256, 512];
 
 impl Gemma4AttentionShape {
     /// # Errors
@@ -1290,7 +1295,28 @@ impl Gemma4AttentionShape {
             history,
             offset,
             window,
+            scale: 1.0_f32.to_bits(),
         })
+    }
+
+    /// **The same dispatch with the scores scaled by `scale`** (Muse Glimmer's `1/√128`, its query's multiplier folded
+    /// in or not as the model's definition says); the shape's own is one.
+    ///
+    /// # Errors
+    /// [`MetalError::InvalidShape`] for a scale that is not a positive finite number.
+    pub fn with_scale(self, scale: f32) -> Result<Self, MetalError> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(invalid("gemma4_attention")(format!("a scale of {scale}")));
+        }
+        Ok(Self {
+            scale: scale.to_bits(),
+            ..self
+        })
+    }
+
+    /// The scores' scale.
+    pub const fn scale(self) -> f32 {
+        f32::from_bits(self.scale)
     }
 
     pub const fn paging(self) -> KvPaging {
