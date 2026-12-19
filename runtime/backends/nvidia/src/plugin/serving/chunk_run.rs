@@ -477,6 +477,14 @@ impl ServedModel<crate::plugin::span::NvidiaResidentEngine> {
         held
     }
 
+    /// **A Stream group's rank engines** (the group's decode graph card test's switch and figures).
+    pub(crate) fn stream_group_ranks(&mut self) -> &mut [crate::stream::NvidiaStreamEngine] {
+        let crate::plugin::span::NvidiaResidentEngine::StreamGroup(group) = &mut self.engine else {
+            panic!("a Stream group");
+        };
+        group.stream_ranks_mut()
+    }
+
     /// **The Stream engine itself** (the decode graph card test's switch and figures).
     pub(crate) fn stream_engine(&mut self) -> &mut crate::stream::NvidiaStreamEngine {
         let crate::plugin::span::NvidiaResidentEngine::Stream(engine) = &mut self.engine else {

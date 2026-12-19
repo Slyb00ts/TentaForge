@@ -341,9 +341,13 @@ impl StepEngine for TensorGroup<NvidiaStreamEngine> {
         self.head_rank().logits_of(row)
     }
 
-    /// No graph: a rank's exchange writes its words at each launch.
-    fn record_decode_graphs(&mut self, _rows: usize) -> R<usize> {
-        Ok(0)
+    /// **Every rank's decode graphs recorded ahead of any step**, each on its rank's worker (a recording runs nothing, so
+    /// no rank waits on another's exchange), as the hybrid group records its own: a rank's pass is its launches with its
+    /// exchange's among them, whose arguments are fixed for a row count and whose epoch is a word of its own flag block
+    /// (`tp::exchange`), so a replay launches what the plain pass does. Answers rank 0's count.
+    fn record_decode_graphs(&mut self, rows: usize) -> R<usize> {
+        self.together(move |rank| rank.record_decode_graphs(rows))
+            .map(|counts| counts.first().copied().unwrap_or(0))
     }
 
     fn greedy_picks(&mut self, rows: usize) -> R<Option<Vec<[u32; 4]>>> {

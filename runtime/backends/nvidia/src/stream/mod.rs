@@ -71,6 +71,8 @@ use tenta_ngram::{NgramHash, RowEncoding};
 
 type R<T> = Result<T, EngineError>;
 
+#[cfg(test)]
+pub(crate) use graph::SM86_GROUP_RANK_GRAPH_BYTES;
 pub(crate) use graph::graph_parts;
 
 /// The indexer's block of positions (`indexer_compress_ratio`), its query heads and their width, as its kernels
@@ -1990,7 +1992,6 @@ impl NvidiaStreamEngine {
             card.stream_wait_gate().is_ok(),
         )?;
         let card = Arc::clone(card);
-        let group_rank = shape.group.is_some();
         Ok(EngineCut::new(fill, move |fill: &mut WeightFill| {
             let mut layers = layers;
             for (at, names) in &declared_scales {
@@ -2073,17 +2074,9 @@ impl NvidiaStreamEngine {
                 decode_grid: std::cell::Cell::new(0),
                 launched_grid: std::cell::Cell::new(0),
                 sampler,
-                // (a group's rank records no graph: its exchange's words are written at each launch)
-                graph_set: graph::decode_graph_set(if group_rank {
-                    0
-                } else {
-                    graph::decode_graph_rows(&limits)
-                }),
-                graph_rows: if group_rank {
-                    0
-                } else {
-                    graph::decode_graph_rows(&limits)
-                },
+                // a group's rank records its decode pass with its exchange in it, as one card does (`stream::graph`)
+                graph_set: graph::decode_graph_set(graph::decode_graph_rows(&limits)),
+                graph_rows: graph::decode_graph_rows(&limits),
                 verify_graphs: graph::verify_graph_set(),
                 exchange: std::cell::RefCell::new(None),
                 weights_held,

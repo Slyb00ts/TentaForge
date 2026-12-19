@@ -3,7 +3,8 @@
 // Description: The permanent card test of the Stream engine as a tensor group (group 25, design A, `tp::stream_group`):
 //              Qwen4-35B-A3B admitted, produced, uploaded and sealed over two cards as the host loads a group; one prompt
 //              run as three wide passes against the same prompt one word a chunk, and one seat decoding alone against two
-//              decoding in one batch, every row compared bit for bit. Hardware, run by hand on two cards.
+//              decoding in one batch, every row compared bit for bit; and the ranks' decode passes replayed as recorded
+//              graphs against their kernels launched directly. Hardware, run by hand on two cards.
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 cargo test -p tenta-backend-nvidia --lib --features nvidia
 //          stream_group_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
@@ -166,4 +167,194 @@ fn a_stream_groups_wide_passes_and_its_batches_answer_the_words_bits() {
     eprintln!(
         "stream group: three wide passes over two ranks, {STEPS} decode steps, every row equal"
     );
+}
+
+/// The graph test's prompt: seven chunks of the host's 128 rows and a deciding tail of 104, 1,000 tokens.
+const GRAPH_PROMPT: [usize; 8] = [128, 128, 128, 128, 128, 128, 128, 104];
+/// The graph test's steps: from position 1,000 past 1,024, where a row's reach doubles (64 to 128 pool blocks).
+const GRAPH_STEPS: usize = 40;
+/// The graph test's seats, a group a decode pass: one seat replayed and one plain, two seats replayed and two plain.
+const GRAPH_GROUPS: [(&[u32], bool); 4] = [
+    (&[0], true),
+    (&[1], false),
+    (&[2, 3], true),
+    (&[4, 5], false),
+];
+
+/// **A routed stream group's replayed decode step answers its plain step's bits on both ranks** (`stream::graph`, a
+/// group's rank recording its pass with its exchange in it; TF-P02-104).
+///
+/// Qwen4-35B-A3B sealed as a tensor group over cards 0 and 1 as the host loads it (the seal records every rank's decode
+/// graphs of one and two rows at the least reach). One prompt of 1,000 tokens is written on six seats, one `prefill_rows`
+/// word a chunk. Then four groups decode the same 40 tokens (fed, not picked), a decode pass of the group's seats a step:
+/// seat 0 alone through the ranks' replayed graphs of one row, seat 1 alone with every rank's graphs off (each step its
+/// kernels and its exchanges launched directly), seats 2 and 3 through the graphs of two rows, seats 4 and 5 with the
+/// graphs off. The steps cross position 1,024, where a row's reach doubles, so each rank retargets each graph once.
+///
+/// **Held:** every logits row of a replayed group equals its plain group's bit for bit at every step; no rank launched a
+/// replayed group's step directly and every rank's graphs stand at the reach of 128 blocks; a rank's captured graph has
+/// no more nodes than its working set priced (`decode_graph_nodes` with the exchange's launches).
+///
+/// **The mutation it is written to catch** (reasoned, not run): an all-reduce whose epoch the host passed as an argument
+/// (a word the capture freezes): the replayed exchange waits for an epoch the other rank's kernels already passed, or
+/// reads an inbox half another epoch wrote, so a replayed row differs from the plain row or the group fences by its stop
+/// record.
+#[test]
+#[ignore = "a GPU process on two cards: loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB) over cards 0 and 1"]
+fn a_stream_groups_replayed_decode_step_answers_the_plain_steps_bits() {
+    let prompt: usize = GRAPH_PROMPT.iter().sum();
+    let seats = GRAPH_GROUPS
+        .iter()
+        .map(|(group, _)| group.len())
+        .sum::<usize>();
+    let Some((rows, figures, eager)) = with_sealed_qwen4_on(
+        (4_096, seats as u64, 0),
+        Spread::Tensor(RANKS),
+        |served, model, vocabulary| {
+            let mut side = tenta_serving::side_rows::side_rows_of(model, None)
+                .expect("the side rows")
+                .expect("a qwen4exp model reads side rows");
+            let text = tokens(20_261_219, prompt + GRAPH_STEPS, vocabulary as u64);
+            served
+                .with(|model| {
+                    for (rank, engine) in model.stream_group_ranks().iter().enumerate() {
+                        let ahead = engine.decode_graph_figures(2);
+                        eprintln!("rank {rank} decode graphs after the seal: {ahead:?}");
+                        assert!(
+                            ahead.0 >= 2,
+                            "rank {rank}: the seal recorded the graphs of one and two rows"
+                        );
+                    }
+                    for slot in 0..seats as u32 {
+                        let acquired = model.acquire_seat()?;
+                        assert_eq!(acquired.exhausted, 0, "a seat id is free");
+                        model.reserve_seat(acquired.seat, (prompt + GRAPH_STEPS) as u64)?;
+                        let mut deciding = vec![0.0_f32; vocabulary];
+                        for chunk in &chunks_of(slot, &text, 0, &GRAPH_PROMPT, true, prompt) {
+                            let staged = side.stage(&keys_of(chunk)).expect("the word's side rows");
+                            model.stage_side_rows(0, staged.rows)?;
+                            if chunk.decides {
+                                model.prefill_rows(
+                                    std::slice::from_ref(chunk),
+                                    &mut [deciding.as_mut_slice()],
+                                )?;
+                            } else {
+                                model.prefill_rows(std::slice::from_ref(chunk), &mut [])?;
+                            }
+                            side.commit(staged.histories);
+                        }
+                    }
+                    // rows[group][step][row of the group]; figures[group][rank]; eager[group][rank]
+                    let mut rows = Vec::new();
+                    let (mut figures, mut eager) = (Vec::new(), Vec::new());
+                    for (group, replayed) in GRAPH_GROUPS {
+                        let m = group.len() as u32;
+                        let before: Vec<u64> = model
+                            .stream_group_ranks()
+                            .iter_mut()
+                            .map(|engine| {
+                                engine.set_decode_graphs(replayed);
+                                engine.decode_graph_figures(m).1
+                            })
+                            .collect();
+                        let mut steps_rows =
+                            vec![vec![vec![0.0_f32; vocabulary]; group.len()]; GRAPH_STEPS];
+                        for (at, step_rows) in steps_rows.iter_mut().enumerate() {
+                            let steps: Vec<BatchedStepRepr> = group
+                                .iter()
+                                .map(|&slot| BatchedStepRepr {
+                                    struct_size: std::mem::size_of::<BatchedStepRepr>(),
+                                    slot,
+                                    token: text[prompt + at],
+                                    position: (prompt + at) as u64,
+                                })
+                                .collect();
+                            let keys: Vec<SideRowKey> = steps
+                                .iter()
+                                .map(|step| SideRowKey {
+                                    slot: step.slot,
+                                    token: step.token,
+                                    position: step.position,
+                                })
+                                .collect();
+                            let staged = side.stage(&keys).expect("the step's side rows");
+                            model.stage_side_rows(0, staged.rows)?;
+                            let mut presence = vec![0_u8; group.len()];
+                            let mut into: Vec<&mut [f32]> =
+                                step_rows.iter_mut().map(Vec::as_mut_slice).collect();
+                            model.decode_rows(&steps, &mut presence, &mut into)?;
+                            assert!(presence.iter().all(|mark| *mark == 1), "every row answered");
+                            side.commit(staged.histories);
+                        }
+                        let after: Vec<_> = model
+                            .stream_group_ranks()
+                            .iter()
+                            .map(|engine| engine.decode_graph_figures(m))
+                            .collect();
+                        eager.push(
+                            after
+                                .iter()
+                                .zip(&before)
+                                .map(|(figures, before)| figures.1 - before)
+                                .collect::<Vec<u64>>(),
+                        );
+                        figures.push(after);
+                        rows.push(steps_rows);
+                    }
+                    for engine in model.stream_group_ranks() {
+                        engine.set_decode_graphs(true);
+                    }
+                    Ok((rows, figures, eager))
+                })
+                .expect("the group decodes")
+        },
+    ) else {
+        return;
+    };
+    eprintln!("stream group decode graph: steps launched directly by group and rank {eager:?}");
+    let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+    for (replayed, plain) in [(0, 1), (2, 3)] {
+        for (rank, &(recorded, _, reach, nodes, priced, card_bytes)) in
+            figures[replayed].iter().enumerate()
+        {
+            eprintln!(
+                "group {replayed} rank {rank}: {recorded} graphs recorded, its graph at reach {reach:?}, {nodes} nodes \
+                 captured against {priced} priced, the last graph instantiated took {card_bytes} card bytes"
+            );
+            assert_eq!(
+                eager[replayed][rank], 0,
+                "every step of group {replayed} replayed rank {rank}'s graph"
+            );
+            assert_eq!(
+                reach,
+                Some(128),
+                "rank {rank}'s graph was retargeted where the reach doubled"
+            );
+            assert!(
+                nodes > 0 && nodes as u64 <= priced,
+                "rank {rank}: {nodes} nodes captured, {priced} priced"
+            );
+            assert!(
+                card_bytes <= crate::stream::SM86_GROUP_RANK_GRAPH_BYTES,
+                "rank {rank}: its last graph took {card_bytes} card bytes, past the group rank's row"
+            );
+        }
+        for (at, (a, b)) in rows[replayed].iter().zip(&rows[plain]).enumerate() {
+            for (row, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!(x.iter().all(|v| v.is_finite()), "a finite row at step {at}");
+                let differ = bits(x)
+                    .iter()
+                    .zip(bits(y))
+                    .filter(|(p, q)| **p != *q)
+                    .count();
+                assert_eq!(
+                    differ,
+                    0,
+                    "group {replayed} step {at} (position {}) row {row} differs in {differ} values",
+                    prompt + at
+                );
+            }
+        }
+    }
+    eprintln!("stream group decode graph: every replayed row equals its plain row on both ranks");
 }

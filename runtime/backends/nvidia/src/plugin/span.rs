@@ -273,6 +273,12 @@ impl NvidiaTensorGroup<crate::stream::NvidiaStreamEngine> {
     pub(crate) fn stream_ranks(&self) -> &[crate::stream::NvidiaStreamEngine] {
         self.engine.rank_engines()
     }
+
+    /// The group's rank engines to change (the decode graph card test's switch).
+    #[cfg(test)]
+    pub(crate) fn stream_ranks_mut(&mut self) -> &mut [crate::stream::NvidiaStreamEngine] {
+        self.engine.ranks_mut()
+    }
 }
 
 impl NvidiaTensorGroup<DenseEngine> {
@@ -4470,7 +4476,8 @@ pub(crate) fn dense_tensor_placement(
 /// `metadata` (the cut its seal reads, [`crate::stream::group::RankCut`]): each rank's key heads (one a rank on a pair),
 /// its pool block over them, its weights as its card holds them ([`crate::stream::group::RankCut::weight_bytes`] over the
 /// manifest's tensors), its exchange's areas and its own engine's working set, every step buffer mapped for good at the
-/// widest word and no decode graph (`stream::stage_working_parts`). The group verifies nothing: no verify lane is priced.
+/// widest word (`stream::stage_working_parts`), and its decode graphs (`stream::graph_parts`). The group verifies
+/// nothing: no verify lane is priced.
 /// The `Err` is the reason the group is not run (a size the rule does not divide, a cache other than f16, a pass past the
 /// engine's), which crosses `UNSUPPORTED`.
 pub(crate) fn stream_tensor_placement(
@@ -4535,6 +4542,13 @@ pub(crate) fn stream_tensor_placement(
                     compute_capability,
                 ))
                 .filter(|bytes| *bytes > 0),
+            );
+            // the rank's decode graphs, one a row count, as one card's (`stream::graph`)
+            parts.graphs = crate::stream::graph_parts(
+                &stream,
+                &limits,
+                compute_capability
+                    .and_then(|capability| crate::engine::target_of_capability(capability).ok()),
             );
             let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge())
                 .map_err(|past| past.to_string())?;

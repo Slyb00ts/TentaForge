@@ -25,7 +25,12 @@
 //!   replay, both ways, so a replay never launches a figure the plain step would not.
 //!
 //! Nothing between the launches reads the card (the pass's one wait is after its head, outside the graph), so the whole
-//! pass is captured. A prompt pass, a wide pass, a headless pass and a pass of more than [`SLICED_DECODE_ROWS`] rows are
+//! pass is captured. **A tensor group's rank** (`tp::stream_group`) records its pass the same way, its exchange's two
+//! all-reduces a layer among the launches: an all-reduce's arguments are its partial, inbox and flag addresses, the
+//! element count, the stride and the wait's budget, fixed for a row count, and its epoch is a word of the rank's own flag
+//! block that its kernels advance (`tp::exchange`), so a replay meets the other rank's at the same epochs the plain
+//! launches would. Every rank replays (or retargets) at the same step, since the ranks' passes have the same rows and
+//! reach; a rank whose capture is skipped launches its kernels directly, the same kernels. A prompt pass, a wide pass, a headless pass and a pass of more than [`SLICED_DECODE_ROWS`] rows are
 //! never captured; a step whose capture is skipped (the card's gate not free in time) or declined (no room beside the
 //! margin) launches its kernels directly, the same bits.
 //!
@@ -167,6 +172,16 @@ pub(crate) fn decode_graph_nodes(
             write(false)
         };
         nodes += 2 * read + mixer + routed + routed_write;
+        // a group's rank: the mixer's output slices summed into its partial and both partials all-reduced
+        // (`NvidiaStreamEngine::reduced`)
+        if shape.group.is_some() {
+            let mixer_out = if shape.is_attention(layer) {
+                cut(qd, hidden)
+            } else {
+                cut(inner, hidden)
+            };
+            nodes += 2 + u64::from(mixer_out);
+        }
     }
     // the final read (the last block's write in it), the head's activations and the head
     if shape.last_stage() {
@@ -176,10 +191,20 @@ pub(crate) fn decode_graph_nodes(
     }
 }
 
+/// **The card memory an sm_86 card holds for one decode graph of a tensor group's rank**, at least: Qwen4-35B-A3B Q4_K_M's
+/// pair recorded eight graphs a rank (1,444 and 1,438 counted nodes) at the seal and its cards held 99.2 MB more for them
+/// (the free figure after the load, the pool and one seat's recurrent page priced apart), 12.4 MB a graph, where the
+/// one-card row ([`sm86_graph_bytes`], 9,528,356 B at 1,444 nodes) prices 76.3 MB; the card test read 12,582,912 B for a
+/// rank's last graph (`plugin::stream_group_card_tests`,
+/// `evidence/TF-P02-104/nvidia-stream-group-decode-graphs-sm86-20261219.md`). A rank's graph launches its exchange's
+/// all-reduces among its kernels over memory mapped from the other card.
+pub(crate) const SM86_GROUP_RANK_GRAPH_BYTES: u64 = 12 << 20;
+
 /// **The working set's graphs part of an engine of `shape` over `limits` on `target`**: one graph a recorded row count
 /// ([`decode_graph_rows`]), each priced at the widest count's nodes by the target's row (sm_121a's own row of the stream
-/// graph, [`GraphWeights::Stream`]; sm_86's Q4_K_M row, which no 3090 has measured against a stream graph;
-/// [`graph_bytes_of_nodes`] elsewhere), the hybrid engine's rule; empty with graphs off.
+/// graph, [`GraphWeights::Stream`]; sm_86's Q4_K_M row, which holds one card's stream graphs, and for a tensor group's
+/// rank [`SM86_GROUP_RANK_GRAPH_BYTES`] at least; [`graph_bytes_of_nodes`] elsewhere), the hybrid engine's rule; empty
+/// with graphs off.
 #[must_use]
 pub(crate) fn graph_parts(
     shape: &StreamEngineShape,
@@ -196,6 +221,9 @@ pub(crate) fn graph_parts(
         crate::engine::flash_decode_plan(counted, e.head_dim, e.q_heads, e.kv_heads, limits)
             .map_or(1, |plan| plan.rows);
     let priced = |nodes: u64| match target {
+        Some(Target::Sm86) if shape.group.is_some() => {
+            sm86_graph_bytes(nodes).max(SM86_GROUP_RANK_GRAPH_BYTES)
+        }
         Some(Target::Sm86) => sm86_graph_bytes(nodes),
         Some(Target::Sm121a) => sm121a_graph_bytes(nodes, GraphWeights::Stream),
         _ => graph_bytes_of_nodes(nodes),
