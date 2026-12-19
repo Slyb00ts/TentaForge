@@ -1902,7 +1902,11 @@ impl HybridEngine {
                 gather.table_bytes(),
             )?;
             encoded.set(true);
-            let mut batch = device.batch_with(&mut set, true)?;
+            // **a lone decode row's pass runs on a serial encoder**: its epochs are one dispatch each but for a few pairs,
+            // and a serial encoder's dispatch boundary is cheaper than the concurrent one's barrier (one client's decode
+            // +1.5 % at 1K and 8K, `evidence/TF-P02-140/apple-qwen4-dispatch-floor-20261219.md`); the same kernels in a
+            // stricter order, so a row's bits do not move. Every other pass keeps its groups side by side.
+            let mut batch = device.batch_with(&mut set, !lone)?;
             // (ABI 79) a pass that stops after its wait was encoded lets it go before the batch's drop waits for the
             // device (dropped before the batch): its rows read whatever the lane held, and the seats are given up
             let mut let_go = LetGo(chain.and_then(|chain| chain.behind));
