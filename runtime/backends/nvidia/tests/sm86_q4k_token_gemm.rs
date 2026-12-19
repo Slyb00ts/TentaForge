@@ -2,8 +2,9 @@
 // File: sm86_q4k_token_gemm.rs
 // Description: Muse Glimmer's trained product on a card answers the shared definition (`tenta_quant::token_int8`) bit
 //              for bit: the per-token activation quantiser's codes, run sums and scales, the fused norm and gate
-//              quantisers over their references' rows, and the runs tile (`q4k_token_gemm`) at every tiling, on ragged
-//              token counts, so a token's bits are the same alone and in any batch.
+//              quantisers over their references' rows, the runs tile (`q4k_token_gemm`) at every tiling, on ragged
+//              token counts, so a token's bits are the same alone and in any batch, and its gated epilogues with the
+//              quantiser of a known maximum: the chain of product, gate and quantiser, bit for bit.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_q4k_token_gemm -- --ignored --test-threads=1
 // =============================================================================
 
@@ -11,9 +12,10 @@
 
 use tenta_backend_nvidia::driver::{Arg, Driver};
 use tenta_backend_nvidia::emitter::kernels::q4k_token_gemm::{
-    TokenGate, TokenNorm, fused_launch_config, q4k_token_gemm, q4k_token_quantize,
-    quantize_launch_config, repack_q4k_runs, tile_launch_config, token_gate_quantize,
-    token_gate_reference, token_norm_quantize, token_norm_reference,
+    TileEpilogue, TileInput, TokenGate, TokenNorm, fused_launch_config, interleave_gate_up,
+    known_quantize_launch_config, q4k_token_gemm, q4k_token_quantize, q4k_token_quantize_known,
+    quantize_launch_config, repack_q4k_runs, tile_launch_config, token_gate_reference,
+    token_norm_quantize, token_norm_reference, token_sigmoid_gate_quantize,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -117,6 +119,32 @@ fn assert_quantised(
     }
 }
 
+/// Each token's largest magnitude's bits over rows of `k` (a NaN's past every number), as a gated epilogue raises them.
+fn magnitude_words(x: &[f32], k: usize) -> Vec<f32> {
+    x.chunks(k)
+        .map(|row| {
+            f32::from_bits(
+                row.iter()
+                    .map(|v| v.to_bits() & 0x7fff_ffff)
+                    .max()
+                    .unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+/// The tile's activation arguments: the codes, run sums and scales, or the rows and their maxima' words.
+fn inputs<'a>(
+    input: TileInput,
+    codes: [&'a tenta_backend_nvidia::driver::DeviceBuffer; 3],
+    rows: [&'a tenta_backend_nvidia::driver::DeviceBuffer; 2],
+) -> Vec<Arg<'a>> {
+    match input {
+        TileInput::Codes => codes.into_iter().map(Arg::Ptr).collect(),
+        TileInput::Rows => rows.into_iter().map(Arg::Ptr).collect(),
+    }
+}
+
 fn upload(
     card: &std::sync::Arc<tenta_backend_nvidia::driver::Card>,
     values: &[f32],
@@ -135,9 +163,9 @@ fn upload(
 
 /// **The fused quantisers answer their references' rows quantised by the shared definition** (ignored: a card).
 ///
-/// Every norm form (plain, entry, sandwich at the post norm's 1e-8 and the input norm's 1e-5) over Muse's hidden width
-/// and a share's, and both gates (SwiGLU over a fused gate-and-up product read in place, the attention's sigmoid gate)
-/// over the feed-forward's width, a TP4 rank's and the attention's: the stream a norm writes back is its reference's
+/// Every norm form (plain, entry, sandwich at the post norm's 1e-8 and the input norm's 1e-5) over the most a thread's
+/// registers hold, Muse's hidden width, a share's and one run, and the sigmoid gate over the attention's width and a TP2
+/// and a TP4 rank's (the gate's operands read at a row pitch of twice the width): the stream a norm writes back is its reference's
 /// bits, and every token's codes, run sums and scale are the shared definition's of the reference row, for one token and
 /// in batches, with a row of zeros and a row holding a NaN.
 #[test]
@@ -151,7 +179,7 @@ fn the_fused_quantisers_are_their_references_bits() {
         let kernel = token_norm_quantize(target, form).expect("norm");
         let module = card.load_ptx(kernel.image.text()).expect("load");
         let function = module.function(&kernel.descriptor.name).expect("function");
-        for w in [6656usize, 3328] {
+        for w in [8192usize, 6656, 3328, 256] {
             let post_gain: Vec<f32> = (0..w).map(|_| 1.0 + draw.value()).collect();
             let gain: Vec<f32> = (0..w).map(|_| 1.0 + draw.value()).collect();
             for m in [1usize, 9, 40] {
@@ -221,11 +249,12 @@ fn the_fused_quantisers_are_their_references_bits() {
             }
         }
     }
-    for gate in [TokenGate::Silu, TokenGate::Sigmoid] {
-        let kernel = token_gate_quantize(target, gate).expect("gate");
+    {
+        let gate = TokenGate::Sigmoid;
+        let kernel = token_sigmoid_gate_quantize(target).expect("gate");
         let module = card.load_ptx(kernel.image.text()).expect("load");
         let function = module.function(&kernel.descriptor.name).expect("function");
-        for w in [19968usize, 5120, 4096] {
+        for w in [4096usize, 2048, 1024] {
             for m in [1usize, 9, 40] {
                 // the gate's and the up's rows side by side, as one fused product leaves them
                 let mut both: Vec<f32> = (0..m * 2 * w).map(|_| 8.0 * draw.value()).collect();
@@ -280,8 +309,9 @@ fn the_fused_quantisers_are_their_references_bits() {
 /// **The card's quantiser and every tiling of the runs tile answer the CPU definition's bits** (ignored: a card).
 ///
 /// Shapes of a few runs and of Muse's widths, token counts from one to past a block's 64, a row of zeros, a row with a
-/// NaN; every tiling of a shape must answer the definition's bits for every token, so a token's outputs are the same alone
-/// (one token) and inside every batch.
+/// NaN; every tiling of a shape, reading the quantiser's codes or the f32 rows with their maxima' words (quantised in
+/// the tile), must answer the definition's bits for every token, so a token's outputs are the same alone (one token),
+/// inside every batch and by either input.
 #[test]
 #[ignore = "needs an sm_86 card"]
 fn the_runs_tile_is_the_definitions_bits_at_every_tiling_and_alone() {
@@ -344,44 +374,237 @@ fn the_runs_tile_is_the_definitions_bits_at_every_tiling_and_alone() {
             }
             let want = tenta_quant::q4_k_runs_int8_product(&plane, n, k, &x).expect("one runs");
             let out = card.alloc(m * n * 4).expect("alloc");
-            for rt in [1u32, 2, 4, 8] {
-                for groups in [1usize, 2, 4, 8] {
-                    let tile = q4k_token_gemm(target, rt, groups).expect("tile");
-                    let tm = card.load_ptx(tile.image.text()).expect("load");
-                    let tf = tm.function(&tile.descriptor.name).expect("function");
-                    let cfg = tile_launch_config(k as u32, n as u32, m as u32, rt, groups)
-                        .expect("shape");
-                    out.write(&vec![0xffu8; m * n * 4]).expect("poison");
-                    tf.launch(
-                        cfg.grid,
-                        cfg.block,
-                        cfg.dynamic_shared_bytes,
-                        &[
-                            Arg::Ptr(&wd),
-                            Arg::Ptr(&xq),
-                            Arg::Ptr(&xa),
-                            Arg::Ptr(&xs),
+            let xmax = upload(&card, &magnitude_words(&x, k));
+            let mut tilings = 0;
+            for input in [TileInput::Codes, TileInput::Rows] {
+                for rt in [1u32, 2, 4, 8] {
+                    for groups in [1usize, 2, 4, 8] {
+                        let Ok(cfg) =
+                            tile_launch_config(k as u32, n as u32, m as u32, rt, groups, input)
+                        else {
+                            assert_eq!(input, TileInput::Rows, "every codes tiling fits");
+                            continue;
+                        };
+                        let tile = q4k_token_gemm(target, rt, groups, TileEpilogue::Plain, input)
+                            .expect("tile");
+                        let tm = card.load_ptx(tile.image.text()).expect("load");
+                        let tf = tm.function(&tile.descriptor.name).expect("function");
+                        out.write(&vec![0xffu8; m * n * 4]).expect("poison");
+                        let mut args = vec![Arg::Ptr(&wd)];
+                        args.extend(inputs(input, [&xq, &xa, &xs], [&xd, &xmax]));
+                        args.extend([
                             Arg::Ptr(&out),
                             Arg::U32(k as u32),
                             Arg::U32(n as u32),
                             Arg::U32(m as u32),
-                        ],
-                        None,
-                    )
-                    .expect("tile");
-                    card.synchronize().expect("sync");
-                    let got = bytes_f32(&read(&out, m * n * 4));
-                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-                        assert!(
-                            same(*g, *w),
-                            "r{rt}_g{groups} {n}x{k} m={m}: output {} of token {}: {g} against {w}",
-                            i % n,
-                            i / n
-                        );
+                        ]);
+                        tf.launch(cfg.grid, cfg.block, cfg.dynamic_shared_bytes, &args, None)
+                            .expect("tile");
+                        card.synchronize().expect("sync");
+                        let got = bytes_f32(&read(&out, m * n * 4));
+                        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                            assert!(
+                                same(*g, *w),
+                                "{input:?} r{rt}_g{groups} {n}x{k} m={m}: output {} of token {}: {g} against {w}",
+                                i % n,
+                                i / n
+                            );
+                        }
+                        tilings += 1;
                     }
                 }
             }
-            eprintln!("{n}x{k} m={m}: the quantiser and 16 tilings answer the definition's bits");
+            eprintln!(
+                "{n}x{k} m={m}: the quantiser and {tilings} tilings (codes and rows) answer the definition's bits"
+            );
+        }
+    }
+}
+
+/// **The gated epilogues are the chain they replace, bit for bit** (ignored: a card).
+///
+/// The SwiGLU over an interleaved gate-and-up plane and the attention's sigmoid gate, at every tiling of both inputs
+/// (the quantiser's codes, and the rows quantised in the tile from their maxima' words) and on ragged
+/// token counts with a row of zeros and a row holding a NaN: every gated output is `token_gate_reference` of the plain
+/// products' definition (`tenta_quant::q4_k_runs_int8_product`), each token's raised word is its gated row's largest
+/// magnitude's bits (a NaN's past every number), and the quantiser of a known maximum answers the shared definition's
+/// codes, run sums and scale of the gated row.
+#[test]
+#[ignore = "needs an sm_86 card"]
+#[allow(clippy::too_many_lines)]
+fn the_gated_epilogues_are_the_chains_bits() {
+    let driver = Driver::load().expect("driver");
+    let card = driver.open(0).expect("card");
+    let target = Target::Sm86;
+    let function = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
+        let module = card.load_ptx(kernel.image.text()).expect("load");
+        let function = module.function(&kernel.descriptor.name).expect("function");
+        (module, function)
+    };
+    let (_qm, qf) = function(q4k_token_quantize(target).expect("quantiser"));
+    let (_km, kf) = function(q4k_token_quantize_known(target).expect("known"));
+    let mut draw = Draw(0x9a7e_d0e5);
+    for epilogue in [TileEpilogue::Silu, TileEpilogue::Sigmoid] {
+        for (f, k) in [(48usize, 512usize), (1024, 6656)] {
+            // the plane the tile reads (`2 f` rows for the SwiGLU) and the products the chain would have written
+            let (gate, up) = (draw.plane(f, k), draw.plane(f, k));
+            let (plane, n) = match epilogue {
+                TileEpilogue::Silu => (
+                    interleave_gate_up(&gate, &up, f, k).expect("interleave"),
+                    2 * f,
+                ),
+                _ => (gate.clone(), f),
+            };
+            let wd = card.alloc(n * k / 256 * 2176).expect("alloc");
+            wd.write(&repack_q4k_runs(&plane, n, k).expect("runs"))
+                .expect("write");
+            for m in [1usize, 9, 40, 100] {
+                let mut x: Vec<f32> = (0..m * k).map(|_| draw.value()).collect();
+                if m >= 9 {
+                    x[2 * k..3 * k].fill(0.0);
+                    x[5 * k + 17] = f32::NAN;
+                }
+                let attended: Vec<f32> = (0..m * f).map(|_| 4.0 * draw.value()).collect();
+                let (xd, vd) = (upload(&card, &x), upload(&card, &attended));
+                let (xq, xa, xs) = (
+                    card.alloc(m * k).expect("alloc"),
+                    card.alloc(m * k / 256 * 4).expect("alloc"),
+                    card.alloc(m * 4).expect("alloc"),
+                );
+                let cfg = quantize_launch_config(k as u32, m as u32).expect("shape");
+                qf.launch(
+                    cfg.grid,
+                    cfg.block,
+                    0,
+                    &[
+                        Arg::Ptr(&xd),
+                        Arg::Ptr(&xq),
+                        Arg::Ptr(&xa),
+                        Arg::Ptr(&xs),
+                        Arg::U32(k as u32),
+                        Arg::U32(m as u32),
+                    ],
+                    None,
+                )
+                .expect("quantise");
+                let gates = tenta_quant::q4_k_runs_int8_product(&gate, f, k, &x).expect("gate");
+                let want: Vec<Vec<f32>> = (0..m)
+                    .map(|tok| match epilogue {
+                        TileEpilogue::Silu => {
+                            let ups =
+                                tenta_quant::q4_k_runs_int8_product(&up, f, k, &x[tok * k..][..k])
+                                    .expect("up");
+                            token_gate_reference(TokenGate::Silu, &gates[tok * f..][..f], &ups)
+                        }
+                        _ => token_gate_reference(
+                            TokenGate::Sigmoid,
+                            &gates[tok * f..][..f],
+                            &attended[tok * f..][..f],
+                        ),
+                    })
+                    .collect();
+                let (out, words) = (
+                    card.alloc(m * f * 4).expect("alloc"),
+                    card.alloc(m * 4).expect("alloc"),
+                );
+                let (gq, ga, gs) = (
+                    card.alloc(m * f).expect("alloc"),
+                    card.alloc((m * f / 256).max(1) * 4).expect("alloc"),
+                    card.alloc(m * 4).expect("alloc"),
+                );
+                let xmax = upload(&card, &magnitude_words(&x, k));
+                for (input, rt, groups) in
+                    [TileInput::Codes, TileInput::Rows]
+                        .into_iter()
+                        .flat_map(|input| {
+                            [1u32, 2, 4, 8].into_iter().flat_map(move |rt| {
+                                [1usize, 2, 4, 8].map(|groups| (input, rt, groups))
+                            })
+                        })
+                {
+                    {
+                        let Ok(cfg) =
+                            tile_launch_config(k as u32, n as u32, m as u32, rt, groups, input)
+                        else {
+                            assert_eq!(input, TileInput::Rows, "every codes tiling fits");
+                            continue;
+                        };
+                        let (_tm, tf) = function(
+                            q4k_token_gemm(target, rt, groups, epilogue, input).expect("tile"),
+                        );
+                        out.write(&vec![0xffu8; m * f * 4]).expect("poison");
+                        words.write(&vec![0u8; m * 4]).expect("zero");
+                        let mut args = vec![Arg::Ptr(&wd)];
+                        args.extend(inputs(input, [&xq, &xa, &xs], [&xd, &xmax]));
+                        args.extend([
+                            Arg::Ptr(&out),
+                            Arg::Ptr(&vd),
+                            Arg::Ptr(&words),
+                            Arg::U32(k as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(m as u32),
+                        ]);
+                        tf.launch(cfg.grid, cfg.block, cfg.dynamic_shared_bytes, &args, None)
+                            .expect("tile");
+                        let what = format!("{epilogue:?} {input:?} r{rt}_g{groups} {f}x{k} m={m}");
+                        if f.is_multiple_of(256) {
+                            let cfg =
+                                known_quantize_launch_config(f as u32, m as u32).expect("shape");
+                            kf.launch(
+                                cfg.grid,
+                                cfg.block,
+                                0,
+                                &[
+                                    Arg::Ptr(&out),
+                                    Arg::Ptr(&words),
+                                    Arg::Ptr(&gq),
+                                    Arg::Ptr(&ga),
+                                    Arg::Ptr(&gs),
+                                    Arg::U32(f as u32),
+                                    Arg::U32(m as u32),
+                                ],
+                                None,
+                            )
+                            .expect("known");
+                        }
+                        card.synchronize().expect("sync");
+                        let got = bytes_f32(&read(&out, m * f * 4));
+                        let raised = bytes_f32(&read(&words, m * 4));
+                        for (tok, row) in want.iter().enumerate() {
+                            for (j, w) in row.iter().enumerate() {
+                                let g = got[tok * f + j];
+                                assert!(
+                                    same(g, *w),
+                                    "{what}: output {j} of token {tok}: {g} against {w}"
+                                );
+                            }
+                            let most = row
+                                .iter()
+                                .map(|v| v.to_bits() & 0x7fff_ffff)
+                                .max()
+                                .unwrap_or(0);
+                            let word = raised[tok].to_bits();
+                            assert!(
+                                word == most || (most > 0x7f80_0000 && word > 0x7f80_0000),
+                                "{what}: the word of token {tok}: {word:#x} against {most:#x}"
+                            );
+                        }
+                        if f.is_multiple_of(256) {
+                            let (codes, sums, scales) = (
+                                read(&gq, m * f),
+                                bytes_f32(&read(&ga, m * f / 256 * 4)),
+                                bytes_f32(&read(&gs, m * 4)),
+                            );
+                            for (tok, row) in want.iter().enumerate() {
+                                assert_quantised(row, tok, f, (&codes, &sums, &scales), &what);
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "{epilogue:?} {f}x{k} m={m}: every tiling, codes and rows, is the chain's bits"
+                );
+            }
         }
     }
 }
