@@ -37,14 +37,35 @@ use crate::error::{ServingRefusal, ServingResult};
 
 /// The destination encoding a drafter load's image declares, and the shape placement sizes.
 pub use tenta_execution_artifact::{
-    DFLASH_IMAGE_ENCODING, DFlashSelector, DFlashShape, MAX_NEVER_PROPOSED,
+    DFLASH_IMAGE_ENCODING, DFlashEncoding, DFlashSelector, DFlashShape, MAX_NEVER_PROPOSED,
 };
 
-/// The bytes of a drafter image the card computes with (the rest is host tables).
-pub fn device_image_bytes(shape: &DFlashShape) -> ServingResult<u64> {
-    DFlashLayout::of(shape)
+/// The bytes of a drafter image the card computes with (the rest is host tables), its projections encoded as
+/// `projections` ([`pinned_projections`]).
+pub fn device_image_bytes(shape: &DFlashShape, projections: DFlashEncoding) -> ServingResult<u64> {
+    DFlashLayout::with_projections(shape, projections)
         .map(|layout| layout.device_bytes() as u64)
         .map_err(|error| refused(error.to_string()))
+}
+
+/// The bytes of a whole drafter image (its card part and its host tables), its projections encoded as `projections`:
+/// what a load reads out of the sealed image.
+pub fn image_bytes(shape: &DFlashShape, projections: DFlashEncoding) -> ServingResult<u64> {
+    DFlashLayout::with_projections(shape, projections)
+        .map(|layout| layout.total_bytes() as u64)
+        .map_err(|error| refused(error.to_string()))
+}
+
+/// **The encoding a pinned drafter's projections take in its image**: a GGUF drafter's `Q4_K` blocks, kept as the file
+/// stores them ([`DFlashImage::convert_gguf`], ADR-0012 amendment of 2026-12-19), every published drafter's interleaved
+/// `Q8_0`. What a host prices before anything is loaded, as [`load_pinned`] converts it.
+#[must_use]
+pub fn pinned_projections(entry: &tenta_speculative::drafter::DrafterEntry) -> DFlashEncoding {
+    if pinned(entry, ".gguf").is_ok() {
+        DFlashEncoding::Q4K
+    } else {
+        DFlashEncoding::Q8_0
+    }
 }
 /// The pinned drafter catalogue and its fetch, for the composition root, which reaches the
 /// speculation crate through this one.

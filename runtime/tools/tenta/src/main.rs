@@ -31102,7 +31102,7 @@ mod ",
         };
         let section = crate::backend::drafter_snapshot_section_bytes(
             crate::backend::Backend::Cpu,
-            &crate::backend::DrafterSizing::DFlash(&dflash2),
+            &crate::backend::DrafterSizing::DFlash(&dflash2, crate::backend::DFlashProducts::Q8),
         );
         assert_eq!(section, 40 << 20, "DFlash 2's context section");
         // AMD sizes it by the row it stores, whatever the drafter's own key width: a narrower drafter's section is the
@@ -31114,7 +31114,7 @@ mod ",
         assert_eq!(
             crate::backend::drafter_snapshot_section_bytes(
                 crate::backend::Backend::Amd,
-                &crate::backend::DrafterSizing::DFlash(&narrow),
+                &crate::backend::DrafterSizing::DFlash(&narrow, crate::backend::DFlashProducts::Q8),
             ),
             40 << 20,
             "AMD's section by its stored row"
@@ -31122,7 +31122,7 @@ mod ",
         assert_eq!(
             crate::backend::drafter_snapshot_section_bytes(
                 crate::backend::Backend::Cpu,
-                &crate::backend::DrafterSizing::DFlash(&narrow),
+                &crate::backend::DrafterSizing::DFlash(&narrow, crate::backend::DFlashProducts::Q8),
             ),
             20 << 20
         );

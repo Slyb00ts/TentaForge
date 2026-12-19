@@ -1392,7 +1392,8 @@ pub(crate) fn largest_allocation(backend: Backend) -> Option<u64> {
     allow(dead_code)
 )]
 pub(crate) enum DrafterSizing<'a> {
-    DFlash(&'a tenta_serving::dflash::DFlashShape),
+    /// A DFlash drafter's shape and what its products keep ([`DFlashProducts`]).
+    DFlash(&'a tenta_serving::dflash::DFlashShape, DFlashProducts),
     DSpine(&'a tenta_serving::dspine::DSpineShape),
     Mtp {
         shape: &'a tenta_serving::mtp::MtpShape,
@@ -1401,6 +1402,35 @@ pub(crate) enum DrafterSizing<'a> {
         /// The positions of one seat's context, which the head's own key/value cache holds.
         window: u64,
     },
+}
+
+/// **What a DFlash drafter's products keep beside its shape**, read from its catalogue entry before anything is loaded:
+/// the encoding its image keeps its projections in ([`tenta_serving::dflash::pinned_projections`]: a GGUF drafter's
+/// `Q4_K` blocks, priced as the image holds them) and whether it drafts for Muse Glimmer, whose program runs the
+/// drafter's head (the target's) and, on NVIDIA, its `Q4_K` products on per-token codes it keeps
+/// (`tenta_backend_nvidia::dense::DrafterProducts::muse_glimmer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DFlashProducts {
+    pub(crate) projections: tenta_serving::dflash::DFlashEncoding,
+    pub(crate) muse_glimmer: bool,
+}
+
+impl DFlashProducts {
+    /// A published drafter's interleaved `Q8_0` projections for any target but Muse Glimmer.
+    #[cfg(test)]
+    pub(crate) const Q8: Self = Self {
+        projections: tenta_serving::dflash::DFlashEncoding::Q8_0,
+        muse_glimmer: false,
+    };
+
+    /// **The products of `entry`'s drafter**: its pinned files' encoding and its target's architecture.
+    pub(crate) fn of(entry: &tenta_serving::dflash::DrafterEntry) -> Self {
+        Self {
+            projections: tenta_serving::dflash::pinned_projections(entry),
+            muse_glimmer: entry.target.architecture
+                == tenta_serving::ModelFamily::MuseGlimmerText.architecture(),
+        }
+    }
 }
 
 /// **The target a drafter is planned beside**: the served window (each seat's row of positions) and the target's shape,
@@ -4043,14 +4073,17 @@ fn apple_cut_capture_rows(
 /// maps when a seat follows) no ring is counted: the fixed part alone. Saturating.
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 fn dflash_apple_device_bytes(
-    shape: &tenta_serving::dflash::DFlashShape,
+    (shape, products): (&tenta_serving::dflash::DFlashShape, DFlashProducts),
     seats: usize,
     rings_charged: bool,
     (stashes, behind, stream_rows): (bool, bool, Option<usize>),
 ) -> std::io::Result<u64> {
-    let card_part = tenta_serving::dflash::device_image_bytes(shape).map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    })?;
+    // the image as it keeps its projections: a GGUF drafter's `Q4_K` blocks (its passes' buffers are a `Q8_0` drafter's:
+    // the Apple GPU's products read the activations' half copy either way, and its head the target's on the exact road)
+    let card_part = tenta_serving::dflash::device_image_bytes(shape, products.projections)
+        .map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+        })?;
     let tables = tenta_backend_amd::plugin::capability::dflash_drafter_host_bytes(shape)?;
     // The drafter's pool of rings (`apple_dspine::dflash_pool_rings`): no cost a seat past eight; none
     // under the one byte budget, where every ring is a record of `P` the engine maps when a seat follows.
@@ -4126,7 +4159,7 @@ fn nvidia_engine_pass_rows(shape: &tenta_serving::plugin::ModelShapeRepr, ranks:
 /// its fixed part alone.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 fn nvidia_dflash_device_bytes(
-    shape: &tenta_serving::dflash::DFlashShape,
+    (shape, products): (&tenta_serving::dflash::DFlashShape, DFlashProducts),
     (seats, window): (usize, u64),
     rows: usize,
     rings_charged: bool,
@@ -4139,6 +4172,20 @@ fn nvidia_dflash_device_bytes(
         return tenta_backend_nvidia::engine::shared_dflash_device_bytes(
             shape,
             (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
+            unified,
+            !rings_charged,
+        )
+        .unwrap_or(u64::MAX);
+    }
+    // **Muse Glimmer's drafter** (Muse's program of the dense engine hosts it): the layered drafter priced by its products,
+    // its image as it keeps its projections (Meta's GGUF's `Q4_K` blocks, the BF16 assistant's `Q8_0`) and the per-token
+    // codes its products and Muse's head keep (`DrafterProducts::muse_glimmer`, 4c2748e3a)
+    if products.muse_glimmer {
+        return tenta_backend_nvidia::dense::drafter_device_bytes(
+            shape,
+            tenta_backend_nvidia::dense::DrafterProducts::muse_glimmer(products.projections),
+            (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
+            (0, 1),
             unified,
             !rings_charged,
         )
@@ -4183,7 +4230,7 @@ pub(crate) const DRAFTER_SNAPSHOT_POSITIONS: u64 = 2_048;
 /// Qwen 3.8 (five layers of a 1,024-wide key and value) everywhere; zero for a drafter whose context no snapshot carries
 /// (DSpine: AMD's page carries none, on one card and on every rank of a split pair; MTP).
 pub(crate) fn drafter_snapshot_section_bytes(backend: Backend, sizing: &DrafterSizing<'_>) -> u64 {
-    let DrafterSizing::DFlash(shape) = sizing else {
+    let DrafterSizing::DFlash(shape, _) = sizing else {
         return 0;
     };
     // AMD's page carries the hybrid engine's drafter context alone: Gemma 4's drafter drafts beside a model of no
@@ -4224,6 +4271,15 @@ pub(crate) fn drafter_device_bytes(
     // rows), AMD's Gemma 4 drafter its block table over the window, and the Apple GPU's DFlash drafter reads whether its
     // target is recurrent (the stash); every other drafter's charge reads neither
     let _ = target;
+    // **AMD reads a DFlash image's interleaved `Q8_0` projections alone**: a GGUF drafter's `Q4_K` image (Muse Glimmer's,
+    // ADR-0012 amendment of 2026-12-19) is no drafter it runs, so the start leaves it out by name where its load would be
+    // refused
+    if backend == Backend::Amd
+        && matches!(drafter, DrafterSizing::DFlash(_, products)
+            if products.projections != tenta_serving::dflash::DFlashEncoding::Q8_0)
+    {
+        return None;
+    }
     // **The Apple GPU's engine keeps a verify's partials at the window where a drafter is attached** (the coordinator's
     // ruling of 2026-12-04): the growth past the target's own kept partials is the drafter's charge
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -4239,7 +4295,7 @@ pub(crate) fn drafter_device_bytes(
     // buffer but the rings, is charged here, and the backend maps a ring from the budget when a seat's drafting takes one
     if crate::precision::names_pool_accounting() {
         match (backend, drafter) {
-            (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+            (Backend::Amd, DrafterSizing::DFlash(shape, _)) => {
                 return Some(
                     tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
                         shape,
@@ -4264,9 +4320,9 @@ pub(crate) fn drafter_device_bytes(
             // included, as a record of `P` (`ring_charge`); 8 rings charged here had left the 27B's DSpine
             // drafter planned at 5.17 GB against the 3.16 GB it holds.
             #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-            (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => {
+            (Backend::AppleGpu, DrafterSizing::DFlash(shape, products)) => {
                 return Some(apple(dflash_apple_device_bytes(
-                    shape,
+                    (shape, *products),
                     seats,
                     false,
                     (
@@ -4307,9 +4363,9 @@ pub(crate) fn drafter_device_bytes(
             // (`tenta_backend_nvidia::engine::dflash_ring_record_bytes`) and its attach allocates none: the fixed part
             // alone, so `P` is larger by the pool's rings.
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-            (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
+            (Backend::Nvidia, DrafterSizing::DFlash(shape, products)) => {
                 return Some(Ok(nvidia_dflash_device_bytes(
-                    shape,
+                    (shape, *products),
                     (seats, target.window),
                     nvidia_drafter_rows(target, 1),
                     false,
@@ -4320,7 +4376,7 @@ pub(crate) fn drafter_device_bytes(
         }
     }
     match (backend, drafter) {
-        (Backend::Amd, DrafterSizing::DFlash(shape)) => Some(
+        (Backend::Amd, DrafterSizing::DFlash(shape, _)) => Some(
             tenta_backend_amd::plugin::capability::dflash_drafter_device_bytes(
                 shape,
                 seats,
@@ -4336,9 +4392,9 @@ pub(crate) fn drafter_device_bytes(
             ),
         ),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => {
+        (Backend::AppleGpu, DrafterSizing::DFlash(shape, products)) => {
             Some(apple(dflash_apple_device_bytes(
-                shape,
+                (shape, *products),
                 seats,
                 true,
                 (
@@ -4356,13 +4412,15 @@ pub(crate) fn drafter_device_bytes(
         // The NVIDIA drafter's rings are one pool allocated at attach, a ring an active draft, of
         // `dflash_pool_rings(seats)` rings: a dry pool drafts nothing for that seat (owner decision of
         // 2026-11-02), so the drafter has no cost a slot past the pool.
-        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => Some(Ok(nvidia_dflash_device_bytes(
-            shape,
-            (seats, target.window),
-            nvidia_drafter_rows(target, 1),
-            true,
-            target.unified,
-        ))),
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, products)) => {
+            Some(Ok(nvidia_dflash_device_bytes(
+                (shape, *products),
+                (seats, target.window),
+                nvidia_drafter_rows(target, 1),
+                true,
+                target.unified,
+            )))
+        }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (
             Backend::AppleGpu,
@@ -4611,7 +4669,7 @@ pub(crate) fn drafter_group_device_bytes(
     match (backend, drafter) {
         // the drafter on the last card, the halves of its feed-forwards on rank zero (the pair's
         // first card held 710,246,400 bytes of them that no part counted, 2026-11-13)
-        (Backend::Amd, DrafterSizing::DFlash(shape)) if ranks > 1 => {
+        (Backend::Amd, DrafterSizing::DFlash(shape, _)) if ranks > 1 => {
             // under the one byte budget a ring is a record of a card's `P`: the fixed part alone is charged
             if crate::precision::names_pool_accounting() {
                 tenta_backend_amd::plugin::capability::dflash_group_one_budget_bytes(
@@ -4636,7 +4694,8 @@ pub(crate) fn drafter_group_device_bytes(
         // **Gemma 4's drafter split over an NVIDIA group** (vLLM's layout): each rank's share, the head's buffers on rank
         // zero; a group's ranks are never one budget, so each share holds its contexts and rings whole at the attach
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, DrafterSizing::DFlash(shape)) if shape.has_layer_windows() => (0..ranks)
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) if shape.has_layer_windows() => (0
+            ..ranks)
             .map(|rank| {
                 tenta_backend_nvidia::dense::drafter_device_bytes(
                     shape,
@@ -4654,7 +4713,7 @@ pub(crate) fn drafter_group_device_bytes(
             })
             .collect(),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) => {
             tenta_backend_nvidia::engine::dflash_group_device_bytes(
                 shape,
                 tenta_backend_nvidia::engine::dflash_pool_rings(seats),
@@ -4713,7 +4772,7 @@ pub(crate) fn drafter_seat_record_bytes(
         // a shared drafter whose every layer slides maps a ring a seat (Qwen4's DFlash 2: 11,141,120 B packed, six
         // granules), every other DFlash drafter its ring
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => Some(vec![
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) => Some(vec![
             tenta_backend_nvidia::engine::shared_dflash_seat_record_bytes(
                 shape,
                 NVIDIA_MAP_GRANULE_BYTES,
@@ -4728,7 +4787,7 @@ pub(crate) fn drafter_seat_record_bytes(
         // the mixed engine's shared DFlash 2 drafter (every layer sliding, Qwen4's) maps a ring a seat in a piece of its
         // own over every layer; every other DFlash drafter its ring
         // (split over a pair by key heads: every rank maps its share's ring)
-        (Backend::Amd, DrafterSizing::DFlash(shape))
+        (Backend::Amd, DrafterSizing::DFlash(shape, _))
             if split_ranks.is_some_and(|ranks| {
                 tenta_backend_amd::plugin::capability::stream_dflash_splits(shape, ranks)
             }) =>
@@ -4738,7 +4797,7 @@ pub(crate) fn drafter_seat_record_bytes(
                 split_ranks.unwrap_or(1),
             )
         }
-        (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+        (Backend::Amd, DrafterSizing::DFlash(shape, _)) => {
             tenta_backend_amd::plugin::capability::shared_drafter_seat_record_bytes(shape)
                 .map_or_else(
                     || {
@@ -4765,7 +4824,7 @@ pub(crate) fn drafter_seat_record_bytes(
         // the Apple GPU's DFlash ring a seat, a record of `P` under one budget (the Mac's figures of 2026-11-21: every
         // layer's key and value ring buffers grow by one ring's positions a seat, `layers x 2 x 4,096 x kv_width x 2`)
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => {
+        (Backend::AppleGpu, DrafterSizing::DFlash(shape, _)) => {
             Some(vec![apple_dspine::dflash_ring_bytes(shape)])
         }
         // **and its DSpine ring a seat, a record of `P` too** (the Mac's 27B at --vram 12GiB, 2026-11-21: the floor carried
@@ -4862,7 +4921,7 @@ pub(crate) fn drafter_attach_bytes(
         }
     };
     match (backend, drafter) {
-        (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+        (Backend::Amd, DrafterSizing::DFlash(shape, _)) => {
             let rows = if own_rows {
                 tenta_backend_amd::plugin::capability::dflash_unlent_device_bytes(
                     shape,
@@ -4898,7 +4957,7 @@ pub(crate) fn drafter_host_bytes(
     drafter: &DrafterSizing<'_>,
 ) -> Option<std::io::Result<u64>> {
     match (backend, drafter) {
-        (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+        (Backend::Amd, DrafterSizing::DFlash(shape, _)) => {
             Some(tenta_backend_amd::plugin::capability::dflash_drafter_host_bytes(shape))
         }
         (Backend::Amd, DrafterSizing::DSpine(shape)) => {
@@ -4910,11 +4969,11 @@ pub(crate) fn drafter_host_bytes(
         // The codebooks (and DSpine's walk tables) sit in unified memory beside the card's part and are
         // charged with it ([`dflash_apple_device_bytes`], `apple_dspine::dspine_device_bytes`);
         // the host tier has no room on this backend.
-        (Backend::AppleGpu, DrafterSizing::DFlash(_) | DrafterSizing::DSpine(_)) => Some(Ok(0)),
+        (Backend::AppleGpu, DrafterSizing::DFlash(..) | DrafterSizing::DSpine(_)) => Some(Ok(0)),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         // The engine's copies of the selector's codebooks, on any card: the sealed image the load reads out is given
         // back once the attach wrote it to the card, so no host copy of it is held while the drafter serves.
-        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) => {
             Some(Ok(tenta_backend_nvidia::engine::dflash_host_bytes(shape)))
         }
         _ => None,
@@ -4923,7 +4982,8 @@ pub(crate) fn drafter_host_bytes(
 
 /// **The page-locked host bytes a drafter's tables take that the card reads in place, at a window of `window` positions**,
 /// on each card that holds a share of it: NVIDIA's DFlash drafters whose layers attend under their own windows keep their
-/// two rotary tables there (`tenta_backend_nvidia::dense::drafter_table_bytes`, the target's angle tables' road);
+/// two rotary tables there (`tenta_backend_nvidia::dense::drafter_table_bytes`, the target's angle tables' road), and so
+/// does Muse Glimmer's drafter, the same layered drafter cut by its one radius;
 /// zero for every other drafter and backend. Registered memory, so a placement counts it on the host tier.
 pub(crate) fn drafter_mapped_host_bytes(
     backend: Backend,
@@ -4932,7 +4992,9 @@ pub(crate) fn drafter_mapped_host_bytes(
 ) -> u64 {
     match (backend, drafter) {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, DrafterSizing::DFlash(shape)) if shape.has_layer_windows() => {
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, products))
+            if shape.has_layer_windows() || products.muse_glimmer =>
+        {
             tenta_backend_nvidia::dense::drafter_table_bytes(
                 shape,
                 usize::try_from(window).unwrap_or(usize::MAX),
@@ -5169,8 +5231,10 @@ pub(crate) const fn tower_load_stage_bytes(backend: Backend, span: u64) -> (u64,
 pub(crate) fn drafter_load_peak_bytes(backend: Backend, drafter: &DrafterSizing<'_>) -> (u64, u64) {
     match (backend, drafter) {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
-            let image = tenta_backend_nvidia::engine::dflash_sealed_image_bytes(shape);
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, products)) => {
+            // the sealed image as it keeps its projections (a GGUF drafter's `Q4_K` blocks)
+            let image =
+                tenta_serving::dflash::image_bytes(shape, products.projections).unwrap_or(u64::MAX);
             if nvidia_unified() {
                 (image, 0)
             } else {
@@ -7417,8 +7481,15 @@ pub(crate) mod drafter_sizing_tests {
         assert!(memory_shared_by(None, sm121a));
         assert!(memory_shared_by(Some(true), sm121a));
         let shape = pinned_27b_drafter();
-        let price =
-            |unified| nvidia_dflash_device_bytes(&shape, (92, 262_144), 512, false, unified);
+        let price = |unified| {
+            nvidia_dflash_device_bytes(
+                (&shape, DFlashProducts::Q8),
+                (92, 262_144),
+                512,
+                false,
+                unified,
+            )
+        };
         assert_eq!(price(memory_shared_by(None, sm86)), 2_308_964_352);
         assert_eq!(price(memory_shared_by(Some(false), sm86)), 2_308_964_352);
         assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_296_381_440);
@@ -7447,6 +7518,154 @@ pub(crate) mod drafter_sizing_tests {
                 top_k: 16,
             }),
             windows: vec![Some(2047); 5],
+        }
+    }
+
+    /// **Meta's DFlash 2 drafter for Muse Glimmer as its GGUF reads**: five layers of 6,656 over the target's taps 1, 13,
+    /// 25, 37 and 49, no window of its own but one radius of 2,047, a selector.
+    fn muse_glimmer_drafter() -> tenta_serving::dflash::DFlashShape {
+        tenta_serving::dflash::DFlashShape {
+            never_proposed: Vec::new(),
+            model_dim: 6_656,
+            hidden_dim: 19_968,
+            block_size: 16,
+            mask_token: 201_818,
+            target_layers: vec![1, 13, 25, 37, 49],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1_000_000.0,
+            epsilon: 1e-5,
+            conv_group: 16,
+            radius: 2_047,
+            vocabulary: 202_048,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: Vec::new(),
+        }
+    }
+
+    /// **A Muse Glimmer drafter is priced as its image keeps its projections and as its products run, on every backend**
+    /// (the coordinator's item of 2026-12-19): Meta's GGUF drafter reads as `Q4_K` projections and the BF16 assistant as
+    /// `Q8_0`, both drafting for Muse Glimmer, any other drafter as a `Q8_0` one for another target; the GGUF image's card
+    /// part is smaller than a `Q8_0` image of its shape, and the Apple GPU's price is smaller by exactly the held
+    /// difference; NVIDIA's is its layered drafter's under Muse's products (the codes its `Q4_K` products and Muse's head
+    /// keep), its sealed image the `Q4_K` image's bytes and its rotary tables mapped on the host; AMD, which reads no
+    /// `Q4_K` image, runs none of it and prices the `Q8_0` assistant.
+    ///
+    /// **Mutation caught:** a GGUF entry read as `Q8_0`, Muse's drafters not marked as Muse's, the image priced at `Q8_0`
+    /// on the Apple GPU, NVIDIA's Muse drafter priced through the stream or hybrid engine or without its codes, its load
+    /// peak taken from a `Q8_0` image, its tables left off the host, AMD pricing a `Q4_K` image.
+    #[test]
+    fn a_muse_glimmer_drafter_is_priced_by_its_encoding_and_its_products() {
+        use tenta_serving::dflash::DFlashEncoding;
+        let entry = |id| {
+            tenta_serving::dflash::drafter_by_id(tenta_serving::dflash::CATALOGUE, id)
+                .expect("a catalogued drafter")
+        };
+        let int4 = DFlashProducts::of(entry(tenta_serving::dflash::SERVING_MUSE_GLIMMER_DFLASH));
+        let bf16 = DFlashProducts::of(entry(
+            tenta_serving::dflash::SERVING_MUSE_GLIMMER_EXACT_DFLASH,
+        ));
+        assert_eq!(
+            int4,
+            DFlashProducts {
+                projections: DFlashEncoding::Q4K,
+                muse_glimmer: true,
+            }
+        );
+        assert_eq!(
+            bf16,
+            DFlashProducts {
+                projections: DFlashEncoding::Q8_0,
+                muse_glimmer: true,
+            }
+        );
+        assert_eq!(
+            DFlashProducts::of(entry(tenta_serving::dflash::SERVING_GEMMA4_DFLASH)),
+            DFlashProducts::Q8
+        );
+        let shape = muse_glimmer_drafter();
+        let card = |projections| {
+            tenta_serving::dflash::device_image_bytes(&shape, projections).expect("the card part")
+        };
+        assert!(card(DFlashEncoding::Q4K) < card(DFlashEncoding::Q8_0));
+        let target = qwen38_27b();
+        let at = DrafterTarget {
+            window: 65_536,
+            shape: &target,
+            unified: false,
+        };
+        // AMD reads no `Q4_K` image: the GGUF drafter is none it runs, the assistant is priced
+        assert!(
+            drafter_device_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape, int4), 8, at)
+                .is_none()
+        );
+        assert!(
+            drafter_device_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape, bf16), 8, at)
+                .is_some()
+        );
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let price = |products| {
+                dflash_apple_device_bytes((&shape, products), 8, true, (false, true, None))
+                    .expect("a plan")
+            };
+            assert_eq!(
+                price(bf16) - price(int4),
+                apple_dspine::image_held_bytes(card(DFlashEncoding::Q8_0))
+                    - apple_dspine::image_held_bytes(card(DFlashEncoding::Q4K))
+            );
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            let layered = |projections| {
+                tenta_backend_nvidia::dense::drafter_device_bytes(
+                    &shape,
+                    tenta_backend_nvidia::dense::DrafterProducts::muse_glimmer(projections),
+                    (8, 512, 65_536),
+                    (0, 1),
+                    false,
+                    false,
+                )
+                .expect("the layered drafter's price")
+            };
+            assert_eq!(
+                nvidia_dflash_device_bytes((&shape, int4), (8, 65_536), 512, true, false),
+                layered(DFlashEncoding::Q4K)
+            );
+            assert_eq!(
+                nvidia_dflash_device_bytes((&shape, bf16), (8, 65_536), 512, true, false),
+                layered(DFlashEncoding::Q8_0)
+            );
+            assert_ne!(layered(DFlashEncoding::Q4K), layered(DFlashEncoding::Q8_0));
+            assert_eq!(
+                drafter_load_peak_bytes(Backend::Nvidia, &DrafterSizing::DFlash(&shape, int4)),
+                if nvidia_unified() {
+                    (
+                        tenta_serving::dflash::image_bytes(&shape, DFlashEncoding::Q4K)
+                            .expect("an image"),
+                        0,
+                    )
+                } else {
+                    (
+                        0,
+                        tenta_serving::dflash::image_bytes(&shape, DFlashEncoding::Q4K)
+                            .expect("an image"),
+                    )
+                }
+            );
+            assert_eq!(
+                drafter_mapped_host_bytes(
+                    Backend::Nvidia,
+                    &DrafterSizing::DFlash(&shape, int4),
+                    65_536
+                ),
+                tenta_backend_nvidia::dense::drafter_table_bytes(&shape, 65_536)
+            );
         }
     }
 
@@ -7483,9 +7702,12 @@ pub(crate) mod drafter_sizing_tests {
         assert!(!drafter_splits_by_key_heads(Backend::Amd, &shape, 4));
         assert!(drafter_key_heads_short(Backend::Amd, &shape, 4));
         assert!(!drafter_key_heads_short(Backend::Amd, &shape, 2));
-        let rank_records =
-            drafter_seat_record_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape), Some(2))
-                .expect("a rank's ring");
+        let rank_records = drafter_seat_record_bytes(
+            Backend::Amd,
+            &DrafterSizing::DFlash(&shape, DFlashProducts::Q8),
+            Some(2),
+        )
+        .expect("a rank's ring");
         assert_eq!(rank_records.len(), 2);
         assert!(
             rank_records[0] > 0 && rank_records[0] < 6 * (2 << 20),
@@ -7512,10 +7734,17 @@ pub(crate) mod drafter_sizing_tests {
                     .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
             );
         }
-        let record = drafter_seat_record_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape), None);
+        let record = drafter_seat_record_bytes(
+            Backend::Amd,
+            &DrafterSizing::DFlash(&shape, DFlashProducts::Q8),
+            None,
+        );
         assert_eq!(record, Some(vec![6 * (2 << 20)]));
         assert_eq!(
-            drafter_snapshot_section_bytes(Backend::Amd, &DrafterSizing::DFlash(&shape)),
+            drafter_snapshot_section_bytes(
+                Backend::Amd,
+                &DrafterSizing::DFlash(&shape, DFlashProducts::Q8)
+            ),
             0
         );
         let (fixed, ring) = tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
@@ -7557,7 +7786,7 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!(apple_cut_capture_rows(&gemma4, word), Some(0));
         let price = |target, offered| {
             dflash_apple_device_bytes(
-                &shape,
+                (&shape, DFlashProducts::Q8),
                 8,
                 false,
                 (true, false, apple_cut_capture_rows(target, offered)),
@@ -7594,10 +7823,20 @@ pub(crate) mod drafter_sizing_tests {
         let spare = apple_dspine::dflash_behind_capture_bytes(&shape, prefill_chunk_tokens());
         assert_eq!(spare, tap(pass));
         for (seats, charged) in [(1, false), (8, false), (8, true), (128, false)] {
-            let gemma =
-                dflash_apple_device_bytes(&shape, seats, charged, flags(&gemma4)).expect("a plan");
-            let hybrid_price =
-                dflash_apple_device_bytes(&shape, seats, charged, flags(&hybrid)).expect("a plan");
+            let gemma = dflash_apple_device_bytes(
+                (&shape, DFlashProducts::Q8),
+                seats,
+                charged,
+                flags(&gemma4),
+            )
+            .expect("a plan");
+            let hybrid_price = dflash_apple_device_bytes(
+                (&shape, DFlashProducts::Q8),
+                seats,
+                charged,
+                flags(&hybrid),
+            )
+            .expect("a plan");
             assert_eq!(
                 gemma,
                 hybrid_price + spare + tap(pass),
@@ -7649,8 +7888,20 @@ pub(crate) mod drafter_sizing_tests {
             }),
             windows: vec![Some(2047); 5],
         };
-        let fixed = nvidia_dflash_device_bytes(&shape, (32, 262_144), 2048, false, true);
-        let pooled = nvidia_dflash_device_bytes(&shape, (32, 262_144), 2048, true, true);
+        let fixed = nvidia_dflash_device_bytes(
+            (&shape, DFlashProducts::Q8),
+            (32, 262_144),
+            2048,
+            false,
+            true,
+        );
+        let pooled = nvidia_dflash_device_bytes(
+            (&shape, DFlashProducts::Q8),
+            (32, 262_144),
+            2048,
+            true,
+            true,
+        );
         eprintln!("qwen4 drafter: fixed {fixed} B, beside a pool of 32 seats {pooled} B");
         assert_eq!(
             Some(fixed),
@@ -7683,8 +7934,11 @@ pub(crate) mod drafter_sizing_tests {
                 )
                 .unwrap_or(u64::MAX)
         );
-        let record =
-            drafter_seat_record_bytes(Backend::Nvidia, &DrafterSizing::DFlash(&shape), None);
+        let record = drafter_seat_record_bytes(
+            Backend::Nvidia,
+            &DrafterSizing::DFlash(&shape, DFlashProducts::Q8),
+            None,
+        );
         assert_eq!(record, Some(vec![12 << 20]));
     }
 
@@ -7709,7 +7963,7 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!(
             super::drafter_seat_record_bytes(
                 super::Backend::Nvidia,
-                &DrafterSizing::DFlash(&shape),
+                &DrafterSizing::DFlash(&shape, DFlashProducts::Q8),
                 None
             ),
             Some(vec![
@@ -7743,15 +7997,33 @@ pub(crate) mod drafter_sizing_tests {
         // **under the one byte budget the host charges the fixed part alone** (TF-P02-104, 2026-11-16): every ring is a
         // record of the card's `P` the engine maps while a seat holds it, 80 MiB in whole two-MiB granules, so the charge
         // is the plan less its pool of rings and the same at every seat count; beside a pool of seats it is the plan
-        let pinned = nvidia_dflash_device_bytes(&shape, (92, 262_144), 256, false, false);
+        let pinned = nvidia_dflash_device_bytes(
+            (&shape, DFlashProducts::Q8),
+            (92, 262_144),
+            256,
+            false,
+            false,
+        );
         for seats in [1_usize, 8, 92, 1_024] {
-            let charged = nvidia_dflash_device_bytes(&shape, (seats, 262_144), 256, true, false);
+            let charged = nvidia_dflash_device_bytes(
+                (&shape, DFlashProducts::Q8),
+                (seats, 262_144),
+                256,
+                true,
+                false,
+            );
             assert_eq!(
                 charged,
                 dflash_device_bytes(&shape, dflash_pool_rings(seats), 256, 262_144, false)
             );
             assert_eq!(
-                nvidia_dflash_device_bytes(&shape, (seats, 262_144), 256, false, false),
+                nvidia_dflash_device_bytes(
+                    (&shape, DFlashProducts::Q8),
+                    (seats, 262_144),
+                    256,
+                    false,
+                    false
+                ),
                 pinned
             );
             assert_eq!(charged - pinned, dflash_pool_rings(seats) as u64 * ring);
@@ -7759,8 +8031,10 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!(pinned, fixed);
         // **the load's peak past the steady charge is the sealed image, the card's on a unified card and the host's on
         // a discrete one** (2026-11-16): held from the drafter's seal to its attach, then given back
-        let (card_peak, host_peak) =
-            super::drafter_load_peak_bytes(super::Backend::Nvidia, &DrafterSizing::DFlash(&shape));
+        let (card_peak, host_peak) = super::drafter_load_peak_bytes(
+            super::Backend::Nvidia,
+            &DrafterSizing::DFlash(&shape, DFlashProducts::Q8),
+        );
         assert_eq!(card_peak + host_peak, 2_220_364_800);
         assert_eq!(
             (card_peak, host_peak),
@@ -7771,7 +8045,10 @@ pub(crate) mod drafter_sizing_tests {
             }
         );
         assert_eq!(
-            super::drafter_load_peak_bytes(super::Backend::Amd, &DrafterSizing::DFlash(&shape)),
+            super::drafter_load_peak_bytes(
+                super::Backend::Amd,
+                &DrafterSizing::DFlash(&shape, DFlashProducts::Q8)
+            ),
             (0, 0)
         );
         assert_eq!(
@@ -7814,7 +8091,7 @@ pub(crate) mod drafter_sizing_tests {
                 top_k: 16,
             }),
         };
-        let sizing = DrafterSizing::DFlash(&shape);
+        let sizing = DrafterSizing::DFlash(&shape, DFlashProducts::Q8);
         let target = qwen38_27b();
         let at = |backend, window| {
             drafter_device_bytes(
@@ -7895,7 +8172,7 @@ pub(crate) mod drafter_sizing_tests {
             vocabulary: 262_144,
             selector: None,
         };
-        let sizing = DrafterSizing::DFlash(&shape);
+        let sizing = DrafterSizing::DFlash(&shape, DFlashProducts::Q8);
         let target = qwen38_27b();
         let at = DrafterTarget {
             window: 262_144,
@@ -7963,7 +8240,7 @@ pub(crate) mod drafter_sizing_tests {
                 top_k: 16,
             }),
         };
-        let sizing = DrafterSizing::DFlash(&shape);
+        let sizing = DrafterSizing::DFlash(&shape, DFlashProducts::Q8);
         let shares = drafter_group_device_bytes(
             Backend::Nvidia,
             &sizing,
@@ -8131,7 +8408,11 @@ pub(crate) mod drafter_sizing_tests {
         const CARD_PART: u64 = 1_966_085_120;
         const STAGE: u64 = 2560 * 1024 * 2;
         const STASH: u64 = 5 * 256 * 5120 * 4;
-        let card = tenta_serving::dflash::device_image_bytes(&shape).expect("the card part");
+        let card = tenta_serving::dflash::device_image_bytes(
+            &shape,
+            tenta_serving::dflash::DFlashEncoding::Q8_0,
+        )
+        .expect("the card part");
         let tables = tenta_backend_amd::plugin::capability::dflash_drafter_host_bytes(&shape)
             .expect("the host tables");
         assert_eq!((card, card + tables), (CARD_PART, IMAGE));
@@ -8159,19 +8440,32 @@ pub(crate) mod drafter_sizing_tests {
                 },
                 "{seats} seats"
             );
-            let plan = dflash_apple_device_bytes(&shape, seats as usize, true, (true, false, None))
-                .expect("a plan");
+            let plan = dflash_apple_device_bytes(
+                (&shape, DFlashProducts::Q8),
+                seats as usize,
+                true,
+                (true, false, None),
+            )
+            .expect("a plan");
             assert_eq!(plan, held + working, "{seats} seats");
             // under the one byte budget the rings are records of `P`: the fixed part alone
-            let fixed =
-                dflash_apple_device_bytes(&shape, seats as usize, false, (true, false, None))
-                    .expect("a plan");
+            let fixed = dflash_apple_device_bytes(
+                (&shape, DFlashProducts::Q8),
+                seats as usize,
+                false,
+                (true, false, None),
+            )
+            .expect("a plan");
             assert_eq!(fixed, held - ring + working, "{seats} seats");
             // a dense target plans no stash, and holds a second capture for the follow behind its pass (the five taps of
             // the 256-row pass, 26,214,400 B)
-            let dense =
-                dflash_apple_device_bytes(&shape, seats as usize, false, (false, true, None))
-                    .expect("a plan");
+            let dense = dflash_apple_device_bytes(
+                (&shape, DFlashProducts::Q8),
+                seats as usize,
+                false,
+                (false, true, None),
+            )
+            .expect("a plan");
             assert_eq!(dense, fixed - STASH + 5 * 256 * 5120 * 4, "{seats} seats");
         }
     }
@@ -8332,7 +8626,7 @@ pub(crate) mod drafter_sizing_tests {
                 top_k: 16,
             }),
         };
-        let sizing = DrafterSizing::DFlash(&shape);
+        let sizing = DrafterSizing::DFlash(&shape, DFlashProducts::Q8);
         let bytes = |slots: usize| {
             drafter_device_bytes(
                 Backend::Amd,

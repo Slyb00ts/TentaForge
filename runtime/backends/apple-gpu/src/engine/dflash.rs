@@ -475,7 +475,10 @@ impl DrafterHost for DenseEngine {
         output: usize,
         half: usize,
     ) -> AppleResult<()> {
-        // Gemma 4's head is its tied embedding (the drafter's soft cap changes no greedy proposal)
+        // Gemma 4's head is its tied embedding (the drafter's soft cap changes no greedy proposal); Muse Glimmer's drafter
+        // reads its untied head's `W h` before the logit scale, as Meta's assistant was trained (the selector adds its paths'
+        // scores to them: at `m · (W h)` its card test proposes 1.60 tokens of the continuation a draft where it proposes
+        // 2.44)
         let head = match &self.program {
             EngineProgram::Dense(plan) => plan.head,
             EngineProgram::Gemma4(program) => program.head_plane(),

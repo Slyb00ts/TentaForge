@@ -5175,7 +5175,10 @@ impl PluginHost {
         else {
             return;
         };
-        let sizing = crate::backend::DrafterSizing::DFlash(&shape);
+        let sizing = crate::backend::DrafterSizing::DFlash(
+            &shape,
+            crate::backend::DFlashProducts::of(plan.entry),
+        );
         let seats = usize::try_from(seats).unwrap_or(usize::MAX);
         let unified = crate::backend::card_shares_host_memory(self.chosen, self.drafter_card());
         let at = |window| crate::backend::DrafterTarget {
@@ -6354,12 +6357,14 @@ impl PluginHost {
                 })
                 .and_then(|entry| {
                     let directory = crate::drafter_cache::ensure(entry).ok()?;
-                    tenta_serving::dflash::pinned_shape(entry, &directory).ok()
+                    tenta_serving::dflash::pinned_shape(entry, &directory)
+                        .ok()
+                        .map(|shape| (shape, crate::backend::DFlashProducts::of(entry)))
                 })
-                .and_then(|shape| {
+                .and_then(|(shape, products)| {
                     crate::backend::drafter_group_device_bytes(
                         self.chosen,
-                        &crate::backend::DrafterSizing::DFlash(&shape),
+                        &crate::backend::DrafterSizing::DFlash(&shape, products),
                         seats,
                         usize::try_from(ranks).unwrap_or(usize::MAX),
                         crate::backend::DrafterTarget {
@@ -6433,7 +6438,10 @@ impl PluginHost {
                 .ok()
                 .and_then(|directory| tenta_serving::dflash::pinned_shape(entry, &directory).ok())
                 .and_then(|shape| {
-                    let sizing = crate::backend::DrafterSizing::DFlash(&shape);
+                    let sizing = crate::backend::DrafterSizing::DFlash(
+                        &shape,
+                        crate::backend::DFlashProducts::of(entry),
+                    );
                     let attach = crate::backend::drafter_attach_bytes(
                         self.chosen,
                         &sizing,
@@ -6559,7 +6567,10 @@ impl PluginHost {
                     .map_err(|refusal| refused("reading the pinned drafter's shape", &refusal))?;
                 (
                     Some(directory),
-                    crate::backend::DrafterSizing::DFlash(&dflash_shape),
+                    crate::backend::DrafterSizing::DFlash(
+                        &dflash_shape,
+                        crate::backend::DFlashProducts::of(entry),
+                    ),
                 )
             }
             tenta_serving::dflash::DrafterKind::DSpine => {
@@ -6620,7 +6631,7 @@ impl PluginHost {
         // its share and this peak, else a split DSpine is given back as taking more than planned
         let mut split_peak = 0_u64;
         let mut rank_bytes = match &sizing {
-            crate::backend::DrafterSizing::DFlash(_) => crate::backend::drafter_group_device_bytes(
+            crate::backend::DrafterSizing::DFlash(..) => crate::backend::drafter_group_device_bytes(
                 self.chosen,
                 &sizing,
                 usize::try_from(seats).unwrap_or(usize::MAX),
@@ -6642,7 +6653,7 @@ impl PluginHost {
                 }
                 // **Gemma 4's drafter split by key heads** (AMD's pair): the drafter's card holds the whole drafter
                 // from its load to the attach that cuts it, its peak kept as a split DSpine's is
-                if let crate::backend::DrafterSizing::DFlash(shape) = &sizing {
+                if let crate::backend::DrafterSizing::DFlash(shape, _) = &sizing {
                     let peak = crate::backend::drafter_split_load_peak(
                         self.chosen,
                         shape,
@@ -6757,7 +6768,7 @@ impl PluginHost {
         if rank_bytes.is_empty()
             && self.chosen.is_nvidia()
             && self.drafter_ranks.get() > 1
-            && matches!(sizing, crate::backend::DrafterSizing::DFlash(_))
+            && matches!(sizing, crate::backend::DrafterSizing::DFlash(..))
         {
             println!("tenta drafter=none reason=tensor-group-rank-shares-unavailable model={name}");
             return Ok(None);
@@ -6765,7 +6776,7 @@ impl PluginHost {
         // **A drafter whose key heads do not cover the group is left out** (the coordinator's rule of 2026-12-12, the
         // drafter split by key heads as the target): a group of more cards than its key heads has no share to give a
         // rank, and no slice program is written for a drafter nothing would run; the target serves alone
-        if let crate::backend::DrafterSizing::DFlash(shape) = &sizing
+        if let crate::backend::DrafterSizing::DFlash(shape, _) = &sizing
             && crate::backend::drafter_key_heads_short(
                 self.chosen,
                 shape,
@@ -6790,7 +6801,7 @@ impl PluginHost {
             && match &sizing {
                 crate::backend::DrafterSizing::DSpine(_) => true,
                 // (Gemma 4's drafter split by key heads: each rank's share holds its contexts)
-                crate::backend::DrafterSizing::DFlash(shape) => {
+                crate::backend::DrafterSizing::DFlash(shape, _) => {
                     crate::backend::drafter_splits_by_key_heads(
                         self.chosen,
                         shape,
@@ -6809,7 +6820,7 @@ impl PluginHost {
             .transpose()?
             .unwrap_or(0);
         // (a DFlash drafter split by key heads holds its host tables, a selector's codebooks, on every rank)
-        if split_dspine && matches!(sizing, crate::backend::DrafterSizing::DFlash(_)) {
+        if split_dspine && matches!(sizing, crate::backend::DrafterSizing::DFlash(..)) {
             host_bytes = host_bytes.saturating_mul(rank_bytes.len() as u64);
         }
         let mapped_host_bytes =
@@ -7156,7 +7167,10 @@ impl PluginHost {
         // what a drafting seat's records take of the one budget, where its rings are records of it (the ring rule)
         let seat_record_bytes = crate::precision::drafter_budget().and_then(|_| {
             let sizing = match &image {
-                DrafterImage::DFlash(image) => crate::backend::DrafterSizing::DFlash(&image.shape),
+                DrafterImage::DFlash(image) => crate::backend::DrafterSizing::DFlash(
+                    &image.shape,
+                    crate::backend::DFlashProducts::of(entry),
+                ),
                 DrafterImage::DSpine(image) => crate::backend::DrafterSizing::DSpine(&image.shape),
                 DrafterImage::Mtp(_) => return None,
             };
