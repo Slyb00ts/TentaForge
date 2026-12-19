@@ -532,6 +532,21 @@ const PIN_GEMMA_4_E4B_QAT_Q4_0: Repository = Repository {
     }],
 };
 
+/// `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` of `meta-models/Muse-Glimmer-1.5-30B-GGUF` (ADR-0016 amendment of 2026-12-19):
+/// Apache-2.0 and not gated; Meta's own INT4 file, the reference of the oracle's goldens; its length and SHA-256 equal the
+/// profile's pin.
+const PIN_MUSE_GLIMMER_30B_INT4_Q4_K: Repository = Repository {
+    name: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+    revision: "916bf4e6737f6e99751310a7d4c569f21da516aa",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        bytes: 15_686_273_440,
+        sha256: "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+    }],
+};
+
 /// `Qwen3.5-4B-Q4_K_M.gguf` of `unsloth/Qwen3.5-4B-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
 const PIN_QWEN3_5_4B_Q4KM: Repository = Repository {
     name: "unsloth/Qwen3.5-4B-GGUF",
@@ -1155,6 +1170,14 @@ pub const CATALOGUE: &[ModelEntry] = &[
         "gemma4",
         &P::GEMMA4_E4B_QAT_Q4_0,
         PIN_GEMMA_4_E4B_QAT_Q4_0,
+    ),
+    // Muse Glimmer 1.5 30B, Meta's INT4 file (ADR-0016 amendment of 2026-12-19, kind 18).
+    direct_from(
+        "muse-glimmer-1.5-30b-int4-q4_k",
+        Chat,
+        "muse-glimmer",
+        &P::MUSE_GLIMMER_30B_INT4_Q4_K,
+        PIN_MUSE_GLIMMER_30B_INT4_Q4_K,
     ),
     // embeddings
     direct_from(

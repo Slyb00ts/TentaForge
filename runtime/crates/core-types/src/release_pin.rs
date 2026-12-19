@@ -900,6 +900,10 @@ const GEMMA4_E2B_QAT_Q4_0_SHA256: [u8; 32] =
 /// `4b4a2c1d584be7264f87aac328a1bc739ce81b6c`; ADR-0016 amendment of 2026-12-02, slice 9).
 const GEMMA4_E4B_QAT_Q4_0_SHA256: [u8; 32] =
     hex_digest(b"676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee");
+/// `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`'s SHA-256 (`meta-models/Muse-Glimmer-1.5-30B-GGUF` at
+/// `916bf4e6737f6e99751310a7d4c569f21da516aa`; ADR-0016 amendment of 2026-12-19).
+const MUSE_GLIMMER_30B_INT4_Q4_K_SHA256: [u8; 32] =
+    hex_digest(b"ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91");
 
 const GEMMA_EMBEDDING2_Q8_LINEAGE: WeightLineage = WeightLineage {
     repository: "ggml-org/embeddinggemma-2-GGUF",
@@ -1760,8 +1764,24 @@ pub mod releases {
         recipe: None,
     };
 
+    /// **Muse Glimmer 1.5 30B, Meta's INT4 file** (ADR-0016 amendment of 2026-12-19, profile kind 18;
+    /// `meta-models/Muse-Glimmer-1.5-30B-GGUF` at `916bf4e6737f6e99751310a7d4c569f21da516aa`): the
+    /// quantization-aware-trained weights stored without loss, every matrix `Q4_K` of one run a super-block (eight equal
+    /// sub-scales and sub-mins), the norms `F32`; 52 layers of width 6,656, three sliding of 2,048 positions then one
+    /// full, 32 query heads over 2 key/value heads of 128, an untied head over 202,048 words.
+    pub const MUSE_GLIMMER_30B_INT4_Q4_K: ReleasePin = ReleasePin {
+        label: "muse-glimmer-1.5-30b-int4-q4-k",
+        family: crate::ModelFamily::MuseGlimmerText,
+        bytes: 15_686_273_440,
+        sha256: super::MUSE_GLIMMER_30B_INT4_Q4_K_SHA256,
+        tensors: 731,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
     /// **Every catalogued release**, in the order the catalogue was first written in.
-    pub const ALL: [&ReleasePin; 36] = [
+    pub const ALL: [&ReleasePin; 37] = [
         &BIELIK_11B_Q4_K_M,
         &BIELIK_7B_Q4_K_M,
         &QWEN36_27B_NVFP4,
@@ -1798,6 +1818,7 @@ pub mod releases {
         &GEMMA4_E2B_QAT_Q4_0,
         &QWEN3_RERANKER_4B_BF16,
         &GEMMA4_E4B_QAT_Q4_0,
+        &MUSE_GLIMMER_30B_INT4_Q4_K,
     ];
 }
 
@@ -1820,7 +1841,7 @@ mod tests {
                 release.label()
             );
         }
-        assert_eq!(labels.len(), 36);
+        assert_eq!(labels.len(), 37);
     }
 
     /// **A converted release names its recipe, a published one none** (ADR-0070): the converters dispatch on the

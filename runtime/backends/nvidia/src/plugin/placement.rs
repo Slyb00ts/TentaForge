@@ -517,6 +517,53 @@ pub(crate) fn stream_plan_refusal(
 pub(crate) const STREAM_SPREAD_NO_HOST_STORE: &str = "a qwen4-exp model spread over cards (a tensor group or a span by \
      layers) takes no key/value host store below its cards: its pools spill on no road";
 
+/// **Why a road Muse Glimmer's program does not take on this backend is refused** (TF-P02-141, phase A): a card of no
+/// target the backend builds (its per-token INT8 product is built for sm_86, sm_89 and sm_121a), the exact road (its
+/// matrices are read with per-token INT8 activations alone, [`crate::dense::muse_glimmer::MUSE_GLIMMER_EXACT_REFUSED`]),
+/// an E4M3 cache (its pool is half precision), a key/value store below the card (role 19 or 21: no pass of its program
+/// reads one yet) and a tensor group or a span (one card, until the 3090's group lands).
+pub(crate) const MUSE_GLIMMER_NO_TARGET: &str = "a Muse Glimmer text model (profile kind 18) runs on an NVIDIA card of a      target the per-token INT8 product is built for (sm_86, sm_89, sm_121a): this card's architecture has none";
+pub(crate) const MUSE_GLIMMER_HALF_POOL: &str = "a Muse Glimmer pool holds its keys and values in half precision: its      program reads no E4M3 cache";
+pub(crate) const MUSE_GLIMMER_NO_STORE: &str = "a Muse Glimmer pool takes no key/value store below the NVIDIA card      (role 19 or 21): its program reads none yet";
+pub(crate) const MUSE_GLIMMER_ONE_CARD: &str = "Muse Glimmer's program runs on one NVIDIA card: its tensor group and a      span by layers are not built yet";
+
+/// **Why a card of `compute_capability` does not run Muse Glimmer's program**: [`MUSE_GLIMMER_NO_TARGET`] where the
+/// backend builds no target for it.
+pub(crate) fn muse_glimmer_card_refusal(compute_capability: (u32, u32)) -> Option<&'static str> {
+    crate::engine::target_of_capability(compute_capability)
+        .is_err()
+        .then_some(MUSE_GLIMMER_NO_TARGET)
+}
+
+/// **The entry of a precision plan Muse Glimmer's program does not take**, by its sentence: the exact road (a required
+/// native or `f32` entry of `prompt-activation` or `decode-activation`, `--prompt-precision exact` or
+/// `--decode-precision exact`), a required E4M3 cache, or a key/value store below the card (role 19 or 21); `None` for a
+/// plan it runs (a preferred E4M3 cache is answered half precision, [`gemma4_cache_falls_back`]).
+pub(crate) fn muse_glimmer_plan_refusal(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> Option<&'static str> {
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let exact = plan.iter().any(|entry| {
+        matches!(
+            entry.role,
+            role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
+        ) && matches!(entry.encoding, Role::NATIVE | super::precision::PLAN_F32)
+            && entry.requirement == Role::REQUIRED
+    });
+    if exact {
+        return Some(crate::dense::muse_glimmer::MUSE_GLIMMER_EXACT_REFUSED);
+    }
+    if plan
+        .iter()
+        .any(|entry| is_e4m3_cache(entry) && entry.requirement == Role::REQUIRED)
+    {
+        return Some(MUSE_GLIMMER_HALF_POOL);
+    }
+    (crate::plugin::precision::kv_disk_store_of(plan).is_some()
+        || crate::plugin::precision::kv_host_store(plan).is_some())
+    .then_some(MUSE_GLIMMER_NO_STORE)
+}
+
 /// **Why a card of `compute_capability` does not run Gemma 4's program**: [`GEMMA4_NO_PROJECTION_BUILD`] where its
 /// per-layer projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86,
 /// sm_89 and sm_121a.
@@ -591,17 +638,55 @@ pub(crate) fn gemma4_codes_built(compute_capability: Option<(u32, u32)>) -> bool
 /// 512) beside the block's widths, the shape `DenseEngine::from_gemma4` gives its program; `None` for a shape with no
 /// layout, and a layout of no size refused by the shared sentence (`tenta_pool_runtime::LAYOUT_OF_NO_SIZE`), never
 /// priced by its widest figures.
-fn gemma4_engine_shape(shape: &ModelShapeRepr) -> Option<NvidiaResult<EngineShape>> {
-    let (honest, block) = match tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-    {
-        Ok(found) => found?,
-        Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
-    };
-    Some(gemma4_engine_of(&honest, &block))
+fn layered_engine_shape(shape: &ModelShapeRepr) -> Option<NvidiaResult<EngineShape>> {
+    match tenta_pool_runtime::layered_of(shape) {
+        Ok(None) => None,
+        Ok(Some(tenta_pool_runtime::LayeredShape::Gemma4 { shape, block })) => {
+            Some(gemma4_engine_of(&shape, &block))
+        }
+        Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { shape, block })) => {
+            Some(muse_glimmer_engine_of(&shape, &block))
+        }
+        Err(why) => Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
+    }
 }
 
-/// **The engine shape of a Gemma 4 block and its honest shape** ([`gemma4_engine_shape`]'s figures): a closed size's, or
+/// **The engine shape of a Muse Glimmer block and its honest shape**, priced by its own rows as Gemma 4's
+/// ([`gemma4_engine_of`]): a pool pair a slot of the lanes `KvRows::lanes` lays the pool out by (the sliding layers'
+/// ring lane and the full layers' lane), a "layer" one key/value head of the row's elements, beside the block's widths
+/// (one card's share, the whole).
+///
+/// # Errors
+/// A shape that states no key/value rows, or a row past 32 bits.
+pub(crate) fn muse_glimmer_engine_of(
+    honest: &tenta_core_types::ModelShape,
+    block: &tenta_execution_artifact::MuseGlimmerMetadata,
+) -> NvidiaResult<EngineShape> {
+    let rows = tenta_pool_runtime::KvRows::of(honest).ok_or(NvidiaRefusal::PlacementUnanswered(
+        "the Muse Glimmer shape states no key/value rows",
+    ))?;
+    let row = u32::try_from(rows.row_elements())
+        .map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))?;
+    Ok(EngineShape {
+        layers: rows.lanes().width(),
+        hidden: block.hidden,
+        q_heads: block.query_heads,
+        kv_heads: 1,
+        head_dim: row,
+        rotary_dim: rows.row_elements(),
+        rope_base: f32::from_bits(block.rope_base_bits),
+        eps: f32::from_bits(block.epsilon_bits),
+        width: 0,
+        key_heads: 0,
+        value_heads: 0,
+        taps: 0,
+        interval: 1,
+        vocabulary: block.vocabulary,
+        feed_forward: block.feed_forward,
+    })
+}
+
+/// **The engine shape of a Gemma 4 block and its honest shape** ([`layered_engine_shape`]'s figures): a closed size's, or
 /// a tensor group rank's (`crate::tp::gemma4_group`, its own heads and feed-forward), priced by its own rows.
 ///
 /// # Errors
@@ -641,8 +726,8 @@ pub(crate) fn gemma4_engine_of(
 
 /// The engine shape a placement shape names, or the reason the engine does not run it.
 pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> {
-    if let Some(gemma) = gemma4_engine_shape(shape) {
-        return gemma;
+    if let Some(layered) = layered_engine_shape(shape) {
+        return layered;
     }
     let narrow = |value: u64| {
         u32::try_from(value).map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))
@@ -727,21 +812,22 @@ pub(crate) fn kv_block_bytes(
             "the engine's cache holds f16 keys beside f16 values, or E4M3 beside E4M3, and no other pair",
         ));
     }
-    // **a Gemma 4 pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
-    // row's block a side), never the wire shape's widest figures
-    if let Some((honest, _)) = tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(NvidiaRefusal::PlacementUnanswered)?
+    // **a layered pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
+    // row's block a side; Muse Glimmer's 2 rows of 256), never the wire shape's widest figures
+    if let Some(layered) =
+        tenta_pool_runtime::layered_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)?
     {
-        let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
-            NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
+        let rows = tenta_pool_runtime::KvRows::of(layered.shape()).ok_or(
+            NvidiaRefusal::PlacementUnanswered("the layered shape states no key/value rows"),
         )?;
-        // an E4M3 pool's element is its code, a byte, on a card that builds the code pool; elsewhere the seal cuts half
-        // precision, two bytes
+        // an E4M3 pool's element is its code, a byte, on a card that builds Gemma 4's code pool; elsewhere (and always
+        // for Muse Glimmer's half pool) the seal cuts half precision, two bytes
+        let codes =
+            matches!(layered, tenta_pool_runtime::LayeredShape::Gemma4 { .. }) && codes_built;
         let side = rows
             .block_bytes(
                 u64::from(CUDA_POOL_BLOCK_POSITIONS),
-                if e4m3 && codes_built { 1 } else { 2 },
+                if e4m3 && codes { 1 } else { 2 },
             )
             .filter(|bytes| *bytes > 0)
             .ok_or(NvidiaRefusal::PlacementUnanswered(
@@ -760,7 +846,7 @@ pub(crate) fn kv_block_bytes(
             // the table's blocks at a table block's bytes, a lane's block over its slots' both halves: the programs place a
             // block in 64 bits
             most_pool_bytes: tenta_pool_runtime::table_reach(
-                crate::dense::GEMMA4_BLOCK_OFFSET,
+                crate::dense::LAYERED_BLOCK_OFFSET,
                 &[side],
                 2 * side * rows.lanes().width() as u64,
             ),
@@ -1518,7 +1604,7 @@ fn host_held_pieces(engine: &EngineShape, cut: Option<StreamedCut>, mapped: bool
 
 /// **The page-locked host buffers the engine a model of `shape` and resident `profile` is built on holds for `limits`,
 /// one entry a registration**: a decoder engine's ([`EngineShape::host_pinned_pieces`], its row staging a table row a lane
-/// of the lanes [`gemma4_lane_count`] names); none for a speech model's or a tower's engine, nor for a whole-input
+/// of the lanes [`layered_lane_count`] names); none for a speech model's or a tower's engine, nor for a whole-input
 /// encoder's or the post-norm cross-encoder's (an encoder `profile`'s engine holds no logits block, no pick or row staging
 /// and no transfer bank). With no profile named the shape alone answers, a decoder's figure.
 pub(crate) fn page_locked_pieces(
@@ -1534,7 +1620,7 @@ pub(crate) fn page_locked_pieces(
     {
         return Vec::new();
     }
-    engine.host_pinned_pieces(limits, gemma4_lane_count(shape))
+    engine.host_pinned_pieces(limits, layered_lane_count(shape))
 }
 
 /// [`working_set_in`] under a pool mode: [`PoolMode::Seats`] is every pool kind on the wire today, the figure of the
@@ -1685,11 +1771,14 @@ fn card_working_parts(
         integrated,
         ref beside,
     } = *query;
-    if let Some((honest, block)) = tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-        .map_err(NvidiaRefusal::PlacementUnanswered)?
-    {
-        return gemma4_working_parts((&honest, &block), query);
+    match tenta_pool_runtime::layered_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)? {
+        Some(tenta_pool_runtime::LayeredShape::Gemma4 { shape, block }) => {
+            return gemma4_working_parts((&shape, &block), query);
+        }
+        Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { shape, block }) => {
+            return muse_glimmer_working_parts((&shape, &block), query);
+        }
+        None => {}
     }
     // the `qwen4-exp` stream engine prices its own parts (`stream::working_parts`)
     if shape.stream.stream_present != 0 {
@@ -1904,33 +1993,44 @@ fn registration_tables(
     .filter(|bytes| *bytes > 0)
 }
 
-/// **The card bytes Gemma 4's program allocates at its build for `limits` on `target`** (its step buffers, the dense
-/// engine's own, `dense::gemma4_step_buffer_sizes`; the angle tables are host memory), as the card takes them; `None` for a
-/// shape with no layout; a layout of no size, or buffers past 64 bits, refused by name.
-pub(crate) fn gemma4_working_bytes(
+/// **The card bytes a layered program allocates at its build for `limits` on `target`** (its step buffers, the dense
+/// engine's own: `dense::gemma4_step_buffer_sizes`, `dense::muse_glimmer::muse_glimmer_step_buffer_sizes`; the angle
+/// tables are host memory), as the card takes them; `None` for a shape with no layout; a layout of no size, or buffers
+/// past 64 bits, refused by name.
+pub(crate) fn layered_working_bytes(
     shape: &ModelShapeRepr,
     limits: &EngineLimits,
     target: Option<crate::kernel::Target>,
     integrated: bool,
 ) -> Option<NvidiaResult<u64>> {
-    let (honest, block) = match tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
-    {
-        Ok(found) => found?,
+    let sizes = match tenta_pool_runtime::layered_of(shape) {
+        Ok(None) => return None,
+        Ok(Some(tenta_pool_runtime::LayeredShape::Gemma4 { shape, block })) => {
+            crate::dense::gemma4_step_buffer_sizes(
+                &shape,
+                &block,
+                limits,
+                target,
+                (limits.max_rows, 1, &[]),
+            )
+        }
+        Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { shape, block })) => {
+            crate::dense::muse_glimmer::muse_glimmer_step_buffer_sizes(
+                &shape,
+                &block,
+                limits,
+                target,
+                limits.max_rows,
+            )
+        }
         Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
     };
     Some(
-        crate::dense::gemma4_step_buffer_sizes(
-            &honest,
-            &block,
-            limits,
-            target,
-            (limits.max_rows, 1, &[]),
-        )
-        .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
-        .ok_or(NvidiaRefusal::PlacementUnanswered(
-            "a Gemma 4 program's step buffers past 64 bits",
-        )),
+        sizes
+            .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
+            .ok_or(NvidiaRefusal::PlacementUnanswered(
+                "a layered program's step buffers past 64 bits",
+            )),
     )
 }
 
@@ -1962,21 +2062,20 @@ pub(crate) fn stream_working_bytes(
     }))
 }
 
-/// **The lanes a Gemma 4 pool of `shape` is laid out by** (`KvRows::lanes`, a seat's table regions); `None` for every
-/// other shape and for a shape that states no key/value rows.
-pub(crate) fn gemma4_kv_lanes(shape: &ModelShapeRepr) -> Option<tenta_pool_runtime::KvLanes> {
+/// **The lanes a layered pool of `shape` is laid out by** (Gemma 4's or Muse Glimmer's, `KvRows::lanes`, a seat's table
+/// regions); `None` for every other shape and for a shape that states no key/value rows.
+pub(crate) fn layered_kv_lanes(shape: &ModelShapeRepr) -> Option<tenta_pool_runtime::KvLanes> {
     tenta_pool_runtime::layered_of(shape)
-        .and_then(tenta_pool_runtime::gemma4_or_refused)
         .ok()
         .flatten()
-        .and_then(|(honest, _)| tenta_pool_runtime::KvRows::of(&honest))
+        .and_then(|layered| tenta_pool_runtime::KvRows::of(layered.shape()))
         .map(|rows| rows.lanes())
 }
 
-/// **How many lanes a Gemma 4 pool of `shape` is laid out by** ([`gemma4_kv_lanes`]); one for every other shape and for a
-/// shape that states no key/value rows.
-pub(crate) fn gemma4_lane_count(shape: &ModelShapeRepr) -> usize {
-    gemma4_kv_lanes(shape).map_or(1, |lanes| lanes.lanes().len())
+/// **How many lanes a layered pool of `shape` is laid out by** ([`layered_kv_lanes`]); one for every other shape and for
+/// a shape that states no key/value rows.
+pub(crate) fn layered_lane_count(shape: &ModelShapeRepr) -> usize {
+    layered_kv_lanes(shape).map_or(1, |lanes| lanes.lanes().len())
 }
 
 /// **The host bytes of a Gemma 4 pool's tables past its first lane**, for `limits` over `lanes` lanes (ADR-0069 amendment
@@ -2038,8 +2137,25 @@ pub(crate) fn gemma4_working_parts(
         return Err(NvidiaRefusal::PlacementUnanswered(why));
     }
     let engine = gemma4_engine_of(honest, block)?;
-    let mut limits = working_limits(
+    let (limits, floor) = layered_limits(
         &engine,
+        gemma4_rider_rows(block.per_layer_input == 0, 1),
+        query,
+    )?;
+    gemma4_parts_at((honest, block, 1, &[]), &engine, &limits, floor, query)
+}
+
+/// **The limits a layered program of `engine` is sealed at for `query`, and its pass scratch's floor**: the query's
+/// seats, positions and chunk, the passes cut to the widest word the plan offers a seat and `riders` decode rows past a
+/// whole chunk (a mixed pass's), as the seal cuts them (`models::engine_limits`), and the floor [`pass_scratch_floor`]
+/// names.
+fn layered_limits(
+    engine: &EngineShape,
+    riders: u64,
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<(EngineLimits, Option<usize>)> {
+    let mut limits = working_limits(
+        engine,
         (query.seats, query.positions, query.chunk_tokens),
         query.verify_lanes,
         query.card_total,
@@ -2054,7 +2170,6 @@ pub(crate) fn gemma4_working_parts(
         limits.max_rows = offered_pass_rows(limits.max_rows, query.chunk_tokens, offered)?;
     }
     // the decode rows a mixed pass holds past a whole chunk, as the seal adds them (`models::engine_limits`)
-    let riders = gemma4_rider_rows(block.per_layer_input == 0, 1);
     limits = with_riders(&limits, riders);
     let floor = pass_scratch_floor(
         (query.mode == PoolMode::OneBudget, query.integrated),
@@ -2062,7 +2177,47 @@ pub(crate) fn gemma4_working_parts(
         limits.max_rows,
         query.chunk_tokens + riders,
     )?;
-    gemma4_parts_at((honest, block, 1, &[]), &engine, &limits, floor, query)
+    Ok((limits, floor))
+}
+
+/// **One card's working set of a Muse Glimmer text model** (profile kind 18, the dense engine's Muse Glimmer program):
+/// priced as Gemma 4's is ([`layered_parts_at`]) over its own step buffers
+/// (`dense::muse_glimmer::muse_glimmer_step_buffer_sizes`), its one angle table and its weights as the build uploads
+/// them (one-run planes, `engine::weights_on_card_bytes`); no riders (it runs no mixed pass). A card of no target
+/// ([`muse_glimmer_card_refusal`]) and a plan naming a road the program does not take ([`muse_glimmer_plan_refusal`])
+/// are refused by name before anything is priced.
+pub(crate) fn muse_glimmer_working_parts(
+    (honest, block): (
+        &tenta_core_types::ModelShape,
+        &tenta_execution_artifact::MuseGlimmerMetadata,
+    ),
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    if let Some(why) = query
+        .compute_capability
+        .and_then(muse_glimmer_card_refusal)
+        .or_else(|| {
+            query
+                .beside
+                .as_ref()
+                .and_then(|beside| muse_glimmer_plan_refusal(&beside.plan))
+        })
+    {
+        return Err(NvidiaRefusal::PlacementUnanswered(why));
+    }
+    let engine = muse_glimmer_engine_of(honest, block)?;
+    let (limits, floor) = layered_limits(&engine, 0, query)?;
+    let target = query
+        .compute_capability
+        .and_then(|capability| crate::engine::target_of_capability(capability).ok());
+    let at = |rows: usize| {
+        crate::dense::muse_glimmer::muse_glimmer_step_buffer_sizes(
+            honest, block, &limits, target, rows,
+        )
+    };
+    let angles =
+        crate::dense::muse_glimmer::muse_glimmer_angle_table_pieces(block, &limits).to_vec();
+    layered_parts_at((honest, &at, angles), &engine, &limits, floor, query)
 }
 
 /// **The working set of the `qwen4-exp` stream engine** on one card: its step buffers and, outside the one budget, its
@@ -2250,16 +2405,33 @@ pub(crate) fn gemma4_registered_pieces(
     limits: &EngineLimits,
     store: Option<StreamedCut>,
 ) -> Option<Vec<u64>> {
-    let lanes = tenta_pool_runtime::KvRows::of(honest).map_or(1, |rows| rows.lanes().lanes().len());
     let angles = crate::dense::gemma4_angle_table_pieces(block, limits)?;
-    Some(
-        engine
-            .host_pinned_pieces(limits, lanes)
-            .into_iter()
-            .chain(angles)
-            .chain(host_held_pieces(engine, store, true))
-            .collect(),
-    )
+    Some(layered_registered_pieces(
+        honest,
+        angles.to_vec(),
+        engine,
+        limits,
+        store,
+    ))
+}
+
+/// **The host pieces a layered program of `honest` registers with its card at `limits`**, one entry a registration: the
+/// engine's page-locked buffers (a table row a lane of `honest`'s lanes), its angle tables (`angles`, read in place) and
+/// the pieces of the host store `store` names.
+fn layered_registered_pieces(
+    honest: &tenta_core_types::ModelShape,
+    angles: Vec<u64>,
+    engine: &EngineShape,
+    limits: &EngineLimits,
+    store: Option<StreamedCut>,
+) -> Vec<u64> {
+    let lanes = tenta_pool_runtime::KvRows::of(honest).map_or(1, |rows| rows.lanes().lanes().len());
+    engine
+        .host_pinned_pieces(limits, lanes)
+        .into_iter()
+        .chain(angles)
+        .chain(host_held_pieces(engine, store, true))
+        .collect()
 }
 
 /// **[`gemma4_working_parts`] at `limits`** for the program of `(honest, block)`, whose engine shape is `engine`: a tensor
@@ -2284,21 +2456,50 @@ pub(crate) fn gemma4_parts_at(
     let target = query
         .compute_capability
         .and_then(|capability| crate::engine::target_of_capability(capability).ok());
-    let unanswered = || {
-        NvidiaRefusal::PlacementUnanswered(
-            "the Gemma 4 block names no sliding and full layers, or its shape no key/value rows",
-        )
-    };
     let at = |rows: usize| {
         crate::dense::gemma4_step_buffer_sizes(honest, block, limits, target, (rows, slices, tiled))
-            .ok_or_else(unanswered)
     };
-    let widest = at(limits.max_rows)?;
+    // the two angle tables are mapped host memory the card reads in place (`dense_layered::AngleTable`)
+    let angles = crate::dense::gemma4_angle_table_pieces(block, limits)
+        .ok_or(NvidiaRefusal::PlacementUnanswered(LAYERED_UNANSWERED))?;
+    layered_parts_at(
+        (honest, &at, angles.to_vec()),
+        engine,
+        limits,
+        scratch_floor,
+        query,
+    )
+}
+
+/// A layered program's step buffers at a word of the rows it is given (`None` where it prices none).
+type StepSizesAt<'a> = &'a dyn Fn(usize) -> Option<Vec<u64>>;
+
+/// Why a layered program's parts are not priced.
+const LAYERED_UNANSWERED: &str =
+    "the layered block names no sliding and full layers, or its shape no key/value rows";
+
+/// **A layered program's working parts at `limits`** for its honest shape, its step buffers at a word of `rows` rows
+/// (`at`) and its angle tables' host pieces (`angles`), whose engine shape is `engine`: the pass scratch at the floor word
+/// (a buffer with a tail at its floor's bytes, its rows past them a record of `P`), the runtime's code, the host part
+/// (the engine's page-locked buffers, the further lanes' tables, the angle tables and a granted host store's), the card's
+/// page tables of what it registers and, beside a manifest, the weights as the build uploads them.
+///
+/// # Errors
+/// Step buffers the program does not price, or a figure past 64 bits.
+fn layered_parts_at(
+    (honest, at, angles): (&tenta_core_types::ModelShape, StepSizesAt<'_>, Vec<u64>),
+    engine: &EngineShape,
+    limits: &EngineLimits,
+    scratch_floor: Option<usize>,
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    let unanswered = || NvidiaRefusal::PlacementUnanswered(LAYERED_UNANSWERED);
+    let widest = at(limits.max_rows).ok_or_else(unanswered)?;
     let floor = scratch_floor
         .unwrap_or(limits.max_rows)
         .min(limits.max_rows);
     let sizes = crate::engine::held::held_at_the_floor(
-        &at(floor)?,
+        &at(floor).ok_or_else(unanswered)?,
         &widest,
         (floor, limits.max_rows),
         crate::engine::held::TailRule::FloorGranule,
@@ -2317,15 +2518,13 @@ pub(crate) fn gemma4_parts_at(
     // the host store a plan grants (role 19, under the one byte budget: the seal takes none outside it) is one chunk read in
     // place, no ring on the card ([`crate::dense::DenseEngine::enable_streaming`])
     let store = query.streamed.filter(|_| query.mode == PoolMode::OneBudget);
-    // the two angle tables are mapped host memory the card reads in place (`dense_gemma4::AngleTable`)
-    let angles = crate::dense::gemma4_angle_table_pieces(block, limits).ok_or_else(unanswered)?;
     parts.host_held = engine
         .host_pinned_bytes(limits, lanes)
         .saturating_add(gemma4_lane_table_bytes(limits, lanes)?)
         .saturating_add(angles.iter().sum::<u64>())
         .saturating_add(host_held_bytes(engine, store));
     parts.tables.extend(registration_tables(
-        gemma4_registered_pieces(honest, block, engine, limits, store).ok_or_else(unanswered)?,
+        layered_registered_pieces(honest, angles, engine, limits, store),
         query.beside.as_ref().map(|beside| beside.plan.as_slice()),
         query.compute_capability,
     ));
@@ -4278,7 +4477,7 @@ mod tests {
     /// seat's blocks give and are mapped host memory the card reads in place, priced in the host part and the card's page
     /// tables, never in the pass scratch; the engine's own buffers (`DenseBuffers::sizes`: the logits of a 262,144-word
     /// vocabulary a logit row first) are among the sizes, and the working parts' pass scratch is their allocations on the
-    /// card, the figure `plan_workspace` charges ([`gemma4_working_bytes`]), with the card's runtime overhead as code and
+    /// card, the figure `plan_workspace` charges ([`layered_working_bytes`]), with the card's runtime overhead as code and
     /// nothing priced for graphs; the host part is the row staging of E2B's three lanes, the tables of the two past the
     /// first and the angle tables.
     ///
@@ -4347,7 +4546,7 @@ mod tests {
             );
             assert_eq!(
                 parts.pass_scratch.iter().sum::<u64>(),
-                gemma4_working_bytes(&shape, &limits, Some(crate::kernel::Target::Sm86), false)
+                layered_working_bytes(&shape, &limits, Some(crate::kernel::Target::Sm86), false)
                     .expect("a Gemma 4 shape")
                     .expect("its buffers")
             );

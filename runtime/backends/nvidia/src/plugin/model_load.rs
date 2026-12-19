@@ -52,7 +52,7 @@ use tenta_execution_artifact::{
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
 /// recurrence-and-attention schedule.
-pub(crate) const PROFILE_NAMES: [&str; 15] = [
+pub(crate) const PROFILE_NAMES: [&str; 16] = [
     "amd-qwen38-mxfp4",
     "amd-qwen36-nvfp4",
     "amd-qwen38-mixed",
@@ -68,6 +68,7 @@ pub(crate) const PROFILE_NAMES: [&str; 15] = [
     NVIDIA_GEMMA4_PROFILE,
     NVIDIA_STREAM_PROFILE,
     NVIDIA_VOXCPM2_PROFILE,
+    NVIDIA_MUSE_GLIMMER_PROFILE,
 ];
 
 /// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
@@ -114,6 +115,11 @@ pub(crate) const NVIDIA_VOICE_PROFILE: &str = "piper-vits";
 /// word and per-layer tables and the `F16` per-layer projection as stored, `F32` constants, run as a program of the dense
 /// engine (`dense::DenseEngine::from_gemma4`) under the mixed schedule's class 1.
 pub(crate) const NVIDIA_GEMMA4_PROFILE: &str = tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME;
+/// **Muse Glimmer's text decoder's resident profile** (ADR-0016 amendment of 2026-12-19, kind 18): its `Q4_K` matrices and
+/// `F32` vectors kept as stored, run as a program of the dense engine (`dense::DenseEngine::cut_muse_glimmer`, every
+/// matrix a one-run plane read by the per-token INT8 product) under the mixed schedule's class 1.
+pub(crate) const NVIDIA_MUSE_GLIMMER_PROFILE: &str =
+    tenta_execution_artifact::MUSE_GLIMMER_TEXT_PROFILE_NAME;
 /// The resident profile of the gated-residual routed family (ADR-0068, kind 14 `qwen4-exp`): version 3 alone in llama.cpp's form, a llama.cpp
 /// `qwen4exp` GGUF kept in its file's encodings (`F32`, `BF16`, `F16`, `Q4_K`, `Q8_0`), run by `crate::stream`'s engine
 /// under the routed stream's schedule class 5. Version 1 (the converted Flash-Next artifact) is refused by name.
@@ -497,6 +503,7 @@ pub(crate) fn admit_manifest(
     let recurrence_free = voice
         || profile.name == NVIDIA_DENSE_PROFILE_NAME
         || profile.name == NVIDIA_GEMMA4_PROFILE
+        || profile.name == NVIDIA_MUSE_GLIMMER_PROFILE
         || profile.name == NVIDIA_WHISPER_PROFILE
         || profile.name == NVIDIA_VISION_PROFILE
         || profile.name == NVIDIA_POST_NORM_PROFILE
@@ -915,6 +922,12 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
     pub(crate) fn runs_gemma4(&self) -> bool {
         self.profile
             .is_some_and(|profile| profile.name == NVIDIA_GEMMA4_PROFILE)
+    }
+
+    /// Whether the load's profile is Muse Glimmer's text decoder ([`NVIDIA_MUSE_GLIMMER_PROFILE`]).
+    pub(crate) fn runs_muse_glimmer(&self) -> bool {
+        self.profile
+            .is_some_and(|profile| profile.name == NVIDIA_MUSE_GLIMMER_PROFILE)
     }
 
     /// Whether the load's profile is VoxCPM2's ([`NVIDIA_VOXCPM2_PROFILE`]).

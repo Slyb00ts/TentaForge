@@ -309,6 +309,9 @@ impl StepEngine for DenseEngine {
     }
 
     fn staged_pass_refusal(&self) -> Option<&'static str> {
+        if self.runs_muse_glimmer() {
+            return Some(crate::dense::muse_glimmer::MUSE_GLIMMER_STEP_NOT_WRITTEN);
+        }
         self.runs_gemma4()
             .then_some(crate::dense::GEMMA4_STAGED_PASS_REFUSED)
     }

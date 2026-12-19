@@ -186,7 +186,7 @@ struct WorkspaceRecord {
     limits: EngineLimits,
     served_window: u64,
     model: Option<u64>,
-    /// The lanes a seat's pool is laid out by (Gemma 4's, [`crate::plugin::placement::gemma4_kv_lanes`]), zero for a
+    /// The lanes a seat's pool is laid out by (Gemma 4's, [`crate::plugin::placement::layered_kv_lanes`]), zero for a
     /// pool of one region a seat: the seal cuts an E4M3 pool over the same regions the workspace was planned by.
     lanes: u64,
 }
@@ -766,7 +766,7 @@ fn lane_pool_policy(
 /// under the same caps (the blocks `shape`'s kernels address, every seat's whole window of `limits.max_blocks` blocks).
 /// The workspace is planned before the precision plan, at half-precision blocks. A pool laid out by `lanes` (Gemma 4's:
 /// a region a lane of each seat, its blocks placed in 64 bits) is cut as [`plan_workspace`] cut it, over every seat's
-/// lanes and the blocks [`crate::dense::GEMMA4_BLOCK_OFFSET`] addresses; zero `lanes` is a region a seat.
+/// lanes and the blocks [`crate::dense::LAYERED_BLOCK_OFFSET`] addresses; zero `lanes` is a region a seat.
 fn sealed_pool_blocks(
     policy: &WorkspacePolicyRepr,
     shape: &crate::engine::EngineShape,
@@ -793,7 +793,7 @@ fn sealed_pool_blocks(
     let (regions, addressable) = if lanes > 0 {
         (
             seats.saturating_mul(lanes),
-            crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64,
+            crate::dense::LAYERED_BLOCK_OFFSET.addressable_blocks(&[]) as u64,
         )
     } else {
         (
@@ -911,7 +911,7 @@ fn plan_workspace(
         ) {
             return bytes;
         }
-        if let Some(bytes) = placement::gemma4_working_bytes(
+        if let Some(bytes) = placement::layered_working_bytes(
             &snapshot.shape,
             limits,
             crate::engine::target_of(&device.card).ok(),
@@ -950,14 +950,10 @@ fn plan_workspace(
         !streams && (arena_on_card || integrated),
         sealed_working(&limits)?,
     );
-    // a Gemma 4 pool's blocks are placed in 64 bits: the table's reach
-    let gemma4 = matches!(
-        tenta_pool_runtime::layered_of(&snapshot.shape)
-            .and_then(tenta_pool_runtime::gemma4_or_refused),
-        Ok(Some(_))
-    );
-    let addressable = if gemma4 {
-        crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64
+    // a layered pool's blocks (Gemma 4's, Muse Glimmer's) are placed in 64 bits: the table's reach
+    let layered = matches!(tenta_pool_runtime::layered_of(&snapshot.shape), Ok(Some(_)));
+    let addressable = if layered {
+        crate::dense::LAYERED_BLOCK_OFFSET.addressable_blocks(&[]) as u64
     } else {
         addressable_pool_blocks(if vision {
             0
@@ -968,7 +964,7 @@ fn plan_workspace(
     // **a Gemma 4 pool laid out by lanes** (ADR-0069 amendment of 2026-12-05, decision 2) holds a table region a lane of
     // each seat, its block one lane's rows (`block_bytes` over the engine shape's lane width): its policy is asked in lane
     // terms ([`lane_pool_policy`]). Every other model's pool is asked as it is.
-    let lanes = crate::plugin::placement::gemma4_kv_lanes(&snapshot.shape);
+    let lanes = crate::plugin::placement::layered_kv_lanes(&snapshot.shape);
     let (regions, asked) = match &lanes {
         Some(lanes) => lane_pool_policy(
             policy,
@@ -1136,7 +1132,7 @@ fn engine_limits(
     }
     if let Some(lanes) = rank_lanes.filter(|_| named) {
         let block = u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS) * slices as u64;
-        let addressable = crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64;
+        let addressable = crate::dense::LAYERED_BLOCK_OFFSET.addressable_blocks(&[]) as u64;
         let per_seat = (limits.max_blocks as u64).div_ceil(slices as u64);
         let (regions, asked) = lane_pool_policy(
             &policy,
@@ -1263,6 +1259,7 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         // (and the qwen4-exp stream engine reads a GGUF member's records as the file stores them, every one row-major;
         // VoxCPM2's engine reads every plane of its weights span as the arena lays it, its Q8 steps interleaved)
         let layout = if ((view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
+            || view.profile.name == crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE
             || view.profile.name == crate::plugin::model_load::NVIDIA_STREAM_PROFILE)
             && source.destination_group_shift == 0)
             || view.profile.name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE
@@ -1461,6 +1458,14 @@ impl Models {
         {
             return Err(NvidiaRefusal::NotComputed(why.to_owned()));
         }
+        // Muse Glimmer's program runs on a card of a target its per-token INT8 product is built for
+        if admitted.profile.is_some_and(|profile| {
+            profile.name == crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE
+        }) && let Some(why) =
+            placement::muse_glimmer_card_refusal(device.card.info().compute_capability)
+        {
+            return Err(NvidiaRefusal::NotComputed(why.to_owned()));
+        }
         let voice = admitted
             .profile
             .is_some_and(|profile| profile.name == crate::plugin::model_load::NVIDIA_VOICE_PROFILE);
@@ -1611,7 +1616,7 @@ impl Models {
                 limits,
                 served_window: window,
                 model: None,
-                lanes: crate::plugin::placement::gemma4_kv_lanes(&snapshot.shape)
+                lanes: crate::plugin::placement::layered_kv_lanes(&snapshot.shape)
                     .map_or(0, |lanes| lanes.lanes().len() as u64),
             },
         );
@@ -1963,7 +1968,7 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::PostNorm(engine) => {
                 engine.held_on_card_bytes().0
             }
-            crate::plugin::span::NvidiaResidentEngine::Dense(engine) if engine.runs_gemma4() => {
+            crate::plugin::span::NvidiaResidentEngine::Dense(engine) if engine.runs_layered() => {
                 engine.held_on_card_bytes().0
             }
             crate::plugin::span::NvidiaResidentEngine::Stream(engine) => {
@@ -2423,6 +2428,16 @@ impl Models {
         {
             return Ok(Err(why.to_owned()));
         }
+        // **Muse Glimmer's one road** (TF-P02-141, phase A): the exact road, an E4M3 cache and a store below the card are
+        // refused by name, nothing changed
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_muse_glimmer)
+            && let Some(why) = placement::muse_glimmer_plan_refusal(plan)
+        {
+            return Ok(Err(why.to_owned()));
+        }
         // **VoxCPM2's one GPU road** (ADR-0050 amendment of 2026-12-18): the exact road is refused by name, and so is a
         // pool outside the one byte budget (its seats' keys, values and stream records are records of P), nothing changed
         if record
@@ -2454,6 +2469,14 @@ impl Models {
             .is_some_and(NvidiaModelLoad::runs_voxcpm2)
         {
             placement::voxcpm2_cache_falls_back(plan, &mut answers);
+        }
+        // a preferred E4M3 cache is answered half precision: Muse Glimmer's pool holds no codes
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_muse_glimmer)
+        {
+            placement::gemma4_cache_falls_back(plan, &mut answers, false);
         }
         // a tensor group takes the default state, which for it is f32; a written lower one is refused
         let state = if record.tensor.is_some() && !crate::plugin::precision::state_written(plan) {
@@ -4097,7 +4120,7 @@ mod tests {
             .expect("a pool");
         assert_eq!(
             wide as u64,
-            crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64
+            crate::dense::LAYERED_BLOCK_OFFSET.addressable_blocks(&[]) as u64
         );
         assert!(wide > 65_535, "the lanes' pool past the 32-bit cut: {wide}");
         for (policy, e4m3, profile) in [
@@ -4252,7 +4275,7 @@ mod tests {
             .expect("rows")
             .lanes();
         assert_eq!(lanes.lanes().len(), 3);
-        let addressable = crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64;
+        let addressable = crate::dense::LAYERED_BLOCK_OFFSET.addressable_blocks(&[]) as u64;
         assert_eq!(addressable, 131_072);
         let per_seat = 131_072 / 16 + 1;
         let ring = tenta_pool_runtime::ring_blocks(512, 256, 16) as u64;

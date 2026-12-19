@@ -3212,6 +3212,8 @@ pub(crate) mod tests {
                 releases::GEMMA4_E2B_QAT_Q4_0 | releases::GEMMA4_E4B_QAT_Q4_0 => {
                     ResidentProfileKind::Gemma4Text
                 }
+                // Muse Glimmer 1.5 30B (ADR-0016 amendment of 2026-12-19): kind 18, `muse_glimmer_artifact`'s.
+                releases::MUSE_GLIMMER_30B_INT4_Q4_K => ResidentProfileKind::MuseGlimmerText,
                 other => panic!("{} has no recorded kind", other.label()),
             }
         }

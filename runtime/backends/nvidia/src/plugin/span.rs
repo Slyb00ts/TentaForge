@@ -873,7 +873,7 @@ pub(crate) enum WholePull {
     Whisper,
     Tower,
     PostNorm,
-    /// A record as its span stores it (Gemma 4's program).
+    /// A record as its span stores it (Gemma 4's and Muse Glimmer's programs).
     Record,
     /// **The routed stream engine's**: every record as it lies, as a load that places its weights as they arrive hands
     /// them over (its products' and experts' GGUF rows laid by their destination's form, its vectors as stored).
@@ -927,6 +927,8 @@ fn one_card_only<A: NvidiaArena>(sealed: &NvidiaSealedModel<A>) -> Option<&'stat
         Some("the post-norm encoder runs on one card; a tensor group of it is not built")
     } else if name == crate::plugin::model_load::NVIDIA_VOXCPM2_PROFILE {
         Some("VoxCPM2's engine runs on one card; a tensor group of it is not built")
+    } else if name == crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE {
+        Some(crate::plugin::placement::MUSE_GLIMMER_ONE_CARD)
     } else if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&name) {
         Some("the encoder runs on one card; a tensor group of it is not built")
     } else {
@@ -980,6 +982,24 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             None,
             weight_copy,
             (bf16_activations, kv_e4m3),
+        )
+        .map(|cut| {
+            (
+                cut.map(|engine| NvidiaResidentEngine::Dense(Box::new(engine))),
+                WholePull::Record,
+            )
+        })
+        .map_err(not_computed);
+    }
+    // **Muse Glimmer's program**: one card, a half-precision pool under the one byte budget where the plan names it; its
+    // cut reads nothing of the image (every record arrives into its fill: the matrices as one-run planes, the word table
+    // as stored, the vectors as `f32`)
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE {
+        return crate::dense::DenseEngine::cut_muse_glimmer(
+            card,
+            &sealed.metadata,
+            limits,
+            (one_budget, scratch_floor),
         )
         .map(|cut| {
             (

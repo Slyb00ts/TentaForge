@@ -146,6 +146,11 @@ pub fn weights_on_card_bytes(
         return crate::dense::gemma4_weight_sizes(tensors, copy)
             .map(|sizes| held_bytes(sizes, integrated));
     }
+    // Muse Glimmer's program of the dense engine (`dense::DenseEngine::cut_muse_glimmer`): its one-run planes
+    if profile == tenta_execution_artifact::MUSE_GLIMMER_TEXT_PROFILE_NAME {
+        return crate::dense::muse_glimmer::muse_glimmer_weight_sizes(tensors)
+            .map(|sizes| held_bytes(sizes, integrated));
+    }
     if !crate::plugin::hybrid_card_profile(profile) {
         return None;
     }

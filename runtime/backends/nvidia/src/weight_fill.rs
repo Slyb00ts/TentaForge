@@ -18,7 +18,8 @@
 
 use crate::driver::DeviceBuffer;
 use crate::emitter::kernels::{
-    bf16_gemm, f16_gemm, gemma4_head, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q4_0_gemm, q8_gemm,
+    bf16_gemm, f16_gemm, gemma4_head, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q4_0_gemm,
+    q4k_token_gemm, q8_gemm,
 };
 use crate::encoder_kquant;
 use crate::engine::{EngineError, WeightSource};
@@ -32,6 +33,7 @@ type R<T> = Result<T, EngineError>;
 type Outputs<'a> = (Cow<'a, [u8]>, Option<Vec<u8>>, Option<Vec<u8>>);
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// **How a resident step is laid back to the source's step** (ADR-0016's relays, undone by `plugin::resident_weights`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +251,11 @@ pub(crate) enum WeightForm {
     Bf16Tiles { k: u32 },
     /// `Q4_K` rows repacked tile-major (`kquant_gemm::repack_q4k`).
     Q4kTiles { k: u32 },
+    /// **`Q4_K` rows whose every super-block is one affine run of 256, repacked into the runs the per-token `INT8`
+    /// product reads** (`q4k_token_gemm::repack_q4k_runs`, Muse Glimmer's matrices): 136 bytes a row a run where the row
+    /// arrived in 144, so a tensor's rows land at `136 k / 256` bytes a row; a super-block that is not one run refused by
+    /// row and block.
+    Q4kRuns { k: u32 },
     /// `Q5_K` rows repacked tile-major (`kquant_gemm::repack_q5k`).
     Q5kTiles { k: u32 },
     /// `Q6_K` rows repacked tile-major (`kquant_gemm::repack_q6k`).
@@ -321,7 +328,10 @@ impl WeightForm {
             Self::Plain { step, .. } => Some(step as u64),
             Self::Bf16Tiles { .. } => Some(512),
             Self::Q8CopyTiles { .. } => Some(512),
-            Self::Q4kTiles { .. } | Self::Nvfp4Tiles { .. } | Self::Q4_0Rows { .. } => Some(144),
+            Self::Q4kTiles { .. }
+            | Self::Q4kRuns { .. }
+            | Self::Nvfp4Tiles { .. }
+            | Self::Q4_0Rows { .. } => Some(144),
             Self::Q5kTiles { .. } => Some(176),
             Self::Q6kTiles { .. } | Self::Q6kInterleave { .. } => Some(210),
             Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some(136),
@@ -343,6 +353,7 @@ impl WeightForm {
             Self::Plain { k, .. }
             | Self::Bf16Tiles { k }
             | Self::Q4kTiles { k }
+            | Self::Q4kRuns { k }
             | Self::Q5kTiles { k }
             | Self::Q6kTiles { k }
             | Self::Mxfp4Tiles { k }
@@ -393,6 +404,17 @@ impl WeightForm {
         }
     }
 
+    /// **The bytes a row lands in where they are not the bytes it arrived in and no scales go apart**: a one-run
+    /// repack's 136 a run ([`Self::Q4kRuns`]); `None` where a row lands at its arriving size.
+    const fn landed_row_bytes(self) -> Option<u64> {
+        match self {
+            Self::Q4kRuns { k } => {
+                Some(k as u64 / 256 * (q4k_token_gemm::RUN_TILE_BYTES as u64 / 16))
+            }
+            _ => None,
+        }
+    }
+
     /// **`rows`, `count` whole source rows, in the form the kernels read**: the codes, and the scales where they go
     /// apart.
     ///
@@ -411,6 +433,17 @@ impl WeightForm {
             ),
             Self::Q4kTiles { .. } => (
                 Cow::Owned(kquant_gemm::repack_q4k(&rows, count, k)),
+                None,
+                None,
+            ),
+            Self::Q4kRuns { .. } => (
+                Cow::Owned(q4k_token_gemm::repack_q4k_runs(&rows, count, k).map_err(
+                    |refusal| {
+                        EngineError(format!(
+                            "a Q4_K plane of no one-run super-blocks: {refusal:?}"
+                        ))
+                    },
+                )?),
                 None,
                 None,
             ),
@@ -751,7 +784,10 @@ impl UnitTransform {
                 "{count} rows are not whole 16-row tiles"
             )));
         }
-        let (data_row, scale_row) = self.product.split_row_bytes().unwrap_or((row, 0));
+        let (data_row, scale_row) = self
+            .product
+            .split_row_bytes()
+            .unwrap_or((self.product.landed_row_bytes().unwrap_or(row), 0));
         // an FP8 form's rows give no scales: its row scales arrive in its tail
         let (data, scale, bias) = self.product.of_rows(rows, count)?;
         Ok(Placed {
@@ -1091,7 +1127,77 @@ enum Landing {
     /// **Chunks of a card buffer at a stride** ([`Strided`]): the destination's bytes, `chunk` at a time, each chunk
     /// `stride` bytes past the one before it (an expert's gate rows beside its up rows).
     Strided(Strided),
+    /// **One half of a SwiGLU's gate|up plane** ([`GateUpPair`]): the gate's rows (half 0) or the up's (half 1), laid
+    /// with the other half's as their tiles become whole.
+    GateUp(Arc<Mutex<GateUpPair>>, usize),
 }
+
+/// **A SwiGLU's gate and up `Q4_K` matrices landing as one plane of one-run tiles** in the layout
+/// `q4k_token_gemm::interleave_gate_up` gives (a 16-row tile the gate's eight rows over the up's same eight): each
+/// half's rows held on the host as they arrive, and every eight rows both halves hold interleaved, repacked
+/// (`q4k_token_gemm::repack_q4k_runs`) and written to `into` at their tiles' place, so the plane is the whole repack of
+/// the whole interleave, bit for bit, whatever runs the halves arrive in; a half's rows the other has not reached yet
+/// are all it holds (a file storing each layer's gate beside its up holds one matrix at most).
+pub(crate) struct GateUpPair {
+    into: Landing,
+    /// The rows of each half and their columns.
+    rows: usize,
+    k: usize,
+    /// Each half's arrived bytes not laid yet.
+    pending: [Vec<u8>; 2],
+    /// The rows of each half laid.
+    laid: usize,
+}
+
+/// The rows of each half [`GateUpPair`] lays in one repack: the host memory of a lay bounded.
+const GATE_UP_LAY_ROWS: usize = 512;
+
+impl GateUpPair {
+    /// The bytes a row of a half arrives in.
+    const fn row_bytes(&self) -> usize {
+        self.k / 256 * Q4_K_ROW_RUN
+    }
+
+    /// **Half `half`'s bytes at `at`, held, then every whole eight rows both halves hold laid.**
+    fn write(&mut self, half: usize, at: usize, bytes: &[u8], name: &str) -> R<()> {
+        let row = self.row_bytes();
+        let arrived = self.laid * row + self.pending[half].len();
+        if at != arrived || arrived + bytes.len() > self.rows * row {
+            return Err(EngineError(format!(
+                "{name} at {at}: not where its {arrived} bytes end inside its {} rows",
+                self.rows
+            )));
+        }
+        self.pending[half].extend_from_slice(bytes);
+        let ready = self.pending[0].len().min(self.pending[1].len()) / row / 8 * 8;
+        let landed = self.k / 256 * (q4k_token_gemm::RUN_TILE_BYTES as usize / 16);
+        let mut done = 0;
+        while done < ready {
+            let n = GATE_UP_LAY_ROWS.min(ready - done);
+            let refused = |refusal| EngineError(format!("{name}: a gate|up plane {refusal:?}"));
+            let interleaved = q4k_token_gemm::interleave_gate_up(
+                &self.pending[0][done * row..(done + n) * row],
+                &self.pending[1][done * row..(done + n) * row],
+                n,
+                self.k,
+            )
+            .map_err(refused)?;
+            let runs =
+                q4k_token_gemm::repack_q4k_runs(&interleaved, 2 * n, self.k).map_err(refused)?;
+            self.into
+                .write((2 * (self.laid + done) * landed) as u64, &runs, name)?;
+            done += n;
+        }
+        for pending in &mut self.pending {
+            pending.drain(..ready * row);
+        }
+        self.laid += ready;
+        Ok(())
+    }
+}
+
+/// The bytes one 256-column run of a `Q4_K` row arrives in.
+const Q4_K_ROW_RUN: usize = 144;
 
 /// **A destination laid in chunks at a stride**: its logical byte `at` lies at `at / chunk * stride + at % chunk` of
 /// `buffer` (an alias from the first chunk's place), `count` chunks.
@@ -1130,6 +1236,10 @@ impl Landing {
             Self::Card(buffer) => buffer.len(),
             Self::Host(bytes) => bytes.len(),
             Self::Strided(strided) => strided.chunk * strided.count,
+            Self::GateUp(pair, _) => {
+                let pair = pair.lock().unwrap_or_else(PoisonError::into_inner);
+                pair.rows * pair.row_bytes()
+            }
         }
     }
 
@@ -1170,6 +1280,10 @@ impl Landing {
                     .copy_from_slice(bytes);
                 Ok(())
             }
+            Self::GateUp(pair, half) => pair
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write(*half, at, bytes, name),
         }
     }
 }
@@ -1310,6 +1424,7 @@ impl Destination {
             (
                 Pulled::Bytes(bytes),
                 WeightForm::Q4kTiles { .. }
+                | WeightForm::Q4kRuns { .. }
                 | WeightForm::Bf16Tiles { .. }
                 | WeightForm::Q5kTiles { .. }
                 | WeightForm::Q6kTiles { .. }
@@ -1700,6 +1815,59 @@ impl WeightFill {
         )
     }
 
+    /// **Names a SwiGLU's `gate` and `up` `Q4_K` matrices (`rows` rows of `k` columns each) as one plane of `buffer`
+    /// from `offset`**, `2 rows` rows of one-run tiles in `q4k_token_gemm::interleave_gate_up`'s layout
+    /// ([`GateUpPair`]); each matrix pulled as `pull`, its rows as stored.
+    ///
+    /// # Errors
+    /// A range outside the buffer, rows of no whole eight, columns of no whole runs, a name pulled two ways.
+    pub(crate) fn name_gate_up(
+        &mut self,
+        (gate, up): (&str, &str),
+        buffer: &DeviceBuffer,
+        (offset, rows, k): (usize, usize, usize),
+        pull: Pull,
+    ) -> R<()> {
+        let landed = k / 256 * (q4k_token_gemm::RUN_TILE_BYTES as usize / 16);
+        let into = buffer
+            .alias(offset, 2 * rows * landed)
+            .map_err(|error| EngineError(format!("the destination of {gate}|{up}: {error}")))?;
+        self.name_gate_up_into((gate, up), Landing::Card(into), (rows, k), pull)
+    }
+
+    /// [`Self::name_gate_up`] into `into`.
+    fn name_gate_up_into(
+        &mut self,
+        (gate, up): (&str, &str),
+        into: Landing,
+        (rows, k): (usize, usize),
+        pull: Pull,
+    ) -> R<()> {
+        if rows == 0 || !rows.is_multiple_of(8) || k == 0 || !k.is_multiple_of(256) {
+            return Err(EngineError(format!(
+                "the destination of {gate}|{up}: {rows} rows of {k} columns, not whole eights of whole runs"
+            )));
+        }
+        let pair = Arc::new(Mutex::new(GateUpPair {
+            into,
+            rows,
+            k,
+            pending: [Vec::new(), Vec::new()],
+            laid: 0,
+        }));
+        let form = WeightForm::Plain {
+            step: Q4_K_ROW_RUN as u32,
+            k: u32::try_from(k).map_err(|_| EngineError(format!("{gate}: {k} columns")))?,
+        };
+        for (half, name) in [gate, up].into_iter().enumerate() {
+            self.add(
+                name,
+                Destination::new(Landing::GateUp(Arc::clone(&pair), half), None, form, pull),
+            )?;
+        }
+        Ok(())
+    }
+
     /// **Names `length` bytes of host memory as a destination of `name`**, taken by [`Self::take_host`] once filled.
     ///
     /// # Errors
@@ -1726,7 +1894,7 @@ impl WeightFill {
             .iter_mut()
             .find_map(|destination| match &mut destination.into {
                 Landing::Host(bytes) => Some(std::mem::take(bytes)),
-                Landing::Card(_) | Landing::Strided(_) => None,
+                Landing::Card(_) | Landing::Strided(_) | Landing::GateUp(..) => None,
             })
     }
 
@@ -2396,6 +2564,129 @@ mod tests {
         }
     }
 
+    /// **A one-run `Q4_K` plane's run of whole tiles lands as the whole repack there** ([`WeightForm::Q4kRuns`]): its
+    /// rows arrive in 144 bytes a run and land in 136, so a run of rows `from..to` is the whole repack's bytes at `136
+    /// from` a run; a super-block that is not one run is refused, not repacked.
+    ///
+    /// **Mutation.** Land a run at its arriving offset (`144 from`): every run but the first lands past its place.
+    #[test]
+    fn a_one_run_planes_tiles_land_as_its_whole_repack() {
+        let (n, k) = (64_usize, 512_usize);
+        let form = WeightForm::Q4kRuns { k: k as u32 };
+        let transform = UnitTransform {
+            layout: RowLayout::Rows,
+            product: form,
+        };
+        let row = transform.row_bytes().expect("a row") as usize;
+        assert_eq!(row, k / 256 * 144);
+        // each super-block one run: d 1.0, dmin 0.5, every sub-scale 5 and every sub-min 3 (both under 16, so the 12
+        // scale bytes are the low words and the packed high nibbles), its codes the bytes `rows` gives
+        let mut blocks = rows(row, n);
+        for block in blocks.as_chunks_mut::<144>().0 {
+            block[..4].copy_from_slice(&[0x00, 0x3C, 0x00, 0x38]);
+            block[4..8].fill(5);
+            block[8..12].fill(3);
+            block[12..16].fill(5 | (3 << 4));
+        }
+        let whole = q4k_token_gemm::repack_q4k_runs(&blocks, n, k).expect("one run a block");
+        let landed = k / 256 * 136;
+        assert_eq!(whole.len(), n * landed);
+        for (from, to) in [(0, 16), (16, 48), (48, 64), (0, 64)] {
+            let placed = transform
+                .of_units((from * row) as u64, &blocks[from * row..to * row], None)
+                .expect("whole tiles");
+            let (at, codes) = placed.data.expect("codes");
+            assert_eq!(at as usize, from * landed, "rows {from}..{to}");
+            assert_eq!(
+                *codes,
+                whole[from * landed..to * landed],
+                "rows {from}..{to}"
+            );
+            assert!(placed.scale.is_none() && placed.bias.is_none());
+        }
+        // a sub-scale of another value: not one run
+        blocks[4 + 144] = 6;
+        assert!(transform.of_units(0, &blocks[..16 * row], None).is_err());
+    }
+
+    /// **A SwiGLU's gate and up land as the whole repack of their whole interleave**, whatever runs they arrive in
+    /// ([`WeightFill::name_gate_up`]): runs of each half that end inside eight rows, one half far ahead of the other and
+    /// a half read whole all give `repack_q4k_runs(interleave_gate_up(gate, up))`; a run out of order is refused.
+    ///
+    /// **Mutation.** Lay the halves one after the other (no interleave), or lay a tile before both halves hold its
+    /// eight rows: the bytes differ from the whole repack.
+    #[test]
+    fn a_gate_and_up_land_as_their_whole_interleaved_repack() {
+        let (n, k) = (48_usize, 512_usize);
+        let row = k / 256 * 144;
+        let one_run = |seed: usize| {
+            let mut blocks: Vec<u8> = (0..row * n).map(|i| (i * 31 + seed) as u8).collect();
+            for block in blocks.as_chunks_mut::<144>().0 {
+                block[..4].copy_from_slice(&[0x00, 0x3C, 0x00, 0x38]);
+                block[4..8].fill(5);
+                block[8..12].fill(3);
+                block[12..16].fill(5 | (3 << 4));
+            }
+            blocks
+        };
+        let (gate, up) = (one_run(7), one_run(11));
+        let whole = q4k_token_gemm::repack_q4k_runs(
+            &q4k_token_gemm::interleave_gate_up(&gate, &up, n, k).expect("interleaved"),
+            2 * n,
+            k,
+        )
+        .expect("one run a block");
+        let landed = |fill: &mut WeightFill| match &fill.destinations["g"][0].into {
+            Landing::GateUp(pair, _) => {
+                let pair = pair.lock().expect("a pair");
+                match &pair.into {
+                    Landing::Host(bytes) => bytes.clone(),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let runs: [&[(usize, usize, usize)]; 2] = [
+            &[(0, 0, 5), (1, 0, 13), (0, 5, 24), (1, 13, 48), (0, 24, 48)],
+            &[(0, 0, 48), (1, 0, 3), (1, 3, 48)],
+        ];
+        for order in runs {
+            let mut fill = WeightFill::default();
+            fill.name_gate_up_into(
+                ("g", "u"),
+                Landing::Host(vec![0; whole.len()]),
+                (n, k),
+                Pull::Record,
+            )
+            .expect("named");
+            for &(half, from, to) in order {
+                let (name, bytes) = if half == 0 { ("g", &gate) } else { ("u", &up) };
+                fill.place(name, (from * row) as u64, &bytes[from * row..to * row])
+                    .expect("in order");
+            }
+            fill.finish().expect("whole");
+            assert_eq!(landed(&mut fill), whole, "{order:?}");
+        }
+        let mut fill = WeightFill::default();
+        fill.name_gate_up_into(
+            ("g", "u"),
+            Landing::Host(vec![0; whole.len()]),
+            (n, k),
+            Pull::Record,
+        )
+        .expect("named");
+        assert!(fill.place("g", row as u64, &gate[row..2 * row]).is_err());
+        fill.fill_with(&mut |name, _| {
+            Ok(Pulled::Bytes(if name == "g" {
+                gate.clone()
+            } else {
+                up.clone()
+            }))
+        })
+        .expect("read whole");
+        assert_eq!(landed(&mut fill), whole);
+    }
+
     /// **An FP8 record's row scales arrive after its stored rows and land as they come**: a run at the tail is scales
     /// at their own place, a run across the tail's start and a tail run of part of a scale are refused.
     #[test]
@@ -2624,7 +2915,7 @@ mod tests {
             .iter()
             .map(|d| match &d.into {
                 Landing::Host(bytes) => bytes.clone(),
-                Landing::Card(_) | Landing::Strided(_) => Vec::new(),
+                Landing::Card(_) | Landing::Strided(_) | Landing::GateUp(..) => Vec::new(),
             })
             .collect();
         assert!(
@@ -2639,7 +2930,7 @@ mod tests {
             .iter()
             .map(|d| match &d.into {
                 Landing::Host(bytes) => bytes.clone(),
-                Landing::Card(_) | Landing::Strided(_) => Vec::new(),
+                Landing::Card(_) | Landing::Strided(_) | Landing::GateUp(..) => Vec::new(),
             })
             .collect()
     }

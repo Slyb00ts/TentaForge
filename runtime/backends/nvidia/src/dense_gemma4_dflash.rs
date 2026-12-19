@@ -3041,7 +3041,7 @@ impl super::super::DenseEngine {
     /// The refusals above, or a driver refusal.
     pub(crate) fn attach_gemma4_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> R<()> {
         // a cut prompt pass captured its first segments for no drafter: it runs again from its first layer
-        self.gemma4_give_up_cut();
+        self.give_up_cut();
         let share = self
             .group
             .as_ref()
@@ -3124,7 +3124,7 @@ impl super::super::DenseEngine {
 
     /// **Takes Gemma 4's drafter away**: its captures leave the pass, so the recorded graphs (which name its buffers) go.
     pub(crate) fn detach_gemma4_drafter(&mut self) {
-        self.gemma4_give_up_cut();
+        self.give_up_cut();
         if let super::super::DenseProgram::Gemma4(gemma) = &mut self.program
             && gemma.drafter.take().is_some()
         {

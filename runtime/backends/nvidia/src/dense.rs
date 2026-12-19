@@ -53,6 +53,11 @@ use crate::row_staging::TableRuns;
 use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use tenta_schedule::shared_kv::RowsRead;
 
+#[path = "dense_layered.rs"]
+mod layered;
+use layered::LayeredProgram;
+pub(crate) use layered::{LAYERED_BLOCK_OFFSET, PROMPT_PASS_CUT};
+
 #[path = "dense_gemma4.rs"]
 mod gemma4;
 use gemma4::Gemma4Part;
@@ -61,12 +66,16 @@ pub(crate) use gemma4::drafter_table_registration_bytes;
 #[cfg(test)]
 pub(crate) use gemma4::test_drafter;
 pub(crate) use gemma4::{
-    GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, Gemma4Drafter, PROMPT_PASS_CUT,
-    drafter_allocations, gemma4_angle_table_pieces, gemma4_step_buffer_sizes, gemma4_weight_sizes,
+    GEMMA4_STAGED_PASS_REFUSED, Gemma4Drafter, drafter_allocations, gemma4_angle_table_pieces,
+    gemma4_step_buffer_sizes, gemma4_weight_sizes,
 };
 pub use gemma4::{
     gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes, gemma4_drafter_table_bytes,
 };
+
+#[path = "dense_muse_glimmer.rs"]
+pub(crate) mod muse_glimmer;
+use muse_glimmer::MuseGlimmerPart;
 
 type R<T> = Result<T, EngineError>;
 
@@ -904,23 +913,45 @@ enum DenseProgram {
     Llama(Box<LlamaPart>),
     /// Gemma 4's text forward pass (GGUF `gemma4`: E2B), [`gemma4`].
     Gemma4(Box<Gemma4Part>),
+    /// Muse Glimmer's text forward pass (GGUF `muse-glimmer`: the 30B), [`muse_glimmer`].
+    MuseGlimmer(Box<MuseGlimmerPart>),
 }
 
 impl DenseProgram {
-    /// The model's shape (Gemma 4's: the pool's figures, [`Gemma4Part`]).
-    fn shape(&self) -> &DenseShape {
+    /// **The layered program this is** (Gemma 4's and Muse Glimmer's: a pool laid out by lanes,
+    /// [`layered::LayeredProgram`]); `None` for the Llama-family program, a pool of one lane.
+    fn layered(&self) -> Option<&dyn LayeredProgram> {
         match self {
-            Self::Llama(llama) => &llama.shape,
-            Self::Gemma4(gemma) => gemma.shape(),
+            Self::Llama(_) => None,
+            Self::Gemma4(gemma) => Some(gemma.as_ref()),
+            Self::MuseGlimmer(muse) => Some(muse.as_ref()),
         }
     }
 
-    /// **The refusal of a road Gemma 4's program does not take** (`what`, named), `Ok` for every other program.
-    fn refuse_for_gemma4(&self, what: &str) -> R<()> {
+    /// **Whether the program cuts a lone prompt pass at a layer's end** (ABI 80, `layered`'s `PromptCut`): Gemma 4's.
+    fn cuts_by_layers(&self) -> bool {
+        matches!(self, Self::Gemma4(_))
+    }
+
+    /// The model's shape (a layered program's: the pool's figures, [`layered::LayeredProgram::dense_shape`]).
+    fn shape(&self) -> &DenseShape {
+        match self {
+            Self::Llama(llama) => &llama.shape,
+            Self::Gemma4(gemma) => gemma.dense_shape(),
+            Self::MuseGlimmer(muse) => muse.dense_shape(),
+        }
+    }
+
+    /// **The refusal of a road a layered program does not take** (`what`, named), `Ok` for the Llama-family program.
+    fn refuse_for_layered(&self, what: &str) -> R<()> {
         match self {
             Self::Llama(_) => Ok(()),
             Self::Gemma4(_) => Err(EngineError(format!(
                 "Gemma 4's program on this engine takes no {what}"
+            ))),
+            Self::MuseGlimmer(_) => Err(EngineError(format!(
+                "{} {what} on this engine",
+                muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED
             ))),
         }
     }
@@ -929,27 +960,23 @@ impl DenseProgram {
     /// program, whose E4M3 cache is [`DenseEngine::set_kv_e4m3`]'s.
     fn gemma4_codes(&self) -> bool {
         match self {
-            Self::Llama(_) => false,
+            Self::Llama(_) | Self::MuseGlimmer(_) => false,
             Self::Gemma4(gemma) => gemma.codes(),
         }
     }
 
-    /// **The lanes a seat's table holds a region of each** (Gemma 4's, `KvRows::lanes`): one for every other
+    /// **The lanes a seat's table holds a region of each** (a layered program's, `KvRows::lanes`): one for every other
     /// program.
     fn lanes(&self) -> usize {
-        match self {
-            Self::Llama(_) => 1,
-            Self::Gemma4(gemma) => gemma.lanes(),
-        }
+        self.layered()
+            .map_or(1, |program| program.layered_lanes().lanes())
     }
 
-    /// **The lanes Gemma 4's pool is laid out by** (`KvRows::lanes`); `None` for every other program, a pool of
-    /// one lane.
+    /// **The lanes a layered program's pool is laid out by** (`KvRows::lanes`); `None` for every other program, a pool
+    /// of one lane.
     fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
-        match self {
-            Self::Llama(_) => None,
-            Self::Gemma4(gemma) => Some(gemma.kv_lanes()),
-        }
+        self.layered()
+            .map(|program| program.layered_lanes().kv_lanes())
     }
 
     /// The query heads of an attention layer.
@@ -977,18 +1004,19 @@ impl DenseProgram {
         match self {
             Self::Llama(llama) => llama.kernels.flash_decode.as_ref(),
             Self::Gemma4(gemma) => Some(gemma.full_attention()),
+            Self::MuseGlimmer(muse) => Some(muse.full_attention()),
         }
     }
 
     /// **The decode grid of a step whose longest row holds `longest` positions**: the splits a key head the one-row
-    /// attention launches, the widest any layer's plan needs at its own key/value heads (Gemma 4's two attentions each
-    /// at theirs; a layer launches at most its own plan's splits); 0 without a one-row attention.
+    /// attention launches, the widest any layer's plan needs at its own key/value heads (a layered program's two
+    /// attentions each at theirs; a layer launches at most its own plan's splits); 0 without a one-row attention.
     fn decode_grid(&self, longest: u32) -> u32 {
-        match self {
-            Self::Llama(_) => self.flash_decode().map_or(0, |fd| {
+        match self.layered() {
+            None => self.flash_decode().map_or(0, |fd| {
                 crate::engine::flash_decode_grid(&fd.plan, self.kv_heads(), longest)
             }),
-            Self::Gemma4(gemma) => gemma.decode_grid(longest),
+            Some(program) => program.decode_grid(longest),
         }
     }
 
@@ -996,7 +1024,7 @@ impl DenseProgram {
     fn prompt_flash(&self) -> Option<&Function> {
         match self {
             Self::Llama(llama) => llama.kernels.prompt_flash.as_ref(),
-            Self::Gemma4(_) => None,
+            Self::Gemma4(_) | Self::MuseGlimmer(_) => None,
         }
     }
 
@@ -1005,6 +1033,7 @@ impl DenseProgram {
         match self {
             Self::Llama(llama) => &llama.kernels.greedy_pick,
             Self::Gemma4(gemma) => gemma.greedy_pick(),
+            Self::MuseGlimmer(muse) => muse.greedy_pick(),
         }
     }
 
@@ -1013,15 +1042,16 @@ impl DenseProgram {
         match self {
             Self::Llama(llama) => &llama.kernels.chain_ids,
             Self::Gemma4(gemma) => gemma.chain_ids(),
+            Self::MuseGlimmer(muse) => muse.chain_ids(),
         }
     }
 
-    /// Drops the f16 pool's one-row decode attention (Gemma 4's program streams nothing, so it keeps its own).
+    /// Drops the f16 pool's one-row decode attention (a layered program streams nothing, so it keeps its own).
     #[cfg(test)]
     fn drop_flash_decode(&mut self) {
         match self {
             Self::Llama(llama) => llama.kernels.flash_decode = None,
-            Self::Gemma4(_) => {}
+            Self::Gemma4(_) | Self::MuseGlimmer(_) => {}
         }
     }
 }
@@ -1253,7 +1283,7 @@ pub struct DenseEngine {
     pass_firsts: Vec<u32>,
     /// **The groups of equal-length runs of a packed prompt pass in flight** ([`Self::step_prompt_runs`]): empty for
     /// every other pass, whose seats all carry `last_per_seat` rows.
-    pass_groups: Vec<gemma4::RunGroup>,
+    pass_groups: Vec<layered::RunGroup>,
     /// **The head rows of the mixed pass in flight** ([`Self::step_runs`]), the pass's rows whose logits `head_logits`
     /// answers in order, each with its row of the logits buffer; empty for every other pass.
     mixed_heads: Vec<(usize, usize)>,
@@ -1287,8 +1317,8 @@ pub struct DenseEngine {
     /// **The engine's place in a tensor group** ([`Self::cut_rank`]); `None` on one card.
     group: Option<DenseRank>,
     /// **A lone prompt pass cut at a layer's end** (ABI 80, Gemma 4's program): the pass a cut left, the layers the pass
-    /// being queued runs, and one layer's time on the last cut ([`gemma4::PromptCut`]).
-    prompt_cut: gemma4::PromptCut,
+    /// being queued runs, and one layer's time on the last cut ([`layered::PromptCut`]).
+    prompt_cut: layered::PromptCut,
 }
 
 /// The tiling of a product of `n` rows for `m` tokens: [`kquant_gemm::product_tiling`], except that a decode
@@ -2009,7 +2039,7 @@ impl DenseEngine {
             _small_steps: small_steps,
             _class_accounts: class_accounts,
             group: None,
-            prompt_cut: gemma4::PromptCut::default(),
+            prompt_cut: layered::PromptCut::default(),
         })
     }
 
@@ -2032,6 +2062,22 @@ impl DenseEngine {
     #[must_use]
     pub const fn runs_gemma4(&self) -> bool {
         matches!(self.program, DenseProgram::Gemma4(_))
+    }
+
+    /// **Whether the engine runs Muse Glimmer's program** ([`DenseProgram::MuseGlimmer`]).
+    #[must_use]
+    pub const fn runs_muse_glimmer(&self) -> bool {
+        matches!(self.program, DenseProgram::MuseGlimmer(_))
+    }
+
+    /// **Whether the engine runs a layered program** (Gemma 4's or Muse Glimmer's: a pool laid out by lanes, weights
+    /// held as the program's cut placed them).
+    #[must_use]
+    pub const fn runs_layered(&self) -> bool {
+        matches!(
+            self.program,
+            DenseProgram::Gemma4(_) | DenseProgram::MuseGlimmer(_)
+        )
     }
 
     /// Writes table region `region`'s block-table row (pool block ids of its positions, in order; a region is
@@ -2094,7 +2140,7 @@ impl DenseEngine {
                     .zip(row)
                     .any(|(cell, block)| u32::from_le_bytes(*cell) != *block))
         {
-            self.gemma4_give_up_cut();
+            self.give_up_cut();
         }
         self.table_entries[region] = row.len();
         for (cell, block) in self.tables[at..at + 4 * row.len()]
@@ -2117,7 +2163,7 @@ impl DenseEngine {
     pub fn write_lane_origin(&mut self, region: usize, origin: u32) -> R<()> {
         self.check_region(region, 0)?;
         if self.origins[region] != origin && self.cut_holds_seat(region / self.lanes.max(1)) {
-            self.gemma4_give_up_cut();
+            self.give_up_cut();
         }
         self.origins[region] = origin;
         Ok(())
@@ -2134,20 +2180,19 @@ impl DenseEngine {
     /// sequence slices (ADR-0049 amendment of 2026-12-12), whose pool block holds the rank's sixteen rows of it.
     #[must_use]
     pub fn table_block_positions(&self) -> usize {
-        match &self.program {
-            DenseProgram::Gemma4(gemma) => gemma.table_block_positions(),
-            DenseProgram::Llama(_) => crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
-        }
+        self.program.layered().map_or(
+            crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+            LayeredProgram::table_block_positions,
+        )
     }
 
     /// **The slices of the widest kind's cut** (`Gemma4Part::widest_slices`): one for any program but a sliced Gemma 4
     /// rank's.
     #[must_use]
     pub fn widest_slices(&self) -> usize {
-        match &self.program {
-            DenseProgram::Gemma4(gemma) => gemma.widest_slices(),
-            DenseProgram::Llama(_) => 1,
-        }
+        self.program
+            .layered()
+            .map_or(1, LayeredProgram::widest_slices)
     }
 
     /// **The bytes one block takes in one pool** (a layer's keys or its values): the kernels' own block
@@ -2371,7 +2416,7 @@ impl DenseEngine {
         longest: usize,
     ) -> R<()> {
         self.program
-            .refuse_for_gemma4("streamed key/value history")?;
+            .refuse_for_layered("streamed key/value history")?;
         let attention = dense_attention(&self.card, &self.program, &self.limits);
         self.kv.make_rings(
             (attention, &self.stream, self.ledger.as_ref()),
@@ -2405,7 +2450,7 @@ impl DenseEngine {
         part_rows: u32,
         rings_now: bool,
     ) -> R<()> {
-        let in_place = self.runs_gemma4();
+        let in_place = self.runs_layered();
         if in_place && self.graph_set.recorded() > 0 {
             return Err(EngineError(
                 "a store read in place is made before the first decode graph is recorded".into(),
@@ -2429,7 +2474,7 @@ impl DenseEngine {
         // **a store read in place is read staged by a lone prompt's pass** (`staged_reads`): windows of one split of the
         // window's longest row each, of the full layers' key heads, mapped while a seat is promised past the card
         if in_place
-            && let DenseProgram::Gemma4(gemma) = &self.program
+            && let Some(gemma) = self.program.layered()
             && let Some((_, _, kv_heads, head)) = gemma.full_lane()
         {
             let longest = u32::try_from(self.limits.max_blocks)
@@ -2536,7 +2581,7 @@ impl DenseEngine {
         ask: &tenta_pool_runtime::deep_queue::DiskStoreAsk,
         ring_most: u32,
     ) -> R<()> {
-        self.program.refuse_for_gemma4("key/value disk tier")?;
+        self.program.refuse_for_layered("key/value disk tier")?;
         crate::engine::tier_store::open_store_as_the_tier_of(self, table, ask, ring_most)
     }
 
@@ -2637,7 +2682,7 @@ impl DenseEngine {
         if self.kv_e4m3.is_some() {
             return Ok(());
         }
-        self.program.refuse_for_gemma4("E4M3 key/value cache")?;
+        self.program.refuse_for_layered("E4M3 key/value cache")?;
         // the store's slots are laid out at the pool's block bytes when the engine begins to stream
         if self.kv.streams() {
             return Err(EngineError(
@@ -2769,7 +2814,7 @@ impl DenseEngine {
             }
         };
         let row = if self.read == RowsRead::Last && !self.pass_groups.is_empty() {
-            gemma4::RunGroup::logit_row(&self.pass_groups, row).ok_or_else(|| {
+            layered::RunGroup::logit_row(&self.pass_groups, row).ok_or_else(|| {
                 EngineError(format!(
                     "row {row} has no logits: the last step was a packed prompt pass answering each run's last row"
                 ))
@@ -2883,7 +2928,7 @@ impl DenseEngine {
         for (row, params) in picks {
             let row = *row as usize;
             let packed = (self.read == RowsRead::Last && !self.pass_groups.is_empty())
-                .then(|| gemma4::RunGroup::logit_row(&self.pass_groups, row));
+                .then(|| layered::RunGroup::logit_row(&self.pass_groups, row));
             let logit_row = match packed {
                 Some(found) => found,
                 None => (row % per == per - 1).then_some(row / per),
@@ -2968,7 +3013,7 @@ impl DenseEngine {
     fn plan_staged_pass(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
         let lanes = self.lanes;
         let target = target_of(&self.card)?;
-        let DenseProgram::Gemma4(gemma) = &self.program else {
+        let Some(gemma) = self.program.layered() else {
             return Ok(());
         };
         let full = gemma.full_lane();
@@ -3038,9 +3083,8 @@ impl DenseEngine {
                 }
             });
         };
-        let ring = |lane: usize| match &self.program {
-            DenseProgram::Gemma4(gemma) if lanes > 1 => gemma
-                .kv_lanes()
+        let ring = |lane: usize| match self.program.kv_lanes() {
+            Some(kv_lanes) if lanes > 1 => kv_lanes
                 .lanes()
                 .get(lane)
                 .is_some_and(|lane| lane.window.is_some()),
@@ -3050,7 +3094,7 @@ impl DenseEngine {
         // lane no row of the step holds a block of
         let ring_rows = (0..lanes)
             .map(|lane| {
-                let DenseProgram::Gemma4(gemma) = &self.program else {
+                let Some(gemma) = self.program.layered() else {
                     return Ok(None);
                 };
                 if !ring(lane) {
@@ -3097,8 +3141,8 @@ impl DenseEngine {
                 .map_err(fail)?;
         }
         if lanes > 1 {
-            let DenseProgram::Gemma4(gemma) = &self.program else {
-                return Err("a pool of several lanes outside Gemma 4's program".into());
+            let Some(gemma) = self.program.layered() else {
+                return Err("a pool of several lanes outside a layered program".into());
             };
             let step = gemma.step_lanes(&b.table);
             for (lane, ring_row) in ring_rows.iter().enumerate() {
@@ -3202,7 +3246,7 @@ impl DenseEngine {
     pub fn set_half_prompt_attention(&mut self, on: bool) -> R<()> {
         if on {
             self.program
-                .refuse_for_gemma4("half-probability prompt attention")?;
+                .refuse_for_layered("half-probability prompt attention")?;
         }
         if on && self.has_flash_decode() {
             self.half_prompt = true;
@@ -3344,7 +3388,7 @@ impl DenseEngine {
     /// **A prompt pass over runs of different lengths** (`runs[i]` rows of one seat at consecutive positions, the runs
     /// in row order, every seat once), each run's last row's logits answered ([`Self::logits`] numbers a row as the pass
     /// does): Gemma 4's program where it [`gemma4::Gemma4Part::packs_prompt_runs`]. Each group of consecutive runs of one
-    /// length takes the attention as a pass of that length alone (`gemma4::RunGroup`), and every other launch is a row's
+    /// length takes the attention as a pass of that length alone (`layered::RunGroup`), and every other launch is a row's
     /// own, so each run's rows are the bits its chunk answers alone. Runs of one length are the ordinary pass
     /// ([`Self::step_reading`]).
     ///
@@ -3424,7 +3468,7 @@ impl DenseEngine {
                 let logit = if self.pass_groups.is_empty() {
                     head / per
                 } else {
-                    gemma4::RunGroup::logit_row(&self.pass_groups, head).unwrap_or(usize::MAX)
+                    layered::RunGroup::logit_row(&self.pass_groups, head).unwrap_or(usize::MAX)
                 };
                 (head, logit)
             })
@@ -3472,10 +3516,10 @@ impl DenseEngine {
     /// on one card, under the exact prompt attention.
     #[must_use]
     pub fn packs_prompt_runs(&self) -> bool {
-        let packs = match &self.program {
-            DenseProgram::Gemma4(gemma) => gemma.packs_prompt_runs(),
-            DenseProgram::Llama(_) => false,
-        };
+        let packs = self
+            .program
+            .layered()
+            .is_some_and(LayeredProgram::packs_prompt_runs);
         packs && self.group.is_none() && !self.half_prompt
     }
 
@@ -3567,7 +3611,7 @@ impl DenseEngine {
         self.read = read;
         self.mixed_heads.clear();
         self.pass_groups = match runs {
-            Some(runs) => gemma4::RunGroup::of_runs(runs)?,
+            Some(runs) => layered::RunGroup::of_runs(runs)?,
             None => Vec::new(),
         };
         self.pass_firsts = starts;
@@ -3580,7 +3624,7 @@ impl DenseEngine {
         // a seat, or names the kept seat (ABI 80); on a tensor group every rank queues the same rows
         let segment = self.prompt_segment();
         if self.pass_gives_up_cut(rows, per_seat, prompt) {
-            self.gemma4_give_up_cut();
+            self.give_up_cut();
         }
         // Gemma 4's drafter: where the pass captures, and its waiting appends queued ahead of a pass that is not a prompt's
         self.gemma4_drafter_before_pass(rows, prompt, segment)?;
@@ -3919,6 +3963,9 @@ impl DenseEngine {
         let llama = match &self.program {
             DenseProgram::Llama(llama) => llama,
             DenseProgram::Gemma4(gemma) => return self.gemma4_launches(gemma, m, per_seat),
+            DenseProgram::MuseGlimmer(muse) => {
+                return self.muse_glimmer_launches(muse, m, per_seat);
+            }
         };
         let DenseShape {
             hidden,

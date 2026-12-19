@@ -1,0 +1,1438 @@
+// =============================================================================
+// File: dense_muse_glimmer.rs
+// Description: Muse Glimmer 1.5 30B's text decoder as a program of the dense engine (`DenseProgram::MuseGlimmer`,
+//              profile kind 18 `muse-glimmer-text`, ADR-0016 amendment of 2026-12-19): its rank share, its layers read
+//              off the resident metadata (every matrix a one-run `Q4_K` plane repacked for the per-token INT8 product,
+//              the q|k|v|gate and gate|up planes fused), its kernels, its step buffers and its pricing. The pool, its
+//              lanes and rings, the angle table and the attention are the layered programs' (`dense_layered.rs`).
+// Example: let cut = DenseEngine::cut_muse_glimmer(&card, &metadata, limits, (true, None))?;
+// =============================================================================
+
+//! **What the program reads.** Meta's INT4 `Q4_K` GGUF, kept as stored: every matrix `Q4_K` whose every super-block is
+//! one affine run of 256 (the quantization-aware-trained weights), every norm and gain `F32`. Each matrix is repacked at
+//! its arrival into the runs `q4k_token_gemm` reads ([`WeightForm::Q4kRuns`]); a block that is not one run (unsloth's
+//! re-rounded `UD-Q4_K_XL`) is refused by row and block as it lands. A layer's query, key, value and output-gate rows
+//! lie in one plane of `q + 2 kv + gate` rows (8,704 on the 30B: q at row 0, k at 4,096, v at 4,352, the gate at 4,608),
+//! read by one product of the attention norm's codes; its feed-forward's gate and up rows in one plane of `2 ff` rows
+//! (39,936) laid by `interleave_gate_up` (a 16-row tile the gate's eight rows over the up's same eight) before the run
+//! repack ([`WeightFill::name_gate_up`]), the layout the SwiGLU epilogue reads.
+//!
+//! **Every product is the per-token INT8 one** (meta's `INT8a`, the owner's default of 2026-12-19): the 3090's
+//! `q4k_token_gemm` tile (`evidence/TF-P02-141/sm86-decode-chain-cut-20261219.md`) fed by its fused norm quantisers
+//! (`token_norm_quantize`'s entry, plain and sandwich norms). The SwiGLU is the gate|up product's
+//! `TileEpilogue::Silu` at every token count; the attention's output gate is the gate rows' `TileEpilogue::Sigmoid` in a
+//! pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens and `token_sigmoid_gate_quantize` over the fused plane's gate rows
+//! past it. A gated epilogue raises each token's maximum into its word (one memset of every layer's words a step), and
+//! the next product (o_proj, down) quantises those rows itself (`TileInput::Rows`) up to
+//! [`ROWS_INPUT_TOKENS_MOST`] tokens, past it reads the codes of `q4k_token_quantize_known`: the same bits either way
+//! ([`muse_glimmer_step_plan`]). The exact road (`f32` activations) has no `Q4_K` product here and is refused by name at
+//! the load ([`MUSE_GLIMMER_EXACT_REFUSED`]).
+//!
+//! **A rank's share** ([`MuseGlimmerShare`]): the layer code takes its query heads, key/value heads, projected heads and
+//! feed-forward columns from it, never from the block. One card is the whole share; a tensor group's ranks (the 3090's
+//! TP2 and TP4 grid, ADR-0049 amendment of 2026-12-19) take theirs from [`rank_heads`] and `feed_forward_shares`.
+//!
+//! **The forward pass is not written yet**: a step is refused by name ([`MUSE_GLIMMER_STEP_NOT_WRITTEN`]); the cut, the
+//! weights' fill, the kernels and every buffer are the program's, priced as the build holds them.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use tenta_execution_artifact::{
+    CONSTANTS_SPAN_KIND, MUSE_GLIMMER_F32, MUSE_GLIMMER_FULL_ATTENTION, MUSE_GLIMMER_PAIRS_HALVES,
+    MUSE_GLIMMER_PAIRS_INTERLEAVED, MUSE_GLIMMER_Q4_K, MuseGlimmerMetadata, ResidentMetadata,
+    ResidentMetadataSource, WEIGHTS_SPAN_KIND,
+};
+use tenta_pool_runtime::KvRows;
+use tenta_schedule::rotary::half_frequencies;
+use tenta_schedule::shared_kv::skip_from;
+use tenta_tensor_parallel::partition::{AttentionPlace, attention_places, feed_forward_shares};
+
+use super::layered::{
+    AngleTable, LAYERED_BLOCK_OFFSET, LayeredLanes, LayeredProgram, angle_table, angle_table_bytes,
+    decode_grid_of, lane_table_blocks, layer_lanes, layered_flash, layered_pools, words,
+};
+use super::{DenseBuffers, DenseEngine, DenseProgram, DenseShape, R};
+use crate::driver::{Card, DeviceBuffer, Function, LoadedModule};
+use crate::emitter::kernels::gemma4_kernels::ActivationBlocks;
+use crate::emitter::kernels::q4k_token_gemm::{
+    RUN_TILE_BYTES, TileEpilogue, TileInput, TokenNorm, q4k_token_gemm, q4k_token_quantize_known,
+    tile_launch_config, token_norm_quantize, token_sigmoid_gate_quantize,
+};
+use crate::emitter::kernels::{elementwise, greedy_pick, kquant_gemm, muse_glimmer_kernels};
+use crate::engine::{
+    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode, e, fail,
+    flash_decode_allocation, flash_decode_bytes, held, load_kernel, target_of,
+};
+use crate::kernel::Target;
+use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
+
+/// **The refusal of a Muse Glimmer step** while its forward pass is not written (stage 1 of TF-P02-141): the engine is
+/// cut, filled and priced, and refuses every pass by this sentence.
+pub(crate) const MUSE_GLIMMER_STEP_NOT_WRITTEN: &str = "a Muse Glimmer step is not written yet";
+
+/// **The refusal of the exact road on Muse Glimmer's program** (`--prompt-precision exact`, `--decode-precision
+/// exact`): its matrices are read by the per-token INT8 product alone, and no `f32`-activation `Q4_K` product is built
+/// on this road.
+pub(crate) const MUSE_GLIMMER_EXACT_REFUSED: &str = "Muse Glimmer's program reads its Q4_K matrices with per-token INT8 \
+     activations (meta's INT8a) alone: the exact road (f32 activations) has no Q4_K product on NVIDIA";
+
+/// **The refusal of a road below the card** (a store, the disk tier, a staged pass) on Muse Glimmer's program, until its
+/// forward pass is written and served over them.
+pub(crate) const MUSE_GLIMMER_ROAD_REFUSED: &str = "Muse Glimmer's program takes no";
+
+/// The elements a pool row's place is a whole number of.
+const KV_ALIGN_ELEMENTS: u32 = 8;
+
+/// The columns of one `Q4_K` run and the bytes a row of it arrives in.
+const RUN: (u32, u32) = (256, 144);
+
+/// **The bytes a row of `k` columns lands in as one-run tiles** ([`WeightForm::Q4kRuns`]): 136 a run.
+const fn runs_row_bytes(k: u32) -> u64 {
+    k as u64 / RUN.0 as u64 * (RUN_TILE_BYTES as u64 / 16)
+}
+
+/// **The tilings of the per-token INT8 tile the program loads**, `(row tiles, token groups)`: the sm_86 report's decode
+/// tilings (four row tiles over one or two groups of eight tokens) and its prompt tiling (eight by eight)
+/// (`evidence/TF-P02-141/sm86-q4k-token-tile-*.md`). Every tiling answers the same bits (the tile's integer sums), so the
+/// choice by a pass's rows ([`product_tiling`]) moves no bit.
+pub(crate) const MUSE_TILINGS: [(u32, usize); 3] = [(4, 1), (4, 2), (8, 8)];
+
+/// **The tiling of a product over `m` tokens** ([`MUSE_TILINGS`]): one group of eight up to eight tokens, two up to
+/// sixteen, the prompt tile past them.
+pub(crate) const fn product_tiling(m: u32) -> (u32, usize) {
+    if m <= 8 {
+        MUSE_TILINGS[0]
+    } else if m <= 16 {
+        MUSE_TILINGS[1]
+    } else {
+        MUSE_TILINGS[2]
+    }
+}
+
+/// **The most tokens of a pass whose gated rows the next product quantises itself** (`TileInput::Rows`, at
+/// [`ROWS_TILING`]); past them the codes tile reads `q4k_token_quantize_known`'s codes, and the attention's gate is the
+/// fused plane's gate rows behind `token_sigmoid_gate_quantize`. The sm_86 report's rule (the rows tile is level with the
+/// codes tile and its quantiser to four tokens and behind from eight); both roads answer the same bits.
+pub(crate) const ROWS_INPUT_TOKENS_MOST: u32 = 4;
+
+/// The tiling of the tile that quantises its own rows (`r8_g1`, the report's decode tiling of that input).
+pub(crate) const ROWS_TILING: (u32, usize) = (8, 1);
+
+/// **One per-token INT8 tile the program loads**: its tiling, what it writes and what it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MuseTile {
+    pub(crate) tiling: (u32, usize),
+    pub(crate) epilogue: TileEpilogue,
+    pub(crate) input: TileInput,
+}
+
+impl MuseTile {
+    const fn codes(tiling: (u32, usize), epilogue: TileEpilogue) -> Self {
+        Self {
+            tiling,
+            epilogue,
+            input: TileInput::Codes,
+        }
+    }
+}
+
+/// **Every tile the program loads**: the plain and the SwiGLU tile reading codes at each of [`MUSE_TILINGS`], the
+/// sigmoid gate's at the decode tiling, and the plain tile reading a gated epilogue's rows at [`ROWS_TILING`].
+pub(crate) const MUSE_TILES: [MuseTile; 8] = [
+    MuseTile::codes(MUSE_TILINGS[0], TileEpilogue::Plain),
+    MuseTile::codes(MUSE_TILINGS[1], TileEpilogue::Plain),
+    MuseTile::codes(MUSE_TILINGS[2], TileEpilogue::Plain),
+    MuseTile::codes(MUSE_TILINGS[0], TileEpilogue::Silu),
+    MuseTile::codes(MUSE_TILINGS[1], TileEpilogue::Silu),
+    MuseTile::codes(MUSE_TILINGS[2], TileEpilogue::Silu),
+    MuseTile::codes(MUSE_TILINGS[0], TileEpilogue::Sigmoid),
+    MuseTile {
+        tiling: ROWS_TILING,
+        epilogue: TileEpilogue::Plain,
+        input: TileInput::Rows,
+    },
+];
+
+/// **The rows of a layer's plane a product reads.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MusePlane {
+    /// The q|k|v|gate plane's q, k and v rows (its first `q + 2 kv`): a pass whose gate is its own product.
+    QueryKeyValue,
+    /// The whole q|k|v|gate plane: a pass whose gate rows are quantised by `token_sigmoid_gate_quantize`.
+    QueryKeyValueGate,
+    /// The q|k|v|gate plane's gate rows (from `q + 2 kv`, whole 16-row tiles), under the sigmoid epilogue.
+    Gate,
+    Output,
+    /// The interleaved gate|up plane, under the SwiGLU epilogue.
+    GateUp,
+    Down,
+    /// The untied head (after the last layer's sandwich, whose norm is the output norm).
+    Head,
+}
+
+/// **One launch of a pass**, in the order [`muse_glimmer_step_plan`] lays them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MuseLaunch {
+    /// The step's one memset of every layer's maximum words, which the gated epilogues raise.
+    ZeroMaxima,
+    /// The word table's rows gathered, the weightless embedding norm written back, the first attention norm quantised.
+    Entry,
+    /// A product of `plane` by `tile`.
+    Product {
+        plane: MusePlane,
+        tile: MuseTile,
+    },
+    /// The q and k norms (the q gain 3.87, ADR-0016 amendment), the rotation by the block's pairs on a rotating layer,
+    /// and the key/value rows written to the pool.
+    HeadPrep,
+    /// The attention over the layer's lane (its window on a sliding layer).
+    Attention,
+    /// The fused plane's gate rows over the attended rows, sigmoid-gated and quantised (`token_sigmoid_gate_quantize`).
+    SigmoidGateQuantize,
+    /// The SwiGLU's rows quantised by their raised maxima (`q4k_token_quantize_known`).
+    KnownQuantize,
+    /// A post norm added to the residual, then the next norm quantised (the last layer's next norm the output norm).
+    Sandwich,
+    /// The head's `m · z`, one multiply after its product.
+    LogitScale,
+    Pick,
+}
+
+/// **The launches of a pass of `m` tokens over `layers` layers**: one memset of the maximum words, the entry, each
+/// layer's attention and feed-forward, the head and the pick. A pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens gates
+/// the attention in the gate rows' epilogue and reads both gated rows by the rows tile; a wider one runs the fused plane
+/// whole, the sigmoid gate's quantiser and the known-maximum quantiser before the codes tile.
+pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
+    use MuseLaunch::{
+        Attention, Entry, HeadPrep, KnownQuantize, LogitScale, Pick, Product, Sandwich,
+        SigmoidGateQuantize, ZeroMaxima,
+    };
+    let tiling = product_tiling(m);
+    let codes = |epilogue| MuseTile::codes(tiling, epilogue);
+    let rows = MuseTile {
+        tiling: ROWS_TILING,
+        epilogue: TileEpilogue::Plain,
+        input: TileInput::Rows,
+    };
+    let product = |plane, tile| Product { plane, tile };
+    let few = m <= ROWS_INPUT_TOKENS_MOST;
+    let mut plan = vec![ZeroMaxima, Entry];
+    for _ in 0..layers {
+        if few {
+            plan.extend([
+                product(MusePlane::QueryKeyValue, codes(TileEpilogue::Plain)),
+                HeadPrep,
+                Attention,
+                product(MusePlane::Gate, codes(TileEpilogue::Sigmoid)),
+                product(MusePlane::Output, rows),
+            ]);
+        } else {
+            plan.extend([
+                product(MusePlane::QueryKeyValueGate, codes(TileEpilogue::Plain)),
+                HeadPrep,
+                Attention,
+                SigmoidGateQuantize,
+                product(MusePlane::Output, codes(TileEpilogue::Plain)),
+            ]);
+        }
+        plan.extend([
+            Sandwich,
+            product(MusePlane::GateUp, codes(TileEpilogue::Silu)),
+        ]);
+        if few {
+            plan.push(product(MusePlane::Down, rows));
+        } else {
+            plan.extend([
+                KnownQuantize,
+                product(MusePlane::Down, codes(TileEpilogue::Plain)),
+            ]);
+        }
+        plan.push(Sandwich);
+    }
+    plan.extend([
+        product(MusePlane::Head, codes(TileEpilogue::Plain)),
+        LogitScale,
+        Pick,
+    ]);
+    plan
+}
+
+/// **A rank's share of the model** (one card: the whole): the query heads it attends, the key/value heads it caches,
+/// the heads whose output columns (and output-gate rows) it projects, its sequence slice of its key-head group, and the
+/// feed-forward columns its gate, up and down products hold. The layer code reads its widths here and nowhere else.
+///
+/// **Row-parallel inputs** (ADR-0049 amendment of 2026-12-19, rule 3): the attention output projection reads the
+/// [`AttentionPlace::output`] heads' columns of the gated row and the down projection the [`Self::feed_forward`] columns
+/// of the SwiGLU's row; their quantisers read those columns alone, so each takes one INT8 scale over the rank's slice
+/// (on one card, the whole row) and the product's partial sums are scaled by it in the epilogue, before a group's
+/// all-reduce. A column-parallel input (the attention norm's and the feed-forward norm's row, the head's) is the whole
+/// residual row every rank holds, one scale a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MuseGlimmerShare {
+    /// This rank and the group's ranks (`0` of `1` on one card).
+    pub(crate) rank: usize,
+    pub(crate) ranks: usize,
+    /// The heads this rank attends, caches and projects ([`rank_heads`]).
+    pub(crate) attention: AttentionPlace,
+    /// The feed-forward columns of this rank (`feed_forward_shares` over runs of 256: on four ranks of the 30B,
+    /// 4,864, 5,120, 4,864 and 5,120).
+    pub(crate) feed_forward: Range<usize>,
+    /// The width of a head (128 on every layer).
+    pub(crate) head_width: u32,
+}
+
+/// **The heads rank `rank` of `ranks` takes of `block`'s attention**: the shared partition's place
+/// (`tenta_tensor_parallel::partition::attention_places`), a key-head split up to the key heads and past them (the 30B's
+/// four ranks over two key heads) a grid of key-head groups cut in sequence slices, group `k` the ranks `{2k, 2k + 1}`.
+///
+/// # Errors
+/// A rank past the group, or a group the shared partition refuses.
+pub(crate) fn rank_heads(
+    block: &MuseGlimmerMetadata,
+    ranks: usize,
+    rank: usize,
+) -> R<AttentionPlace> {
+    attention_places(
+        block.query_heads as usize,
+        block.kv_heads as usize,
+        block.head_width as usize,
+        ranks,
+    )
+    .map_err(|error| EngineError(format!("Muse Glimmer's heads over {ranks} ranks: {error}")))?
+    .into_iter()
+    .nth(rank)
+    .ok_or_else(|| EngineError(format!("rank {rank} is past a group of {ranks}")))
+}
+
+impl MuseGlimmerShare {
+    /// **The whole model**, one card's share.
+    ///
+    /// # Errors
+    /// A block the shared partition refuses.
+    pub(crate) fn whole(block: &MuseGlimmerMetadata) -> R<Self> {
+        Self::of(block, 1, 0)
+    }
+
+    /// **Rank `rank`'s share of a group of `ranks`**: its heads ([`rank_heads`]) and its feed-forward columns, whole
+    /// runs of 256 (`feed_forward_shares` at the product's 16-row tile).
+    ///
+    /// # Errors
+    /// A rank past the group, or a width the shared partition refuses.
+    pub(crate) fn of(block: &MuseGlimmerMetadata, ranks: usize, rank: usize) -> R<Self> {
+        let attention = rank_heads(block, ranks, rank)?;
+        let feed_forward = feed_forward_shares(block.feed_forward as usize, 16, ranks)
+            .map_err(|error| {
+                EngineError(format!(
+                    "Muse Glimmer's feed-forward over {ranks} ranks: {error}"
+                ))
+            })?
+            .into_iter()
+            .nth(rank)
+            .ok_or_else(|| EngineError(format!("rank {rank} is past a group of {ranks}")))?;
+        Ok(Self {
+            rank,
+            ranks,
+            attention,
+            feed_forward,
+            head_width: block.head_width,
+        })
+    }
+
+    /// **The rank whose slice records this rank's slice is folded with** (a key-head group of two sequence slices): the
+    /// other slice of the pair, `(rank & 1) ^ 1` within it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the 3090's tensor group (TF-P02-141) folds its slices by it"
+        )
+    )]
+    pub(crate) const fn peer_slice(&self) -> usize {
+        (self.rank & 1) ^ 1
+    }
+
+    /// The query heads this rank attends.
+    pub(crate) const fn query_heads(&self) -> u32 {
+        (self.attention.query.end - self.attention.query.start) as u32
+    }
+
+    /// The key/value heads this rank caches.
+    pub(crate) const fn kv_heads(&self) -> u32 {
+        (self.attention.key.end - self.attention.key.start) as u32
+    }
+
+    /// The heads whose output columns and output-gate rows this rank projects.
+    pub(crate) const fn projected_heads(&self) -> u32 {
+        (self.attention.output.end - self.attention.output.start) as u32
+    }
+
+    /// The feed-forward columns this rank holds.
+    pub(crate) const fn feed_forward_width(&self) -> u32 {
+        (self.feed_forward.end - self.feed_forward.start) as u32
+    }
+
+    /// **The rows of the q|k|v|gate plane and where each part begins**: `(rows, key, value, gate)` (on one card of the
+    /// 30B: 8,704, 4,096, 4,352 and 4,608).
+    pub(crate) const fn query_plane(&self) -> (u32, u32, u32, u32) {
+        let head = self.head_width;
+        let (queries, keys) = (self.query_heads() * head, self.kv_heads() * head);
+        let gate = queries + 2 * keys;
+        (
+            gate + self.projected_heads() * head,
+            queries,
+            queries + keys,
+            gate,
+        )
+    }
+}
+
+/// **A one-run `Q4_K` plane on the card** ([`WeightForm::Q4kRuns`]): `n` rows of `k` columns in the per-token tile's
+/// runs, read by `q4k_token_gemm` as its `w`.
+#[expect(
+    dead_code,
+    reason = "the forward pass (stage 2 of TF-P02-141) reads the weights and their width"
+)]
+pub(crate) struct RunsPlane {
+    pub(crate) weights: DeviceBuffer,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+}
+
+/// **One layer of the program**: its attention kind and rotation, its place in the pool (lane, slot, element offset in a
+/// row), its four planes and its six vectors.
+#[expect(
+    dead_code,
+    reason = "the forward pass (stage 2 of TF-P02-141) reads every field"
+)]
+pub(crate) struct MuseGlimmerLayerPlanes {
+    /// A sliding layer attends the last `window` positions (a ring lane); a full layer every earlier one.
+    pub(crate) sliding: bool,
+    /// Whether the layer rotates its queries and keys (a sliding layer; a full layer is NoPE).
+    pub(crate) rotates: bool,
+    pub(crate) lane: usize,
+    pub(crate) slot: usize,
+    pub(crate) offset: u32,
+    /// The q|k|v|gate plane ([`MuseGlimmerShare::query_plane`]).
+    pub(crate) query: RunsPlane,
+    /// The attention output projection: the hidden rows over the projected heads' columns.
+    pub(crate) output: RunsPlane,
+    /// The gate|up plane: the share's gate and up rows interleaved eight by eight (`interleave_gate_up`).
+    pub(crate) gate_up: RunsPlane,
+    /// The down projection: the hidden rows over the share's feed-forward columns.
+    pub(crate) down: RunsPlane,
+    pub(crate) attention_norm: DeviceBuffer,
+    /// `attn_q_norm`'s gain (the 30B's 3.87 a value: the query's `qk_scale_factor`, ADR-0016 amendment's paragraph).
+    pub(crate) query_gain: DeviceBuffer,
+    /// `attn_k_norm`'s gain (1 a value in the 30B).
+    pub(crate) key_gain: DeviceBuffer,
+    pub(crate) post_attention_norm: DeviceBuffer,
+    pub(crate) feed_forward_norm: DeviceBuffer,
+    pub(crate) post_feed_forward_norm: DeviceBuffer,
+}
+
+/// **The program's kernels**, every one built for the card's target: the 3090's per-token INT8 tiles ([`MUSE_TILES`])
+/// and its quantisers, the word gather of the table's stored rows, the row gathers, the head's multiplier, the pick and
+/// the chained ids, and the layered programs' attention over heads of 128.
+#[expect(
+    dead_code,
+    reason = "the forward pass (stage 2 of TF-P02-141) launches every kernel"
+)]
+pub(crate) struct MuseGlimmerKernels {
+    _modules: Vec<Arc<LoadedModule>>,
+    /// `x = rms(x)` (the weightless embedding norm) written back, then the first layer's attention norm, quantised.
+    pub(crate) entry_norm: Function,
+    /// `rms(x) · gain`, quantised: a layer's feed-forward norm and the output norm before the head.
+    pub(crate) norm: Function,
+    /// `x += rms(u, 1e-8) · post_gain` written back, then `rms(x) · gain`, quantised: after each output and down product.
+    pub(crate) sandwich: Function,
+    /// The attention's output gate `attn · sigmoid(gate)` over the fused plane's gate rows, quantised for the output
+    /// projection: a pass past [`ROWS_INPUT_TOKENS_MOST`] tokens.
+    pub(crate) sigmoid_gate: Function,
+    /// The quantiser of a known maximum: the SwiGLU's rows past [`ROWS_INPUT_TOKENS_MOST`] tokens.
+    pub(crate) quantize_known: Function,
+    /// Each of [`MUSE_TILES`].
+    pub(crate) tiles: Vec<(MuseTile, Function)>,
+    /// The word table's stored `Q4_K` rows gathered as `f32` (`kquant_q4k_gather_f32`).
+    pub(crate) word_gather: Function,
+    pub(crate) gather_rows: Function,
+    pub(crate) gather_last: Function,
+    /// The head's `m · z`, one multiply after its product ([`muse_glimmer_kernels`]).
+    pub(crate) logit_scale: Function,
+    pub(crate) greedy_pick: Function,
+    pub(crate) chain_ids: Function,
+    /// The attention of every layer (heads of 128, 32 over 2 on one card), windowed: a sliding layer at its window, a
+    /// full layer at 0.
+    pub(crate) attention: FlashDecode,
+}
+
+impl MuseGlimmerKernels {
+    /// The kernels for a share of `query_heads` over `kv_heads` heads of `head_width` on `card` at `limits`.
+    fn load(
+        card: &Arc<Card>,
+        (head_width, query_heads, kv_heads): (u32, u32, u32),
+        limits: &EngineLimits,
+    ) -> R<Self> {
+        let t = target_of(card)?;
+        let mut keep = Vec::new();
+        let attention = layered_flash(
+            card,
+            (head_width, query_heads, kv_heads),
+            (true, false, false),
+            ActivationBlocks::F32,
+            limits,
+            &mut keep,
+        )?;
+        let mut load = |kernel| load_kernel(card, e(kernel)?, &mut keep);
+        let tiles = MUSE_TILES
+            .iter()
+            .map(|&tile| {
+                let (
+                    (row_tiles, groups),
+                    MuseTile {
+                        epilogue, input, ..
+                    },
+                ) = (tile.tiling, tile);
+                // the builder asserts its stages fit a block: a tiling whose stages do not is refused by name first
+                tile_launch_config(RUN.0, 16, 1, row_tiles, groups, input).map_err(|refusal| {
+                    EngineError(format!("Muse Glimmer's tile {tile:?}: {refusal:?}"))
+                })?;
+                Ok((
+                    tile,
+                    load(q4k_token_gemm(t, row_tiles, groups, epilogue, input))?,
+                ))
+            })
+            .collect::<R<Vec<_>>>()?;
+        Ok(Self {
+            entry_norm: load(token_norm_quantize(t, TokenNorm::Entry))?,
+            norm: load(token_norm_quantize(t, TokenNorm::Plain))?,
+            sandwich: load(token_norm_quantize(t, TokenNorm::Sandwich))?,
+            sigmoid_gate: load(token_sigmoid_gate_quantize(t))?,
+            quantize_known: load(q4k_token_quantize_known(t))?,
+            tiles,
+            word_gather: load(kquant_gemm::q4k_embedding_gather(t))?,
+            gather_rows: load(elementwise::gather_indexed_rows_f32(t))?,
+            gather_last: load(elementwise::gather_last_rows_f32(t))?,
+            logit_scale: load(muse_glimmer_kernels::muse_glimmer_logit_scale_f32(t))?,
+            greedy_pick: load(greedy_pick::greedy_pick_f32(t))?,
+            chain_ids: load(elementwise::chain_ids_u32(t))?,
+            attention,
+            _modules: keep,
+        })
+    }
+}
+
+/// **The widths the program cuts its step buffers by**, a share's ([`MuseGlimmerShare`]): the hidden width, the attended,
+/// cached and projected heads of one head width, the feed-forward columns and the vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MuseGlimmerWidths {
+    hidden: u32,
+    head_width: u32,
+    query_heads: u32,
+    kv_heads: u32,
+    projected_heads: u32,
+    feed_forward: u32,
+    vocabulary: u32,
+    layers: u32,
+}
+
+impl MuseGlimmerWidths {
+    /// The widths of `share` of `block`.
+    fn of(block: &MuseGlimmerMetadata, share: &MuseGlimmerShare) -> Self {
+        Self {
+            hidden: block.hidden,
+            head_width: block.head_width,
+            query_heads: share.query_heads(),
+            kv_heads: share.kv_heads(),
+            projected_heads: share.projected_heads(),
+            feed_forward: share.feed_forward_width(),
+            vocabulary: block.vocabulary,
+            layers: u32::try_from(block.layers.len()).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The widest row a product reads (its `K`): the hidden width, the projected heads' or the feed-forward columns.
+    fn widest_k(&self) -> u32 {
+        self.hidden
+            .max(self.projected_heads * self.head_width)
+            .max(self.feed_forward)
+    }
+}
+
+/// The step buffers of [`MuseGlimmerBuffers`], one a field in its order.
+const MUSE_GLIMMER_BUFFERS: usize = 13;
+
+/// **The program's step buffers**: the residual row and the update a product writes, the q|k|v|gate product's rows, the
+/// prepared queries, the attended rows, the SwiGLU's rows, the per-token INT8 codes, run sums and scales one quantiser
+/// writes and one product reads, every layer's maximum words (its sigmoid gate's and its SwiGLU's, a token each, zeroed
+/// by one memset a step), a pass's angle rows, the attention's workspace and lane 0's origins.
+#[expect(
+    dead_code,
+    reason = "the forward pass (stage 2 of TF-P02-141) reads every buffer but the origins"
+)]
+struct MuseGlimmerBuffers {
+    x: DeviceBuffer,
+    update: DeviceBuffer,
+    planes: DeviceBuffer,
+    query: DeviceBuffer,
+    attention: DeviceBuffer,
+    gate_up: DeviceBuffer,
+    codes: DeviceBuffer,
+    sums: DeviceBuffer,
+    scales: DeviceBuffer,
+    maxima: DeviceBuffer,
+    angles: DeviceBuffer,
+    work: DeviceBuffer,
+    origins: DeviceBuffer,
+}
+
+impl MuseGlimmerBuffers {
+    /// The buffers of `sizes` ([`buffer_sizes`]) at the widest word, in its order, each with its tail past `floor`.
+    fn new(
+        card: &Arc<Card>,
+        floor: &[u64; MUSE_GLIMMER_BUFFERS],
+        sizes: &[u64; MUSE_GLIMMER_BUFFERS],
+        tails: &mut held::StepTails,
+    ) -> R<Self> {
+        let mut buffers = floor
+            .iter()
+            .zip(sizes)
+            .map(|(low, bytes)| tails.zeros(card, *low, *bytes));
+        let mut next =
+            || -> R<DeviceBuffer> { buffers.next().ok_or("a step buffer past the sizes")? };
+        Ok(Self {
+            x: next()?,
+            update: next()?,
+            planes: next()?,
+            query: next()?,
+            attention: next()?,
+            gate_up: next()?,
+            codes: next()?,
+            sums: next()?,
+            scales: next()?,
+            maxima: next()?,
+            angles: next()?,
+            work: next()?,
+            origins: next()?,
+        })
+    }
+}
+
+/// **The bytes of [`MuseGlimmerBuffers`]' buffers for `rows` rows**, in its fields' order: the one definition the build
+/// allocates them by and the working set prices them by. The attention's workspace is `target`'s at `limits`, or the
+/// widest target's where none is named.
+fn buffer_sizes(
+    widths: &MuseGlimmerWidths,
+    limits: &EngineLimits,
+    target: Option<Target>,
+    rows: usize,
+) -> [u64; MUSE_GLIMMER_BUFFERS] {
+    let rows = rows as u64;
+    let floats = |n: u32| u64::from(n) * 4 * rows;
+    let MuseGlimmerWidths {
+        hidden,
+        head_width,
+        query_heads,
+        kv_heads,
+        projected_heads,
+        feed_forward,
+        layers,
+        ..
+    } = *widths;
+    let plane = query_heads * head_width + 2 * kv_heads * head_width + projected_heads * head_width;
+    let widest_k = u64::from(widths.widest_k());
+    let work = match target {
+        Some(t) => flash_decode_allocation(t, head_width, query_heads, kv_heads, limits),
+        None => flash_decode_bytes(head_width, query_heads, kv_heads, limits),
+    }
+    .max(16);
+    [
+        floats(hidden),
+        floats(hidden),
+        floats(plane),
+        floats(query_heads * head_width),
+        floats(query_heads * head_width),
+        // the SwiGLU epilogue's rows: one a feed-forward column
+        floats(feed_forward),
+        // the codes: a byte an element of the widest `K`, 16-byte pieces
+        widest_k * rows,
+        // the run sums: an `f32` a run of the widest `K`
+        widest_k / u64::from(RUN.0) * 4 * rows,
+        // the scales: an `f32` a token
+        4 * rows,
+        // the maximum words: two a layer a token (the sigmoid gate's and the SwiGLU's)
+        2 * u64::from(layers) * 4 * rows,
+        floats(head_width),
+        work,
+        floats(1),
+    ]
+}
+
+/// **Every step buffer a dense engine running Muse Glimmer's program allocates at its build**, for the text shape
+/// `shape` and its `block` (one card's share) under `limits` on `target` (the widest target's attention workspace where
+/// `None`), each at `rows` rows: the program's ([`buffer_sizes`]), each lane past the first's ([`LayeredLanes`]) and the
+/// engine's own ([`DenseBuffers`]); what the working set prices as the pass scratch. `None` for a shape that states no
+/// key/value rows or a block the shared partition refuses.
+pub(crate) fn muse_glimmer_step_buffer_sizes(
+    shape: &tenta_core_types::ModelShape,
+    block: &MuseGlimmerMetadata,
+    limits: &EngineLimits,
+    target: Option<Target>,
+    rows: usize,
+) -> Option<Vec<u64>> {
+    let share = MuseGlimmerShare::whole(block).ok()?;
+    let widths = MuseGlimmerWidths::of(block, &share);
+    let lanes = KvRows::of(shape)?.lanes();
+    let stride = |lane: usize| lane_table_blocks(&lanes, lane, limits, 1);
+    let at = EngineLimits {
+        max_rows: rows,
+        ..*limits
+    };
+    let mut sizes = buffer_sizes(&widths, limits, target, rows).to_vec();
+    for lane in 1..lanes.lanes().len() {
+        sizes.extend(super::layered::lane_buffer_sizes(&at, stride(lane)?));
+    }
+    sizes.extend(DenseBuffers::sizes(&at, widths.vocabulary, stride(0)?));
+    Some(sizes)
+}
+
+/// **The angle table Muse Glimmer's program holds in mapped host memory** ([`AngleTable`]): the rotating layers' one
+/// table at every position `limits`' block table reaches (the full layers rotate nothing); host bytes the working set's
+/// host part prices.
+pub(crate) fn muse_glimmer_angle_table_pieces(
+    block: &MuseGlimmerMetadata,
+    limits: &EngineLimits,
+) -> [u64; 1] {
+    let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+    [angle_table_bytes(block.head_width, positions)]
+}
+
+/// **The plane a layer's matrix lies in**, by its source name: `(layer, 0)` for the q|k|v|gate plane, `(layer, 1)` for
+/// the gate|up plane, `None` for a matrix of its own.
+fn fused_plane(name: &str) -> Option<(usize, u8)> {
+    let (index, suffix) = name.strip_prefix("blk.")?.split_once('.')?;
+    let plane = match suffix {
+        "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_gate.weight" => 0,
+        "ffn_gate.weight" | "ffn_up.weight" => 1,
+        _ => return None,
+    };
+    Some((index.parse().ok()?, plane))
+}
+
+/// **The weights Muse Glimmer's program uploads, a buffer each**, from the manifest's records as the build cuts them:
+/// the word table's `Q4_K` rows as stored, every other matrix in its one-run tiles (136 bytes a run a row), a layer's
+/// q|k|v|gate and gate|up matrices summed into their one plane each, and every `F32` vector. `None` for a record of
+/// another encoding or shape.
+pub(crate) fn muse_glimmer_weight_sizes(
+    tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
+) -> Option<Vec<u64>> {
+    let mut sizes = Vec::with_capacity(tensors.len());
+    let mut planes = std::collections::BTreeMap::<(usize, u8), u64>::new();
+    for source in tensors {
+        match source.encoding {
+            MUSE_GLIMMER_F32 => sizes.push(source.length),
+            MUSE_GLIMMER_Q4_K if source.name == "token_embd.weight" => sizes.push(source.length),
+            MUSE_GLIMMER_Q4_K => {
+                let [k, n] = [0, 1].map(|axis| source.dimensions.get(axis).copied());
+                let (k, n) = (u32::try_from(k?).ok()?, n?);
+                if !k.is_multiple_of(RUN.0) {
+                    return None;
+                }
+                let landed = n.checked_mul(runs_row_bytes(k))?;
+                match fused_plane(&source.name) {
+                    Some(plane) => *planes.entry(plane).or_default() += landed,
+                    None => sizes.push(landed),
+                }
+            }
+            _ => return None,
+        }
+    }
+    sizes.extend(planes.into_values());
+    Some(sizes)
+}
+
+/// **Muse Glimmer's own part of a dense engine** ([`DenseProgram::MuseGlimmer`]).
+#[expect(
+    dead_code,
+    reason = "the forward pass (stage 2 of TF-P02-141) reads the tables, the norms and the constants"
+)]
+pub(super) struct MuseGlimmerPart {
+    kernels: MuseGlimmerKernels,
+    /// The rank's share of the model (one card: the whole).
+    share: MuseGlimmerShare,
+    layers: Vec<MuseGlimmerLayerPlanes>,
+    /// The word table's `Q4_K` rows as stored (`kquant_q4k_gather_f32` reads them).
+    word_table: DeviceBuffer,
+    /// The untied head (`output.weight`): the vocabulary's rows over the hidden width, one-run tiles.
+    head: RunsPlane,
+    output_norm: DeviceBuffer,
+    /// The rotating layers' angles at every position the table reaches.
+    angles: AngleTable,
+    /// [`MUSE_GLIMMER_PAIRS_INTERLEAVED`] (a GGUF: pairs `(2i, 2i + 1)`) or [`MUSE_GLIMMER_PAIRS_HALVES`]: the head
+    /// preparation reads it (the rows stay as the file lays them).
+    rotary_pairs: u32,
+    window: u32,
+    pitch: u32,
+    epsilon: f32,
+    post_epsilon: f32,
+    /// The head's multiplier `m` (`logit_scale`), one multiply after the head's product.
+    logit_scale: f32,
+    skip_from: usize,
+    buffers: MuseGlimmerBuffers,
+    lanes: LayeredLanes,
+    shape: DenseShape,
+}
+
+impl LayeredProgram for MuseGlimmerPart {
+    fn dense_shape(&self) -> &DenseShape {
+        &self.shape
+    }
+
+    fn layered_lanes(&self) -> &LayeredLanes {
+        &self.lanes
+    }
+
+    fn step_origins(&self) -> &DeviceBuffer {
+        &self.buffers.origins
+    }
+
+    fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn skip_from(&self) -> usize {
+        self.skip_from
+    }
+
+    fn query_heads(&self) -> u32 {
+        self.share.query_heads()
+    }
+
+    /// A pool of halves.
+    fn element_bytes(&self) -> usize {
+        2
+    }
+
+    /// The first full layer's lane, pool pair, key heads and head width.
+    fn full_lane(&self) -> Option<(usize, usize, u32, u32)> {
+        self.layers
+            .iter()
+            .find(|layer| !layer.sliding)
+            .map(|layer| {
+                (
+                    layer.lane,
+                    layer.slot,
+                    self.share.kv_heads(),
+                    self.share.head_width,
+                )
+            })
+    }
+
+    fn full_attention(&self) -> &FlashDecode {
+        &self.kernels.attention
+    }
+
+    /// The one attention's grid (every layer's heads are one width and count).
+    fn decode_grid(&self, longest: u32) -> u32 {
+        let kv_heads = self.share.kv_heads();
+        decode_grid_of(
+            [
+                (&self.kernels.attention, kv_heads),
+                (&self.kernels.attention, kv_heads),
+            ],
+            longest,
+        )
+    }
+
+    fn greedy_pick(&self) -> &Function {
+        &self.kernels.greedy_pick
+    }
+
+    fn chain_ids(&self) -> &Function {
+        &self.kernels.chain_ids
+    }
+
+    fn table_block_positions(&self) -> usize {
+        CUDA_POOL_BLOCK_POSITIONS as usize
+    }
+
+    fn widest_slices(&self) -> usize {
+        1
+    }
+
+    /// No packed prompt pass while the forward pass is not written.
+    fn packs_prompt_runs(&self) -> bool {
+        false
+    }
+}
+
+/// **The records of a Muse Glimmer image**, each held to its span, encoding and dimensions as the profile keeps it.
+struct Records<'a> {
+    metadata: &'a ResidentMetadata,
+}
+
+impl Records<'_> {
+    fn source(&self, name: &str) -> R<&ResidentMetadataSource> {
+        self.metadata
+            .sources
+            .iter()
+            .find(|source| source.name == name)
+            .ok_or_else(|| EngineError(format!("the Muse Glimmer image has no `{name}`")))
+    }
+
+    /// **The arriving bytes of the `Q4_K` matrix `name`**, held to `rows` rows of `columns` columns row-major in the
+    /// weights span; a matrix of another encoding refused by tensor and encoding.
+    fn matrix(&self, name: &str, rows: u32, columns: u32) -> R<usize> {
+        let source = self.source(name)?;
+        if source.destination_encoding != MUSE_GLIMMER_Q4_K {
+            return Err(EngineError(format!(
+                "`{name}` is stored in encoding {}: Muse Glimmer's program reads Q4_K matrices of one-run super-blocks \
+                 alone",
+                source.destination_encoding
+            )));
+        }
+        let length = u64::from(rows) * u64::from(columns / RUN.0) * u64::from(RUN.1);
+        if source.destination_span != WEIGHTS_SPAN_KIND
+            || source.destination_rows != rows
+            || source.destination_columns != columns
+            || source.destination_row_padding != 0
+            || !columns.is_multiple_of(RUN.0)
+            || !rows.is_multiple_of(16)
+            || source.destination_length != length
+        {
+            return Err(EngineError(format!(
+                "`{name}` is not {rows} rows of {columns} Q4_K columns row-major in the weights span, whole 16-row tiles"
+            )));
+        }
+        usize::try_from(length).map_err(fail)
+    }
+
+    /// **The `F32` vector `name` of `count` values on the card**, allocated unwritten and named in `fill`.
+    fn vector_on(
+        &self,
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        name: &str,
+        count: u32,
+    ) -> R<DeviceBuffer> {
+        let source = self.source(name)?;
+        let bytes = count as usize * 4;
+        if source.destination_span != CONSTANTS_SPAN_KIND
+            || source.destination_encoding != MUSE_GLIMMER_F32
+            || source.destination_length != bytes as u64
+        {
+            return Err(EngineError(format!(
+                "`{name}` is not {count} F32 values in the constants span"
+            )));
+        }
+        let buffer = held::weight_of(card, bytes)?;
+        fill.name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::F32s))?;
+        Ok(buffer)
+    }
+
+    /// **The one-run plane of `parts`** (each a matrix's name and rows, in the plane's row order) over `columns`, on the
+    /// card: allocated unwritten, each matrix named in `fill` at its rows' place, repacked as it arrives.
+    fn plane(
+        &self,
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        parts: &[(String, u32)],
+        columns: u32,
+    ) -> R<RunsPlane> {
+        let row_bytes = usize::try_from(runs_row_bytes(columns)).map_err(fail)?;
+        let rows: u32 = parts.iter().map(|(_, rows)| rows).sum();
+        let weights = held::weight_of(card, rows as usize * row_bytes)?;
+        let mut at = 0;
+        for (name, part) in parts {
+            self.matrix(name, *part, columns)?;
+            let length = *part as usize * row_bytes;
+            fill.name(
+                name,
+                &weights,
+                (at, length),
+                (WeightForm::Q4kRuns { k: columns }, Pull::Record),
+            )?;
+            at += length;
+        }
+        Ok(RunsPlane {
+            weights,
+            n: rows,
+            k: columns,
+        })
+    }
+}
+
+impl Records<'_> {
+    /// **The SwiGLU's gate|up plane** of `gate` and `up` (`rows` rows of `columns` each) on the card: allocated
+    /// unwritten, both matrices named in `fill` as one interleaved plane ([`WeightFill::name_gate_up`]).
+    fn gate_up_plane(
+        &self,
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        (gate, up): (&str, &str),
+        (rows, columns): (u32, u32),
+    ) -> R<RunsPlane> {
+        let row_bytes = usize::try_from(runs_row_bytes(columns)).map_err(fail)?;
+        self.matrix(gate, rows, columns)?;
+        self.matrix(up, rows, columns)?;
+        let weights = held::weight_of(card, 2 * rows as usize * row_bytes)?;
+        fill.name_gate_up(
+            (gate, up),
+            &weights,
+            (0, rows as usize, columns as usize),
+            Pull::Record,
+        )?;
+        Ok(RunsPlane {
+            weights,
+            n: 2 * rows,
+            k: columns,
+        })
+    }
+}
+
+impl DenseEngine {
+    /// **Muse Glimmer's program cut, for its weights to be placed as they arrive** ([`EngineCut`]): every buffer
+    /// allocated and the engine assembled on `card` under `limits`, its matrices named in the cut's fill as one-run
+    /// planes (the q|k|v|gate and gate|up planes fused), its word table as stored and its vectors as `f32`; a pool of
+    /// halves laid out by the shape's lanes (`KvRows::lanes`, the sliding layers' rings), a pair a slot, whole or under
+    /// the one byte budget (`one_budget`), its step buffers' tails past `scratch_floor`'s rows grown from `P`. Nothing
+    /// is read from the image's spans: every record arrives into the fill.
+    ///
+    /// One card's share alone: a tensor group's ranks are the 3090's to cut ([`MuseGlimmerShare::of`]).
+    ///
+    /// # Errors
+    /// Limits that hold no step, metadata without a Muse Glimmer block that admits, a pool whose rows the program does
+    /// not place, a record missing or of another encoding or shape, or a driver refusal.
+    pub(crate) fn cut_muse_glimmer(
+        card: &Arc<Card>,
+        metadata: &ResidentMetadata,
+        limits: EngineLimits,
+        (one_budget, scratch_floor): (bool, Option<usize>),
+    ) -> R<EngineCut<Self>> {
+        let weights_held = held::Held::open(card, held::HeldKind::Weights);
+        let steps_held = held::Held::open(card, held::HeldKind::Steps);
+        let t = target_of(card)?;
+        if limits.seats == 0 || limits.max_rows == 0 || limits.max_blocks == 0 {
+            return Err(EngineError(format!("limits {limits:?} hold no step")));
+        }
+        let block = metadata
+            .muse_glimmer
+            .as_ref()
+            .ok_or("a Muse Glimmer image carries the Muse Glimmer text block")?;
+        block
+            .admit()
+            .map_err(|error| EngineError(format!("the Muse Glimmer block: {error}")))?;
+        if ![MUSE_GLIMMER_PAIRS_INTERLEAVED, MUSE_GLIMMER_PAIRS_HALVES]
+            .contains(&block.rotary_pairs)
+        {
+            return Err(EngineError(format!(
+                "the Muse Glimmer block names rotary pairs {}, neither interleaved nor halves",
+                block.rotary_pairs
+            )));
+        }
+        let share = MuseGlimmerShare::whole(block)?;
+        let rows =
+            KvRows::of(&metadata.shape).ok_or("the Muse Glimmer shape states no key/value rows")?;
+        let lanes = rows.lanes();
+        let count = block.layers.len();
+        let lane_slots = layer_lanes(&rows, &lanes, count)?;
+        let pitch = u32::try_from(rows.row_elements()).map_err(fail)?;
+        // a block is placed in 64 bits ([`LAYERED_BLOCK_OFFSET`]): its bytes one 32-bit word, the pool's blocks the
+        // table's
+        if !pitch.is_multiple_of(KV_ALIGN_ELEMENTS)
+            || u64::from(pitch) * CUDA_POOL_BLOCK_POSITIONS as u64 * 2 >= 1 << 32
+            || limits.pool_blocks > LAYERED_BLOCK_OFFSET.addressable_blocks(&[])
+        {
+            return Err(EngineError(format!(
+                "Muse Glimmer's pool rows take a pitch of whole {KV_ALIGN_ELEMENTS}-element pieces, a block under 2^32 \
+                 bytes and the blocks a table addresses, not a pitch of {pitch} over {} blocks",
+                limits.pool_blocks
+            )));
+        }
+        let (hidden, head) = (block.hidden, block.head_width);
+        if !hidden.is_multiple_of(RUN.0) || block.sliding_window == 0 {
+            return Err(EngineError(format!(
+                "Muse Glimmer's program reads a hidden width of whole 256-column runs beside a window, not {hidden}"
+            )));
+        }
+        let records = Records { metadata };
+        let mut fill = WeightFill::default();
+        let (query_rows, _, _, _) = share.query_plane();
+        let (queries, keys, projected) = (
+            share.query_heads() * head,
+            share.kv_heads() * head,
+            share.projected_heads() * head,
+        );
+        let feed_forward = share.feed_forward_width();
+        let mut layers = Vec::with_capacity(count);
+        for ((index, row), &(lane, slot)) in block.layers.iter().enumerate().zip(&lane_slots) {
+            let name = |suffix: &str| format!("blk.{index}.{suffix}");
+            let place = rows
+                .place(index)
+                .filter(|place| place.width == keys as usize)
+                .ok_or("a Muse Glimmer layer has no place of its width in the pool's rows")?;
+            if !place.offset.is_multiple_of(KV_ALIGN_ELEMENTS as usize) {
+                return Err(EngineError(format!(
+                    "layer {index}: its place begins at element {}, not at a whole {KV_ALIGN_ELEMENTS}-element piece",
+                    place.offset
+                )));
+            }
+            let query = records.plane(
+                card,
+                &mut fill,
+                &[
+                    (name("attn_q.weight"), queries),
+                    (name("attn_k.weight"), keys),
+                    (name("attn_v.weight"), keys),
+                    (name("attn_gate.weight"), projected),
+                ],
+                hidden,
+            )?;
+            debug_assert_eq!(query.n, query_rows);
+            layers.push(MuseGlimmerLayerPlanes {
+                sliding: row.attention != MUSE_GLIMMER_FULL_ATTENTION,
+                rotates: row.rotates != 0,
+                lane,
+                slot,
+                offset: u32::try_from(place.offset).map_err(fail)?,
+                query,
+                output: records.plane(
+                    card,
+                    &mut fill,
+                    &[(name("attn_output.weight"), hidden)],
+                    projected,
+                )?,
+                gate_up: records.gate_up_plane(
+                    card,
+                    &mut fill,
+                    (&name("ffn_gate.weight"), &name("ffn_up.weight")),
+                    (feed_forward, hidden),
+                )?,
+                down: records.plane(
+                    card,
+                    &mut fill,
+                    &[(name("ffn_down.weight"), hidden)],
+                    feed_forward,
+                )?,
+                attention_norm: records.vector_on(
+                    card,
+                    &mut fill,
+                    &name("attn_norm.weight"),
+                    hidden,
+                )?,
+                query_gain: records.vector_on(
+                    card,
+                    &mut fill,
+                    &name("attn_q_norm.weight"),
+                    head,
+                )?,
+                key_gain: records.vector_on(card, &mut fill, &name("attn_k_norm.weight"), head)?,
+                post_attention_norm: records.vector_on(
+                    card,
+                    &mut fill,
+                    &name("post_attention_norm.weight"),
+                    hidden,
+                )?,
+                feed_forward_norm: records.vector_on(
+                    card,
+                    &mut fill,
+                    &name("ffn_norm.weight"),
+                    hidden,
+                )?,
+                post_feed_forward_norm: records.vector_on(
+                    card,
+                    &mut fill,
+                    &name("post_ffw_norm.weight"),
+                    hidden,
+                )?,
+            });
+        }
+        // the word table's rows as stored, gathered a token at a time (a run of rows of any length lands as it is)
+        let vocabulary = block.vocabulary;
+        let table_bytes = records.matrix("token_embd.weight", vocabulary, hidden)?;
+        let word_table = held::weight_of(card, table_bytes)?;
+        fill.name(
+            "token_embd.weight",
+            &word_table,
+            (0, table_bytes),
+            (
+                WeightForm::Plain {
+                    step: RUN.1,
+                    k: hidden,
+                },
+                Pull::Record,
+            ),
+        )?;
+        let head_plane = records.plane(
+            card,
+            &mut fill,
+            &[("output.weight".to_owned(), vocabulary)],
+            hidden,
+        )?;
+        let output_norm = records.vector_on(card, &mut fill, "output_norm.weight", hidden)?;
+        let kernels =
+            MuseGlimmerKernels::load(card, (head, share.query_heads(), share.kv_heads()), &limits)?;
+        let widths = MuseGlimmerWidths::of(block, &share);
+        let tiles = vec![1; lanes.lanes().len()];
+        let stride = |lane: usize| {
+            lane_table_blocks(&lanes, lane, &limits, 1)
+                .ok_or_else(|| EngineError(format!("lane {lane} is past the pool's lanes")))
+        };
+        let mut tails =
+            held::StepTails::new(scratch_floor.unwrap_or(limits.max_rows), limits.max_rows);
+        let floor = EngineLimits {
+            max_rows: tails.floor_rows().min(limits.max_rows),
+            ..limits
+        };
+        let at = |rows: usize| buffer_sizes(&widths, &limits, Some(t), rows);
+        let buffers =
+            MuseGlimmerBuffers::new(card, &at(floor.max_rows), &at(limits.max_rows), &mut tails)?;
+        let layered_lanes = LayeredLanes::cut(card, &lanes, tiles, (&floor, &limits), &mut tails)?;
+        let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+        let frequencies = half_frequencies(head as usize, f32::from_bits(block.rope_base_bits));
+        let shape = DenseShape {
+            layers: lanes.width(),
+            hidden,
+            q_heads: share.query_heads(),
+            kv_heads: 1,
+            head_dim: pitch,
+            rope_base: f32::from_bits(block.rope_base_bits),
+            eps: f32::from_bits(block.epsilon_bits),
+            feed_forward,
+            vocabulary,
+        };
+        let part = MuseGlimmerPart {
+            kernels,
+            share,
+            layers,
+            word_table,
+            head: head_plane,
+            output_norm,
+            angles: AngleTable::mapped(card, &words(&angle_table(&frequencies, positions)))?,
+            rotary_pairs: block.rotary_pairs,
+            window: block.sliding_window,
+            pitch,
+            epsilon: f32::from_bits(block.epsilon_bits),
+            post_epsilon: f32::from_bits(block.post_epsilon_bits),
+            logit_scale: f32::from_bits(block.logit_scale_bits),
+            skip_from: skip_from(&metadata.shape).unwrap_or(count),
+            buffers,
+            lanes: layered_lanes,
+            shape,
+        };
+        let mut maps = Vec::new();
+        let (pools, pool_arena) = layered_pools(
+            card,
+            lanes.width(),
+            (pitch as usize, part.element_bytes()),
+            &limits,
+            (one_budget, false),
+            &mut maps,
+        )?;
+        let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?, &mut tails)?;
+        // every buffer is cut and nothing is launched: the weights are written into `fill` before anything reads them
+        let mut engine = Self::assemble(
+            card,
+            limits,
+            DenseProgram::MuseGlimmer(Box::new(part)),
+            (pools, maps),
+            (buffers, None, tails),
+            (weights_held, steps_held),
+        )?;
+        engine.pool_arena = pool_arena;
+        Ok(EngineCut::of(engine, fill))
+    }
+
+    /// **Queues Muse Glimmer's forward pass** for `m` rows of `per_seat` a seat: refused by name until it is written
+    /// ([`MUSE_GLIMMER_STEP_NOT_WRITTEN`]), before anything is launched.
+    pub(super) fn muse_glimmer_launches(
+        &self,
+        muse: &MuseGlimmerPart,
+        m: u32,
+        _per_seat: usize,
+    ) -> R<()> {
+        // the pass's launches are laid ([`muse_glimmer_step_plan`]); stage 2 of TF-P02-141 walks them
+        let plan = muse_glimmer_step_plan(m, muse.layers.len());
+        debug_assert_eq!(plan.first(), Some(&MuseLaunch::ZeroMaxima));
+        Err(EngineError(MUSE_GLIMMER_STEP_NOT_WRITTEN.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenta_execution_artifact::muse_glimmer_30b_block;
+
+    /// **The 30B's shares**: one card is the whole (32 query heads over 2, an 8,704-row q|k|v|gate plane with k at 4,096,
+    /// v at 4,352 and the gate at 4,608, 19,968 feed-forward columns); a pair splits the two key heads; four ranks are the
+    /// grid of two key-head groups by two slices (each rank 16 query heads over its group's one key head, eight projected),
+    /// their feed-forward 4,864, 5,120, 4,864 and 5,120 columns, and each rank's slice peer the other of its pair.
+    ///
+    /// **Mutation.** Cut the feed-forward at the 16-row tile alone (no 256-column runs): the four shares are 4,992 each.
+    #[test]
+    fn the_30bs_shares_are_the_whole_a_pair_and_a_grid_of_four() {
+        let block = muse_glimmer_30b_block();
+        let whole = MuseGlimmerShare::whole(&block).expect("one card");
+        assert_eq!(
+            (
+                whole.query_heads(),
+                whole.kv_heads(),
+                whole.projected_heads()
+            ),
+            (32, 2, 32)
+        );
+        assert_eq!(whole.query_plane(), (8_704, 4_096, 4_352, 4_608));
+        assert_eq!(whole.feed_forward, 0..19_968);
+        let pair: Vec<MuseGlimmerShare> = (0..2)
+            .map(|rank| MuseGlimmerShare::of(&block, 2, rank).expect("a pair"))
+            .collect();
+        for share in &pair {
+            assert_eq!((share.query_heads(), share.kv_heads()), (16, 1));
+        }
+        let four: Vec<MuseGlimmerShare> = (0..4)
+            .map(|rank| MuseGlimmerShare::of(&block, 4, rank).expect("a grid of four"))
+            .collect();
+        let widths: Vec<u32> = four
+            .iter()
+            .map(MuseGlimmerShare::feed_forward_width)
+            .collect();
+        assert_eq!(widths, [4_864, 5_120, 4_864, 5_120]);
+        assert_eq!(widths.iter().sum::<u32>(), 19_968);
+        for share in &four {
+            assert_eq!(share.kv_heads(), 1);
+            assert_eq!(share.attention.slices, 2);
+            assert_eq!(share.peer_slice(), (share.rank & 1) ^ 1);
+            assert_eq!(share.projected_heads(), 8);
+        }
+        assert!(MuseGlimmerShare::of(&block, 4, 4).is_err());
+    }
+
+    /// **The weights are priced at the planes the build cuts**: the 30B's records (every matrix `Q4_K`, every vector
+    /// `F32`) give one q|k|v|gate plane and one gate|up plane a layer at 136 bytes a run a row, the word table at its
+    /// stored 144, and every vector at its bytes; a record of another encoding prices nothing.
+    ///
+    /// **Mutation.** Price a plane's matrices at their arriving 144 bytes a run: the planes' sums move.
+    #[test]
+    fn the_weights_are_priced_at_the_planes_the_build_cuts() {
+        let block = muse_glimmer_30b_block();
+        let names = tenta_execution_artifact::muse_glimmer_source_names(&block);
+        let tensors: Vec<tenta_execution_artifact::ManifestTensorDescriptor> = names
+            .iter()
+            .map(|name| {
+                let (dimensions, encoding) =
+                    tenta_execution_artifact::muse_glimmer_source_tensor(&block, name)
+                        .expect("a name");
+                let length = match encoding {
+                    MUSE_GLIMMER_F32 => dimensions[0] * 4,
+                    _ => dimensions[1] * dimensions[0] / 256 * 144,
+                };
+                tenta_execution_artifact::ManifestTensorDescriptor {
+                    role: 0,
+                    name: name.clone(),
+                    dimensions,
+                    encoding,
+                    span: 0,
+                    offset: 0,
+                    length,
+                    alignment: 256,
+                    chunks: Vec::new(),
+                    hash: tenta_core_types::hash::ContentHash::new(
+                        tenta_core_types::hash::SchemaId::new("tentaforge-model-tensor", 2)
+                            .expect("a schema"),
+                        [0; 32],
+                    ),
+                    provenance: "fixture".to_owned(),
+                }
+            })
+            .collect();
+        let sizes = muse_glimmer_weight_sizes(&tensors).expect("priced");
+        let layers = block.layers.len();
+        // fourteen records a layer: six vectors, the output and down planes, and the two fused planes
+        assert_eq!(sizes.len(), layers * 10 + 3);
+        let run = 136_u64;
+        let hidden = 6_656_u64;
+        let plane = 8_704 * hidden / 256 * run;
+        let gate_up = 39_936 * hidden / 256 * run;
+        assert_eq!(
+            sizes.iter().filter(|&&bytes| bytes == plane).count(),
+            layers
+        );
+        assert_eq!(
+            sizes.iter().filter(|&&bytes| bytes == gate_up).count(),
+            layers
+        );
+        assert!(sizes.contains(&(202_048 * hidden / 256 * 144)));
+        assert!(sizes.contains(&(202_048 * hidden / 256 * run)));
+        let mut other = tensors.clone();
+        other[0].encoding = 8;
+        assert_eq!(muse_glimmer_weight_sizes(&other), None);
+    }
+
+    /// **The tiling of a pass is the measured decode tile to sixteen tokens and the prompt tile past them**, each one
+    /// the program loads.
+    #[test]
+    fn a_passs_tiling_is_one_the_program_loads() {
+        assert_eq!(product_tiling(1), (4, 1));
+        assert_eq!(product_tiling(8), (4, 1));
+        assert_eq!(product_tiling(9), (4, 2));
+        assert_eq!(product_tiling(16), (4, 2));
+        assert_eq!(product_tiling(17), (8, 8));
+        assert_eq!(product_tiling(2_048), (8, 8));
+        for m in [1, 9, 17] {
+            assert!(MUSE_TILINGS.contains(&product_tiling(m)));
+        }
+    }
+
+    /// **A pass's launches are the sm_86 chain's at its token count**: one memset of the maximum words first; to four
+    /// tokens the gate rows' sigmoid epilogue and the rows tile behind both gated products, past four the fused plane
+    /// whole, the sigmoid gate's and the known-maximum quantisers and the codes tile; the SwiGLU epilogue at every count;
+    /// every tile one the program loads.
+    ///
+    /// **Mutation.** Read the rows at eight tokens, or drop the memset: the plan's checks below fail.
+    #[test]
+    fn a_passs_launches_are_the_chain_at_its_token_count() {
+        let layers = 52;
+        for m in [1, 2, 4, 5, 8, 16, 17, 2_048] {
+            let plan = muse_glimmer_step_plan(m, layers);
+            let count = |launch: MuseLaunch| plan.iter().filter(|&&l| l == launch).count();
+            assert_eq!(plan[0], MuseLaunch::ZeroMaxima, "{m}");
+            assert_eq!(count(MuseLaunch::ZeroMaxima), 1);
+            assert_eq!(count(MuseLaunch::Sandwich), 2 * layers);
+            let few = m <= ROWS_INPUT_TOKENS_MOST;
+            let quantisers = usize::from(!few) * layers;
+            assert_eq!(count(MuseLaunch::KnownQuantize), quantisers, "{m}");
+            assert_eq!(count(MuseLaunch::SigmoidGateQuantize), quantisers, "{m}");
+            for launch in &plan {
+                if let MuseLaunch::Product { plane, tile } = *launch {
+                    assert!(MUSE_TILES.contains(&tile), "{m}: {tile:?}");
+                    let reads_rows = matches!(plane, MusePlane::Output | MusePlane::Down) && few;
+                    assert_eq!(tile.input == TileInput::Rows, reads_rows, "{m}: {plane:?}");
+                    let epilogue = match plane {
+                        MusePlane::GateUp => TileEpilogue::Silu,
+                        MusePlane::Gate => TileEpilogue::Sigmoid,
+                        _ => TileEpilogue::Plain,
+                    };
+                    assert_eq!(tile.epilogue, epilogue, "{m}: {plane:?}");
+                    if matches!(
+                        plane,
+                        MusePlane::QueryKeyValue | MusePlane::QueryKeyValueGate | MusePlane::Gate
+                    ) {
+                        assert_eq!(plane != MusePlane::QueryKeyValueGate, few, "{m}: {plane:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// **A layer's matrices are named into their planes**: q, k, v and the gate into the first, the feed-forward's gate
+    /// and up into the second, every other matrix its own.
+    #[test]
+    fn a_layers_matrices_lie_in_their_planes() {
+        assert_eq!(fused_plane("blk.0.attn_q.weight"), Some((0, 0)));
+        assert_eq!(fused_plane("blk.51.attn_gate.weight"), Some((51, 0)));
+        assert_eq!(fused_plane("blk.7.ffn_up.weight"), Some((7, 1)));
+        assert_eq!(fused_plane("blk.7.ffn_down.weight"), None);
+        assert_eq!(fused_plane("output.weight"), None);
+        assert_eq!(runs_row_bytes(6_656), 26 * 136);
+    }
+}

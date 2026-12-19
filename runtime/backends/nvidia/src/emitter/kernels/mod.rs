@@ -45,6 +45,7 @@ pub mod imrope;
 pub mod k_slices;
 pub mod kquant_gemm;
 pub mod kv_e4m3;
+pub mod muse_glimmer_kernels;
 pub mod mxfp4_gemm;
 pub mod mxfp4_gemm_s8;
 pub mod mxfp4_quantize;

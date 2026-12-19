@@ -513,6 +513,7 @@ fn every_other_profile_is_refused() {
             "post-norm-encoder",
             "gemma4-text",
             "voxcpm2",
+            "muse-glimmer-text",
         ]
         .contains(&profile.name)
         {

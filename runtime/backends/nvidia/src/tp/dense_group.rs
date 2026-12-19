@@ -344,7 +344,7 @@ impl TensorGroup<DenseEngine> {
     }
 
     /// **A prompt chunk on every rank under a cut budget** (ABI 80; `budget` `None` runs a kept pass to its end and any
-    /// other pass whole): the segment is chosen once, by rank zero's layer time ([`DenseEngine::gemma4_cut_segment`]), and
+    /// other pass whole): the segment is chosen once, by rank zero's layer time ([`DenseEngine::cut_segment`]), and
     /// every rank runs the same layers ([`DenseEngine::step_prompt_layers`]), so every rank stops at the same layer's
     /// start and the exchanges of their segments meet. A kept pass the ranks do not agree on is given up on every rank
     /// first. `true` where the pass ran to its end.
@@ -367,17 +367,15 @@ impl TensorGroup<DenseEngine> {
         let kept: Vec<Option<usize>> = self
             .ranks
             .iter()
-            .map(|rank| rank.gemma4_kept_layer(rows, read))
+            .map(|rank| rank.kept_layer(rows, read))
             .collect();
         if kept.windows(2).any(|pair| pair[0] != pair[1]) {
-            self.ranks
-                .iter_mut()
-                .for_each(DenseEngine::gemma4_give_up_cut);
+            self.ranks.iter_mut().for_each(DenseEngine::give_up_cut);
         }
         let mut segment = self
             .ranks
             .first()
-            .and_then(|rank| rank.gemma4_cut_segment(rows, per_seat, read, budget));
+            .and_then(|rank| rank.cut_segment(rows, per_seat, read, budget));
         // (a cut that opens captures past every rank's drafter's first prompt slot, or the pass runs whole)
         if segment.is_some_and(|(from, _)| from == 0)
             && !self

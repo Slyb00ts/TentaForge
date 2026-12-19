@@ -385,6 +385,65 @@ impl Matrix {
     }
 }
 
+impl Matrix {
+    /// **`W x` under per-token INT8 by the shared chain** (`tenta_quant::q4_k_runs_int8_product`, every backend's
+    /// definition: the token's codes, one exact integer sum a run of 256, `fma(ws, S)` and `fma(wm, A)` over the runs in
+    /// order, then `rn(acc * s)`), where the matrix is a `Q4_K` plane of one-run blocks (Meta's file); `None` for any
+    /// other matrix (a re-rounded `Q4_K` such as unsloth's, `BF16`), which reads the codes times the scale through
+    /// [`dot`] instead. Rows are spread over threads; a row's bits are the chain's alone.
+    fn one_run_int8(&self, inputs: &[Vec<f32>]) -> Option<Result<Vec<Vec<f32>>, MuseGlimmerError>> {
+        let Rows::Blocks {
+            quantization: ReferenceQuantization::Q4K,
+            bytes,
+            row_bytes,
+        } = &self.stored
+        else {
+            return None;
+        };
+        tenta_quant::q4_k_plane_runs(bytes, self.rows, self.columns).ok()?;
+        let joined: Vec<f32> = inputs.iter().flatten().copied().collect();
+        let threads = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(self.rows)
+            .max(1);
+        let chunk = self.rows.div_ceil(threads);
+        let parts: Vec<Option<Vec<f32>>> = thread::scope(|scope| {
+            (0..threads)
+                .map(|part| {
+                    let joined = &joined;
+                    scope.spawn(move || {
+                        let first = (part * chunk).min(self.rows);
+                        let last = (first + chunk).min(self.rows);
+                        if first == last {
+                            return Some(Vec::new());
+                        }
+                        tenta_quant::q4_k_runs_int8_product(
+                            &bytes[first * row_bytes..last * row_bytes],
+                            last - first,
+                            self.columns,
+                            joined,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().ok().flatten())
+                .collect()
+        });
+        let mut out = vec![vec![0.0_f32; self.rows]; inputs.len()];
+        for (part, products) in parts.into_iter().enumerate() {
+            let Some(products) = products else {
+                return Some(Err(config_error("a one-run INT8 product failed")));
+            };
+            let width = products.len() / inputs.len().max(1);
+            for (input, row) in products.chunks(width.max(1)).enumerate() {
+                out[input][part * chunk..part * chunk + row.len()].copy_from_slice(row);
+            }
+        }
+        Some(Ok(out))
+    }
+}
+
 /// A GGUF row's values through the registry's block definition (`tenta_quant`), or the reader's own for the
 /// formats it decodes.
 fn decode_blocks(
@@ -665,12 +724,15 @@ impl MuseGlimmerModel {
     ) -> Result<Vec<Vec<f32>>, MuseGlimmerError> {
         match self.activations {
             ActivationReading::Exact => matrix.apply(inputs),
-            ActivationReading::Int8PerToken => matrix.apply(
-                &inputs
-                    .iter()
-                    .map(|input| int8_per_token(input))
-                    .collect::<Vec<_>>(),
-            ),
+            ActivationReading::Int8PerToken => match matrix.one_run_int8(inputs) {
+                Some(products) => products,
+                None => matrix.apply(
+                    &inputs
+                        .iter()
+                        .map(|input| int8_per_token(input))
+                        .collect::<Vec<_>>(),
+                ),
+            },
         }
     }
 

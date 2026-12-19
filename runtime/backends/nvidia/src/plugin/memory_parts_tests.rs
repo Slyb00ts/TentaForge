@@ -933,7 +933,7 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
             shape.id_table_bytes(&limits)
                 + super::placement::gemma4_lane_table_bytes(
                     &limits,
-                    super::placement::gemma4_lane_count(&snapshot.shape),
+                    super::placement::layered_lane_count(&snapshot.shape),
                 )
                 .expect("the lane tables"),
         )
