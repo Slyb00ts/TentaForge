@@ -3389,21 +3389,30 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError> {
+    fn attach_dflash(
+        &mut self,
+        shape: &DFlashShape,
+        projections: tenta_execution_artifact::DFlashEncoding,
+        image: &[u8],
+    ) -> Result<(), EngineError> {
+        let p = projections;
         match self {
-            Self::Card(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::Dense(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::Encoder(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::PostNorm(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::Whisper(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::VoxCpm2(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::Stream(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::StreamSpan(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
+            Self::Card(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::Dense(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::Encoder(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::PostNorm(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::Whisper(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::VoxCpm2(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::Stream(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::StreamSpan(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
             Self::StreamGroup(engine) => {
-                StepEngine::attach_dflash(&mut engine.engine, shape, image)
+                StepEngine::attach_dflash(&mut engine.engine, shape, p, image)
             }
-            Self::Vision(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
-            Self::Group(group) => group.engine.attach_dflash(shape, image),
+            Self::Vision(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::Group(group) => {
+                crate::plugin::serving::q8_projections_only(p)?;
+                group.engine.attach_dflash(shape, image)
+            }
             // Gemma 4's drafter split over the ranks by its key heads, a pair cut in sequence slices too (ADR-0016
             // amendment of 2026-12-16): the drafter keeps its own pool and table and reads the target's residual alone,
             // which every rank holds whole whatever its cache's cut; any other is refused by name
@@ -3413,7 +3422,8 @@ impl StepEngine for NvidiaResidentEngine {
                         "the DFlash drafter is not built for the dense engine".into(),
                     ));
                 }
-                group.told(|engine| engine.attach_layered_drafter(shape, image))
+                crate::plugin::serving::q8_projections_only(p)?;
+                group.told(|engine| engine.attach_layered_drafter(shape, p, image))
             }
         }
     }

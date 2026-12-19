@@ -4150,6 +4150,7 @@ fn nvidia_dflash_device_bytes(
     if shape.has_layer_windows() {
         return tenta_backend_nvidia::dense::drafter_device_bytes(
             shape,
+            tenta_backend_nvidia::dense::DrafterProducts::Q8,
             (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
             (0, 1),
             unified,
@@ -4636,6 +4637,7 @@ pub(crate) fn drafter_group_device_bytes(
             .map(|rank| {
                 tenta_backend_nvidia::dense::drafter_device_bytes(
                     shape,
+                    tenta_backend_nvidia::dense::DrafterProducts::Q8,
                     (
                         seats,
                         nvidia_drafter_rows(target, ranks as u64),
@@ -7670,6 +7672,7 @@ pub(crate) mod drafter_sizing_tests {
             fixed
                 >= tenta_backend_nvidia::dense::drafter_device_bytes(
                     &shape,
+                    tenta_backend_nvidia::dense::DrafterProducts::Q8,
                     (32, 2048, 262_144),
                     (0, 1),
                     true,
@@ -7901,6 +7904,7 @@ pub(crate) mod drafter_sizing_tests {
         let rank = |rank| {
             tenta_backend_nvidia::dense::drafter_device_bytes(
                 &shape,
+                tenta_backend_nvidia::dense::DrafterProducts::Q8,
                 (39, nvidia_drafter_rows(at, 2), 262_144),
                 (rank, 2),
                 false,

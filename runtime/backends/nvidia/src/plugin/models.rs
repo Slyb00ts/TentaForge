@@ -252,6 +252,8 @@ struct DrafterRecord {
     security: SecurityEnvelope,
     workspace: u64,
     shape: tenta_execution_artifact::DFlashShape,
+    /// How the image holds its projections.
+    projections: tenta_execution_artifact::DFlashEncoding,
     /// **The sealed image, held until its first attach**: the attach writes it to the card (on a tensor group
     /// every rank's share is cut from it there) and the host copy is then given back, so the drafter's bytes are held
     /// once, by the card. `None` once given back: a second attach is refused
@@ -1829,6 +1831,7 @@ impl Models {
                 security: sealed.security,
                 workspace: workspace_raw,
                 shape: sealed.shape,
+                projections: sealed.projections,
                 image: Some(image),
             };
             drop(sealed.arena);
@@ -3099,6 +3102,7 @@ impl Models {
         let previous = self.drafter_links.insert(model, draft_model);
         Ok(Some(LentDrafter {
             shape,
+            projections: record.projections,
             image,
             previous,
         }))
@@ -3306,6 +3310,7 @@ impl Models {
 /// target held before, if any.
 struct LentDrafter {
     shape: tenta_execution_artifact::DFlashShape,
+    projections: tenta_execution_artifact::DFlashEncoding,
     image: Vec<u8>,
     previous: Option<u64>,
 }
@@ -3451,8 +3456,8 @@ pub(crate) fn attach_drafter(
             Ok(())
         }
         DrafterChange::Attach { served, link, lent } => {
-            attach_lent(state(), link, *lent, |shape, image| {
-                served.with(|served| served.attach_drafter(shape, image))
+            attach_lent(state(), link, *lent, |shape, projections, image| {
+                served.with(|served| served.attach_drafter(shape, projections, image))
             })
         }
     }
@@ -3466,14 +3471,19 @@ fn attach_lent(
     map: &Mutex<Models>,
     (model, draft_model): (u64, u64),
     lent: LentDrafter,
-    attach: impl FnOnce(&tenta_execution_artifact::DFlashShape, &[u8]) -> NvidiaResult<()>,
+    attach: impl FnOnce(
+        &tenta_execution_artifact::DFlashShape,
+        tenta_execution_artifact::DFlashEncoding,
+        &[u8],
+    ) -> NvidiaResult<()>,
 ) -> NvidiaResult<()> {
     let LentDrafter {
         shape,
+        projections,
         image,
         previous,
     } = lent;
-    let attached = attach(&shape, &image);
+    let attached = attach(&shape, projections, &image);
     if attached.is_err() {
         lock(map).restore_drafter(model, draft_model, previous, image);
     }
@@ -3705,6 +3715,7 @@ mod tests {
         fn attach_dflash(
             &mut self,
             _shape: &DFlashShape,
+            _projections: tenta_execution_artifact::DFlashEncoding,
             _image: &[u8],
         ) -> Result<(), EngineError> {
             Err("no drafter".into())
@@ -4367,6 +4378,7 @@ mod tests {
                 security,
                 workspace,
                 shape: shape.clone(),
+                projections: tenta_execution_artifact::DFlashEncoding::Q4K,
                 image: Some(image.clone()),
             },
         );
@@ -4390,8 +4402,10 @@ mod tests {
             "lent, not copied"
         );
         assert_eq!(lock(&map).drafter_links.get(&target), Some(&draft_model));
-        let refused_by_engine = attach_lent(&map, link, lent, |lent_shape, bytes| {
+        // the encoding the load sealed reaches the engine with the image
+        let refused_by_engine = attach_lent(&map, link, lent, |lent_shape, projections, bytes| {
             assert_eq!((lent_shape, bytes), (&shape, image.as_slice()));
+            assert_eq!(projections, tenta_execution_artifact::DFlashEncoding::Q4K);
             Err(NvidiaRefusal::NotComputed("the engine refused".to_owned()))
         });
         assert!(refused_by_engine.is_err());
@@ -4404,7 +4418,7 @@ mod tests {
         let lent = lend()
             .expect("an attach after a refused one")
             .expect("a drafter");
-        attach_lent(&map, link, lent, |_, bytes| {
+        attach_lent(&map, link, lent, |_, _, bytes| {
             assert_eq!(bytes, image.as_slice());
             Ok(())
         })

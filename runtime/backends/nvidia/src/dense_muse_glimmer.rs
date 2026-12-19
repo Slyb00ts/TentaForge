@@ -842,6 +842,112 @@ pub(super) struct MuseGlimmerPart {
     slices: Option<MuseGlimmerSlices>,
     lanes: LayeredLanes,
     shape: DenseShape,
+    /// **Meta's DFlash 2 drafter, where one is attached** (`dense::LayeredDrafter`, the dense engine's one drafter): the
+    /// pass captures its taps ([`DenseEngine::muse_glimmer_capture`]), and its draft reads the program's raw word rows
+    /// ([`Self::draft_word_rows`]) and its head ([`Self::draft_head`]).
+    pub(super) drafter: Option<Box<super::LayeredDrafter>>,
+}
+
+impl MuseGlimmerPart {
+    /// The program's layers.
+    pub(super) fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// **A draft's input rows**: the word table's raw `Q4_K` rows of the `m` ids in `ids`, `f32`, into `out` (the drafter
+    /// embeds without the norm, `transformers`' note on Meta's DFlash 2 drafter; the pass's entry norms them, the drafter
+    /// does not).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn draft_word_rows(
+        &self,
+        ids: &DeviceBuffer,
+        out: &DeviceBuffer,
+        m: u32,
+        stream: &crate::driver::Stream,
+    ) -> R<()> {
+        use crate::driver::Arg;
+        let (hidden, vocabulary) = (self.shape.hidden, self.shape.vocabulary);
+        let c = kquant_gemm::gather_launch_config(m, hidden)
+            .map_err(|refusal| EngineError(format!("a draft's word gather: {refusal:?}")))?;
+        self.kernels.word_gather.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(&self.word_table),
+                Arg::Ptr(ids),
+                Arg::Ptr(out),
+                Arg::U32(hidden),
+                Arg::U32(vocabulary),
+            ],
+            Some(stream),
+        )?;
+        Ok(())
+    }
+
+    /// **A draft's logits**: the program's untied head over `m` proposal rows already quantised to per-token INT8
+    /// (`codes`: the codes, their runs' sums and their scales, `q4k_token_quantize`'s), on the plain codes tile at the rows'
+    /// tiling ([`product_tiling`]), then the model's `logit_scale` (the target's own `m · z`; the soft cap is the host's,
+    /// and a greedy order the selector's top candidates read is the same under it), into `logits` (`[m][vocabulary]`).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn draft_head(
+        &self,
+        [codes, sums, scales]: [&DeviceBuffer; 3],
+        logits: &DeviceBuffer,
+        m: u32,
+        stream: &crate::driver::Stream,
+    ) -> R<()> {
+        use crate::driver::Arg;
+        let tile = MuseTile {
+            tiling: product_tiling(m),
+            epilogue: TileEpilogue::Plain,
+            input: TileInput::Codes,
+        };
+        let (_, kernel) = self
+            .kernels
+            .tiles
+            .iter()
+            .find(|(of, _)| *of == tile)
+            .ok_or("the head's tile")?;
+        let head = &self.head;
+        let (row_tiles, groups) = tile.tiling;
+        let c = tile_launch_config(head.k, head.n, m, row_tiles, groups, TileInput::Codes)
+            .map_err(|refusal| EngineError(format!("a draft's head of {m} rows: {refusal:?}")))?;
+        kernel.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(&head.weights),
+                Arg::Ptr(codes),
+                Arg::Ptr(sums),
+                Arg::Ptr(scales),
+                Arg::Ptr(logits),
+                Arg::U32(head.k),
+                Arg::U32(head.n),
+                Arg::U32(m),
+            ],
+            Some(stream),
+        )?;
+        let n = m * head.n;
+        let c = muse_glimmer_kernels::logit_scale_launch(n).ok_or("a draft's head multiplier")?;
+        self.kernels.logit_scale.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(logits),
+                Arg::U32(n),
+                crate::engine::f(self.logit_scale),
+            ],
+            Some(stream),
+        )?;
+        Ok(())
+    }
 }
 
 impl LayeredProgram for MuseGlimmerPart {
@@ -1052,6 +1158,25 @@ impl Records<'_> {
 }
 
 impl DenseEngine {
+    /// **The drafter's capture of layer `layer`'s output** (ADR-0016 amendment of 2026-12-19): the pass's `m` rows of the
+    /// residual after the layer's feed-forward sandwich, copied to the drafter's tap where the drafter reads that layer
+    /// (`LayeredDrafter::capture`, queued in the pass, so a recorded decode graph carries it); nothing where no drafter is
+    /// attached or it reads no such layer. The forward pass calls it after each layer's second sandwich, with that layer's
+    /// own index.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    #[expect(
+        dead_code,
+        reason = "the forward pass's capture launch (MuseLaunch::Capture) is Spark's piece of the series"
+    )]
+    pub(super) fn muse_glimmer_capture(&self, muse: &MuseGlimmerPart, layer: usize, m: u32) -> R<()> {
+        match muse.drafter.as_deref() {
+            Some(drafter) => drafter.capture(layer, &muse.buffers.x, m, &self.stream),
+            None => Ok(()),
+        }
+    }
+
     /// **The group's sum of a rank's partial `elements` values** in place (`partial`, a row-parallel product over the
     /// rank's own columns: the output projection's or the down product's, each scaled by its own rank's slice scale in
     /// its epilogue, ADR-0049 amendment of 2026-12-19 decision 3), queued behind the step's launches at the rank's
@@ -1435,6 +1560,7 @@ impl DenseEngine {
             slices,
             lanes: layered_lanes,
             shape,
+            drafter: None,
         };
         let mut maps = Vec::new();
         let (pools, pool_arena) = layered_pools(

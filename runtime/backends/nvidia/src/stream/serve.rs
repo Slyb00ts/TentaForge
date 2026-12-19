@@ -616,7 +616,13 @@ impl StepEngine for NvidiaStreamEngine {
 
     /// **A shared DFlash 2 drafter** (Qwen4's, `stream::dflash`) attaches as the program's child; any other is refused by
     /// name.
-    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError> {
+    fn attach_dflash(
+        &mut self,
+        shape: &DFlashShape,
+        projections: tenta_execution_artifact::DFlashEncoding,
+        image: &[u8],
+    ) -> Result<(), EngineError> {
+        crate::plugin::q8_projections_only(projections)?;
         self.attach_shared_drafter(shape, image)
     }
 

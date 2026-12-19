@@ -172,7 +172,7 @@ impl StepEngine for NvidiaVisionEngine {
 
     fn cancel_verify(&mut self, _slot: u32) {}
 
-    fn attach_dflash(&mut self, _shape: &DFlashShape, _image: &[u8]) -> Result<(), EngineError> {
+    fn attach_dflash(&mut self, _shape: &DFlashShape, _projections: tenta_execution_artifact::DFlashEncoding, _image: &[u8]) -> Result<(), EngineError> {
         Err(vision_refuses("the DFlash drafter"))
     }
 

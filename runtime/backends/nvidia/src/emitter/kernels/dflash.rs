@@ -1299,7 +1299,10 @@ pub const fn dflash_paged_attention_fits(heads: u32, kv_heads: u32) -> bool {
 ///
 /// - `causal == 0` (a full layer): every key `B <= k < P + block`, the block's own keys included, non-causal;
 /// - `causal == 1` (a sliding layer): every key `B <= k <= q` with `q - k <= radius` (z-lab's `sliding_window` of 2,048 is a
-///   radius of 2,047).
+///   radius of 2,047);
+/// - `causal == 2` (a non-causal layer under a radius, Meta's DFlash 2 drafter for Muse Glimmer, ADR-0016 amendment of
+///   2026-12-19): every key `B <= k < P + block` with `q - k <= radius`, the block's later keys included (a block of at
+///   most 16 rows lies within any radius of at least 15 on its other side).
 ///
 /// Scale `1 / sqrt(128)` is the caller's (`scale`). Grouped-query: head `h` reads key-value head `h / (heads / kv_heads)`
 /// ([`dflash_paged_attention_fits`]).
@@ -1403,6 +1406,8 @@ pub fn dflash_paged_attention_f16(
     let (kt_base, v_base, q_base, at) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     let (ta, ka, va, ga) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
     let (is_causal, more, inside, far) = (p(&mut k), p(&mut k), p(&mut k), p(&mut k));
+    // the radius bounds a row's window from below in modes 1 and 2; only mode 1 bounds it by the row from above
+    let windowed = p(&mut k);
     let column_in = p(&mut k);
     let (in_bit, absolute) = (r(&mut k), f(&mut k));
     let scale_f = f(&mut k);
@@ -1440,7 +1445,8 @@ pub fn dflash_paged_attention_f16(
     k.line(format!(
         "mad.lo.u32 {row0}, {row_group}, {QUERIES}, {block_row0};"
     ));
-    k.line(format!("setp.ne.u32 {is_causal}, {causal}, 0;"));
+    k.line(format!("setp.ne.u32 {windowed}, {causal}, 0;"));
+    k.line(format!("setp.eq.u32 {is_causal}, {causal}, 1;"));
     k.line(format!("mov.u32 {kt_base}, smem;"));
     k.line(format!("add.u32 {v_base}, {kt_base}, {DFLASH_KT_BYTES};"));
     k.line(format!("add.u32 {q_base}, {v_base}, {DFLASH_V_BYTES};"));
@@ -1458,7 +1464,7 @@ pub fn dflash_paged_attention_f16(
         k.line(format!("setp.gt.u32 {more}, {logical}, {radius};"));
         k.line(format!("sub.u32 {behind}, {logical}, {radius};"));
         k.line(format!("@!{more} mov.u32 {behind}, 0;"));
-        k.line(format!("@{is_causal} max.u32 {l}, {l}, {behind};"));
+        k.line(format!("@{windowed} max.u32 {l}, {l}, {behind};"));
         k.line(format!("add.u32 {h}, {first}, {block};"));
         k.line(format!("sub.u32 {h}, {h}, 1;"));
         k.line(format!("@{is_causal} mov.u32 {h}, {logical};"));
@@ -1482,7 +1488,7 @@ pub fn dflash_paged_attention_f16(
     k.line(format!("setp.gt.u32 {more}, {tmp}, {radius};"));
     k.line(format!("sub.u32 {tmp2}, {tmp}, {radius};"));
     k.line(format!("@!{more} mov.u32 {tmp2}, 0;"));
-    k.line(format!("@{is_causal} max.u32 {lo}, {lo}, {tmp2};"));
+    k.line(format!("@{windowed} max.u32 {lo}, {lo}, {tmp2};"));
     k.line(format!("add.u32 {hi}, {first}, {block};"));
     k.line(format!("sub.u32 {hi}, {hi}, 1;"));
     k.line(format!("@{is_causal} add.u32 {hi}, {first}, {last_row};"));

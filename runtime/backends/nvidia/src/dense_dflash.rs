@@ -60,7 +60,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tenta_execution_artifact::{
-    DFlashLayout, DFlashMatrix, DFlashShape, DFlashTable, DFlashVector,
+    DFlashEncoding, DFlashLayout, DFlashMatrix, DFlashShape, DFlashTable, DFlashVector,
 };
 use tenta_pool_runtime::draft_contexts::{
     self, CONTEXT_EXTENT_BLOCKS, ContextAppend, DRAFT_BLOCK, DRAFT_REQUESTS, DraftContexts,
@@ -69,11 +69,16 @@ use tenta_pool_runtime::draft_contexts::{
 
 use super::R;
 use super::gemma4::{Gemma4Part, HEAD_WINDOW_ALIGN};
-use super::layered::{AngleTable, rows_view, view};
+use super::layered::{AngleTable, LayeredProgram, rows_view, view};
+use super::muse_glimmer::{MUSE_TILINGS, MuseGlimmerPart, product_tiling};
 use crate::driver::{
     Arg, Card, DeviceBuffer, DeviceView, Function, GrowableBuffer, LoadedModule, Stream,
 };
 use crate::emitter::kernels::dflash as dk;
+use crate::emitter::kernels::q4k_token_gemm::{
+    TileEpilogue, TileInput, q4k_token_gemm, q4k_token_quantize, quantize_launch_config,
+    repack_q4k_runs, tile_launch_config,
+};
 use crate::emitter::kernels::{
     elementwise, encoder_flash, greedy_pick, q8_gemm_f16, rms_norm, rotary, top_candidates,
 };
@@ -154,6 +159,9 @@ type LayerItems = (usize, usize);
 /// ring row), one after the other.
 const RECORD_GROUPS: usize = 2;
 
+/// **A `Q4_K` drafter's share of a tensor group** is not cut on NVIDIA (its planes repack whole at one card's attach).
+const Q4K_SHARE_REFUSED: &str = "a drafter whose projections are Q4_K drafts on one card: its share of a tensor group is not cut on NVIDIA";
+
 fn refused(message: impl Into<String>) -> EngineError {
     EngineError(message.into())
 }
@@ -164,6 +172,81 @@ fn undivided(shape: &DFlashShape, ranks: usize) -> String {
         "the drafter's {} query heads, {} key heads and {}-wide feed-forward do not divide over {ranks} cards",
         shape.heads, shape.kv_heads, shape.hidden_dim
     )
+}
+
+/// **How a drafter's products meet their activations** (ADR-0012 amendment of 2026-12-19): how its projections are
+/// resident (interleaved `Q8_0`, or a GGUF drafter's `Q4_K` blocks repacked at the attach as the per-token INT8 tile's
+/// one-run planes, `repack_q4k_runs` over the shared load rule `tenta_quant::q4_k_plane_runs`), and whether the target's
+/// head reads a draft's proposal rows as per-token INT8 codes (Muse Glimmer's untied `Q4_K` head on the token tile), so the
+/// drafter keeps those codes beside its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrafterProducts {
+    pub projections: DFlashEncoding,
+    pub token_head: bool,
+}
+
+impl DrafterProducts {
+    /// Interleaved `Q8_0` projections beside a head that reads `f32` rows: Gemma 4's and the stream program's drafters.
+    pub const Q8: Self = Self {
+        projections: DFlashEncoding::Q8_0,
+        token_head: false,
+    };
+
+    /// **Muse Glimmer's drafter** with projections resident as `projections` (Meta's INT4 GGUF's `Q4_K`, the BF16
+    /// assistant's `Q8_0`): the program's head reads per-token codes either way.
+    #[must_use]
+    pub const fn muse_glimmer(projections: DFlashEncoding) -> Self {
+        Self {
+            projections,
+            token_head: true,
+        }
+    }
+
+    /// Whether the projections are `Q4_K` planes on the per-token INT8 tile.
+    const fn token_projections(self) -> bool {
+        matches!(self.projections, DFlashEncoding::Q4K)
+    }
+
+    /// **The per-token codes the drafter keeps** (`q4k_token_quantize`'s layouts), `(rows, columns)`: a `Q4_K` drafter's
+    /// widest product input at the most rows a product takes (an append's or a draft's), else the head's proposal rows of
+    /// the drafter's width; `None` for a drafter that keeps none.
+    fn token_rows(self, shape: &DFlashShape, appended: usize) -> Option<(usize, usize)> {
+        if self.token_projections() {
+            let widest = shape
+                .model_dim
+                .max(shape.hidden_dim)
+                .max(shape.query_width());
+            Some((appended, widest))
+        } else if self.token_head {
+            Some((
+                DRAFT_REQUESTS * shape.block_size.saturating_sub(1),
+                shape.model_dim,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// **The shape the shared plan cuts a drafter by** (`draft_contexts::shared_drafter_shape`), and whether its windowed
+/// layers are non-causal: a drafter that names no windows of its own but one radius every layer attends under,
+/// non-causal (a DFlash 2 drafter's `radius`, Meta's for Muse Glimmer: 2,047, ADR-0016 amendment of 2026-12-19), keeps
+/// each layer's window in a ring as a sliding layer does, its rows seeing the block's later rows too
+/// (`dflash_paged_attention_f16`'s mode 2, the hybrid engine's `|k - q| <= radius` wherever a block lies within its
+/// radius, which Muse Glimmer's attach asks); any other shape is its own.
+#[must_use]
+pub(crate) fn layered_shape(shape: &DFlashShape) -> (DFlashShape, bool) {
+    if shape.has_layer_windows() || shape.radius == 0 {
+        return (shape.clone(), false);
+    }
+    let mut layered = shape.clone();
+    layered.windows = vec![Some(shape.radius); shape.layers];
+    (layered, true)
+}
+
+/// **The bytes of `rows` per-token INT8 rows of `columns`**: the codes, their runs' sums and their scales.
+const fn token_bytes((rows, columns): (usize, usize)) -> [usize; 3] {
+    [rows * columns, rows * (columns / 256) * 4, rows * 4]
 }
 
 /// **What the drafter's attach allocates on its card besides its image**, for the card's share of the drafter (`shape`:
@@ -178,9 +261,12 @@ fn undivided(shape: &DFlashShape, ranks: usize) -> String {
 #[must_use]
 pub fn drafter_buffer_sizes(
     shape: &DFlashShape,
+    products: DrafterProducts,
     (seats, rows, window): (usize, usize, usize),
     (contexts_in_p, head): (bool, bool),
 ) -> Vec<u64> {
+    let (layered, _) = layered_shape(shape);
+    let shape = &layered;
     let b = DrafterBuffers::of(shape, rows, narrow_rows(rows));
     let block = shape.block_size;
     let draft_rows = DRAFT_REQUESTS * block;
@@ -256,13 +342,17 @@ pub fn drafter_buffer_sizes(
     }
     // the half rows of the products on the matrix unit (which read the image's own steps)
     sizes.push(b.tile as u64);
+    // the per-token INT8 codes of a `Q4_K` drafter's products or of a head that reads codes
+    if let Some(token) = products.token_rows(shape, appended) {
+        sizes.extend(token_bytes(token).map(|bytes| bytes as u64));
+    }
     // the block table: a row of every seat's entries and one of every ring's (priced a row here: at most the pool's
     // blocks over the seats, `seats_table` a row; [`drafter_device_bytes`] counts the rows)
     sizes.push(seats_table as u64);
     sizes
 }
 
-/// **The device bytes Gemma 4's drafter takes on an NVIDIA card**: rank `rank`'s share of a group of `ranks` (one card:
+/// **The device bytes a layered drafter (Gemma 4's, Muse Glimmer's) takes on an NVIDIA card**: rank `rank`'s share of a group of `ranks` (one card:
 /// rank 0 of 1, the whole drafter; `DrafterShare`), its image's card part and every buffer its attach cuts
 /// ([`drafter_buffer_sizes`], the head's on rank zero) at what the card's allocations take (`held::held_bytes`),
 /// for a target of `seats` seats and passes of `rows` rows over a window of `window` positions on an `integrated` card or
@@ -272,12 +362,19 @@ pub fn drafter_buffer_sizes(
 /// A shape whose layout the image refuses, or a drafter that does not divide over the group.
 pub fn drafter_device_bytes(
     shape: &DFlashShape,
+    products: DrafterProducts,
     (seats, rows, window): (usize, usize, usize),
     (rank, ranks): (usize, usize),
     integrated: bool,
     contexts_in_p: bool,
 ) -> R<u64> {
-    let sizes = drafter_allocations(shape, (seats, rows, window), (rank, ranks), contexts_in_p)?;
+    let sizes = drafter_allocations(
+        shape,
+        products,
+        (seats, rows, window),
+        (rank, ranks),
+        contexts_in_p,
+    )?;
     Ok(held::held_bytes(sizes, integrated)
         + drafter_table_registration_bytes(shape, window, integrated))
 }
@@ -319,15 +416,25 @@ pub(crate) fn drafter_table_registration_bytes(
 /// A shape whose layout the image refuses, or a drafter that does not divide over the group.
 pub(crate) fn drafter_allocations(
     shape: &DFlashShape,
+    products: DrafterProducts,
     (seats, rows, window): (usize, usize, usize),
     (rank, ranks): (usize, usize),
     contexts_in_p: bool,
 ) -> R<Vec<u64>> {
-    let share = crate::engine::DrafterShare::of(shape, rank, ranks)
+    if products.token_projections() && ranks > 1 {
+        return Err(refused(Q4K_SHARE_REFUSED));
+    }
+    let (layered, _) = layered_shape(shape);
+    let share = crate::engine::DrafterShare::of(&layered, rank, ranks)
         .ok_or_else(|| refused(undivided(shape, ranks)))?;
     let shape = share.shape();
-    let layout = DFlashLayout::of(shape).map_err(fail)?;
-    let mut sizes = drafter_buffer_sizes(shape, (seats, rows, window), (contexts_in_p, rank == 0));
+    let layout = DFlashLayout::with_projections(shape, products.projections).map_err(fail)?;
+    let mut sizes = drafter_buffer_sizes(
+        shape,
+        products,
+        (seats, rows, window),
+        (contexts_in_p, rank == 0),
+    );
     // the table holds every seat's row, then every ring's
     if let Some(table) = sizes.last_mut() {
         *table = (*table).saturating_mul((seats.max(1) + ring_count(shape, seats)) as u64);
@@ -403,12 +510,38 @@ struct DrafterKernels {
     /// A DFlash 2 drafter's two-tap convolution and its selector's top candidates (`None` for a drafter without them).
     conv: Option<Function>,
     top: Option<Function>,
+    /// **The per-token INT8 road** (`None` for a drafter that keeps no codes): the quantiser and the plain tile reading
+    /// codes at each of Muse Glimmer's tilings (`MUSE_TILINGS`, every tiling the same bits).
+    token: Option<TokenKernels>,
+}
+
+/// The per-token INT8 quantiser and the plain codes tile at each tiling.
+struct TokenKernels {
+    quantize: Function,
+    tiles: Vec<((u32, usize), Function)>,
 }
 
 impl DrafterKernels {
-    fn load(card: &Arc<Card>, shape: &DFlashShape) -> R<Self> {
+    fn load(card: &Arc<Card>, shape: &DFlashShape, tokens: bool) -> R<Self> {
         let t = target_of(card)?;
         let mut keep = Vec::new();
+        let token = if tokens {
+            let quantize = load_kernel(card, e(q4k_token_quantize(t))?, &mut keep)?;
+            let tiles = MUSE_TILINGS
+                .iter()
+                .map(|&(row_tiles, groups)| {
+                    let kernel =
+                        q4k_token_gemm(t, row_tiles, groups, TileEpilogue::Plain, TileInput::Codes);
+                    Ok((
+                        (row_tiles, groups),
+                        load_kernel(card, e(kernel)?, &mut keep)?,
+                    ))
+                })
+                .collect::<R<Vec<_>>>()?;
+            Some(TokenKernels { quantize, tiles })
+        } else {
+            None
+        };
         let conv = if shape.has_convolutions() {
             Some(load_kernel(card, e(dk::dflash_conv_f32(t))?, &mut keep)?)
         } else {
@@ -426,6 +559,7 @@ impl DrafterKernels {
         Ok(Self {
             conv,
             top,
+            token,
             q8_small: load_kernel(card, e(dk::q8_step_gemm_small(t, false))?, &mut keep)?,
             q8_small_paired: load_kernel(card, e(dk::q8_step_gemm_small(t, true))?, &mut keep)?,
             q8_half: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(t))?, &mut keep)?,
@@ -535,6 +669,18 @@ struct Work {
     /// A DFlash 2 drafter's convolution buffers and selector buffers (`None` for a drafter without them).
     conv: Option<ConvWork>,
     selector: Option<SelectorWork>,
+    /// **The per-token INT8 codes** of a product's input (`None` for a drafter that keeps none, [`DrafterProducts`]).
+    token: Option<TokenWork>,
+}
+
+/// **Per-token INT8 rows on the card** (`q4k_token_quantize`'s layouts): the codes, their runs' sums and their scales,
+/// for at most `rows` rows of at most `columns`.
+struct TokenWork {
+    codes: DeviceBuffer,
+    sums: DeviceBuffer,
+    scales: DeviceBuffer,
+    rows: usize,
+    columns: usize,
 }
 
 /// **A DFlash 2 drafter's convolution buffers**: each draft row's coefficients and the convolved rows.
@@ -579,8 +725,12 @@ impl DraftLaunch {
 /// its steps of the feed-forward, its key heads' contexts and rings), every layer's output and down products partial sums
 /// the group's exchange adds.
 pub(crate) struct LayeredDrafter {
-    /// The card's share of the drafter's shape (the whole shape on one card).
+    /// The card's share of the drafter's shape (the whole shape on one card), as the shared plan cuts it
+    /// ([`layered_shape`]: a non-causal drafter's radius as every layer's window).
     shape: DFlashShape,
+    /// **Whether its windowed layers are non-causal** ([`layered_shape`]): their rows see the block's later rows too
+    /// (`dflash_paged_attention_f16`'s mode 2).
+    non_causal: bool,
     layout: DFlashLayout,
     image: DeviceBuffer,
     kernels: DrafterKernels,
@@ -678,14 +828,22 @@ impl LayeredDrafter {
     /// **Cuts rank `rank`'s share of the drafter of a group of `ranks` on `card`** (one card: rank 0 of 1, the whole
     /// drafter) for a target of `seats` seats, passes of `rows` rows and a window of `window` positions, from the whole
     /// drafter's image laid out for `shape` (the share's matrices and vectors copied out of it here, `DrafterShare`).
-    /// Rank zero holds the head's logits and picks.
+    /// Rank zero holds the head's logits and picks. `products` names how the image holds its projections and whether the
+    /// target's head reads codes ([`DrafterProducts`]): a `Q4_K` plane is repacked here into the token tile's one-run
+    /// planes in its own place of the image (each smaller than the blocks it came from), and refused by name where a block
+    /// is not one run or the drafter is a share of a group.
     pub(crate) fn new(
         card: &Arc<Card>,
         shape: &DFlashShape,
-        image: &[u8],
+        (image, products): (&[u8], DrafterProducts),
         (seats, rows, window): (usize, usize, usize),
         (rank, ranks): (usize, usize),
     ) -> R<Self> {
+        if products.token_projections() && ranks > 1 {
+            return Err(refused(Q4K_SHARE_REFUSED));
+        }
+        let (layered, non_causal) = layered_shape(shape);
+        let shape = &layered;
         if !draft_contexts::shared_drafter_shape(shape) {
             return Err(refused(
                 "the drafter is not a shape the shared plan is cut for: grouped heads of 128, a block of 2 to 16, layers \
@@ -699,7 +857,7 @@ impl LayeredDrafter {
                 "the drafter's selector does not rescore the top candidates' kernel's sixteen",
             ));
         }
-        let whole = DFlashLayout::of(shape).map_err(fail)?;
+        let whole = DFlashLayout::with_projections(shape, products.projections).map_err(fail)?;
         if image.len() < whole.device_bytes() {
             return Err(refused("the drafter's image is shorter than its layout"));
         }
@@ -712,7 +870,7 @@ impl LayeredDrafter {
                 shape.heads, shape.kv_heads
             )));
         }
-        let layout = DFlashLayout::of(shape).map_err(fail)?;
+        let layout = DFlashLayout::with_projections(shape, products.projections).map_err(fail)?;
         let copies = share.copies(&whole, &layout)?;
         let count = held::Held::open(card, held::HeldKind::Drafter);
         let image_buffer = held::drafter_alloc(card, layout.device_bytes())?;
@@ -726,8 +884,35 @@ impl LayeredDrafter {
                 .write(source)
                 .map_err(fail)?;
         }
+        // a `Q4_K` plane's blocks repacked in their own place as the token tile's one-run planes (one card: the image's
+        // offsets are the layout's)
+        for &(kind, index, placed) in layout.matrices() {
+            if placed.encoding != DFlashEncoding::Q4K {
+                continue;
+            }
+            let raw = image
+                .get(placed.offset..placed.offset + placed.bytes())
+                .ok_or_else(|| refused("a drafter plane outside the image"))?;
+            let runs = repack_q4k_runs(raw, placed.rows, placed.columns).map_err(|refusal| {
+                refused(format!(
+                    "the drafter's {kind:?} {index} is not a Q4_K plane of one run a block: {refusal:?}"
+                ))
+            })?;
+            if !placed.offset.is_multiple_of(16) || runs.len() > placed.bytes() {
+                return Err(refused(format!(
+                    "the drafter's {kind:?} {index} does not lie where its one-run plane can be read"
+                )));
+            }
+            image_buffer
+                .view(placed.offset, runs.len())
+                .map_err(fail)?
+                .write(&runs)
+                .map_err(fail)?;
+        }
         let weights = count.taken();
-        let kernels = DrafterKernels::load(card, shape)?;
+        let appended_rows = rows.max(DRAFT_REQUESTS * shape.block_size);
+        let token_rows = products.token_rows(shape, appended_rows);
+        let kernels = DrafterKernels::load(card, shape, token_rows.is_some())?;
         // the words the head never proposes, beside the head on rank zero alone
         let never_proposed = if shape.never_proposed.is_empty() || rank != 0 {
             None
@@ -833,6 +1018,19 @@ impl LayeredDrafter {
                 }
                 None => None,
             },
+            token: match token_rows {
+                Some((rows, columns)) => {
+                    let [codes, sums, scales] = token_bytes((rows, columns));
+                    Some(TokenWork {
+                        codes: alloc(codes)?,
+                        sums: alloc(sums)?,
+                        scales: alloc(scales)?,
+                        rows,
+                        columns,
+                    })
+                }
+                None => None,
+            },
         };
         // the slots' region, the first slot mapped ([`Self::draw_contexts_on`] maps the others where no budget draws them)
         let (positions_at, items_at, span) = slot_parts(shape, rows);
@@ -864,6 +1062,7 @@ impl LayeredDrafter {
         let (bytes, small) = count.close();
         Ok(Self {
             shape: shape.clone(),
+            non_causal,
             layout,
             image: image_buffer,
             kernels,
@@ -1420,7 +1619,23 @@ impl LayeredDrafter {
             .map_err(fail)
     }
 
-    /// The resident `Q8_0` product of matrix `kind`/`index` over `rows` rows of `input`, into `out`.
+    /// Whether matrix `kind`/`index` is a `Q4_K` plane read by the per-token INT8 tile.
+    fn token_matrix(&self, kind: DFlashMatrix, index: usize) -> R<bool> {
+        Ok(self
+            .layout
+            .placed_matrix(kind, index)
+            .map_err(fail)?
+            .encoding
+            == DFlashEncoding::Q4K)
+    }
+
+    /// **Whether the target's taps are captured as per-token codes** (a `Q4_K` drafter's context parts read them).
+    fn token_taps(&self) -> R<bool> {
+        self.token_matrix(DFlashMatrix::Context, 0)
+    }
+
+    /// The resident product of matrix `kind`/`index` over `rows` rows of `input`, into `out`: a `Q8_0` matrix's on the
+    /// `f32` kernel or the matrix unit, a `Q4_K` plane's on the per-token INT8 tile ([`Self::token_products`]).
     fn product(
         &self,
         stream: &Stream,
@@ -1429,6 +1644,9 @@ impl LayeredDrafter {
         out: Arg<'_>,
         rows: u32,
     ) -> R<()> {
+        if self.token_matrix(kind, index)? {
+            return self.token_products(stream, input, &[((kind, index), out)], rows);
+        }
         let (matrix, n, k) = self.matrix(kind, index)?;
         // past the small kernel's rows a product runs on the matrix unit over the rows rounded to half (AMD's drafter)
         if rows > SMALL_PRODUCT_ROWS {
@@ -1473,12 +1691,16 @@ impl LayeredDrafter {
             return Ok(());
         };
         let (_, _, k) = self.matrix(kind, index)?;
+        let tokens = self.token_matrix(kind, index)?;
         for &((kind, index), _) in matrices {
-            if self.matrix(kind, index)?.2 != k {
+            if self.matrix(kind, index)?.2 != k || self.token_matrix(kind, index)? != tokens {
                 return Err(refused(
-                    "products of one input over matrices of different widths",
+                    "products of one input over matrices of different widths or encodings",
                 ));
             }
+        }
+        if tokens {
+            return self.token_products(stream, input, matrices, rows);
         }
         if rows > SMALL_PRODUCT_ROWS {
             self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
@@ -1491,6 +1713,158 @@ impl LayeredDrafter {
             self.product(stream, matrix, input, out, rows)?;
         }
         Ok(())
+    }
+
+    /// **The products of `matrices`** (`Q4_K` planes, the token tile's one-run planes) **over the same `rows` rows of
+    /// `input`** (`f32`): the rows quantised once to per-token INT8 (`q4k_token_quantize`, one scale a row: the shared
+    /// definition `tenta_quant::token_int8`), then each plane's product on the integer tile at the rows' tiling
+    /// (`product_tiling`; every tiling answers the same bits), each into its output. A row's codes and its outputs are its
+    /// own, alone and in any pass.
+    fn token_products(
+        &self,
+        stream: &Stream,
+        input: Arg<'_>,
+        matrices: &[((DFlashMatrix, usize), Arg<'_>)],
+        rows: u32,
+    ) -> R<()> {
+        let Some(&((kind, index), _)) = matrices.first() else {
+            return Ok(());
+        };
+        let (_, _, k) = self.matrix(kind, index)?;
+        let [codes, sums, scales] = self.quantize(stream, input, k, rows)?;
+        let codes = [Arg::Ptr(codes), Arg::Ptr(sums), Arg::Ptr(scales)];
+        for &(matrix, out) in matrices {
+            self.token_tile(stream, matrix, codes, out, rows)?;
+        }
+        Ok(())
+    }
+
+    /// **`rows` rows of `input`** (`f32`, `k` columns) **quantised to per-token INT8** into the drafter's codes: what a
+    /// `Q4_K` product reads, and what a head on the token tile reads of the proposal rows.
+    ///
+    /// # Errors
+    /// A drafter that keeps no codes, rows past them, or a driver refusal.
+    pub(crate) fn quantize(
+        &self,
+        stream: &Stream,
+        input: Arg<'_>,
+        k: u32,
+        rows: u32,
+    ) -> R<[&DeviceBuffer; 3]> {
+        let token = self
+            .work
+            .token
+            .as_ref()
+            .ok_or_else(|| refused("a drafter that keeps no per-token codes"))?;
+        if rows as usize > token.rows || k as usize > token.columns {
+            return Err(refused(format!(
+                "{rows} rows of {k} past the drafter's per-token codes ({} of {})",
+                token.rows, token.columns
+            )));
+        }
+        self.quantize_into(
+            stream,
+            input,
+            [
+                Arg::Ptr(&token.codes),
+                Arg::Ptr(&token.sums),
+                Arg::Ptr(&token.scales),
+            ],
+            k,
+            rows,
+        )?;
+        Ok([&token.codes, &token.sums, &token.scales])
+    }
+
+    /// The quantiser of `rows` rows of `input` (`k` columns) into `codes` (codes, run sums, scales).
+    fn quantize_into(
+        &self,
+        stream: &Stream,
+        input: Arg<'_>,
+        [codes, sums, scales]: [Arg<'_>; 3],
+        k: u32,
+        rows: u32,
+    ) -> R<()> {
+        let token = self
+            .kernels
+            .token
+            .as_ref()
+            .ok_or_else(|| refused("a drafter with no per-token road"))?;
+        let c = quantize_launch_config(k, rows)
+            .map_err(|refusal| refused(format!("the drafter's quantiser: {refusal:?}")))?;
+        token.quantize.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[input, codes, sums, scales, Arg::U32(k), Arg::U32(rows)],
+            Some(stream),
+        )?;
+        Ok(())
+    }
+
+    /// **The product of `Q4_K` plane `kind`/`index` over `rows` rows of per-token `codes`** (codes, run sums, scales) on
+    /// the integer tile, into `out` (`f32`).
+    fn token_tile(
+        &self,
+        stream: &Stream,
+        (kind, index): (DFlashMatrix, usize),
+        [codes, sums, scales]: [Arg<'_>; 3],
+        out: Arg<'_>,
+        rows: u32,
+    ) -> R<()> {
+        let (plane, n, k) = self.matrix(kind, index)?;
+        let token = self
+            .kernels
+            .token
+            .as_ref()
+            .ok_or_else(|| refused("a drafter with no per-token road"))?;
+        let tiling = product_tiling(rows);
+        let (_, kernel) = token
+            .tiles
+            .iter()
+            .find(|(of, _)| *of == tiling)
+            .ok_or_else(|| refused(format!("no token tile of tiling {tiling:?}")))?;
+        let (row_tiles, groups) = tiling;
+        let c = tile_launch_config(k, n, rows, row_tiles, groups, TileInput::Codes).map_err(
+            |refusal| {
+                refused(format!(
+                    "the drafter's {kind:?} {index} product: {refusal:?}"
+                ))
+            },
+        )?;
+        kernel.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::View(&plane),
+                codes,
+                sums,
+                scales,
+                out,
+                Arg::U32(k),
+                Arg::U32(n),
+                Arg::U32(rows),
+            ],
+            Some(stream),
+        )?;
+        Ok(())
+    }
+
+    /// **Tap `index`'s per-token codes in prompt slot `slot`** (a `Q4_K` drafter's capture, [`Self::token_taps`]): within
+    /// the tap's place (`capture rows x model_dim` halves' bytes, which hold them), its codes `[rows][model_dim]` from the
+    /// place's first byte, its run sums from `capture rows x model_dim`, its scales behind them, each for `rows` rows.
+    fn slot_codes(&self, slot: usize, index: usize, rows: usize) -> R<[DeviceView<'_>; 3]> {
+        let (d, held) = (self.shape.model_dim, self.capture_rows);
+        let place = index * held * d * 2;
+        let sums = place + held * d;
+        let scales = sums + held * (d / 256) * 4;
+        let capture = &self.slots[slot].capture;
+        Ok([
+            view(capture, place, rows * d)?,
+            view(capture, sums, rows * (d / 256) * 4)?,
+            view(capture, scales, rows * 4)?,
+        ])
     }
 
     /// `count` values of `input`, `f32`, into `out` in half precision (round to nearest even).
@@ -1661,6 +2035,17 @@ impl LayeredDrafter {
         // capture (the review's Medium of 2026-12-13)
         if waits && crate::diagnostics::drafter_trace_on() {
             trace_taps(stream, x, ordinal, rows, words)?;
+        }
+        // a `Q4_K` drafter's slot holds the taps as the per-token codes its context parts read, in the tap's place
+        if self.token_taps()? {
+            let [codes, sums, scales] = self.slot_codes(slot, index, rows as usize)?;
+            return self.quantize_into(
+                stream,
+                Arg::Ptr(x),
+                [Arg::View(&codes), Arg::View(&sums), Arg::View(&scales)],
+                d as u32,
+                rows,
+            );
         }
         self.to_half(stream, Arg::Ptr(x), Arg::View(&to), words)
     }
@@ -2303,6 +2688,11 @@ impl LayeredDrafter {
                     let input = view(&w.capture, index * narrow * d * 4, rows * d * 4)?;
                     self.product(stream, matrix, Arg::View(&input), Arg::Ptr(target), m)?;
                 }
+                CaptureTo::Slot { slot, .. } if self.token_taps()? => {
+                    let [codes, sums, scales] = self.slot_codes(slot, index, rows)?;
+                    let codes = [Arg::View(&codes), Arg::View(&sums), Arg::View(&scales)];
+                    self.token_tile(stream, matrix, codes, Arg::Ptr(target), m)?;
+                }
                 CaptureTo::Slot { slot, .. } => {
                     let input = view(
                         &self.slots[slot].capture,
@@ -2328,9 +2718,15 @@ impl LayeredDrafter {
         let context_norm = self.vector(DFlashVector::ContextNorm, 0)?;
         self.rms(stream, (&w.accumulated, &w.normed), &context_norm, d, m)?;
         let kv_heads = self.shape.kv_heads as u32;
-        // every layer's context key and value read the same normed rows: past the small kernel's rows they are rounded to
-        // half once (nothing else writes the half rows before the last layer's products)
-        let halved = m > SMALL_PRODUCT_ROWS;
+        // every layer's context key and value read the same normed rows: a `Q4_K` drafter's quantised once to per-token
+        // codes, else past the small kernel's rows rounded to half once (nothing else writes the codes or the half rows
+        // before the last layer's products)
+        let codes = if self.token_matrix(DFlashMatrix::ContextKey, 0)? {
+            Some(self.quantize(stream, Arg::Ptr(&w.normed), d as u32, m)?)
+        } else {
+            None
+        };
+        let halved = codes.is_none() && m > SMALL_PRODUCT_ROWS;
         if halved {
             self.to_half(stream, Arg::Ptr(&w.normed), Arg::Ptr(&w.half), m * d as u32)?;
         }
@@ -2339,7 +2735,10 @@ impl LayeredDrafter {
                 (DFlashMatrix::ContextKey, &w.key),
                 (DFlashMatrix::ContextValue, &w.value),
             ] {
-                if halved {
+                if let Some(codes) = codes {
+                    let codes = codes.map(Arg::Ptr);
+                    self.token_tile(stream, (kind, layer), codes, Arg::Ptr(out), m)?;
+                } else if halved {
                     self.half_product(stream, (kind, layer), Arg::Ptr(&w.half), Arg::Ptr(out), m)?;
                 } else {
                     self.product(stream, (kind, layer), Arg::Ptr(&w.normed), Arg::Ptr(out), m)?;
@@ -2750,6 +3149,7 @@ impl LayeredDrafter {
                 launch.requests as u32,
             );
             let (causal, radius) = match window {
+                Some(radius) if self.non_causal => (2, *radius as u32),
                 Some(radius) => (1, *radius as u32),
                 None => (0, 0),
             };
@@ -3031,17 +3431,118 @@ impl LayeredDrafter {
     }
 }
 
+/// **The layered programs that draft** (Gemma 4's and Muse Glimmer's): each holds its drafter beside its layers.
+impl super::DenseProgram {
+    /// The program's drafter slot, `None` for a program that drafts with none (the Llama program).
+    fn drafter_slot(&self) -> Option<&Option<Box<LayeredDrafter>>> {
+        match self {
+            Self::Gemma4(gemma) => Some(&gemma.drafter),
+            Self::MuseGlimmer(muse) => Some(&muse.drafter),
+            Self::Llama(_) => None,
+        }
+    }
+
+    /// The program's drafter slot, to change.
+    fn drafter_slot_mut(&mut self) -> Option<&mut Option<Box<LayeredDrafter>>> {
+        match self {
+            Self::Gemma4(gemma) => Some(&mut gemma.drafter),
+            Self::MuseGlimmer(muse) => Some(&mut muse.drafter),
+            Self::Llama(_) => None,
+        }
+    }
+
+    /// The layers the program's pass walks: a tap past them is refused, and a cut pass stops short of them.
+    fn drafted_layers(&self) -> usize {
+        match self {
+            Self::Gemma4(gemma) => gemma.layer_count(),
+            Self::MuseGlimmer(muse) => muse.layer_count(),
+            Self::Llama(_) => 0,
+        }
+    }
+}
+
 impl super::DenseEngine {
-    /// **Attaches Gemma 4's drafter** to this engine's Gemma 4 program: every later pass captures its layers and appends its
-    /// rows. A tensor group's rank attaches its share (`DrafterShare` of its rank in its group, vLLM's layout): the
-    /// residual it captures is the group's whole one, so its appends need no exchange, and its draft pass meets its peers
-    /// at the group's exchange ([`TensorGroup::layered_draft`](crate::tp::TensorGroup)). Refused by name for any other
-    /// program, a model whose prefill skips layers, and figures that are not the model's. A graph recorded before has no
-    /// capture in it: the set is cleared.
+    /// **Attaches a layered program's drafter** whose projections are resident as `projections`: every later pass
+    /// captures its layers and appends its rows.
+    ///
+    /// - **Gemma 4's** (ADR-0016 amendment of 2026-12-07): a tensor group's rank attaches its share (`DrafterShare` of its
+    ///   rank in its group, vLLM's layout): the residual it captures is the group's whole one, so its appends need no
+    ///   exchange, and its draft pass meets its peers at the group's exchange
+    ///   ([`TensorGroup::layered_draft`](crate::tp::TensorGroup)). Refused by name for a model whose prefill skips layers.
+    /// - **Muse Glimmer's** (ADR-0016 amendment of 2026-12-19): Meta's DFlash 2 drafter (every layer sliding, a selector),
+    ///   its projections Meta's INT4 GGUF's `Q4_K` on the per-token INT8 tile or the BF16 assistant's `Q8_0`, on one card;
+    ///   its draft reads the program's raw word rows and its untied head on the token tile ([`Self::muse_glimmer_draft_pass`]).
+    ///
+    /// Refused by name for any other program and figures that are not the model's. A graph recorded before has no capture in
+    /// it: the set is cleared.
     ///
     /// # Errors
     /// The refusals above, or a driver refusal.
-    pub(crate) fn attach_layered_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> R<()> {
+    pub(crate) fn attach_layered_drafter(
+        &mut self,
+        shape: &DFlashShape,
+        projections: DFlashEncoding,
+        image: &[u8],
+    ) -> R<()> {
+        let (hidden, vocabulary, layers) = {
+            let dense = self.program.shape();
+            (
+                dense.hidden,
+                dense.vocabulary,
+                self.program.drafted_layers(),
+            )
+        };
+        let products = match &self.program {
+            super::DenseProgram::Gemma4(gemma) => {
+                if !shape.has_layer_windows() {
+                    return Err(refused(
+                        "Gemma 4's drafter is a drafter whose layers attend under their own windows",
+                    ));
+                }
+                if gemma.skip_from < layers {
+                    return Err(refused(
+                        "Gemma 4's drafter drafts beside a model with no shared-key layers",
+                    ));
+                }
+                DrafterProducts {
+                    projections,
+                    token_head: false,
+                }
+            }
+            super::DenseProgram::MuseGlimmer(_) => {
+                if self.group.is_some() {
+                    return Err(refused(
+                        "Muse Glimmer's drafter drafts on one card: its share of a tensor group is not cut on NVIDIA",
+                    ));
+                }
+                if shape.selector.is_none()
+                    || !layered_shape(shape).0.every_layer_slides()
+                    || shape.radius + 1 < shape.block_size
+                {
+                    return Err(refused(
+                        "Muse Glimmer's drafter is a DFlash 2 drafter whose every layer attends under one radius and that \
+                         selects its paths",
+                    ));
+                }
+                DrafterProducts::muse_glimmer(projections)
+            }
+            super::DenseProgram::Llama(_) => {
+                return Err(refused(
+                    "the DFlash drafter is not built for the dense engine's Llama program",
+                ));
+            }
+        };
+        if shape.model_dim != hidden as usize
+            || shape.vocabulary != vocabulary
+            || shape
+                .target_layers
+                .iter()
+                .any(|layer| *layer as usize >= layers)
+        {
+            return Err(refused(
+                "the drafter's width, vocabulary or captured layers are not this model's",
+            ));
+        }
         // a cut prompt pass captured its first segments for no drafter: it runs again from its first layer
         self.give_up_cut();
         let share = self
@@ -3054,31 +3555,20 @@ impl super::DenseEngine {
             self.limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
         );
         let card = self.card.clone();
-        let super::DenseProgram::Gemma4(gemma) = &mut self.program else {
-            return Err(refused(
-                "the DFlash drafter is not built for the dense engine's Llama program",
-            ));
-        };
-        if gemma.skip_from < gemma.layer_count() {
-            return Err(refused(
-                "Gemma 4's drafter drafts beside a model with no shared-key layers",
-            ));
-        }
-        if shape.model_dim != gemma.shape.hidden as usize
-            || shape.vocabulary != gemma.shape.vocabulary
-            || shape
-                .target_layers
-                .iter()
-                .any(|layer| *layer as usize >= gemma.layer_count())
-        {
-            return Err(refused(
-                "the drafter's width, vocabulary or captured layers are not this model's",
-            ));
-        }
-        gemma.drafter = None;
-        let mut drafter = LayeredDrafter::new(&card, shape, image, (seats, rows, window), share)?;
+        let slot = self
+            .program
+            .drafter_slot_mut()
+            .ok_or_else(|| refused("a program that drafts with no drafter"))?;
+        *slot = None;
+        let mut drafter = LayeredDrafter::new(
+            &card,
+            shape,
+            (image, products),
+            (seats, rows, window),
+            share,
+        )?;
         drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
-        gemma.drafter = Some(Box::new(drafter));
+        *slot = Some(Box::new(drafter));
         self.graph_set.clear();
         Ok(())
     }
@@ -3127,27 +3617,26 @@ impl super::DenseEngine {
     /// **Takes Gemma 4's drafter away**: its captures leave the pass, so the recorded graphs (which name its buffers) go.
     pub(crate) fn detach_layered_drafter(&mut self) {
         self.give_up_cut();
-        if let super::DenseProgram::Gemma4(gemma) = &mut self.program
-            && gemma.drafter.take().is_some()
+        if self
+            .program
+            .drafter_slot_mut()
+            .and_then(Option::take)
+            .is_some()
         {
             self.graph_set.clear();
         }
     }
 
-    /// Gemma 4's drafter, where one is attached.
+    /// The program's drafter, where one is attached.
     pub(crate) fn layered_drafter(&self) -> Option<&LayeredDrafter> {
-        match &self.program {
-            super::DenseProgram::Gemma4(gemma) => gemma.drafter.as_deref(),
-            _ => None,
-        }
+        self.program.drafter_slot().and_then(Option::as_deref)
     }
 
-    /// Gemma 4's drafter, to change.
+    /// The program's drafter, to change.
     pub(crate) fn layered_drafter_mut(&mut self) -> Option<&mut LayeredDrafter> {
-        match &mut self.program {
-            super::DenseProgram::Gemma4(gemma) => gemma.drafter.as_deref_mut(),
-            _ => None,
-        }
+        self.program
+            .drafter_slot_mut()
+            .and_then(Option::as_deref_mut)
     }
 
     /// **Before a pass of `rows` is queued** (`prompt` a prompt chunk's): where its taps are captured, and every waiting
@@ -3168,11 +3657,11 @@ impl super::DenseEngine {
         let Self {
             program, stream, ..
         } = self;
-        let super::DenseProgram::Gemma4(gemma) = program else {
+        let layers = program.drafted_layers();
+        let Some(slot) = program.drafter_slot_mut() else {
             return Ok(());
         };
-        let layers = gemma.layer_count();
-        match (gemma.drafter.as_deref_mut(), segment) {
+        match (slot.as_deref_mut(), segment) {
             (None, _) => Ok(()),
             (Some(drafter), None) => drafter.before_pass(stream, rows, prompt),
             (Some(drafter), Some((0, to))) => drafter.before_kept_pass(stream, to < layers),
@@ -3189,10 +3678,7 @@ impl super::DenseEngine {
         let Self {
             program, stream, ..
         } = self;
-        let super::DenseProgram::Gemma4(gemma) = program else {
-            return Ok(true);
-        };
-        match gemma.drafter.as_deref_mut() {
+        match program.drafter_slot_mut().and_then(Option::as_deref_mut) {
             Some(drafter) => drafter.holds_a_kept_slot(stream),
             None => Ok(true),
         }
@@ -3207,10 +3693,7 @@ impl super::DenseEngine {
         let Self {
             program, stream, ..
         } = self;
-        let super::DenseProgram::Gemma4(gemma) = program else {
-            return Ok(());
-        };
-        match gemma.drafter.as_deref_mut() {
+        match program.drafter_slot_mut().and_then(Option::as_deref_mut) {
             Some(drafter) => drafter.queue_waiting(stream),
             None => Ok(()),
         }
@@ -3226,10 +3709,7 @@ impl super::DenseEngine {
             stream,
             ..
         } = self;
-        let super::DenseProgram::Gemma4(gemma) = program else {
-            return Ok(());
-        };
-        let Some(drafter) = gemma.drafter.as_deref_mut() else {
+        let Some(drafter) = program.drafter_slot_mut().and_then(Option::as_deref_mut) else {
             return Ok(());
         };
         let staging = row_staging
@@ -3277,7 +3757,7 @@ impl super::DenseEngine {
         self.layered_drafter_queue_waiting()?;
         let drafter = self
             .layered_drafter_mut()
-            .ok_or_else(|| refused("no drafter is attached to this Gemma 4 program"))?;
+            .ok_or_else(|| refused("no drafter is attached to this program"))?;
         Ok(drafter.plan(requests, want))
     }
 
@@ -3316,6 +3796,9 @@ impl super::DenseEngine {
         drafting: &[(usize, usize, u32)],
         want: usize,
     ) -> R<Vec<Vec<u32>>> {
+        if matches!(self.program, super::DenseProgram::MuseGlimmer(_)) {
+            return self.muse_glimmer_draft_pass(drafting, want);
+        }
         let Self {
             program,
             stream,
@@ -3456,6 +3939,65 @@ impl super::DenseEngine {
                     .collect()
             })
             .collect();
+        if crate::diagnostics::drafter_trace_on() {
+            for (&(seat, position, anchor), proposals) in drafting.iter().zip(&answers) {
+                eprintln!(
+                    "tenta drafter_draft seat={seat} position={position} anchor={anchor} want={want} proposals={proposals:?}"
+                );
+            }
+        }
+        Ok(answers)
+    }
+
+    /// **One draft pass of Muse Glimmer's drafter** over `drafting` (`(seat, position, anchor)`, each seat's context
+    /// standing at its position): `want` proposals each, the selector's paths (ADR-0016 amendment of 2026-12-19, Meta's
+    /// DFlash 2 drafter). The block's rows are the program's raw word rows (`transformers`' note: the drafter embeds
+    /// without the norm), gathered from the `Q4_K` word table on the card; the drafter's layers; the proposal rows normed
+    /// by the drafter's output norm, quantised to per-token INT8 and read by the program's untied head on the token tile,
+    /// times the model's `logit_scale` (the logits the target's own head writes, the soft cap the host's); then the
+    /// selector over them and the walk of its paths. Waited for.
+    ///
+    /// # Errors
+    /// No drafter, or a driver refusal.
+    fn muse_glimmer_draft_pass(
+        &mut self,
+        drafting: &[(usize, usize, u32)],
+        want: usize,
+    ) -> R<Vec<Vec<u32>>> {
+        let Self {
+            program, stream, ..
+        } = self;
+        let super::DenseProgram::MuseGlimmer(muse) = program else {
+            return Err(refused("no Muse Glimmer program"));
+        };
+        let muse: &mut MuseGlimmerPart = muse;
+        let Some(drafter) = muse.drafter.as_deref_mut() else {
+            return Err(refused(
+                "no drafter is attached to this Muse Glimmer program",
+            ));
+        };
+        let stream: &Stream = stream;
+        let launch = drafter.prepare_draft(drafting)?;
+        // the rest of the pass reads the program (its word table's gather and its head) beside the drafter
+        let muse: &MuseGlimmerPart = muse;
+        let drafter = muse
+            .drafter
+            .as_deref()
+            .ok_or_else(|| refused("the drafter left its program"))?;
+        let (hidden, vocabulary) = (muse.dense_shape().hidden, muse.dense_shape().vocabulary);
+        let w = &drafter.work;
+        muse.draft_word_rows(&w.ids, &w.hidden, launch.rows(), stream)?;
+        drafter.queue_draft_layers(stream, &launch, &|_, _, _| Ok(()))?;
+        drafter.compact(stream, drafting.len(), want)?;
+        let read = (drafting.len() * want) as u32;
+        let normed = drafter.norm_proposals(stream, read)?;
+        let codes = drafter.quantize(stream, Arg::Ptr(normed), hidden, read)?;
+        let logits = drafter.logits()?;
+        muse.draft_head(codes, logits, read, stream)?;
+        drafter.queue_selector(stream, (normed, logits), read, vocabulary)?;
+        stream.synchronize().map_err(fail)?;
+        let anchors: Vec<u32> = drafting.iter().map(|&(_, _, anchor)| anchor).collect();
+        let answers = drafter.walk(&anchors, want)?;
         if crate::diagnostics::drafter_trace_on() {
             for (&(seat, position, anchor), proposals) in drafting.iter().zip(&answers) {
                 eprintln!(
@@ -3815,7 +4357,14 @@ mod tests {
         let (mut shape, _) = test_drafter(5_376, 262_144);
         shape.hidden_dim = 10_752;
         let price = |rank, ranks| {
-            drafter_device_bytes(&shape, (39, 256, 262_144), (rank, ranks), false, false)
+            drafter_device_bytes(
+                &shape,
+                DrafterProducts::Q8,
+                (39, 256, 262_144),
+                (rank, ranks),
+                false,
+                false,
+            )
         };
         let whole = price(0, 1).expect("the whole drafter");
         let (first, second) = (
@@ -3827,6 +4376,7 @@ mod tests {
             crate::engine::DrafterShare::of(&shape, 0, 2)
                 .expect("a share")
                 .shape(),
+            DrafterProducts::Q8,
             (39, 256, 262_144),
             (false, true),
         )
@@ -3835,6 +4385,7 @@ mod tests {
                 crate::engine::DrafterShare::of(&shape, 1, 2)
                     .expect("a share")
                     .shape(),
+                DrafterProducts::Q8,
                 (39, 256, 262_144),
                 (false, false),
             )
@@ -3846,6 +4397,116 @@ mod tests {
             "the context projection and the vectors are whole on both"
         );
         assert!(price(0, 3).is_err() && price(2, 3).is_err());
+    }
+
+    /// **Meta's DFlash 2 drafter for Muse Glimmer as its GGUF reads** (`tenta_serving::dflash::gguf`): five layers of 6,656
+    /// over the target's taps 1, 13, 25, 37 and 49, no window of its own but one radius of 2,047, a selector.
+    fn muse_drafter_shape() -> DFlashShape {
+        DFlashShape {
+            never_proposed: Vec::new(),
+            model_dim: 6_656,
+            hidden_dim: 19_968,
+            block_size: 16,
+            mask_token: 201_818,
+            target_layers: vec![1, 13, 25, 37, 49],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1_000_000.0,
+            epsilon: 1e-5,
+            conv_group: 16,
+            radius: 2_047,
+            vocabulary: 202_048,
+            selector: Some(tenta_execution_artifact::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: Vec::new(),
+        }
+    }
+
+    /// **A drafter that names no window of its own but one radius is cut as sliding layers that see the block's later
+    /// rows**: Muse Glimmer's every layer a window of 2,047 and non-causal (`dflash_paged_attention_f16`'s mode 2), a
+    /// shape the shared plan cuts, nothing else of it changed; Gemma 4's own windows and a shape of no radius are their
+    /// own.
+    ///
+    /// **Mutation caught:** a radius shape left without windows (the shared plan refuses it), launched causal, or cut
+    /// with another field moved; Gemma 4's sliding layers launched non-causal or its full layer given a window.
+    #[test]
+    fn a_drafter_of_one_radius_is_cut_as_non_causal_sliding_layers() {
+        let muse = muse_drafter_shape();
+        let (layered, non_causal) = layered_shape(&muse);
+        assert!(non_causal);
+        assert_eq!(layered.windows, vec![Some(2_047); 5]);
+        assert!(
+            layered.every_layer_slides()
+                && tenta_pool_runtime::draft_contexts::shared_drafter_shape(&layered)
+        );
+        assert_eq!(
+            DFlashShape {
+                windows: Vec::new(),
+                ..layered
+            },
+            muse
+        );
+        let (gemma, _) = test_drafter(5_376, 262_144);
+        assert_eq!(layered_shape(&gemma), (gemma.clone(), false));
+        let unbounded = DFlashShape { radius: 0, ..muse };
+        assert_eq!(layered_shape(&unbounded), (unbounded.clone(), false));
+    }
+
+    /// **Muse Glimmer's drafter is priced by its own products**: its `Q4_K` image takes less of the card than its `Q8_0`
+    /// one, by the two images' difference less the wider per-token codes the `Q4_K` products keep; the `Q8_0` drafter
+    /// keeps the codes of the head's proposal rows, Gemma 4's none; and a `Q4_K` drafter's share of a tensor group is
+    /// refused by name.
+    ///
+    /// **Mutation caught:** a `Q4_K` image priced at `Q8_0`'s steps, a drafter's per-token codes left out or kept by
+    /// Gemma 4's, a `Q4_K` share priced.
+    #[test]
+    fn muse_glimmers_drafter_is_priced_by_its_products() {
+        let shape = muse_drafter_shape();
+        let dims = (16, 128, 131_072);
+        let (q4k, q8) = (
+            DrafterProducts::muse_glimmer(DFlashEncoding::Q4K),
+            DrafterProducts::muse_glimmer(DFlashEncoding::Q8_0),
+        );
+        let price = |products| {
+            drafter_device_bytes(&shape, products, dims, (0, 1), false, true).expect("one card")
+        };
+        let sizes = |products| drafter_buffer_sizes(&shape, products, dims, (true, true));
+        let image = |encoding| {
+            DFlashLayout::with_projections(&shape, encoding)
+                .expect("the layout")
+                .device_bytes() as u64
+        };
+        let (image_q4k, image_q8) = (image(DFlashEncoding::Q4K), image(DFlashEncoding::Q8_0));
+        assert!(image_q4k * 3 < image_q8 * 2, "{image_q4k} {image_q8}");
+        let buffers = |products| sizes(products).iter().sum::<u64>();
+        let codes = buffers(q4k) - buffers(q8);
+        assert!(codes > 0, "the products' codes are wider than the head's");
+        assert!(
+            price(q4k) < price(q8) && price(q8) - price(q4k) + codes >= image_q8 - image_q4k,
+            "{} {} {codes}",
+            price(q4k),
+            price(q8)
+        );
+        let proposals = DRAFT_REQUESTS * (shape.block_size - 1);
+        assert_eq!(
+            sizes(q8).len(),
+            sizes(DrafterProducts::Q8).len() + 3,
+            "the head's codes"
+        );
+        assert!(
+            sizes(q8)
+                .windows(3)
+                .any(|w| w == token_bytes((proposals, shape.model_dim)).map(|b| b as u64)),
+            "the head's proposal rows of the drafter's width"
+        );
+        let refusal = drafter_device_bytes(&shape, q4k, dims, (0, 2), false, true)
+            .expect_err("a Q4_K share")
+            .0;
+        assert_eq!(refusal, Q4K_SHARE_REFUSED);
     }
 
     /// **A plane's tile-major copy holds the image's own codes and scales**: an interleaved `Q8_0` matrix of 32 rows by 512
@@ -4459,9 +5120,10 @@ mod tests {
 
     /// **The paged drafter attention answers the host's definition** (`dflash_paged_attention_f16`, ADR-0016 amendment of
     /// 2026-12-07): three seats of one launch at their own positions and context bases, their blocks scattered over the
-    /// pool through their table rows, under the sliding layers' causal radius of 2,047 (a seat past the window) and the
-    /// full layer's non-causal mask over the context and the block; every output within `2e-5` of an `f64` softmax over
-    /// the same half keys and values, and each seat's rows the same bits alone as beside the others.
+    /// pool through their table rows, under the sliding layers' causal radius of 2,047 (a seat past the window), the
+    /// full layer's non-causal mask over the context and the block, and the non-causal radius of Muse Glimmer's drafter
+    /// (mode 2: the radius below, the block's later rows above); every output within `2e-5` of an `f64` softmax over the
+    /// same half keys and values, and each seat's rows the same bits alone as beside the others.
     #[test]
     #[ignore = "a GPU process: opens card 0"]
     fn the_paged_drafter_attention_answers_the_host_definition() {
@@ -4538,7 +5200,7 @@ mod tests {
             let physical = |seat: usize, p: usize| -> usize {
                 table[row_at[seat] + p / block] as usize * block + p % block
             };
-            let run = |chosen: &[usize], causal: bool| -> Vec<f32> {
+            let run = |chosen: &[usize], causal: u32| -> Vec<f32> {
                 let mut records = Vec::new();
                 let mut q = Vec::new();
                 for &seat in chosen {
@@ -4577,7 +5239,7 @@ mod tests {
                             Arg::U32(heads as u32),
                             Arg::U32(kv_heads as u32),
                             Arg::U32(block as u32),
-                            Arg::U32(u32::from(causal)),
+                            Arg::U32(causal),
                             Arg::U32(2_047),
                             Arg::U32(scale.to_bits()),
                         ],
@@ -4598,7 +5260,7 @@ mod tests {
                     .map(|w| f32::from_le_bytes(*w))
                     .collect()
             };
-            for causal in [true, false] {
+            for causal in [1_u32, 0, 2] {
                 let together = run(&[0, 1, 2], causal);
                 let mut checked = 0;
                 for seat in 0..seats.len() {
@@ -4616,10 +5278,10 @@ mod tests {
                     );
                     for row in 0..block {
                         let q_at = position + row;
-                        let (low, high) = if causal {
-                            (base.max(q_at.saturating_sub(2_047)), q_at)
-                        } else {
-                            (base, position + block - 1)
+                        let (low, high) = match causal {
+                            1 => (base.max(q_at.saturating_sub(2_047)), q_at),
+                            2 => (base.max(q_at.saturating_sub(2_047)), position + block - 1),
+                            _ => (base, position + block - 1),
                         };
                         for h in 0..heads {
                             let kv_head = h / (heads / kv_heads);

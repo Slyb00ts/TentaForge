@@ -17,13 +17,8 @@
 use crate::dense::DenseEngine;
 use crate::engine::{EngineError, SpeculativeRun, StepRow};
 use crate::plugin::StepEngine;
-use tenta_execution_artifact::DFlashShape;
+use tenta_execution_artifact::{DFlashEncoding, DFlashShape};
 use tenta_schedule::shared_kv::RowsRead;
-
-/// The refusal of a word the dense engine has no part for.
-fn dense_refuses(what: &str) -> EngineError {
-    EngineError(format!("{what} is not built for the dense engine"))
-}
 
 impl StepEngine for DenseEngine {
     fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError> {
@@ -474,13 +469,16 @@ impl StepEngine for DenseEngine {
         }
     }
 
-    /// **Gemma 4's DFlash drafter** (ADR-0016 amendment of 2026-12-07) attaches to Gemma 4's program; any other drafter,
-    /// and any drafter of the Llama program, is refused by name.
-    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError> {
-        if !shape.has_layer_windows() {
-            return Err(dense_refuses("the DFlash drafter"));
-        }
-        self.attach_layered_drafter(shape, image)
+    /// **A layered program's DFlash drafter** attaches to its program: Gemma 4's (ADR-0016 amendment of 2026-12-07) and
+    /// Muse Glimmer's (ADR-0016 amendment of 2026-12-19, its projections `Q4_K` or `Q8_0`); any other drafter, and any
+    /// drafter of the Llama program, is refused by name.
+    fn attach_dflash(
+        &mut self,
+        shape: &DFlashShape,
+        projections: DFlashEncoding,
+        image: &[u8],
+    ) -> Result<(), EngineError> {
+        self.attach_layered_drafter(shape, projections, image)
     }
 
     fn detach_dflash(&mut self) {
@@ -606,19 +604,6 @@ mod tests {
         holds::<DenseEngine>();
         holds::<dyn StepEngine>();
         let _coerce: fn(&mut DenseEngine) -> &mut dyn StepEngine = |engine| engine;
-    }
-
-    /// The words the dense engine has no part for are refused by name.
-    #[test]
-    fn verification_and_drafting_are_refused_by_name() {
-        assert_eq!(
-            dense_refuses("verification").0,
-            "verification is not built for the dense engine"
-        );
-        assert_eq!(
-            dense_refuses("the DFlash drafter").0,
-            "the DFlash drafter is not built for the dense engine"
-        );
     }
 
     /// Greedy on the host: the largest logit, the lowest index among equals (the engine's `greedy` rule).
@@ -2009,7 +1994,9 @@ mod tests {
         };
         let (model_dim, vocabulary) = (engine.shape().hidden as usize, engine.shape().vocabulary);
         let (shape, image) = crate::dense::test_drafter(model_dim, vocabulary);
-        engine.attach_layered_drafter(&shape, &image).unwrap();
+        engine
+            .attach_layered_drafter(&shape, DFlashEncoding::Q8_0, &image)
+            .unwrap();
         let prompt: Vec<u32> = std::iter::once(2)
             .chain((1..length).map(|i| 1_000 + token_of(31, i, vocabulary - 1_000)))
             .collect();
@@ -2087,7 +2074,9 @@ mod tests {
         };
         let (model_dim, vocabulary) = (engine.shape().hidden as usize, engine.shape().vocabulary);
         let (shape, image) = crate::dense::test_drafter(model_dim, vocabulary);
-        engine.attach_layered_drafter(&shape, &image).unwrap();
+        engine
+            .attach_layered_drafter(&shape, DFlashEncoding::Q8_0, &image)
+            .unwrap();
         let token = |seed: u64, i: usize| 1_000 + token_of(seed, i, vocabulary - 1_000);
         let contexts = |engine: &mut DenseEngine, pair: [u32; 2], asks: bool| -> Vec<Vec<u8>> {
             for (n, &slot) in pair.iter().enumerate() {

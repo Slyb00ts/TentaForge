@@ -69,7 +69,7 @@ use tenta_device::plugin::repr::{
     SampledPickRepr, SamplingParamsRepr, SeatAcquireRepr, SeatCapacityRepr, SeatReservationRepr,
     SeatSupplyRepr, SnapshotStoreRepr, WorkspacePolicyRepr,
 };
-use tenta_execution_artifact::DFlashShape;
+use tenta_execution_artifact::{DFlashEncoding, DFlashShape};
 
 /// **An asynchronous snapshot copy in flight** ([`StepEngine::snapshot_slot_async`]): the event one card recorded
 /// after its copies, or a tensor group's, one event a rank.
@@ -107,6 +107,22 @@ impl SnapshotCopy {
 ///
 /// # Errors
 /// Any other origin.
+/// **The refusal of a drafter whose projections are not `Q8_0`** by an engine whose drafter reads `Q8_0` projections alone
+/// (every engine but the dense engine's layered programs, ADR-0012 amendment of 2026-12-19): raised before any effect.
+///
+/// # Errors
+/// A drafter of `Q4_K` projections, by name.
+pub(crate) fn q8_projections_only(projections: DFlashEncoding) -> Result<(), EngineError> {
+    match projections {
+        DFlashEncoding::Q8_0 => Ok(()),
+        DFlashEncoding::Q4K => Err(EngineError(
+            "a drafter whose projections are Q4_K (TFDFSH06) drafts only beside the dense engine's layered programs on \
+             one card: this engine reads Q8_0 projections"
+                .into(),
+        )),
+    }
+}
+
 pub(crate) fn one_lane_origin(origin: u32) -> Result<(), EngineError> {
     if origin == 0 {
         Ok(())
@@ -1366,11 +1382,18 @@ pub(crate) trait StepEngine {
     fn commit_verified(&mut self, commits: &[(u32, usize)]) -> Result<(), EngineError>;
     /// Drops seat `slot`'s pending run.
     fn cancel_verify(&mut self, slot: u32);
-    /// Attaches the DFlash drafter of `shape` from its image.
+    /// Attaches the DFlash drafter of `shape` from its image, whose projections are resident as `projections`
+    /// (ADR-0012 amendment of 2026-12-19).
     ///
     /// # Errors
-    /// A drafter this engine does not compute, or a driver refusal.
-    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError>;
+    /// A drafter this engine does not compute (an engine that reads `Q8_0` projections alone refuses `Q4_K` ones by
+    /// name), or a driver refusal.
+    fn attach_dflash(
+        &mut self,
+        shape: &DFlashShape,
+        projections: DFlashEncoding,
+        image: &[u8],
+    ) -> Result<(), EngineError>;
     /// Takes the drafter away.
     fn detach_dflash(&mut self);
     /// Whether the drafter's context reaches `positions` on seat `slot`.
@@ -2036,7 +2059,13 @@ impl StepEngine for Engine {
         Self::cancel_verify(self, slot);
     }
 
-    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError> {
+    fn attach_dflash(
+        &mut self,
+        shape: &DFlashShape,
+        projections: DFlashEncoding,
+        image: &[u8],
+    ) -> Result<(), EngineError> {
+        q8_projections_only(projections)?;
         Self::attach_dflash(self, shape, image)
     }
 
@@ -5654,7 +5683,12 @@ impl<E: StepEngine> ServedModel<E> {
     // ---- group 22: the drafter -------------------------------------------------------------------------
 
     /// **`attach_drafter`**: the drafter of `shape` from `image`, every seat holding nothing. Refused `BUSY` otherwise.
-    pub(crate) fn attach_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> NvidiaResult<()> {
+    pub(crate) fn attach_drafter(
+        &mut self,
+        shape: &DFlashShape,
+        projections: DFlashEncoding,
+        image: &[u8],
+    ) -> NvidiaResult<()> {
         if (0..self.seats.seats()).any(|seat| self.seats.held(seat) != 0) {
             return Err(NvidiaRefusal::StillHeld(NvidiaHandleKind::Model));
         }
@@ -5664,7 +5698,7 @@ impl<E: StepEngine> ServedModel<E> {
         let narrowed = self.tier_card_less_a_ring(shape)?;
         // the engine gives up the drafter it has only after every check of the new one (a refusal has no effect)
         self.engine
-            .attach_dflash(shape, image)
+            .attach_dflash(shape, projections, image)
             .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
         if let Some(card) = narrowed {
             self.seats
@@ -7611,6 +7645,7 @@ mod tests {
         fn attach_dflash(
             &mut self,
             _shape: &DFlashShape,
+            _projections: tenta_execution_artifact::DFlashEncoding,
             _image: &[u8],
         ) -> Result<(), EngineError> {
             self.drafter = true;
@@ -10858,7 +10893,7 @@ mod tests {
         let mut served = tiered();
         served.engine.one_ring_record = 600;
         served
-            .attach_drafter(&drafter, &[])
+            .attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
             .expect("a ring the card holds");
         assert!(served.engine.drafter);
         assert_eq!(served.tier_card, Some(10), "one ring less, rounded down");
@@ -10869,7 +10904,7 @@ mod tests {
 
         let mut served = tiered();
         served.engine.one_ring_record = 9_000;
-        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(&drafter, &[]) else {
+        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[]) else {
             panic!("refused by name");
         };
         assert_eq!(
@@ -10892,7 +10927,7 @@ mod tests {
         assert_eq!(served.reserve_seat(0, 16).expect("asked").granted, 1);
         assert_eq!(served.seats.table_mut().promised_regions(), 1);
         assert_eq!(served.seats().held(0), 0, "promised, nothing held");
-        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(&drafter, &[]) else {
+        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[]) else {
             panic!("refused by name");
         };
         assert_eq!(
@@ -10905,7 +10940,7 @@ mod tests {
 
         let mut discrete = self::served(3, 12, 16);
         discrete.engine.one_ring_record = 9_000;
-        discrete.attach_drafter(&drafter, &[]).expect("no tier");
+        discrete.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[]).expect("no tier");
         assert!(discrete.engine.drafter);
         assert_eq!(discrete.tier_card, None);
         assert!(!discrete.seats.table_mut().store_is_the_tier());
@@ -20344,11 +20379,15 @@ mod tests {
             .execute_payload(true, &payload(0, 0, &[1, 2, 3]), row)
             .expect("a prompt");
         assert!(
-            served.attach_drafter(&shape, &[]).is_err(),
+            served
+                .attach_drafter(&shape, DFlashEncoding::Q8_0, &[])
+                .is_err(),
             "a seat holds positions"
         );
         served.release_seat(0).expect("release");
-        served.attach_drafter(&shape, &[]).expect("empty seats");
+        served
+            .attach_drafter(&shape, DFlashEncoding::Q8_0, &[])
+            .expect("empty seats");
         served
             .execute_payload(true, &payload(0, 0, &[1, 2, 3]), row)
             .expect("a prompt");

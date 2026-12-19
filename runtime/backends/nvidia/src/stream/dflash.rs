@@ -67,6 +67,7 @@ pub(crate) fn stream_drafter_device_bytes(
 ) -> Option<u64> {
     let mut sizes = crate::dense::drafter_allocations(
         shape,
+        crate::dense::DrafterProducts::Q8,
         (seats, drafter_rows(rows), window),
         (0, 1),
         contexts_in_p,
@@ -150,7 +151,7 @@ impl NvidiaStreamEngine {
         let mut drafter = LayeredDrafter::new(
             &card,
             shape,
-            image,
+            (image, crate::dense::DrafterProducts::Q8),
             (self.limits.seats, rows, window),
             (0, 1),
         )?;

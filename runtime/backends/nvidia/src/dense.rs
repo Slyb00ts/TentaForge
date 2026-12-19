@@ -73,7 +73,9 @@ pub(crate) use dflash::drafter_table_registration_bytes;
 #[cfg(test)]
 pub(crate) use dflash::test_drafter;
 pub(crate) use dflash::{LayeredDrafter, drafter_allocations};
-pub use dflash::{drafter_buffer_sizes, drafter_device_bytes, drafter_table_bytes};
+pub use dflash::{
+    DrafterProducts, drafter_buffer_sizes, drafter_device_bytes, drafter_table_bytes,
+};
 
 #[path = "dense_muse_glimmer.rs"]
 pub(crate) mod muse_glimmer;

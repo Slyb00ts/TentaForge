@@ -48,6 +48,7 @@ mod placing;
 pub(crate) mod runtime_overhead;
 pub(crate) use placement::gemma4_engine_of;
 pub(crate) use placement::muse_glimmer_engine_of;
+pub(crate) use serving::q8_projections_only;
 #[cfg(test)]
 pub(crate) use placement::planned_streamed_cut;
 pub use placement::{

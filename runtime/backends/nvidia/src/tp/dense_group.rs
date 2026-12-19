@@ -613,6 +613,7 @@ impl TensorGroup<DenseEngine> {
     pub fn attach_layered_drafter(
         &mut self,
         shape: &tenta_execution_artifact::DFlashShape,
+        projections: tenta_execution_artifact::DFlashEncoding,
         image: &[u8],
     ) -> R<()> {
         self.live()?;
@@ -627,7 +628,7 @@ impl TensorGroup<DenseEngine> {
         let attached = self
             .ranks
             .iter_mut()
-            .try_for_each(|rank| rank.attach_layered_drafter(shape, image));
+            .try_for_each(|rank| rank.attach_layered_drafter(shape, projections, image));
         if attached.is_err() {
             self.detach_layered_drafter();
         }
