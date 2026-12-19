@@ -796,6 +796,72 @@ pub fn matrix_product(product: Product) -> std::io::Result<Dispatch> {
     Ok(build_product(product, tiles))
 }
 
+/// **Rows one workgroup of VoxCPM2's `Q4_K` step product answers** at every tile: two row waves of sixteen, each beside
+/// the wave that sums the other half of the steps (kernel-forge's `q4k_step::ROW_WAVES`).
+pub const Q4K_STEP_ROWS_PER_GROUP: usize = 32;
+
+/// **VoxCPM2's `Q4_K` step product** (kernel-forge's `q4k_step`, ADR-0071 amendment of 2026-12-18): `output (f32, the
+/// plane's rows a token) = activation tile · planeᵀ` over `tokens` tokens of the lane-major tile, written, never added.
+/// The scale `d · sc` and the minimum `−dmin · m` stay in single precision, so a weight is the registry's
+/// `gguf-q4-k` value exactly; every tile runs a row's sub-blocks in one order, so a row answers the same bits at every
+/// width. The engine picks this program by the plane's encoding: [`choose_program`] answers `Q4_K`'s mixed-engine
+/// products, which round the scale and the minimum to half.
+///
+/// # Errors
+/// A width that is not 16, 32 or a power of two of 64-token tiles, a plane that is not `Kind::Q4` at 144-byte
+/// steps, or rows that are not whole 128-row groups.
+pub fn q4k_step_product(
+    plane: Plane,
+    weights: u64,
+    output: u64,
+    activation: u64,
+    tokens: usize,
+) -> std::io::Result<Dispatch> {
+    let invalid = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
+    if plane.kind != Kind::Q4 || plane.block_bytes != crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES {
+        return Err(invalid(format!(
+            "a Q4_K step product over a {:?} plane of {}-byte steps",
+            plane.kind, plane.block_bytes
+        )));
+    }
+    if !plane.rows.is_multiple_of(128) || !plane.columns.is_multiple_of(512) || plane.columns == 0 {
+        return Err(invalid(format!(
+            "a Q4_K step product over {} rows of {} columns: whole 128-row groups of an even count of 256-column steps",
+            plane.rows, plane.columns
+        )));
+    }
+    // every tile answers thirty-two rows a workgroup
+    let (program, tokens_per_tile) = match tokens {
+        16 => (Program::Q4kStepGemmF16T16, 16),
+        32 => (Program::Q4kStepGemmF16T32, 32),
+        _ => (Program::Q4kStepGemmF16, 64),
+    };
+    let tiles = token_tiles(tokens, tokens_per_tile)?;
+    if tokens == 1 {
+        return Err(invalid(
+            "a Q4_K step product of one token: the tile is sixteen wide".to_owned(),
+        ));
+    }
+    let arguments = crate::kernels::qwen::gemm_arguments(
+        output,
+        weights,
+        activation,
+        plane.rows,
+        plane.columns,
+        tiles,
+        0,
+        false,
+        plane.group_shift,
+    );
+    Ok(Dispatch {
+        program,
+        workgroups: u32::try_from(plane.rows / Q4K_STEP_ROWS_PER_GROUP * tiles)
+            .map_err(|_| invalid(format!("{} rows of {tokens} tokens", plane.rows)))?,
+        barrier: true,
+        arguments,
+    })
+}
+
 fn build_product(product: Product, tiles: usize) -> Dispatch {
     let Product {
         plane,

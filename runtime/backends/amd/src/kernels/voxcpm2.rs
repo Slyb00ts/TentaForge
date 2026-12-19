@@ -20,7 +20,7 @@
 
 use std::io;
 
-use crate::kernels::product::{Product, matrix_product};
+use crate::kernels::product::{Product, matrix_product, q4k_step_product};
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES, Program};
 use crate::kernels::resident::{Kind, Plane};
 use crate::memory::{ChargedAs, MemoryBuffer, MemoryKind, PoolLedger, SlotArena};
@@ -32,8 +32,8 @@ use tenta_tts::voxcpm2::stream_state::KERNEL;
 use tenta_tts::voxcpm2::tables;
 pub(crate) use tenta_voxcpm2::served::REFERENCE_WINDOW_PATCHES;
 use tenta_voxcpm2::served::{
-    Conv, Floats, FloatsIn, Linear, SmallLinear, StackPlanes, VoxProduct, VoxRequest, VoxResident,
-    WeightBytes,
+    Conv, Floats, FloatsIn, Linear, Q4K_PRODUCTS, SmallLinear, StackPlanes, VoxProduct, VoxRequest,
+    VoxResident, WeightBytes,
 };
 
 /// The most seats one round steps (`step_speech_rows`'s ceiling, group 51's own).
@@ -286,7 +286,7 @@ impl VoxPatch {
     }
 }
 
-/// **A Q8 step or F16 plane and the address its offset counts from.**
+/// **A Q8 or Q4_K step or F16 plane and the address its offset counts from.**
 #[derive(Clone, Copy, Debug)]
 struct Mat {
     plane: Plane,
@@ -295,8 +295,18 @@ struct Mat {
 
 impl Mat {
     /// `output (f32, the plane's rows a row) = tile · planeᵀ` over `rows` rows of the tile, at [`token_pad`]'s width. It
-    /// writes and never adds: the Q8 and F16 products read no accumulate word.
+    /// writes and never adds: the Q8, Q4_K and F16 products read no accumulate word.
     fn product(&self, output: u64, tile: u64, rows: usize) -> io::Result<Dispatch> {
+        if self.plane.kind == Kind::Q4 {
+            // the `Q4_K` step's own tiles: the registry's weights, a row's bits the same at every width
+            return q4k_step_product(
+                self.plane,
+                self.base + self.plane.offset,
+                output,
+                tile,
+                token_pad(rows),
+            );
+        }
         matrix_product(Product {
             plane: self.plane,
             weights: self.base + self.plane.offset,
@@ -314,9 +324,9 @@ impl Mat {
         })
     }
 
-    /// **The product and the operation after it in one dispatch** where the plane is `Q8_0` (the tile products'
-    /// epilogue, kernel-forge's `vox::product_epilogue`): the operation's rows written by the product, the same bits; an
-    /// F16 plane's product writes its rows and the operation runs after it.
+    /// **The product and the operation after it in one dispatch** where the plane is a `Q8_0` or `Q4_K` step (the tile
+    /// products' epilogue, kernel-forge's `vox::product_epilogue`): the operation's rows written by the product, the
+    /// same bits; an F16 plane's product writes its rows and the operation runs after it.
     fn product_then(
         &self,
         plan: &mut Vec<Dispatch>,
@@ -324,7 +334,7 @@ impl Mat {
         then: Then,
     ) -> io::Result<()> {
         let mut product = self.product(output, tile, rows)?;
-        if self.plane.kind != Kind::Q8 {
+        if !matches!(self.plane.kind, Kind::Q8 | Kind::Q4) {
             plan.push(product);
             plan.push(match then {
                 Then::SiluMul { tile, width } => op(
@@ -576,8 +586,8 @@ pub(crate) struct VoxCapture {
 }
 
 impl VoxCapture {
-    /// **The planes of `metadata` the host reads**: every plane outside the Q8 step, and a Q8 step plane of rows that
-    /// are no whole 128-row group (padded on the host).
+    /// **The planes of `metadata` the host reads**: every plane outside the Q8 and Q4_K steps, and a step plane of rows
+    /// that are no whole 128-row group (padded on the host).
     ///
     /// # Errors
     ///
@@ -588,7 +598,8 @@ impl VoxCapture {
         let mut ranges: Vec<(u64, Vec<u8>)> = planes
             .values()
             .filter(|plane| {
-                plane.form != VoxPlaneForm::Q8Step || !plane.rows.is_multiple_of(PRODUCT_ROW_GROUP)
+                !matches!(plane.form, VoxPlaneForm::Q8Step | VoxPlaneForm::Q4kStep)
+                    || !plane.rows.is_multiple_of(PRODUCT_ROW_GROUP)
             })
             .map(|plane| (plane.offset as u64, vec![0; plane.bytes]))
             .collect();
@@ -709,10 +720,11 @@ impl Placing<'_> {
     fn product(&mut self, p: &VoxProduct) -> io::Result<Mat> {
         let (kind, block_bytes, shift) = match (p.form, p.group_shift) {
             (VoxPlaneForm::Q8Step, 5) => (Kind::Q8, 272, 5),
+            (VoxPlaneForm::Q4kStep, 5) => (Kind::Q4, crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES, 5),
             (VoxPlaneForm::F16, 0) => (Kind::F16, 512, 0),
             (form, shift) => {
                 return Err(refused(format!(
-                    "a VoxCPM2 product of form {form:?} laid out by {shift}: AMD reads the Q8 step and row-major halves"
+                    "a VoxCPM2 product of form {form:?} laid out by {shift}: AMD reads the Q8 and Q4_K steps and row-major halves"
                 )));
             }
         };
@@ -736,8 +748,9 @@ impl Placing<'_> {
             });
         }
         // **a narrow plane padded to whole 128-row groups** (the stop head's two rows, the DiT's out-projection's 64):
-        // the Q8 step's padding is the file's own (`0x80`: codes of zero), a half plane's zeros; a product answers the
-        // padding's rows past the plane's, which no reader takes
+        // the Q8 step's padding is the file's own (`0x80`: codes of zero), a Q4_K step's zero blocks (`d` and `dmin`
+        // zero: every value zero), a half plane's zeros; a product answers the padding's rows past the plane's, which
+        // no reader takes
         let rows = p.rows.next_multiple_of(PRODUCT_ROW_GROUP);
         let mut bytes = self
             .capture
@@ -745,6 +758,10 @@ impl Placing<'_> {
             .map_err(|refusal| refused(refusal.0))?;
         let (whole, fill) = match kind {
             Kind::Q8 => (rows / 32 * steps * 32 * 272, 0x80),
+            Kind::Q4 => (
+                rows / 32 * steps * 32 * crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES,
+                0,
+            ),
             _ => (rows * p.cols * 2, 0),
         };
         if bytes.len() > whole {
@@ -1145,11 +1162,16 @@ impl VoxCard {
         let dit = placing.stack(&planes.dit)?;
         let embed = {
             let p = &planes.embed;
-            if p.form != VoxPlaneForm::Q8Step || p.group_shift != 5 {
-                return Err(refused(
-                    "the text embedding is not the Q8 step AMD's gather reads",
-                ));
-            }
+            // the Q8 step's gather, or the Q4_K step's in the registry's arithmetic (`EmbedGatherQ4`)
+            let (kind, block_bytes) = match (p.form, p.group_shift) {
+                (VoxPlaneForm::Q8Step, 5) => (Kind::Q8, 272),
+                (VoxPlaneForm::Q4kStep, 5) => (Kind::Q4, crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES),
+                _ => {
+                    return Err(refused(
+                        "the text embedding is not the Q8 or Q4_K step AMD's gathers read",
+                    ));
+                }
+            };
             Mat {
                 plane: Plane {
                     offset: p.offset as u64,
@@ -1157,9 +1179,9 @@ impl VoxCard {
                     rows: p.rows,
                     groups: p.rows.div_ceil(32),
                     columns: p.cols,
-                    kind: Kind::Q8,
+                    kind,
                     bytes: p.bytes,
-                    block_bytes: 272,
+                    block_bytes,
                     group_shift: 5,
                     tensor_scale: 1.0,
                 },
@@ -1417,9 +1439,8 @@ impl VoxPrice {
     /// Metadata that is not a VoxCPM2 image, or a geometry the kernels are not written for.
     pub(crate) fn of(metadata: &tenta_execution_artifact::ResidentMetadata) -> io::Result<Self> {
         let zeros = VoxCapture::of(metadata)?;
-        let resident =
-            VoxResident::of_resident(metadata, &zeros, tenta_voxcpm2::served::Q8_PRODUCTS)
-                .map_err(|refusal| refused(refusal.0))?;
+        let resident = VoxResident::of_resident(metadata, &zeros, Q4K_PRODUCTS)
+            .map_err(|refusal| refused(refusal.0))?;
         let (planes, extra) = VoxCard::layout(&resident, 0, 0, &zeros)?;
         let stride = record_stride(&resident);
         let sizes = ScratchSizes::of(&resident.shape, &planes, stride);
@@ -2248,7 +2269,11 @@ impl VoxCard {
         if !text.is_empty() {
             let steps = p.embed.columns() / 256;
             plan.push(Dispatch {
-                program: Program::EmbedGatherQ8,
+                program: if p.embed.plane.kind == Kind::Q4 {
+                    Program::EmbedGatherQ4
+                } else {
+                    Program::EmbedGatherQ8
+                },
                 workgroups: narrow(text.len())?,
                 barrier: true,
                 arguments: crate::kernels::qwen::embed_arguments(
@@ -2256,7 +2281,7 @@ impl VoxCard {
                     p.embed.base + p.embed.plane.offset,
                     text_at,
                     lm,
-                    steps * 272,
+                    steps * p.embed.plane.block_bytes,
                 ),
             });
         }

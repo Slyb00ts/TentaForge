@@ -6605,6 +6605,10 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Fp8ChannelR32T16
         | Program::Fp8ChannelR64T16
         | Program::Fp8ChannelR64T64 => crate::kernels::fp8_channel::RECORD_STEP_BYTES as u64,
+        // **VoxCPM2's `Q4_K` step** (ADR-0071 amendment of 2026-12-18): ggml's 144-byte block of 256 columns.
+        Program::Q4kStepGemmF16 | Program::Q4kStepGemmF16T32 | Program::Q4kStepGemmF16T16 => {
+            crate::kernels::qwen::GEMM_Q4_BLOCK_BYTES as u64
+        }
         Program::MlxAffineQ2GemmF16
         | Program::MlxAffineQ2GemmF16T32
         | Program::MlxAffineQ2GemmF16T16

@@ -2686,12 +2686,25 @@ impl AmdBackend {
             .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
             == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
         {
-            // **VoxCPM2** (profile kind 17, schedule class 6, ADR-0071): `F32` and `F16` planes as stored, the Q8 step the
-            // products read in place, and `Q8_0` rows kept as stored, which the load dequantises on the host
-            use tenta_execution_artifact::{VOX_F16, VOX_F32, VOX_Q8_0, VOX_Q8_STEP};
+            // **VoxCPM2** (profile kind 17, schedule class 6, ADR-0071): `F32` and `F16` planes as stored, the Q8 and
+            // `Q4_K` steps the products read in place (the `Q4_K` release's, `product::q4k_step_product`), and `Q8_0` and
+            // `Q4_0` rows kept as stored, which the load dequantises on the host
+            use tenta_execution_artifact::{
+                VOX_F16, VOX_F32, VOX_Q4_0, VOX_Q4K_STEP, VOX_Q8_0, VOX_Q8_STEP,
+            };
+            let (word, bit) = tenta_core_types::encoding_code::registry_capability_bit(VOX_Q4_0)
+                .ok_or(AmdPluginRefusal::MalformedStruct(
+                    "the Q4_0 registry source",
+                ))?;
+            let mut registry = [0_u64; 8];
+            registry[word] |= 1 << bit;
             (
-                (1 << VOX_F32) | (1 << VOX_F16) | (1 << VOX_Q8_STEP) | (1 << VOX_Q8_0),
-                [0_u64; 8],
+                (1 << VOX_F32)
+                    | (1 << VOX_F16)
+                    | (1 << VOX_Q8_STEP)
+                    | (1 << VOX_Q4K_STEP)
+                    | (1 << VOX_Q8_0),
+                registry,
             )
         } else {
             (

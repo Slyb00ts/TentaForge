@@ -68,6 +68,8 @@ pub mod program;
 mod q4_0_product_device_tests;
 #[cfg(test)]
 mod q4_residual_device_tests;
+#[cfg(test)]
+mod q4k_step_device_tests;
 pub mod qwen;
 pub(crate) mod remote;
 pub mod rerank;

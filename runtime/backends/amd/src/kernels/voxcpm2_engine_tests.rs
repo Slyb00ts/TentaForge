@@ -1,12 +1,13 @@
 // =============================================================================
 // File: voxcpm2_engine_tests.rs
-// Description: AMD's VoxCPM2 program on the dense engine against the CPU oracle on the Polish station sentence (first patch's latents and samples, the patches to the stop), a row's patch the same bits alone and in rounds of 2, 5 and 8, a packed prompt each seat's own, a seat released and prefilled again speaking a cold seat's bits, a reference encoded as the oracle encodes it, and the round's time. Opens /dev/kfd and is ignored by the gate.
+// Description: AMD's VoxCPM2 program on the dense engine, over the Q8_0 and the Q4_K releases, against the CPU oracle on the Polish station sentence (first patch's latents and samples, the patches to the stop), a row's patch the same bits alone and in rounds of 2, 5 and 8, a packed prompt each seat's own, a seat released and prefilled again speaking a cold seat's bits, a reference encoded as the oracle encodes it, and the round's time. Opens /dev/kfd and is ignored by the gate.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib voxcpm2_engine -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-//! **Ignored, and loud when an input is missing.** `voxcpm2/voxcpm2-q8_0.gguf` is the catalogue's pinned release (the
-//! engine downloads it), `voxcpm2/reference/cpu-float32/text.pl03-station.s1234.json` upstream's dump on the CPU.
+//! **Ignored, and loud when an input is missing.** `voxcpm2/voxcpm2-q8_0.gguf` and `voxcpm2/voxcpm2-q4_k.gguf` are the
+//! catalogue's pinned releases (the engine downloads them; a `voxcpm2_q4k_engine` test reads the second), `voxcpm2/reference/cpu-float32/text.pl03-station.s1234.json` upstream's dump on the CPU.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::time::Instant;
 
@@ -24,8 +25,21 @@ use tenta_voxcpm2::served::{VoxRequest, frame_major};
 use tenta_voxcpm2::shape::VoxShape;
 use tenta_voxcpm2::weights::GgufTensors;
 
+thread_local! {
+    /// **The release a test's thread reads**: the `Q8_0` file, unless a `Q4_K` test ([`on_q4k`]) names the other.
+    static RELEASE: Cell<&'static str> = const { Cell::new("voxcpm2/voxcpm2-q8_0.gguf") };
+}
+
 fn release() -> &'static Path {
-    Path::new(tenta_test_models::cached("voxcpm2/voxcpm2-q8_0.gguf"))
+    Path::new(tenta_test_models::cached(RELEASE.get()))
+}
+
+/// **`test` over the `Q4_K` release** (`voxcpm2/voxcpm2-q4_k.gguf`, the catalogue's `voxcpm2-q4_k`; ADR-0071 amendment of
+/// 2026-12-18): its products the `Q4_K` step's own tiles (`product::q4k_step_product`), its token table gathered by
+/// `EmbedGatherQ4`, every bar the `Q8_0` release's.
+fn on_q4k(test: fn()) {
+    RELEASE.set("voxcpm2/voxcpm2-q4_k.gguf");
+    test();
 }
 
 fn station() -> ReferenceCase {
@@ -653,4 +667,40 @@ fn voxcpm2_engine_a_patch_with_no_number_ends_its_seat() {
         bits(&alone.samples),
         "the row beside it, its own bits"
     );
+}
+
+/// [`voxcpm2_engine_follows_the_oracle_on_the_station_sentence`] over the `Q4_K` release, against the oracle over it.
+#[test]
+#[ignore = "opens /dev/kfd and reads the voxcpm2 Q4_K release and upstream's dump"]
+fn voxcpm2_q4k_engine_follows_the_oracle_on_the_station_sentence() {
+    on_q4k(voxcpm2_engine_follows_the_oracle_on_the_station_sentence);
+}
+
+/// [`voxcpm2_engine_a_rows_patch_is_its_own`] over the `Q4_K` release: a seat alone equals any round, a packed prompt
+/// each seat's own.
+#[test]
+#[ignore = "opens /dev/kfd and reads the voxcpm2 Q4_K release and upstream's dump"]
+fn voxcpm2_q4k_engine_a_rows_patch_is_its_own() {
+    on_q4k(voxcpm2_engine_a_rows_patch_is_its_own);
+}
+
+/// [`voxcpm2_engine_encodes_a_reference_as_the_oracle`] over the `Q4_K` release.
+#[test]
+#[ignore = "opens /dev/kfd and reads the voxcpm2 Q4_K release"]
+fn voxcpm2_q4k_engine_encodes_a_reference_as_the_oracle() {
+    on_q4k(voxcpm2_engine_encodes_a_reference_as_the_oracle);
+}
+
+/// [`voxcpm2_engine_holds_what_its_working_set_prices`] over the `Q4_K` release.
+#[test]
+#[ignore = "opens /dev/kfd and needs the VoxCPM2 Q4_K release; card 0 under its lock"]
+fn voxcpm2_q4k_engine_holds_what_its_working_set_prices() {
+    on_q4k(voxcpm2_engine_holds_what_its_working_set_prices);
+}
+
+/// [`voxcpm2_engine_round_time`] over the `Q4_K` release (a diagnostic).
+#[test]
+#[ignore = "opens /dev/kfd and reads the voxcpm2 Q4_K release and upstream's dump"]
+fn voxcpm2_q4k_engine_round_time() {
+    on_q4k(voxcpm2_engine_round_time);
 }

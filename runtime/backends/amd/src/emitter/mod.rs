@@ -377,6 +377,9 @@ mod q4_gemv_rows;
 mod q4_gemv_wave32;
 mod q4_lone_row;
 mod q4_lone_row_c;
+mod q4k_step_gemm_f16;
+mod q4k_step_gemm_f16_t16;
+mod q4k_step_gemm_f16_t32;
 mod q5_gemm_f16;
 mod q5_gemm_f16_t1;
 mod q5_gemm_f16_t16;
@@ -634,6 +637,9 @@ pub enum Instruction {
     MlxAffineQ4GemmF16Program,
     MlxAffineQ4GemmF16T32Program,
     MlxAffineQ4GemmF16T16Program,
+    Q4kStepGemmF16Program,
+    Q4kStepGemmF16T32Program,
+    Q4kStepGemmF16T16Program,
     MlxAffineQ4GemmF16T1Program,
     MlxAffineQ4GemmF16T1cProgram,
     MlxAffineQ5GemmF16Program,
@@ -1945,6 +1951,8 @@ impl MlxAffineKernelIr {
     const GEMM_KERNARG_BYTES: u16 = 128;
     /// The gather reads its arguments up to the group's shift at 32.
     const GATHER_KERNARG_BYTES: u16 = 64;
+    /// VoxCPM2's `Q4_K` step products read up to the last epilogue word at 0xb8.
+    const Q4K_STEP_KERNARG_BYTES: u16 = 192;
 
     const fn new(tag: &[u8; 16], workgroup_size: u16, kernarg_bytes: u16) -> Self {
         Self {
@@ -7837,6 +7845,18 @@ impl Emitter {
                 output.extend_from_slice(&mlx_affine_q4_gemm_f16_t16::program());
                 return Ok(());
             }
+            Instruction::Q4kStepGemmF16Program => {
+                output.extend_from_slice(&q4k_step_gemm_f16::program());
+                return Ok(());
+            }
+            Instruction::Q4kStepGemmF16T32Program => {
+                output.extend_from_slice(&q4k_step_gemm_f16_t32::program());
+                return Ok(());
+            }
+            Instruction::Q4kStepGemmF16T16Program => {
+                output.extend_from_slice(&q4k_step_gemm_f16_t16::program());
+                return Ok(());
+            }
             Instruction::MlxAffineQ4GemmF16T1Program => {
                 output.extend_from_slice(&mlx_affine_q4_gemm_f16_t1::program());
                 return Ok(());
@@ -9754,6 +9774,18 @@ impl Emitter {
 
     pub fn emit_mlx_affine_q4_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
         object::build_mlx_affine_q4_gemm_f16_t16(self)
+    }
+
+    pub fn emit_q4k_step_gemm_f16(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_step_gemm_f16(self)
+    }
+
+    pub fn emit_q4k_step_gemm_f16_t32(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_step_gemm_f16_t32(self)
+    }
+
+    pub fn emit_q4k_step_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_step_gemm_f16_t16(self)
     }
 
     pub fn emit_mlx_affine_q4_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
@@ -11849,6 +11881,18 @@ fn mlx_affine_q4_gemm_f16_t32_program() -> [Instruction; 1] {
 
 fn mlx_affine_q4_gemm_f16_t16_program() -> [Instruction; 1] {
     [Instruction::MlxAffineQ4GemmF16T16Program]
+}
+
+fn q4k_step_gemm_f16_program() -> [Instruction; 1] {
+    [Instruction::Q4kStepGemmF16Program]
+}
+
+fn q4k_step_gemm_f16_t32_program() -> [Instruction; 1] {
+    [Instruction::Q4kStepGemmF16T32Program]
+}
+
+fn q4k_step_gemm_f16_t16_program() -> [Instruction; 1] {
+    [Instruction::Q4kStepGemmF16T16Program]
 }
 
 fn mlx_affine_q4_gemm_f16_t1_program() -> [Instruction; 1] {

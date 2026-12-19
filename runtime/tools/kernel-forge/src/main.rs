@@ -1493,7 +1493,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ),
         // **The MLX affine family** (TF-P02-079, ADR-0016 amendment of 2026-10-07): a product per
         // width and shape and one gather, named in `kernels::mlx_affine::PRODUCTS`.
-        other => return kernels::mlx_affine::source(other),
+        // **VoxCPM2's `Q4_K` step products** (ADR-0071 amendment of 2026-12-18): one a shape, named in
+        // `kernels::q4k_step::PRODUCTS`.
+        other => {
+            return kernels::q4k_step::source(other).or_else(|| kernels::mlx_affine::source(other));
+        }
     })
 }
 
@@ -2127,6 +2131,10 @@ const EVERY: &[(&str, &str)] = &[
     // **The MLX affine family** (TF-P02-079): `kernels::mlx_affine::PRODUCTS` and its gather, each
     // listed here as every other program is; `the_mlx_affine_family_is_listed_whole` keeps the two
     // lists the same.
+    // **VoxCPM2's `Q4_K` step products** (`kernels::q4k_step::PRODUCTS`).
+    ("q4k-step", "q4k_step_gemm_f16"),
+    ("q4k-step-t32", "q4k_step_gemm_f16_t32"),
+    ("q4k-step-t16", "q4k_step_gemm_f16_t16"),
     ("mlx-affine-q2", "mlx_affine_q2_gemm_f16"),
     ("mlx-affine-q2-t32", "mlx_affine_q2_gemm_f16_t32"),
     ("mlx-affine-q2-t16", "mlx_affine_q2_gemm_f16_t16"),
@@ -2373,6 +2381,28 @@ struct HostGeometry {
 }
 
 const HOST_GEOMETRY: &[HostGeometry] = &[
+    // **VoxCPM2's `Q4_K` step products**: the rows a workgroup answers at each tile.
+    HostGeometry {
+        source: "q4k_step_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/product.rs",
+        constant: "Q4K_STEP_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4k_step_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/product.rs",
+        constant: "Q4K_STEP_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4k_step_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/product.rs",
+        constant: "Q4K_STEP_ROWS_PER_GROUP",
+    },
     // **A lone decode row's `Q4_K` products** (plan role 23): the rows a workgroup answers, and the waves a row's steps
     // are split over.
     HostGeometry {

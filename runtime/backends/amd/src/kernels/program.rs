@@ -184,11 +184,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// road's stage 0 probe (a diagnostic's, 2026-12-17) 305 in a hundred and seventy-two, and VoxCPM2's element operations and
 /// its two attentions (ADR-0071, 2026-12-18) 315 in a hundred and seventy-eight, and Qwen4-35B-A3B's router partials for
 /// a prompt pass's rows (2026-12-18) 317 in a hundred and seventy-nine, and the persistent program's stage 2 bodies and
-/// its load-only prefetch (TF-P02-140, 2026-12-19) 324 in a hundred and eighty-three.
+/// its load-only prefetch (TF-P02-140, 2026-12-19) 324 in a hundred and eighty-three, and VoxCPM2's `Q4_K` step
+/// products (ADR-0071 amendment of 2026-12-18) 327 in a hundred and eighty-four.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 183 * 65_536;
+pub const CODE_BYTES: u64 = 184 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -923,6 +924,9 @@ pub enum Program {
     MlxAffineQ4GemmF16,
     MlxAffineQ4GemmF16T32,
     MlxAffineQ4GemmF16T16,
+    Q4kStepGemmF16,
+    Q4kStepGemmF16T32,
+    Q4kStepGemmF16T16,
     MlxAffineQ4GemmF16T1,
     MlxAffineQ4GemmF16T1c,
     MlxAffineQ5GemmF16,
@@ -1091,7 +1095,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 324;
+    pub const COUNT: usize = 327;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1344,6 +1348,9 @@ impl Program {
         Self::MlxAffineQ4GemmF16,
         Self::MlxAffineQ4GemmF16T32,
         Self::MlxAffineQ4GemmF16T16,
+        Self::Q4kStepGemmF16,
+        Self::Q4kStepGemmF16T32,
+        Self::Q4kStepGemmF16T16,
         Self::MlxAffineQ4GemmF16T1,
         Self::MlxAffineQ4GemmF16T1c,
         Self::MlxAffineQ5GemmF16,
@@ -1784,6 +1791,9 @@ impl Program {
             Self::MlxAffineQ4GemmF16 => "emit_mlx_affine_q4_gemm_f16",
             Self::MlxAffineQ4GemmF16T32 => "emit_mlx_affine_q4_gemm_f16_t32",
             Self::MlxAffineQ4GemmF16T16 => "emit_mlx_affine_q4_gemm_f16_t16",
+            Self::Q4kStepGemmF16 => "emit_q4k_step_gemm_f16",
+            Self::Q4kStepGemmF16T32 => "emit_q4k_step_gemm_f16_t32",
+            Self::Q4kStepGemmF16T16 => "emit_q4k_step_gemm_f16_t16",
             Self::MlxAffineQ4GemmF16T1 => "emit_mlx_affine_q4_gemm_f16_t1",
             Self::MlxAffineQ4GemmF16T1c => "emit_mlx_affine_q4_gemm_f16_t1c",
             Self::MlxAffineQ5GemmF16 => "emit_mlx_affine_q5_gemm_f16",
@@ -2162,6 +2172,9 @@ impl Program {
             Self::MlxAffineQ4GemmF16 => emitter.emit_mlx_affine_q4_gemm_f16(),
             Self::MlxAffineQ4GemmF16T32 => emitter.emit_mlx_affine_q4_gemm_f16_t32(),
             Self::MlxAffineQ4GemmF16T16 => emitter.emit_mlx_affine_q4_gemm_f16_t16(),
+            Self::Q4kStepGemmF16 => emitter.emit_q4k_step_gemm_f16(),
+            Self::Q4kStepGemmF16T32 => emitter.emit_q4k_step_gemm_f16_t32(),
+            Self::Q4kStepGemmF16T16 => emitter.emit_q4k_step_gemm_f16_t16(),
             Self::MlxAffineQ4GemmF16T1 => emitter.emit_mlx_affine_q4_gemm_f16_t1(),
             Self::MlxAffineQ4GemmF16T1c => emitter.emit_mlx_affine_q4_gemm_f16_t1c(),
             Self::MlxAffineQ5GemmF16 => emitter.emit_mlx_affine_q5_gemm_f16(),
@@ -2550,6 +2563,9 @@ impl Program {
             Self::MlxAffineQ4GemmF16 => Some("mlx_affine_q4_gemm_f16_gfx1201_v1.s"),
             Self::MlxAffineQ4GemmF16T32 => Some("mlx_affine_q4_gemm_f16_t32_gfx1201_v1.s"),
             Self::MlxAffineQ4GemmF16T16 => Some("mlx_affine_q4_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Q4kStepGemmF16 => Some("q4k_step_gemm_f16_gfx1201_v1.s"),
+            Self::Q4kStepGemmF16T32 => Some("q4k_step_gemm_f16_t32_gfx1201_v1.s"),
+            Self::Q4kStepGemmF16T16 => Some("q4k_step_gemm_f16_t16_gfx1201_v1.s"),
             Self::MlxAffineQ4GemmF16T1 => Some("mlx_affine_q4_gemm_f16_t1_gfx1201_v1.s"),
             Self::MlxAffineQ4GemmF16T1c => Some("mlx_affine_q4_gemm_f16_t1c_gfx1201_v1.s"),
             Self::MlxAffineQ5GemmF16 => Some("mlx_affine_q5_gemm_f16_gfx1201_v1.s"),
@@ -2930,6 +2946,9 @@ impl Program {
             Self::MlxAffineQ4GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
             Self::MlxAffineQ4GemmF16T32 => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::MlxAffineQ4GemmF16T16 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4kStepGemmF16 => 2 * GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4kStepGemmF16T32 => 2 * GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4kStepGemmF16T16 => 2 * GEMM_SINGLE_WORKGROUP_THREADS,
             Self::MlxAffineQ4GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::MlxAffineQ4GemmF16T1c => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::MlxAffineQ5GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
@@ -3292,6 +3311,9 @@ impl Program {
             Self::MlxAffineQ4GemmF16 => 0,
             Self::MlxAffineQ4GemmF16T32 => 0,
             Self::MlxAffineQ4GemmF16T16 => 0,
+            Self::Q4kStepGemmF16 => 8192,
+            Self::Q4kStepGemmF16T32 => 4096,
+            Self::Q4kStepGemmF16T16 => 2048,
             Self::MlxAffineQ4GemmF16T1 => 0,
             Self::MlxAffineQ4GemmF16T1c => 0,
             Self::MlxAffineQ5GemmF16 => 0,

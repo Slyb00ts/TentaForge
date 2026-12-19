@@ -3096,8 +3096,9 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!((card.bytes, card.allocations), (1_886_298_112, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_898_962_944, 54));
+        // (64 KiB more since VoxCPM2's three `Q4_K` step tiles, 2026-12-19)
+        assert_eq!((card.bytes, card.allocations), (1_886_363_648, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_899_028_480, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -4371,7 +4372,8 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(qwen.bytes, 994_746_368);
+        // (64 KiB more since VoxCPM2's three `Q4_K` step tiles, 2026-12-19)
+        assert_eq!(qwen.bytes, 994_811_904);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4399,7 +4401,7 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(one.bytes, 680_951_808);
+        assert_eq!(one.bytes, 681_017_344);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4461,7 +4463,7 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(bielik.bytes, 157_724_672);
+        assert_eq!(bielik.bytes, 157_790_208);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4613,7 +4615,8 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(one_chunk, 88_002_560);
+        // (64 KiB more since VoxCPM2's three `Q4_K` step tiles, 2026-12-19)
+        assert_eq!(one_chunk, 88_068_096);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4682,7 +4685,7 @@ mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 592_793_600);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 592_859_136);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

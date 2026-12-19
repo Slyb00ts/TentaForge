@@ -208,9 +208,10 @@ use super::{
     q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
     q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
     q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q4_lone_row_c_program,
-    q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program, q5_gemm_f16_t16_program,
-    q5_gemm_f16_t32_program, q6_gemm_f16_experts_program, q6_gemm_f16_program,
-    q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
+    q4_lone_row_program, q4k_step_gemm_f16_program, q4k_step_gemm_f16_t16_program,
+    q4k_step_gemm_f16_t32_program, q5_gemm_f16_program, q5_gemm_f16_t1_program,
+    q5_gemm_f16_t16_program, q5_gemm_f16_t32_program, q6_gemm_f16_experts_program,
+    q6_gemm_f16_program, q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
     q6_gemm_f16_t32_program, q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program,
     q8_gemm_f16_program, q8_gemm_f16_t1_ahead_program, q8_gemm_f16_t1_program,
     q8_gemm_f16_t16_program, q8_gemm_f16_t32_program, q8_gemv_f16_program, q8_quantize_program,
@@ -789,6 +790,18 @@ pub(super) fn build_mlx_affine_q4_gemm_f16_t16(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, mlx_affine_q4_gemm_f16_t16_spec())
+}
+
+pub(super) fn build_q4k_step_gemm_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_step_gemm_f16_spec())
+}
+
+pub(super) fn build_q4k_step_gemm_f16_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_step_gemm_f16_t32_spec())
+}
+
+pub(super) fn build_q4k_step_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_step_gemm_f16_t16_spec())
 }
 
 pub(super) fn build_mlx_affine_q4_gemm_f16_t1(
@@ -4147,6 +4160,63 @@ fn mlx_affine_q4_gemm_f16_t32_spec() -> ModuleSpec {
         )
         .canonical_bytes(),
         program: mlx_affine_q4_gemm_f16_t32_program().to_vec(),
+    }
+}
+
+/// VoxCPM2's `Q4_K` step product at sixty-four tokens (ADR-0071 amendment of 2026-12-18). Highest `v196`, so the
+/// granule is twenty-four. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Four waves: two row
+/// waves over each half of the steps.
+fn q4k_step_gemm_f16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-step-gemm-f16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00c_0018,
+        source_bytes: MlxAffineKernelIr::new(
+            b"tf.q4k.step\0\0\0\0\0",
+            128,
+            MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
+        )
+        .canonical_bytes(),
+        program: q4k_step_gemm_f16_program().to_vec(),
+    }
+}
+
+/// VoxCPM2's `Q4_K` step product at thirty-two tokens (ADR-0071 amendment of 2026-12-18). Highest `v160`, so the
+/// granule is twenty. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Four waves: two row
+/// waves over each half of the steps.
+fn q4k_step_gemm_f16_t32_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-step-gemm-f16-t32-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00c_0014,
+        source_bytes: MlxAffineKernelIr::new(
+            b"tf.q4k.step.t32\0",
+            128,
+            MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
+        )
+        .canonical_bytes(),
+        program: q4k_step_gemm_f16_t32_program().to_vec(),
+    }
+}
+
+/// VoxCPM2's `Q4_K` step product at sixteen tokens (ADR-0071 amendment of 2026-12-18). Highest `v142`, so the
+/// granule is seventeen. Its arguments reach VoxCPM2's epilogue words at 0x88 to 0xbf. Four waves: two row
+/// waves over each half of the steps.
+fn q4k_step_gemm_f16_t16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-step-gemm-f16-t16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: MlxAffineKernelIr::new(
+            b"tf.q4k.step.t16\0",
+            128,
+            MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES,
+        )
+        .canonical_bytes(),
+        program: q4k_step_gemm_f16_t16_program().to_vec(),
     }
 }
 
@@ -8622,6 +8692,9 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-mlx-affine-q4-gemm-f16-v1" => Ok(mlx_affine_q4_gemm_f16_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t32-v1" => Ok(mlx_affine_q4_gemm_f16_t32_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t16-v1" => Ok(mlx_affine_q4_gemm_f16_t16_spec()),
+        "gfx1201-q4k-step-gemm-f16-v1" => Ok(q4k_step_gemm_f16_spec()),
+        "gfx1201-q4k-step-gemm-f16-t32-v1" => Ok(q4k_step_gemm_f16_t32_spec()),
+        "gfx1201-q4k-step-gemm-f16-t16-v1" => Ok(q4k_step_gemm_f16_t16_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t1-v1" => Ok(mlx_affine_q4_gemm_f16_t1_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t1c-v1" => Ok(mlx_affine_q4_gemm_f16_t1c_spec()),
         "gfx1201-mlx-affine-q5-gemm-f16-v1" => Ok(mlx_affine_q5_gemm_f16_spec()),
