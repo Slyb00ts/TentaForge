@@ -5,7 +5,7 @@
 //              the drafter's image and buffers on the card, the capture of the taps inside the target's pass, the append of a
 //              pass's rows to the drafter's paged context pool, and the draft pass of its layers over the target's raw word
 //              rows and its tied head, in the encoding the release holds its word table in (`Q6_K`, affine or `BF16`).
-// Example: engine.attach_layered_drafter(&shape, &image)?; let proposals = engine.layered_draft(seat, position, anchor, 15)?;
+// Example: engine.attach_layered_drafter(&shape, DFlashEncoding::Q8_0, &image)?; let proposals = engine.layered_draft(seat, position, anchor, 15)?;
 // =============================================================================
 
 //! **A child of the target's program, not a second engine** (ADR-0016 amendment of 2026-12-07, AMD's design): the
@@ -3954,7 +3954,7 @@ impl super::DenseEngine {
     /// DFlash 2 drafter). The block's rows are the program's raw word rows (`transformers`' note: the drafter embeds
     /// without the norm), gathered from the `Q4_K` word table on the card; the drafter's layers; the proposal rows normed
     /// by the drafter's output norm, quantised to per-token INT8 and read by the program's untied head on the token tile,
-    /// times the model's `logit_scale` (the logits the target's own head writes, the soft cap the host's); then the
+    /// the raw head `W · h` before the model's `logit_scale` and any cap (`MuseGlimmerPart::draft_head`); then the
     /// selector over them and the walk of its paths. Waited for.
     ///
     /// # Errors

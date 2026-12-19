@@ -1524,23 +1524,48 @@ pub fn layered_rank_shape(
 }
 
 /// **The shape whose rows lay rank `rank`'s pool** in a group of `ranks` of the layered `shape` (ADR-0049 amendment of
-/// 2026-12-12, each kind by its own rule), the one rule the host's count of a group's lanes and a backend's pool read:
-/// the model's own where the group's table holds `16 · s` positions a block ([`layered_slices`] past one), so a sliced
-/// group's pool is the uniform cut's (its rows, lanes and slots), a lane cut by key heads reading each of its layers at
-/// `1/s` of the place in `s` tiles of a row; the rank's own shape ([`layered_rank_shape`]) otherwise; the model's own on
-/// one card.
+/// 2026-12-12, each kind by its own rule), the one rule the host's count of a group's lanes and a backend's pool read.
+/// **A group cut in sequence slices** ([`layered_slices`] past one: the group's table holds `16 · s` positions a block)
+/// lays a rank's pool by its key-head group's shape, every layer's query and key heads over the `G = N / s` key-head
+/// groups, group `rank / s`'s (`partition::grid_places`): so the pool a rank lays is the pool the host prices
+/// ([`layer_cache_key_heads`] over `1/s` of the blocks, its group's heads of every layer). Where `G` is one (E2B, the
+/// 12B) that is the model's own shape, as it always was: a sliced group's pool is the uniform cut's (its rows, lanes and
+/// slots), a lane cut by key heads reading each of its layers at `1/s` of the place in `s` tiles of a row. Where `G` is
+/// two (Muse Glimmer 30B on four cards, ADR-0049 amendment of 2026-12-19) a rank's row holds its group's one key head,
+/// a quarter of one card's bytes over a block of the table. **A group cut by key heads alone** lays it by the rank's own
+/// shape ([`layered_rank_shape`]); one card by the model's own.
 ///
 /// # Errors
 ///
-/// What [`layered_rank_heads`] and [`layered_rank_shape`] refuse.
+/// A rank past its group, or what [`layered_rank_heads`] and [`layered_rank_shape`] refuse.
 pub fn layered_pool_shape(
     shape: &tenta_core_types::ModelShape,
     rank: usize,
     ranks: usize,
 ) -> Result<tenta_core_types::ModelShape, RankCutRefusal> {
     let facts = ShapeFacts::of_dense(shape);
-    if ranks < 2 || layered_slices(&facts, ranks) > 1 {
+    let slices = layered_slices(&facts, ranks);
+    if ranks < 2 || slices == ranks {
         return Ok(*shape);
+    }
+    if slices > 1 {
+        if rank >= ranks {
+            return Err(RankCutRefusal::PastGroup);
+        }
+        let (groups, group) = (ranks / slices, rank / slices);
+        let heads = (0..facts.layers)
+            .map(|layer| {
+                // (`layered_slices` divides every layer's key heads by the groups)
+                let keys = facts.of_layer(layer).kv_heads / groups;
+                let per_key = facts.query_heads / facts.of_layer(layer).kv_heads.max(1);
+                let key = group * keys..(group + 1) * keys;
+                AttentionShare {
+                    query: key.start * per_key..key.end * per_key,
+                    key,
+                }
+            })
+            .collect::<Vec<_>>();
+        return layered_rank_shape(shape, &heads);
     }
     layered_rank_heads(&facts, rank, ranks).and_then(|heads| layered_rank_shape(shape, &heads))
 }
@@ -5678,5 +5703,77 @@ mod tests {
         // a vocabulary of no whole tiles keeps the head whole for any count of cards, never a partial last tile
         assert_eq!(vocabulary_head_shares(262_144 + 16, 32, 4), None);
         assert_eq!(vocabulary_head_shares(262_144 + 16, 32, 8), None);
+    }
+
+    /// **A sliced group lays a rank's pool by its key-head group's shape** (the coordinator, 2026-12-19): Muse Glimmer
+    /// 30B on four cards (two key-head groups by two slices) lays each rank's rows by its group's one key head of 128 and
+    /// sixteen query heads, a quarter of one card's bytes over a table block of 32 positions, which is what the host
+    /// prices ([`layer_cache_key_heads`] over the slices); its pair is the key-head split's own shape. On every closed
+    /// Gemma 4 shape and a group of two, four and eight, a sliced group of one key-head group (E2B, the 12B) lays the
+    /// model's own rows as it did, a sliced group of several (E4B on four and eight, the 31B on eight) its key-head
+    /// group's, every layer's key heads over the groups, and a group cut by key heads alone the rank's own shape.
+    ///
+    /// **Mutation caught:** the grid's pool laid by the model's own rows (twice what the host prices), the group read as
+    /// `rank % s` instead of `rank / s`, or a sliced group of one key-head group narrowed.
+    #[test]
+    fn a_sliced_groups_pool_is_its_key_head_groups() {
+        let block = tenta_execution_artifact::muse_glimmer_30b_block();
+        let shape = block.model_shape().expect("the 30B's shape");
+        let facts = ShapeFacts::of_dense(&shape);
+        assert_eq!(layered_slices(&facts, 4), 2);
+        for rank in 0..4 {
+            let own = layered_pool_shape(&shape, rank, 4).expect("a grid rank's pool");
+            assert_eq!((own.query_heads, own.kv_heads, own.head_dim), (16, 1, 128));
+            // a card holds its sixteen positions of a 32-position block, a row of its group's head
+            assert_eq!(4 * 16 * own.kv_elements, 32 * shape.kv_elements);
+            let cached = layer_cache_key_heads(&facts, 0, 4, AttentionInputs::default());
+            assert_eq!(own.kv_heads, cached[rank]);
+            let heads = layered_rank_heads(&facts, rank, 4).expect("the rank's heads");
+            assert_eq!(heads[0].key, rank / 2..rank / 2 + 1);
+            assert_eq!(
+                layered_rank_shape(&shape, &heads).expect("the group's shape"),
+                own
+            );
+        }
+        assert!(layered_pool_shape(&shape, 4, 4).is_err());
+        for rank in 0..2 {
+            let own = layered_pool_shape(&shape, rank, 2).expect("a pair rank's pool");
+            assert_eq!((own.query_heads, own.kv_heads, own.head_dim), (16, 1, 128));
+        }
+        let mut narrowed = Vec::new();
+        for (gemma, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        {
+            let facts = ShapeFacts::of_dense(&gemma);
+            for ranks in [2, 4, 8] {
+                let slices = layered_slices(&facts, ranks);
+                for rank in 0..ranks {
+                    let pooled = layered_pool_shape(&gemma, rank, ranks);
+                    if slices == ranks {
+                        assert_eq!(pooled, Ok(gemma), "{} layers, {ranks} ranks", gemma.layers);
+                    } else if slices > 1 {
+                        let pooled = pooled.expect("a key-head group's shape");
+                        let groups = ranks / slices;
+                        assert_eq!(
+                            (pooled.query_heads * groups, pooled.kv_heads * groups),
+                            (gemma.query_heads, gemma.kv_heads),
+                            "{} layers, rank {rank} of {ranks}",
+                            gemma.layers
+                        );
+                        narrowed.push((gemma.layers, ranks));
+                    } else {
+                        assert_eq!(
+                            pooled,
+                            layered_rank_heads(&facts, rank, ranks)
+                                .and_then(|heads| layered_rank_shape(&gemma, &heads)),
+                            "{} layers, rank {rank} of {ranks}",
+                            gemma.layers
+                        );
+                    }
+                }
+            }
+        }
+        narrowed.dedup();
+        // E4B (42 layers) on four and eight, the 31B (60 layers) on eight
+        assert_eq!(narrowed, vec![(42, 4), (42, 8), (60, 8)]);
     }
 }

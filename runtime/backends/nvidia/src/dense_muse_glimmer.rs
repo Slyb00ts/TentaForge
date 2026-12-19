@@ -892,8 +892,11 @@ impl MuseGlimmerPart {
 
     /// **A draft's logits**: the program's untied head over `m` proposal rows already quantised to per-token INT8
     /// (`codes`: the codes, their runs' sums and their scales, `q4k_token_quantize`'s), on the plain codes tile at the rows'
-    /// tiling ([`product_tiling`]), then the model's `logit_scale` (the target's own `m · z`; the soft cap is the host's,
-    /// and a greedy order the selector's top candidates read is the same under it), into `logits` (`[m][vocabulary]`).
+    /// tiling ([`product_tiling`]), into `logits` (`[m][vocabulary]`). **They leave for the selector as the raw head
+    /// `W · h`, before the model's `logit_scale` and any cap** (the catalogue's Meta drafter: "the target's raw embedding
+    /// and its head before the logit scale and the cap"): the selector adds its path scores to them, so a scale moves the
+    /// proposals (the Apple GPU measured 2.44 greedy tokens a draft on `W · h` against 1.60 on `m · z`; the coordinator,
+    /// 2026-12-19).
     ///
     /// # Errors
     /// A driver refusal.
@@ -933,19 +936,6 @@ impl MuseGlimmerPart {
                 Arg::U32(head.k),
                 Arg::U32(head.n),
                 Arg::U32(m),
-            ],
-            Some(stream),
-        )?;
-        let n = m * head.n;
-        let c = muse_glimmer_kernels::logit_scale_launch(n).ok_or("a draft's head multiplier")?;
-        self.kernels.logit_scale.launch(
-            c.grid,
-            c.block,
-            c.dynamic_shared_bytes,
-            &[
-                Arg::Ptr(logits),
-                Arg::U32(n),
-                crate::engine::f(self.logit_scale),
             ],
             Some(stream),
         )?;

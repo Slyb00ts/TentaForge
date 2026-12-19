@@ -2737,9 +2737,10 @@ pub(crate) fn gemma4_widest_place(
 }
 
 /// **The shape whose rows lay rank `rank`'s pool** in a group of `ranks` (ADR-0049 amendment of 2026-12-12, each kind
-/// by its own rule): the model's own where the group's table holds `16 · s` positions a block, so a sliced group's pool
-/// is the uniform cut's (its rows, lanes and slots), a lane cut by key heads reading each of its layers at `1/s` of the
-/// place in `s` tiles of a row; the rank's own shape otherwise.
+/// by its own rule, the shared `residency::layered_pool_shape`): where the group's table holds `16 · s` positions a
+/// block, its key-head group's shape, every layer's key heads over the `N / s` groups (the model's own where that is one
+/// group: a sliced group's pool is then the uniform cut's, its rows, lanes and slots), a lane cut by key heads reading
+/// each of its layers at `1/s` of the place in `s` tiles of a row; the rank's own shape otherwise.
 ///
 /// # Errors
 ///
@@ -7597,9 +7598,12 @@ pub(crate) mod rank_tests {
     /// **The host counts a group's lanes in the pool its backend lays** (ADR-0049 amendment of 2026-12-12, each kind by
     /// its own rule): on every closed shape and a group of two, four and eight, a rank's pool shape is the shared rule's
     /// (`residency::layered_pool_shape`, which `tenta_serving::slots::rank_lanes` counts by), and so are its rows and
-    /// lanes; the 12B pair, which cuts its sliding layers by key heads beside two slices, lays the model's rows.
+    /// lanes; a sliced group of one key-head group lays the model's rows (the 12B pair, which cuts its sliding layers by
+    /// key heads beside two slices, among them), a sliced group of several its key-head group's (E4B on four and eight,
+    /// the 31B on eight: every layer's key heads over the groups).
     ///
-    /// **Mutation caught:** a sliced group's pool laid by the rank's own shape on either side, or the two rules drifting.
+    /// **Mutation caught:** a sliced group's pool laid by the rank's own shape on either side, a grid's by the model's
+    /// rows, or the two rules drifting.
     #[test]
     fn a_groups_pool_shape_is_the_one_the_host_counts() {
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
@@ -7622,11 +7626,21 @@ pub(crate) mod rank_tests {
                             .map(|rows| (rows.rows(), rows.lanes()))
                     };
                     assert_eq!(lanes(&pooled), lanes(&shared));
-                    if tenta_tensor_parallel::residency::layered_slices(&gemma4_facts(shape), ranks)
-                        > 1
-                    {
+                    let slices = tenta_tensor_parallel::residency::layered_slices(
+                        &gemma4_facts(shape),
+                        ranks,
+                    );
+                    if slices == ranks {
                         assert_eq!(
                             pooled, *shape,
+                            "{} layers, rank {rank} of {ranks}",
+                            shape.layers
+                        );
+                    } else if slices > 1 {
+                        let groups = ranks / slices;
+                        assert_eq!(
+                            (pooled.query_heads * groups, pooled.kv_heads * groups),
+                            (shape.query_heads, shape.kv_heads),
                             "{} layers, rank {rank} of {ranks}",
                             shape.layers
                         );
@@ -7634,6 +7648,87 @@ pub(crate) mod rank_tests {
                 }
             }
         }
+    }
+
+    /// **A rank's pool lays each layer at the key heads the host prices it** (the coordinator, 2026-12-19, the shared
+    /// `layered_pool_shape` past one key-head group): on every closed shape and a group of two, four and eight whose pool
+    /// the backend cuts, each caching layer's place in the rank's rows, read in `s` tiles where its lane is tiled
+    /// (`gemma4_tiled_lanes`), is the key heads the residency caches on the rank (`layer_cache_key_heads`), and the bytes
+    /// it lays a table block are those `rank_block_bytes` charges the rank over the layer's slices: E4B's grids of four
+    /// and eight and the 31B's of eight (several key-head groups), which laid the model's rows, among them; a narrowed
+    /// row's tiled lanes are not cut by `s` again.
+    ///
+    /// **Mutation caught:** a grid's pool laid by the model's rows (twice and more what is priced), a narrowed row's
+    /// tiled lane cut by `s` a second time, or a layer's slices left out of its price.
+    #[test]
+    fn a_ranks_pool_lays_each_layer_at_the_heads_it_is_priced() {
+        use tenta_tensor_parallel::residency::{
+            AttentionInputs, layer_cache_key_heads, layer_cache_slices, layered_slices,
+            rank_block_bytes,
+        };
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        let mut grids = Vec::new();
+        for (shape, _) in &closed {
+            let facts = gemma4_facts(shape);
+            for ranks in [2, 4, 8] {
+                for rank in 0..ranks {
+                    let (Ok(places), Ok(pooled)) = (
+                        gemma4_rank_places(shape, rank, ranks),
+                        super::gemma4_pool_shape(shape, rank, ranks),
+                    ) else {
+                        continue;
+                    };
+                    let rows = tenta_pool_runtime::KvRows::of(&pooled).expect("the rows");
+                    let lanes = gemma4_lanes(&rows);
+                    let tiled = gemma4_tiled_lanes(&places, &rows, &lanes).expect("the lanes");
+                    let tiles = gemma4_table_block(shape, ranks) / KV_BLOCK_POSITIONS;
+                    for layer in 0..shape.layers {
+                        let keys =
+                            layer_cache_key_heads(&facts, layer, ranks, AttentionInputs::default())
+                                [rank];
+                        if keys == 0 {
+                            continue;
+                        }
+                        let own = facts.of_layer(layer);
+                        let place = rows.place(layer).expect("a caching layer's place");
+                        let read_in_tiles = lanes
+                            .of_row(place.row)
+                            .is_some_and(|(lane, _)| tiled.get(lane).copied().unwrap_or(false));
+                        let (width, positions) = if read_in_tiles {
+                            (place.width / tiles, KV_BLOCK_POSITIONS * tiles)
+                        } else {
+                            (place.width, KV_BLOCK_POSITIONS)
+                        };
+                        let at = format!(
+                            "{} layers, layer {layer}, rank {rank} of {ranks}",
+                            shape.layers
+                        );
+                        assert_eq!(width, keys * own.head_dim, "{at}");
+                        // a table block's keys and values in half, laid and priced
+                        let whole =
+                            (own.kv_heads * own.head_dim * KV_BLOCK_POSITIONS * tiles * 4) as u64;
+                        let slices =
+                            layer_cache_slices(&facts, layer, ranks, AttentionInputs::default())
+                                [rank];
+                        assert_eq!(
+                            (width * positions * 4) as u64,
+                            rank_block_bytes(whole, own.kv_heads, keys, slices),
+                            "{at}"
+                        );
+                    }
+                    let slices = layered_slices(&facts, ranks);
+                    if slices > 1 && slices < ranks {
+                        grids.push((shape.layers, ranks));
+                    }
+                }
+            }
+        }
+        grids.dedup();
+        assert_eq!(
+            grids,
+            vec![(42, 4), (42, 8), (60, 8)],
+            "the grids of several key-head groups"
+        );
     }
 
     /// **The placement answers no cut its load refuses** (ADR-0049 amendment of 2026-12-12): on every closed shape and a
@@ -7759,8 +7854,10 @@ pub(crate) mod rank_tests {
                         if places.iter().all(AttentionPlace::sliced) {
                             assert_eq!(rank_shape, *shape, "{} layers", shape.layers);
                         }
-                        // (a sliced group's pool is laid by the model's rows, `gemma4_pool_shape`)
-                        let rows = tenta_pool_runtime::KvRows::of(shape).expect("the rows");
+                        // (a sliced group's pool is laid by its key-head group's rows, `gemma4_pool_shape`)
+                        let pooled =
+                            super::gemma4_pool_shape(shape, rank, ranks).expect("the pool's shape");
+                        let rows = tenta_pool_runtime::KvRows::of(&pooled).expect("the rows");
                         let lanes = gemma4_lanes(&rows);
                         let tiled = gemma4_tiled_lanes(&places, &rows, &lanes).expect("the lanes");
                         let tiles = gemma4_table_block(shape, ranks) / KV_BLOCK_POSITIONS;

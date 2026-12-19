@@ -4855,8 +4855,15 @@ pub(crate) fn gemma4_tensor_placement(
             let own = crate::tp::gemma4_group::rank_block(&block, &model, rank, ranks)
                 .map_err(|e| e.0)?;
             let own_shape = own.model_shape().map_err(|e| e.to_string())?;
-            // (a sliced group lays every rank's pool by the model's rows, `layered_pool_shape`)
-            let (own_rows, side) = rows_of(if slices > 1 { &honest } else { &own_shape })?;
+            // (a sliced group lays every rank's pool by its key-head group's rows, `layered_pool_shape`: the model's own
+            // on a pair, the one sliced group this backend runs)
+            let pooled = if slices > 1 {
+                tenta_tensor_parallel::residency::layered_pool_shape(&honest, rank, ranks)
+                    .map_err(|e| e.to_string())?
+            } else {
+                own_shape
+            };
+            let (own_rows, side) = rows_of(&pooled)?;
             let weight_bytes = crate::tp::DenseCut::of(&model, rank, ranks)
                 .and_then(|cut| {
                     cut.rank_weights_on_card(&manifest.profile.name, &manifest.tensors, integrated)
@@ -4946,7 +4953,7 @@ pub(crate) fn gemma4_tensor_placement(
 /// (`crate::tp::muse_glimmer_group`, the figures the group's seal holds its ranks to): on two cards each rank's one key
 /// head of the two (`LAYOUT_KEY_HEADS`), on four the grid of two key-head groups by two sequence slices (`LAYOUT_GRID`,
 /// each rank its group's one key head over every other block of the table); each rank's pool block over its own rows
-/// (`residency::layered_pool_shape`, a row of the model's word, over its slices), its weights as its card holds them, its
+/// (`residency::layered_pool_shape`, a row of its key-head group's, over its slices), its weights as its card holds them, its
 /// exchange's areas (a grid's a row's slice records of its pair peer's heads beside a partial row) and its own program's
 /// working set at the limits the model's load plans (a grid rank's record arrays among its step buffers), every rank's
 /// registered pieces priced on every card, with the rounding of the one allocation its pools are cut from
@@ -4955,12 +4962,10 @@ pub(crate) fn gemma4_tensor_placement(
 /// target, a plan naming a road the program does not take, or a cut the rule refuses. (A grid's load is refused by name
 /// until its attention runs sliced, `MUSE_GLIMMER_SLICES_REFUSED`.)
 ///
-/// **On the grid a rank lays twice its slice's data.** A sliced group's pool is laid by the model's rows
-/// (`layered_pool_shape`: two key heads of 128, a row of 256), one rank block of sixteen positions a table block of 32, so
-/// a rank lays 16,384 bytes a table block a layer (8,192 a host block of sixteen positions) where its slice's sixteen
-/// positions of its group's one key head are 8,192 (4,096); the answer states what is laid, never the data. The shared
-/// rule's change to the key-head group's rows at more than one key-head group is pending with AMD, whose E4B and 31B
-/// grids lay the same rows.
+/// **On the grid a rank lays its slice's data.** A sliced group's pool is laid by its key-head group's rows
+/// (`layered_pool_shape`: its group's one key head of 128, a row of 128), one rank block of sixteen positions a table
+/// block of 32, so a rank lays 8,192 bytes a table block a layer (4,096 a host block of sixteen positions), its slice's
+/// sixteen positions of its group's one key head.
 pub(crate) fn muse_glimmer_tensor_placement(
     shape: &ModelShapeRepr,
     manifest: &tenta_execution_artifact::ExecutionManifest,
@@ -5118,7 +5123,8 @@ pub(crate) fn muse_glimmer_tensor_placement(
                     1
                 },
                 slices: u32::try_from(slices).map_err(|e| e.to_string())?,
-                // the rank's bytes a block over every row it caches, a row of the model's word, over its slices
+                // the rank's bytes a block over every row it caches, a row of the model's word, over its slices (its
+                // key-head group's rows where the group is sliced, `layered_pool_shape`)
                 cache_bytes_per_block: (2 * side * own_rows)
                     .div_ceil(whole_rows.max(1))
                     .div_ceil(slices as u64),
@@ -6537,12 +6543,12 @@ mod tests {
     /// **A Muse Glimmer group's placement is what its ranks hold, and the host admits it** (the 30B, ADR-0049 amendment
     /// of 2026-12-19): on two cards each rank caches one of the two key heads (a key-head split), its block half the
     /// model's, its weights its cut's on the card and under the whole model's, its exchange a partial row's areas; on four
-    /// the grid of two key-head groups by two slices, each rank's block what its pool lays (the model's rows, one rank
-    /// block of sixteen positions a table block of 32: twice its slice's data) and its weights under a pair rank's; an
-    /// E4M3 cache is refused by name.
+    /// the grid of two key-head groups by two slices, each rank's block what its pool lays (its key-head group's rows,
+    /// one rank block of sixteen positions a table block of 32: its slice's data, every layer's place the key head the
+    /// residency caches on it) and its weights under a pair rank's; an E4M3 cache is refused by name.
     ///
-    /// **Mutation caught:** a rank's block priced as the whole model's, or the grid's as its slice's data (half what its
-    /// pool lays), or its weights as the whole's.
+    /// **Mutation caught:** a rank's block priced as the whole model's, the grid's pool laid by the model's rows (twice
+    /// its slice's data), or its weights as the whole's.
     #[test]
     fn a_muse_glimmer_groups_placement_is_what_its_ranks_hold() {
         let metadata = crate::tp::muse_glimmer_group::metadata_30b();
@@ -6619,7 +6625,7 @@ mod tests {
             assert!(placed.exchange_bytes > 0 && placed.working_bytes > 0);
         }
         // **the grid of four**: two key-head groups by two slices, each rank its group's key head over every other
-        // block, its pool laid by the model's rows (`residency::layered_pool_shape`), its weights its cut's, its exchange
+        // block, its pool laid by its group's rows (`residency::layered_pool_shape`), its weights its cut's, its exchange
         // a slice record row's past a partial row's
         let grid_query = TensorPlacementQueryRepr::new(4, (fp16, fp16), 4, 4096, 256);
         let grid = place(4, fp16).expect("the grid's placement");
@@ -6643,11 +6649,43 @@ mod tests {
             let laid_a_table_block =
                 2 * pitch * u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS) * 2;
             assert_eq!(placed.cache_bytes_per_block, laid_a_table_block / 2);
-            // twice the slice's data: its sixteen positions of its group's one key head of 128 a table block
+            // the slice's data: its sixteen positions of its group's one key head of 128 a table block
             let data_a_table_block =
                 2 * 128 * u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS) * 2;
-            assert_eq!(laid_a_table_block, 2 * data_a_table_block);
-            assert_eq!(placed.cache_bytes_per_block, 8_192);
+            assert_eq!(laid_a_table_block, data_a_table_block);
+            assert_eq!(placed.cache_bytes_per_block, 4_096);
+            // every caching layer's place the key head the residency caches on the rank, its table block the bytes
+            // `rank_block_bytes` charges it over the layer's slices (no lane read in tiles: both kinds are sliced)
+            let facts = tenta_tensor_parallel::residency::ShapeFacts::of_dense(&metadata.shape);
+            let rows = tenta_pool_runtime::KvRows::of(&own).expect("rows");
+            for layer in 0..metadata.shape.layers {
+                let inputs = tenta_tensor_parallel::residency::AttentionInputs::default();
+                let keys = tenta_tensor_parallel::residency::layer_cache_key_heads(
+                    &facts, layer, 4, inputs,
+                )[rank];
+                if keys == 0 {
+                    continue;
+                }
+                let layer_facts = facts.of_layer(layer);
+                let place = rows.place(layer).expect("a caching layer's place");
+                assert_eq!(place.width, keys * layer_facts.head_dim, "layer {layer}");
+                let slices =
+                    tenta_tensor_parallel::residency::layer_cache_slices(&facts, layer, 4, inputs)
+                        [rank];
+                let block = crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
+                let whole =
+                    (layer_facts.kv_heads * layer_facts.head_dim * block * slices * 4) as u64;
+                assert_eq!(
+                    (place.width * block * 4) as u64,
+                    tenta_tensor_parallel::residency::rank_block_bytes(
+                        whole,
+                        layer_facts.kv_heads,
+                        keys,
+                        slices
+                    ),
+                    "layer {layer}"
+                );
+            }
             assert_eq!(
                 placed.weight_bytes,
                 crate::tp::DenseCut::of(&model, rank, 4)
