@@ -899,6 +899,63 @@ const ROBERTA_POST_NORM: &[TensorRule] = &[
     ),
 ];
 
+/// **Muse Glimmer's text decoder** (ADR-0016 amendment of 2026-12-19): the sandwich-normed block of one head width,
+/// weightless query and key norms stored as their gains (the query's `qk_scale_factor`, the key's ones), the attention
+/// output's sigmoid gate (`attn_gate`, a query-wide projection of the block's normed input), an untied head. No rotary
+/// factors: the full layers rotate nothing.
+const MUSE_GLIMMER_TEXT: &[TensorRule] = &[
+    EMBEDDING,
+    OUTPUT_NORM,
+    UNTIED_HEAD,
+    GEMMA_LAYER_NORMS[0],
+    GEMMA_LAYER_NORMS[1],
+    GEMMA_LAYER_NORMS[2],
+    GEMMA_LAYER_NORMS[3],
+    ATTN_Q,
+    ATTN_K,
+    ATTN_V,
+    rule(
+        "attn_gate.weight",
+        Attention,
+        &[Hidden, QueryWidth],
+        Matrix,
+        true,
+    ),
+    ATTN_OUTPUT,
+    Q_NORM,
+    K_NORM,
+    FFN_GATE,
+    FFN_UP,
+    FFN_DOWN,
+];
+
+/// **The keys Muse Glimmer reads beside the shared shape**: one sliding-window pattern entry a block, the window, the
+/// soft cap and the head's multiplier finite and positive, and no second rotary base (its sliding layers rotate by the
+/// one base, its full layers by none).
+fn muse_glimmer_keys(document: &dyn GgufMetadata, blocks: usize) -> Result<(), RecognitionError> {
+    let family = ModelFamily::MuseGlimmerText;
+    let key = |suffix: &str| family.key(suffix);
+    sliding_pattern(document, &key("attention.sliding_window_pattern"), blocks)?;
+    if unsigned(document, &key("attention.sliding_window"), MAX_CONTEXT)? == 0 {
+        return Err(key_error(&key("attention.sliding_window"), "is no window"));
+    }
+    positive(document, &key("final_logit_softcapping"))?;
+    positive(document, &key("logit_scale"))?;
+    if let Some(swa) = document
+        .metadata(&key("rope.freq_base_swa"))
+        .and_then(MetadataValue::as_f64)
+    {
+        let base = positive(document, &key("rope.freq_base"))?;
+        if swa as f32 != base {
+            return Err(key_error(
+                &key("rope.freq_base_swa"),
+                "a second rotary base: the sliding layers rotate by the one base",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// **The tensor grammar of `family`.**
 #[must_use]
 pub(crate) const fn tensor_rules(family: ModelFamily) -> &'static [TensorRule] {
@@ -911,6 +968,7 @@ pub(crate) const fn tensor_rules(family: ModelFamily) -> &'static [TensorRule] {
         ModelFamily::OlmoeRouted => OLMOE_ROUTED,
         ModelFamily::RobertaPostNorm => ROBERTA_POST_NORM,
         ModelFamily::Gemma4Text => GEMMA4_TEXT,
+        ModelFamily::MuseGlimmerText => MUSE_GLIMMER_TEXT,
         // its grammar is `read_qwen4exp`'s, which `recognise` hands the file to
         ModelFamily::Qwen4Exp => &[],
     }
@@ -1146,6 +1204,7 @@ fn family_named<'a>(
         "olmoe" => ModelFamily::OlmoeRouted,
         "roberta" => ModelFamily::RobertaPostNorm,
         "gemma4" => ModelFamily::Gemma4Text,
+        "muse-glimmer" => ModelFamily::MuseGlimmerText,
         crate::qwen4exp::QWEN4EXP_ARCHITECTURE => ModelFamily::Qwen4Exp,
         other => {
             return Err(RecognitionError::UnsupportedArchitecture {
@@ -1707,7 +1766,11 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
             ));
         }
         positive(document, &family.key(family.epsilon_suffix()))?;
-        plain_geometry(document, family, &shape)?
+        let geometry = plain_geometry(document, family, &shape)?;
+        if family == ModelFamily::MuseGlimmerText {
+            muse_glimmer_keys(document, geometry.blocks.len())?;
+        }
+        geometry
     };
     bounded("the vocabulary", geometry.vocabulary)?;
     let rules = tensor_rules(family);

@@ -554,7 +554,7 @@ impl ConversationTemplate {
     ///
     /// **This is not a general licence for undefined names.** A name outside both lists is
     /// [`TemplateRefusal::UnknownVariable`] wherever it appears, `is defined` included. The
-    /// difference is who decided: these six were written down here, each against a capability with
+    /// difference is who decided: these eleven were written down here, each against a capability with
     /// an owner. `decisions/ADR-0007-declared-optional-template-names.md` carries the argument for
     /// and against, and `an_undeclared_name_is_still_refused_even_under_is_defined` is the test that
     /// the general hole stayed shut.
@@ -719,6 +719,31 @@ const DECLARED_OPTIONAL_NAMES: &[(&str, &str)] = &[
         "reasoning_effort",
         "this build has no request field for a reasoning effort, so a template that offers one \
          falls back to its own default",
+    ),
+    // Muse Glimmer 1.5 30B's template reads the five below, each with `default` or `is defined`
+    (
+        "strftime_now",
+        "this build hands a template no wall clock: a prompt is a function of its request, so a \
+         template writes no date unless the request names its `current_date`",
+    ),
+    (
+        "current_date",
+        "the request names no current date, and this build hands a template no wall clock to \
+         read one from",
+    ),
+    (
+        "cutoff_date",
+        "the request names no knowledge cutoff, so the template's own default stands",
+    ),
+    (
+        "deferred_render_mode",
+        "the request names no rendering of deferred tools, so the template's own default stands",
+    ),
+    (
+        "response_format",
+        "this build holds a request's `response_format` to its structured-output grammar and does \
+         not hand it to the template; a request names it as a template variable to have the \
+         template write it",
     ),
 ];
 

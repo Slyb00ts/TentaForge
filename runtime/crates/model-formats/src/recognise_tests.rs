@@ -803,10 +803,18 @@ fn an_nvfp4_activation_scale_needs_its_tensor_scale() {
 #[ignore = "reads every former release under the test-models directory"]
 fn every_former_release_recognises_by_its_metadata() {
     use ModelFamily::{
-        Gemma4Text, GemmaEmbedding2, LlamaBidirectional, LlamaDense, OlmoeRouted, Qwen3Dense,
-        Qwen35Hybrid, RobertaPostNorm,
+        Gemma4Text, GemmaEmbedding2, LlamaBidirectional, LlamaDense, MuseGlimmerText, OlmoeRouted,
+        Qwen3Dense, Qwen35Hybrid, RobertaPostNorm,
     };
     let releases = [
+        (
+            "muse-glimmer/gguf/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            MuseGlimmerText,
+        ),
+        (
+            "muse-glimmer/gguf/Muse-Glimmer-1.5-30B-NVFP4.gguf",
+            MuseGlimmerText,
+        ),
         ("bench/bielik-7b-Q4_K_M.gguf", LlamaDense),
         ("bench/bielik-11b-Q4_K_M.gguf", LlamaDense),
         ("bench/bielik-7b-Q8_0.gguf", LlamaDense),
@@ -943,4 +951,122 @@ fn a_files_suppressed_words_are_its_own_keys() {
         format!("{refused:?}").contains(SUPPRESS_TOKENS_KEY),
         "{refused:?}"
     );
+}
+
+/// **A small Muse Glimmer file**: four layers (three sliding, then one full), width 32, four query heads over two key
+/// heads of 8, a feed-forward of 64, a vocabulary of 64, every matrix `Q8_0`.
+fn muse_glimmer() -> (Metadata, Vec<PlannedTensor>) {
+    use QuantizationType::{F32, Q8_0};
+    let (layers, hidden, heads, kv_heads, head, ffn, vocabulary) =
+        (4_u64, 32_u64, 4_u64, 2_u64, 8_u64, 64_u64, 64_u64);
+    let metadata = vec![
+        (
+            "general.architecture".to_owned(),
+            WrittenValue::String("muse-glimmer".into()),
+        ),
+        u("muse-glimmer.block_count", layers as u32),
+        u("muse-glimmer.context_length", 4096),
+        u("muse-glimmer.embedding_length", hidden as u32),
+        u("muse-glimmer.feed_forward_length", ffn as u32),
+        u("muse-glimmer.attention.head_count", heads as u32),
+        u("muse-glimmer.attention.head_count_kv", kv_heads as u32),
+        f("muse-glimmer.rope.freq_base", 5.0e5),
+        f("muse-glimmer.attention.layer_norm_rms_epsilon", 1.0e-5),
+        u("muse-glimmer.attention.key_length", head as u32),
+        u("muse-glimmer.attention.value_length", head as u32),
+        f("muse-glimmer.final_logit_softcapping", 20.0),
+        f("muse-glimmer.logit_scale", 0.196),
+        u("muse-glimmer.attention.sliding_window", 16),
+        (
+            "muse-glimmer.attention.sliding_window_pattern".to_owned(),
+            WrittenValue::BoolArray(vec![true, true, true, false]),
+        ),
+    ];
+    let mut tensors = vec![
+        tensor("token_embd.weight", &[hidden, vocabulary], Q8_0),
+        tensor("output.weight", &[hidden, vocabulary], Q8_0),
+        tensor("output_norm.weight", &[hidden], F32),
+    ];
+    for layer in 0..layers {
+        let at = |suffix: &str| format!("blk.{layer}.{suffix}");
+        for norm in [
+            "attn_norm",
+            "post_attention_norm",
+            "ffn_norm",
+            "post_ffw_norm",
+        ] {
+            tensors.push(tensor(at(&format!("{norm}.weight")), &[hidden], F32));
+        }
+        tensors.push(tensor(at("attn_q.weight"), &[hidden, heads * head], Q8_0));
+        tensors.push(tensor(
+            at("attn_gate.weight"),
+            &[hidden, heads * head],
+            Q8_0,
+        ));
+        tensors.push(tensor(
+            at("attn_k.weight"),
+            &[hidden, kv_heads * head],
+            Q8_0,
+        ));
+        tensors.push(tensor(
+            at("attn_v.weight"),
+            &[hidden, kv_heads * head],
+            Q8_0,
+        ));
+        tensors.push(tensor(
+            at("attn_output.weight"),
+            &[heads * head, hidden],
+            Q8_0,
+        ));
+        tensors.push(tensor(at("attn_q_norm.weight"), &[head], F32));
+        tensors.push(tensor(at("attn_k_norm.weight"), &[head], F32));
+        tensors.push(tensor(at("ffn_gate.weight"), &[hidden, ffn], Q8_0));
+        tensors.push(tensor(at("ffn_up.weight"), &[hidden, ffn], Q8_0));
+        tensors.push(tensor(at("ffn_down.weight"), &[ffn, hidden], Q8_0));
+    }
+    (metadata, tensors)
+}
+
+/// **A Muse Glimmer file is recognised by its metadata**: every tensor matched at its layer, the gate among them; one
+/// without its gate, with a second rotary base, or with a pattern of the wrong length is refused by name.
+#[test]
+fn a_muse_glimmer_file_is_recognised_and_its_deltas_are_held() {
+    let (metadata, tensors) = muse_glimmer();
+    let model = recognised(&metadata, &tensors).expect("muse-glimmer");
+    assert_eq!(model.family, ModelFamily::MuseGlimmerText);
+    assert_eq!((model.blocks, model.hidden, model.vocabulary), (4, 32, 64));
+    assert_eq!(model.tensors.len(), tensors.len());
+    assert!(model.has_global("output.weight"));
+
+    let gateless: Vec<_> = tensors
+        .iter()
+        .filter(|tensor| tensor.name != "blk.2.attn_gate.weight")
+        .cloned()
+        .collect();
+    assert_eq!(
+        recognised(&metadata, &gateless),
+        Err(RecognitionError::MissingTensor {
+            name: "blk.2.attn_gate.weight".to_owned()
+        })
+    );
+    let mut second_base = metadata.clone();
+    set(
+        &mut second_base,
+        "muse-glimmer.rope.freq_base_swa",
+        WrittenValue::Float32(1.0e4),
+    );
+    assert!(matches!(
+        recognised(&second_base, &tensors),
+        Err(RecognitionError::Key { key, .. }) if key == "muse-glimmer.rope.freq_base_swa"
+    ));
+    let mut short = metadata;
+    set(
+        &mut short,
+        "muse-glimmer.attention.sliding_window_pattern",
+        WrittenValue::BoolArray(vec![true, false]),
+    );
+    assert!(matches!(
+        recognised(&short, &tensors),
+        Err(RecognitionError::Key { key, .. }) if key == "muse-glimmer.attention.sliding_window_pattern"
+    ));
 }

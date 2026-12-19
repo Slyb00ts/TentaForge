@@ -112,6 +112,11 @@ pub use gemma4::*;
 mod voxcpm2;
 pub use voxcpm2::*;
 
+/// Muse Glimmer's text decoder's metadata version 13 (ADR-0016 amendment of 2026-12-19).
+#[path = "muse_glimmer.rs"]
+mod muse_glimmer;
+pub use muse_glimmer::*;
+
 /// The Qwen3-ASR profile's metadata version 7 (ADR-0016 amendment of 2026-11-05, TF-P02-104).
 #[path = "asr.rs"]
 mod asr;
@@ -272,6 +277,8 @@ pub struct ResidentMetadata {
     pub gemma4: Option<Gemma4Metadata>,
     /// Metadata version 12's VoxCPM2 block: present exactly under `voxcpm2`.
     pub vox: Option<VoxMetadata>,
+    /// Metadata version 13's Muse Glimmer text block: present exactly under `muse-glimmer-text`.
+    pub muse_glimmer: Option<MuseGlimmerMetadata>,
     pub sources: Vec<ResidentMetadataSource>,
     pub layers: Vec<ResidentLayerMetadata>,
     pub head_source_index: u32,
@@ -297,6 +304,7 @@ impl ResidentMetadata {
         writer.bytes(match self.metadata_version {
             10 => GEMMA4_METADATA_DOMAIN,
             VOX_METADATA_VERSION => VOX_METADATA_DOMAIN,
+            MUSE_GLIMMER_METADATA_VERSION => MUSE_GLIMMER_METADATA_DOMAIN,
             2 => GEMMA_METADATA_DOMAIN,
             3 => SPEECH_METADATA_DOMAIN,
             4 => VOICE_METADATA_DOMAIN,
@@ -392,6 +400,12 @@ impl ResidentMetadata {
             self.vox
                 .as_ref()
                 .ok_or_else(|| refusal("metadata version 12 carries the VoxCPM2 block"))?
+                .encode(&mut writer);
+        }
+        if self.metadata_version == MUSE_GLIMMER_METADATA_VERSION {
+            self.muse_glimmer
+                .as_ref()
+                .ok_or_else(|| refusal("metadata version 13 carries the Muse Glimmer text block"))?
                 .encode(&mut writer);
         }
         writer.u32(self.sources.len() as u32);
@@ -511,6 +525,14 @@ impl ResidentMetadata {
                 reader.take(1)?;
                 VOX_METADATA_VERSION
             }
+            // version 13's likewise: the digit `3`, which version 1's version word never begins with
+            domain
+                if domain == RESIDENT_METADATA_DOMAIN
+                    && reader.bytes.get(reader.pos) == MUSE_GLIMMER_METADATA_DOMAIN.last() =>
+            {
+                reader.take(1)?;
+                MUSE_GLIMMER_METADATA_VERSION
+            }
             domain if domain == RESIDENT_METADATA_DOMAIN => 1,
             domain if domain == GEMMA_METADATA_DOMAIN => 2,
             domain if domain == SPEECH_METADATA_DOMAIN => 3,
@@ -617,6 +639,11 @@ impl ResidentMetadata {
         } else {
             None
         };
+        let muse_glimmer = if metadata_version == MUSE_GLIMMER_METADATA_VERSION {
+            Some(MuseGlimmerMetadata::decode(&mut reader)?)
+        } else {
+            None
+        };
         let source_count = bounded_count(&mut reader, MAX_SOURCES, 152, "source")?;
         let mut sources = try_vec_with_capacity(source_count, "source allocation failed")?;
         for _ in 0..source_count {
@@ -659,7 +686,14 @@ impl ResidentMetadata {
             shape: ModelShape {
                 // The key/value layout is the Gemma 4 block's table (the wire shape carries none); a block it
                 // cannot state is refused where the shape is held to the block's.
-                kv_layout: gemma4.as_ref().and_then(|block| block.kv_layout().ok()),
+                kv_layout: gemma4
+                    .as_ref()
+                    .and_then(|block| block.kv_layout().ok())
+                    .or_else(|| {
+                        muse_glimmer
+                            .as_ref()
+                            .and_then(|block| block.kv_layout().ok())
+                    }),
                 // The routed block's counts are the shape's (the wire shape carries none); under
                 // version 8 they are the stream block's router record, and its stream shape the
                 // shape's stream block.
@@ -694,6 +728,7 @@ impl ResidentMetadata {
             post_norm,
             gemma4,
             vox,
+            muse_glimmer,
             sources,
             layers,
             head_source_index: reader.u32()?,
@@ -770,6 +805,16 @@ impl ResidentMetadata {
         if self.vox.is_some() {
             return Err(refusal(
                 "the VoxCPM2 block is not admitted under this profile",
+            ));
+        }
+        // **Muse Glimmer's text decoder is held to its own table** (ADR-0016 amendment of 2026-12-19): its block decides
+        // its sources, its regions and its layout; it has no layer records. Its block belongs to it alone.
+        if profile_kind == ResidentProfileKind::MuseGlimmerText {
+            return muse_glimmer::validate_structure(self, context, formats);
+        }
+        if self.muse_glimmer.is_some() {
+            return Err(refusal(
+                "the Muse Glimmer text block is not admitted under this profile",
             ));
         }
         // **Whisper is held to its own table** (ADR-0016 amendment of 2026-10-27): the speech block
@@ -1314,6 +1359,7 @@ fn validate_shape(
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
+        | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own shape rule"));
         }
@@ -1752,6 +1798,7 @@ fn expected_source(
             | ResidentProfileKind::PostNormEncoder
             | ResidentProfileKind::Gemma4Text
             | ResidentProfileKind::VoxCpm2
+            | ResidentProfileKind::MuseGlimmerText
             | ResidentProfileKind::Qwen3Asr => false,
         } {
         4
@@ -1869,6 +1916,7 @@ fn expected_source(
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
+        | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own source rule"));
         }
@@ -2380,6 +2428,7 @@ fn expected_destination_encoding(
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
+        | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::Qwen3Asr => {
             Err(refusal("source encoding is invalid for the profile"))
         }
@@ -2489,6 +2538,7 @@ fn expected_layer_kind(profile: ResidentProfileKind, ordinal: u32) -> u32 {
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
+        | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::Qwen3Asr => u32::MAX,
     }
 }
@@ -2720,6 +2770,7 @@ fn validate_regions(
         | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
+        | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own region rule"));
         }
@@ -3177,6 +3228,7 @@ fn expected_roles(profile: ResidentProfileKind, kind: u32) -> (&'static [u32], &
             | ResidentProfileKind::PostNormEncoder
             | ResidentProfileKind::Gemma4Text
             | ResidentProfileKind::VoxCpm2
+            | ResidentProfileKind::MuseGlimmerText
             | ResidentProfileKind::Qwen3Asr,
             _,
         ) => (&[], &[]),
@@ -3330,6 +3382,14 @@ fn encoded_metadata_len(metadata: &ResidentMetadata) -> ExecutionArtifactResult<
         .filter(|_| metadata.metadata_version == VOX_METADATA_VERSION)
     {
         // and so is version 12's
+        checked_add(&mut length, 1 + block.encoded_len())?;
+    }
+    if let Some(block) = metadata
+        .muse_glimmer
+        .as_ref()
+        .filter(|_| metadata.metadata_version == MUSE_GLIMMER_METADATA_VERSION)
+    {
+        // and version 13's
         checked_add(&mut length, 1 + block.encoded_len())?;
     }
     if metadata.audio.is_some() && metadata.metadata_version == 7 {
@@ -3977,6 +4037,9 @@ mod tests {
             ResidentProfileKind::VoxCpm2 => {
                 panic!("VoxCPM2 has its own fixture (voxcpm2_tests)")
             }
+            ResidentProfileKind::MuseGlimmerText => {
+                panic!("Muse Glimmer text has its own fixture (muse_glimmer_tests)")
+            }
         };
         let converted = converted_qwen3.is_some();
         let form = if converted && converted_encoding == 1 {
@@ -4103,6 +4166,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            muse_glimmer: None,
             moe: None,
             model_snapshot_hash: model_snapshot_hash.clone(),
             architecture_name,
@@ -4474,6 +4538,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            muse_glimmer: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 43),
             architecture_name: String::new(),

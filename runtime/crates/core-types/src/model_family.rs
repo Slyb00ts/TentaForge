@@ -43,11 +43,16 @@ pub enum ModelFamily {
     /// (`tenta_model_formats::read_qwen4exp`), not by the generic shape reader, so the generic geometry's predicates
     /// below (recurrence, prediction blocks, routed experts) answer false for it.
     Qwen4Exp,
+    /// Muse Glimmer's text decoder (`muse-glimmer`; Muse Glimmer 1.5 30B, profile kind 18, ADR-0016 amendment of
+    /// 2026-12-19): a dense block of one head width, sliding layers under rotary and full layers without it, a normed
+    /// embedding, sandwich norms, weightless query and key norms, a sigmoid-gated attention output, a SiLU feed-forward
+    /// and an untied head scaled inside its soft cap.
+    MuseGlimmerText,
 }
 
 impl ModelFamily {
     /// Every family, in declaration order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::LlamaDense,
         Self::LlamaBidirectional,
         Self::Qwen35Hybrid,
@@ -57,6 +62,7 @@ impl ModelFamily {
         Self::RobertaPostNorm,
         Self::Gemma4Text,
         Self::Qwen4Exp,
+        Self::MuseGlimmerText,
     ];
 
     /// **The `general.architecture` this family answers to**, which is also the prefix of every one of its keys.
@@ -71,6 +77,7 @@ impl ModelFamily {
             Self::RobertaPostNorm => "roberta",
             Self::Gemma4Text => "gemma4",
             Self::Qwen4Exp => "qwen4exp",
+            Self::MuseGlimmerText => "muse-glimmer",
         }
     }
 
@@ -81,6 +88,7 @@ impl ModelFamily {
         match self {
             Self::GemmaEmbedding2 => "embedding_gemma2",
             Self::LlamaBidirectional => "llama_bidirec",
+            Self::MuseGlimmerText => "muse_glimmer",
             _ => self.architecture(),
         }
     }

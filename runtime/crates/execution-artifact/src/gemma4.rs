@@ -1656,6 +1656,7 @@ pub fn gemma4_resident_metadata(
         regions: regions(&block),
         gemma4: Some(block),
         vox: None,
+        muse_glimmer: None,
         sources,
         layers: Vec::new(),
         head_source_index: head,

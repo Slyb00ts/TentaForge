@@ -5509,6 +5509,9 @@ const fn engine_family_of(family: tenta_serving::ModelFamily) -> EngineFamily {
         // `KvRows`'. Where a backend's dense engine does not yet take a road for it, the table of that road answers it by
         // name (`backend::rewinding_seats_take_stores`, [`host_store_of`]).
         ModelFamily::LlamaDense | ModelFamily::Gemma4Text => Dense,
+        // Muse Glimmer's text block (ADR-0016 amendment of 2026-12-19): a dense model on Gemma 4's road, its seats
+        // rewinding; no backend admits its profile yet, and each refuses it by name at its load
+        ModelFamily::MuseGlimmerText => Dense,
         // the hybrids; the routed-experts engine, the mixed schedule's (AMD's class 4, ADR-0066 amendment of
         // 2026-11-05: no recurrence, the mixed road's host allowance and cache decisions); and the encoders (dense
         // `qwen3`, Llama bidirectional, EmbeddingGemma, the post-norm encoder), which run on the same schedule engine
@@ -22594,8 +22597,8 @@ mod tests {
     }
 
     /// **Every family keeps the engine it had, and Gemma 4's text block is the dense decoders'** (the owner's order of
-    /// 2026-12-02: kind 16 is a dense model like the others): the dense engine is Llama's causal block and Gemma 4's,
-    /// every other family the mixed schedule's, as the releases' table this replaced answered (ADR-0070: the file's
+    /// 2026-12-02: kind 16 is a dense model like the others): the dense engine is Llama's causal block, Gemma 4's and
+    /// Muse Glimmer's (kind 18, TF-P02-141), every other family the mixed schedule's, as the releases' table this replaced answered (ADR-0070: the file's
     /// family decides, so every fine-tune of a base takes its base's engine). And AMD's dense engine (2026-12-03) and
     /// NVIDIA's (2026-12-08) and the Apple GPU's (its one-depth tier, 2026-12-09) take the stores below their device for
     /// Gemma 4 (`backend::gemma4_text_takes_stores`), NVIDIA's the host store alone
@@ -22603,7 +22606,11 @@ mod tests {
     #[test]
     fn every_family_keeps_its_engine_and_gemma4_text_is_dense() {
         use tenta_serving::ModelFamily;
-        let dense = [ModelFamily::LlamaDense, ModelFamily::Gemma4Text];
+        let dense = [
+            ModelFamily::LlamaDense,
+            ModelFamily::Gemma4Text,
+            ModelFamily::MuseGlimmerText,
+        ];
         for family in ModelFamily::ALL {
             assert_eq!(
                 super::engine_family_of(family),

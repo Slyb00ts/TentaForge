@@ -166,6 +166,7 @@ pub mod models_route;
 pub mod moe_artifact;
 pub mod mtp;
 pub mod multipart;
+pub mod muse_glimmer_artifact;
 mod no_number_rows;
 pub mod ocr;
 pub(crate) mod osfs;

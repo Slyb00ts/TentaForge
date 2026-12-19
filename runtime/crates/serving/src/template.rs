@@ -736,7 +736,7 @@ mod tests {
                         // with its (empty) reasoning block, `<think>\n\n</think>\n\n`, and without it once a later
                         // user turn exists; so for a prompt that ends in a tool's result a following USER turn
                         // shares the prompt only up to the header of the first assistant turn after the last user
-                        // query (1,152 of the plain rendering's 1,353 bytes with one tool, thinking off), while
+                        // query (1,161 of the plain rendering's 1,362 bytes with one tool, thinking off, `tojson` writing Python's separators), while
                         // the agent's next step, which adds no user turn, shares the plain rendering whole. The
                         // figure is the one true for both.
                         if name == "qwen3.5-0.8b" && label == "a tool call and its result" {
@@ -748,7 +748,7 @@ mod tests {
                                 "{case}: the last-query divergence moved: {stable} of {plain_shares}"
                             );
                             if !thinking {
-                                assert_eq!((stable, plain_shares), (1152, 1353), "{case}");
+                                assert_eq!((stable, plain_shares), (1161, 1362), "{case}");
                             }
                             // the agent's next step: another call and its result, no user turn
                             let mut step = conversation.clone();
@@ -859,6 +859,255 @@ mod tests {
             for (turns, expected) in pinned_conversations().iter().zip(expected) {
                 let prompt = template.render(turns).expect("rendered");
                 assert_eq!(prompt.as_str(), expected, "{name}");
+            }
+        }
+    }
+
+    /// **Muse Glimmer 1.5 30B's own template** (the GGUF's `tokenizer.chat_template`, byte for byte the release's
+    /// `chat_template.jinja`, revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`) renders the pinned conversations as
+    /// `transformers` 5.26's `apply_chat_template(.., add_generation_prompt=True, current_date=None)` does: the template's
+    /// own defaults (reasoning effort `xhigh`, knowledge cutoff 2026-02-28), and no date, since this build hands a template
+    /// no wall clock (`strftime_now` is declared and not supplied; a request names its `current_date` itself).
+    #[test]
+    fn muse_glimmers_template_renders_as_transformers_renders_it() {
+        const MUSE_GLIMMER: &str =
+            include_str!("testdata/muse-glimmer-1.5-30b.chat_template.jinja");
+        let bundle = ContentHash::new(
+            tenta_core_types::SchemaId::new("test-bundle", 1).expect("schema"),
+            [7; 32],
+        );
+        let template = ModelDeclaredTemplate::from_source(
+            MUSE_GLIMMER,
+            "<|begin_of_text|>",
+            "<|eot|>",
+            bundle,
+        )
+        .expect("the declared template renders");
+        let expected = [
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nYou are a helpful assistant.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant to=user<|message|>Paris.<|eot|><|start|>user<|message|>And of Poland?<|eot|><|start|>assistant",
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant",
+        ];
+        for (turns, expected) in pinned_conversations().iter().zip(expected) {
+            let prompt = template.render(turns).expect("rendered");
+            assert_eq!(prompt.as_str(), expected);
+        }
+    }
+
+    /// One conversation of `testdata/muse-glimmer-chat-v1.json`: its turns, tools, template variables, whether it asks
+    /// for a generation prompt, and the text `transformers` rendered or the message the template raised.
+    struct MuseGlimmerChat {
+        name: String,
+        turns: Vec<PromptTurn>,
+        tools: Vec<TemplateData>,
+        variables: Vec<(String, TemplateData)>,
+        generation: bool,
+        rendered: Result<String, String>,
+    }
+
+    fn muse_glimmer_chats() -> Vec<MuseGlimmerChat> {
+        use tenta_model_formats::{JsonValue, read_hf_json};
+        fn field<'a>(members: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+            members
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value)
+        }
+        fn text<'a>(members: &'a [(String, JsonValue)], key: &str) -> Option<&'a str> {
+            field(members, key).and_then(JsonValue::as_text)
+        }
+        fn data_of(value: &JsonValue) -> TemplateData {
+            match value {
+                JsonValue::Object(members) => TemplateData::Map(
+                    members
+                        .iter()
+                        .map(|(key, value)| (key.clone(), data_of(value)))
+                        .collect(),
+                ),
+                JsonValue::Array(items) => TemplateData::List(items.iter().map(data_of).collect()),
+                JsonValue::Text(text) => TemplateData::Text(text.clone()),
+                JsonValue::Number(number) => {
+                    TemplateData::Integer(number.lexeme().parse().expect("an integer"))
+                }
+                JsonValue::Bool(flag) => TemplateData::Bool(*flag),
+                JsonValue::Null => TemplateData::Null,
+            }
+        }
+        let fixture = read_hf_json(include_bytes!("testdata/muse-glimmer-chat-v1.json"))
+            .expect("the fixture");
+        let chats = field(fixture.as_object().expect("an object"), "chats")
+            .and_then(JsonValue::as_array)
+            .expect("chats");
+        chats
+            .iter()
+            .map(|chat| {
+                let chat = chat.as_object().expect("a chat");
+                let turns = field(chat, "messages")
+                    .and_then(JsonValue::as_array)
+                    .expect("messages")
+                    .iter()
+                    .map(|message| {
+                        let message = message.as_object().expect("a message");
+                        let role = text(message, "role").expect("a role");
+                        let content = text(message, "content").expect("a content");
+                        let calls: Vec<tenta_templates::ToolCall> = field(message, "tool_calls")
+                            .and_then(JsonValue::as_array)
+                            .map(|calls| {
+                                calls
+                                    .iter()
+                                    .map(|call| {
+                                        let call = call.as_object().expect("a call");
+                                        let function = field(call, "function")
+                                            .and_then(JsonValue::as_object)
+                                            .expect("a function");
+                                        tenta_templates::ToolCall {
+                                            id: text(call, "id").expect("an id").to_owned(),
+                                            name: text(function, "name")
+                                                .expect("a name")
+                                                .to_owned(),
+                                            arguments: data_of(
+                                                field(function, "arguments").expect("arguments"),
+                                            ),
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match role {
+                            "tool" => PromptTurn::tool_result(
+                                text(message, "name").expect("a tool result's name"),
+                                content,
+                            ),
+                            "assistant" => PromptTurn::assistant_calling(content, calls),
+                            _ => PromptTurn::of(role, content),
+                        }
+                    })
+                    .collect();
+                let tools = field(chat, "tools")
+                    .and_then(JsonValue::as_array)
+                    .map(|tools| tools.iter().map(data_of).collect())
+                    .unwrap_or_default();
+                let variables = field(chat, "variables")
+                    .and_then(JsonValue::as_object)
+                    .map(|variables| {
+                        variables
+                            .iter()
+                            .map(|(name, value)| (name.clone(), data_of(value)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rendered = match (text(chat, "text"), text(chat, "refusal")) {
+                    (Some(text), None) => Ok(text.to_owned()),
+                    (None, Some(refusal)) => Err(refusal.to_owned()),
+                    _ => panic!("a chat holds a text or a refusal"),
+                };
+                MuseGlimmerChat {
+                    name: text(chat, "name").expect("a name").to_owned(),
+                    turns,
+                    tools,
+                    variables,
+                    generation: matches!(field(chat, "generation"), Some(JsonValue::Bool(true))),
+                    rendered,
+                }
+            })
+            .collect()
+    }
+
+    /// **Every conversation of `testdata/muse-glimmer-chat-v1.json` renders as `transformers` 5.26 renders it**, byte
+    /// for byte: the release's own template through `apply_chat_template(.., tokenize=False, current_date=None)`
+    /// (`evidence/TF-P02-141/scripts/muse_glimmer_template_fixture.py`), over one user turn, a system turn, two user
+    /// turns in a row, efforts `low` and `high`, a written `current_date`, a system turn that names its own reasoning
+    /// strength, control spellings in a system and a user turn, a tool call (text, integer, boolean, list, map and an
+    /// escaped text argument) with its result and an answer, two calls beside commentary and a tool with no
+    /// parameters, namespaced and deferred tools under both deferred renderings (`sameas`, `unique` and `sort` by code
+    /// point), and no generation prompt. The effort the template does not offer is refused with the template's own
+    /// message, where `transformers` raises it. Every turn's content a client wrote lies inside the prompt's content,
+    /// its control spellings escaped by the template and still content, never markup.
+    ///
+    /// **Mutations.** `tojson` with compact separators: every tool row differs. `sort` ignoring `case_sensitive`: the
+    /// namespaced recipients are out of order. `unique` keeping a later duplicate: unchanged here (one name each), held
+    /// by `tenta-templates`' own test. A replacement given the template's provenance where it replaced a client's
+    /// bytes: the escaped user turn's `< |` is markup and the content check fails.
+    #[test]
+    fn muse_glimmers_template_renders_every_fixture_conversation_as_transformers_renders_it() {
+        let bundle = ContentHash::new(
+            tenta_core_types::SchemaId::new("test-bundle", 1).expect("schema"),
+            [7; 32],
+        );
+        let template = ModelDeclaredTemplate::from_source(
+            include_str!("testdata/muse-glimmer-1.5-30b.chat_template.jinja"),
+            "<|begin_of_text|>",
+            "<|eot|>",
+            bundle,
+        )
+        .expect("the declared template renders");
+        let chats = muse_glimmer_chats();
+        assert_eq!(chats.len(), 14);
+        for chat in &chats {
+            let context = RenderContext {
+                tools: &chat.tools,
+                variables: &chat.variables,
+            };
+            let prompt = if chat.generation {
+                template.render_with(&chat.turns, &context)
+            } else {
+                template
+                    .render_without_generation_prompt(&chat.turns, &context)
+                    .map(|prompt| {
+                        prompt.expect("a Jinja template renders without its generation prompt")
+                    })
+            };
+            let expected = match &chat.rendered {
+                Ok(expected) => expected,
+                Err(message) => {
+                    let refusal = prompt.expect_err(&chat.name);
+                    assert!(
+                        matches!(
+                            &refusal,
+                            ServingRefusal::ChatTemplateRefusedTheConversation(raised)
+                                if matches!(raised.as_ref(), TemplateRefusal::TemplateRaised { message: told } if told == message)
+                        ),
+                        "{}: {refusal:?}",
+                        chat.name
+                    );
+                    continue;
+                }
+            };
+            let prompt = prompt.unwrap_or_else(|refusal| panic!("{}: {refusal:?}", chat.name));
+            assert_eq!(prompt.as_str(), expected, "{}", chat.name);
+            // each turn's content, as the template escapes it, lies inside one content range
+            for (index, turn) in chat.turns.iter().enumerate() {
+                let mut escaped = turn
+                    .content
+                    .replace("<|", "< |")
+                    .replace("<image>", "< image>")
+                    .replace("<video>", "< video>");
+                // the first turn's instructions name a reasoning strength, never an effort
+                if index == 0 && turn.role == "system" {
+                    for (effort, strength) in [
+                        ("Reasoning effort", "Reasoning strength"),
+                        ("Reasoning Effort", "Reasoning Strength"),
+                        ("reasoning effort", "reasoning strength"),
+                        ("REASONING EFFORT", "REASONING STRENGTH"),
+                    ] {
+                        escaped = escaped.replace(effort, strength);
+                    }
+                }
+                if escaped.is_empty() {
+                    continue;
+                }
+                let at = prompt
+                    .as_str()
+                    .find(&escaped)
+                    .unwrap_or_else(|| panic!("{}: {escaped:?} is not in the prompt", chat.name));
+                assert!(
+                    prompt
+                        .content_ranges()
+                        .iter()
+                        .any(|range| range.start <= at && at + escaped.len() <= range.end),
+                    "{}: {escaped:?} is markup in {:?}",
+                    chat.name,
+                    markup_of(&prompt)
+                );
             }
         }
     }
@@ -1233,7 +1482,7 @@ mod tests {
                 &[
                     "# Tools",
                     "<tools>",
-                    "\"name\":\"get_weather\"",
+                    "\"name\": \"get_weather\"",
                     "<function=example_function_name>",
                     "<|im_start|>assistant\n<think>\n",
                 ],
@@ -1251,7 +1500,7 @@ mod tests {
                 &[
                     "<tool_call>\n<function=get_weather>\n<parameter=city>\nPoznan\n</parameter>\n",
                     "<parameter=days>\n3\n</parameter>",
-                    "<parameter=deep>\n{\"a\":[1,2]}\n</parameter>",
+                    "<parameter=deep>\n{\"a\": [1, 2]}\n</parameter>",
                     "</function>\n</tool_call><|im_end|>",
                     "<|im_start|>user\n<tool_response>\n12 C, rain\n</tool_response><|im_end|>",
                 ],

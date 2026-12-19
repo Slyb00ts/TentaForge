@@ -1,0 +1,890 @@
+// =============================================================================
+// File: muse_glimmer.rs
+// Description: The f32 CPU oracle of Muse Glimmer's text model (Hugging Face `model_type = muse_glimmer`, text
+//              `muse_glimmer_text`): the normed embedding, the weightless q/k norms with q times `qk_scale_factor`,
+//              the sigmoid output gate, sliding layers under RoPE and full layers without it, the centred sandwich
+//              norms, the SiLU feed-forward and the untied head times `output_multiplier` under the soft cap, for one
+//              sequence, over the BF16 safetensors release or a GGUF's dequantised rows.
+// Example: let file = ReferenceSafetensors::open(Path::new(dir))?;
+//          let model = MuseGlimmerModel::load(&file)?;
+//          let steps = model.session().feed(&model, &tokens)?;
+// =============================================================================
+
+//! **What this is the oracle for.** TF-P02-141: the exact definition of the Muse Glimmer text model every
+//! backend's port is held to (`decisions/ADR-0016-amendment-2026-12-19-muse-glimmer-text.md` lists its deltas
+//! against Gemma 4 dense). `tests/muse_glimmer_transformers.rs` holds it to `transformers` 5.26's modelling code on
+//! a tiny random model (prefill logits, every layer's residual, six cached decode steps).
+//!
+//! **Independent by construction (ADR-0002).** It reads a release through this crate's own safetensors and GGUF
+//! readers and shares no code with any backend.
+//!
+//! **`f32`, like the OLMoE and Qwen4 oracles.** Every activation and the cache are `f32`. A weight is widened
+//! exactly (BF16, or a GGUF block's registry value) and every product `W x` is [`dot`] (16 interleaved partials,
+//! the halving tree); rows run on several threads, a row's bits its own. `exp` is `tenta-exp` v1 rounded to `f32`,
+//! `sqrt` is IEEE, the cap is `tenta-soft-cap` v2. Sums the definition writes as sums (norms, softmax totals,
+//! weighted values) are sequential from `+0.0` in index order. The rotary angles are evaluated in `f64` and their
+//! sine and cosine rounded to `f32` once.
+//!
+//! **One path for prefill and decode.** A fed token runs through every layer before the next one enters; every
+//! layer is causal, so this is the prefill's math, and a token's bits do not depend on how the sequence is cut.
+//!
+//! **The GGUF reading** (the unsloth and llama.cpp conversion): the sandwich norms store `1 + w` (the centred
+//! norm's gain, formed in `f32` at conversion as the definition forms it), `attn_q_norm` stores `qk_scale_factor`
+//! the same arithmetic reads both releases; the post-norms' ε, which the GGUF does not
+//! carry, is the family's 1e-8. The conversion un-permutes each q and k head's rows from the release's rotate-half
+//! order into ggml's interleaved one (`_unpermute_for_rope`), so a GGUF's heads rotate the pairs `(2i, 2i + 1)` where
+//! the release's rotate `(i, i + d/2)`: the same products, the head's elements in another order.
+
+use std::fmt;
+use std::thread;
+
+use tenta_numerics::{tenta_exp, tenta_soft_cap};
+
+use crate::gguf::{ReferenceGguf, ReferenceGgufError, ReferenceQuantization};
+use crate::olmoe::dot;
+use crate::safetensors::{Json, ReferenceSafetensors, ReferenceSafetensorsError, StoredType};
+
+/// The Hugging Face `model_type` of the release (its text configuration is `muse_glimmer_text`).
+pub const MUSE_GLIMMER_MODEL_TYPE: &str = "muse_glimmer";
+
+/// The GGUF `general.architecture` of the release.
+pub const MUSE_GLIMMER_ARCHITECTURE: &str = "muse-glimmer";
+
+/// The post-attention and post-feed-forward norms' ε where the file does not carry it (the GGUF): the definition's
+/// default and llama.cpp's constant.
+pub const MUSE_GLIMMER_POST_NORM_EPSILON: f32 = 1e-8;
+
+/// Multiply-accumulates a matrix product at least takes before its rows are spread over threads.
+const THREADED_PRODUCT: usize = 1 << 22;
+
+/// Everything that can refuse a Muse Glimmer reference.
+#[derive(Debug)]
+pub enum MuseGlimmerError {
+    Safetensors(ReferenceSafetensorsError),
+    Gguf(ReferenceGgufError),
+    Config(String),
+    Token(u32),
+}
+
+impl From<ReferenceSafetensorsError> for MuseGlimmerError {
+    fn from(error: ReferenceSafetensorsError) -> Self {
+        Self::Safetensors(error)
+    }
+}
+
+impl From<ReferenceGgufError> for MuseGlimmerError {
+    fn from(error: ReferenceGgufError) -> Self {
+        Self::Gguf(error)
+    }
+}
+
+impl fmt::Display for MuseGlimmerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Safetensors(error) => write!(f, "the safetensors release: {error}"),
+            Self::Gguf(error) => write!(f, "the GGUF release: {error}"),
+            Self::Config(why) => write!(f, "the configuration: {why}"),
+            Self::Token(token) => write!(f, "token {token} is past the vocabulary"),
+        }
+    }
+}
+
+impl std::error::Error for MuseGlimmerError {}
+
+fn config_error(why: impl Into<String>) -> MuseGlimmerError {
+    MuseGlimmerError::Config(why.into())
+}
+
+/// **The text model's configuration**, as the definition reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuseGlimmerConfig {
+    pub hidden: usize,
+    pub layers: usize,
+    pub query_heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub feed_forward: usize,
+    pub vocabulary: usize,
+    pub window: usize,
+    /// A layer's sliding window applies (`sliding_attention`); a full layer sees every position before it.
+    pub sliding: Vec<bool>,
+    /// A layer's rotary base, zero where the layer rotates nothing (NoPE).
+    pub rope_theta: Vec<f64>,
+    pub epsilon: f32,
+    pub post_epsilon: f32,
+    pub qk_scale: f32,
+    pub logit_scale: f32,
+    pub soft_cap: f32,
+}
+
+fn number(root: &Json, key: &str) -> Result<f64, MuseGlimmerError> {
+    root.get(key)
+        .and_then(Json::as_f64)
+        .ok_or_else(|| config_error(format!("`{key}` is absent or not a number")))
+}
+
+fn count(root: &Json, key: &str) -> Result<usize, MuseGlimmerError> {
+    root.get(key)
+        .and_then(Json::as_usize)
+        .ok_or_else(|| config_error(format!("`{key}` is absent or not a count")))
+}
+
+impl MuseGlimmerConfig {
+    /// **The configuration of a `config.json`**: the release's (`model_type` `muse_glimmer`, read through its
+    /// `text_config`) or a text model's own (`muse_glimmer_text`). Every option that would change what a layer
+    /// computes must be the value the definition computes, or it is refused.
+    pub fn from_json(root: &Json) -> Result<Self, MuseGlimmerError> {
+        let text = match root.get("model_type").and_then(Json::as_text) {
+            Some(MUSE_GLIMMER_MODEL_TYPE) => root
+                .get("text_config")
+                .ok_or_else(|| config_error("a muse_glimmer release with no `text_config`"))?,
+            Some("muse_glimmer_text") => root,
+            other => {
+                return Err(config_error(format!(
+                    "`model_type` {other:?} is not muse_glimmer"
+                )));
+            }
+        };
+        if text.get("hidden_activation").and_then(Json::as_text) != Some("silu") {
+            return Err(config_error("`hidden_activation` is not silu"));
+        }
+        if text.get("attention_bias").and_then(Json::as_bool) == Some(true) {
+            return Err(config_error("`attention_bias` is set"));
+        }
+        if text.get("tie_word_embeddings").and_then(Json::as_bool) == Some(true) {
+            return Err(config_error("the head is tied to the word table"));
+        }
+        let rope_type = text
+            .get("rope_parameters")
+            .and_then(|rope| rope.get("rope_type"))
+            .and_then(Json::as_text);
+        if rope_type.is_some_and(|kind| kind != "default") {
+            return Err(config_error(format!(
+                "`rope_type` {rope_type:?} is not default"
+            )));
+        }
+        let layers = count(text, "num_hidden_layers")?;
+        let Some(Json::Array(types)) = text.get("layer_types") else {
+            return Err(config_error("`layer_types` is absent"));
+        };
+        let sliding = types
+            .iter()
+            .map(|kind| match kind.as_text() {
+                Some("sliding_attention") => Ok(true),
+                Some("full_attention") => Ok(false),
+                other => Err(config_error(format!("a layer type {other:?}"))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(Json::Array(thetas)) = text.get("layer_rope_theta") else {
+            return Err(config_error("`layer_rope_theta` is absent"));
+        };
+        let rope_theta = thetas
+            .iter()
+            .map(|theta| {
+                theta
+                    .as_f64()
+                    .ok_or_else(|| config_error("a layer's rope theta"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if sliding.len() != layers || rope_theta.len() != layers {
+            return Err(config_error(
+                "`layer_types` or `layer_rope_theta` is not one a layer",
+            ));
+        }
+        let config = Self {
+            hidden: count(text, "hidden_size")?,
+            layers,
+            query_heads: count(text, "num_attention_heads")?,
+            kv_heads: count(text, "num_key_value_heads")?,
+            head_dim: count(text, "head_dim")?,
+            feed_forward: count(text, "intermediate_size")?,
+            vocabulary: count(text, "vocab_size")?,
+            window: count(text, "sliding_window")?,
+            sliding,
+            rope_theta,
+            epsilon: number(text, "rms_norm_eps")? as f32,
+            post_epsilon: text
+                .get("post_norm_eps")
+                .and_then(Json::as_f64)
+                .map_or(MUSE_GLIMMER_POST_NORM_EPSILON, |value| value as f32),
+            qk_scale: number(text, "qk_scale_factor")? as f32,
+            logit_scale: number(text, "output_multiplier")? as f32,
+            soft_cap: number(text, "final_logit_softcapping")? as f32,
+        };
+        config.check()?;
+        Ok(config)
+    }
+
+    /// **The configuration a GGUF's `muse-glimmer.*` keys give.** A layer rotates where it slides
+    /// (llama.cpp's `rope_pattern = is_swa`); the post-norms' ε is the family's.
+    pub fn from_gguf(file: &ReferenceGguf) -> Result<Self, MuseGlimmerError> {
+        let key = |name: &str| format!("{MUSE_GLIMMER_ARCHITECTURE}.{name}");
+        let value = |name: &str| {
+            file.metadata(&key(name))
+                .ok_or_else(|| config_error(format!("`{}` is absent", key(name))))
+        };
+        let size = |name: &str| {
+            value(name)?
+                .as_usize()
+                .ok_or_else(|| config_error(format!("`{}` is not a count", key(name))))
+        };
+        let real = |name: &str| {
+            value(name)?
+                .as_f32()
+                .ok_or_else(|| config_error(format!("`{}` is not a number", key(name))))
+        };
+        let layers = size("block_count")?;
+        let pattern = value("attention.sliding_window_pattern")?
+            .as_array()
+            .ok_or_else(|| config_error("the sliding pattern is not an array"))?;
+        let sliding = pattern
+            .iter()
+            .map(|bit| bit.as_bool().ok_or_else(|| config_error("a sliding bit")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if sliding.len() != layers {
+            return Err(config_error("the sliding pattern is not one a layer"));
+        }
+        let theta = f64::from(real("rope.freq_base")?);
+        let key_length = size("attention.key_length")?;
+        if size("attention.value_length")? != key_length {
+            return Err(config_error("keys and values of different widths"));
+        }
+        let config = Self {
+            hidden: size("embedding_length")?,
+            layers,
+            query_heads: size("attention.head_count")?,
+            kv_heads: size("attention.head_count_kv")?,
+            head_dim: key_length,
+            feed_forward: size("feed_forward_length")?,
+            vocabulary: file.tensor("token_embd.weight")?.rows()?,
+            window: size("attention.sliding_window")?,
+            rope_theta: sliding
+                .iter()
+                .map(|&slides| if slides { theta } else { 0.0 })
+                .collect(),
+            sliding,
+            epsilon: real("attention.layer_norm_rms_epsilon")?,
+            post_epsilon: MUSE_GLIMMER_POST_NORM_EPSILON,
+            // the q gain the file stores is the scale; the arithmetic reads it as a gain
+            qk_scale: 1.0,
+            logit_scale: real("logit_scale")?,
+            soft_cap: real("final_logit_softcapping")?,
+        };
+        config.check()?;
+        Ok(config)
+    }
+
+    fn check(&self) -> Result<(), MuseGlimmerError> {
+        if !self.head_dim.is_multiple_of(2)
+            || self.kv_heads == 0
+            || !self.query_heads.is_multiple_of(self.kv_heads)
+            || self.window == 0
+            || self.hidden == 0
+        {
+            return Err(config_error("heads, widths or the window do not divide"));
+        }
+        Ok(())
+    }
+
+    fn q_width(&self) -> usize {
+        self.query_heads * self.head_dim
+    }
+
+    fn kv_width(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+}
+
+/// How a matrix's rows are stored: widened from BF16 or `f32` exactly, or a GGUF block row decoded by the registry.
+enum Rows {
+    F32(Vec<f32>),
+    Bf16(Vec<u16>),
+    Blocks {
+        quantization: ReferenceQuantization,
+        bytes: Vec<u8>,
+        row_bytes: usize,
+    },
+}
+
+/// A bias-free linear layer, `rows × columns` row-major as PyTorch stores `weight` (a GGUF's first dimension is its
+/// columns).
+struct Matrix {
+    rows: usize,
+    columns: usize,
+    stored: Rows,
+}
+
+impl Matrix {
+    /// Row `row`, widened to `f32` into `out`.
+    fn row_into(&self, row: usize, out: &mut [f32]) -> Result<(), MuseGlimmerError> {
+        let at = row * self.columns;
+        match &self.stored {
+            Rows::F32(values) => out.copy_from_slice(&values[at..at + self.columns]),
+            Rows::Bf16(bits) => {
+                for (out, bits) in out.iter_mut().zip(&bits[at..at + self.columns]) {
+                    *out = f32::from_bits(u32::from(*bits) << 16);
+                }
+            }
+            Rows::Blocks {
+                quantization,
+                bytes,
+                row_bytes,
+            } => {
+                let start = row * row_bytes;
+                decode_blocks(*quantization, &bytes[start..start + row_bytes], out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// **`W x` for every input**: each row decoded once and its [`dot`] taken with each input, rows spread over threads
+    /// where the products are large. `out[t][r]` is row `r`'s product with input `t`, the bits [`dot`] answers for the
+    /// pair alone.
+    fn apply(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, MuseGlimmerError> {
+        let threads = if self.rows * self.columns < THREADED_PRODUCT {
+            1
+        } else {
+            thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(self.rows)
+        };
+        let chunk = self.rows.div_ceil(threads);
+        let parts: Vec<Result<Vec<f32>, MuseGlimmerError>> = thread::scope(|scope| {
+            (0..threads)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let first = part * chunk;
+                        let last = (first + chunk).min(self.rows);
+                        let mut row = vec![0.0_f32; self.columns];
+                        let mut out = Vec::with_capacity((last - first) * inputs.len());
+                        for at in first..last {
+                            self.row_into(at, &mut row)?;
+                            out.extend(inputs.iter().map(|input| dot(&row, input)));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(config_error("a product thread panicked")))
+                })
+                .collect()
+        });
+        let mut out = vec![vec![0.0_f32; self.rows]; inputs.len()];
+        for (part, products) in parts.into_iter().enumerate() {
+            for (offset, row) in products?.chunks(inputs.len().max(1)).enumerate() {
+                for (input, value) in row.iter().enumerate() {
+                    out[input][part * chunk + offset] = *value;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A GGUF row's values through the registry's block definition (`tenta_quant`), or the reader's own for the
+/// formats it decodes.
+fn decode_blocks(
+    quantization: ReferenceQuantization,
+    bytes: &[u8],
+    out: &mut [f32],
+) -> Result<(), MuseGlimmerError> {
+    match quantization {
+        ReferenceQuantization::Q4K => {
+            for (block, values) in bytes
+                .as_chunks::<{ tenta_quant::Q4_K_BLOCK_BYTES }>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<{ tenta_quant::K_QUANT_ELEMENTS }>().0)
+            {
+                tenta_quant::decode_q4_k_block(block, values);
+            }
+            Ok(())
+        }
+        other => Ok(other.decode_row(bytes, out)?),
+    }
+}
+
+/// One decoder layer's weights. The four sandwich gains are stored as the norm multiplies by them: `1 + w` for the
+/// centred norms.
+struct Layer {
+    input_gain: Vec<f32>,
+    post_attention_gain: Vec<f32>,
+    pre_feed_forward_gain: Vec<f32>,
+    post_feed_forward_gain: Vec<f32>,
+    /// The per-head q and k gains: `qk_scale_factor` and ones under the Hugging Face release (the definition's
+    /// weightless norm, then q times the scale), the file's own under a GGUF.
+    q_gain: Vec<f32>,
+    k_gain: Vec<f32>,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    gate: Matrix,
+    o: Matrix,
+    ffn_gate: Matrix,
+    ffn_up: Matrix,
+    ffn_down: Matrix,
+}
+
+/// **Which elements of a head a rotary pair joins.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotaryPairs {
+    /// `(i, i + d/2)`: the Hugging Face release's rotate-half order.
+    Halves,
+    /// `(2i, 2i + 1)`: a GGUF's, whose q and k rows the conversion un-permuted.
+    Interleaved,
+}
+
+/// **The loaded text model.**
+pub struct MuseGlimmerModel {
+    config: MuseGlimmerConfig,
+    pairs: RotaryPairs,
+    embed: Matrix,
+    layers: Vec<Layer>,
+    norm: Vec<f32>,
+    head: Matrix,
+}
+
+/// Where a release's text tensors are named.
+const TEXT_PREFIXES: [&str; 2] = ["model.language_model.", "model."];
+
+fn safetensors_matrix(
+    file: &ReferenceSafetensors,
+    name: &str,
+    rows: usize,
+    columns: usize,
+) -> Result<Matrix, MuseGlimmerError> {
+    let tensor = file.tensor(name)?;
+    if tensor.shape != [rows, columns] {
+        return Err(config_error(format!(
+            "`{name}` is {:?}, not [{rows}, {columns}]",
+            tensor.shape
+        )));
+    }
+    let stored = match tensor.stored {
+        StoredType::Bf16 => {
+            let bytes = file.bytes(name)?;
+            Rows::Bf16(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair))
+                    .collect(),
+            )
+        }
+        _ => Rows::F32(file.read(name, &[rows, columns])?),
+    };
+    Ok(Matrix {
+        rows,
+        columns,
+        stored,
+    })
+}
+
+fn gguf_matrix(
+    file: &ReferenceGguf,
+    name: &str,
+    rows: usize,
+    columns: usize,
+) -> Result<Matrix, MuseGlimmerError> {
+    let tensor = file.tensor(name)?;
+    if tensor.columns()? != columns || tensor.rows()? != rows {
+        return Err(config_error(format!(
+            "`{name}` is {:?}, not {columns} columns of {rows} rows",
+            tensor.dimensions
+        )));
+    }
+    let row_bytes = tensor.quantization.row_bytes(columns)?;
+    let bytes = file.read_rows(tensor, 0, rows)?;
+    Ok(Matrix {
+        rows,
+        columns,
+        stored: Rows::Blocks {
+            quantization: tensor.quantization,
+            bytes,
+            row_bytes,
+        },
+    })
+}
+
+fn gguf_vector(
+    file: &ReferenceGguf,
+    name: &str,
+    length: usize,
+) -> Result<Vec<f32>, MuseGlimmerError> {
+    let matrix = gguf_matrix(file, name, 1, length)?;
+    let mut out = vec![0.0; length];
+    matrix.row_into(0, &mut out)?;
+    Ok(out)
+}
+
+impl MuseGlimmerModel {
+    /// **Loads the Hugging Face release** (BF16 safetensors and `config.json`).
+    pub fn load(file: &ReferenceSafetensors) -> Result<Self, MuseGlimmerError> {
+        let config = MuseGlimmerConfig::from_json(file.config())?;
+        let prefix = TEXT_PREFIXES
+            .iter()
+            .find(|prefix| file.has(&format!("{prefix}embed_tokens.weight")))
+            .ok_or_else(|| config_error("no `embed_tokens.weight` under a text prefix"))?;
+        let name = |rest: &str| format!("{prefix}{rest}");
+        let (h, f) = (config.hidden, config.feed_forward);
+        let centred = |name: &str| -> Result<Vec<f32>, MuseGlimmerError> {
+            Ok(file.vector(name, h)?.iter().map(|w| 1.0 + w).collect())
+        };
+        let mut layers = Vec::with_capacity(config.layers);
+        for layer in 0..config.layers {
+            let at = |rest: &str| name(&format!("layers.{layer}.{rest}"));
+            layers.push(Layer {
+                input_gain: centred(&at("input_layernorm.weight"))?,
+                post_attention_gain: centred(&at("post_attention_layernorm.weight"))?,
+                pre_feed_forward_gain: centred(&at("pre_feedforward_layernorm.weight"))?,
+                post_feed_forward_gain: centred(&at("post_feedforward_layernorm.weight"))?,
+                q_gain: vec![config.qk_scale; config.head_dim],
+                k_gain: vec![1.0; config.head_dim],
+                q: safetensors_matrix(file, &at("self_attn.q_proj.weight"), config.q_width(), h)?,
+                k: safetensors_matrix(file, &at("self_attn.k_proj.weight"), config.kv_width(), h)?,
+                v: safetensors_matrix(file, &at("self_attn.v_proj.weight"), config.kv_width(), h)?,
+                gate: safetensors_matrix(
+                    file,
+                    &at("self_attn.gate_proj.weight"),
+                    config.q_width(),
+                    h,
+                )?,
+                o: safetensors_matrix(file, &at("self_attn.o_proj.weight"), h, config.q_width())?,
+                ffn_gate: safetensors_matrix(file, &at("mlp.gate_proj.weight"), f, h)?,
+                ffn_up: safetensors_matrix(file, &at("mlp.up_proj.weight"), f, h)?,
+                ffn_down: safetensors_matrix(file, &at("mlp.down_proj.weight"), h, f)?,
+            });
+        }
+        Ok(Self {
+            pairs: RotaryPairs::Halves,
+            embed: safetensors_matrix(file, &name("embed_tokens.weight"), config.vocabulary, h)?,
+            norm: file.vector(&name("norm.weight"), h)?,
+            head: safetensors_matrix(file, "lm_head.weight", config.vocabulary, h)?,
+            layers,
+            config,
+        })
+    }
+
+    /// **Loads a GGUF release** (`general.architecture` `muse-glimmer`): every matrix as its blocks, decoded a row
+    /// at a time through the registry's definition.
+    pub fn load_gguf(file: &ReferenceGguf) -> Result<Self, MuseGlimmerError> {
+        if file
+            .metadata("general.architecture")
+            .and_then(|v| v.as_text())
+            != Some(MUSE_GLIMMER_ARCHITECTURE)
+        {
+            return Err(config_error("`general.architecture` is not muse-glimmer"));
+        }
+        let config = MuseGlimmerConfig::from_gguf(file)?;
+        let (h, f) = (config.hidden, config.feed_forward);
+        let mut layers = Vec::with_capacity(config.layers);
+        for layer in 0..config.layers {
+            let at = |rest: &str| format!("blk.{layer}.{rest}");
+            layers.push(Layer {
+                input_gain: gguf_vector(file, &at("attn_norm.weight"), h)?,
+                post_attention_gain: gguf_vector(file, &at("post_attention_norm.weight"), h)?,
+                pre_feed_forward_gain: gguf_vector(file, &at("ffn_norm.weight"), h)?,
+                post_feed_forward_gain: gguf_vector(file, &at("post_ffw_norm.weight"), h)?,
+                q_gain: gguf_vector(file, &at("attn_q_norm.weight"), config.head_dim)?,
+                k_gain: gguf_vector(file, &at("attn_k_norm.weight"), config.head_dim)?,
+                q: gguf_matrix(file, &at("attn_q.weight"), config.q_width(), h)?,
+                k: gguf_matrix(file, &at("attn_k.weight"), config.kv_width(), h)?,
+                v: gguf_matrix(file, &at("attn_v.weight"), config.kv_width(), h)?,
+                gate: gguf_matrix(file, &at("attn_gate.weight"), config.q_width(), h)?,
+                o: gguf_matrix(file, &at("attn_output.weight"), h, config.q_width())?,
+                ffn_gate: gguf_matrix(file, &at("ffn_gate.weight"), f, h)?,
+                ffn_up: gguf_matrix(file, &at("ffn_up.weight"), f, h)?,
+                ffn_down: gguf_matrix(file, &at("ffn_down.weight"), h, f)?,
+            });
+        }
+        Ok(Self {
+            pairs: RotaryPairs::Interleaved,
+            embed: gguf_matrix(file, "token_embd.weight", config.vocabulary, h)?,
+            norm: gguf_vector(file, "output_norm.weight", h)?,
+            head: gguf_matrix(file, "output.weight", config.vocabulary, h)?,
+            layers,
+            config,
+        })
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &MuseGlimmerConfig {
+        &self.config
+    }
+
+    /// The rotary pairs of the release's heads.
+    #[must_use]
+    pub const fn pairs(&self) -> RotaryPairs {
+        self.pairs
+    }
+
+    /// A new sequence with nothing fed.
+    #[must_use]
+    pub fn session(&self) -> MuseGlimmerSession {
+        MuseGlimmerSession {
+            position: 0,
+            keys: vec![Vec::new(); self.config.layers],
+            values: vec![Vec::new(); self.config.layers],
+        }
+    }
+
+    /// The token's raw embedding row (what the DFlash drafter reads: no norm).
+    pub fn embedding_row(&self, token: u32) -> Result<Vec<f32>, MuseGlimmerError> {
+        let row = usize::try_from(token).map_err(|_| MuseGlimmerError::Token(token))?;
+        if row >= self.config.vocabulary {
+            return Err(MuseGlimmerError::Token(token));
+        }
+        let mut out = vec![0.0; self.config.hidden];
+        self.embed.row_into(row, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// **`x · (mean(x²) + ε)^-½`, times `gain` where one is given**: the mean a sequential sum from `+0.0` divided by the
+/// length, the inverse root IEEE, then each value times the inverse, then times its gain.
+fn rms_norm(values: &[f32], gain: Option<&[f32]>, epsilon: f32) -> Vec<f32> {
+    let squares = values
+        .iter()
+        .fold(0.0_f32, |sum, value| sum + value * value);
+    let inverse = 1.0 / (squares / values.len() as f32 + epsilon).sqrt();
+    match gain {
+        Some(gain) => values
+            .iter()
+            .zip(gain)
+            .map(|(v, g)| v * inverse * g)
+            .collect(),
+        None => values.iter().map(|v| v * inverse).collect(),
+    }
+}
+
+fn exp_f32(value: f32) -> f32 {
+    tenta_exp(f64::from(value)) as f32
+}
+
+fn sigmoid(value: f32) -> f32 {
+    1.0 / (1.0 + exp_f32(-value))
+}
+
+/// **The rotary of one head at `position`**: pair `i < d/2` joins `pairs`' two elements, angle
+/// `position · theta^(-2i/d)` in `f64`, its sine and cosine rounded to `f32` once.
+fn rotate(head: &mut [f32], position: usize, theta: f64, pairs: RotaryPairs) {
+    let half = head.len() / 2;
+    for index in 0..half {
+        let frequency = theta.powf(-2.0 * index as f64 / head.len() as f64);
+        let (sin, cos) = (position as f64 * frequency).sin_cos();
+        let (sin, cos) = (sin as f32, cos as f32);
+        let (first, second) = match pairs {
+            RotaryPairs::Halves => (index, index + half),
+            RotaryPairs::Interleaved => (2 * index, 2 * index + 1),
+        };
+        let (low, high) = (head[first], head[second]);
+        head[first] = low * cos - high * sin;
+        head[second] = high * cos + low * sin;
+    }
+}
+
+/// **One fed token's answer**: the capped logits (`cap · tanh(m · z / cap)`), the uncapped `m · z` a backend's head
+/// writes, and the residual after every layer (the DFlash drafter's taps read these).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuseGlimmerStep {
+    pub logits: Vec<f32>,
+    pub scaled: Vec<f32>,
+    pub streams: Vec<Vec<f32>>,
+}
+
+/// **One sequence's cache**: each layer's normed and rotated keys and its values, a position a row.
+pub struct MuseGlimmerSession {
+    position: usize,
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+}
+
+impl MuseGlimmerSession {
+    /// The positions fed so far.
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.position
+    }
+
+    /// **Feeds `tokens`** and answers each one's step. The chunk runs layer by layer, each weight row decoded once for
+    /// every token; every layer is causal and each product, norm and sum is the one a token fed alone takes, so a
+    /// token's bits do not depend on how the sequence is cut.
+    pub fn feed(
+        &mut self,
+        model: &MuseGlimmerModel,
+        tokens: &[u32],
+    ) -> Result<Vec<MuseGlimmerStep>, MuseGlimmerError> {
+        let config = &model.config;
+        let add = |hidden: &mut [Vec<f32>], outputs: &[Vec<f32>], gain: &[f32]| {
+            for (hidden, output) in hidden.iter_mut().zip(outputs) {
+                let post = rms_norm(output, Some(gain), config.post_epsilon);
+                for (h, p) in hidden.iter_mut().zip(&post) {
+                    *h += p;
+                }
+            }
+        };
+        let mut hidden = tokens
+            .iter()
+            .map(|token| {
+                Ok(rms_norm(
+                    &model.embedding_row(*token)?,
+                    None,
+                    config.epsilon,
+                ))
+            })
+            .collect::<Result<Vec<_>, MuseGlimmerError>>()?;
+        let mut streams = vec![Vec::with_capacity(config.layers); tokens.len()];
+        for (index, layer) in model.layers.iter().enumerate() {
+            let normed: Vec<Vec<f32>> = hidden
+                .iter()
+                .map(|h| rms_norm(h, Some(&layer.input_gain), config.epsilon))
+                .collect();
+            let attended = self.attend(model, index, layer, &normed)?;
+            let gates = layer.gate.apply(&normed)?;
+            let gated: Vec<Vec<f32>> = attended
+                .iter()
+                .zip(&gates)
+                .map(|(attended, gate)| {
+                    attended
+                        .iter()
+                        .zip(gate)
+                        .map(|(a, g)| a * sigmoid(*g))
+                        .collect()
+                })
+                .collect();
+            add(
+                &mut hidden,
+                &layer.o.apply(&gated)?,
+                &layer.post_attention_gain,
+            );
+            let normed: Vec<Vec<f32>> = hidden
+                .iter()
+                .map(|h| rms_norm(h, Some(&layer.pre_feed_forward_gain), config.epsilon))
+                .collect();
+            let gates = layer.ffn_gate.apply(&normed)?;
+            let ups = layer.ffn_up.apply(&normed)?;
+            let glu: Vec<Vec<f32>> = gates
+                .iter()
+                .zip(&ups)
+                .map(|(gate, up)| {
+                    gate.iter()
+                        .zip(up)
+                        .map(|(g, u)| g * sigmoid(*g) * u)
+                        .collect()
+                })
+                .collect();
+            add(
+                &mut hidden,
+                &layer.ffn_down.apply(&glu)?,
+                &layer.post_feed_forward_gain,
+            );
+            for (stream, hidden) in streams.iter_mut().zip(&hidden) {
+                stream.push(hidden.clone());
+            }
+        }
+        let normed: Vec<Vec<f32>> = hidden
+            .iter()
+            .map(|h| rms_norm(h, Some(&model.norm), config.epsilon))
+            .collect();
+        let heads = model.head.apply(&normed)?;
+        self.position += tokens.len();
+        Ok(heads
+            .into_iter()
+            .zip(streams)
+            .map(|(head, streams)| {
+                let scaled: Vec<f32> = head.iter().map(|z| z * config.logit_scale).collect();
+                let logits = scaled
+                    .iter()
+                    .map(|x| tenta_soft_cap(*x, config.soft_cap))
+                    .collect();
+                MuseGlimmerStep {
+                    logits,
+                    scaled,
+                    streams,
+                }
+            })
+            .collect())
+    }
+
+    /// **The attention of one layer** for the fed tokens, the first at [`Self::position`]: the q, k and v products,
+    /// each q and k head normed and gained, rotated on a layer with a base, the keys and values cached, then each token's
+    /// query heads over the keys it may see (causal, and within the window on a sliding layer), scaled by
+    /// `head_dim^-½`.
+    fn attend(
+        &mut self,
+        model: &MuseGlimmerModel,
+        index: usize,
+        layer: &Layer,
+        normed: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, MuseGlimmerError> {
+        let config = &model.config;
+        let d = config.head_dim;
+        let theta = config.rope_theta[index];
+        let start = self.position;
+        let mut queries = layer.q.apply(normed)?;
+        let mut keys = layer.k.apply(normed)?;
+        let values = layer.v.apply(normed)?;
+        for (offset, (q, k)) in queries.iter_mut().zip(&mut keys).enumerate() {
+            for (heads, gain) in [(q, &layer.q_gain), (k, &layer.k_gain)] {
+                for head in heads.chunks_mut(d) {
+                    let gained = rms_norm(head, Some(gain), config.epsilon);
+                    head.copy_from_slice(&gained);
+                    if theta > 0.0 {
+                        rotate(head, start + offset, theta, model.pairs);
+                    }
+                }
+            }
+        }
+        for (k, v) in keys.iter().zip(&values) {
+            self.keys[index].extend_from_slice(k);
+            self.values[index].extend_from_slice(v);
+        }
+        let scale = (d as f32).powf(-0.5);
+        let group = config.query_heads / config.kv_heads;
+        let kv_width = config.kv_width();
+        let mut outputs = Vec::with_capacity(queries.len());
+        for (offset, q) in queries.iter().enumerate() {
+            let position = start + offset;
+            let first = if config.sliding[index] {
+                (position + 1).saturating_sub(config.window)
+            } else {
+                0
+            };
+            let mut out = vec![0.0_f32; config.q_width()];
+            for (head, query) in q.chunks(d).enumerate() {
+                let kv = head / group;
+                let scores: Vec<f32> = (first..=position)
+                    .map(|at| {
+                        let key =
+                            &self.keys[index][at * kv_width + kv * d..at * kv_width + (kv + 1) * d];
+                        query
+                            .iter()
+                            .zip(key)
+                            .fold(0.0_f32, |sum, (a, b)| sum + a * b)
+                            * scale
+                    })
+                    .collect();
+                let largest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let weights: Vec<f32> = scores.iter().map(|s| exp_f32(s - largest)).collect();
+                let total = weights.iter().fold(0.0_f32, |sum, w| sum + w);
+                let slot = &mut out[head * d..(head + 1) * d];
+                for (step, weight) in weights.iter().enumerate() {
+                    let at = first + step;
+                    let value =
+                        &self.values[index][at * kv_width + kv * d..at * kv_width + (kv + 1) * d];
+                    let share = weight / total;
+                    for (o, v) in slot.iter_mut().zip(value) {
+                        *o += share * v;
+                    }
+                }
+            }
+            outputs.push(out);
+        }
+        Ok(outputs)
+    }
+}

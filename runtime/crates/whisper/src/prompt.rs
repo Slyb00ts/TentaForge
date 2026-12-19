@@ -175,7 +175,7 @@ fn kind(c: char) -> Kind {
         Kind::Space
     } else {
         match class_of(c) {
-            Some(UnicodeClass::Letter) => Kind::Letter,
+            Some(class) if class.is_letter() => Kind::Letter,
             Some(UnicodeClass::Number) => Kind::Number,
             _ => Kind::Other,
         }

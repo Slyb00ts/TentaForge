@@ -1004,6 +1004,8 @@ pub const GEMMA4_TEXT_PROFILE_NAME: &str = "gemma4-text";
 /// VoxCPM2's profile (ADR-0016 amendment of 2026-12-18, ADR-0071): kind 17, every 256-wide `Q8_0` matrix in the Q8 step,
 /// every other tensor kept as stored.
 pub const VOXCPM2_PROFILE_NAME: &str = "voxcpm2";
+/// Muse Glimmer's text decoder's profile (ADR-0016 amendment of 2026-12-19): kind 18, every tensor in its file's encoding.
+pub const MUSE_GLIMMER_TEXT_PROFILE_NAME: &str = "muse-glimmer-text";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentProfileKind {
@@ -1091,6 +1093,13 @@ pub enum ResidentProfileKind {
     /// span, each on a 256-byte boundary. Metadata version 11 carries the VoxCPM2 block. Schedule class 6, a class of
     /// its own. Kind 17.
     VoxCpm2,
+    /// **Muse Glimmer's text decoder** (ADR-0016 amendment of 2026-12-19): causal attention of one head width over
+    /// sliding layers that rotate and full layers that rotate nothing, a normed embedding, weightless query and key norms
+    /// stored as gains, a sigmoid-gated attention output, centred sandwich norms, a SiLU feed-forward and an untied head
+    /// scaled inside its soft cap; every tensor kept in its file's encoding as stored (`Q4_K`, `F32`). Metadata version
+    /// 13 carries the model's constants and the per-layer table. Gemma 4's text schedule (class 1) with no recurrence.
+    /// Kind 18.
+    MuseGlimmerText,
 }
 
 impl ResidentProfileKind {
@@ -1113,6 +1122,7 @@ impl ResidentProfileKind {
             Self::PostNormEncoder => 15,
             Self::Gemma4Text => 16,
             Self::VoxCpm2 => 17,
+            Self::MuseGlimmerText => 18,
         }
     }
 
@@ -1135,6 +1145,7 @@ impl ResidentProfileKind {
             15 => Ok(Self::PostNormEncoder),
             16 => Ok(Self::Gemma4Text),
             17 => Ok(Self::VoxCpm2),
+            18 => Ok(Self::MuseGlimmerText),
             _ => Err(refusal("resident profile kind is unknown")),
         }
     }
@@ -1156,7 +1167,8 @@ impl ResidentProfileKind {
             | Self::RoutedStream
             | Self::PostNormEncoder
             | Self::Gemma4Text
-            | Self::VoxCpm2 => false,
+            | Self::VoxCpm2
+            | Self::MuseGlimmerText => false,
             Self::Qwen38Mixed | Self::Qwen36Nvfp4Mixed | Self::Qwen35Hybrid | Self::Qwen38Mxfp4 => {
                 true
             }
@@ -1179,6 +1191,7 @@ impl ResidentProfileKind {
                 | Self::PostNormEncoder
                 | Self::Gemma4Text
                 | Self::VoxCpm2
+                | Self::MuseGlimmerText
         )
     }
 
@@ -1198,7 +1211,9 @@ impl ResidentProfileKind {
             // the text encoders' schedule: one bidirectional pass an input, answered by the encode word
             | Self::PostNormEncoder
             // Gemma 4's causal decoder: the mixed engine with no recurrent layer
-            | Self::Gemma4Text => 1,
+            | Self::Gemma4Text
+            // Muse Glimmer's causal decoder: Gemma 4's text schedule (ADR-0016 amendment of 2026-12-19)
+            | Self::MuseGlimmerText => 1,
             // The encoder-decoder speech schedule (ADR-0060), which the vision tower shares
             // (ADR-0065 §1).
             Self::WhisperEncoderDecoder | Self::QwenVisionTower | Self::Qwen3Asr => 2,
@@ -1438,8 +1453,8 @@ impl ResidentProfile {
     }
 }
 
-pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 19]> {
-    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 19]>> =
+pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 20]> {
+    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 20]>> =
         std::sync::OnceLock::new();
     PROFILES
         .get_or_init(|| {
@@ -1671,6 +1686,14 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
+                // ADR-0016 amendment of 2026-12-19: Muse Glimmer's text decoder, two rows kept as stored.
+                ResidentProfile {
+                    name: MUSE_GLIMMER_TEXT_PROFILE_NAME,
+                    version: 1,
+                    body: fixed_profile_body(ResidentProfileKind::MuseGlimmerText)?,
+                    body_hash: profile_hash(MUSE_GLIMMER_TEXT_PROFILE_HASH)?,
+                    schema_ref: profile_schema_ref()?,
+                },
             ])
         })
         .as_ref()
@@ -1697,6 +1720,7 @@ fn profile_recipe(profile_kind: ResidentProfileKind) -> (u32, Vec<ResidentFormat
         ResidentProfileKind::PostNormEncoder => (15, post_norm_format_recipes()),
         ResidentProfileKind::Gemma4Text => (16, gemma4_format_recipes()),
         ResidentProfileKind::VoxCpm2 => (17, vox_format_recipes()),
+        ResidentProfileKind::MuseGlimmerText => (18, muse_glimmer_format_recipes()),
     }
 }
 
@@ -2200,6 +2224,33 @@ pub(crate) fn vox_format_recipes() -> Vec<ResidentFormatRecipe> {
         });
     }
     rows
+}
+
+/// The SHA-256 of `muse-glimmer-text` version 1's body (`goldens/muse-glimmer-text-v1.bin`).
+const MUSE_GLIMMER_TEXT_PROFILE_HASH: &str =
+    "aa5bc5e2ce80d70bf54bfe65e7c51b30cf08e2ea2727795dc4612d450128c80e";
+
+/// **Muse Glimmer's two rows** (ADR-0016 amendment of 2026-12-19, decision 5), each an encoding of the GGUF kept
+/// row-major as the file stores it, byte for byte: `F32` (the norms and the query and key gains) and `Q4_K` (every
+/// matrix: the word table, the untied head and every layer's projections, ggml's 144-byte superblock of 256 values).
+/// A release in another encoding (its `NVFP4`, `Q8_0`, `BF16` or MLX affine planes) is a later version's rows.
+pub(crate) fn muse_glimmer_format_recipes() -> Vec<ResidentFormatRecipe> {
+    let kept = |code: u32, elements: u32, bytes: u32| ResidentFormatRecipe {
+        source_encoding: code,
+        destination_encoding: code,
+        block_elements: elements,
+        block_bytes: bytes,
+        interleave_rows: 1,
+        row_padding_multiple: 1,
+        scale_prefix_bytes: 0,
+        value_bytes: bytes,
+        padding_byte: 0,
+        group_shift: 0,
+    };
+    vec![
+        kept(MUSE_GLIMMER_F32, 1, 4),
+        kept(MUSE_GLIMMER_Q4_K, 256, 144),
+    ]
 }
 
 /// **The vision tower's one row** (ADR-0016 amendment of 2026-11-01): a `BF16` matrix kept
@@ -2762,7 +2813,7 @@ mod tests {
     #[test]
     fn resident_profile_goldens_decode_with_all_fixed_fields() {
         let profiles = resident_profiles().expect("fixed profile registry");
-        assert_eq!(profiles.len(), 19);
+        assert_eq!(profiles.len(), 20);
         let expected = [
             (
                 "amd-dense-native",
@@ -2859,11 +2910,16 @@ mod tests {
                 include_bytes!("../goldens/voxcpm2-v3.bin").as_slice(),
                 "06c0d05d9fa353001fc2d82dcbc7e889ff437773e9f4d5d30f527652362ce5a6",
             ),
+            (
+                "muse-glimmer-text",
+                include_bytes!("../goldens/muse-glimmer-text-v1.bin").as_slice(),
+                MUSE_GLIMMER_TEXT_PROFILE_HASH,
+            ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2,
         // the routed stream's its version 3 (a stored member, ADR-0068 amendment of 2026-12-09), VoxCPM2's its version 3
         // (the MLX int4 release); the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 3];
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 3, 1];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {

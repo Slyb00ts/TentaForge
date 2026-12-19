@@ -1,0 +1,36 @@
+{
+  "seed": 20261219,
+  "prompt": [
+    99,
+    21,
+    98,
+    78,
+    20,
+    84,
+    29,
+    2,
+    92,
+    65,
+    103,
+    14,
+    20,
+    84,
+    80,
+    30,
+    54,
+    26,
+    79,
+    4
+  ],
+  "decode": [
+    124,
+    76,
+    2,
+    1,
+    24,
+    81
+  ],
+  "transformers_cached_against_uncached_prefill": 0.0,
+  "transformers_cached_against_uncached_decode": 2.0265579223632812e-06,
+  "torch": "2.14.1+cu130"
+}

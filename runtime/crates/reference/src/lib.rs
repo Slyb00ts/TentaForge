@@ -13,6 +13,7 @@ pub mod embeddinggemma2;
 pub mod gguf;
 pub mod llama;
 pub mod mlx;
+pub mod muse_glimmer;
 pub mod mxfp4;
 pub mod olmoe;
 pub mod onnx;

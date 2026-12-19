@@ -414,6 +414,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            muse_glimmer: None,
             moe: None,
             model_snapshot_hash: tenta_core_types::ContentHash::new(
                 tenta_core_types::SchemaId::new("model-snapshot", 1).expect("a schema"),

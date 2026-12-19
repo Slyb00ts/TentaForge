@@ -15,7 +15,10 @@
 //! `qwen38-27b-Q4_K_M.gguf`'s 8 952 bytes need, and on 2026-12-02 to what Gemma 4 E2B's 18,569
 //! bytes need (list literals, adjacent literals joined, `{% set name %}` blocks, `dictsort`, `map`,
 //! `list`, `default(value, true)`, `is boolean`, `range`, a map's `get`, a key a map lacks as
-//! unsupplied, `and`/`or` answering their deciding operand, equality by value), and every addition
+//! unsupplied, `and`/`or` answering their deciding operand, equality by value), and on 2026-12-19 to what
+//! Muse Glimmer 1.5 30B's 17,034 bytes need (`replace`, `join`, `unique`, `sort(case_sensitive=…)`, `is sameas`, a
+//! map's `items()`, `strftime` parsed and refused, an attribute a map lacks as unsupplied, text sliced by its
+//! characters, `tojson` written as Python's `json.dumps` writes it), and every addition
 //! below is here because a template a model file declares writes it. Nothing was added speculatively, and the rule that
 //! anything outside the list is a refusal rather than text passed through did not move.
 //!
@@ -61,17 +64,19 @@
 //! dictionary's keys are text; a key written twice keeps its first place and its last value, as Python's); and
 //! the only callable things are the named functions below and the macros the template itself defined.
 //! `and` and `or` answer the operand that decided them, as Python does; `==` compares by value, never
-//! by whose bytes a text is. A subscript of a key a map lacks is an unsupplied name (below), as
-//! Jinja's undefined: a test, a truth test or `default` may read it, nothing else. A call
+//! by whose bytes a text is. A subscript or an attribute of a key a map lacks is an unsupplied name (below), as
+//! Jinja's undefined: a test, a truth test or `default` may read it, nothing else. A slice reads a list by its items
+//! and text by its characters, as Python slices a `str`. A call
 //! whose callee is not a plain name — `a.b.c()` beyond the method set, or an expression that
 //! evaluates to something callable — does not parse.
 //!
 //! | closed set | members | anything else |
 //! |---|---|---|
-//! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` `dictsort` `map` `list` `sort` | [`TemplateRefusal::UnknownFilter`] |
-//! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `sequence` `true` `false` `boolean` | [`TemplateRefusal::UnknownTest`] |
+//! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` `dictsort` `map` `list` `sort` `replace` `join` `unique` | [`TemplateRefusal::UnknownFilter`] |
+//! | filter arguments | `default(value, boolean)`, `map(filter)`, `replace(old, new)`, `join(separator)`, `sort(attribute=…, case_sensitive=…)`, `unique(case_sensitive=…)` | [`TemplateRefusal::FilterArity`], and a named argument outside these [`TemplateRefusal::UnknownFilter`] naming it (`sort(reverse=…)`) |
+//! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `sequence` `true` `false` `boolean`, and `sameas` against `true`, `false` or `none` | [`TemplateRefusal::UnknownTest`] |
 //! | functions | `namespace` `raise_exception` `range` | [`TemplateRefusal::UnknownCallable`] |
-//! | methods | `startswith` `endswith` `split` `strip` `lstrip` `rstrip` on text, `get` on a map | [`TemplateRefusal::UnknownCallable`] |
+//! | methods | `startswith` `endswith` `split` `strip` `lstrip` `rstrip` on text, `get` and `items` on a map; `strftime` parsed and refused where reached (no value is a date) | [`TemplateRefusal::UnknownCallable`] |
 //! | `loop` | `index0` `index` `first` `last` `length` `previtem` `nextitem` | [`TemplateRefusal::UnknownVariable`] |
 //!
 //! ## Why an unknown name is still a refusal — and what changed
@@ -408,7 +413,7 @@ impl Value {
                 out.push('[');
                 for (index, item) in items.iter().enumerate() {
                     if index > 0 {
-                        out.push(',');
+                        out.push_str(", ");
                     }
                     item.write_json(out, path)?;
                 }
@@ -418,10 +423,10 @@ impl Value {
                 out.push('{');
                 for (index, (key, _, item)) in entries.iter().enumerate() {
                     if index > 0 {
-                        out.push(',');
+                        out.push_str(", ");
                     }
                     write_json_string(out, key);
-                    out.push(':');
+                    out.push_str(": ");
                     item.write_json(out, path)?;
                 }
                 out.push('}');
@@ -444,7 +449,8 @@ impl Value {
     }
 }
 
-/// Writes one JSON string literal, escaping what JSON requires and nothing else.
+/// Writes one JSON string literal as Python's `json.dumps(.., ensure_ascii=False)` writes it: the short escapes
+/// Python has, every other control character as `\u00XX`, and nothing else.
 fn write_json_string(out: &mut String, text: &str) {
     out.push('"');
     for character in text.chars() {
@@ -454,6 +460,8 @@ fn write_json_string(out: &mut String, text: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             control if (control as u32) < 0x20 => {
                 out.push_str(&format!("\\u{:04x}", control as u32));
             }
@@ -492,11 +500,26 @@ enum Filter {
     Map,
     /// A list as itself: what `map` answers is already a list, so `| list` keeps it.
     List,
-    /// `sort` and `sort(attribute='key')`: a list ordered by its items, or by each map item's key, stable, text compared
-    /// without case (Jinja's default, `case_sensitive=false`), a boolean as Python's number. Every key must be text or
-    /// every key a number; `reverse` and `case_sensitive` are not here. Qwen4-35B-A3B's template orders a turn's pending
-    /// items by their `position` this way.
+    /// `sort`, `sort(attribute='key')` and `sort(case_sensitive=true)`: a list ordered by its items, or by each map
+    /// item's key, stable, text compared without case (Jinja's default, `case_sensitive=false`) or, under
+    /// `case_sensitive=true`, by code point as Python compares it, a boolean as Python's number. Every key must be text or
+    /// every key a number; `reverse` is not here. Qwen4-35B-A3B's template orders a turn's pending items by their
+    /// `position` this way, Muse Glimmer's its recipients by code point.
     Sort,
+    /// `replace(old, new)`: every occurrence of a non-empty `old` replaced by `new`, left to right and never
+    /// overlapping, as Python's `str.replace`; an empty `old` and a `count` are not here. **Provenance**: the bytes
+    /// kept keep theirs, and a replacement's bytes are a client's where any byte of the occurrence it replaced was
+    /// (else `new`'s own), so a template cannot turn a client's spelling into its own markup by replacing it. Muse
+    /// Glimmer's template breaks every `<|` of a client's text this way.
+    Replace,
+    /// `join` and `join(separator)`: a list's items printed (as `~` prints them) and joined by the separator (empty
+    /// by default), each item's provenance and the separator's kept where they land; `attribute` is not here.
+    Join,
+    /// `unique` and `unique(case_sensitive=true)`: a list's items, each the first of those equal to it, in order;
+    /// text compared without case unless `case_sensitive=true` (Jinja's default is without), a boolean as Python's
+    /// number (`1` and `true` are one item, as a Python set holds them). Only text, numbers, booleans and `none`
+    /// are compared; `attribute` is not here.
+    Unique,
 }
 
 impl Filter {
@@ -514,6 +537,9 @@ impl Filter {
         ("map", Self::Map),
         ("list", Self::List),
         ("sort", Self::Sort),
+        ("replace", Self::Replace),
+        ("join", Self::Join),
+        ("unique", Self::Unique),
     ];
 
     fn parse(name: &str) -> TemplateResult<Self> {
@@ -526,13 +552,34 @@ impl Filter {
             })
     }
 
-    /// How many arguments this filter takes. A call with the wrong count is a refusal.
-    const fn arity(self) -> usize {
+    /// The fewest and the most positional arguments this filter takes. A call outside them is a refusal.
+    const fn arity(self) -> (usize, usize) {
         match self {
-            Self::Default | Self::Map => 1,
-            _ => 0,
+            Self::Default => (1, 2),
+            Self::Map => (1, 1),
+            Self::Replace => (2, 2),
+            Self::Join => (0, 1),
+            _ => (0, 0),
         }
     }
+
+    /// The named arguments this filter reads. Any other name is refused by name, never ignored.
+    const fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Sort => &["attribute", "case_sensitive"],
+            Self::Unique => &["case_sensitive"],
+            _ => &[],
+        }
+    }
+}
+
+/// **What `unique` compares an item by**: `none`, a number (a boolean as Python's 0 or 1), or text (lowered unless
+/// the comparison is case-sensitive).
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UniqueKey {
+    None,
+    Number(i64),
+    Text(String),
 }
 
 /// **What `sort` compares an item by**: a number (a boolean as Python's 0 or 1), or text lowered.
@@ -557,6 +604,10 @@ enum Test {
     False,
     /// `true` or `false` itself, not a value that merely tests as one.
     Boolean,
+    /// `x is sameas y`: Python's `is`, which this subset answers only where identity is a value's own, against
+    /// `true`, `false` or `none` (`0 is sameas false` is false, as in Python); any other argument is refused. Muse
+    /// Glimmer's template tells a tool's written `defer_loading: false` from one it lacks this way.
+    SameAs,
 }
 
 impl Test {
@@ -571,6 +622,7 @@ impl Test {
         ("true", Self::True),
         ("false", Self::False),
         ("boolean", Self::Boolean),
+        ("sameas", Self::SameAs),
     ];
 
     fn parse(name: &str) -> TemplateResult<Self> {
@@ -596,11 +648,22 @@ impl Test {
         matches!(self, Self::Undefined | Self::Iterable | Self::Sequence)
     }
 
-    fn holds(self, value: &Value) -> bool {
+    /// Whether this test reads an argument (`is sameas false`). Every other test takes none.
+    const fn takes_argument(self) -> bool {
+        matches!(self, Self::SameAs)
+    }
+
+    fn holds(self, value: &Value, argument: Option<&Value>) -> bool {
         if let Value::Unset(_) = value {
             return self.holds_for_unsupplied();
         }
         match self {
+            Self::SameAs => matches!(
+                (value, argument),
+                (Value::Bool(true), Some(Value::Bool(true)))
+                    | (Value::Bool(false), Some(Value::Bool(false)))
+                    | (Value::None, Some(Value::None))
+            ),
             Self::Defined => true,
             Self::Undefined => false,
             Self::None => matches!(value, Value::None),
@@ -659,6 +722,13 @@ enum Method {
     /// `map.get(key)` and `map.get(key, default)`: the key's value, or the default (`none`) where the
     /// map has no such key, as Python's `dict.get` answers. The one way to read a key a map may lack.
     Get,
+    /// `map.items()`: the map's `[key, value]` pairs in its own order, as the `items` filter answers them. Muse
+    /// Glimmer's template walks a call's arguments this way.
+    Items,
+    /// `date.strftime(format)`: **parsed, and refused wherever it is reached**, since no value of this build is a
+    /// date (a request's timestamp is text). Muse Glimmer's template writes it in a branch for a message's timestamp
+    /// object, which no request here reaches, and refusing the spelling would refuse the whole template.
+    Strftime,
 }
 
 impl Method {
@@ -671,6 +741,8 @@ impl Method {
             "lstrip" => Ok(Self::LeftStrip),
             "rstrip" => Ok(Self::RightStrip),
             "get" => Ok(Self::Get),
+            "items" => Ok(Self::Items),
+            "strftime" => Ok(Self::Strftime),
             other => Err(TemplateRefusal::UnknownCallable {
                 name: other.to_owned(),
             }),
@@ -737,6 +809,8 @@ enum Node {
         filter: Filter,
         name: String,
         arguments: Vec<Node>,
+        /// The named arguments, each one of [`Filter::keywords`], each at most once.
+        keywords: Vec<(String, Node)>,
     },
     /// A call whose callee is a plain name: a function of [`Function`] or a macro.
     Call {
@@ -759,6 +833,8 @@ enum Node {
         base: Box<Node>,
         test: Test,
         negated: bool,
+        /// The argument of a test that reads one ([`Test::takes_argument`]).
+        argument: Option<Box<Node>>,
     },
     Conditional {
         then: Box<Node>,
@@ -1436,10 +1512,21 @@ fn parse_comparison(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node>
             return Err(parser.malformed("writes `is` with no test after it"));
         };
         let test = Test::parse(name)?;
+        // a test's argument is written in parentheses or bare, as Jinja reads `is sameas false`
+        let argument = if !test.takes_argument() {
+            None
+        } else if parser.take_symbol("(") {
+            let argument = parse_conditional(parser, depth.saturating_add(1))?;
+            parser.expect_symbol(")", "opens a test's argument and never closes it")?;
+            Some(Box::new(argument))
+        } else {
+            Some(Box::new(parse_postfix(parser, depth.saturating_add(1))?))
+        };
         return Ok(Node::Tested {
             base: Box::new(left),
             test,
             negated,
+            argument,
         });
     }
     if parser.take_keyword("in") {
@@ -1568,23 +1655,32 @@ fn parse_filtered(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
         };
         let filter = Filter::parse(name)?;
         let mut arguments = Vec::new();
+        let mut keywords: Vec<(String, Node)> = Vec::new();
         if parser.take_symbol("(") {
-            arguments = if filter == Filter::Sort {
-                parse_sort_attribute(parser, depth.saturating_add(1))?
-            } else {
-                parse_positional_arguments(parser, depth.saturating_add(1))?
-            };
+            for argument in parse_call_arguments(parser, depth.saturating_add(1))? {
+                let Some(keyword) = argument.name else {
+                    arguments.push(argument.value);
+                    continue;
+                };
+                // a named argument this filter does not read is refused by its name, never ignored
+                if !filter.keywords().contains(&keyword.as_str()) {
+                    return Err(TemplateRefusal::UnknownFilter {
+                        name: format!("{name}({keyword}=…)"),
+                    });
+                }
+                if keywords.iter().any(|(held, _)| *held == keyword) {
+                    return Err(parser.malformed("passes a filter one named argument twice"));
+                }
+                keywords.push((keyword, argument.value));
+            }
         }
-        // `default(value, true)` also replaces a value that tests false (Jinja's `boolean` argument); `sort` takes its
-        // attribute or nothing
-        let takes = arguments.len() == filter.arity()
-            || (filter == Filter::Default && arguments.len() == 2)
-            || (filter == Filter::Sort && arguments.len() == 1);
-        if !takes {
+        // `default(value, true)` also replaces a value that tests false (Jinja's `boolean` argument)
+        let (fewest, most) = filter.arity();
+        if arguments.len() < fewest || arguments.len() > most {
             return Err(TemplateRefusal::FilterArity {
                 name: name.clone(),
                 given: arguments.len(),
-                expected: filter.arity(),
+                expected: if arguments.len() > most { most } else { fewest },
             });
         }
         base = Node::Filtered {
@@ -1592,33 +1688,10 @@ fn parse_filtered(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
             filter,
             name: name.clone(),
             arguments,
+            keywords,
         };
     }
     Ok(base)
-}
-
-/// **`sort`'s one argument, `attribute=key`**, the `(` already consumed: none for `sort()`, and any other argument a
-/// refusal naming it.
-fn parse_sort_attribute(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Vec<Node>> {
-    if parser.take_symbol(")") {
-        return Ok(Vec::new());
-    }
-    match (
-        parser.lexemes.get(parser.cursor),
-        parser.lexemes.get(parser.cursor.saturating_add(1)),
-    ) {
-        (Some(Lexeme::Name(name)), Some(Lexeme::Symbol("="))) if name == "attribute" => {
-            parser.cursor = parser.cursor.saturating_add(2);
-        }
-        _ => {
-            return Err(parser.malformed(
-                "passes `sort` an argument other than `attribute=`, which this subset has none of",
-            ));
-        }
-    }
-    let attribute = parse_conditional(parser, depth)?;
-    parser.expect_symbol(")", "opens `sort`'s arguments and never closes them")?;
-    Ok(vec![attribute])
 }
 
 /// The arguments of a filter or a method call, the `(` already consumed.
@@ -2654,14 +2727,19 @@ impl Machine<'_> {
                 filter,
                 name,
                 arguments,
+                keywords,
             } => {
                 let value = self.eval(base, spelling)?;
                 let mut evaluated = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     evaluated.push(self.eval(argument, spelling)?);
                 }
+                let mut named = Vec::with_capacity(keywords.len());
+                for (keyword, argument) in keywords {
+                    named.push((keyword.clone(), self.eval(argument, spelling)?));
+                }
                 let _ = name;
-                self.apply_filter(*filter, value, &evaluated, spelling)
+                self.apply_filter(*filter, value, &evaluated, &named, spelling)
             }
             Node::Call { name, arguments } => self.call(name, arguments, spelling),
             Node::MethodCall {
@@ -2674,7 +2752,12 @@ impl Machine<'_> {
                 for argument in arguments {
                     evaluated.push(self.eval(argument, spelling)?);
                 }
-                apply_method(*method, value.used(spelling)?, &evaluated, spelling)
+                let answer = apply_method(*method, value.used(spelling)?, &evaluated, spelling)?;
+                // the pairs `items()` builds are a value this call made: charged as the `items` filter charges them
+                if *method == Method::Items {
+                    self.session.hold(answer.byte_size())?;
+                }
+                Ok(answer)
             }
             Node::Negate(inner) => {
                 let value = self.eval(inner, spelling)?;
@@ -2699,12 +2782,29 @@ impl Machine<'_> {
                 base,
                 test,
                 negated,
+                argument,
             } => {
                 let value = self.eval(base, spelling)?;
+                // the argument is a value like any other: an unsupplied one is refused by name, and `sameas` compares
+                // only against the singletons whose identity is their value
+                let argument = match argument {
+                    Some(node) => {
+                        let held = self.eval(node, spelling)?.used(spelling)?.clone();
+                        if !matches!(held, Value::Bool(_) | Value::None) {
+                            return Err(TemplateRefusal::TypeMismatch {
+                                path: spelling.to_owned(),
+                                expected: "true, false or none, the values `sameas` compares by identity",
+                                found: held.kind(),
+                            });
+                        }
+                        Some(held)
+                    }
+                    None => None,
+                };
                 // A test is the only thing an unsupplied optional name may be asked, because it is
                 // the only thing that yields a decision rather than text. `Test::holds` answers it
                 // the way real Jinja answers it about an undefined name.
-                let holds = test.holds(&value);
+                let holds = test.holds(&value, argument.as_ref());
                 Ok(Value::Bool(holds != *negated))
             }
             Node::Conditional {
@@ -2878,13 +2978,13 @@ impl Machine<'_> {
     fn attribute(&mut self, value: &Value, name: &str, spelling: &str) -> TemplateResult<Value> {
         self.session.step()?;
         match value.used(spelling)? {
-            Value::Map(entries) => entries
+            // **a key a map lacks is unsupplied**, as its subscript is (`index_value`) and as Jinja's `a.b` answers:
+            // Muse Glimmer's template asks `tool.type is defined` of every tool; any use but a test, a truth test or
+            // `default` still refuses by name
+            Value::Map(entries) => Ok(entries
                 .iter()
                 .find(|(key, _, _)| key == name)
-                .map(|(_, _, held)| held.clone())
-                .ok_or_else(|| TemplateRefusal::UnknownVariable {
-                    path: format!("{spelling} — the key `{name}`"),
-                }),
+                .map_or(Value::Unset(MISSING_KEY), |(_, _, held)| held.clone())),
             Value::Namespace(index) => {
                 let entries =
                     self.namespaces
@@ -2914,6 +3014,7 @@ impl Machine<'_> {
         filter: Filter,
         value: Value,
         arguments: &[Value],
+        keywords: &[(String, Value)],
         spelling: &str,
     ) -> TemplateResult<Value> {
         self.session.step()?;
@@ -2940,7 +3041,7 @@ impl Machine<'_> {
             (Filter::Safe, held) => Ok(held),
             (Filter::List, Value::List(items)) => Ok(Value::List(items)),
             (Filter::Sort, Value::List(items)) => {
-                let attribute = match arguments.first() {
+                let attribute = match keyword(keywords, "attribute", spelling)? {
                     None => None,
                     Some(Value::Text(name, _)) => Some(name.as_str()),
                     Some(other) => {
@@ -2951,6 +3052,7 @@ impl Machine<'_> {
                         });
                     }
                 };
+                let case_sensitive = case_sensitive(keywords, spelling)?;
                 let mut keyed = Vec::with_capacity(items.len());
                 for item in items {
                     let key = match (attribute, &item) {
@@ -2975,6 +3077,8 @@ impl Machine<'_> {
                     let key = match key {
                         Value::Number(number) => SortKey::Number(*number),
                         Value::Bool(flag) => SortKey::Number(i64::from(*flag)),
+                        // Rust orders UTF-8 bytes as Python orders code points
+                        Value::Text(text, _) if case_sensitive => SortKey::Text(text.clone()),
                         Value::Text(text, _) => SortKey::Text(text.to_lowercase()),
                         other => {
                             return Err(TemplateRefusal::TypeMismatch {
@@ -3027,7 +3131,7 @@ impl Machine<'_> {
                         });
                     }
                 };
-                if named.arity() != 0 || matches!(named, Filter::Map) {
+                if named.arity().0 != 0 || matches!(named, Filter::Map) {
                     return Err(TemplateRefusal::FilterArity {
                         name: "map".to_owned(),
                         given: 1,
@@ -3036,14 +3140,126 @@ impl Machine<'_> {
                 }
                 let mut mapped = Vec::with_capacity(items.len());
                 for item in items {
-                    mapped.push(self.apply_filter(named, item, &[], spelling)?);
+                    mapped.push(self.apply_filter(named, item, &[], &[], spelling)?);
                 }
                 Ok(Value::List(mapped))
             }
-            (Filter::List | Filter::Map | Filter::Sort, other) => {
+            (Filter::Unique, Value::List(items)) => {
+                let case_sensitive = case_sensitive(keywords, spelling)?;
+                let mut seen = std::collections::BTreeSet::new();
+                let mut kept = Vec::new();
+                for item in items {
+                    self.session.step()?;
+                    let key = match &item {
+                        Value::None => UniqueKey::None,
+                        Value::Number(number) => UniqueKey::Number(*number),
+                        Value::Bool(flag) => UniqueKey::Number(i64::from(*flag)),
+                        Value::Text(text, _) if case_sensitive => UniqueKey::Text(text.clone()),
+                        Value::Text(text, _) => UniqueKey::Text(text.to_lowercase()),
+                        other => {
+                            return Err(TemplateRefusal::TypeMismatch {
+                                path: spelling.to_owned(),
+                                expected: "text, a number, a boolean or none, which `unique` compares",
+                                found: other.kind(),
+                            });
+                        }
+                    };
+                    if seen.insert(key) {
+                        kept.push(item);
+                    }
+                }
+                let unique = Value::List(kept);
+                self.session.hold(unique.byte_size())?;
+                Ok(unique)
+            }
+            (Filter::Join, Value::List(items)) => {
+                let (separator, separator_from) = match arguments.first() {
+                    Some(separator) => separator.used(spelling)?.render_text(spelling)?,
+                    None => (String::new(), Provenance::none()),
+                };
+                let mut joined = String::new();
+                let mut provenance = Provenance::none();
+                for (index, item) in items.iter().enumerate() {
+                    self.session.step()?;
+                    if index > 0 {
+                        provenance.append(&separator_from, joined.len());
+                        joined.push_str(&separator);
+                    }
+                    let (text, from) = item.used(spelling)?.render_text(spelling)?;
+                    provenance.append(&from, joined.len());
+                    joined.push_str(&text);
+                }
+                // held while it is built and released, as `~` is: a `set` charges what it binds
+                self.session.hold(joined.len() as u64)?;
+                self.session.release(joined.len() as u64);
+                Ok(Value::Text(joined, provenance))
+            }
+            (Filter::Replace, Value::Text(text, provenance)) => {
+                let (Some(Value::Text(old, _)), Some(Value::Text(new, new_from))) =
+                    (arguments.first(), arguments.get(1))
+                else {
+                    return Err(TemplateRefusal::TypeMismatch {
+                        path: spelling.to_owned(),
+                        expected: "two texts, what `replace` looks for and what it writes",
+                        found: arguments
+                            .iter()
+                            .find(|argument| !matches!(argument, Value::Text(..)))
+                            .map_or("another number of arguments", Value::kind),
+                    });
+                };
+                if old.is_empty() {
+                    // Python inserts `new` between every character; no template this build reads writes it
+                    return Err(TemplateRefusal::TypeMismatch {
+                        path: spelling.to_owned(),
+                        expected: "a non-empty text for `replace` to look for",
+                        found: "an empty one",
+                    });
+                }
+                // the result's length is known before it is built, so a replacement that grows a text past the budget
+                // is refused before it is allocated
+                let mut occurrences = Vec::new();
+                for (at, _) in text.match_indices(old.as_str()) {
+                    self.session.step()?;
+                    occurrences.push(at);
+                }
+                let length = (text.len() as u64).saturating_add(
+                    (occurrences.len() as u64)
+                        .saturating_mul(new.len() as u64)
+                        .saturating_sub(
+                            (occurrences.len() as u64).saturating_mul(old.len() as u64),
+                        ),
+                );
+                self.session.hold(length)?;
+                let mut replaced = String::with_capacity(usize::try_from(length).unwrap_or(0));
+                let mut replaced_from = Provenance::none();
+                let mut kept_from = 0_usize;
+                for at in occurrences {
+                    replaced_from.append(&provenance.within(kept_from, at), replaced.len());
+                    replaced.push_str(&text[kept_from..at]);
+                    let start = replaced.len();
+                    replaced.push_str(new);
+                    let end = at.saturating_add(old.len());
+                    if provenance.within(at, end).is_empty() {
+                        replaced_from.append(new_from, start);
+                    } else {
+                        replaced_from.push(start..replaced.len());
+                    }
+                    kept_from = end;
+                }
+                replaced_from.append(&provenance.within(kept_from, text.len()), replaced.len());
+                replaced.push_str(&text[kept_from..]);
+                self.session.release(length);
+                Ok(Value::Text(replaced, replaced_from))
+            }
+            (Filter::Replace, other) => Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "text, which `replace` rewrites",
+                found: other.kind(),
+            }),
+            (Filter::List | Filter::Map | Filter::Sort | Filter::Unique | Filter::Join, other) => {
                 Err(TemplateRefusal::TypeMismatch {
                     path: spelling.to_owned(),
-                    expected: "a list, which `map`, `list` and `sort` walk",
+                    expected: "a list, which `map`, `list`, `sort`, `unique` and `join` walk",
                     found: other.kind(),
                 })
             }
@@ -3343,6 +3559,32 @@ impl Machine<'_> {
 /// The arm the type system cannot rule out and the code above never reaches: `and`/`or` and
 /// `default` are handled before their `match` is entered, because both are short-circuiting in a
 /// way the general arm cannot express.
+/// A filter's named argument, if the template wrote it. An unsupplied value is refused by name.
+fn keyword<'a>(
+    keywords: &'a [(String, Value)],
+    name: &str,
+    spelling: &str,
+) -> TemplateResult<Option<&'a Value>> {
+    keywords
+        .iter()
+        .find(|(held, _)| held == name)
+        .map(|(_, value)| value.used(spelling))
+        .transpose()
+}
+
+/// `case_sensitive=`: a boolean, `false` where the template wrote none (Jinja's default for `sort` and `unique`).
+fn case_sensitive(keywords: &[(String, Value)], spelling: &str) -> TemplateResult<bool> {
+    match keyword(keywords, "case_sensitive", spelling)? {
+        None => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "true or false, which `case_sensitive` is",
+            found: other.kind(),
+        }),
+    }
+}
+
 fn unreachable_binary(spelling: &str) -> TemplateResult<Value> {
     let _ = spelling;
     Err(TemplateRefusal::MalformedSource {
@@ -3436,12 +3678,22 @@ fn slice_value(
     step: Option<i64>,
     spelling: &str,
 ) -> TemplateResult<Value> {
-    let Value::List(items) = base else {
-        return Err(TemplateRefusal::TypeMismatch {
-            path: spelling.to_owned(),
-            expected: "a list, which is the only thing this subset slices",
-            found: base.kind(),
-        });
+    // **text is sliced by its characters**, as Python slices a `str` (Muse Glimmer's template cuts the closing brace
+    // off a schema's JSON with `[:-1]`); each character kept keeps its own provenance
+    let characters: Vec<(usize, char)> = match base {
+        Value::Text(text, _) => text.char_indices().collect(),
+        _ => Vec::new(),
+    };
+    let length = match base {
+        Value::List(items) => items.len(),
+        Value::Text(..) => characters.len(),
+        _ => {
+            return Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a list or text, which is what this subset slices",
+                found: base.kind(),
+            });
+        }
     };
     let step = step.unwrap_or(1);
     if step == 0 {
@@ -3450,7 +3702,7 @@ fn slice_value(
             reason: "slices with a step of zero",
         });
     }
-    let length = i64::try_from(items.len()).unwrap_or(i64::MAX);
+    let length = i64::try_from(length).unwrap_or(i64::MAX);
     let clamp = |value: i64| -> i64 {
         let resolved = if value < 0 {
             value.saturating_add(length)
@@ -3475,20 +3727,41 @@ fn slice_value(
             }),
         )
     };
-    let mut picked = Vec::new();
+    let mut positions = Vec::new();
     let mut position = first;
     while (step > 0 && position < limit) || (step < 0 && position > limit) {
         if let Ok(index) = usize::try_from(position)
-            && let Some(item) = items.get(index)
+            && index < usize::try_from(length).unwrap_or(usize::MAX)
         {
-            picked.push(item.clone());
+            positions.push(index);
         }
         position = match position.checked_add(step) {
             Some(next) => next,
             None => break,
         };
     }
-    Ok(Value::List(picked))
+    match base {
+        Value::Text(_, provenance) => {
+            let mut sliced = String::new();
+            let mut sliced_from = Provenance::none();
+            for index in positions {
+                let Some((at, character)) = characters.get(index) else {
+                    continue;
+                };
+                let end = at.saturating_add(character.len_utf8());
+                sliced_from.append(&provenance.within(*at, end), sliced.len());
+                sliced.push(*character);
+            }
+            Ok(Value::Text(sliced, sliced_from))
+        }
+        Value::List(items) => Ok(Value::List(
+            positions
+                .into_iter()
+                .filter_map(|index| items.get(index).cloned())
+                .collect(),
+        )),
+        _ => unreachable_binary(spelling),
+    }
 }
 
 fn apply_method(
@@ -3517,6 +3790,33 @@ fn apply_method(
             .find(|(held, _, _)| held == key)
             .map(|(_, _, held)| held.clone())
             .unwrap_or_else(|| arguments.get(1).cloned().unwrap_or(Value::None)));
+    }
+    if method == Method::Strftime {
+        return Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "a date, which `strftime` formats and no value of this build is",
+            found: value.kind(),
+        });
+    }
+    if method == Method::Items {
+        let (Value::Map(entries), true) = (value, arguments.is_empty()) else {
+            return Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a map and no argument, which `items()` reads",
+                found: value.kind(),
+            });
+        };
+        return Ok(Value::List(
+            entries
+                .iter()
+                .map(|(key, provenance, held)| {
+                    Value::List(vec![
+                        Value::Text(key.clone(), provenance.clone()),
+                        held.clone(),
+                    ])
+                })
+                .collect(),
+        ));
     }
     let Value::Text(text, provenance) = value else {
         return Err(TemplateRefusal::TypeMismatch {
@@ -3595,7 +3895,7 @@ fn apply_method(
         Method::Strip => stripped(part, true, true),
         Method::LeftStrip => stripped(part, true, false),
         Method::RightStrip => stripped(part, false, true),
-        Method::Get => unreachable_binary(spelling)?,
+        Method::Get | Method::Items | Method::Strftime => unreachable_binary(spelling)?,
     })
 }
 

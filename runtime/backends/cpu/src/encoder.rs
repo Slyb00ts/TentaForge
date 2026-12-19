@@ -1255,6 +1255,7 @@ pub(crate) mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            muse_glimmer: None,
             moe: None,
             sources,
             layers: vec![ResidentLayerMetadata {

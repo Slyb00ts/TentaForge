@@ -88,6 +88,13 @@ pub(crate) enum QwenPreTokenizer {
     /// **GPT-2's** (`gpt2` + `olmo`, OLMoE, ADR-0066): `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
     /// with the contractions in lower case only and a number run of any length.
     Gpt2,
+    /// **GPT-4o's** (`inkling2`, Muse Glimmer, ADR-0016 amendment of 2026-12-19), the release's `tokenizer.json`:
+    /// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|`
+    /// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|`
+    /// `\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`: a word is a run of capitals then of small
+    /// letters (a caseless letter or a mark either), its contraction kept with it. llama.cpp gives case to ASCII letters
+    /// alone here (its `tekken_words_c`); this walks every letter's case, as the release's tokenizer does.
+    Gpt4o,
 }
 
 /// **How a pre-tokenized word's symbols are joined.**
@@ -114,10 +121,10 @@ pub(crate) fn encode(
 ) -> Result<(), TokenizerError> {
     let codepoints: Vec<char> = text.chars().collect();
     let mut start = 0usize;
-    let lengths = if pre_tokenizer == QwenPreTokenizer::Gpt2 {
-        pre_tokenize_gpt2(&codepoints)
-    } else {
-        pre_tokenize_qwen(&codepoints, pre_tokenizer)
+    let lengths = match pre_tokenizer {
+        QwenPreTokenizer::Gpt2 => pre_tokenize_gpt2(&codepoints),
+        QwenPreTokenizer::Gpt4o => pre_tokenize_gpt4o(&codepoints),
+        _ => pre_tokenize_qwen(&codepoints, pre_tokenizer),
     };
     let mut merge = RankMerge::new();
     let mut spelled = String::new();
@@ -491,7 +498,7 @@ fn flags_at(codepoints: &[char], position: usize) -> Flags {
     };
     Flags {
         in_range: true,
-        letter: class_of(*codepoint) == Some(UnicodeClass::Letter),
+        letter: class_of(*codepoint).is_some_and(UnicodeClass::is_letter),
         number: class_of(*codepoint) == Some(UnicodeClass::Number),
         mark: class_of(*codepoint) == Some(UnicodeClass::Mark),
         whitespace: is_pre_tokenizer_whitespace(*codepoint),
@@ -694,6 +701,164 @@ fn pre_tokenize_gpt2(codepoints: &[char]) -> Vec<usize> {
         }
         // `\s+(?!\S)`
         if whitespace_run > 1 && at(codepoints, position + whitespace_run).is_some() {
+            position += whitespace_run - 1;
+            emit(position, &mut emitted, &mut lengths);
+            continue;
+        }
+        // `\s+`
+        if whitespace_run > 0 {
+            position += whitespace_run;
+            emit(position, &mut emitted, &mut lengths);
+            continue;
+        }
+        position += 1;
+        emit(position, &mut emitted, &mut lengths);
+    }
+    lengths
+}
+
+/// **GPT-4o's pre-tokenizer** ([`QwenPreTokenizer::Gpt4o`]), as lengths in codepoints, walked branch by branch in the
+/// pattern's order with the backtracking a regular-expression engine does:
+///
+/// - the first word branch, `P? U* L+ C?` (`P` one character neither a line break, a letter nor a number; `U` a
+///   capital, caseless letter or mark; `L` a small, caseless letter or mark; `C` a contraction): with its `P` where the
+///   text begins with one, else without; `U*` takes the longest run, and where no `L` follows it gives back to the last
+///   character of its run that is also an `L` (the match ends just after it);
+/// - the second, `P? U+ L* C?`, the same way round;
+/// - a number run of one to three digits; punctuation with one leading space and the line breaks and slashes after it;
+///   the whitespace runs as the Qwen pattern takes them.
+fn pre_tokenize_gpt4o(codepoints: &[char]) -> Vec<usize> {
+    let end = codepoints.len();
+    let class = |position: usize| codepoints.get(position).and_then(|c| class_of(*c));
+    let capital = |position: usize| {
+        matches!(
+            class(position),
+            Some(UnicodeClass::UpperLetter | UnicodeClass::OtherLetter | UnicodeClass::Mark)
+        )
+    };
+    let small = |position: usize| {
+        matches!(
+            class(position),
+            Some(UnicodeClass::LowerLetter | UnicodeClass::OtherLetter | UnicodeClass::Mark)
+        )
+    };
+    let letter = |position: usize| class(position).is_some_and(UnicodeClass::is_letter);
+    let number = |position: usize| class(position) == Some(UnicodeClass::Number);
+    let line_break = |position: usize| matches!(at(codepoints, position), Some('\r' | '\n'));
+    let whitespace =
+        |position: usize| at(codepoints, position).is_some_and(is_pre_tokenizer_whitespace);
+    // `[^\r\n\p{L}\p{N}]`
+    let lead = |position: usize| {
+        position < end && !line_break(position) && !letter(position) && !number(position)
+    };
+    // `U* L+`, from `start`
+    let capitals_then_small = |start: usize| {
+        let mut capitals = start;
+        while capital(capitals) {
+            capitals += 1;
+        }
+        if small(capitals) {
+            let mut run = capitals;
+            while small(run) {
+                run += 1;
+            }
+            return Some(run);
+        }
+        (start..capitals)
+            .rev()
+            .find(|at| small(*at))
+            .map(|at| at + 1)
+    };
+    // `U+ L*`, from `start`
+    let capitals_and_small = |start: usize| {
+        if !capital(start) {
+            return None;
+        }
+        let mut run = start;
+        while capital(run) {
+            run += 1;
+        }
+        while small(run) {
+            run += 1;
+        }
+        Some(run)
+    };
+    // `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`, its length at `position`
+    let contraction = |position: usize| {
+        if at(codepoints, position) != Some('\'') {
+            return 0;
+        }
+        let following = ascii_lowercase(at(codepoints, position + 1));
+        if matches!(following, Some('s' | 't' | 'm' | 'd')) {
+            return 2;
+        }
+        let after = ascii_lowercase(at(codepoints, position + 2));
+        match (following, after) {
+            (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => 3,
+            _ => 0,
+        }
+    };
+    let mut lengths = Vec::new();
+    let mut position = 0usize;
+    let mut emitted = 0usize;
+    while position < end {
+        let with_lead = lead(position);
+        let word = [
+            &capitals_then_small as &dyn Fn(usize) -> Option<usize>,
+            &capitals_and_small,
+        ]
+        .into_iter()
+        .find_map(|branch| {
+            with_lead
+                .then(|| branch(position + 1))
+                .flatten()
+                .or_else(|| branch(position))
+        });
+        if let Some(word_end) = word {
+            position = word_end + contraction(word_end);
+            emit(position, &mut emitted, &mut lengths);
+            continue;
+        }
+        // `\p{N}{1,3}`
+        if number(position) {
+            let mut taken = 0;
+            while taken < 3 && number(position) {
+                position += 1;
+                taken += 1;
+            }
+            emit(position, &mut emitted, &mut lengths);
+            continue;
+        }
+        // ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        let punctuation = |at: usize| at < end && !whitespace(at) && !letter(at) && !number(at);
+        let start = position + usize::from(at(codepoints, position) == Some(' '));
+        if punctuation(start) {
+            position = start;
+            while punctuation(position) {
+                position += 1;
+            }
+            while matches!(at(codepoints, position), Some('\r' | '\n' | '/')) {
+                position += 1;
+            }
+            emit(position, &mut emitted, &mut lengths);
+            continue;
+        }
+        let mut whitespace_run = 0usize;
+        let mut last_line_break = 0usize;
+        while whitespace(position + whitespace_run) {
+            if line_break(position + whitespace_run) {
+                last_line_break = position + whitespace_run + 1;
+            }
+            whitespace_run += 1;
+        }
+        // `\s*[\r\n]+`
+        if last_line_break > 0 {
+            position = last_line_break;
+            emit(position, &mut emitted, &mut lengths);
+            continue;
+        }
+        // `\s+(?!\S)`
+        if whitespace_run > 1 && position + whitespace_run < end {
             position += whitespace_run - 1;
             emit(position, &mut emitted, &mut lengths);
             continue;

@@ -283,12 +283,17 @@ fn the_gemma4_text_profile_is_computed() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 2] = [
+    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
         ),
         ("qwen3-asr", "no Metal engine for the Qwen3-ASR audio tower"),
+        // ADR-0016 amendment of 2026-12-19: the profile is registered; the Apple GPU's dense program is slice 3
+        (
+            "muse-glimmer-text",
+            "no Metal engine for Muse Glimmer's text decoder yet",
+        ),
     ];
     for profile in resident_profiles().expect("the registry") {
         let run = model_load::RUN_PROFILES

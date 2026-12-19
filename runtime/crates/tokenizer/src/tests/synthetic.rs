@@ -401,8 +401,21 @@ fn the_space_prefix_is_added_after_a_marker_and_not_in_the_middle_of_text() {
 
 #[test]
 fn the_unicode_classes_are_the_categories_they_claim_to_be() {
-    for letter in ['a', 'Z', 'ż', 'Ω', 'д', '中', 'ᄀ', '\u{20000}', 'ʰ', 'ﬁ'] {
-        assert_eq!(class_of(letter), Some(UnicodeClass::Letter), "{letter:?}");
+    for (letter, class) in [
+        ('a', UnicodeClass::LowerLetter),
+        ('Z', UnicodeClass::UpperLetter),
+        ('ż', UnicodeClass::LowerLetter),
+        ('Ω', UnicodeClass::UpperLetter),
+        ('д', UnicodeClass::LowerLetter),
+        ('ǅ', UnicodeClass::UpperLetter),
+        ('中', UnicodeClass::OtherLetter),
+        ('ᄀ', UnicodeClass::OtherLetter),
+        ('\u{20000}', UnicodeClass::OtherLetter),
+        ('ʰ', UnicodeClass::OtherLetter),
+        ('ﬁ', UnicodeClass::LowerLetter),
+    ] {
+        assert_eq!(class_of(letter), Some(class), "{letter:?}");
+        assert!(class.is_letter());
     }
     for number in ['0', '9', '٣', '½', '\u{2160}', '\u{3007}', '\u{1D7CE}'] {
         assert_eq!(class_of(number), Some(UnicodeClass::Number), "{number:?}");

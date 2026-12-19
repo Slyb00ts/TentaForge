@@ -695,6 +695,59 @@ impl ManifestProducer {
         })
     }
 
+    /// **The Muse Glimmer text manifest of an admitted file** (kind 18, ADR-0016 amendment of 2026-12-19):
+    /// [`crate::muse_glimmer_artifact::muse_glimmer_resident`]'s metadata of the admitted document under
+    /// `binding_schema` (`decode-v1`), every source copied as the file stores it (`Q4_K`, `F32`), cut into leaves through
+    /// the same pass every other manifest's leaves come from, then the manifest
+    /// [`tenta_execution_artifact::muse_glimmer_manifest`] finalizes over them.
+    ///
+    /// # Errors
+    ///
+    /// A document that is not a Muse Glimmer text file the profile admits, or a tensor whose bytes are not the ones
+    /// admission hashed.
+    pub fn produce_muse_glimmer(
+        model: &AdmittedModel,
+        binding_schema: &BindingSchema,
+    ) -> ServingResult<ProducedManifest> {
+        let expected = BindingSchemaExpectation {
+            id: binding_schema.id().as_str().to_owned(),
+            version: binding_schema.version().get(),
+            hash: binding_schema.canonical_hash().clone(),
+        };
+        let resident = crate::muse_glimmer_artifact::muse_glimmer_resident_of(model, &expected)?;
+        let sources = resident.metadata.sources.clone();
+        let leaves = leaves_of(model, &sources, None)?;
+        let profile = crate::muse_glimmer_artifact::muse_glimmer_profile()?;
+        let manifest = tenta_execution_artifact::muse_glimmer_manifest(
+            &resident.metadata,
+            &resident.metadata_bytes,
+            profile,
+            &expected,
+            leaves,
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let decoded = ResidentMetadata::decode(
+            &resident.metadata_bytes,
+            &ResidentMetadataContext {
+                profile,
+                manifest: Some(&manifest),
+                admitted_source: &resident.admitted,
+                expected_model_snapshot: &resident.metadata.model_snapshot_hash,
+                expected_binding_schema: &expected,
+            },
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let content_address = manifest
+            .content_address()
+            .map_err(|error| refusal(error.to_string()))?;
+        Ok(ProducedManifest {
+            manifest,
+            metadata: resident.metadata_bytes,
+            resident: decoded,
+            content_address,
+        })
+    }
+
     /// **The routed-stream manifest of a `qwen4exp` member kept as stored**, a llama.cpp file or an MLX release
     /// (`qwen4-exp` version 3, kind 14, schedule class 5, ADR-0068 amendments of 2026-12-08 and 2026-12-09): [`crate::qwen4exp_artifact::qwen4exp_resident`]'s metadata of the admitted
     /// document under `decode-routed-stream` (the binding `binding_schema` names is not the class's and is not read),
@@ -870,6 +923,11 @@ impl ManifestProducer {
         if model.recognised().family == tenta_core_types::ModelFamily::Gemma4Text {
             return Self::produce_gemma4(model, binding_schema);
         }
+        // Muse Glimmer's text decoder places its tensors by its own table (ADR-0016 amendment of 2026-12-19); it has no
+        // overlapped pass and no weight bridge (every tensor is kept in the encoding the file stores it in)
+        if model.recognised().family == tenta_core_types::ModelFamily::MuseGlimmerText {
+            return Self::produce_muse_glimmer(model, binding_schema);
+        }
         // a llama.cpp `qwen4exp` file places its tensors by its own table under its class's binding (ADR-0068 amendment
         // of 2026-12-08); it has no overlapped pass and no weight bridge (every tensor is kept as the file stores it)
         if model.recognised().family == tenta_core_types::ModelFamily::Qwen4Exp {
@@ -921,6 +979,7 @@ impl ManifestProducer {
             post_norm: None,
             gemma4: None,
             vox: None,
+            muse_glimmer: None,
             moe: None,
             model_snapshot_hash: snapshot.hash().clone(),
             architecture_name: architecture_name(profile_kind).to_owned(),
@@ -5592,6 +5651,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            muse_glimmer: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 3),
             architecture_name: architecture_name(profile).to_owned(),

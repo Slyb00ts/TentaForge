@@ -772,15 +772,20 @@ impl AdmittedModel {
     }
 
     /// **The model's final logit soft-cap** (ABI 71, ADR-0016 amendment of 2026-12-02, decision 8): Gemma 4's
-    /// `final_logit_softcapping` (30), zero for every other model. A parameter of the model that every sampled pick reads
-    /// its row through (`tenta_numerics::tenta_soft_cap`), never a request's.
+    /// `final_logit_softcapping` (30) and Muse Glimmer's (20, its head's rows already multiplied by its logit scale,
+    /// ADR-0016 amendment of 2026-12-19), zero for every other model. A parameter of the model that every sampled pick
+    /// reads its row through (`tenta_numerics::tenta_soft_cap`), never a request's.
     pub fn final_logit_soft_cap(&self) -> ServingResult<f32> {
-        if self.recognised().family == tenta_core_types::ModelFamily::Gemma4Text {
-            return Ok(f32::from_bits(
+        match self.recognised().family {
+            tenta_core_types::ModelFamily::Gemma4Text => Ok(f32::from_bits(
                 crate::gemma4_artifact::gemma4_block(self.source().document())?.soft_cap_bits,
-            ));
+            )),
+            tenta_core_types::ModelFamily::MuseGlimmerText => Ok(f32::from_bits(
+                crate::muse_glimmer_artifact::muse_glimmer_block(self.source().document())?
+                    .soft_cap_bits,
+            )),
+            _ => Ok(0.0),
         }
-        Ok(0.0)
     }
 
     /// **Every width this file declares, in the one form an engine takes.**
@@ -793,6 +798,16 @@ impl AdmittedModel {
         // block's, the widest of each figure
         if self.recognised().family == tenta_core_types::ModelFamily::Gemma4Text {
             return crate::gemma4_artifact::gemma4_block(self.source().document())?
+                .model_shape()
+                .map_err(|error| ServingRefusal::ModelAdmissionRefused {
+                    subject: "the model shape",
+                    reason: error.to_string(),
+                });
+        }
+        // Muse Glimmer's sliding and full layers are two attention kinds of one width (ADR-0016 amendment of 2026-12-19):
+        // the shape carries its block's `KvLayout`
+        if self.recognised().family == tenta_core_types::ModelFamily::MuseGlimmerText {
+            return crate::muse_glimmer_artifact::muse_glimmer_block(self.source().document())?
                 .model_shape()
                 .map_err(|error| ServingRefusal::ModelAdmissionRefused {
                     subject: "the model shape",
@@ -957,6 +972,15 @@ impl AdmittedModel {
                 subject: "model snapshot",
                 reason: "a Gemma 4 text model's load snapshot is its resident metadata's \
                          (gemma4_artifact::gemma4_load_snapshot)"
+                    .to_owned(),
+            });
+        }
+        if self.recognised().family == tenta_core_types::ModelFamily::MuseGlimmerText {
+            // one snapshot a model: a Muse Glimmer text file's is its resident metadata's
+            return Err(ServingRefusal::ModelAdmissionRefused {
+                subject: "model snapshot",
+                reason: "a Muse Glimmer text model's load snapshot is its resident metadata's \
+                         (muse_glimmer_artifact::muse_glimmer_load_snapshot)"
                     .to_owned(),
             });
         }
@@ -1196,6 +1220,7 @@ pub fn resident_profile_kind(
         ModelFamily::OlmoeRouted => ResidentProfileKind::RoutedExperts,
         ModelFamily::RobertaPostNorm => ResidentProfileKind::PostNormEncoder,
         ModelFamily::Gemma4Text => ResidentProfileKind::Gemma4Text,
+        ModelFamily::MuseGlimmerText => ResidentProfileKind::MuseGlimmerText,
         // a `qwen4exp` member kept as stored (a llama.cpp file or an MLX release): the routed-stream kind's version 3
         // (ADR-0068 amendments of 2026-12-08 and 2026-12-09)
         ModelFamily::Qwen4Exp => ResidentProfileKind::RoutedStream,

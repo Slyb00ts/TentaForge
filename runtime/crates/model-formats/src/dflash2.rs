@@ -717,6 +717,35 @@ mod dflash2_tests {
         "specforge_artifact":{"format":"sglang","version":1,"converter_version":1,
         "sglang_commit":"c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"},"dtype":"bfloat16"}"#;
 
+    /// Meta's DFlash 2 assistant for Muse Glimmer 1.5 30B (`meta-models/Muse-Glimmer-1.5-30B-assistant` at
+    /// `f8417c12`), its `config.json` compacted.
+    const MUSE_GLIMMER_DFLASH2_CONFIG: &str = r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"intermediate_size":19968,"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-05,"rope_parameters":{"rope_theta":500000.0,"rope_type":"default"},"vocab_size":202048,"max_position_embeddings":1048576,"hidden_act":"silu","attention_bias":false,"tie_word_embeddings":false,"is_causal":false,"num_target_layers":52,"bos_token_id":200000,"eos_token_id":[200001,200008],"pad_token_id":200018,"dflash_config":{"block_size":16,"mask_token_id":201818,"target_layer_ids":[1,13,25,37,49],"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16},"dtype":"bfloat16","sliding_window":2048,"use_sliding_window":true,"max_window_layers":5,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"use_cache":false}"#;
+
+    /// **Muse Glimmer's assistant reads as the one DFlash 2 computation** (TF-P02-141, ADR-0016 amendment of
+    /// 2026-12-19): five non-causal sliding layers of 6,656, a block of sixteen, the convolutions and a top-16 selector,
+    /// the target's residuals after its layers 1, 13, 25, 37 and 49 of 52, a plain BF16 export.
+    ///
+    /// **Mutation caught:** the export read as causal, its ids or its count lost, or its selector unread.
+    #[test]
+    fn muse_glimmers_assistant_reads_as_dflash2() {
+        let config =
+            read_dflash2_config(MUSE_GLIMMER_DFLASH2_CONFIG.as_bytes()).expect("supported");
+        let base = &config.base;
+        assert_eq!(base.causal_windows, vec![None; 5]);
+        assert_eq!(base.target_layer_ids, [1, 13, 25, 37, 49]);
+        assert_eq!(base.num_target_layers, 52);
+        assert_eq!((base.block_size, base.mask_token_id), (16, 201_818));
+        assert_eq!((base.heads, base.kv_heads, base.head_dim), (32, 8, 128));
+        assert_eq!(
+            (base.model_dim, base.hidden_dim, base.layers),
+            (6656, 19_968, 5)
+        );
+        assert_eq!((base.conv_kernel, base.conv_group), (2, 16));
+        assert_eq!(base.rope_base, 5.0e5);
+        assert_eq!((config.selector_rank, config.selector_top_k), (256, 16));
+        assert!(!config.block_fp8);
+    }
+
     /// **A causal export reads every layer's window, and every option it states is held to the one computation**
     /// (RadixArk's Qwen4 drafter, ADR-0016 amendment of 2026-12-09): five causal layers of window 2,048, no count of the
     /// target's layers, a plain BF16 export; a value the runtime does not compute is refused, key by key.

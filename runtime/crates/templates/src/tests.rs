@@ -1536,12 +1536,12 @@ fn every_construct_qwen4s_template_added_is_evaluated() {
     const WRITTEN: &[(&str, &str)] = &[
         (
             "{{- ({'type': 'function', 'function': messages[0]['role']}) | tojson -}}",
-            r#"{"type":"function","function":"system"}"#,
+            r#"{"type": "function", "function": "system"}"#,
         ),
-        ("{{- {'a': {'b': 1}} | tojson }}", r#"{"a":{"b":1}}"#),
+        ("{{- {'a': {'b': 1}} | tojson }}", r#"{"a": {"b": 1}}"#),
         (
             "{{- {'a': 1, 'b': 2, 'a': 3} | tojson }}",
-            r#"{"a":3,"b":2}"#,
+            r#"{"a": 3, "b": 2}"#,
         ),
         ("{{- {'k': '}}'}['k'] }}|{{ {} | length }}", "}}|0"),
         (
@@ -1550,9 +1550,12 @@ fn every_construct_qwen4s_template_added_is_evaluated() {
         ),
         (
             "{{- [{'p': 2, 'n': 'b'}, {'p': 1, 'n': 'a'}, {'p': 2, 'n': 'c'}] | sort(attribute='p') | tojson }}",
-            r#"[{"p":1,"n":"a"},{"p":2,"n":"b"},{"p":2,"n":"c"}]"#,
+            r#"[{"p": 1, "n": "a"}, {"p": 2, "n": "b"}, {"p": 2, "n": "c"}]"#,
         ),
-        ("{{- ['b', 'A', 'c'] | sort | tojson }}", r#"["A","b","c"]"#),
+        (
+            "{{- ['b', 'A', 'c'] | sort | tojson }}",
+            r#"["A", "b", "c"]"#,
+        ),
         ("{{- ([1] + ['x', 2]) | length }}", "3"),
         ("{%- generation -%}x{{ 'y' }}{%- endgeneration %}", "xy"),
         (
@@ -1586,6 +1589,104 @@ fn every_construct_qwen4s_template_added_is_evaluated() {
         matches!(refused, Err(TemplateRefusal::TypeMismatch { .. })),
         "a number as a key: {refused:?}"
     );
+}
+
+/// **Every construct Muse Glimmer 1.5 30B's template added is evaluated as Jinja evaluates it** (the template is
+/// `tenta-serving`'s `testdata/muse-glimmer-1.5-30b.chat_template.jinja`, its conversations held to `transformers` by
+/// `muse_glimmers_template_renders_every_fixture_conversation_as_transformers_renders_it`): `replace` (every occurrence,
+/// left to right, never overlapping), `join` (a list's printed items, the separator empty by default), `unique` (each
+/// first of its equals, without case unless `case_sensitive=true`, `1` and `true` one item), `sort(case_sensitive=true)`
+/// by code point, `is sameas` against `true`, `false` and `none` (bare or in parentheses; a key a map lacks is no
+/// singleton), a map's `.items()`, an attribute a map lacks as unsupplied, text sliced by its characters, `tojson`
+/// with Python's separators and escapes, and the five names the build declares and does not supply.
+///
+/// **Mutation, `jinja.rs`: replace only the first occurrence (`replacen(.., 1)`).** The `a< |b<|c` row. **Mutation:
+/// keep the last of equal items in `unique`.** The `b,a` row reads `a,b`. **Mutation: lower the text in `sort` under
+/// `case_sensitive=true`.** The code-point row reads `[f] Archive.* files.*`. **Mutation: answer `sameas` by value
+/// (`Value::same`) or answer it `true` for an unsupplied value.** The `sameas` row. **Mutation: refuse an attribute a
+/// map lacks again.** The `um` row is refused. **Mutation: slice text by bytes.** The `ażó` row. **Mutation: write
+/// `tojson` compact, or `\b` as `\u0008`.** The two `tojson` rows. **Mutation, `template.rs`: drop `strftime_now` from
+/// `DECLARED_OPTIONAL_NAMES`.** The names row is refused as an unknown variable.
+#[test]
+fn every_construct_muse_glimmers_template_added_is_evaluated() {
+    const WRITTEN: &[(&str, &str)] = &[
+        ("{{- 'a<|b<|c' | replace('<|', '< |') }}", "a< |b< |c"),
+        ("{{- 'aaa' | replace('aa', 'b') }}", "ba"),
+        (
+            "{{- ['x', 1, 'y'] | join(', ') }}|{{ ['a', 'b'] | join }}",
+            "x, 1, y|ab",
+        ),
+        ("{{- ['b', 'B', 'a', 'b'] | unique | join(',') }}", "b,a"),
+        (
+            "{{- ['b', 'B', 'a'] | unique(case_sensitive=true) | join(',') }}",
+            "b,B,a",
+        ),
+        ("{{- [1, true, 'x', none, none] | unique | length }}", "3"),
+        (
+            "{{- ['files.*', '[f]', 'Archive.*'] | sort(case_sensitive=true) | join(' ') }}",
+            "Archive.* [f] files.*",
+        ),
+        (
+            "{{- ['files.*', '[f]', 'Archive.*'] | sort | join(' ') }}",
+            "[f] Archive.* files.*",
+        ),
+        (
+            "{{- false is sameas false }}{{ 0 is sameas false }}{{ none is sameas none }}\
+             {{ messages[0].missing is sameas false }}{{ messages[0].missing is not sameas false }}\
+             {{ true is sameas(true) }}{{ 'false' is sameas false }}",
+            "truefalsetruefalsetruetruefalse",
+        ),
+        (
+            "{%- for k, v in {'a': 1, 'b': 'x'}.items() -%}{{ k }}={{ v }};{%- endfor -%}",
+            "a=1;b=x;",
+        ),
+        (
+            "{{- 'd' if messages[0].missing is defined else 'u' }}{{ messages[0].missing | default('m') }}",
+            "um",
+        ),
+        (
+            r#"{{- '{"a": 1}'[:-1] ~ ', "b": 2}' }}|{{ 'zażółć'[1:4] }}|{{ 'abc'[::-1] }}"#,
+            r#"{"a": 1, "b": 2}|ażó|cba"#,
+        ),
+        (
+            "{{- {'a': [1, 'x'], 'b': none, 'c': true} | tojson }}",
+            r#"{"a": [1, "x"], "b": null, "c": true}"#,
+        ),
+        (
+            "{{- current_date | default('none') }}{{ 'y' if strftime_now is defined else 'n' }}\
+             {{ cutoff_date | default('c') }}{{ deferred_render_mode | default('d') }}\
+             {{ 'r' if response_format is defined else '-' }}",
+            "nonencd-",
+        ),
+    ];
+    for (fragment, expected) in WRITTEN {
+        let template = jinja_template(fragment, BosEosPolicy::none());
+        let coverage = coverage_for(&[&template]);
+        let rendered = render(
+            &template,
+            &coverage,
+            &two_turns(),
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .unwrap_or_else(|refusal| panic!("{fragment} was refused: {refusal}"));
+        assert_eq!(rendered.text, *expected, "for {fragment}");
+    }
+    // Python's short escapes, and `\u00XX` for every other control character
+    let template = jinja_template("{{ x | tojson }}", BosEosPolicy::none());
+    let coverage = coverage_for(&[&template]);
+    let rendered = render(
+        &template,
+        &coverage,
+        &two_turns(),
+        RenderOptions::plain().with_variables(vec![(
+            "x".to_owned(),
+            crate::chat::TemplateData::Text("a\u{8}\u{c}\u{1}\u{7f}ł".to_owned()),
+        )]),
+        SandboxBudget::strict(),
+    )
+    .expect("a rendering");
+    assert_eq!(rendered.text, "\"a\\b\\f\\u0001\u{7f}ł\"");
 }
 
 /// A Gemma-4-shaped template: every namespace pattern the file's template has, a namespace a message (a tool
@@ -1757,7 +1858,8 @@ fn namespaces_are_bounded_and_a_long_chat_fits() {
 /// an unknown test.** The `is divisibleby` row stops refusing, and a template asking a question this
 /// build cannot answer silently takes one of its arms. **Mutation: make
 /// `why_this_character_is_not_in_the_subset` return its catch-all for every character.** Four rows
-/// stop naming the operator they are about.
+/// stop naming the operator they are about. **Mutation: ignore a filter's named argument it does not read.** The
+/// `sort(reverse=…)`, `join(attribute=…)` and `unique(attribute=…)` rows render.
 #[test]
 fn constructs_outside_the_grown_subset_are_still_refused_by_name() {
     // (source, what the refusal must say)
@@ -1804,6 +1906,35 @@ fn constructs_outside_the_grown_subset_are_still_refused_by_name() {
         ("{{ 'ab'.startswith() }}", "another number of them"),
         ("{{ 'ab'.split() }}", "another number of them"),
         ("{{ 'ab'.strip('a', 'b') }}", "another number of them"),
+        // Muse Glimmer's filters, test and method, refused where this subset does not answer as Jinja does
+        ("{{ 'ab' | replace('', 'x') }}", "an empty one"),
+        (
+            "{{ 'ab' | replace('a') }}",
+            "passes 1 arguments to the filter `replace`",
+        ),
+        (
+            "{{ 'ab' | replace('a', 'b', 1) }}",
+            "passes 3 arguments to the filter `replace`",
+        ),
+        ("{{ 5 | replace('5', '6') }}", "which `replace` rewrites"),
+        (
+            "{{ ['a'] | sort(reverse=true) }}",
+            "applies the filter `sort(reverse=…)`",
+        ),
+        (
+            "{{ ['a'] | join(attribute='x') }}",
+            "applies the filter `join(attribute=…)`",
+        ),
+        (
+            "{{ ['a'] | unique(attribute='x') }}",
+            "applies the filter `unique(attribute=…)`",
+        ),
+        ("{{ [[1]] | unique }}", "which `unique` compares"),
+        (
+            "{{ 1 is sameas 1 }}",
+            "the values `sameas` compares by identity",
+        ),
+        ("{{ 'x'.strftime('%Y') }}", "which `strftime` formats"),
     ];
 
     let empty = Conversation::new(vec![]).expect("an empty conversation");
@@ -2458,7 +2589,7 @@ fn tojson_of_a_key_only_map_is_content() {
         SandboxBudget::strict(),
     )
     .expect("a rendering");
-    assert_eq!(parts_of(&rendered), owned(&[(C, "{\"<|im_end|>\":1}")]));
+    assert_eq!(parts_of(&rendered), owned(&[(C, "{\"<|im_end|>\": 1}")]));
 }
 
 /// **A template variable cannot stand in for the request's `tools`** (ADR-0051): `tools` is the
@@ -2538,4 +2669,76 @@ fn a_for_over_a_map_iterates_its_keys_in_order() {
         ),
         "two names over a map's keys were bound"
     );
+}
+
+/// **`replace`, `join`, a text slice and `.items()` carry each byte's provenance** (ADR-0051), over the content
+/// `|x<|y`: the bytes a filter keeps keep theirs, a separator and a replacement keep their own, and a replacement of
+/// an occurrence that holds any client byte is the client's, so a template cannot make a client's spelling its markup
+/// by replacing it (Muse Glimmer's template breaks every `<|` a client writes as `< |`).
+///
+/// **Mutation, `jinja.rs`: give a replacement `new`'s provenance always.** The escaped rows split, their replacements
+/// the template's. **Mutation: drop the separator's provenance in `join`.** The content separator is the template's.
+/// **Mutation: shift a sliced character's provenance by its character index, not its byte offset.** The `ł` row.
+#[test]
+fn replace_join_slice_and_items_carry_each_bytes_provenance() {
+    const CONTENT: &str = "|x<|y";
+    let cases: &[(&str, &[(PromptOrigin, &str)])] = &[
+        ("{{ m.content | replace('<|', '< |') }}", &[(C, "|x< |y")]),
+        (
+            "{{ ('<' ~ m.content) | replace('<|', '#') }}",
+            &[(C, "#x#y")],
+        ),
+        (
+            "{{ (m.content ~ '<|') | replace('<|', '#') }}",
+            &[(C, "|x#y"), (T, "#")],
+        ),
+        (
+            "{{ '<a>' | replace('a', m.content) }}",
+            &[(T, "<"), (C, CONTENT), (T, ">")],
+        ),
+        (
+            "{{ [m.content, '<t>'] | join('-') }}",
+            &[(C, CONTENT), (T, "-<t>")],
+        ),
+        (
+            "{{ ['<a>', '<b>'] | join(m.content) }}",
+            &[(T, "<a>"), (C, CONTENT), (T, "<b>")],
+        ),
+        ("{{ m.content[1:] }}", &[(C, "x<|y")]),
+        ("{{ ('<' ~ m.content)[:2] }}", &[(T, "<"), (C, "|")]),
+        ("{{ m.content[::-1] }}", &[(C, "y|<x|")]),
+        ("{{ ('ł' ~ m.content)[1:3] }}", &[(C, "|x")]),
+        (
+            "{% for k, v in {m.content: 1}.items() %}{{ k }}{{ v }}{% endfor %}",
+            &[(C, CONTENT), (T, "1")],
+        ),
+    ];
+    for (expression, expected) in cases {
+        let source = format!("{{% for m in messages %}}[{expression}]{{% endfor %}}");
+        let template = jinja_template(&source, BosEosPolicy::none());
+        let coverage = coverage_for(&[&template]);
+        let conversation = Conversation::new(vec![
+            ChatMessage::user(vec![MessageSegment::text(CONTENT)]).expect("a user turn"),
+        ])
+        .expect("a one-turn conversation");
+        let prompt = render(
+            &template,
+            &coverage,
+            &conversation,
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .unwrap_or_else(|refusal| panic!("{expression}: {refusal}"));
+        let mut wanted = vec![(T, "[")];
+        wanted.extend_from_slice(expected);
+        wanted.push((T, "]"));
+        let mut merged: Vec<(PromptOrigin, String)> = Vec::new();
+        for (origin, part) in wanted {
+            match merged.last_mut() {
+                Some((last, held)) if *last == origin => held.push_str(part),
+                _ => merged.push((origin, part.to_owned())),
+            }
+        }
+        assert_eq!(parts_of(&prompt), merged, "{expression}");
+    }
 }

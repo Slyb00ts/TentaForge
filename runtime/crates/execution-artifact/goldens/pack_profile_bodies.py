@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # File: pack_profile_bodies.py
-# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block, the post-norm encoder block, the Gemma 4 text block and the VoxCPM2 block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
+# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block, the post-norm encoder block, the Gemma 4 text block, the VoxCPM2 block and the Muse Glimmer text block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
 # Example: python3 pack_profile_bodies.py --write
 # =============================================================================
 
@@ -41,6 +41,7 @@ PROFILE_KINDS = {
     "post-norm-encoder": 15,
     "gemma4-text": 16,
     "voxcpm2": 17,
+    "muse-glimmer-text": 18,
 }
 
 MASK64 = (1 << 64) - 1
@@ -187,6 +188,38 @@ def vox_block(vox: dict) -> bytes:
     block += struct.pack("<4I", *vox["special"])
     factors = vox["rope_short_factors"]
     block += struct.pack("<I", len(factors)) + b"".join(struct.pack("<I", f32_bits(v)) for v in factors)
+    return block
+
+
+def muse_glimmer_block(muse: dict) -> bytes:
+    """Metadata version 13's Muse Glimmer text block: nine width words, the rotary pair order (0 interleaved, the GGUF's),
+    the rotary base, the RMS epsilon, the post-norms' epsilon, the head's multiplier and the soft cap as `f32` bits;
+    then per layer its attention (0 sliding, 1 full) and whether it rotates, derived from the file's pattern: a sliding
+    layer rotates and a full one does not (llama.cpp's `rope_pattern = is_swa`)."""
+    pattern = muse["sliding_pattern"]
+    block = struct.pack(
+        "<10I",
+        muse["hidden"],
+        len(pattern),
+        muse["query_heads"],
+        muse["kv_heads"],
+        muse["head_width"],
+        muse["feed_forward"],
+        muse["vocabulary"],
+        muse["context"],
+        muse["sliding_window"],
+        muse["rotary_pairs"],
+    )
+    block += struct.pack(
+        "<5I",
+        f32_bits(muse["rope_base"]),
+        f32_bits(muse["epsilon"]),
+        f32_bits(muse["post_epsilon"]),
+        f32_bits(muse["logit_scale"]),
+        f32_bits(muse["soft_cap"]),
+    )
+    for sliding in pattern:
+        block += struct.pack("<2I", 0 if sliding else 1, 1 if sliding else 0)
     return block
 
 
@@ -417,6 +450,22 @@ def main() -> None:
     elif golden.read_bytes() != block:
         raise SystemExit("voxcpm2-v12.bin differs from the packed block")
     print(f"voxcpm2-v12 bytes={len(block)} sha256={digest}")
+    muse = data["muse_glimmer_text_v13"]
+    block = muse_glimmer_block(muse)
+    digest = hashlib.sha256(block).hexdigest()
+    if "body_sha256" not in muse:
+        if not arguments.write:
+            raise SystemExit("the Muse Glimmer text block has no recorded digest; run with --write")
+        muse["body_bytes"] = len(block)
+        muse["body_sha256"] = digest
+    if len(block) != muse["body_bytes"] or digest != muse["body_sha256"]:
+        raise SystemExit("the Muse Glimmer text block differs from the recorded one")
+    golden = here / "muse-glimmer-text-v13.bin"
+    if arguments.write:
+        golden.write_bytes(block)
+    elif golden.read_bytes() != block:
+        raise SystemExit("muse-glimmer-text-v13.bin differs from the packed block")
+    print(f"muse-glimmer-text-v13 bytes={len(block)} sha256={digest}")
     if arguments.write:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 

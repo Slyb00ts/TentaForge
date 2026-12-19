@@ -682,6 +682,9 @@ const OLMOE_HAS_NO_P01_CONTRACT: &str =
 /// Gemma 4 (ADR-0016 amendment of 2026-12-02) is served through its resident profile `gemma4-text` alone.
 const GEMMA4_HAS_NO_P01_CONTRACT: &str =
     "the Gemma 4 text profile has no P01 generation contract (ADR-0016 amendment of 2026-12-02)";
+/// Muse Glimmer's text decoder (ADR-0016 amendment of 2026-12-19) is served through its resident profile
+/// `muse-glimmer-text` alone.
+const MUSE_GLIMMER_HAS_NO_P01_CONTRACT: &str = "the Muse Glimmer text profile has no P01 generation contract (ADR-0016 amendment of 2026-12-19)";
 /// **A `qwen4exp` file carries no P01 contract**: it is served through the resident profile `qwen4-exp` alone (kind 14,
 /// ADR-0068 amendment of 2026-12-08).
 const QWEN4EXP_HAS_NO_P01_CONTRACT: &str = "the qwen4-exp routed-stream profile has no P01 generation contract (ADR-0068 amendment of 2026-12-08)";
@@ -808,6 +811,9 @@ fn read_architecture(
         }
         ModelFamily::Qwen4Exp => {
             return Err(ArchitectureError::InvalidConfig(QWEN4EXP_HAS_NO_P01_CONTRACT).into());
+        }
+        ModelFamily::MuseGlimmerText => {
+            return Err(ArchitectureError::InvalidConfig(MUSE_GLIMMER_HAS_NO_P01_CONTRACT).into());
         }
     }
     if family == ModelFamily::Qwen35Hybrid

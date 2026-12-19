@@ -206,6 +206,12 @@ pub struct DrafterEntry {
 ///   2026-12-09): five causal sliding layers of 2,048 (window 2,048) with the convolutions and a top-16 selector, a block
 ///   of eight, conditioned on the attention reads of the target's layers 20, 24, 28, 32 and 36 (its ids 19 to 35, each
 ///   the next layer's read), the target's embedding and head. Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
+/// - `meta-muse-glimmer-1.5-30b-dflash2`: Meta's DFlash 2 assistant for Muse Glimmer 1.5 30B
+///   (`meta-models/Muse-Glimmer-1.5-30B-assistant`, Apache-2.0, BF16), resolved 2026-12-19 (TF-P02-141, ADR-0016
+///   amendment of 2026-12-19): five non-causal sliding Qwen 3 layers of 6,656 (window 2,048) with the convolutions and a
+///   top-16 selector, a block of sixteen, conditioned on the target's residuals after its layers 1, 13, 25, 37 and 49,
+///   the target's raw embedding and its head before the logit scale and the cap. Taken only where a backend lists it
+///   ([`LISTED_BY_BACKEND`]).
 pub const CATALOGUE: &[DrafterEntry] = &[
     MIRAI_QWEN38_27B,
     INCOAI_QWEN38_27B_FP8,
@@ -220,6 +226,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     ZLAB_GEMMA4_31B,
     RADIXARK_QWEN4_35B_A3B,
     ZLAB_GEMMA4_12B,
+    META_MUSE_GLIMMER_30B,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -268,16 +275,20 @@ pub const GEMMA4_DFLASH: [&str; 2] = [SERVING_GEMMA4_DFLASH, SERVING_GEMMA4_12B_
 /// `Stream` engine on one card, TF-P02-140; ADR-0016 amendment of 2026-12-09).
 pub const SERVING_QWEN4_DFLASH: &str = RADIXARK_QWEN4_35B_A3B.id;
 
+/// **Muse Glimmer 1.5 30B's drafter** (TF-P02-141): its publisher's DFlash 2 assistant, taken where a backend lists it.
+pub const SERVING_MUSE_GLIMMER_DFLASH: &str = META_MUSE_GLIMMER_30B.id;
+
 /// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
 /// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
 /// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
 /// fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 5] = [
+pub const LISTED_BY_BACKEND: [&str; 6] = [
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
     SERVING_GEMMA4_DFLASH,
     SERVING_QWEN4_DFLASH,
     SERVING_GEMMA4_12B_DFLASH,
+    SERVING_MUSE_GLIMMER_DFLASH,
 ];
 
 /// The resident kinds and encodings the catalogue's classes name.
@@ -473,6 +484,47 @@ const RADIXARK_QWEN4_35B_A3B: DrafterEntry = DrafterEntry {
             path: "model.safetensors",
             bytes: 790_326_352,
             sha256: "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+        },
+    ],
+};
+
+/// The UD-Q4_K_XL GGUF of Muse Glimmer 1.5 30B (`muse-glimmer`, 52 layers of 6,656, every matrix `Q4_K`).
+const MUSE_GLIMMER_30B_Q4K: DraftClass = DraftClass {
+    kind: Kind::MuseGlimmerText,
+    bulk: Encoding::Q4K,
+    decoder_layers: 52,
+    hidden: 6656,
+};
+
+/// The vocabulary of Muse Glimmer 1.5 (the `inkling2` tokens and merges).
+const MUSE_GLIMMER_VOCABULARY: &str =
+    "8a714a963992603463dcac3bfad25088ad5c95692a13ba01a2043bf11613ef1c";
+
+/// **Meta's DFlash 2 assistant for Muse Glimmer 1.5 30B**: its target ids name layers 1, 13, 25, 37 and 49 (the GGUF
+/// export's `dflash.target_layers` are the same layers counted from one). The GGUF names itself `Muse-Glimmer-1.5-30B` and
+/// declares no base; a fine-tune names the hub repository as its base.
+const META_MUSE_GLIMMER_30B: DrafterEntry = DrafterEntry {
+    id: "meta-muse-glimmer-1.5-30b-dflash2",
+    kind: DrafterKind::DFlash,
+    target: TargetMatch {
+        architecture: "muse-glimmer",
+        vocabularies: &[MUSE_GLIMMER_VOCABULARY],
+        classes: &[MUSE_GLIMMER_30B_Q4K],
+        lineages: &["meta-models/Muse-Glimmer-1.5-30B", "Muse-Glimmer-1.5-30B"],
+    },
+    repository: "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    revision: "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 1_173,
+            sha256: "95cc5118840ab82671bce4f68b05d670b27794a1c7eedc4fdfe15e39a404f92c",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 5_544_328_424,
+            sha256: "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa",
         },
     ],
 };

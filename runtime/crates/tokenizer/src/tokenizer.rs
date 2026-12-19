@@ -63,6 +63,10 @@ pub enum TokenizerAlgorithm {
     /// `gpt2` + `olmo`: byte-level byte-pair encoding behind GPT-2's pre-tokenizer, which OLMoE
     /// declares (ADR-0066).
     Gpt2ByteLevel,
+    /// `gpt2` + `inkling2` (Muse Glimmer, ADR-0016 amendment of 2026-12-19): byte-level byte-pair encoding behind
+    /// GPT-4o's pre-tokenizer, merged by the list, no beginning-of-text token added whatever the file declares: the release's chat template writes its `bos_token`
+    /// itself and `transformers` applies it without special tokens (llama.cpp's `inkling2` sets none at all).
+    Gpt4oByteLevel,
     /// `gemma4` with no `tokenizer.ggml.pre` (EmbeddingGemma 2, TF-P02-089; Gemma 4): spaces
     /// written as U+2581 with no prefix space, the text between two markers cut into runs of
     /// newlines and runs of anything else as llama.cpp cuts it, each run merged by rank on its own
@@ -88,6 +92,7 @@ impl TokenizerAlgorithm {
             ("gpt2", "qwen2") => Self::Qwen2ByteLevel,
             ("gpt2", "llama-bpe") => Self::Llama3ByteLevel,
             ("gpt2", "olmo") => Self::Gpt2ByteLevel,
+            ("gpt2", "inkling2") => Self::Gpt4oByteLevel,
             // The empty pre-tokenizer is the contract's spelling of an absent key, which it admits
             // for `gemma4` alone. A `gemma4` file that does declare one names something this crate
             // has not compared against the model's own tokenizer, and is refused below.
@@ -110,6 +115,7 @@ impl TokenizerAlgorithm {
             Self::Qwen2ByteLevel => ("gpt2/qwen2", TokenizerKind::BytePairEncoding, true),
             Self::Llama3ByteLevel => ("gpt2/llama-bpe", TokenizerKind::BytePairEncoding, true),
             Self::Gpt2ByteLevel => ("gpt2/olmo", TokenizerKind::BytePairEncoding, true),
+            Self::Gpt4oByteLevel => ("gpt2/inkling2", TokenizerKind::BytePairEncoding, true),
             Self::Gemma4 => ("gemma4", TokenizerKind::SentencePiece, true),
             Self::Unigram => (
                 "unigram/nfkc-metaspace",
@@ -160,7 +166,8 @@ impl TokenizerAlgorithm {
             | Self::Qwen4ByteLevel
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
-            | Self::Gpt2ByteLevel => None,
+            | Self::Gpt2ByteLevel
+            | Self::Gpt4oByteLevel => None,
         }
     }
 
@@ -186,7 +193,8 @@ impl TokenizerAlgorithm {
             | Self::Qwen4ByteLevel
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
-            | Self::Gpt2ByteLevel => TokenizerKind::BytePairEncoding,
+            | Self::Gpt2ByteLevel
+            | Self::Gpt4oByteLevel => TokenizerKind::BytePairEncoding,
         }
     }
 }
@@ -848,7 +856,11 @@ impl Tokenizer {
                 &mut original.assembly_model_reply,
                 &mut original.assembly_pre_reply,
             )?;
-            let add_bos = AddedTokenDeclaration::of(raw.declared_add_bos);
+            let add_bos = if algorithm == TokenizerAlgorithm::Gpt4oByteLevel {
+                AddedTokenDeclaration::Declared(false)
+            } else {
+                AddedTokenDeclaration::of(raw.declared_add_bos)
+            };
             let add_eos = AddedTokenDeclaration::of(raw.declared_add_eos);
             let add_space_prefix = match algorithm {
                 TokenizerAlgorithm::LlamaSentencePiece => {
@@ -861,7 +873,8 @@ impl Tokenizer {
                 | TokenizerAlgorithm::Qwen4ByteLevel
                 | TokenizerAlgorithm::Qwen2ByteLevel
                 | TokenizerAlgorithm::Llama3ByteLevel
-                | TokenizerAlgorithm::Gpt2ByteLevel => {
+                | TokenizerAlgorithm::Gpt2ByteLevel
+                | TokenizerAlgorithm::Gpt4oByteLevel => {
                     if raw.declared_add_space_prefix.is_some() {
                         return Err(TokenizerAlgorithm::unsupported(
                             contract,
@@ -1131,7 +1144,8 @@ impl Tokenizer {
             | TokenizerAlgorithm::Qwen4ByteLevel
             | TokenizerAlgorithm::Qwen2ByteLevel
             | TokenizerAlgorithm::Llama3ByteLevel
-            | TokenizerAlgorithm::Gpt2ByteLevel => {
+            | TokenizerAlgorithm::Gpt2ByteLevel
+            | TokenizerAlgorithm::Gpt4oByteLevel => {
                 let rule = if self.algorithm == TokenizerAlgorithm::Qwen4ByteLevel {
                     bpe::MergeRule::Joined
                 } else {
@@ -1141,6 +1155,7 @@ impl Tokenizer {
                     TokenizerAlgorithm::Qwen2ByteLevel => bpe::QwenPreTokenizer::Qwen2,
                     TokenizerAlgorithm::Llama3ByteLevel => bpe::QwenPreTokenizer::Llama3,
                     TokenizerAlgorithm::Gpt2ByteLevel => bpe::QwenPreTokenizer::Gpt2,
+                    TokenizerAlgorithm::Gpt4oByteLevel => bpe::QwenPreTokenizer::Gpt4o,
                     _ => bpe::QwenPreTokenizer::Qwen35,
                 };
                 for fragment in fragments {
