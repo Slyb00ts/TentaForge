@@ -2645,18 +2645,68 @@ pub(crate) fn pass_cost(
 /// group of `ranks` cards (`tenta_backend_amd::kernels::dflash::dflash_verify_rows`); `None` where no
 /// backend has a table (the serving policy shapes the run there). AMD's table was measured on the hybrid Qwen 3.8 27B
 /// (the 2026-11-11 depth sweep); a routed-stream target (Qwen4-35B-A3B) has none, so its round gate prices every round
-/// (8 clients drafted 410 t/s against 435 off under the hybrid's forced row).
+/// (8 clients drafted 410 t/s against 435 off under the hybrid's forced row). NVIDIA's is Muse Glimmer's on one card of
+/// a measured target (`tenta_backend_nvidia::plugin::MUSE_GLIMMER_DFLASH_VERIFY`, the GB10's of 2026-12-19), beside its
+/// round cost ([`dflash_verify_cost`]).
 pub(crate) fn dflash_verify_rows(
     backend: Backend,
     ranks: usize,
     shape: &tenta_serving::plugin::ModelShapeRepr,
+    compute_capability: Option<(u32, u32)>,
 ) -> Option<[usize; tenta_serving::concurrent::DRAFTER_VERIFY_TABLE]> {
+    let _ = compute_capability;
     match backend {
         Backend::Amd if shape.stream.stream_present == 0 => Some(
             tenta_backend_amd::kernels::dflash::dflash_verify_rows(ranks),
         ),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => {
+            nvidia_dflash_verify(shape, compute_capability, ranks).map(|(rows, _)| rows)
+        }
         _ => None,
     }
+}
+
+/// **The verify round's cost of a DFlash 2 drafter on `backend`'s card** over a group of `ranks` cards (the
+/// coordinator's ruling of 2026-12-19: a kind of its own, never the DSpine slot of [`pass_cost`]): a [`PassCost`] in
+/// units of the round's own fixed part, which a drafting request's adaptive width reads under the table's entry
+/// ([`dflash_verify_rows`]). NVIDIA states Muse Glimmer's on one GB10 card; AMD and the Apple GPU state none yet (their
+/// DFlash rounds' cost is a row each can add, `evidence/PERF-EXCHANGE/README.md`), so their tables' widths stand at
+/// every length, as before.
+///
+/// [`PassCost`]: tenta_serving::execute::PassCost
+pub(crate) fn dflash_verify_cost(
+    backend: Backend,
+    ranks: usize,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<tenta_serving::execute::PassCost> {
+    let _ = (ranks, shape, compute_capability);
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => {
+            nvidia_dflash_verify(shape, compute_capability, ranks).map(|(_, cost)| cost)
+        }
+        _ => None,
+    }
+}
+
+/// NVIDIA's DFlash 2 row for `shape` on the card of `compute_capability` over `ranks` cards
+/// (`tenta_backend_nvidia::plugin::muse_glimmer_dflash_verify`).
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_dflash_verify(
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    compute_capability: Option<(u32, u32)>,
+    ranks: usize,
+) -> Option<(
+    [usize; tenta_serving::concurrent::DRAFTER_VERIFY_TABLE],
+    tenta_serving::execute::PassCost,
+)> {
+    compute_capability
+        .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+        .and_then(|target| {
+            tenta_backend_nvidia::plugin::muse_glimmer_dflash_verify(shape, target, ranks)
+        })
 }
 
 /// **Whether `backend` is NVIDIA and the model is whole on one card or a tensor group of them** (`hosted`): NVIDIA's dense
@@ -2837,7 +2887,9 @@ pub(crate) fn compose_pass_rules(
     }
     let drafter_verify_rows = match facts.drafter_table {
         DrafterTable::DSpine { devices } => dspine_verify_rows(backend, devices),
-        DrafterTable::DFlash { devices } => dflash_verify_rows(backend, devices, facts.shape),
+        DrafterTable::DFlash { devices } => {
+            dflash_verify_rows(backend, devices, facts.shape, compute_capability)
+        }
         DrafterTable::DFlashBlock => {
             dflash_block_verify_rows(backend, facts.shape, compute_capability)
         }
@@ -3302,10 +3354,10 @@ pub(crate) fn tail_balance(
 
 /// **The pass cost row [`compose_pass_rules`] hands the planner** (the coordinator's ruling after S6-1d: one source, no
 /// twins): the backend's [`pass_cost`] over the model's tensor group for its prompt and step parts and its call, and its
-/// verify part read over the attached drafter's devices, **only beside a DSpine drafter**: the verify part a backend
-/// states is the DSpine verify round's cost (its fixed part holds the drafter's work), so a DFlash 2 drafter, which had
-/// no round cost, reads none and keeps its table's width at every length, and a model with no drafter reads none, as
-/// before. `None` where no part is left.
+/// verify part read over the attached drafter's devices by the drafter's kind: beside a DSpine drafter the DSpine round's
+/// cost of [`pass_cost`] (its fixed part holds the drafter's work), beside a DFlash 2 drafter its own
+/// ([`dflash_verify_cost`], 2026-12-19; where a backend states none the table's width stands at every length), and a
+/// plain DFlash drafter or a model with no drafter reads none, as before. `None` where no part is left.
 fn card_pass_cost(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -3316,7 +3368,10 @@ fn card_pass_cost(
         DrafterTable::DSpine { devices } => {
             pass_cost(backend, devices, compute_capability).and_then(|row| row.verify)
         }
-        DrafterTable::DFlash { .. } | DrafterTable::DFlashBlock | DrafterTable::None => None,
+        DrafterTable::DFlash { devices } => {
+            dflash_verify_cost(backend, devices, facts.shape, compute_capability)
+        }
+        DrafterTable::DFlashBlock | DrafterTable::None => None,
     };
     let row = tenta_serving::execute::PassCostRow {
         verify,
@@ -9551,6 +9606,70 @@ mod pass_rules_tests {
             pass_rule: String::new(),
             compute_capability: None,
         }
+    }
+
+    /// **Muse Glimmer's DFlash 2 drafter reads its table and its own round cost on one GB10 card** (TF-P02-141, the
+    /// coordinator's rulings of 2026-12-19): beside a DFlash 2 drafter on sm_121a the rules carry NVIDIA's row
+    /// (`MUSE_GLIMMER_DFLASH_VERIFY`) and the verify part is that row's cost, not the DSpine slot; on sm_86 (not yet
+    /// measured), over a group, without a drafter or for another model's shape (the hybrid Qwen 3.8 27B) the rules carry
+    /// neither, as before; AMD states no DFlash round cost.
+    ///
+    /// **Mutation caught:** the DFlash arm of `card_pass_cost` left at `None`, or the DSpine slot read for it; the
+    /// capability not passed to `dflash_verify_rows`.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn muse_glimmers_dflash_drafter_reads_its_gb10_table_and_round_cost() {
+        let muse = tenta_backend_nvidia::plugin::muse_glimmer_30b_shape();
+        let [(target, rows, cost)] = tenta_backend_nvidia::plugin::MUSE_GLIMMER_DFLASH_VERIFY;
+        assert_eq!(target, tenta_backend_nvidia::kernel::Target::Sm121a);
+        let figures = |capability| DeviceFigures {
+            compute_capability: capability,
+            ..fixed()
+        };
+        let drafted = |shape, cards| PassFacts {
+            seats_rewind: true,
+            cards,
+            ..hybrid(
+                shape,
+                DrafterTable::DFlash {
+                    devices: cards as usize,
+                },
+            )
+        };
+        let (rules, _) =
+            compose_pass_rules(Backend::Nvidia, drafted(&muse, 1), figures(Some((12, 1))));
+        assert_eq!(rules.drafter_verify_rows, Some(rows));
+        assert_eq!(rules.pass_cost.and_then(|row| row.verify), Some(cost));
+        let hybrid_27b = qwen38_27b();
+        for (shape, cards, capability) in [
+            (&muse, 1, Some((8, 6))),
+            (&muse, 1, None),
+            (&muse, 2, Some((12, 1))),
+            (&hybrid_27b, 1, Some((12, 1))),
+        ] {
+            let (rules, _) =
+                compose_pass_rules(Backend::Nvidia, drafted(shape, cards), figures(capability));
+            assert_eq!(rules.drafter_verify_rows, None, "{cards} {capability:?}");
+            assert_eq!(
+                rules.pass_cost.and_then(|row| row.verify),
+                None,
+                "{cards} {capability:?}"
+            );
+        }
+        let (undrafted, _) = compose_pass_rules(
+            Backend::Nvidia,
+            PassFacts {
+                seats_rewind: true,
+                ..hybrid(&muse, DrafterTable::None)
+            },
+            figures(Some((12, 1))),
+        );
+        assert_eq!(undrafted.drafter_verify_rows, None);
+        assert_eq!(undrafted.pass_cost, None);
+        assert_eq!(
+            dflash_verify_cost(Backend::Amd, 1, &muse, Some((12, 1))),
+            None
+        );
     }
 
     /// **AMD's row is today's** (ADR-0069 step 6 S6-1a, behaviour-neutral) but for its decode gap: a chunk's pass, one

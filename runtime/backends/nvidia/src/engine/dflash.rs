@@ -1070,8 +1070,65 @@ impl Engine {
         let shape = share.shape();
         let layout = DFlashLayout::of(shape).map_err(fail)?;
         let copies = share.copies(&whole, &layout)?;
-        // the drafter this card has is given up after every check and before the first allocation
-        self.detach_dflash();
+        // **A drafter replaced whole or not at all** (the coordinator's ruling of 2026-12-19, the layered drafters' H1 of
+        // 850795473): the new drafter is built while the old one stands, so the card holds both for that while, admitted
+        // here before any effect; a refused build leaves the old drafter, its graphs and the host's link as they were
+        if self.dflash.is_some() {
+            dflash_replacement_admitted(
+                shape,
+                ReplacementSizing {
+                    one_budget: self.is_one_budget(),
+                    seats: self.limits.seats,
+                    rows: self.limits.max_rows,
+                    logit_columns: u64::from(self.head_rows),
+                    window: self.limits.max_blocks as u64
+                        * u64::from(super::CUDA_POOL_BLOCK_POSITIONS),
+                    integrated: self.card.info().integrated,
+                },
+                crate::dense::replacement_room(&self.card, self.ledger.as_ref())?,
+            )?;
+        }
+        let built = self.build_dflash_share(
+            shape,
+            image,
+            (&whole, layout, &copies),
+            share.is_split(),
+            codebooks,
+        );
+        let group_member = self.group_member;
+        let (graph_set, shifted) = (&mut self.graph_set, &mut self.images.shifted_graphs);
+        crate::dense::replace_whole(
+            built,
+            || {
+                if !group_member {
+                    graph_set.clear();
+                    shifted.clear();
+                }
+            },
+            &mut self.dflash,
+        )?;
+        // A graph recorded before the drafter has no capture in it. A card alone runs the drafter's pass from now on, its
+        // widths recorded at their first use under the one set's budget ([`Self::budget_graph_set`]); a rank of a group is
+        // told step by step ([`Self::set_drafter_pass`]) and keeps the drafter's pass's graphs apart, recorded at their
+        // first use too.
+        if !self.group_member {
+            self.drafter_pass = true;
+            self.budget_graph_set();
+        }
+        Ok(())
+    }
+
+    /// **Builds this card's share of the drafter** ([`Self::attach_dflash_share`]) beside whatever drafter the card holds:
+    /// its image's part (`copies` of `whole` into `layout`), its kernels, work, rings and tables, counted as the card
+    /// holds them.
+    fn build_dflash_share(
+        &self,
+        shape: &DFlashShape,
+        image: &[u8],
+        (whole, layout, copies): (&DFlashLayout, DFlashLayout, &[(usize, usize, usize)]),
+        split: bool,
+        codebooks: bool,
+    ) -> R<Box<DraftState>> {
         let selector = shape.selector.ok_or("selector")?;
         let device_bytes = layout.device_bytes();
         // every buffer the attach allocates is counted at what its allocation takes (the memory contract's C6)
@@ -1080,7 +1137,7 @@ impl Engine {
         // the image is the drafter's weights on this card (a rank's share of a split drafter); what the count takes
         // after it is the drafter's fixed buffers
         let weights_held = held.taken();
-        for &(to, from, bytes) in &copies {
+        for &(to, from, bytes) in copies {
             let source = image
                 .get(from..from + bytes)
                 .ok_or_else(|| EngineError("a drafter share outside the image".into()))?;
@@ -1211,7 +1268,7 @@ impl Engine {
         );
         let mut state = Box::new(DraftState {
             shape: shape.clone(),
-            split: share.is_split(),
+            split,
             layout,
             image: image_buffer,
             codebooks,
@@ -1255,18 +1312,7 @@ impl Engine {
             weights_held,
             held_bytes.saturating_sub(weights_held),
         );
-        self.dflash = Some(state);
-        // A graph recorded before the drafter has no capture in it. A card alone runs the drafter's pass from now on, its
-        // widths recorded at their first use under the one set's budget ([`Self::budget_graph_set`]); a rank of a group is
-        // told step by step ([`Self::set_drafter_pass`]) and keeps the drafter's pass's graphs apart, recorded at their
-        // first use too.
-        if !self.group_member {
-            self.drafter_pass = true;
-            self.graph_set.clear();
-            self.images.shifted_graphs.clear();
-            self.budget_graph_set();
-        }
-        Ok(())
+        Ok(state)
     }
 
     /// **The merged candidates of the proposal rows `compact` when the head is applied in `blocks` equal blocks of
@@ -3429,6 +3475,43 @@ pub fn dflash_fixed_device_bytes(
     dflash_device_bytes(shape, 0, rows, window, integrated)
 }
 
+/// **What an attach of a drafter share asks the card**, read off the engine ([`dflash_replacement_admitted`]).
+#[derive(Clone, Copy, Debug)]
+struct ReplacementSizing {
+    /// Under the one byte budget the rings are records of `P`, not allocated at the attach.
+    one_budget: bool,
+    seats: usize,
+    rows: usize,
+    /// The head rows the candidate logits cover (the vocabulary on a card alone, a rank's block in a group).
+    logit_columns: u64,
+    window: u64,
+    integrated: bool,
+}
+
+/// **A replacement of the drafter admitted against `room` before any effect** (the coordinator's ruling of 2026-12-19):
+/// the new share's attach is built beside the old drafter, so its bytes as the attach allocates them ([`body_bytes`]:
+/// the fixed part, and the pool's rings beside a pool of seats) must fit what the card and its budget leave beside the
+/// old one (`crate::dense::replacement_fits`, the layered drafters' rule); else it is refused by name.
+///
+/// # Errors
+/// A replacement whose new drafter does not fit beside the old one.
+fn dflash_replacement_admitted(shape: &DFlashShape, sizing: ReplacementSizing, room: u64) -> R<()> {
+    let rings = if sizing.one_budget {
+        0
+    } else {
+        dflash_pool_rings(sizing.seats)
+    };
+    let new_bytes = body_bytes(
+        shape,
+        rings,
+        sizing.rows,
+        sizing.logit_columns,
+        sizing.window,
+        sizing.integrated,
+    );
+    crate::dense::replacement_fits(true, new_bytes, room)
+}
+
 /// [`dflash_device_bytes`] for a body whose candidate logits cover `logit_columns` head rows (the vocabulary on one
 /// card, the rank's own block on a rank of a tensor group). No decode graph: on a card alone the drafter's pass records
 /// its widths in the target's one graph set, which the target's working set prices (`EngineShape::graph_bytes`); a
@@ -4073,6 +4156,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// **A replacement of the hybrid's drafter is refused by name where both drafters do not fit** (the coordinator's ruling
+    /// of 2026-12-19): the pinned 27B drafter's replacement asks exactly what the host prices for it (its fixed part under
+    /// the one byte budget, the fixed part and the pool's rings beside a pool of seats) and is admitted at that room and
+    /// refused one byte below it, by the layered drafters' sentence; the attach then builds nothing and the old drafter
+    /// stands ([`crate::dense::replace_whole`]'s order, held by its own test).
+    ///
+    /// **Mutation caught:** the rings left out beside a pool of seats, or charged under the one budget; the admission
+    /// skipped.
+    #[test]
+    fn a_drafters_replacement_is_refused_by_name_where_both_do_not_fit() {
+        let pinned = pinned_27b_shape();
+        let sizing = |one_budget| ReplacementSizing {
+            one_budget,
+            seats: 92,
+            rows: 512,
+            logit_columns: u64::from(pinned.vocabulary),
+            window: 262_144,
+            integrated: false,
+        };
+        let fixed = dflash_fixed_device_bytes(&pinned, 512, 262_144, false);
+        let pooled = dflash_device_bytes(&pinned, dflash_pool_rings(92), 512, 262_144, false);
+        assert!(pooled > fixed);
+        for (one_budget, asked) in [(true, fixed), (false, pooled)] {
+            assert!(dflash_replacement_admitted(&pinned, sizing(one_budget), asked).is_ok());
+            let refusal = dflash_replacement_admitted(&pinned, sizing(one_budget), asked - 1)
+                .expect_err("both drafters do not fit")
+                .0;
+            assert!(
+                refusal
+                    .starts_with("a drafter replaced while another is attached is built beside it")
+                    && refusal.contains(&format!("{asked} B")),
+                "{refusal}"
+            );
         }
     }
 

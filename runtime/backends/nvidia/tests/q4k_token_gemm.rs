@@ -1,11 +1,12 @@
 // =============================================================================
-// File: sm86_q4k_token_gemm.rs
+// File: q4k_token_gemm.rs
 // Description: Muse Glimmer's trained product on a card answers the shared definition (`tenta_quant::token_int8`) bit
 //              for bit: the per-token activation quantiser's codes, run sums and scales, the fused norm and gate
 //              quantisers over their references' rows, the runs tile (`q4k_token_gemm`) at every tiling, on ragged
 //              token counts, so a token's bits are the same alone and in any batch, and its gated epilogues with the
-//              quantiser of a known maximum: the chain of product, gate and quantiser, bit for bit.
-// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_q4k_token_gemm -- --ignored --test-threads=1
+//              quantiser of a known maximum: the chain of product, gate and quantiser, bit for bit. On the card's own
+//              target (sm_86, sm_89, sm_121a): a tiling's choice by a pass's tokens moves no bit on any of them.
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test q4k_token_gemm -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]
@@ -18,6 +19,12 @@ use tenta_backend_nvidia::emitter::kernels::q4k_token_gemm::{
     token_norm_quantize, token_norm_reference, token_sigmoid_gate_quantize,
 };
 use tenta_backend_nvidia::kernel::Target;
+
+/// **The target of the card the test opened**: the tests hold the bits on whatever NVIDIA card runs them.
+fn card_target(card: &tenta_backend_nvidia::driver::Card) -> Target {
+    Target::of_capability(card.info().compute_capability)
+        .expect("an NVIDIA target this backend emits for")
+}
 
 struct Draw(u32);
 
@@ -169,11 +176,11 @@ fn upload(
 /// bits, and every token's codes, run sums and scale are the shared definition's of the reference row, for one token and
 /// in batches, with a row of zeros and a row holding a NaN.
 #[test]
-#[ignore = "needs an sm_86 card"]
+#[ignore = "needs an NVIDIA card (sm_86, sm_89 or sm_121a)"]
 fn the_fused_quantisers_are_their_references_bits() {
     let driver = Driver::load().expect("driver");
     let card = driver.open(0).expect("card");
-    let target = Target::Sm86;
+    let target = card_target(&card);
     let mut draw = Draw(0x0f05_ed17);
     for form in [TokenNorm::Plain, TokenNorm::Entry, TokenNorm::Sandwich] {
         let kernel = token_norm_quantize(target, form).expect("norm");
@@ -313,11 +320,11 @@ fn the_fused_quantisers_are_their_references_bits() {
 /// the tile), must answer the definition's bits for every token, so a token's outputs are the same alone (one token),
 /// inside every batch and by either input.
 #[test]
-#[ignore = "needs an sm_86 card"]
+#[ignore = "needs an NVIDIA card (sm_86, sm_89 or sm_121a)"]
 fn the_runs_tile_is_the_definitions_bits_at_every_tiling_and_alone() {
     let driver = Driver::load().expect("driver");
     let card = driver.open(0).expect("card");
-    let target = Target::Sm86;
+    let target = card_target(&card);
     let quant = q4k_token_quantize(target).expect("quantiser");
     let qm = card.load_ptx(quant.image.text()).expect("load");
     let qf = qm.function(&quant.descriptor.name).expect("function");
@@ -327,7 +334,8 @@ fn the_runs_tile_is_the_definitions_bits_at_every_tiling_and_alone() {
         let wd = card.alloc(n * k / 256 * 2176).expect("alloc");
         wd.write(&repack_q4k_runs(&plane, n, k).expect("runs"))
             .expect("write");
-        for m in [1usize, 7, 33, 64, 100] {
+        // a pass's tiling turns at 8 and 16 tokens (`product_tiling`): both sides of each turn
+        for m in [1usize, 7, 8, 9, 16, 17, 33, 64, 100] {
             let mut x: Vec<f32> = (0..m * k).map(|_| draw.value()).collect();
             if m >= 7 {
                 x[2 * k..3 * k].fill(0.0);
@@ -430,12 +438,12 @@ fn the_runs_tile_is_the_definitions_bits_at_every_tiling_and_alone() {
 /// magnitude's bits (a NaN's past every number), and the quantiser of a known maximum answers the shared definition's
 /// codes, run sums and scale of the gated row.
 #[test]
-#[ignore = "needs an sm_86 card"]
+#[ignore = "needs an NVIDIA card (sm_86, sm_89 or sm_121a)"]
 #[allow(clippy::too_many_lines)]
 fn the_gated_epilogues_are_the_chains_bits() {
     let driver = Driver::load().expect("driver");
     let card = driver.open(0).expect("card");
-    let target = Target::Sm86;
+    let target = card_target(&card);
     let function = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
         let module = card.load_ptx(kernel.image.text()).expect("load");
         let function = module.function(&kernel.descriptor.name).expect("function");

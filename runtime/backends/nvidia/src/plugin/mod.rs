@@ -40,7 +40,9 @@ pub(crate) use models::kernel_block_indices;
 pub use models::workspace_pool_blocks;
 mod pass_cost;
 mod pinned_pool;
-pub use pass_cost::pass_cost_of;
+pub use pass_cost::{
+    MUSE_GLIMMER_DFLASH_VERIFY, muse_glimmer_30b_shape, muse_glimmer_dflash_verify, pass_cost_of,
+};
 mod placement;
 // the load series (ii) places through it; until then only its tests read it
 #[allow(dead_code)]
