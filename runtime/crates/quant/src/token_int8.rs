@@ -2,8 +2,8 @@
 // File: token_int8.rs
 // Description: The one definition of int8 activations of one f16 scale a token (meta's `INT8a`, the owner's default of
 //              2026-12-19 for Muse Glimmer) and of their product against a `Q4_K` plane whose every super-block is one
-//              affine run of 256 (meta's QAT file): the quantiser, the run rule that admits a block, a run's exact
-//              integer dot, and the whole product. Every backend's kernels and the oracle are held to these bits.
+//              affine run of 256 (meta's QAT file): the quantiser, the run rule that admits a block and a plane (the
+//              load rule every repack builds on), a run's exact integer dot, and the whole product. Every backend's kernels and the oracle are held to these bits.
 // Example: let (codes, run_sums, scale) = quantize_token_int8(&row);
 //          let out = q4_k_runs_int8_product(&plane, n, k, &tokens).expect("one runs");
 // =============================================================================
@@ -96,6 +96,51 @@ pub fn q4_k_one_run(block: &[u8; Q4_K_BLOCK_BYTES]) -> Option<(f32, f32)> {
     (one(&terms.scales, scale) && one(&terms.minima, minimum)).then_some((scale, -minimum))
 }
 
+/// Why a `Q4_K` plane is not one-run weights ([`q4_k_plane_runs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q4kRunsRefusal {
+    /// `k` is zero or not a multiple of 256.
+    NotWholeRuns { k: usize },
+    /// The plane's bytes are not `n · k / 256` blocks.
+    PlaneSize { bytes: usize, want: usize },
+    /// The first block (row-major) whose eight scales or eight minima are not one value.
+    NotOneRun { row: usize, block: usize },
+}
+
+/// **A `Q4_K` plane's runs**, the one load rule every backend's repack builds its own layout from: `n` rows of `k` of
+/// ggml `block_q4_K` (row-major, `k / 256` blocks a row), each block's [`q4_k_one_run`] `(ws, wm)` in the plane's order;
+/// a block's codes stay its bytes `16..144`. Refused by the first block that is not one run, by its row and block.
+///
+/// # Errors
+/// [`Q4kRunsRefusal`].
+pub fn q4_k_plane_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<(f32, f32)>, Q4kRunsRefusal> {
+    if k == 0 || !k.is_multiple_of(K_QUANT_ELEMENTS) {
+        return Err(Q4kRunsRefusal::NotWholeRuns { k });
+    }
+    let blocks = k / K_QUANT_ELEMENTS;
+    let want = n
+        .checked_mul(blocks)
+        .and_then(|b| b.checked_mul(Q4_K_BLOCK_BYTES))
+        .unwrap_or(usize::MAX);
+    if raw.len() != want {
+        return Err(Q4kRunsRefusal::PlaneSize {
+            bytes: raw.len(),
+            want,
+        });
+    }
+    raw.as_chunks::<Q4_K_BLOCK_BYTES>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, block)| {
+            q4_k_one_run(block).ok_or(Q4kRunsRefusal::NotOneRun {
+                row: i / blocks,
+                block: i % blocks,
+            })
+        })
+        .collect()
+}
+
 /// **A run's exact integer dot** `S = Σ q_i · qa_i` of a `Q4_K` block's 256 codes against a token's 256 codes of the
 /// same run (code `i`: the low nibble of byte `16 + 32 (i / 64) + i % 32` where `i / 32` is even, the high one where it
 /// is odd).
@@ -130,11 +175,8 @@ pub fn q4_k_runs_int8_product(raw: &[u8], n: usize, k: usize, x: &[f32]) -> Opti
         return None;
     }
     let blocks = k / K_QUANT_ELEMENTS;
-    let (plane, rest) = raw.as_chunks::<Q4_K_BLOCK_BYTES>();
-    if !rest.is_empty() || plane.len() != n.checked_mul(blocks)? {
-        return None;
-    }
-    let runs: Vec<(f32, f32)> = plane.iter().map(q4_k_one_run).collect::<Option<_>>()?;
+    let runs = q4_k_plane_runs(raw, n, k).ok()?;
+    let plane = raw.as_chunks::<Q4_K_BLOCK_BYTES>().0;
     let mut out = Vec::with_capacity((x.len() / k).checked_mul(n)?);
     for token in x.chunks_exact(k) {
         let (codes, sums, scale) = quantize_token_int8(token);
@@ -159,8 +201,8 @@ pub fn q4_k_runs_int8_product(raw: &[u8], n: usize, k: usize, x: &[f32]) -> Opti
 #[cfg(test)]
 mod tests {
     use super::{
-        TOKEN_INT8_SCALE_FLOOR, q4_k_one_run, q4_k_run_dot, q4_k_runs_int8_product,
-        quantize_token_int8, token_int8_scale,
+        Q4kRunsRefusal, TOKEN_INT8_SCALE_FLOOR, q4_k_one_run, q4_k_plane_runs, q4_k_run_dot,
+        q4_k_runs_int8_product, quantize_token_int8, token_int8_scale,
     };
     use crate::{K_QUANT_ELEMENTS, Q4_K_BLOCK_BYTES, decode_q4_k_block, f32_to_fp16, fp16_to_f32};
 
@@ -222,8 +264,28 @@ mod tests {
         let mut mixed = block(0x2c00, 0x2400, 1, 1, &mut codes);
         mixed[5] = 2;
         assert!(q4_k_one_run(&mixed).is_none());
-        let plane: Vec<u8> = (0..2).flat_map(|_| mixed).collect();
-        assert!(q4_k_runs_int8_product(&plane, 2, 256, &[0.0; 256]).is_none());
+        let good = block(0x2c00, 0x2400, 1, 1, &mut codes);
+        let plane: Vec<u8> = [good, good, good, mixed].into_iter().flatten().collect();
+        assert!(q4_k_runs_int8_product(&plane, 2, 512, &[0.0; 512]).is_none());
+        assert_eq!(
+            q4_k_plane_runs(&plane, 2, 512),
+            Err(Q4kRunsRefusal::NotOneRun { row: 1, block: 1 })
+        );
+        assert_eq!(
+            q4_k_plane_runs(&plane, 2, 500),
+            Err(Q4kRunsRefusal::NotWholeRuns { k: 500 })
+        );
+        assert_eq!(
+            q4_k_plane_runs(&plane[1..], 2, 512),
+            Err(Q4kRunsRefusal::PlaneSize {
+                bytes: 575,
+                want: 576
+            })
+        );
+        assert_eq!(
+            q4_k_plane_runs(&plane[..288], 1, 512).map(|r| r.len()),
+            Ok(2)
+        );
     }
 
     /// The quantiser floors a zero row, keeps a NaN in the scale, rounds the scale to a half and the codes to even, and

@@ -95,8 +95,8 @@ pub use scalar::{
 
 pub use encode::{encode_q8_0_block, f32_to_fp16};
 pub use token_int8::{
-    TOKEN_INT8_MOST, TOKEN_INT8_SCALE_FLOOR, q4_k_one_run, q4_k_run_dot, q4_k_runs_int8_product,
-    quantize_token_int8, token_int8_code, token_int8_scale,
+    Q4kRunsRefusal, TOKEN_INT8_MOST, TOKEN_INT8_SCALE_FLOOR, q4_k_one_run, q4_k_plane_runs,
+    q4_k_run_dot, q4_k_runs_int8_product, quantize_token_int8, token_int8_code, token_int8_scale,
 };
 
 pub use ggml_blocks::{

@@ -9,9 +9,9 @@
 // =============================================================================
 
 //! **Numerics**: the shared definition, `tenta_quant::token_int8` (the quantiser `quantize_token_int8`, the run rule
-//! `q4_k_one_run`, the product `q4_k_runs_int8_product`), which AMD's road and the oracle hold to as well. The load keeps,
-//! a row and a super-block, the run's `ws` and `wm` and its 128 code bytes; a plane with a super-block that is not one
-//! run is refused by name ([`RunsRefusal`]).
+//! `q4_k_one_run` and its plane's load rule `q4_k_plane_runs`, the product `q4_k_runs_int8_product`), which AMD's road and
+//! the oracle hold to as well. The repack keeps, a row and a super-block, the shared rule's `ws` and `wm` and its 128 code
+//! bytes in this tile's layout; a plane the shared rule refuses is refused by name ([`RunsRefusal`]).
 //!
 //! **Exact on the integer tensor cores.** A super-block is eight `mma.m16n8k32.u8.s8` into one `s32` accumulator that
 //! starts at the bits of `1.5 * 2^23`; its result's bits are the f32 `1.5 * 2^23 + S` (the sum stays inside one binade),
@@ -39,7 +39,7 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 use super::elementwise::{emit_exp, emit_silu_gate, exp_reference, silu_gate_reference};
 
-use tenta_quant::{Q4_K_BLOCK_BYTES, q4_k_one_run};
+use tenta_quant::{Q4_K_BLOCK_BYTES, Q4kRunsRefusal, q4_k_plane_runs};
 
 /// Elements of a super-block, a run.
 const RUN: usize = 256;
@@ -94,12 +94,7 @@ fn check_k(k: u32) -> Result<(), RunsRefusal> {
 /// Whether every super-block of a ggml Q4_K plane (`n` rows of `k`) is one affine run of 256: the road of this module.
 #[must_use]
 pub fn is_one_run_plane(raw: &[u8], n: usize, k: usize) -> bool {
-    raw.len() == n * k / RUN * Q4_K_BLOCK_BYTES
-        && raw
-            .as_chunks::<Q4_K_BLOCK_BYTES>()
-            .0
-            .iter()
-            .all(|b| q4_k_one_run(b).is_some())
+    q4_k_plane_runs(raw, n, k).is_ok()
 }
 
 /// Repacks `n` rows of `k` of a ggml Q4_K plane into the tile-major runs the tile reads (module docs, *Layouts*).
@@ -115,15 +110,15 @@ pub fn repack_q4k_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>, RunsRe
         ));
     }
     let blocks = k / RUN;
-    let want = n * blocks * Q4_K_BLOCK_BYTES;
-    if raw.len() != want {
-        return Err(RunsRefusal::PlaneSize {
-            bytes: raw.len(),
-            want,
-        });
-    }
+    // the shared load rule: every block's run, or the first block that is not one
+    let runs = q4_k_plane_runs(raw, n, k).map_err(|refusal| match refusal {
+        Q4kRunsRefusal::NotWholeRuns { k } => {
+            RunsRefusal::KNotWholeRuns(u32::try_from(k).unwrap_or(u32::MAX))
+        }
+        Q4kRunsRefusal::PlaneSize { bytes, want } => RunsRefusal::PlaneSize { bytes, want },
+        Q4kRunsRefusal::NotOneRun { row, block } => RunsRefusal::NotOneRun { row, block },
+    })?;
     let tile = RUN_TILE_BYTES as usize;
-    let plane = raw.as_chunks::<Q4_K_BLOCK_BYTES>().0;
     let mut out = vec![0u8; n / 16 * blocks * tile];
     for t in 0..n / 16 {
         for b in 0..blocks {
@@ -131,8 +126,7 @@ pub fn repack_q4k_runs(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>, RunsRe
             for g in 0..8 {
                 let mut words = [0f32; 4];
                 for (h, row) in [t * 16 + g, t * 16 + g + 8].into_iter().enumerate() {
-                    let (ws, wm) = q4_k_one_run(&plane[row * blocks + b])
-                        .ok_or(RunsRefusal::NotOneRun { row, block: b })?;
+                    let (ws, wm) = runs[row * blocks + b];
                     words[h] = ws;
                     words[2 + h] = wm;
                 }
