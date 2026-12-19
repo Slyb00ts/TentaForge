@@ -414,6 +414,14 @@ mod device_tests;
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
+mod dispatch_floor_device_tests;
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
 mod test_support;
 
 #[cfg(all(

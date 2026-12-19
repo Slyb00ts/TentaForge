@@ -199,7 +199,7 @@ impl Numbers {
 
 /// A dispatch of a program the test wrote. Every program a test passes here writes one word of a
 /// `Write` buffer of at least one word, or is refused before encoding.
-fn unchecked<'a>(
+pub(crate) fn unchecked<'a>(
     pipeline: &'a MetalPipeline,
     bindings: Vec<MetalBinding<'a>>,
     threadgroups: [usize; 3],
@@ -229,7 +229,7 @@ fn read_f32s(buffer: &MetalBuffer) -> Vec<f32> {
         .collect()
 }
 
-fn filled(device: &MetalDevice, bytes: &[u8]) -> MetalBuffer {
+pub(crate) fn filled(device: &MetalDevice, bytes: &[u8]) -> MetalBuffer {
     let mut buffer = device.allocate(bytes.len()).expect("a test buffer");
     buffer.write(bytes).expect("same length");
     buffer
