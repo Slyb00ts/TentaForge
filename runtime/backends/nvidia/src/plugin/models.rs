@@ -231,6 +231,8 @@ struct ModelRecord {
     tower: bool,
     /// The format an encoder computes its products in; `None` for every other model.
     activation: Option<crate::encoder::Activation>,
+    /// What the load's plan could choose for its activations: Muse Glimmer's per-token INT8 road is echoed from it.
+    activations: crate::plugin::precision::ActivationChoice,
     /// Whether this sealed Gemma 4 NVFP4 engine runs the BF16 intermediate activation road (echoed in `prompt-activation`).
     bf16_activations: bool,
     /// The width the engine's split attention accumulates in and the blocks its split rule fills; `None` for an engine
@@ -1559,6 +1561,7 @@ impl Models {
                 }),
                 ActivationChoice::Fixed
                 | ActivationChoice::Gemma4Nvfp4
+                | ActivationChoice::MuseGlimmerToken
                 | ActivationChoice::Priced => None,
             };
             (activations, activation)
@@ -1810,6 +1813,7 @@ impl Models {
         let planned_cap = record.account_cap;
         let planned_accumulate = record.attention_accumulate;
         let planned_activation = record.activation;
+        let planned_activations = record.activations;
         let planned_bf16_activations = record.bf16_activations;
         let planned_bf16_activations_required = record.bf16_activations_required;
         let weights = session.arena_bytes();
@@ -2207,6 +2211,7 @@ impl Models {
                 exchange_wire,
                 tower,
                 activation,
+                activations: planned_activations,
                 bf16_activations,
                 accumulate: accumulate.map(|width| {
                     (
@@ -2559,6 +2564,7 @@ impl Models {
                 }
             }
             crate::plugin::precision::ActivationChoice::Fixed
+            | crate::plugin::precision::ActivationChoice::MuseGlimmerToken
             | crate::plugin::precision::ActivationChoice::Priced => {}
         }
         record.weight_copy = crate::plugin::precision::weight_copy(plan, &answers);
@@ -2588,6 +2594,8 @@ impl Models {
             record.accumulate,
             record.prompt_pass,
         );
+        // Muse Glimmer's per-token INT8 road, the only one its program runs (ADR-0050 amendment of 2026-12-19)
+        crate::plugin::precision::token_int8_echo(record.activations, &mut plan);
         // an engine that holds no verify lanes names none (its runs need none, and the host limits no round to them),
         // unless the plan wrote none itself
         if !record.names_verify_lanes {

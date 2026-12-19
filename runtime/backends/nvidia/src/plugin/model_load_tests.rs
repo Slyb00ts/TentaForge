@@ -468,6 +468,12 @@ fn the_activations_a_plan_can_choose_follow_the_manifests_tensors() {
         activations_of(&with_encodings(&q8, 0), gemma4),
         ActivationChoice::Fixed
     );
+    // Muse Glimmer's program reads the per-token INT8 road alone, whatever its tensors
+    let muse = profile(crate::plugin::model_load::NVIDIA_MUSE_GLIMMER_PROFILE);
+    assert_eq!(
+        activations_of(&with_encodings(&q8, 0), muse),
+        ActivationChoice::MuseGlimmerToken
+    );
 }
 
 /// **Gemma 4's text decoder is computed** (ADR-0016 amendment of 2026-12-02, slice 6): `computed_profile`, which both the

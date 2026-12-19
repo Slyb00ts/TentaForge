@@ -436,7 +436,12 @@ impl StepEngine for TensorGroup<NvidiaStreamEngine> {
 
     fn cancel_verify(&mut self, _slot: u32) {}
 
-    fn attach_dflash(&mut self, _shape: &DFlashShape, _projections: tenta_execution_artifact::DFlashEncoding, _image: &[u8]) -> R<()> {
+    fn attach_dflash(
+        &mut self,
+        _shape: &DFlashShape,
+        _projections: tenta_execution_artifact::DFlashEncoding,
+        _image: &[u8],
+    ) -> R<()> {
         Err(drafter_refused())
     }
 

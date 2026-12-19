@@ -10904,7 +10904,9 @@ mod tests {
 
         let mut served = tiered();
         served.engine.one_ring_record = 9_000;
-        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[]) else {
+        let Err(NvidiaRefusal::NotComputed(sentence)) =
+            served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
+        else {
             panic!("refused by name");
         };
         assert_eq!(
@@ -10927,7 +10929,9 @@ mod tests {
         assert_eq!(served.reserve_seat(0, 16).expect("asked").granted, 1);
         assert_eq!(served.seats.table_mut().promised_regions(), 1);
         assert_eq!(served.seats().held(0), 0, "promised, nothing held");
-        let Err(NvidiaRefusal::NotComputed(sentence)) = served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[]) else {
+        let Err(NvidiaRefusal::NotComputed(sentence)) =
+            served.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
+        else {
             panic!("refused by name");
         };
         assert_eq!(
@@ -10940,7 +10944,9 @@ mod tests {
 
         let mut discrete = self::served(3, 12, 16);
         discrete.engine.one_ring_record = 9_000;
-        discrete.attach_drafter(&drafter, DFlashEncoding::Q8_0, &[]).expect("no tier");
+        discrete
+            .attach_drafter(&drafter, DFlashEncoding::Q8_0, &[])
+            .expect("no tier");
         assert!(discrete.engine.drafter);
         assert_eq!(discrete.tier_card, None);
         assert!(!discrete.seats.table_mut().store_is_the_tier());

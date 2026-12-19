@@ -4,8 +4,9 @@
 //              GGUF under per-token INT8 activations): the head preparation's bits against its host definition; the
 //              greedy tokens of the oracle's chat goldens, a near-tie exempt, the worst capped logit difference printed;
 //              the INT8 road's quality guard over the oracle's quality texts;
-//              a row's bits alone and inside passes of 8 and 32 seats, prompt and decode; the architecture's frozen
-//              digests and their writer.
+//              a row's bits alone and inside passes of 8 and 32 seats, prompt and decode; a verify pass of a host-made
+//              greedy draft, one seat and eight, each row its solo decode's bits; the architecture's frozen digests and
+//              their writer.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test muse_glimmer_step -- --ignored --test-threads=1
 // =============================================================================
 
@@ -715,6 +716,134 @@ fn a_rows_bits_are_the_same_alone_and_in_passes_of_8_and_32() {
         }
         println!("{seats} seats: {length} prompt rows and 2 decode rows are their bits alone");
     }
+}
+
+/// The host's greedy pick of a row: the capped row's largest value.
+fn greedy_pick(row: &[f32], cap: f32) -> u32 {
+    let capped: Vec<f32> = row
+        .iter()
+        .map(|&value| tenta_numerics::tenta_soft_cap(value, cap))
+        .collect();
+    argmax(&capped) as u32
+}
+
+/// **One seat's greedy run alone**: `prompt` written on `slot`, then `steps` decode rows of one row each, every pick the
+/// capped row's greedy pick; answers the picks (the prompt's pick first, `steps + 1` of them) and each decode row's bits.
+fn greedy_alone(
+    engine: &mut DenseEngine,
+    cap: f32,
+    slot: u32,
+    prompt: &[u32],
+    steps: usize,
+) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let pick = |row: &[f32]| greedy_pick(row, cap);
+    engine
+        .step_prompt(&rows_of(slot, prompt, 0), prompt.len())
+        .expect("the prompt alone");
+    let mut picks = vec![pick(
+        &engine.logits(prompt.len() - 1).expect("the prompt's row"),
+    )];
+    let mut rows = Vec::with_capacity(steps);
+    for step in 0..steps {
+        engine
+            .step(&rows_of(slot, &[picks[step]], prompt.len() + step), 1)
+            .expect("a decode alone");
+        let row = engine.logits(0).expect("the decode's row");
+        picks.push(pick(&row));
+        rows.push(bits(&row));
+    }
+    (picks, rows)
+}
+
+/// **A verify pass is the solo decode, bit for bit, and accepts a seat's own greedy tokens** (ignored: a card and Meta's
+/// file). Group 22's verify on the dense engine (`StepEngine::verify_step`, `dense_step.rs`) lays a run of `tokens` at
+/// `first` out as one decode row a token, `(slot, tokens[i], first + i)`, every run of the call in one
+/// [`DenseEngine::step`] of one row a seat; this test lays the host-made draft out the same way. One seat: a chat
+/// prompt's 32 greedy tokens alone, then the prompt on a second seat and its picks fed back as one run of 32 rows; then
+/// eight seats, each its own prompt of its own length and 16 greedy tokens alone, verified together as eight runs of 16
+/// rows (128 rows, the call's most, `verify_call_rows`). Every verify row's bits are the solo decode row's, so every
+/// drafted token is accepted and the last row's pick is the solo run's next.
+#[test]
+#[ignore = "a card and Meta's INT4 Q4_K file"]
+fn a_verify_pass_is_the_solo_decode_and_accepts_its_own_greedy_draft() {
+    let image = Image::held();
+    let card = card();
+    let mut engine = image.engine(&card);
+    let cap = image.soft_cap();
+    let verify = |engine: &mut DenseEngine, runs: &[(u32, usize, &[u32])]| {
+        let rows: Vec<StepRow> = runs
+            .iter()
+            .flat_map(|&(slot, first, tokens)| rows_of(slot, tokens, first))
+            .collect();
+        engine.step(&rows, 1).expect("the verify pass");
+        rows.len()
+    };
+    // one seat, a run of 32
+    let prompt = chat(0);
+    let steps = 32;
+    let (picks, alone) = greedy_alone(&mut engine, cap, 0, &prompt, steps);
+    engine
+        .step_prompt(&rows_of(1, &prompt, 0), prompt.len())
+        .expect("the prompt again");
+    verify(&mut engine, &[(1, prompt.len(), &picks[..steps])]);
+    for (row, want) in alone.iter().enumerate() {
+        let logits = engine.logits(row).expect("a verify row");
+        assert!(
+            bits(&logits) == *want,
+            "one seat: verify row {row} differs from its solo decode"
+        );
+        assert_eq!(
+            greedy_pick(&logits, cap),
+            picks[row + 1],
+            "one seat: row {row}'s pick"
+        );
+    }
+    println!(
+        "one seat: {steps} verify rows at {} are the solo decode's bits, {steps} of {steps} drafted tokens accepted",
+        prompt.len()
+    );
+    // eight seats of 16 rows each, verified in one pass of 128 rows
+    let (seats, steps) = (8_usize, 16);
+    let mut solo = Vec::new();
+    for seat in 0..seats {
+        let prompt = random_prompt(301 + seat as u32, 24 + 13 * seat);
+        let (picks, alone) = greedy_alone(&mut engine, cap, 2 + seat as u32, &prompt, steps);
+        solo.push((prompt, picks, alone));
+    }
+    for (seat, (prompt, _, _)) in solo.iter().enumerate() {
+        let slot = (2 + seats + seat) as u32;
+        engine
+            .step_prompt(&rows_of(slot, prompt, 0), prompt.len())
+            .expect("a prompt again");
+    }
+    let runs: Vec<(u32, usize, &[u32])> = solo
+        .iter()
+        .enumerate()
+        .map(|(seat, (prompt, picks, _))| {
+            ((2 + seats + seat) as u32, prompt.len(), &picks[..steps])
+        })
+        .collect();
+    let rows = verify(&mut engine, &runs);
+    assert_eq!(rows, seats * steps);
+    for (seat, (prompt, picks, alone)) in solo.iter().enumerate() {
+        for (row, want) in alone.iter().enumerate() {
+            let logits = engine.logits(seat * steps + row).expect("a verify row");
+            assert_eq!(
+                greedy_pick(&logits, cap),
+                picks[row + 1],
+                "seat {seat} row {row}'s pick"
+            );
+            assert!(
+                bits(&logits) == *want,
+                "{seats} seats: seat {seat} (prompt of {}) verify row {row} differs from its solo decode",
+                prompt.len()
+            );
+        }
+    }
+    println!(
+        "{seats} seats: {rows} verify rows in one pass are their solo decodes' bits, {steps} of {steps} drafted tokens \
+         accepted on every seat"
+    );
 }
 
 /// **The INT8 road's quality guard** (ignored: a card and Meta's file): each of [`QUALITY_TEXTS`] teacher forced through

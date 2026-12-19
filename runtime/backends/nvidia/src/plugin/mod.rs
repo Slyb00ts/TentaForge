@@ -48,7 +48,6 @@ mod placing;
 pub(crate) mod runtime_overhead;
 pub(crate) use placement::gemma4_engine_of;
 pub(crate) use placement::muse_glimmer_engine_of;
-pub(crate) use serving::q8_projections_only;
 #[cfg(test)]
 pub(crate) use placement::planned_streamed_cut;
 pub use placement::{
@@ -65,6 +64,7 @@ pub(crate) use precision::{PromptPassAnswer, effective};
 pub use runtime_overhead::runtime_overhead_bytes;
 #[cfg(test)]
 pub(crate) use seats::{MapSpilled, NvidiaSeatPool, SpillRule};
+pub(crate) use serving::q8_projections_only;
 #[cfg(test)]
 pub(crate) use span::{NvidiaResidentEngine, NvidiaTensorGroup, rank_order, stream_past_the_pool};
 mod precision;

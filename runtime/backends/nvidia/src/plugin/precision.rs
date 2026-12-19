@@ -42,6 +42,8 @@ use tenta_device::plugin::repr::{
 /// Fixed code 0: `f32`; fixed code 1: BF16 (the shared plan code).
 pub(crate) const PLAN_F32: u32 = 0;
 pub(crate) use tenta_core_types::encoding_code::PLAN_BF16;
+/// `int8` (fixed code 82): within Muse Glimmer the per-token INT8 road ([`ActivationChoice::MuseGlimmerToken`]).
+pub(crate) use tenta_core_types::encoding_code::PLAN_INT8;
 /// `gguf-q8-0`, row-major (fixed code 9): activation blocks of 32 elements, `s8` codes under an `f32` scale.
 pub(crate) use tenta_core_types::encoding_code::PLAN_Q8_BLOCKS;
 
@@ -60,6 +62,12 @@ pub(crate) enum ActivationChoice {
     Encoder { integer: bool },
     /// A shape priced before any manifest exists: all backend activation formats are honoured, none is chosen.
     Priced,
+    /// **Muse Glimmer's per-token INT8 road** (profile kind 18, ADR-0050 amendment of 2026-12-19): its program reads every
+    /// product of the prompt and the step on each token's int8 codes under one `f16` scale and has no other road, so it
+    /// honours `INT8` on `prompt-activation` and `decode-activation` (the host's preferred default) and answers it in the
+    /// effective plan ([`token_int8_echo`]); the exact road is refused by name
+    /// (`placement::muse_glimmer_plan_refusal`).
+    MuseGlimmerToken,
 }
 
 impl ActivationChoice {
@@ -69,6 +77,12 @@ impl ActivationChoice {
             (Self::Fixed, _, _) => false,
             (Self::Gemma4Nvfp4, role::PROMPT_ACTIVATION, PLAN_BF16) => true,
             (Self::Gemma4Nvfp4, _, _) => false,
+            (
+                Self::MuseGlimmerToken,
+                role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION,
+                PLAN_INT8,
+            ) => true,
+            (Self::MuseGlimmerToken, _, _) => false,
             (Self::Encoder { integer }, _, PLAN_Q8_BLOCKS) => integer,
             (Self::Priced, role::PROMPT_ACTIVATION, PLAN_BF16)
             | (Self::Priced, _, PLAN_Q8_BLOCKS)
@@ -97,15 +111,19 @@ pub(crate) fn capability_rows() -> Vec<Row> {
     // load answers it `NOT_COMPUTED`)
     vec![
         Row::native(role::WEIGHT_STORAGE),
+        // `int8` is Muse Glimmer's per-token road alone ([`ActivationChoice::MuseGlimmerToken`]); every other load answers
+        // it `NOT_COMPUTED`
         Row::native(role::PROMPT_ACTIVATION)
             .with(PLAN_Q8_BLOCKS)
             .with(FP16)
             .with(PLAN_BF16)
-            .with(PLAN_F32),
+            .with(PLAN_F32)
+            .with(PLAN_INT8),
         Row::native(role::DECODE_ACTIVATION)
             .with(PLAN_Q8_BLOCKS)
             .with(FP16)
-            .with(PLAN_F32),
+            .with(PLAN_F32)
+            .with(PLAN_INT8),
         Row::native(role::VOCABULARY_HEAD),
         // half-precision operands and probabilities on the matrix unit (the arithmetic AMD calls exact: f16 query, key and
         // value, f32 accumulation and softmax, probabilities rounded to f16 for the value product).
@@ -670,6 +688,23 @@ pub(crate) fn resolve(
         }
     }
     Ok((state, answers))
+}
+
+/// **Muse Glimmer's per-token INT8 road in a sealed model's effective plan** ([`ActivationChoice::MuseGlimmerToken`]):
+/// `prompt-activation` and `decode-activation` answered `INT8`, so the host's start line names `int8-token`; every other
+/// load's plan is left as [`effective`] wrote it.
+pub(crate) fn token_int8_echo(activations: ActivationChoice, plan: &mut [Role]) {
+    if activations != ActivationChoice::MuseGlimmerToken {
+        return;
+    }
+    for entry in plan {
+        if matches!(
+            entry.role,
+            role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
+        ) {
+            entry.encoding = PLAN_INT8;
+        }
+    }
 }
 
 /// **Whether a plan asks for the E4M3 key/value cache**: both cache roles name E4M3 (the pair is one mode).
@@ -1708,6 +1743,88 @@ mod tests {
             assert!(row.computes(PLAN_Q8_BLOCKS) && row.computes(FP16) && row.computes(PLAN_F32));
             assert_eq!(row.computes(PLAN_BF16), row.role == role::PROMPT_ACTIVATION);
         }
+    }
+
+    /// **Muse Glimmer's load honours the host's per-token INT8 pair and answers it** (ADR-0050 amendment of 2026-12-19,
+    /// the review's High): the host's default (`INT8` preferred on `prompt-activation` and `decode-activation`) is
+    /// honoured `INT8` on both under [`ActivationChoice::MuseGlimmerToken`] and echoed `INT8` in the effective plan, so the
+    /// start line reads `int8-token`; every other decoder's load (`Fixed`, Gemma 4's NVFP4 road) answers the same pair
+    /// native, not computed, its effective plan unchanged, and a required `INT8` there is refused; the exact road on
+    /// Muse Glimmer (a required native entry on either role, `--prompt-precision exact` or `--decode-precision exact`) is
+    /// refused by name (`placement::muse_glimmer_plan_refusal`).
+    ///
+    /// **Mutation.** Drop the `MuseGlimmerToken` arm of `computes`: the pair answers native; drop [`token_int8_echo`]: the
+    /// effective plan reads native.
+    #[test]
+    fn muse_glimmers_load_honours_and_answers_the_int8_token_pair() {
+        let ask = |which, requirement| Role::request(which, requirement, PLAN_INT8, [0; 4]);
+        let pair = [
+            ask(role::PROMPT_ACTIVATION, Role::PREFERRED),
+            ask(role::DECODE_ACTIVATION, Role::PREFERRED),
+        ];
+        let (_, answers) =
+            resolve(&pair, true, ActivationChoice::MuseGlimmerToken).expect("the pair");
+        for answer in &answers {
+            assert_eq!(answer.encoding, PLAN_INT8);
+            assert!(answer.honoured());
+        }
+        for other in [ActivationChoice::Fixed, ActivationChoice::Gemma4Nvfp4] {
+            let (_, answers) = resolve(&pair, true, other).expect("answered");
+            for answer in &answers {
+                assert_eq!(answer.encoding, Role::NATIVE, "{other:?}");
+                assert_eq!(answer.reason, Role::REASON_NOT_COMPUTED, "{other:?}");
+            }
+            assert!(
+                resolve(&[ask(role::DECODE_ACTIVATION, Role::REQUIRED)], true, other).is_err(),
+                "{other:?}"
+            );
+        }
+        let effective_plan = || {
+            effective(
+                default_state(),
+                true,
+                0,
+                false,
+                (true, None, None),
+                None,
+                None,
+                None,
+                None,
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                    offered: 0,
+                },
+            )
+        };
+        let mut plan = effective_plan();
+        token_int8_echo(ActivationChoice::MuseGlimmerToken, &mut plan);
+        for which in [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION] {
+            let entry = plan
+                .iter()
+                .find(|entry| entry.role == which)
+                .expect("an entry");
+            assert_eq!(entry.encoding, PLAN_INT8);
+        }
+        for other in [ActivationChoice::Fixed, ActivationChoice::Gemma4Nvfp4] {
+            let mut plan = effective_plan();
+            token_int8_echo(other, &mut plan);
+            assert_eq!(plan, effective_plan(), "{other:?}");
+        }
+        // the exact road on Muse Glimmer, either role, `NATIVE` or `f32`
+        for which in [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION] {
+            for encoding in [Role::NATIVE, PLAN_F32] {
+                let exact = [Role::request(which, Role::REQUIRED, encoding, [0; 4])];
+                assert_eq!(
+                    crate::plugin::placement::muse_glimmer_plan_refusal(&exact),
+                    Some(crate::dense::muse_glimmer::MUSE_GLIMMER_EXACT_REFUSED)
+                );
+            }
+        }
+        assert_eq!(
+            crate::plugin::placement::muse_glimmer_plan_refusal(&pair),
+            None
+        );
     }
 
     /// **A graph load's activation roles name the operands its matrix unit multiplies**: `FP16` is the operand pair on the Convs alone

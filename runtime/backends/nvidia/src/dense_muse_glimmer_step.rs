@@ -345,6 +345,7 @@ impl DenseEngine {
                     norm(&k.sandwich, m, (&b.x, &b.update), (post_gain, gain))?;
                     sandwiches += 1;
                 }
+                MuseLaunch::Capture { layer } => self.muse_glimmer_capture(muse, layer, m)?,
                 MuseLaunch::HeadRows => match self.read {
                     RowsRead::None => return Ok(()),
                     RowsRead::Every => {}

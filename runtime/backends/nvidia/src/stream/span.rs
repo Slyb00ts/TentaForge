@@ -690,7 +690,12 @@ impl StepEngine for NvidiaStreamSpan {
 
     fn cancel_verify(&mut self, _slot: u32) {}
 
-    fn attach_dflash(&mut self, _shape: &DFlashShape, _projections: tenta_execution_artifact::DFlashEncoding, _image: &[u8]) -> Result<(), EngineError> {
+    fn attach_dflash(
+        &mut self,
+        _shape: &DFlashShape,
+        _projections: tenta_execution_artifact::DFlashEncoding,
+        _image: &[u8],
+    ) -> Result<(), EngineError> {
         Err(span_refuses("a drafter"))
     }
 

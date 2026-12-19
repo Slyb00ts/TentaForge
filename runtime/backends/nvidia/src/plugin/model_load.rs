@@ -867,7 +867,7 @@ pub(crate) fn shape_repr(shape: &ModelShape) -> ModelShapeRepr {
 
 /// **What the plan can choose for a load's activations**: a whole-input encoder whose every weights tensor is an `f32`
 /// constant or a Q8_0 matrix of whole 64-element stages is read by the integer product; any other tensor (an affine or K-quant matrix) keeps the model on
-/// half-precision activations; every other profile computes its own.
+/// half-precision activations; Muse Glimmer's reads the per-token INT8 road alone; every other profile computes its own.
 #[must_use]
 pub(crate) fn activations_of(
     manifest: &ExecutionManifest,
@@ -898,6 +898,9 @@ pub(crate) fn activations_of(
             return crate::plugin::precision::ActivationChoice::Gemma4Nvfp4;
         }
         return crate::plugin::precision::ActivationChoice::Fixed;
+    }
+    if profile.name == NVIDIA_MUSE_GLIMMER_PROFILE {
+        return crate::plugin::precision::ActivationChoice::MuseGlimmerToken;
     }
     if !ENCODER_PROFILE_NAMES.contains(&profile.name) {
         return crate::plugin::precision::ActivationChoice::Fixed;

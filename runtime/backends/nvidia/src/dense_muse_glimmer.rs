@@ -212,6 +212,9 @@ pub(crate) enum MuseLaunch {
     GroupSum,
     /// A post norm added to the residual, then the next norm quantised (the last layer's next norm the output norm).
     Sandwich,
+    /// **The drafter's tap of layer `layer`'s output** (the residual after its feed-forward sandwich), after every layer:
+    /// `DenseEngine::muse_glimmer_capture`, which taps the drafter's target layers alone and nothing without a drafter.
+    Capture { layer: usize },
     /// **The rows the head reads**: a prompt pass reading each seat's last row gathers those rows of the state and norms
     /// them by the output norm (the last sandwich's second norm, the same bits); every other reading's rows are the
     /// pass's, already normed. A pass that reads no row stops here.
@@ -221,14 +224,14 @@ pub(crate) enum MuseLaunch {
 }
 
 /// **The launches of a pass of `m` tokens over `layers` layers**: one memset of the maximum words, the entry, each
-/// layer's attention and feed-forward (a group's sum before each sandwich), the head's rows and the head (the pick is
-/// the engine's). A pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens gates
+/// layer's attention and feed-forward (a group's sum before each sandwich, the drafter's tap after the layer), the head's
+/// rows and the head (the pick is the engine's). A pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens gates
 /// the attention in the gate rows' epilogue and reads both gated rows by the rows tile; a wider one runs the fused plane
 /// whole, the sigmoid gate's quantiser and the known-maximum quantiser before the codes tile.
 pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
     use MuseLaunch::{
-        Attention, Entry, FoldSlices, GroupSum, HeadPrep, HeadRows, KnownQuantize, LogitScale,
-        Product, Sandwich, SigmoidGateQuantize, ZeroMaxima,
+        Attention, Capture, Entry, FoldSlices, GroupSum, HeadPrep, HeadRows, KnownQuantize,
+        LogitScale, Product, Sandwich, SigmoidGateQuantize, ZeroMaxima,
     };
     let tiling = product_tiling(m);
     let codes = |epilogue| MuseTile::codes(tiling, epilogue);
@@ -240,7 +243,7 @@ pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
     let product = |plane, tile| Product { plane, tile };
     let few = m <= ROWS_INPUT_TOKENS_MOST;
     let mut plan = vec![ZeroMaxima, Entry];
-    for _ in 0..layers {
+    for layer in 0..layers {
         if few {
             plan.extend([
                 product(MusePlane::QueryKeyValue, codes(TileEpilogue::Plain)),
@@ -273,7 +276,7 @@ pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
                 product(MusePlane::Down, codes(TileEpilogue::Plain)),
             ]);
         }
-        plan.extend([GroupSum, Sandwich]);
+        plan.extend([GroupSum, Sandwich, Capture { layer }]);
     }
     plan.extend([
         HeadRows,
@@ -1166,11 +1169,12 @@ impl DenseEngine {
     ///
     /// # Errors
     /// A driver refusal.
-    #[expect(
-        dead_code,
-        reason = "the forward pass's capture launch (MuseLaunch::Capture) is Spark's piece of the series"
-    )]
-    pub(super) fn muse_glimmer_capture(&self, muse: &MuseGlimmerPart, layer: usize, m: u32) -> R<()> {
+    pub(super) fn muse_glimmer_capture(
+        &self,
+        muse: &MuseGlimmerPart,
+        layer: usize,
+        m: u32,
+    ) -> R<()> {
         match muse.drafter.as_deref() {
             Some(drafter) => drafter.capture(layer, &muse.buffers.x, m, &self.stream),
             None => Ok(()),
@@ -1741,6 +1745,28 @@ mod tests {
             assert_eq!(count(MuseLaunch::Sandwich), 2 * layers);
             assert_eq!(count(MuseLaunch::GroupSum), 2 * layers);
             assert_eq!(count(MuseLaunch::FoldSlices), layers);
+            // the drafter's tap after each layer's second sandwich, naming that layer
+            let captures: Vec<(usize, usize)> = plan
+                .iter()
+                .enumerate()
+                .filter_map(|(at, launch)| match launch {
+                    MuseLaunch::Capture { layer } => Some((at, *layer)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                captures.iter().map(|&(_, layer)| layer).collect::<Vec<_>>(),
+                (0..layers).collect::<Vec<_>>(),
+                "{m}"
+            );
+            for &(at, layer) in &captures {
+                assert_eq!(plan[at - 1], MuseLaunch::Sandwich, "{m}: {at}");
+                let sandwiches = plan[..at]
+                    .iter()
+                    .filter(|&&launch| launch == MuseLaunch::Sandwich)
+                    .count();
+                assert_eq!(sandwiches, 2 * (layer + 1), "{m}: layer {layer}");
+            }
             // every sandwich reads a summed update
             for (at, launch) in plan.iter().enumerate() {
                 if *launch == MuseLaunch::Sandwich {
