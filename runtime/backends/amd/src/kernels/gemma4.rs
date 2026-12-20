@@ -703,35 +703,67 @@ const GEMMA4_STAGE_ROWS: usize = 16;
 /// the same bits ([`HeadSplit`]), so the buffer of whole rows holds this many.
 pub(crate) const GEMMA4_HEAD_SPLIT_ROWS: usize = 64;
 
-/// **The rows of the tied head each rank of a group of `ranks` computes** (the vocabulary head's split, the 12B pair's
-/// decode lever of 2026-12-12; `tenta_tensor_parallel::residency::vocabulary_head_shares` over the `Q6_K` product's
-/// 128-row tiles), where the head is the interleaved `Q6_K` plane of the GGUF releases; `None` for one card, any other
-/// head encoding (an MLX or MXFP4 release's, computed whole on every rank) or a vocabulary that does not halve. The one
-/// rule the engine, the group state and the placement's price read.
+/// **The row tile a group splits the head in** (the vocabulary head's split): the tied, interleaved `Q6_K` plane of the
+/// GGUF releases in its product's 128-row tiles (the 12B pair's decode lever of 2026-12-12), Muse Glimmer's untied
+/// `Q4_K` head in its eight-bit direct product's 32-row workgroups (the Muse pair's decode lever of 2026-12-20); `None`
+/// for any other head (an MLX or MXFP4 release's, computed whole on every rank). `muse` names a Muse Glimmer model, whose
+/// head is `output.weight`; `tied_q6` a Gemma 4 model whose `token_embd.weight` is the interleaved `Q6_K` plane.
+#[must_use]
+pub(crate) const fn gemma4_head_tile(muse: bool, tied_q6: bool) -> Option<usize> {
+    if muse {
+        Some(super::q4k_int8::DIRECT_ROWS)
+    } else if tied_q6 {
+        Some(super::qwen::GEMM_Q6_ROWS_PER_GROUP)
+    } else {
+        None
+    }
+}
+
+/// **The head's tile as a manifest names it** ([`gemma4_head_tile`]): a Muse Glimmer model's by its shape, a Gemma 4
+/// model's by its word table's encoding. The placement's rule, the same as the engine's over its planes.
+#[must_use]
+pub(crate) fn gemma4_manifest_head_tile(
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+    manifest: &tenta_execution_artifact::ExecutionManifest,
+) -> Option<usize> {
+    let muse = matches!(
+        tenta_pool_runtime::layered_of(shape),
+        Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { .. }))
+    );
+    let tied_q6 = !muse
+        && manifest.tensors.iter().any(|tensor| {
+            tensor.name == "token_embd.weight"
+                && tensor.encoding == tenta_execution_artifact::GEMMA4_Q6_K
+        });
+    gemma4_head_tile(muse, tied_q6)
+}
+
+/// **The rows of the head each rank of a group of `ranks` computes**
+/// (`tenta_tensor_parallel::residency::vocabulary_head_shares` over the head's tile, [`gemma4_head_tile`]); `None` for
+/// one card, a head with no tile or a vocabulary that does not halve in whole tiles. The one rule the engine, the group
+/// state and the placement's price read.
 #[must_use]
 pub(crate) fn gemma4_head_shares(
     vocabulary: usize,
-    head_is_q6: bool,
+    tile: Option<usize>,
     ranks: usize,
 ) -> Option<Vec<std::ops::Range<usize>>> {
-    head_is_q6
-        .then(|| {
-            tenta_tensor_parallel::residency::vocabulary_head_shares(
-                vocabulary,
-                super::qwen::GEMM_Q6_ROWS_PER_GROUP,
-                ranks,
-            )
-        })
-        .flatten()
+    tenta_tensor_parallel::residency::vocabulary_head_shares(vocabulary, tile?, ranks)
 }
 
 /// **The card bytes of a rank's buffer of whole logits rows** where its group splits the head ([`gemma4_head_shares`]),
 /// in whole allocation granules; zero where it does not.
 #[must_use]
-pub(crate) fn gemma4_head_rows_bytes(vocabulary: usize, head_is_q6: bool, ranks: usize) -> u64 {
-    if gemma4_head_shares(vocabulary, head_is_q6, ranks).is_none() {
+pub(crate) fn gemma4_head_rows_bytes(vocabulary: usize, tile: Option<usize>, ranks: usize) -> u64 {
+    if gemma4_head_shares(vocabulary, tile, ranks).is_none() {
         return 0;
     }
+    gemma4_head_buffer_bytes(vocabulary)
+}
+
+/// **The card bytes of one buffer of [`GEMMA4_HEAD_SPLIT_ROWS`] whole logits rows**, in whole allocation granules.
+#[must_use]
+pub(crate) fn gemma4_head_buffer_bytes(vocabulary: usize) -> u64 {
     let granule = super::chunk::DEVICE_ALLOCATION_GRANULE_BYTES;
     super::qwen::allocation_bytes((GEMMA4_HEAD_SPLIT_ROWS * vocabulary * 4) as u64)
         .div_ceil(granule)
@@ -743,7 +775,8 @@ pub(crate) fn gemma4_head_rows_bytes(vocabulary: usize, head_is_q6: bool, ranks:
 /// exchange the shares land behind. A pass of at most [`GEMMA4_HEAD_SPLIT_ROWS`] rows computes its rows of the head into
 /// its own buffer at their place in a whole row, copies them into every peer's, and cuts the exchange; every rank's soft
 /// cap and picks then read whole rows. A row of logits depends on its own weights alone, so each logit, and so each
-/// pick, is the bits of the head computed whole.
+/// pick, is the bits of the head computed whole. Muse Glimmer's head scale `m` is applied by every rank over the whole
+/// rows after the cut, element by element: the bits of `m · (W h)` computed whole.
 #[derive(Clone, Debug)]
 pub(crate) struct HeadSplit {
     pub(crate) rows: std::ops::Range<usize>,
@@ -4150,9 +4183,31 @@ impl Gemma4Engine {
             self.state_plain(&reads, &[out]);
             return self.dense(&dispatch);
         }
-        // (a group of sixteen tokens a dispatch: its codes, sums and scales lie together, `q4k_int8_activation_bytes`)
+        self.muse_head_tiles(dense, weights, (out, dense.rows), rows)
+    }
+
+    /// **The head's direct tile over `rows` rows, sixteen tokens a dispatch** (a group's codes, sums and scales lie
+    /// together, `q4k_int8_activation_bytes`): the rows of `plane` at `weights` into `out`, a token's outputs `stride`
+    /// logits after the one before (the plane's rows, or the vocabulary where `plane` is a split head's share).
+    fn muse_head_tiles(
+        &mut self,
+        plane: super::resident::Plane,
+        weights: u64,
+        (out, stride): (u64, usize),
+        rows: usize,
+    ) -> io::Result<()> {
+        let Some(muse) = self.muse.as_ref() else {
+            return Err(invalid("a Muse Glimmer product on a Gemma 4 model"));
+        };
+        let activations = muse.activations();
+        let reads = [
+            weights,
+            activations.codes,
+            activations.scales,
+            activations.sums,
+        ];
         let group = super::q4k_int8::Q4K_INT8_TOKENS;
-        let columns = dense.columns;
+        let columns = plane.columns;
         for first in (0..rows).step_by(group) {
             let at = |bytes: usize| (first / group * bytes) as u64;
             let shifted = super::q4k_int8::Int8Activations {
@@ -4162,12 +4217,13 @@ impl Gemma4Engine {
             };
             let dispatch = super::q4k_int8::q4k_int8_product_on(
                 Program::Q4kInt8D16,
-                dense,
+                plane,
                 weights,
-                out + at(group * dense.rows * 4),
+                out + at(group * stride * 4),
                 shifted,
                 (group, group.min(rows - first)),
             )
+            .and_then(|dispatch| super::q4k_int8::q4k_int8_direct_with_stride(dispatch, stride))
             .ok_or_else(|| invalid("a Muse Glimmer head the direct tile does not take"))?;
             self.state_plain(&reads, &[out]);
             if first > 0 {
@@ -4176,6 +4232,42 @@ impl Gemma4Engine {
             self.dense(&dispatch)?;
         }
         Ok(())
+    }
+
+    /// **This rank's rows of Muse Glimmer's head** ([`HeadSplit`]): the direct tile over the head's rows `split.rows`
+    /// (whole 32-row groups, so one contiguous run of the plane, interleaved or row-major), each of `rows` rows written
+    /// at its place in a whole row of `split.own`. The rows' program and order are the whole head's, so each logit is its
+    /// bits.
+    fn muse_head_rows(
+        &mut self,
+        plane: Plane,
+        split: &HeadSplit,
+        rows: usize,
+        vocabulary: usize,
+    ) -> io::Result<()> {
+        let dense = plane.dense();
+        let run = if dense.group_shift != 0 {
+            super::split::row_run
+        } else {
+            super::split::row_run_row_major
+        };
+        let (start, length) = run(
+            dense.rows,
+            dense.columns,
+            dense.block_bytes,
+            split.rows.start,
+            split.rows.len(),
+        )?;
+        let share = super::resident::Plane {
+            offset: dense.offset + start as u64,
+            rows: split.rows.len(),
+            groups: split.rows.len() / 32,
+            bytes: length,
+            ..dense
+        };
+        let weights = self.plane_address(plane.offset) + start as u64;
+        let out = split.own + (split.rows.start * 4) as u64;
+        self.muse_head_tiles(share, weights, (out, vocabulary), rows)
     }
 
     /// **The bytes a lone prompt's wide wave maps as the pass scratch record** (its [`WaveSet`], each buffer in the
@@ -4352,9 +4444,16 @@ impl Gemma4Engine {
     /// sequence slices one more each (the records' exchange `2L + l`) and the parity's pad (`3L`), as whole layers.
     /// **The rows of the head each rank of this engine's group computes** ([`gemma4_head_shares`]).
     pub(crate) fn head_shares(&self) -> Option<Vec<std::ops::Range<usize>>> {
+        let muse = self
+            .muse
+            .as_ref()
+            .is_some_and(|muse| muse.head.kind == Kind::Q4);
         gemma4_head_shares(
             self.figures.vocabulary,
-            self.embedding.kind == Kind::Q6 && self.embedding.interleaves(),
+            gemma4_head_tile(
+                muse,
+                self.embedding.kind == Kind::Q6 && self.embedding.interleaves(),
+            ),
             self.ranks,
         )
     }
@@ -6406,9 +6505,24 @@ impl Gemma4Engine {
                 None,
             )?;
             self.muse_activations(normed, (read, hidden), true)?;
-            let head = s(&self.scratch.head);
-            self.muse_product(plane, head, read, true)?;
-            // m · (W h): the head's rows scaled in place
+            // **a split head** ([`HeadSplit`]): this rank's rows of every row read into its buffer of whole rows and every
+            // peer's, the exchange cut; the eight-bit direct product's only, a wider pass or the exact road whole
+            let split = self.head_split.clone().filter(|_| {
+                read <= GEMMA4_HEAD_SPLIT_ROWS && self.frame.is_some() && self.muse_int8()
+            });
+            let head = match &split {
+                Some(split) => {
+                    self.muse_head_rows(plane, split, read, vocabulary)?;
+                    self.send_head_share(split, read, vocabulary)?;
+                    split.own
+                }
+                None => {
+                    let head = s(&self.scratch.head);
+                    self.muse_product(plane, head, read, true)?;
+                    head
+                }
+            };
+            // m · (W h): the head's whole rows scaled in place
             self.scale_add(head, head, None, read * vocabulary, logit_scale)?;
             head
         } else {
@@ -8881,5 +8995,93 @@ mod spread_parts_tests {
         );
         assert!(at > 0);
         assert_eq!(bytes, at + spread_of_programs(8, &[keys.program]));
+    }
+}
+
+#[cfg(test)]
+mod head_split_tests {
+    use super::{
+        gemma4_head_buffer_bytes, gemma4_head_rows_bytes, gemma4_head_shares, gemma4_head_tile,
+    };
+    use crate::kernels::program::Program;
+    use crate::kernels::q4k_int8::{
+        Int8Activations, q4k_int8_direct_with_stride, q4k_int8_product_on,
+    };
+    use crate::kernels::resident::{Kind, row_major};
+
+    /// **Muse Glimmer's untied head splits over a pair in its direct product's 32-row workgroups**: 202,048 rows are
+    /// 6,314 of them, 3,157 a rank, where the tied `Q6_K` head's 128-row tiles do not divide it (so the Q6 rule never
+    /// split it); Gemma 4's tied head keeps its 128-row halves, one card and a head of no tile split nothing, and the
+    /// buffer of whole rows is priced only where the head splits.
+    ///
+    /// **Mutation caught.** Muse's head cut in the Q6 tiles (no share), the Q6 rule taking a Muse model (its shares
+    /// `None`), or the buffer priced for a head that stays whole.
+    #[test]
+    fn muse_glimmers_head_halves_in_whole_direct_workgroups() {
+        assert_eq!(gemma4_head_tile(true, false), Some(32));
+        assert_eq!(gemma4_head_tile(true, true), Some(32));
+        assert_eq!(gemma4_head_tile(false, true), Some(128));
+        assert_eq!(gemma4_head_tile(false, false), None);
+        assert_eq!(
+            gemma4_head_shares(202_048, gemma4_head_tile(true, false), 2),
+            Some(vec![0..101_024, 101_024..202_048])
+        );
+        assert_eq!(gemma4_head_shares(202_048, Some(128), 2), None);
+        assert_eq!(gemma4_head_shares(202_048, Some(32), 1), None);
+        assert_eq!(gemma4_head_shares(202_048, None, 2), None);
+        assert_eq!(
+            gemma4_head_shares(262_144, gemma4_head_tile(false, true), 2),
+            Some(vec![0..131_072, 131_072..262_144])
+        );
+        let buffer = gemma4_head_buffer_bytes(202_048);
+        assert!(buffer >= 64 * 202_048 * 4, "{buffer}");
+        assert_eq!(gemma4_head_rows_bytes(202_048, Some(32), 2), buffer);
+        assert_eq!(gemma4_head_rows_bytes(202_048, None, 2), 0);
+        assert_eq!(gemma4_head_rows_bytes(202_048, Some(32), 1), 0);
+    }
+
+    /// **A share of the head writes its rows at their place in whole rows**: the direct product over a rank's 101,024
+    /// rows runs 3,157 workgroups a token tile and, told the vocabulary, carries it as its output stride beside its 26
+    /// contraction steps; the tiled programs, which read that half as their rows, are refused it.
+    ///
+    /// **Mutation caught.** The stride written over the steps, or a tiled program handed a stride it would read as rows.
+    #[test]
+    fn a_heads_share_writes_whole_rows_apart() {
+        let plane = row_major(0, 101_024, 6656, Kind::Q4);
+        let activations = Int8Activations {
+            codes: 1 << 20,
+            scales: 2 << 20,
+            sums: 3 << 20,
+        };
+        let direct = q4k_int8_product_on(
+            Program::Q4kInt8D16,
+            plane,
+            4 << 20,
+            5 << 20,
+            activations,
+            (16, 1),
+        )
+        .expect("the direct tile");
+        assert_eq!(direct.workgroups, 3157);
+        let word = |dispatch: &crate::kernels::program::Dispatch| {
+            dispatch
+                .arguments
+                .iter()
+                .find(|(at, _)| *at == 24)
+                .map(|(_, word)| *word)
+        };
+        assert_eq!(word(&direct), Some(26 | (101_024 << 32)));
+        let strided = q4k_int8_direct_with_stride(direct, 202_048).expect("the direct tile");
+        assert_eq!(word(&strided), Some(26 | (202_048 << 32)));
+        let tiled = q4k_int8_product_on(
+            Program::Q4kInt8T32,
+            row_major(0, 101_024 - 32, 6656, Kind::Q4),
+            4 << 20,
+            5 << 20,
+            activations,
+            (32, 1),
+        )
+        .expect("a tiled product");
+        assert!(q4k_int8_direct_with_stride(tiled, 202_048).is_none());
     }
 }

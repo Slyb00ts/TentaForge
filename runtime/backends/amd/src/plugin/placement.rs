@@ -1033,15 +1033,11 @@ fn gemma4_tensor_placement(
     let figure = |value: u64| {
         usize::try_from(value).map_err(|_| unanswered("a figure past this platform's word"))
     };
-    // (and its buffer of whole logits rows where the group splits the tied `Q6_K` head: `gemma4_head_shares`)
-    let head_is_q6 = manifest.tensors.iter().any(|tensor| {
-        tensor.name == "token_embd.weight"
-            && tensor.encoding == tenta_execution_artifact::GEMMA4_Q6_K
-    });
+    // (and its buffer of whole logits rows where the group splits the head: `gemma4_head_shares`)
     let exchange = crate::kernels::gemma4::gemma4_group_state_bytes(block.hidden as usize, ranks)
         + crate::kernels::gemma4::gemma4_head_rows_bytes(
             block.vocabulary as usize,
-            head_is_q6,
+            crate::kernels::gemma4::gemma4_manifest_head_tile(repr, manifest),
             ranks,
         );
     // (the release's resident MXFP4 planes, by name: the FP8 prompt holds one reference byte a row of them and splits
@@ -3616,17 +3612,14 @@ mod tests {
                     "{} rank {rank}",
                     shape.layers
                 );
-                // (the group state and, where the tied head is `Q6_K`, its buffer of whole logits rows)
-                let head_is_q6 = manifest.tensors.iter().any(|tensor| {
-                    tensor.name == "token_embd.weight"
-                        && tensor.encoding == tenta_execution_artifact::GEMMA4_Q6_K
-                });
+                // (the group state and, where the group splits the head, its buffer of whole logits rows)
+                let head_tile = crate::kernels::gemma4::gemma4_manifest_head_tile(&wire, &manifest);
                 assert_eq!(
                     placed.exchange_bytes,
                     crate::kernels::gemma4::gemma4_group_state_bytes(block.hidden as usize, 2)
                         + crate::kernels::gemma4::gemma4_head_rows_bytes(
                             block.vocabulary as usize,
-                            head_is_q6,
+                            head_tile,
                             2
                         )
                 );

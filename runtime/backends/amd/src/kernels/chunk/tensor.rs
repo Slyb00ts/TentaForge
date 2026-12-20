@@ -821,7 +821,7 @@ impl NativePrefillEngine {
                 .map_or(0, |rows| rows.size() as u64);
         let priced = crate::kernels::gemma4::gemma4_group_state_bytes(hidden, group.ranks())
             + head.as_ref().map_or(0, |(_, vocabulary)| {
-                crate::kernels::gemma4::gemma4_head_rows_bytes(*vocabulary, true, group.ranks())
+                crate::kernels::gemma4::gemma4_head_buffer_bytes(*vocabulary)
             });
         if held > priced {
             return Err(refused(format!(

@@ -32,7 +32,7 @@ const TILES: [(usize, Program); 4] = [
     (16, Program::Q4kInt8D16),
 ];
 /// Rows one workgroup of the direct product answers (kernel-forge's `q4k_int8::DIRECT_ROWS · DIRECT_WAVES`).
-const DIRECT_ROWS: usize = 32;
+pub(crate) const DIRECT_ROWS: usize = 32;
 
 /// **The tile a pass of `tokens` tokens runs**: the widest whose tokens divide the pass. `None` where `tokens` is not a
 /// nonzero multiple of [`Q4K_INT8_TOKENS`]. Every tile answers a row the same bits, so the choice moves none.
@@ -116,6 +116,23 @@ pub(crate) fn q4k_int8_product(
 
 /// **The product's dispatch on `program`**, one of the tiles' (each answers the same bits): [`q4k_int8_product`]'s, or
 /// a diagnostic's choice.
+/// **The direct product's dispatch with its output rows `stride` logits apart** (a split head's share written at its
+/// place in whole rows, `gemma4::HeadSplit`): the direct program reads the high half of its plane word only as the
+/// distance between two tokens' outputs, so a share of the plane's rows writes each token's row of them at the row's
+/// place; every other program reads that half as its rows, and is answered `None`.
+pub(crate) fn q4k_int8_direct_with_stride(
+    mut dispatch: Dispatch,
+    stride: usize,
+) -> Option<Dispatch> {
+    if dispatch.program != Program::Q4kInt8D16 {
+        return None;
+    }
+    let stride = u32::try_from(stride).ok()?;
+    let word = dispatch.arguments.iter_mut().find(|(at, _)| *at == 24)?;
+    word.1 = (word.1 & u64::from(u32::MAX)) | (u64::from(stride) << 32);
+    Some(dispatch)
+}
+
 pub(crate) fn q4k_int8_product_on(
     program: Program,
     plane: Plane,
