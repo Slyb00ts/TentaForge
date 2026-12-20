@@ -6,7 +6,7 @@
 //              the INT8 road's quality guard over the oracle's quality texts;
 //              a row's bits alone and inside passes of 8 and 32 seats, prompt and decode; a verify pass of a host-made
 //              greedy draft, one seat and eight, each row its solo decode's bits; the architecture's frozen digests and
-//              their writer.
+//              their writer; a diagnostic timing of a decode step by its rows after a 1K context.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test muse_glimmer_step -- --ignored --test-threads=1
 // =============================================================================
 
@@ -1073,4 +1073,58 @@ fn a_seats_bits_are_its_own_beside_and_after_a_packed_burst() {
         &|row| greedy_pick(row, cap),
     );
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// **Diagnostic: a decode step's time by its rows** (ignored: a card and Meta's file; TF-P02-141, the eight-row decode,
+/// `evidence/TF-P02-141/gb10-muse-glimmer-eight-row-decode-20261220.md`): eight seats each written a 1K prompt, then
+/// decode passes of the first `m` seats, `m` from one to eight, three warm steps and 40 timed a count, each step's wall
+/// time from its queue to its settle. Labelled diagnostic: never a gate or a cell figure.
+#[test]
+#[ignore = "a diagnostic: a card and Meta's INT4 Q4_K file"]
+fn decode_step_time_by_rows_after_1k() {
+    const CONTEXT: usize = 1024;
+    const SEATS: usize = 8;
+    const WARM: usize = 3;
+    const TIMED: usize = 40;
+    let image = Image::held();
+    let card = card();
+    let mut engine = image.engine_of(&card, (SEATS, 96, 512), SEATS);
+    for seat in 0..SEATS {
+        let prompt = random_prompt(301 + seat as u32, CONTEXT);
+        for (chunk, tokens) in prompt.chunks(512).enumerate() {
+            engine
+                .step_prompt(&rows_of(seat as u32, tokens, chunk * 512), tokens.len())
+                .expect("a prompt chunk");
+        }
+    }
+    let mut position = [CONTEXT; SEATS];
+    for m in 1..=SEATS {
+        let mut times = Vec::with_capacity(TIMED);
+        for step in 0..WARM + TIMED {
+            let rows: Vec<StepRow> = (0..m)
+                .map(|seat| StepRow {
+                    slot: seat as u32,
+                    token: 1_000 + (seat * 37 + step) as u32,
+                    position: position[seat] as u32,
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            engine.step(&rows, 1).expect("a decode pass");
+            let took = start.elapsed().as_secs_f64() * 1e3;
+            for at in position.iter_mut().take(m) {
+                *at += 1;
+            }
+            if step >= WARM {
+                times.push(took);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        println!(
+            "m={m}: median {:.2} ms, mean {mean:.2}, min {:.2}, max {:.2} ({TIMED} steps)",
+            times[times.len() / 2],
+            times[0],
+            times[times.len() - 1]
+        );
+    }
 }
