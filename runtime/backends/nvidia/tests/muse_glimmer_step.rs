@@ -29,6 +29,9 @@ use tenta_reference::muse_glimmer::{
 };
 use tenta_schedule::shared_kv::RowsRead;
 
+#[path = "support/seat_history.rs"]
+mod seat_history;
+
 /// **Meta's INT4 release as `Q4_K`**, the oracle's reference file (`muse_glimmer_oracle.rs` in `tenta-reference`).
 const MODEL: &str = "muse-glimmer/meta-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 
@@ -1052,4 +1055,22 @@ fn digests(writing: bool) {
         assert_eq!(text, golden, "the digests differ from {}", file.display());
         println!("{} rows match {}", rows.len(), file.display());
     }
+}
+
+/// **A seat's bits are its own beside any burst and after it, whatever the pools and step buffers held** (ignored: a card
+/// and Meta's file; TF-P02-141, `evidence/TF-P02-141/gb10-muse-glimmer-history-bits-20261220.md`): the shared body
+/// ([`seat_history::seats_own_their_bits`]) over nine seats of 96 blocks and passes of four chunks.
+#[test]
+#[ignore = "a card and Meta's INT4 Q4_K file"]
+fn a_seats_bits_are_its_own_beside_and_after_a_packed_burst() {
+    let image = Image::held();
+    let card = card();
+    let cap = image.soft_cap();
+    let failures = seat_history::seats_own_their_bits(
+        "Muse Glimmer",
+        &|| image.engine_of(&card, (9, 96, seat_history::PASS_ROWS), 4),
+        &random_prompt,
+        &|row| greedy_pick(row, cap),
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
 }

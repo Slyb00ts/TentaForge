@@ -2342,6 +2342,24 @@ impl DenseEngine {
         self.tails.zero_past_the_floor()
     }
 
+    /// **Fills every key/value pool, and the step buffers of a program that names them (Muse Glimmer's), with `byte`**
+    /// (a card test's poison, `tests/support/seat_history.rs`): a pass that reads only what its own rows wrote answers
+    /// the same bits after it. The tables, lane origins and the engine's row buffers are kept.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    #[doc(hidden)]
+    pub fn poison_unwritten(&self, byte: u8) -> R<()> {
+        self.card.synchronize().map_err(fail)?;
+        for pool in self.pools.iter().flatten() {
+            pool.fill(byte).map_err(fail)?;
+        }
+        if let DenseProgram::MuseGlimmer(muse) = &self.program {
+            muse.poison_buffers(byte)?;
+        }
+        Ok(())
+    }
+
     /// **Unmaps the pass scratch back to the floor** (after the card's work), its bytes back to `P`; answers them.
     ///
     /// # Errors

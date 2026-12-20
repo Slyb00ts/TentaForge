@@ -41,6 +41,33 @@ impl MuseGlimmerKernels {
     }
 }
 
+impl MuseGlimmerPart {
+    /// **Fills every step buffer but lane 0's origins with `byte`** ([`DenseEngine::poison_unwritten`], a card test's).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(in crate::dense) fn poison_buffers(&self, byte: u8) -> R<()> {
+        let b = &self.buffers;
+        for buffer in [
+            &b.x,
+            &b.update,
+            &b.planes,
+            &b.query,
+            &b.attention,
+            &b.gate_up,
+            &b.codes,
+            &b.sums,
+            &b.scales,
+            &b.maxima,
+            &b.angles,
+            &b.work,
+        ] {
+            buffer.fill(byte).map_err(fail)?;
+        }
+        Ok(())
+    }
+}
+
 impl DenseEngine {
     /// **Queues Muse Glimmer's forward pass** for `m` rows of `per_seat` a seat: [`muse_glimmer_step_plan`]'s launches,
     /// in order, each with its operands; the head's rows as the pass's reading asks (none for [`RowsRead::None`]).

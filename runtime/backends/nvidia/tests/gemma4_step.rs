@@ -33,6 +33,9 @@ use tenta_backend_nvidia::tp::{ExchangeWire, TensorGroup};
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 use tenta_schedule::shared_kv::RowsRead;
 
+#[path = "support/seat_history.rs"]
+mod seat_history;
+
 /// The model file under the test-models directory: E2B, every test's.
 const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
 
@@ -4040,4 +4043,52 @@ fn the_bf16_activations_road_holds_vllms_envelope_bar() {
             "{label}: {bad_flips} pick flips at top-2 margin >= {FLIP_MARGIN}"
         );
     }
+}
+
+/// **A seat's bits are its own beside any burst and after it, whatever the pools held** (ignored: a card and the E2B file;
+/// the 31B NVFP4 release on its served road over E4M3 codes where present on sm_121a; TF-P02-141,
+/// `evidence/TF-P02-141/gb10-muse-glimmer-history-bits-20261220.md`): Muse Glimmer's test's shared body
+/// ([`seat_history::seats_own_their_bits`]) on Gemma 4's program, nine seats of 96 blocks a lane and passes of four
+/// chunks, every pool poisoned before the poisoned lone runs.
+#[test]
+#[ignore = "a card and the E2B file; the 31B NVFP4 release where present"]
+fn a_seats_bits_are_its_own_beside_and_after_a_packed_burst() {
+    let card = card();
+    let mut failures = Vec::new();
+    for model in present(&[MODEL, MODEL_31B_NVFP4]) {
+        let codes = model == MODEL_31B_NVFP4;
+        if codes && target(&card) != Target::Sm121a {
+            println!("skipped: {model} runs on sm_121a alone");
+            continue;
+        }
+        let image = Image::of(model);
+        let limits = EngineLimits {
+            seats: 9,
+            pool_blocks: 9 * image.lanes() * 96,
+            max_blocks: 96,
+            max_rows: seat_history::PASS_ROWS,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let engine_of = || {
+            if codes {
+                image.engine_codes(
+                    &card,
+                    limits,
+                    None,
+                    tenta_device::plugin::repr::precision_role::WEIGHT_COPY_HEAD,
+                )
+            } else {
+                image.engine_with(&card, limits, None)
+            }
+        };
+        failures.extend(seat_history::seats_own_their_bits(
+            model,
+            &engine_of,
+            &prompt,
+            &|row| argmax(row) as u32,
+        ));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
