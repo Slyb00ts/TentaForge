@@ -3108,7 +3108,7 @@ extern "C" fn verify_greedy(
             &widths,
             answers.len,
             None,
-            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+            verify_rows_most(&seat),
         )
         .is_err()
         {
@@ -3141,7 +3141,7 @@ extern "C" fn verify_greedy(
                     &flags,
                     words,
                     records,
-                    tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                    verify_rows_most(&seat),
                     function,
                 )
                 .is_err()
@@ -3323,7 +3323,7 @@ extern "C" fn verify_sampled(
             greedy.len,
             sampled.len,
             None,
-            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+            verify_rows_most(&seat),
         )
         .is_err()
         {
@@ -3360,7 +3360,7 @@ extern "C" fn verify_sampled(
                         records,
                         drawn,
                         true,
-                        tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                        verify_rows_most(&seat),
                         function,
                     )
                     .is_err()
@@ -3488,7 +3488,7 @@ extern "C" fn verify_speculative(
                             drawn,
                             judged,
                             true,
-                            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                            verify_rows_most(&seat),
                             function,
                         )
                         .is_err()
@@ -3845,6 +3845,15 @@ extern "C" fn let_go_drafting(seat: *const SeatContextRepr) -> Status {
 
 /// **ABI 84 `verify_call_rows`**: zero, the default rows a verify call takes, for a workspace the executor admits as
 /// every group 22 word's ([`executor::AmdBackend::verify_call_rows`]).
+/// **The rows one verify call of the seat's model takes** (ABI 84, what [`verify_call_rows`] answers): the default where
+/// the word names no model, which its own admission then refuses.
+fn verify_rows_most(seat: &SeatContextRepr) -> u64 {
+    on_model(seat.model.0.raw, |backend| {
+        Ok(backend.model_verify_rows(seat.model.0.raw))
+    })
+    .unwrap_or(tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS)
+}
+
 extern "C" fn verify_call_rows(workspace: *const SeatContextRepr, out: *mut u64) -> Status {
     core_ffi::guard(|| {
         let workspace = match model_in(workspace) {

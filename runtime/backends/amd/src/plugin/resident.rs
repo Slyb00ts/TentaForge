@@ -571,6 +571,11 @@ impl ResidentEngine {
     }
 }
 
+/// **The rows one verify call of Muse Glimmer takes on one AMD card** (ABI 84): 128, the pass's ceiling, so the R9700
+/// table's eight live seats at sixteen rows each are one call (the coordinator's ruling of 2026-12-20; eight clients
+/// 293.92 t/s over the wall, median 85.16, against 286.13 and 66.84 at 8 rows in one 64-row call,
+/// `evidence/TF-P02-141/amd-muse-glimmer-width-sweep-20261220.md`).
+pub const MUSE_GLIMMER_VERIFY_CALL_ROWS: u64 = 128;
 /// A model this backend holds on the card.
 ///
 /// **Named `LoadedModel` and not `ResidentModel`**, for the reason `chunk::ResidentLayout`'s own
@@ -8551,6 +8556,25 @@ impl LoadedModel {
         Ok(total)
     }
 
+    /// **The rows one verify call of this model takes** (ABI 84): [`MUSE_GLIMMER_VERIFY_CALL_ROWS`] on Muse Glimmer's
+    /// engine whole on one card (its table's eight live seats at sixteen rows each in one call,
+    /// `kernels::dflash::MUSE_GLIMMER_DFLASH_VERIFY`; the engine's head reads up to `GEMMA4_HEAD_ROWS` rows a pass), the
+    /// default on every other model, on a tensor group (where 128 rows moved nothing) and on a span by layers.
+    pub fn verify_call_rows(&self) -> u64 {
+        let muse = !self.tensor
+            && self.stages.is_empty()
+            && matches!(
+                &self.engine,
+                ResidentEngine::Dense(engine)
+                    if engine.gemma4_program().is_some_and(crate::kernels::gemma4::Gemma4Engine::runs_muse)
+            );
+        if muse {
+            MUSE_GLIMMER_VERIFY_CALL_ROWS
+        } else {
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS
+        }
+    }
+
     /// **Ends each named seat's verify, keeping the first `kept` positions of its run** (ABI 20
     /// group 22). Every commit is admitted before any seat moves.
     pub fn commit_verified(&mut self, commits: &[(u32, u64)]) -> AmdPluginResult<usize> {
@@ -8561,12 +8585,12 @@ impl LoadedModel {
     }
 
     fn commit_word(&mut self, commits: &[(u32, u64)]) -> AmdPluginResult<usize> {
-        // the runs one commit names are the model's verify-call rows (ABI 84): the default, which this backend answers
-        if commits.len() as u64 > tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS {
+        // the runs one commit names are the model's verify-call rows (ABI 84)
+        let most = self.verify_call_rows();
+        if commits.len() as u64 > most {
             return Err(AmdPluginRefusal::VerifyRefused(format!(
-                "a commit of {} runs: the model's verify_call_rows is {}",
+                "a commit of {} runs: the model's verify_call_rows is {most}",
                 commits.len(),
-                tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS
             )));
         }
         let mut seen = Vec::with_capacity(commits.len());

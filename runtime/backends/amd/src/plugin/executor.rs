@@ -5150,11 +5150,23 @@ impl AmdBackend {
     }
 
     /// **ABI 84's `verify_call_rows`**: the workspace and its model admitted as every group 22 word's (the context's
-    /// structure, its security and its workspace's ownership), then zero, the default rows one verify call takes: no
-    /// AMD engine verifies wider.
+    /// structure, its security and its workspace's ownership), then the model's rows ([`Self::model_verify_rows`]),
+    /// zero where they are the default.
     pub fn verify_call_rows(&mut self, seat: &SeatContextRepr) -> AmdPluginResult<u64> {
-        self.admit_seat(seat, GroupFunction::VerifyCallRows)?;
-        Ok(0)
+        let model_raw = self.admit_seat(seat, GroupFunction::VerifyCallRows)?;
+        Ok(match self.model_verify_rows(model_raw) {
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS => 0,
+            rows => rows,
+        })
+    }
+
+    /// **The rows one verify call of a model takes** (ABI 84): its resident model's
+    /// ([`crate::plugin::resident::LoadedModel::verify_call_rows`]), the default where none is loaded under `raw`.
+    pub fn model_verify_rows(&mut self, raw: u64) -> u64 {
+        self.resident_model(raw).map_or(
+            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+            |model| model.verify_call_rows(),
+        )
     }
 
     /// **ABI 86's `let_go_drafting`**: the seat admitted as every group 22 word's, then its model's drafters let it go

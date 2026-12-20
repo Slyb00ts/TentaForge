@@ -4049,6 +4049,11 @@ impl Gemma4Engine {
         })
     }
 
+    /// Whether this engine runs Muse Glimmer.
+    pub(crate) const fn runs_muse(&self) -> bool {
+        self.muse.is_some()
+    }
+
     /// **Which passes' products read eight-bit activations** ([`Self::admit_muse_int8`]): neither on a Gemma 4 model.
     pub(crate) fn muse_int8_roads(&self) -> super::precision::TokenInt8 {
         self.muse
