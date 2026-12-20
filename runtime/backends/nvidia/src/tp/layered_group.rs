@@ -260,7 +260,10 @@ pub(crate) fn rank_lanes(
         .map(|rank| {
             // the pool shape's rows (its key-head group's where the group is cut in sequence slices, the model's own
             // where that is one group, a lane cut by key heads read in tiles of the group's table block)
-            super::gemma4_group::rank_heads(&model.shape, rank, ranks)?;
+            // Gemma's program has a stricter admission than the shared pool shape.
+            if whole.gemma4.is_some() {
+                super::gemma4_group::rank_heads(&model.shape, rank, ranks)?;
+            }
             let shape =
                 tenta_tensor_parallel::residency::layered_pool_shape(&whole.shape, rank, ranks)
                     .map_err(|refusal| EngineError(refusal.reason().into()))?;

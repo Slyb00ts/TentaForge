@@ -92,10 +92,6 @@ pub(crate) const MUSE_GLIMMER_RANK_REFUSED: &str = "a Muse Glimmer rank holds it
      its own columns of the output and down products and caches its own key heads: no one-budget pool, no gathered \
      attention and no replicated key head";
 
-/// **The refusal of a group cut in sequence slices** (four cards over Muse Glimmer's two key heads, the grid of ADR-0049
-/// amendment of 2026-12-19) until the program folds its slices.
-pub(crate) const MUSE_GLIMMER_SLICES_REFUSED: &str = "a Muse Glimmer group cut in sequence slices (past two cards over two key heads) is not built yet";
-
 /// The elements a pool row's place is a whole number of.
 const KV_ALIGN_ELEMENTS: u32 = 8;
 
@@ -448,7 +444,7 @@ impl MuseGlimmerShare {
         place.sliced().then(|| super::RankSlice {
             slice: place.slice as u32,
             slices: place.slices as u32,
-            own_first: place.output.start as u32,
+            own_first: (place.output.start - place.query.start) as u32,
             own_heads: self.projected_heads(),
             kinds: [true, true],
         })
@@ -590,7 +586,7 @@ impl MuseGlimmerKernels {
             word_gather: load(kquant_gemm::q4k_embedding_gather(t))?,
             gather_rows: load(elementwise::gather_indexed_rows_f32(t))?,
             gather_last: load(elementwise::gather_last_rows_f32(t))?,
-            head_prep: load(muse_glimmer_kernels::muse_glimmer_head_prep_f32(t))?,
+            head_prep: load(muse_glimmer_kernels::head_prep(t, sliced))?,
             logit_scale: load(muse_glimmer_kernels::muse_glimmer_logit_scale_f32(t))?,
             greedy_pick: load(greedy_pick::greedy_pick_f32(t))?,
             chain_ids: load(elementwise::chain_ids_u32(t))?,
@@ -1104,11 +1100,11 @@ impl LayeredProgram for MuseGlimmerPart {
     }
 
     fn table_block_positions(&self) -> usize {
-        CUDA_POOL_BLOCK_POSITIONS as usize
+        CUDA_POOL_BLOCK_POSITIONS as usize * self.widest_slices()
     }
 
     fn widest_slices(&self) -> usize {
-        1
+        self.share.attention.slices
     }
 
     /// No packed prompt pass while the forward pass is not written.
@@ -1356,8 +1352,7 @@ impl DenseEngine {
     /// **A rank of a tensor group** (`place`, the 3090's groups, ADR-0049 amendment of 2026-12-19): its share of the
     /// heads and the feed-forward ([`MuseGlimmerShare::of`]) over `metadata`, the rank's (its split records the pieces it
     /// holds, its shape its pool's: `tp::layered_group::LayeredRankCut`); its pools whole for the seats, its partial
-    /// sums met at the place's exchange ([`Self::muse_glimmer_group_sum`]). A group cut in sequence slices (four cards
-    /// over two key heads) is refused by name until its fold is built.
+    /// sums met at the place's exchange ([`Self::muse_glimmer_group_sum`]). A sliced rank folds its pair's records before the gate.
     ///
     /// # Errors
     /// Limits that hold no step, metadata without a Muse Glimmer block that admits, a pool whose rows the program does
@@ -1409,10 +1404,6 @@ impl DenseEngine {
                         place.slice,
                         share.rank_slice()
                     )));
-                }
-                // a rank of the grid (past two cards) attends a sequence slice its peer's records are folded with
-                if share.attention.sliced() {
-                    return Err(EngineError(MUSE_GLIMMER_SLICES_REFUSED.to_owned()));
                 }
                 share
             }
@@ -1724,6 +1715,12 @@ mod tests {
             .collect();
         assert_eq!(widths, [4_864, 5_120, 4_864, 5_120]);
         assert_eq!(widths.iter().sum::<u32>(), 19_968);
+        assert_eq!(
+            four.iter()
+                .map(|share| share.rank_slice().unwrap().own_first)
+                .collect::<Vec<_>>(),
+            [0, 8, 0, 8]
+        );
         for share in &four {
             assert_eq!(share.kv_heads(), 1);
             assert_eq!(share.attention.slices, 2);

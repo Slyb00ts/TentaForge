@@ -2205,8 +2205,7 @@ impl DenseEngine {
         )
     }
 
-    /// **The slices of the widest kind's cut** (`Gemma4Part::widest_slices`): one for any program but a sliced Gemma 4
-    /// rank's.
+    /// **The slices of the widest kind's cut** one except on a sliced layered rank.
     #[must_use]
     pub fn widest_slices(&self) -> usize {
         self.program

@@ -161,22 +161,28 @@ type LayerItems = (usize, usize);
 /// ring row), one after the other.
 const RECORD_GROUPS: usize = 2;
 
-/// The dense token head is shared by the solo and TP2 Muse programs.
+/// The dense token head is shared by the solo and grouped Muse programs.
 fn check_group(shape: &DFlashShape, products: DrafterProducts, ranks: usize) -> R<()> {
-    if ranks > 1
-        && (products.token_head || products.token_projections())
-        && !(ranks == 2
-            && products.token_head
-            && products.token_projections()
-            && !shape.has_layer_windows()
-            && shape
-                .selector
-                .is_some_and(|s| s.rank > 0 && s.top_k == top_candidates::CANDIDATES)
-            && shape.radius >= shape.block_size.saturating_sub(1)
-            && draft_contexts::shared_drafter_shape(&layered_shape(shape).0))
+    if ranks <= 1 || !(products.token_head || products.token_projections()) {
+        return Ok(());
+    }
+    crate::tp::admit_ranks(ranks)?;
+    if !shape.kv_heads.is_multiple_of(ranks) {
+        return Err(refused(
+            "a grouped Muse drafter needs whole, unreplicated key-head shares",
+        ));
+    }
+    if !(products.token_head
+        && products.token_projections()
+        && !shape.has_layer_windows()
+        && shape
+            .selector
+            .is_some_and(|s| s.rank > 0 && s.top_k == top_candidates::CANDIDATES)
+        && shape.radius >= shape.block_size.saturating_sub(1)
+        && draft_contexts::shared_drafter_shape(&layered_shape(shape).0))
     {
         return Err(refused(
-            "grouped Muse Glimmer requires two ranks and a sliding Q4_K DFlash 2 drafter with a top-16 selector",
+            "grouped Muse Glimmer requires a sliding Q4_K DFlash 2 drafter with a top-16 selector",
         ));
     }
     Ok(())
@@ -435,6 +441,15 @@ pub(crate) fn drafter_allocations(
         .ok_or_else(|| refused(undivided(shape, ranks)))?;
     let shape = share.shape();
     let layout = DFlashLayout::with_projections(shape, products.projections).map_err(fail)?;
+    if ranks > 1 && products.token_head {
+        if !dk::dflash_paged_attention_fits(shape.heads as u32, shape.kv_heads as u32) {
+            return Err(refused(
+                "the drafter's rank-local attention group does not fit",
+            ));
+        }
+        let whole = DFlashLayout::with_projections(&layered, products.projections).map_err(fail)?;
+        share.copies(&whole, &layout)?;
+    }
     let mut sizes = drafter_buffer_sizes(
         shape,
         products,
@@ -893,7 +908,7 @@ impl LayeredDrafter {
     /// Rank zero holds the head's logits and picks. `products` names how the image holds its projections and whether the
     /// target's head reads codes ([`DrafterProducts`]): a `Q4_K` plane is repacked here into the token tile's one-run
     /// planes in its own place of the image (each smaller than the blocks it came from), and refused by name where a block
-    /// is not one run. A pair repacks the rows and columns of each rank separately.
+    /// is not one run. A group repacks the rows and columns of each rank separately.
     pub(crate) fn new(
         card: &Arc<Card>,
         shape: &DFlashShape,
@@ -3518,7 +3533,7 @@ impl super::DenseEngine {
     ///   exchange, and its draft pass meets its peers at the group's exchange
     ///   ([`TensorGroup::layered_draft`](crate::tp::TensorGroup)). Refused by name for a model whose prefill skips layers.
     /// - **Muse Glimmer's** (ADR-0016 amendment of 2026-12-19): Meta's DFlash 2 drafter (every layer sliding, a selector),
-    ///   its projections Meta's INT4 GGUF's `Q4_K` on the per-token INT8 tile on one card or a pair, or the BF16 assistant's `Q8_0` on one card;
+    ///   its projections Meta's INT4 GGUF's `Q4_K` on the per-token INT8 tile on one card or a group, or the BF16 assistant's `Q8_0` on one card;
     ///   its draft reads the program's raw word rows and its untied head on the token tile ([`Self::muse_glimmer_draft_pass`]).
     ///
     /// Refused by name for any other program and figures that are not the model's. A graph recorded before has no capture in
@@ -4611,40 +4626,53 @@ mod tests {
     /// Compare every rank-local Q4_K row and column range, including the mixed Q8_0
     /// convolution and selector planes, with the artifact's independent copy plan.
     #[test]
-    fn muse_pair_copies_the_artifacts_exact_device_ranges() {
+    fn muse_shares_copy_the_artifacts_exact_device_ranges() {
         let shape = muse_drafter_shape();
         let layout = |s: &DFlashShape| {
             DFlashLayout::with_projections(s, DFlashEncoding::Q4K).expect("Q4_K layout")
         };
         let whole = layout(&shape);
-        for (rank, cut) in tenta_execution_artifact::dflash_rank_shares(&shape, 2)
-            .expect("pair")
-            .iter()
-            .enumerate()
-        {
-            let share = crate::engine::DrafterShare::of(&shape, rank, 2).expect("rank");
-            let local = layout(share.shape());
-            let expected: Vec<_> = whole
-                .rank_copies(&local, cut)
-                .expect("artifact ranges")
-                .into_iter()
-                .filter(|copy| copy.destination < local.device_bytes())
-                .map(|copy| (copy.destination, copy.source, copy.length))
-                .collect();
-            // The artifact orders by destination. The uploader processes matrices before vectors.
-            let mut actual = share.copies(&whole, &local).expect("device ranges");
-            actual.sort_unstable_by_key(|piece| piece.0);
-            assert_eq!(actual.len(), expected.len());
-            for (piece, reference) in actual.iter().zip(expected) {
-                assert_eq!(*piece, reference, "rank {rank}");
+        let pair = tenta_execution_artifact::dflash_rank_shares(&shape, 2).expect("pair");
+        // Take the independent query and key cuts from an even fixture, then
+        // supply the true uneven feed-forward boundaries in 256-column steps.
+        let even = DFlashShape {
+            hidden_dim: 80 * 256,
+            ..shape.clone()
+        };
+        let mut grid = tenta_execution_artifact::dflash_rank_shares(&even, 4).expect("grid");
+        assert_eq!(grid.len(), 4);
+        for (rank, cut) in grid.iter_mut().enumerate() {
+            assert_eq!(cut.query_rows, rank * 1024..(rank + 1) * 1024);
+            assert_eq!(cut.kv_rows, rank * 256..(rank + 1) * 256);
+            let bounds = &[0, 20, 40, 59, 78][rank..=rank + 1];
+            cut.hidden = bounds[0] * 256..bounds[1] * 256;
+        }
+        for cuts in [pair, grid] {
+            for (rank, cut) in cuts.iter().enumerate() {
+                let share =
+                    crate::engine::DrafterShare::of(&shape, rank, cuts.len()).expect("rank");
+                let local = layout(share.shape());
+                let expected: Vec<_> = whole
+                    .rank_copies(&local, cut)
+                    .expect("artifact ranges")
+                    .into_iter()
+                    .filter(|copy| copy.destination < local.device_bytes())
+                    .map(|copy| (copy.destination, copy.source, copy.length))
+                    .collect();
+                // The artifact orders by destination. The uploader processes matrices before vectors.
+                let mut actual = share.copies(&whole, &local).expect("device ranges");
+                actual.sort_unstable_by_key(|piece| piece.0);
+                assert_eq!(actual.len(), expected.len());
+                for (piece, reference) in actual.iter().zip(expected) {
+                    assert_eq!(*piece, reference, "rank {rank}");
+                }
             }
         }
     }
 
     /// **Muse Glimmer's drafter is priced by its own products**: its `Q4_K` image takes less of the card than its `Q8_0`
     /// one, by the two images' difference less the wider per-token codes the `Q4_K` products keep; the `Q8_0` drafter
-    /// keeps the codes of the head's proposal rows, Gemma 4's none; and a `Q4_K` drafter's share of a tensor group is
-    /// refused by name.
+    /// keeps the codes of the head's proposal rows, Gemma 4's none; and grouped Q4_K shares include the head buffers only on rank zero.
     ///
     /// **Mutation caught:** a `Q4_K` image priced at `Q8_0`'s steps, a drafter's per-token codes left out or kept by
     /// Gemma 4's, a TP2 share missing the head charge.
@@ -4691,7 +4719,14 @@ mod tests {
         let rank_price =
             |rank| drafter_device_bytes(&shape, q4k, dims, (rank, 2), false, false).expect("TP2");
         assert!(rank_price(0) > rank_price(1));
-        assert!(drafter_device_bytes(&shape, q4k, dims, (0, 4), false, false).is_err());
+        let prices: Vec<_> = (0..4)
+            .map(|rank| {
+                drafter_device_bytes(&shape, q4k, dims, (rank, 4), false, false).expect("grid")
+            })
+            .collect();
+        assert!(prices[0] > prices[1] && prices[1] > prices[2]);
+        assert_eq!(prices[2], prices[3]);
+        assert!(drafter_device_bytes(&shape, q4k, dims, (0, 3), false, false).is_err());
         assert!(drafter_device_bytes(&shape, q8, dims, (0, 2), false, false).is_err());
     }
 

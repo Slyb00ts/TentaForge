@@ -248,32 +248,41 @@ impl DenseEngine {
                     let [k_pool, v_pool] = &self.pools[layer.slot];
                     let at = layer.offset as usize * muse.element_bytes();
                     let (keys, values) = (view_from(k_pool, at)?, view_from(v_pool, at)?);
+                    let (first, shift) = slice_words.map_or((0, 0), |(_, words)| words);
+                    let args = [
+                        Arg::Ptr(&b.planes),
+                        Arg::Ptr(&layer.query_gain),
+                        Arg::Ptr(&layer.key_gain),
+                        Arg::Ptr(&b.angles),
+                        Arg::Ptr(&b.query),
+                        Arg::View(&keys),
+                        Arg::View(&values),
+                        Arg::Ptr(lanes.table(layer.lane)?),
+                        Arg::Ptr(&io.pos),
+                        Arg::Ptr(lanes.origins(layer.lane)?),
+                        Arg::U32(q_heads),
+                        Arg::U32(kv_heads),
+                        Arg::U32(plane_row),
+                        Arg::U32(muse.pitch),
+                        Arg::U32(head),
+                        Arg::U32(muse.pitch),
+                        Arg::U32(muse.lanes.table_blocks(layer.lane, &self.limits)?),
+                        Arg::U32(u32::from(layer.rotates)),
+                        Arg::U32(muse.rotary_pairs),
+                        f(eps),
+                        Arg::U32(first),
+                        Arg::U32(shift),
+                    ];
+                    let count = if slice_words.is_some() {
+                        args.len()
+                    } else {
+                        args.len() - 2
+                    };
                     launch(
                         &k.head_prep,
                         muse_glimmer_kernels::head_prep_launch_config(m, q_heads, kv_heads)
                             .ok_or("the head preparation's launch")?,
-                        &[
-                            Arg::Ptr(&b.planes),
-                            Arg::Ptr(&layer.query_gain),
-                            Arg::Ptr(&layer.key_gain),
-                            Arg::Ptr(&b.angles),
-                            Arg::Ptr(&b.query),
-                            Arg::View(&keys),
-                            Arg::View(&values),
-                            Arg::Ptr(lanes.table(layer.lane)?),
-                            Arg::Ptr(&io.pos),
-                            Arg::Ptr(lanes.origins(layer.lane)?),
-                            Arg::U32(q_heads),
-                            Arg::U32(kv_heads),
-                            Arg::U32(plane_row),
-                            Arg::U32(muse.pitch),
-                            Arg::U32(head),
-                            Arg::U32(muse.pitch),
-                            Arg::U32(muse.lanes.table_blocks(layer.lane, &self.limits)?),
-                            Arg::U32(u32::from(layer.rotates)),
-                            Arg::U32(muse.rotary_pairs),
-                            f(eps),
-                        ],
+                        &args[..count],
                         stream,
                     )?;
                 }

@@ -5229,13 +5229,13 @@ pub fn paged_flash_fold_slices_f32(target: Target, head_dim: u32) -> Result<PtxK
 mod tests {
     use super::*;
 
-    /// **Every slice form builds for Gemma 4's heads** (256 and 512, both accumulations, on sm_86 and sm_121a): the sliced
+    /// **Every slice form builds for Muse and Gemma 4 heads** (128, 256 and 512, both accumulations, on sm_86 and sm_121a): the sliced
     /// prompt and decode attention, the records combine and the fold. **Mutation.** Leave the records combine out of the
     /// wide plain combine's admission: the 512-wide build is refused.
     #[test]
-    fn every_slice_form_builds_for_gemma4s_heads() {
+    fn every_slice_form_builds_for_layered_heads() {
         for target in [Target::Sm86, Target::Sm121a] {
-            for head in [256, 512] {
+            for head in [128, 256, 512] {
                 for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
                     paged_flash_prompt_split_windowed_sliced_f16(target, head, accumulate)
                         .expect("the sliced prompt form");

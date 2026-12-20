@@ -7762,7 +7762,10 @@ pub(crate) mod drafter_sizing_tests {
                 );
             }
             assert!(group(bf16, 2).is_none());
-            assert!(group(int4, 4).is_none());
+            let grid = group(int4, 4).expect("Muse grid");
+            assert!(grid[0] > grid[1] && grid[1] > grid[2]);
+            assert_eq!(grid[2], grid[3]);
+            assert!(group(int4, 3).is_none());
             let layered = |projections| {
                 tenta_backend_nvidia::dense::drafter_device_bytes(
                     &shape,

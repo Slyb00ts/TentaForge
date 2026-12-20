@@ -1729,6 +1729,35 @@ pub(crate) fn wire_for(ranks: usize, wanted: Option<ExchangeWire>) -> ExchangeWi
     }
 }
 
+/// Admission shared by placement and exchange construction.
+pub(crate) fn admit_ranks(ranks: usize) -> R<()> {
+    if !(2..=MAX_RANKS).contains(&ranks) {
+        return Err(EngineError(format!(
+            "a flag exchange of {ranks} ranks (2 to {MAX_RANKS})"
+        )));
+    }
+    Ok(())
+}
+
+/// Capacity and pairwise stride before allocating any inbox.
+pub(super) fn dimensions(capacity: usize, ranks: usize, variant: Variant) -> R<(u32, u32)> {
+    admit_ranks(ranks)?;
+    let capacity = u32::try_from(capacity).map_err(fail)?;
+    if u64::from(capacity) * 4 * ranks as u64 > u64::from(u32::MAX) {
+        return Err(EngineError(format!(
+            "an inbox of four halves of {capacity} elements overflows its index"
+        )));
+    }
+    let stride = match variant {
+        Variant::Pull => capacity,
+        Variant::Push => {
+            pairwise_steps(0, ranks)?;
+            u32::try_from(push_stride(capacity as usize, ranks)).map_err(fail)?
+        }
+    };
+    Ok((capacity, stride))
+}
+
 /// [`flag_group`] running `variant` with every wait bounded by `budget` nanoseconds and, with
 /// `fault = Some((rank, epoch))`, that rank running no exchange from that epoch on.
 ///
@@ -1748,17 +1777,7 @@ pub(super) fn flag_group_with(
             "the 16-bit exchange is built for the pairwise exchange only".into(),
         ));
     }
-    if !(2..=MAX_RANKS).contains(&ranks) {
-        return Err(EngineError(format!(
-            "a flag exchange of {ranks} ranks (2 to {MAX_RANKS})"
-        )));
-    }
-    let capacity = u32::try_from(capacity).map_err(fail)?;
-    if u64::from(capacity) * 4 * ranks as u64 > u64::from(u32::MAX) {
-        return Err(EngineError(format!(
-            "an inbox of four halves of {capacity} elements overflows its index"
-        )));
-    }
+    let (capacity, stride) = dimensions(capacity, ranks, variant)?;
     for a in cards {
         for b in cards {
             if !Arc::ptr_eq(a, b) {
@@ -1780,13 +1799,6 @@ pub(super) fn flag_group_with(
     let flags: Vec<u64> = owned.iter().map(|(_, flags)| flags.address()).collect();
     let pieces = crate::emitter::kernels::mxfp4_gemm_s8::CANONICAL_PIECES / ranks as u32;
     let scatter_from = scatter_default(ranks);
-    let stride = match variant {
-        Variant::Pull => capacity,
-        Variant::Push => {
-            pairwise_steps(0, ranks)?;
-            u32::try_from(push_stride(capacity as usize, ranks)).map_err(fail)?
-        }
-    };
     cards
         .iter()
         .zip(owned)

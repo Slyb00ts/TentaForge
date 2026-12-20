@@ -46,6 +46,11 @@ const HEAD_THREADS: u32 = 256;
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
 pub fn muse_glimmer_head_prep_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    head_prep(target, false)
+}
+
+/// The sliced form appends the two slice words used by attention and writes only owned KV rows.
+pub(crate) fn head_prep(target: Target, sliced: bool) -> Result<PtxKernel, EmitError> {
     let head = MUSE_GLIMMER_HEAD;
     let mut k = KernelBuilder::new(target, "muse_glimmer_head_prep_h128_f32")?;
     k.exact_block([HEAD_THREADS, 1, 1])?;
@@ -79,6 +84,10 @@ pub fn muse_glimmer_head_prep_f32(target: Target) -> Result<PtxKernel, EmitError
         k.param(name, ArgKind::U32)?;
     }
     k.param("eps", ArgKind::F32)?;
+    if sliced {
+        k.param("slice_first", ArgKind::U32)?;
+        k.param("slice_shift", ArgKind::U32)?;
+    }
     let (planes, q_gain, k_gain, angles, q_out) = (
         k.ld_param("planes")?,
         k.ld_param("q_gain")?,
@@ -121,7 +130,12 @@ pub fn muse_glimmer_head_prep_f32(target: Target) -> Result<PtxKernel, EmitError
     // the head's place among its kind's heads
     k.line(format!("@!{is_query} mov.u32 {index}, {element};"));
     k.line(format!("@{is_value} sub.u32 {index}, {index}, {kv_heads};"));
-    let place = emit_pool_place(&mut k, (row, index), (is_query, is_key), None, false)?;
+    let writes = sliced.then(|| {
+        let owns = k.reg(RegClass::Pred);
+        k.line(format!("setp.eq.u32 {owns}, 0, 0;"));
+        owns
+    });
+    let place = emit_pool_place(&mut k, (row, index), (is_query, is_key), writes, false)?;
     // thread `t < 128` holds element `t`; the others `+0`
     k.line(format!("setp.lt.u32 {live}, {tid}, {head};"));
     k.line(format!("mov.b32 {value}, 0f00000000;"));
@@ -194,6 +208,9 @@ pub fn muse_glimmer_head_prep_f32(target: Target) -> Result<PtxKernel, EmitError
     k.line(format!("and.pred {query_store}, {is_query}, {live};"));
     k.line(format!("not.pred {pool_store}, {is_query};"));
     k.line(format!("and.pred {pool_store}, {pool_store}, {live};"));
+    if let Some(owns) = writes {
+        k.line(format!("and.pred {pool_store}, {pool_store}, {owns};"));
+    }
     k.line(format!("cvt.rn.f16.f32 {half}, {value};"));
     k.line(format!("mad.lo.u32 {count}, {row}, {q_heads}, {index};"));
     k.line(format!("mad.lo.u32 {count}, {count}, {head}, {tid};"));

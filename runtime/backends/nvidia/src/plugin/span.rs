@@ -1522,7 +1522,7 @@ fn seal_gemma4_group<A: NvidiaArena>(
 /// rule's ranges and to its placement, and every link timed.
 ///
 /// # Errors
-/// What the group refuses (four cards, a grid cut in sequence slices; a cut the rule refuses, each by name), a rank that
+/// What the group refuses (an unsupported gather or partition), a rank that
 /// read another figure than its placement, or a driver refusal.
 fn seal_muse_glimmer_group<A: NvidiaArena>(
     cards: &[Arc<Card>],
@@ -1549,7 +1549,12 @@ fn seal_muse_glimmer_group<A: NvidiaArena>(
         .map_err(not_computed)?;
     let shapes = cuts
         .iter()
-        .map(|cut| placement::muse_glimmer_engine_of(&cut.metadata().shape, block))
+        .enumerate()
+        .map(|(rank, cut)| {
+            let share = crate::dense::muse_glimmer::MuseGlimmerShare::of(block, ranks, rank)
+                .map_err(not_computed)?;
+            placement::muse_glimmer_rank_engine(&cut.metadata().shape, block, &share)
+        })
         .collect::<NvidiaResult<Vec<_>>>()?;
     let (host_ranks, names) = placed_ranks(cards, &shapes, &expected);
     let cards: Vec<Arc<Card>> = host_ranks
@@ -1571,7 +1576,12 @@ fn seal_muse_glimmer_group<A: NvidiaArena>(
     .map_err(not_computed)?;
     hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
     eprintln!(
-        "tenta-backend-nvidia muse_glimmer_group ranks={ranks} attention=key-heads cache=f16 weights_held={}",
+        "tenta-backend-nvidia muse_glimmer_group ranks={ranks} attention={} cache=f16 weights_held={}",
+        if tenta_tensor_parallel::residency::layered_slices(&model.shape, ranks) > 1 {
+            "grid"
+        } else {
+            "key-heads"
+        },
         engine
             .weights_on_cards()
             .iter()
@@ -4950,10 +4960,8 @@ pub(crate) fn gemma4_tensor_placement(
 /// exchange's areas (a grid's a row's slice records of its pair peer's heads beside a partial row) and its own program's
 /// working set at the limits the model's load plans (a grid rank's record arrays among its step buffers), every rank's
 /// registered pieces priced on every card, with the rounding of the one allocation its pools are cut from
-/// ([`crate::dense::POOL_ARENA_ROUNDING`]). The `Err` is the reason the group is not run, by name: a size other than 2 or
-/// 4, a grid of more than two slices a key-head group, a cache other than f16, a pass past the engine's, a card of no
-/// target, a plan naming a road the program does not take, or a cut the rule refuses. (A grid's load is refused by name
-/// until its attention runs sliced, `MUSE_GLIMMER_SLICES_REFUSED`.)
+/// ([`crate::dense::POOL_ARENA_ROUNDING`]). The `Err` is the reason the group is not run, by name: an unsupported exchange, a grid of more than two slices a key-head group, a cache other than f16, a pass past the engine's, a card of no
+/// target, a plan naming a road the program does not take, or a cut the rule refuses.
 ///
 /// **On the grid a rank lays its slice's data.** A sliced group's pool is laid by its key-head group's rows
 /// (`layered_pool_shape`: its group's one key head of 128, a row of 128), one rank block of sixteen positions a table
@@ -4967,11 +4975,7 @@ pub(crate) fn muse_glimmer_tensor_placement(
     (card_total, compute_capability, integrated): (Option<u64>, Option<(u32, u32)>, bool),
 ) -> Result<Vec<TensorPlacementRepr>, String> {
     let ranks = query.ranks as usize;
-    if !matches!(ranks, 2 | 4) {
-        return Err(format!(
-            "a tensor group of {ranks} ranks: Muse Glimmer's group runs over 2 or 4 cards"
-        ));
-    }
+    crate::tp::admit_ranks(ranks).map_err(|e| e.0)?;
     if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
         || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
     {
@@ -5002,15 +5006,7 @@ pub(crate) fn muse_glimmer_tensor_placement(
         &tenta_tensor_parallel::residency::ShapeFacts::of_dense(&honest),
     )
     .map_err(|e| e.to_string())?;
-    // the grid's slices of a key-head group: two at most, the pair `{2k, 2k + 1}` the gather by columns moves records
-    // between (ADR-0049 amendment of 2026-12-19, decision 1)
     let slices = tenta_tensor_parallel::residency::layered_slices(&model.shape, ranks);
-    if slices > 2 {
-        return Err(format!(
-            "a Muse Glimmer group of {ranks} cut in {slices} sequence slices a key-head group: the gather by columns \
-             moves records within a pair of ranks alone"
-        ));
-    }
     let whole = placement::muse_glimmer_engine_of(&honest, &block).map_err(|e| e.to_string())?;
     // the limits the model's load plans (`models::plan_workspace`: the whole model's engine shape)
     let limits = placement::working_limits(
@@ -5021,9 +5017,10 @@ pub(crate) fn muse_glimmer_tensor_placement(
         compute_capability,
     )
     .map_err(|e| e.to_string())?;
-    let exchange =
-        crate::tp::muse_glimmer_group::muse_glimmer_exchange_bytes(&whole, &limits, &block, ranks)
-            .map_err(|e| e.0)?;
+    let exchange = crate::tp::muse_glimmer_group::muse_glimmer_exchange_bytes(
+        &whole, &limits, &block, ranks, &model,
+    )
+    .map_err(|e| e.0)?;
     let rows_of = |shape: &tenta_core_types::ModelShape| {
         tenta_pool_runtime::KvRows::of(shape)
             .and_then(|rows| {
@@ -6622,6 +6619,8 @@ mod tests {
         // a slice record row's past a partial row's
         let grid_query = TensorPlacementQueryRepr::new(4, (fp16, fp16), 4, 4096, 256);
         let grid = place(4, fp16).expect("the grid's placement");
+        assert!(place(8, fp16).unwrap_err().contains("4 sequence slices"));
+        crate::tp::layered_group::rank_lanes(&model, &metadata, 4).expect("the grid's lanes");
         tenta_device::plugin::repr::admit_tensor_placement(&grid_query, wire.kv_heads, &grid)
             .expect("the host admits the grid's placement");
         assert_eq!(grid.len(), 4);
