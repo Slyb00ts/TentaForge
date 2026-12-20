@@ -70,7 +70,7 @@ use tenta_pool_runtime::draft_contexts::{
 use super::R;
 use super::gemma4::{Gemma4Part, HEAD_WINDOW_ALIGN};
 use super::layered::{AngleTable, LayeredProgram, rows_view, view};
-use super::muse_glimmer::{MUSE_TILINGS, MuseGlimmerPart, product_tiling};
+use super::muse_glimmer::{MuseGlimmerPart, muse_tilings, product_tiling};
 use crate::driver::{
     Arg, Card, DeviceBuffer, DeviceView, Function, GrowableBuffer, LoadedModule, Stream,
 };
@@ -81,6 +81,7 @@ use crate::emitter::kernels::q4k_token_gemm::{
 };
 use crate::emitter::kernels::{elementwise, greedy_pick, rms_norm, rotary, top_candidates};
 use crate::engine::{EngineError, StepRow, e, f, fail, held, load_kernel, target_of};
+use crate::kernel::Target;
 
 /// **Rows the narrow `f32` capture holds at most** (a decode or verify pass's taps, [`CaptureTo::Narrow`]); a wider pass
 /// captures in half into a prompt slot.
@@ -551,7 +552,7 @@ struct DrafterKernels {
     conv: Option<Function>,
     top: Option<Function>,
     /// **The per-token INT8 road** (`None` for a drafter that keeps no codes): the quantiser and the plain tile reading
-    /// codes at each of Muse Glimmer's tilings (`MUSE_TILINGS`, every tiling the same bits).
+    /// codes at each of Muse Glimmer's tilings on the card's target (`muse_tilings`, every tiling the same bits).
     token: Option<TokenKernels>,
 }
 
@@ -559,6 +560,8 @@ struct DrafterKernels {
 struct TokenKernels {
     quantize: Function,
     tiles: Vec<((u32, usize), Function)>,
+    /// The card's target: the tiling a product of a row count runs (`product_tiling`).
+    target: Target,
 }
 
 impl DrafterKernels {
@@ -567,9 +570,9 @@ impl DrafterKernels {
         let mut keep = Vec::new();
         let token = if tokens {
             let quantize = load_kernel(card, e(q4k_token_quantize(t))?, &mut keep)?;
-            let tiles = MUSE_TILINGS
-                .iter()
-                .map(|&(row_tiles, groups)| {
+            let tiles = muse_tilings(t)
+                .into_iter()
+                .map(|(row_tiles, groups)| {
                     let kernel =
                         q4k_token_gemm(t, row_tiles, groups, TileEpilogue::Plain, TileInput::Codes);
                     Ok((
@@ -578,7 +581,11 @@ impl DrafterKernels {
                     ))
                 })
                 .collect::<R<Vec<_>>>()?;
-            Some(TokenKernels { quantize, tiles })
+            Some(TokenKernels {
+                quantize,
+                tiles,
+                target: t,
+            })
         } else {
             None
         };
@@ -1823,7 +1830,7 @@ impl LayeredDrafter {
             .token
             .as_ref()
             .ok_or_else(|| refused("a drafter with no per-token road"))?;
-        let tiling = product_tiling(rows);
+        let tiling = product_tiling(token.target, rows);
         let (_, kernel) = token
             .tiles
             .iter()

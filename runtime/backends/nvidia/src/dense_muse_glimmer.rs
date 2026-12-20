@@ -107,22 +107,60 @@ const fn runs_row_bytes(k: u32) -> u64 {
     k as u64 / RUN.0 as u64 * (RUN_TILE_BYTES as u64 / 16)
 }
 
-/// **The tilings of the per-token INT8 tile the program loads**, `(row tiles, token groups)`: the sm_86 report's decode
-/// tilings (four row tiles over one or two groups of eight tokens) and its prompt tiling (eight by eight)
-/// (`evidence/TF-P02-141/sm86-q4k-token-tile-*.md`). Every tiling answers the same bits (the tile's integer sums), so the
-/// choice by a pass's rows ([`product_tiling`]) moves no bit.
-pub(crate) const MUSE_TILINGS: [(u32, usize); 3] = [(4, 1), (4, 2), (8, 8)];
+/// **The tilings of the per-token INT8 tile a target's passes run**, `(row tiles, token groups)`, by target: a pass of at
+/// most [`DECODE_TOKENS_MOST`] tokens runs the first step of its target's row whose most tokens reach it, every wider
+/// pass [`PROMPT_TILING`]. Every tiling answers the same bits (the tile's integer sums; `tests/q4k_token_gemm.rs` runs
+/// the tile at every tiling and alone on the card's own target), so the choice by a pass's rows and target
+/// ([`product_tiling`]) moves no bit.
+///
+/// - **sm_86 and sm_89**: four row tiles over one group of eight tokens to eight tokens, over two to sixteen (the sm_86
+///   report, `evidence/TF-P02-141/sm86-q4k-token-tile-*.md`; sm_89 unmeasured, the 3090's row).
+/// - **sm_121a**: two row tiles over two groups at every count to sixteen (the GB10 bench of 2026-12-20 at 1c7230148,
+///   `evidence/TF-P02-141/raw/gb10-table-and-probes-20261220/tiling/bench.txt`, the plain codes tile): at one to eight
+///   tokens `r2_g2` takes 575 to 595 us on the head's quarter (39,936 by 6,656) against `r4_g1`'s 673 to 682, 292 to 297
+///   on the down plane (6,656 by 19,968) against 347 to 368, 114 to 120 on the q|k|v|gate plane (8,704 by 6,656) against
+///   139 to 154 and 2,919 to 2,972 on the untied head (202,048 by 6,656) against 3,449 to 3,529: 16.9 to 31.0 % faster
+///   on every product past the card's cache; at nine to sixteen it is 0.7 to 2.7 % ahead of `r4_g2` on every such
+///   shape. `r4_g4` is behind it on the down and q|k|v|gate planes and level or up to 2.6 % ahead on the head's two
+///   shapes at some counts (8 tokens on its quarter, 12 and 16 on the whole head): one tiling for every product is kept.
+pub(crate) const MUSE_DECODE_TILINGS: [(Target, [DecodeStep; 2]); 3] = [
+    (Target::Sm86, [(8, (4, 1)), (DECODE_TOKENS_MOST, (4, 2))]),
+    (Target::Sm89, [(8, (4, 1)), (DECODE_TOKENS_MOST, (4, 2))]),
+    (
+        Target::Sm121a,
+        [(DECODE_TOKENS_MOST, (2, 2)), (DECODE_TOKENS_MOST, (2, 2))],
+    ),
+];
 
-/// **The tiling of a product over `m` tokens** ([`MUSE_TILINGS`]): one group of eight up to eight tokens, two up to
-/// sixteen, the prompt tile past them.
-pub(crate) const fn product_tiling(m: u32) -> (u32, usize) {
-    if m <= 8 {
-        MUSE_TILINGS[0]
-    } else if m <= 16 {
-        MUSE_TILINGS[1]
-    } else {
-        MUSE_TILINGS[2]
+/// One step of a target's row of [`MUSE_DECODE_TILINGS`]: the most tokens it takes and its `(row tiles, token groups)`.
+pub(crate) type DecodeStep = (u32, (u32, usize));
+
+/// The most tokens of a pass on a decode tiling ([`MUSE_DECODE_TILINGS`]).
+pub(crate) const DECODE_TOKENS_MOST: u32 = 16;
+
+/// The tiling of every pass past [`DECODE_TOKENS_MOST`] tokens: the sm_86 report's prompt tiling (eight by eight).
+pub(crate) const PROMPT_TILING: (u32, usize) = (8, 8);
+
+/// **The tiling of a product over `m` tokens on `target`**: the first step of the target's row of
+/// [`MUSE_DECODE_TILINGS`] whose most tokens reach `m`, [`PROMPT_TILING`] past them.
+pub(crate) fn product_tiling(target: Target, m: u32) -> (u32, usize) {
+    MUSE_DECODE_TILINGS
+        .iter()
+        .find(|(of, _)| *of == target)
+        .and_then(|(_, steps)| steps.iter().find(|(most, _)| m <= *most))
+        .map_or(PROMPT_TILING, |&(_, tiling)| tiling)
+}
+
+/// **Every tiling a pass on `target` runs** ([`product_tiling`] at every token count), each once.
+pub(crate) fn muse_tilings(target: Target) -> Vec<(u32, usize)> {
+    let mut tilings = Vec::new();
+    for m in 1..=DECODE_TOKENS_MOST + 1 {
+        let tiling = product_tiling(target, m);
+        if !tilings.contains(&tiling) {
+            tilings.push(tiling);
+        }
     }
+    tilings
 }
 
 /// **The most tokens of a pass whose gated rows the next product quantises itself** (`TileInput::Rows`, at
@@ -152,22 +190,31 @@ impl MuseTile {
     }
 }
 
-/// **Every tile the program loads**: the plain and the SwiGLU tile reading codes at each of [`MUSE_TILINGS`], the
-/// sigmoid gate's at the decode tiling, and the plain tile reading a gated epilogue's rows at [`ROWS_TILING`].
-pub(crate) const MUSE_TILES: [MuseTile; 8] = [
-    MuseTile::codes(MUSE_TILINGS[0], TileEpilogue::Plain),
-    MuseTile::codes(MUSE_TILINGS[1], TileEpilogue::Plain),
-    MuseTile::codes(MUSE_TILINGS[2], TileEpilogue::Plain),
-    MuseTile::codes(MUSE_TILINGS[0], TileEpilogue::Silu),
-    MuseTile::codes(MUSE_TILINGS[1], TileEpilogue::Silu),
-    MuseTile::codes(MUSE_TILINGS[2], TileEpilogue::Silu),
-    MuseTile::codes(MUSE_TILINGS[0], TileEpilogue::Sigmoid),
-    MuseTile {
+/// **Every tile the program loads on `target`**: the plain and the SwiGLU tile reading codes at each of its tilings
+/// ([`muse_tilings`]), the sigmoid gate's at the tiling of a pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens (one
+/// tiling for all of them on every target, `a_passs_tiling_is_one_the_program_loads`), and the plain tile reading a
+/// gated epilogue's rows at [`ROWS_TILING`].
+pub(crate) fn muse_tiles(target: Target) -> Vec<MuseTile> {
+    let tilings = muse_tilings(target);
+    let mut tiles: Vec<MuseTile> = [TileEpilogue::Plain, TileEpilogue::Silu]
+        .into_iter()
+        .flat_map(|epilogue| {
+            tilings
+                .iter()
+                .map(move |&tiling| MuseTile::codes(tiling, epilogue))
+        })
+        .collect();
+    tiles.push(MuseTile::codes(
+        product_tiling(target, 1),
+        TileEpilogue::Sigmoid,
+    ));
+    tiles.push(MuseTile {
         tiling: ROWS_TILING,
         epilogue: TileEpilogue::Plain,
         input: TileInput::Rows,
-    },
-];
+    });
+    tiles
+}
 
 /// **The rows of a layer's plane a product reads.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,12 +275,12 @@ pub(crate) enum MuseLaunch {
 /// rows and the head (the pick is the engine's). A pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens gates
 /// the attention in the gate rows' epilogue and reads both gated rows by the rows tile; a wider one runs the fused plane
 /// whole, the sigmoid gate's quantiser and the known-maximum quantiser before the codes tile.
-pub(crate) fn muse_glimmer_step_plan(m: u32, layers: usize) -> Vec<MuseLaunch> {
+pub(crate) fn muse_glimmer_step_plan(target: Target, m: u32, layers: usize) -> Vec<MuseLaunch> {
     use MuseLaunch::{
         Attention, Capture, Entry, FoldSlices, GroupSum, HeadPrep, HeadRows, KnownQuantize,
         LogitScale, Product, Sandwich, SigmoidGateQuantize, ZeroMaxima,
     };
-    let tiling = product_tiling(m);
+    let tiling = product_tiling(target, m);
     let codes = |epilogue| MuseTile::codes(tiling, epilogue);
     let rows = MuseTile {
         tiling: ROWS_TILING,
@@ -458,7 +505,7 @@ pub(crate) struct MuseGlimmerLayerPlanes {
     pub(crate) post_feed_forward_norm: DeviceBuffer,
 }
 
-/// **The program's kernels**, every one built for the card's target: the 3090's per-token INT8 tiles ([`MUSE_TILES`])
+/// **The program's kernels**, every one built for the card's target: the per-token INT8 tiles of its target ([`muse_tiles`])
 /// and its quantisers, the word gather of the table's stored rows, the row gathers, the head's multiplier, the pick and
 /// the chained ids, and the layered programs' attention over heads of 128.
 pub(crate) struct MuseGlimmerKernels {
@@ -474,7 +521,7 @@ pub(crate) struct MuseGlimmerKernels {
     pub(crate) sigmoid_gate: Function,
     /// The quantiser of a known maximum: the SwiGLU's rows past [`ROWS_INPUT_TOKENS_MOST`] tokens.
     pub(crate) quantize_known: Function,
-    /// Each of [`MUSE_TILES`].
+    /// Each of [`muse_tiles`] for the card's target.
     pub(crate) tiles: Vec<(MuseTile, Function)>,
     /// The word table's stored `Q4_K` rows gathered as `f32` (`kquant_q4k_gather_f32`).
     pub(crate) word_gather: Function,
@@ -490,6 +537,8 @@ pub(crate) struct MuseGlimmerKernels {
     /// The attention of every layer (heads of 128, 32 over 2 on one card), windowed: a sliding layer at its window, a
     /// full layer at 0.
     pub(crate) attention: FlashDecode,
+    /// The card's target: the tiling a pass of a token count runs ([`product_tiling`]).
+    pub(crate) target: Target,
 }
 
 impl MuseGlimmerKernels {
@@ -512,9 +561,9 @@ impl MuseGlimmerKernels {
             &mut keep,
         )?;
         let mut load = |kernel| load_kernel(card, e(kernel)?, &mut keep);
-        let tiles = MUSE_TILES
-            .iter()
-            .map(|&tile| {
+        let tiles = muse_tiles(t)
+            .into_iter()
+            .map(|tile| {
                 let (
                     (row_tiles, groups),
                     MuseTile {
@@ -546,6 +595,7 @@ impl MuseGlimmerKernels {
             greedy_pick: load(greedy_pick::greedy_pick_f32(t))?,
             chain_ids: load(elementwise::chain_ids_u32(t))?,
             attention,
+            target: t,
             _modules: keep,
         })
     }
@@ -950,7 +1000,7 @@ impl MuseGlimmerPart {
     ) -> R<()> {
         use crate::driver::Arg;
         let tile = MuseTile {
-            tiling: product_tiling(m),
+            tiling: product_tiling(self.kernels.target, m),
             epilogue: TileEpilogue::Plain,
             input: TileInput::Codes,
         };
@@ -1809,18 +1859,41 @@ mod tests {
         assert_eq!(muse_glimmer_gate_up_staging(&constants), 0);
     }
 
-    /// **The tiling of a pass is the measured decode tile to sixteen tokens and the prompt tile past them**, each one
-    /// the program loads.
+    /// **The tiling of a pass is its target's measured decode tile to sixteen tokens and the prompt tile past them**,
+    /// each one the program loads: on sm_86 and sm_89 four row tiles over one group to eight tokens and two to sixteen, on
+    /// sm_121a two over two at every count to sixteen; every pass of at most [`ROWS_INPUT_TOKENS_MOST`] tokens one tiling
+    /// (the sigmoid gate's tile is loaded at it alone).
+    ///
+    /// **Mutation.** Give sm_121a the 3090's row, or end its decode tiling at eight tokens: the sm_121a checks fail.
     #[test]
     fn a_passs_tiling_is_one_the_program_loads() {
-        assert_eq!(product_tiling(1), (4, 1));
-        assert_eq!(product_tiling(8), (4, 1));
-        assert_eq!(product_tiling(9), (4, 2));
-        assert_eq!(product_tiling(16), (4, 2));
-        assert_eq!(product_tiling(17), (8, 8));
-        assert_eq!(product_tiling(2_048), (8, 8));
-        for m in [1, 9, 17] {
-            assert!(MUSE_TILINGS.contains(&product_tiling(m)));
+        for target in [Target::Sm86, Target::Sm89] {
+            assert_eq!(product_tiling(target, 1), (4, 1));
+            assert_eq!(product_tiling(target, 8), (4, 1));
+            assert_eq!(product_tiling(target, 9), (4, 2));
+            assert_eq!(product_tiling(target, 16), (4, 2));
+            assert_eq!(muse_tilings(target), [(4, 1), (4, 2), (8, 8)]);
+        }
+        for m in [1, 4, 5, 8, 9, 16] {
+            assert_eq!(product_tiling(Target::Sm121a, m), (2, 2), "{m}");
+        }
+        assert_eq!(muse_tilings(Target::Sm121a), [(2, 2), (8, 8)]);
+        for target in Target::ALL {
+            assert!(MUSE_DECODE_TILINGS.iter().any(|(of, _)| *of == target));
+            assert_eq!(product_tiling(target, 17), PROMPT_TILING);
+            assert_eq!(product_tiling(target, 2_048), PROMPT_TILING);
+            let tiles = muse_tiles(target);
+            for m in 1..=ROWS_INPUT_TOKENS_MOST {
+                assert_eq!(product_tiling(target, m), product_tiling(target, 1));
+            }
+            for m in [1, 5, 9, 17] {
+                let tiling = product_tiling(target, m);
+                for epilogue in [TileEpilogue::Plain, TileEpilogue::Silu] {
+                    assert!(tiles.contains(&MuseTile::codes(tiling, epilogue)), "{m}");
+                }
+            }
+            // two epilogues at each tiling, the sigmoid gate's and the rows tile
+            assert_eq!(tiles.len(), 2 * muse_tilings(target).len() + 2);
         }
     }
 
@@ -1833,8 +1906,11 @@ mod tests {
     #[test]
     fn a_passs_launches_are_the_chain_at_its_token_count() {
         let layers = 52;
-        for m in [1, 2, 4, 5, 8, 16, 17, 2_048] {
-            let plan = muse_glimmer_step_plan(m, layers);
+        for (target, m) in Target::ALL
+            .into_iter()
+            .flat_map(|target| [1, 2, 4, 5, 8, 16, 17, 2_048].map(|m| (target, m)))
+        {
+            let plan = muse_glimmer_step_plan(target, m, layers);
             let count = |launch: MuseLaunch| plan.iter().filter(|&&l| l == launch).count();
             assert_eq!(plan[0], MuseLaunch::ZeroMaxima, "{m}");
             assert_eq!(count(MuseLaunch::ZeroMaxima), 1);
@@ -1875,7 +1951,7 @@ mod tests {
             assert_eq!(count(MuseLaunch::SigmoidGateQuantize), quantisers, "{m}");
             for launch in &plan {
                 if let MuseLaunch::Product { plane, tile } = *launch {
-                    assert!(MUSE_TILES.contains(&tile), "{m}: {tile:?}");
+                    assert!(muse_tiles(target).contains(&tile), "{m}: {tile:?}");
                     let reads_rows = matches!(plane, MusePlane::Output | MusePlane::Down) && few;
                     assert_eq!(tile.input == TileInput::Rows, reads_rows, "{m}: {plane:?}");
                     let epilogue = match plane {

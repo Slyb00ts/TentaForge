@@ -31,7 +31,7 @@ use tenta_schedule::shared_kv::RowsRead;
 use super::super::layered::{elementwise_config, launch, view, view_from};
 
 impl MuseGlimmerKernels {
-    /// The loaded tile `tile` ([`MUSE_TILES`]).
+    /// The loaded tile `tile` ([`muse_tiles`]).
     fn tile(&self, tile: MuseTile) -> R<&Function> {
         self.tiles
             .iter()
@@ -115,7 +115,7 @@ impl DenseEngine {
         // the rows the head reads: every row of the pass, or each seat's last
         let mut head_rows = m;
         let mut sandwiches = 0_usize;
-        for step in muse_glimmer_step_plan(m, layers) {
+        for step in muse_glimmer_step_plan(k.target, m, layers) {
             let index = (sandwiches / 2).min(layers.saturating_sub(1));
             let layer = muse.layers.get(index).ok_or("a program of no layer")?;
             match step {

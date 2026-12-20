@@ -40,16 +40,19 @@ pub const fn pass_cost_of(target: Target, ranks: usize) -> Option<PassCostRow> {
 ///   chat-8k, 59.69 at a 32,824-token prompt, against 30.82, 30.54 and 47.03 at 8 and 29.60, 27.94 and 36.36 at 4).
 ///   Entry 8 measured: eight clients at the default effort drafted best at 16 rows a seat (231.92 t/s over the wall,
 ///   the median client 110.07, against 225.84 and 84.05 at 12, 218.05 and 65.98 at 8 and 174.22 and 38.29 at 4; the
-///   shared cap's share, about three proposals a seat, read 169.58 and 36.78). Entries 2 to 7 are interpolated between
-///   the measured 1 and 8, both 16: unmeasured.
+///   shared cap's share, about three proposals a seat, read 169.58 and 36.78). Entry 4 measured on the GB10 of
+///   2026-12-20 (`evidence/TF-P02-141/raw/gb10-table-and-probes-20261220/`): four clients at the default effort drafted
+///   best at 16 rows a seat (167.28 t/s over the wall, the median client 100.09, against 165.12 and 91.11 at 12). Entries
+///   2, 3 and 5 to 7 are interpolated between the measured 1, 4 and 8, all 16: unmeasured.
 /// - **Cost.** A lone seat's round time over its rows `w` at 10, 12 and 16 (the products' one tiling past 9 tokens,
 ///   `dense_muse_glimmer::product_tiling`) and three contexts (k = 1.1, 8.2 and 32.9 thousand positions: the prompt and
 ///   half its 256 outputs): 80.2, 80.7, 81.7 ms; 80.7, 83.2, 82.3; 88.1, 88.9, 91.4. Least squares a context gives the
 ///   fixed part 77.70, 79.58 and 82.36 ms and a row 0.250, 0.196 and 0.561 ms; over the contexts the fixed part is
 ///   77.94 ms + 0.1377 ms a thousand positions and a row 0.1798 ms + 0.01108 ms a thousand, so in units of 77.94 ms
 ///   `base_per_k` 0.00177, `row` 0.00231, `row_per_k` 0.000142. The rounds of 4 to 8 rows (84.8 to 89.8 ms at 1K and
-///   8K) run the products' narrower tiling and are left out: a row is nearly free past the round's fixed part, so the
-///   cost narrows only a request whose own acceptance is low.
+///   8K) ran the products' narrower tiling then and are left out (sm_121a's products run one tiling to 16 tokens since,
+///   `dense_muse_glimmer::MUSE_DECODE_TILINGS`): a row is nearly free past the round's fixed part, so the cost narrows
+///   only a request whose own acceptance is low.
 pub const MUSE_GLIMMER_DFLASH_VERIFY: [(Target, [usize; DSPINE_VERIFY_SEATS], PassCost); 1] = [(
     Target::Sm121a,
     [16; DSPINE_VERIFY_SEATS],
