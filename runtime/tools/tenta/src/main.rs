@@ -149,9 +149,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
   --predict <n>      tokens to continue for, through the cache the prompt left
   --max-output-tokens <n>  safety cap on the tokens one request may generate (default: half the
                            served context window; range 1..=window/2)
-  --temperature <t>  what step 19 divides every logit by, in thousandths (`0.7` is `700`). Given
-                     none, the configuration hierarchy answers `1.0` and the core installs the
-                     greedy program, which is what this binary has always done
+  --temperature <t>  what step 19 divides every logit by, in thousandths (`0.7` is `700`), from 0
+                     to 2 as HTTP's `temperature`; `0` is the greedy pick. Given none, the model
+                     file's own `general.sampling.*` defaults answer (greedy where it declares none)
   --top-p <p>        the nucleus mass, greater than 0 and at most 1. A mass of 1 narrows nothing
   --seed <n>         the seed the request's generator is rooted at. Needs --temperature or --top-p:
                      a greedy request draws nothing and reads no seed

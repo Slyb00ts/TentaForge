@@ -3237,6 +3237,7 @@ pub(crate) const AMD_LED_WHOLE_TOKENS: usize = 16_384;
 /// 256 rows, `plugin::prefill_call_rows`), none shorter than a whole chunk (`least` 256: a tail chunk takes a pass of
 /// its own, the program packs equal chunks alone), and no burst is led (`burst_lead` 0, so `led_whole` is never read).
 /// Eight own 1K clients on the GB10: `evidence/TF-P02-141/gb10-muse-glimmer-c8-packing-20261219.md`.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 pub(crate) const NVIDIA_MUSE_GLIMMER_CUT: tenta_serving::concurrent::PackedCut =
     tenta_serving::concurrent::PackedCut {
         runs: 8,

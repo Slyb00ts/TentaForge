@@ -326,6 +326,11 @@ impl RequestedSampling {
 
     /// **What an operator asked for on the command line, validated fail-closed.**
     ///
+    /// **`--temperature 0` is the greedy pick** (the coordinator's ruling of 2026-12-20): with no flag the run takes
+    /// the model file's own `general.sampling.*` defaults (Muse Glimmer and Gemma 4 declare a temperature of 1), so
+    /// zero is how an operator asks a sampled-default model for greedy, as HTTP's `temperature: 0` does. The value is
+    /// admitted by HTTP's own function, `tenta_serving::wire::temperature_milli` (from 0 to 2, finite).
+    ///
     /// Until 2026-08-26 nothing could reach this type from outside: every shipped command passed
     /// [`Self::none`], so `tenta run` and `tenta gate-serving` were answered greedily whatever the
     /// engine could do, and `evidence/TF-P02-034/sampling-on-the-card.md` §7 recorded the
@@ -350,16 +355,16 @@ impl RequestedSampling {
     ) -> io::Result<Self> {
         let temperature_milli = match temperature {
             None => None,
+            // read exactly as written, then admitted by the one definition HTTP's `temperature` is read by
+            // (`tenta_serving::wire::temperature_milli`): `--temperature 0` is the greedy pick, as `temperature: 0`
+            // is, whatever sampling the model file declares
             Some(word) => {
                 let milli = thousandths(word, "--temperature")?;
-                if milli == 0 {
-                    return Err(refused(
-                        "--temperature 0 divides every logit by zero. The greedy program is what \
-                         this binary does with no --temperature at all, so ask for that by \
-                         omitting the flag",
-                    ));
-                }
-                Some(milli)
+                Some(
+                    tenta_serving::wire::temperature_milli(milli as f64 / 1000.0).map_err(
+                        |refusal| refused(&format!("--temperature {word} is refused: {refusal}")),
+                    )?,
+                )
             }
         };
         let top_p_milli = match top_p {
@@ -10927,12 +10932,11 @@ pub(crate) mod tests {
         };
         let capped = run(30.0, RequestedSampling::none()).expect("the file's sampled defaults");
         assert_ne!(capped.sampling_program, "greedy");
+        // `--temperature 0` on a file that declares a temperature of 1 is the greedy program, read from the words
         let greedy = run(
             30.0,
-            RequestedSampling {
-                temperature_milli: Some(0),
-                ..RequestedSampling::none()
-            },
+            RequestedSampling::declared(Some("0"), None, None, None)
+                .expect("--temperature 0 is the greedy pick, not a refusal"),
         )
         .expect("a request with temperature 0 is served");
         assert_eq!(greedy.sampling_program, "greedy");
@@ -13213,15 +13217,14 @@ pub(crate) mod tests {
 
     /// **Nothing in the three flags is clamped into range.**
     ///
-    /// A temperature of zero or below, a mass outside the interval a nucleus lives in, and a seed
+    /// A temperature below zero or past HTTP's ceiling, a mass outside the interval a nucleus lives in, and a seed
     /// on a run that draws nothing: each is a refusal naming the flag and what is wrong with it.
     /// The alternative — moving the value quietly to the nearest legal one — answers a question
     /// nobody put, and the run would report the answer as if it were to the question asked.
     #[test]
     fn a_value_that_is_not_one_is_refused_and_not_clamped() {
         for (temperature, top_p, seed, wanted) in [
-            (Some("0"), None, None, "divides every logit by zero"),
-            (Some("0.000"), None, None, "divides every logit by zero"),
+            (Some("2.5"), None, None, "has to be within [0, 2]"),
             (Some("-0.5"), None, None, "it is negative"),
             (Some("-1"), None, None, "it is negative"),
             (None, Some("0"), None, "is not a nucleus mass"),
@@ -13246,6 +13249,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// **`--temperature` and HTTP's `temperature` carry one value the same way** (the coordinator's ruling of
+    /// 2026-12-20): the CLI's words arrive as the thousandths HTTP's own function makes of the same number
+    /// (`tenta_serving::wire::temperature_milli`, which `wire`'s `a_chat_temperature_is_read_by_the_one_definition`
+    /// holds to the chat body's reading): zero is the greedy pick on both roads, and HTTP's ceiling refuses the CLI's
+    /// value too.
+    #[test]
+    fn the_command_line_and_http_read_a_temperature_alike() {
+        for (word, number) in [
+            ("0", 0.0),
+            ("0.000", 0.0),
+            ("0.7", 0.7),
+            ("1", 1.0),
+            ("2", 2.0),
+        ] {
+            let cli = RequestedSampling::declared(Some(word), None, None, None)
+                .unwrap_or_else(|error| panic!("--temperature {word} was refused: {error}"));
+            let http = tenta_serving::wire::temperature_milli(number)
+                .unwrap_or_else(|refusal| panic!("temperature {number} was refused: {refusal}"));
+            assert_eq!(
+                cli.temperature_milli,
+                Some(http),
+                "--temperature {word} against temperature {number}"
+            );
+        }
+        assert_eq!(
+            RequestedSampling::declared(Some("0"), None, None, None)
+                .expect("zero")
+                .temperature_milli,
+            Some(0)
+        );
+        let past = RequestedSampling::declared(Some("2.001"), None, None, None)
+            .expect_err("past HTTP's ceiling");
+        assert!(past.to_string().contains("--temperature 2.001"), "{past}");
+        assert!(tenta_serving::wire::temperature_milli(2.001).is_err());
+    }
+
     /// **A value the thousandths cannot carry is refused, not rounded to one they can.**
     ///
     /// The configuration hierarchy carries both numbers in thousandths. `0.7005` sits exactly
@@ -13267,7 +13306,7 @@ pub(crate) mod tests {
             ("0.001", 1),
             ("1", 1_000),
             ("1.0", 1_000),
-            ("2.5", 2_500),
+            ("2", 2_000),
             (".5", 500),
             ("0.900", 900),
         ] {

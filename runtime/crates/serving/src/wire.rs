@@ -159,10 +159,7 @@ pub fn read_request(
         request = request.overriding(ConfigKey::MaxTokens, read_count(value, "max_tokens")?);
     }
     if let Some(value) = document.get("temperature") {
-        request = request.overriding(
-            ConfigKey::TemperatureMilli,
-            read_milli(value, "temperature", TEMPERATURE_CEILING)?,
-        );
+        request = request.overriding(ConfigKey::TemperatureMilli, read_temperature(value)?);
     }
     if let Some(value) = document.get("top_p") {
         request = request.overriding(ConfigKey::TopPMilli, read_milli(value, "top_p", 1.0)?);
@@ -719,6 +716,30 @@ fn read_count(value: &JsonValue, field: &'static str) -> ServingResult<u64> {
 /// server runs. The bound here is now the one the **shape** defines and nothing else; what a
 /// deployment will run is `HardSecurityLimits`' answer, and `OverrideExceedsSecurityLimit` names
 /// the limit it compared.
+/// A request's `temperature`, a JSON number, read by [`temperature_milli`].
+fn read_temperature(value: &JsonValue) -> ServingResult<u64> {
+    let JsonValue::Number(number) = value else {
+        return Err(ServingRefusal::RequestFieldWrongType {
+            field: "temperature",
+            expected: "a number",
+        });
+    };
+    temperature_milli(*number)
+}
+
+/// **A request's temperature in the thousandths `ConfigKey::TemperatureMilli` carries**, the one definition every
+/// road reads it by (HTTP's `temperature`, `tenta run`'s `--temperature`): a finite number from 0 to
+/// [`TEMPERATURE_CEILING`], rounded to the thousandth. **Zero is the greedy pick**
+/// (`SamplingProgram::is_greedy`, OpenAI's meaning of `temperature: 0`), whatever the model file's
+/// `general.sampling.*` defaults name; a negative, non-finite or hotter value is refused by name.
+///
+/// # Errors
+///
+/// [`ServingRefusal::RequestFieldOutOfRange`] for a value outside `[0, TEMPERATURE_CEILING]` or not finite.
+pub fn temperature_milli(number: f64) -> ServingResult<u64> {
+    milli_within(number, "temperature", TEMPERATURE_CEILING)
+}
+
 fn read_milli(value: &JsonValue, field: &'static str, highest: f64) -> ServingResult<u64> {
     let JsonValue::Number(number) = value else {
         return Err(ServingRefusal::RequestFieldWrongType {
@@ -726,15 +747,19 @@ fn read_milli(value: &JsonValue, field: &'static str, highest: f64) -> ServingRe
             expected: "a number",
         });
     };
-    if !number.is_finite() || *number < 0.0 || *number > highest {
+    milli_within(*number, field, highest)
+}
+
+fn milli_within(number: f64, field: &'static str, highest: f64) -> ServingResult<u64> {
+    if !number.is_finite() || number < 0.0 || number > highest {
         return Err(ServingRefusal::RequestFieldOutOfRange {
             field,
-            value: *number,
+            value: number,
             lowest: 0.0,
             highest,
         });
     }
-    Ok((*number * 1000.0).round() as u64)
+    Ok((number * 1000.0).round() as u64)
 }
 
 /// Escapes one string as RFC 8259 requires and nothing more.
@@ -1392,10 +1417,7 @@ pub fn read_chat_completions(
     }
 
     if let Some(value) = document.get("temperature") {
-        request = request.overriding(
-            ConfigKey::TemperatureMilli,
-            read_milli(value, "temperature", TEMPERATURE_CEILING)?,
-        );
+        request = request.overriding(ConfigKey::TemperatureMilli, read_temperature(value)?);
     }
     if let Some(value) = document.get("top_p") {
         request = request.overriding(ConfigKey::TopPMilli, read_milli(value, "top_p", 1.0)?);
@@ -2041,5 +2063,52 @@ mod tool_call_wire_tests {
         assert!(last.contains("\"finish_reason\":\"tool_calls\""), "{last}");
         // The id a stream gives a call is the id the single body gives it.
         assert!(frame.contains(&crate::tool_calls::call_identifier(7, 0)));
+    }
+}
+
+#[cfg(test)]
+mod temperature_wire_tests {
+    use super::*;
+
+    /// **A chat body's `temperature` is read by [`temperature_milli`]**, the definition `tenta run`'s
+    /// `--temperature` is admitted by too (`the_command_line_and_http_read_a_temperature_alike` in the binary):
+    /// zero arrives as zero thousandths, the greedy pick, and a value past the ceiling is refused on both.
+    #[test]
+    fn a_chat_temperature_is_read_by_the_one_definition() {
+        let read = |number: &str| {
+            let body = format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"temperature":{number}}}"#
+            );
+            read_chat_completions(
+                body.as_bytes(),
+                PresentedCredential::presented("secret"),
+                &GrammarLimits::strict(),
+            )
+            .map(|intake| {
+                intake
+                    .request()
+                    .overrides()
+                    .iter()
+                    .find(|(key, _)| *key == ConfigKey::TemperatureMilli)
+                    .map(|(_, milli)| *milli)
+            })
+        };
+        for (word, number) in [
+            ("0", 0.0),
+            ("0.0", 0.0),
+            ("0.7", 0.7),
+            ("1", 1.0),
+            ("2.0", 2.0),
+        ] {
+            assert_eq!(
+                read(word).expect("a temperature in range"),
+                Some(temperature_milli(number).expect("in range")),
+                "temperature {word}"
+            );
+        }
+        assert_eq!(read("0").expect("zero"), Some(0));
+        assert!(read("2.001").is_err() && temperature_milli(2.001).is_err());
+        assert!(read("-0.5").is_err() && temperature_milli(-0.5).is_err());
+        assert!(temperature_milli(f64::NAN).is_err() && temperature_milli(f64::INFINITY).is_err());
     }
 }
