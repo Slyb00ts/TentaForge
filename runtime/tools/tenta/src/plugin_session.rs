@@ -908,19 +908,26 @@ fn explain_refusal(
     device: &DeviceFront,
     error: io::Error,
 ) -> io::Error {
+    match recorded_reason(execution, device) {
+        Some(reason) => io::Error::other(format!("{error} ({reason})")),
+        None => error,
+    }
+}
+
+/// **The reason the backend recorded for its last refusal on `device`** (ABI 42 group 39), as a line prints it:
+/// `reason <code>: <detail>`; `None` where the backend declares no `refusal-reason` or recorded none. Read it right after
+/// the refused word: the device's next word writes the next record.
+fn recorded_reason(execution: &ExecutionFront, device: &DeviceFront) -> Option<String> {
     use tenta_serving::plugin::RefusalReasonRepr as Reason;
     if !declares_refusal_reason(execution, device) {
-        return error;
+        return None;
     }
-    let Ok(record) = execution.refusal_reason(device) else {
-        return error;
-    };
+    let record = execution.refusal_reason(device).ok()?;
     match (Reason::code_name(record.code), record.text()) {
-        (Some(name), Some(detail)) if record.code != Reason::NONE => io::Error::other(format!(
-            "{error} (reason {name}: {})",
-            quoted_detail(detail)
-        )),
-        _ => error,
+        (Some(name), Some(detail)) if record.code != Reason::NONE => {
+            Some(format!("reason {name}: {}", quoted_detail(detail)))
+        }
+        _ => None,
     }
 }
 
@@ -5709,6 +5716,14 @@ impl PluginHost {
         refusal: &tenta_serving::plugin::PluginRefusal,
     ) -> io::Error {
         use tenta_serving::plugin::KvBlockBytesRepr as Kv;
+        // **the plugin's own sentence** (group 39), read before the shape is asked alone below, whose word writes the next
+        // record; only for a refusal the plugin answered (one the host's adapter made left an earlier word's record)
+        let reason = matches!(
+            refusal,
+            tenta_serving::plugin::PluginRefusal::PluginRefused { .. }
+        )
+        .then(|| recorded_reason(&self.execution, device))
+        .flatten();
         let invalid = matches!(
             refusal,
             tenta_serving::plugin::PluginRefusal::PluginRefused {
@@ -5728,6 +5743,7 @@ impl PluginHost {
             asked,
             refusal,
             shape_alone.as_ref(),
+            reason.as_deref(),
         )
     }
 
@@ -9789,6 +9805,7 @@ impl PluginSession {
                     held.seat_ask(chosen, seats as usize, &kv_block_bytes_by_card)
                 }))
                 .with_drafter_attached(drafter.is_some())
+                .with_drafter_named(drafter.as_ref().map(|held| held.entry.id))
                 .with_whole_block_drafter(drafter.as_ref().map_or(0, HeldDrafter::whole_block))
                 // the verify width tables and cost are the pass rules' (`backend::pass_rules`, ADR-0069 step 6 S6-1a)
                 .with_timing_free_policy(member_relay.is_some());
@@ -10249,7 +10266,28 @@ fn encoding_name(tag: u32) -> String {
 ///
 /// Any refusal other than `INVALID` (a busy, draining or lost device, a panic, a transport fault)
 /// is passed on as it was.
+///
+/// **Every line ends with the backend's own sentence** (`reason`, its group 39 record of the refused word, ABI 42) where
+/// it recorded one, whole: a refusal by name (NVIDIA's `MUSE_GLIMMER_EXACT_REFUSED` under `--decode-precision exact`)
+/// reaches the operator as the backend wrote it, not as a status (TF-P02-141).
 fn placement_refusal_cause(
+    backend: &str,
+    doing: &str,
+    shape: &ModelShapeRepr,
+    asked: PlacementAsked,
+    refusal: &tenta_serving::plugin::PluginRefusal,
+    shape_alone: Option<&Result<(), tenta_serving::plugin::PluginRefusal>>,
+    reason: Option<&str>,
+) -> io::Error {
+    let said = placement_refusal_said(backend, doing, shape, asked, refusal, shape_alone);
+    match reason {
+        Some(reason) => io::Error::other(format!("{said} ({reason})")),
+        None => said,
+    }
+}
+
+/// [`placement_refusal_cause`]'s line before the backend's own sentence.
+fn placement_refusal_said(
     backend: &str,
     doing: &str,
     shape: &ModelShapeRepr,
@@ -11263,6 +11301,48 @@ mod tests {
         shape
     }
 
+    /// **A placement refused by name carries the backend's sentence whole** (TF-P02-141, the refusal gap): the working
+    /// set NVIDIA refuses for Muse Glimmer under `--decode-precision exact` reaches the start's error as the backend
+    /// recorded it (group 39), after the host's own line, on every road of the cause (a working set of a shape that runs,
+    /// a busy device passed on); with no record the line is the host's alone.
+    ///
+    /// **Mutation caught:** the record dropped from any branch, or cut.
+    #[test]
+    fn a_placement_refused_by_name_carries_the_backends_sentence_whole() {
+        use tenta_serving::plugin::PluginRefusal;
+        let shape = qwen35_08b_shape();
+        let sentence = "reason other: Muse Glimmer's exact products are not run on this road: its INT8 products                         are; drop --decode-precision exact";
+        let asked = super::PlacementAsked::WorkingSet {
+            seats: 8,
+            positions: 8_192,
+            chunk: 256,
+        };
+        let cause = |status, alone: Option<&Result<(), PluginRefusal>>, reason| {
+            super::placement_refusal_cause(
+                "nvidia",
+                "sizing the working set of model `muse`",
+                &shape,
+                asked,
+                &PluginRefusal::PluginRefused {
+                    function: GroupFunction::WorkingSetBytes,
+                    status,
+                },
+                alone,
+                reason,
+            )
+            .to_string()
+        };
+        for (status, alone) in [(Status::INVALID, Some(&Ok(()))), (Status::BUSY, None)] {
+            let text = cause(status, alone, Some(sentence));
+            assert!(text.ends_with(&format!("({sentence})")), "{text}");
+            assert!(
+                text.starts_with("sizing the working set of model `muse`"),
+                "{text}"
+            );
+            assert!(!cause(status, alone, None).contains("reason other"));
+        }
+    }
+
     /// **A placement word refused `INVALID` reads as the backend running no engine for the shape
     /// only when the shape alone is refused too** (TF-P02-077 review M-6 and its second review's
     /// R2-M1): `tenta run` with a Qwen3.5 0.8B on the AMD backend is refused before any load naming
@@ -11292,6 +11372,7 @@ mod tests {
                 asked,
                 refusal,
                 alone,
+                None,
             )
             .to_string()
         };

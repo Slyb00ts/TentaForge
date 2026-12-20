@@ -3636,6 +3636,11 @@ pub struct AdapterModelStepExecutor {
     /// crosses as `PluginRefused` with `BUSY` too, and what ends the asking is the fenced adapter refusing the next
     /// word before the backend; a worker's bridged `BUSY` arrives as another variant and gives the drafter up.
     draft_busy: std::cell::Cell<bool>,
+    /// **The model's drafts, answered and refused** ([`crate::draft_refusals`]): its first refused draft is named once on
+    /// stderr, and once that its speculation is prompt-lookup drafting where its drafter answered none.
+    draft_refusals: crate::draft_refusals::DraftRefusals,
+    /// [`Self::with_drafter_named`]: the attached drafter's id, which those lines name.
+    drafter_name: Option<String>,
     /// [`Self::with_drafter_seat_ask`]: the pool blocks whose room a drafting seat's records take, and the rings.
     drafter_seat_ask: Option<(usize, usize)>,
     /// **Whether this executor's seats share prompt prefix blocks** (ABI 26 group 28, ADR-0052):
@@ -4324,6 +4329,8 @@ impl AdapterModelStepExecutor {
             reserve_record: RefCell::new(None),
             reserve_answer: Cell::new(None),
             draft_busy: std::cell::Cell::new(false),
+            draft_refusals: crate::draft_refusals::DraftRefusals::default(),
+            drafter_name: None,
             drafter_seat_ask: None,
             sharing_offered: false,
             own_end_offered: false,
@@ -9231,6 +9238,38 @@ impl AdapterModelStepExecutor {
         self
     }
 
+    /// **Names the attached drafter** (its catalogue id): the lines a refused draft prints name it
+    /// ([`crate::draft_refusals`]).
+    #[must_use]
+    pub fn with_drafter_named(mut self, name: Option<&str>) -> Self {
+        self.drafter_name = name.map(str::to_owned);
+        self
+    }
+
+    /// **Notes a draft word's outcome for the model** ([`crate::draft_refusals`]): an answer, or a refusal other than
+    /// the ordinary `BUSY` (the round's, never the request's), whose sentence `refused` is; the first refusal's line and
+    /// the prompt-lookup line go to stderr once each.
+    fn note_draft(&mut self, outcome: Result<(), (&PluginRefusal, &ServingRefusal)>) {
+        let sentence = match outcome {
+            Ok(()) => None,
+            Err((
+                PluginRefusal::PluginRefused {
+                    status: tenta_device::plugin::Status::BUSY,
+                    ..
+                },
+                _,
+            )) => return,
+            Err((_, refused)) => Some(refused.to_string()),
+        };
+        let drafter = self.drafter_name.as_deref().unwrap_or("unnamed");
+        for line in self
+            .draft_refusals
+            .noted(sentence.as_deref().map_or(Ok(()), Err), drafter)
+        {
+            eprintln!("{line}");
+        }
+    }
+
     /// **Says a drafter model is attached to this executor's model** (TF-P02-021): the
     /// composition root calls it after `attach_drafter` succeeded. Ignored unless the backend
     /// declares both `speculative-verify` and `speculative-draft`.
@@ -10313,7 +10352,17 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 started.elapsed(),
             );
         }
-        let written = answer.map_err(|refusal| self.plugin_step_refusal("a draft", &refusal))?;
+        let written = match answer {
+            Ok(written) => {
+                self.note_draft(Ok(()));
+                written
+            }
+            Err(refusal) => {
+                let refused = self.plugin_step_refusal("a draft", &refusal);
+                self.note_draft(Err((&refusal, &refused)));
+                return Err(refused);
+            }
+        };
         if gate_trace() {
             eprintln!("tenta drafter_asked limit={limit} written={written}");
         }
@@ -10371,8 +10420,14 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 self.speculative_offered = Some(false);
                 return self.draft(slot, last_token, limit);
             }
-            answer => {
-                answer.map_err(|refusal| self.plugin_step_refusal("a drawn draft", &refusal))?
+            Ok(written) => {
+                self.note_draft(Ok(()));
+                written
+            }
+            Err(refusal) => {
+                let refused = self.plugin_step_refusal("a drawn draft", &refusal);
+                self.note_draft(Err((&refusal, &refused)));
+                return Err(refused);
             }
         };
         self.speculative_offered = Some(true);
