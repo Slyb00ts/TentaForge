@@ -17730,6 +17730,26 @@ struct Speculation {
     sampler: Option<crate::sampling::OrderedSampling>,
 }
 
+/// A gather can replace an undispatched round, even with no gate. The claim runs after
+/// the driver clears the gate and must keep this request's gathered width, including zero.
+fn table_choice(
+    chosen: &std::cell::Cell<Option<(u64, usize, bool)>>,
+    position: u64,
+    limit: usize,
+    gate: Option<usize>,
+    gathering: bool,
+) -> usize {
+    if !gathering
+        && let Some((at, length, _)) = chosen.get()
+        && at == position
+    {
+        return length.min(limit);
+    }
+    let length = gate.unwrap_or(limit).min(limit);
+    chosen.set(Some((position, length, false)));
+    length
+}
+
 impl Speculation {
     /// The token the request selects from `row` at generation position `at`.
     fn selects(
@@ -18812,7 +18832,7 @@ impl ExecutorBackend {
         (prompt, position): (u64, u64),
         continuation: &[u32],
         prices: impl FnOnce() -> ((Option<f64>, f64), bool),
-        gate: Option<usize>,
+        (gate, gathering): (Option<usize>, bool),
         (lane, table_plain): (bool, bool),
     ) -> usize {
         if speculation.batched && !speculation.verifies && speculation.tally.live.get() > 1 {
@@ -18893,7 +18913,7 @@ impl ExecutorBackend {
         let lone_beside_prompts = live <= 1 && speculation.tally.prompts_waiting.get() > 0;
         // (where the gate budgeted the round, a seat drafts what it was given, none a plain step)
         if speculation.verifies && fixed.is_some() && !lone_beside_prompts {
-            return gate.map_or(limit, |gated| gated.min(limit));
+            return table_choice(&speculation.chosen, position, limit, gate, gathering);
         }
         if speculation.verifies {
             // **The round gate made the round a plain step** (TF-P02-130): what it serves against
@@ -19055,7 +19075,7 @@ impl ExecutorBackend {
     /// the executor drafts (TF-P02-021) — asked once per position and token, whoever asks — and
     /// prompt lookup over the prompt and the continuation otherwise, or when the drafter cannot
     /// draft here; capped by [`Self::draft_limit`]. Empty when the request may not speculate here.
-    fn draft_of(&self, position: u64, continuation: &[u32]) -> Vec<u32> {
+    fn draft_of(&self, position: u64, continuation: &[u32], gathering: bool) -> Vec<u32> {
         let draft = 'draft: {
             let Some(speculation) = self.speculation.as_ref() else {
                 break 'draft Vec::new();
@@ -19176,7 +19196,7 @@ impl ExecutorBackend {
                 (self.prompt_tokens, position),
                 continuation,
                 || ((self.row_cost(), self.fixed_cost()), self.round_probe_due()),
-                speculation.tally.gated_length(self.slot),
+                (speculation.tally.gated_length(self.slot), gathering),
                 (
                     speculation.tally.holds_lane(self.slot),
                     speculation.tally.table_plain(self.slot),
@@ -20227,7 +20247,7 @@ impl FlowBackend for ExecutorBackend {
         if request != self.request {
             return Ok(Vec::new());
         }
-        let draft = self.draft_of(position, continuation);
+        let draft = self.draft_of(position, continuation, false);
         if let (false, Some(previous), Some(speculation)) = (
             draft.is_empty(),
             continuation.last().copied(),
@@ -20296,7 +20316,7 @@ impl FlowBackend for ExecutorBackend {
     /// The hint beside [`Self::pending_decode`]: what [`Self::propose`] would draft at this
     /// position, so a driver can verify every seat's draft in one pass.
     fn pending_draft(&self, position: u64, continuation: &[u32]) -> Vec<u32> {
-        let draft = self.draft_of(position, continuation);
+        let draft = self.draft_of(position, continuation, true);
         // **Whether the next step may be answered with the device's pick** (ADR-0063): the program selects only the
         // peak, and the seat is not mid-walk (no verified rows pending) and has nothing drafted for it, so its step is a
         // plain one and nothing after it reads its row. Said where the gather has just asked what the seat would draft,
@@ -35174,6 +35194,65 @@ mod adaptive_draft_tests {
             )),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn a_table_claim_keeps_the_last_gather_for_this_request_and_position() {
+        let tally = std::rc::Rc::new(super::SpeculationTally::default());
+        tally.live.set(2);
+        *tally.verify_rows.borrow_mut() = vec![16, 16];
+        let request = || super::Speculation {
+            drafter: tenta_speculative::LookupDrafter::DEFAULT,
+            max_tokens: 32,
+            tally: tally.clone(),
+            batched: true,
+            verifies: true,
+            drafting: true,
+            drafter_answered: true.into(),
+            acceptance: None,
+            probe: Default::default(),
+            chosen: Default::default(),
+            lane_denied: Default::default(),
+            drafted: Default::default(),
+            beside: Default::default(),
+            drafter_refused: Default::default(),
+            lookup_chosen: Default::default(),
+            asked: Default::default(),
+            shape: Default::default(),
+            lookup_record: Default::default(),
+            drafter_record: Default::default(),
+            proposed: None,
+            verified: Default::default(),
+            sampler: None,
+        };
+        let limit = |seat: &super::Speculation, position: usize, gate, gathering, lane, cut| {
+            super::ExecutorBackend::draft_limit(
+                seat,
+                (100, position as u64),
+                &vec![1; position],
+                || panic!("a table choice needs no price"),
+                (gate, gathering),
+                (lane, cut),
+            )
+        };
+        let seat = request();
+        let gather = |gate| limit(&seat, 1, gate, true, true, false);
+        let claim = || limit(&seat, 1, None, false, true, false);
+        assert_eq!(gather(Some(3)), 3);
+        assert_eq!(claim(), 3);
+        assert_eq!(gather(Some(0)), 0);
+        assert_eq!(claim(), 0);
+        assert_eq!(gather(None), 15, "ungated regather");
+        assert_eq!(claim(), 15);
+        assert_eq!(limit(&seat, 1, None, true, true, true), 0);
+        assert_eq!(claim(), 0, "table cut");
+        assert_eq!(gather(Some(4)), 4);
+        assert_eq!(limit(&seat, 1, Some(4), true, false, false), 0);
+        assert_eq!(gather(Some(4)), 0, "lane denial lasts for the position");
+        assert_eq!(claim(), 0);
+        assert_eq!(limit(&seat, 2, None, false, true, false), 15);
+        assert_eq!(limit(&request(), 1, None, false, true, false), 15);
+        assert_eq!(limit(&seat, 29, Some(8), true, true, false), 2);
     }
 
     /// **The card's verify width table decides a DSpine run's rows** (TF-P02-104 S4, window
