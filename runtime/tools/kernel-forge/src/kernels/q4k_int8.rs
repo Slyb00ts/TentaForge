@@ -124,7 +124,7 @@ const _: () = {
 };
 
 /// The programs, by kernel-forge name, file and emitter stem: the quantizer, then a product a tile.
-pub const PRODUCTS: [(&str, Option<usize>, &str, &str); 5] = [
+pub const PRODUCTS: [(&str, Option<usize>, &str, &str); 9] = [
     (
         "q4k-int8-quantize",
         None,
@@ -150,6 +150,30 @@ pub const PRODUCTS: [(&str, Option<usize>, &str, &str); 5] = [
         "q4k_int8_t128",
     ),
     (
+        "q4k-int8-compact",
+        None,
+        "q4k_int8_compact_gfx1201_v1.s",
+        "q4k_int8_compact",
+    ),
+    (
+        "q4k-int8-c32",
+        Some(0),
+        "q4k_int8_c32_gfx1201_v1.s",
+        "q4k_int8_c32",
+    ),
+    (
+        "q4k-int8-c64",
+        Some(1),
+        "q4k_int8_c64_gfx1201_v1.s",
+        "q4k_int8_c64",
+    ),
+    (
+        "q4k-int8-c128",
+        Some(2),
+        "q4k_int8_c128_gfx1201_v1.s",
+        "q4k_int8_c128",
+    ),
+    (
         DIRECT_NAME,
         None,
         "q4k_int8_d16_gfx1201_v1.s",
@@ -168,13 +192,17 @@ pub const DIRECT_DEPTH: usize = 3;
 /// The source of a program of [`PRODUCTS`] by its kernel-forge name.
 #[must_use]
 pub fn source(kernel: &str) -> Option<(String, &'static str)> {
+    if kernel == "q4k-int8-repack" {
+        return Some((repack(), "q4k_int8_repack_gfx1201_v1.s"));
+    }
     PRODUCTS
         .iter()
         .find(|(name, ..)| *name == kernel)
         .map(|(name, tile, file, _)| {
+            let compact = name.starts_with("q4k-int8-c");
             let text = match tile {
-                Some(n) => write(TILES[*n], file),
-                None if *name == DIRECT_NAME => write_direct(file),
+                Some(n) => write(TILES[*n], file, compact),
+                None if compact || *name == DIRECT_NAME => write_direct(file, compact),
                 None => write_quantize(),
             };
             (text, *file)
@@ -376,7 +404,7 @@ pub fn write_quantize() -> String {
 /// row-group shift, `0x30` the token scales, `0x48` the superblock sums, `0x6c`/`0x70` the pair's mirror. Grid:
 /// `rows / 128` times the token tiles.
 #[allow(clippy::too_many_lines)]
-pub fn write(tile: Tile, file: &str) -> String {
+pub fn write(tile: Tile, file: &str, compact: bool) -> String {
     let (tm, tn, rw) = (tile.tm, tile.tn, tile.row_waves);
     let n_acc = 8 * tm * tn;
     let acc = |i: usize, j: usize| 8 + 8 * (i * tn + j);
@@ -426,9 +454,15 @@ pub fn write(tile: Tile, file: &str) -> String {
         ),
     );
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
-    out.line(&format!(
-        "s_load_dword s12, s[0:1], {TOKEN_TILES_ARGUMENT:#x}"
-    ));
+    if compact {
+        out.line(&format!(
+            "s_load_dwordx2 s[12:13], s[0:1], {TOKEN_TILES_ARGUMENT:#x}"
+        ));
+    } else {
+        out.line(&format!(
+            "s_load_dword s12, s[0:1], {TOKEN_TILES_ARGUMENT:#x}"
+        ));
+    }
     out.line(&format!(
         "s_load_dword s14, s[0:1], {GROUP_SHIFT_ARGUMENT:#x}"
     ));
@@ -464,34 +498,68 @@ pub fn write(tile: Tile, file: &str) -> String {
     out.line("v_readfirstlane_b32 s20, v6");
     out.line(&format!("s_mul_i32 s19, s18, {GROUP_ROWS}"));
     out.line(&format!("s_mul_i32 s21, s20, {}", tile.tokens));
-    out.comment("the plane's strides: a group of 1 << shift rows holds its superblocks together");
-    out.line(&format!("s_mul_i32 s22, s10, {STEP_BYTES}"));
-    out.line("s_lshl_b32 s22, s22, s14");
-    out.line(&format!("s_lshl_b32 s23, {STEP_BYTES}, s14"));
-    out.line("s_lshl_b32 s24, 1, s14");
-    out.line("s_add_i32 s24, s24, -1");
-    out.comment("the staging thread: row t % 128, the chunk's half t / 128 (wave-uniform: s29)");
-    out.line("s_lshr_b32 s29, s28, 2");
-    out.line("v_and_b32 v5, 127, v0");
-    out.line("v_add_u32 v6, s19, v5");
-    out.line("v_lshrrev_b32 v7, s14, v6");
-    out.line(&format!("v_mul_lo_u32 v{w_off}, s22, v7"));
-    out.line("v_and_b32 v7, s24, v6");
-    out.line(&format!("v_mul_u32_u24 v7, {STEP_BYTES}, v7"));
-    out.line(&format!("v_add_u32 v{w_off}, v7, v{w_off}"));
-    out.comment("the part's first superblock; the half's codes 16 bytes on");
-    out.line("s_mul_i32 s25, s55, s23");
-    out.line(&format!("v_add_u32 v{w_off}, s25, v{w_off}"));
-    out.line("s_lshl_b32 s25, s29, 4");
-    out.line(&format!("s_add_u32 s25, s25, {CODES_AT}"));
-    out.line(&format!("v_add_u32 v{q_off}, s25, v{w_off}"));
+    if compact {
+        out.comment(
+            "Compact staged product: code and factor offsets share one grouped block index",
+        );
+        out.line("s_mul_i32 s22, s10, s11");
+        out.line("s_lshl_b32 s22, s22, 7");
+        out.line("s_lshl_b32 s23, 8, s14");
+        out.line("s_lshl_b32 s24, 1, s14");
+        out.line("s_add_i32 s24, s24, -1");
+        out.line("s_lshr_b32 s29, s28, 2");
+        out.line("v_and_b32 v5, 127, v0");
+        out.line("v_add_u32 v6, s19, v5");
+        out.line("v_lshrrev_b32 v7, s14, v6");
+        out.line("v_mul_lo_u32 v7, s10, v7");
+        out.line("v_and_b32 v6, s24, v6");
+        out.line("v_lshlrev_b32 v7, s14, v7");
+        out.line("v_add_u32 v7, v6, v7");
+        out.line(&format!("v_lshl_add_u32 v{w_off}, v7, 3, s22"));
+        out.line("s_lshl_b32 s25, s29, 6");
+        out.line(&format!("v_lshl_add_u32 v{q_off}, v7, 7, s25"));
+    } else {
+        out.comment(
+            "the plane's strides: a group of 1 << shift rows holds its superblocks together",
+        );
+        out.line(&format!("s_mul_i32 s22, s10, {STEP_BYTES}"));
+        out.line("s_lshl_b32 s22, s22, s14");
+        out.line(&format!("s_lshl_b32 s23, {STEP_BYTES}, s14"));
+        out.line("s_lshl_b32 s24, 1, s14");
+        out.line("s_add_i32 s24, s24, -1");
+        out.comment(
+            "the staging thread: row t % 128, the chunk's half t / 128 (wave-uniform: s29)",
+        );
+        out.line("s_lshr_b32 s29, s28, 2");
+        out.line("v_and_b32 v5, 127, v0");
+        out.line("v_add_u32 v6, s19, v5");
+        out.line("v_lshrrev_b32 v7, s14, v6");
+        out.line(&format!("v_mul_lo_u32 v{w_off}, s22, v7"));
+        out.line("v_and_b32 v7, s24, v6");
+        out.line(&format!("v_mul_u32_u24 v7, {STEP_BYTES}, v7"));
+        out.line(&format!("v_add_u32 v{w_off}, v7, v{w_off}"));
+        out.comment("the part's first superblock; the half's codes 16 bytes on");
+        out.line("s_mul_i32 s25, s55, s23");
+        out.line(&format!("v_add_u32 v{w_off}, s25, v{w_off}"));
+        out.line("s_lshl_b32 s25, s29, 4");
+        out.line(&format!("s_add_u32 s25, s25, {CODES_AT}"));
+        out.line(&format!("v_add_u32 v{q_off}, s25, v{w_off}"));
+    }
     let mut queue = LoadQueue::default();
     if !tile.ahead {
-        out.line(&format!(
-            "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
-            header(0),
-            header(2)
-        ));
+        if compact {
+            out.line(&format!(
+                "global_load_dwordx2 v[{}:{}], v{w_off}, s[6:7]",
+                header(0),
+                header(1)
+            ));
+        } else {
+            out.line(&format!(
+                "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
+                header(0),
+                header(2)
+            ));
+        }
         out.line(&format!(
             "global_load_dwordx4 v[{}:{}], v{q_off}, s[6:7]",
             code(0, 0),
@@ -499,12 +567,20 @@ pub fn write(tile: Tile, file: &str) -> String {
         ));
         queue.issue("raw0", 2);
     }
-    out.comment("its fragment stores: row tile r / 16 at lane r % 16, matrix step h (and 2 + h for the high nibbles)");
+    if compact {
+        out.comment("its fragment stores: row tile r / 16 at lane r % 16, matrix steps 0 and 1 at lane half h (2 and 3 for high nibbles)");
+    } else {
+        out.comment("its fragment stores: row tile r / 16 at lane r % 16, matrix step h (and 2 + h for the high nibbles)");
+    }
     out.line("v_lshrrev_b32 v7, 4, v5");
     out.line("v_lshlrev_b32 v7, 8, v7");
     out.line("v_and_b32 v8, 15, v5");
     out.line(&format!("v_lshl_add_u32 v{store_at}, v8, 3, v7"));
-    out.line("s_lshl_b32 s25, s29, 11");
+    if compact {
+        out.line("s_lshl_b32 s25, s29, 7");
+    } else {
+        out.line("s_lshl_b32 s25, s29, 11");
+    }
     out.line(&format!("v_add_u32 v{store_at}, s25, v{store_at}"));
     out.comment("and its row's pair: PAIRS_AT + row * 8");
     out.line(&format!("v_lshl_add_u32 v{ce_at}, v5, 3, {PAIRS_AT}"));
@@ -574,18 +650,26 @@ pub fn write(tile: Tile, file: &str) -> String {
     let bundle = |out: &mut Source, q: usize| -> usize {
         let mut loads = 0;
         if q == 0 {
-            out.line(&format!(
-                "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
-                header(0),
-                header(2)
-            ));
+            if compact {
+                out.line(&format!(
+                    "global_load_dwordx2 v[{}:{}], v{w_off}, s[6:7]",
+                    header(0),
+                    header(1)
+                ));
+            } else {
+                out.line(&format!(
+                    "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
+                    header(0),
+                    header(2)
+                ));
+            }
             loads += 1;
         }
         out.line(&format!(
             "global_load_dwordx4 v[{}:{}], v{q_off}, s[6:7] offset:{}",
             code(q, 0),
             code(q, 3),
-            32 * q
+            (if compact { 16 } else { 32 }) * q
         ));
         loads += 1;
         for k in 0..4 {
@@ -675,16 +759,21 @@ pub fn write(tile: Tile, file: &str) -> String {
         }
         queue.wait(&mut out, &format!("raw{}", if tile.ahead { q } else { 0 }));
         if q == 0 {
-            out.comment("the row's ws = f32(d) * sc and wm = -(f32(dmin) * m) (sub-block 0's: the block is one run)");
-            out.line(&format!("v_cvt_f32_f16 v{t0}, v{}", header(0)));
-            out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(1)));
-            out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
-            out.line(&format!("v_mul_f32 v{staged_pair}, v{t0}, v{t1}"));
-            out.line(&format!("v_lshrrev_b32 v{t0}, 16, v{}", header(0)));
-            out.line(&format!("v_cvt_f32_f16 v{t0}, v{t0}"));
-            out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(2)));
-            out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
-            out.line(&format!("v_mul_f32 v{}, -v{t0}, v{t1}", staged_pair + 1));
+            if compact {
+                out.line(&format!("v_mov_b32 v{staged_pair}, v{}", header(0)));
+                out.line(&format!("v_mov_b32 v{}, v{}", staged_pair + 1, header(1)));
+            } else {
+                out.comment("the row's ws = f32(d) * sc and wm = -(f32(dmin) * m) (sub-block 0's: the block is one run)");
+                out.line(&format!("v_cvt_f32_f16 v{t0}, v{}", header(0)));
+                out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(1)));
+                out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
+                out.line(&format!("v_mul_f32 v{staged_pair}, v{t0}, v{t1}"));
+                out.line(&format!("v_lshrrev_b32 v{t0}, 16, v{}", header(0)));
+                out.line(&format!("v_cvt_f32_f16 v{t0}, v{t0}"));
+                out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(2)));
+                out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
+                out.line(&format!("v_mul_f32 v{}, -v{t0}, v{t1}", staged_pair + 1));
+            }
             out.line("s_cmp_eq_u32 s29, 0");
             out.line(&format!("s_cbranch_scc0 .Lpaired{q}"));
             out.line(&format!("v_add_u32 v{t2}, s57, v{ce_at}"));
@@ -694,7 +783,11 @@ pub fn write(tile: Tile, file: &str) -> String {
             ));
             out.label(&format!(".Lpaired{q}"));
         }
-        out.comment("the half's codes: low nibbles matrix step h, high nibbles step 2 + h");
+        if compact {
+            out.comment("the half's codes: low nibbles steps 0 and 1, high nibbles steps 2 and 3");
+        } else {
+            out.comment("the half's codes: low nibbles matrix step h, high nibbles step 2 + h");
+        }
         for n in 0..4 {
             out.line(&format!("v_and_b32 v{}, s37, v{}", piece(n), code(set, n)));
             out.line(&format!(
@@ -710,12 +803,23 @@ pub fn write(tile: Tile, file: &str) -> String {
                 out.line("s_cmp_lt_u32 s27, s39");
                 out.line("s_cselect_b32 s25, s23, 0");
                 out.line(&format!("v_add_u32 v{w_off}, s25, v{w_off}"));
+                if compact {
+                    out.line("s_lshl_b32 s25, s25, 4");
+                }
                 out.line(&format!("v_add_u32 v{q_off}, s25, v{q_off}"));
-                out.line(&format!(
-                    "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
-                    header(0),
-                    header(2)
-                ));
+                if compact {
+                    out.line(&format!(
+                        "global_load_dwordx2 v[{}:{}], v{w_off}, s[6:7]",
+                        header(0),
+                        header(1)
+                    ));
+                } else {
+                    out.line(&format!(
+                        "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
+                        header(0),
+                        header(2)
+                    ));
+                }
                 out.line(&format!(
                     "global_load_dwordx4 v[{}:{}], v{q_off}, s[6:7]",
                     code(0, 0),
@@ -727,7 +831,7 @@ pub fn write(tile: Tile, file: &str) -> String {
                     "global_load_dwordx4 v[{}:{}], v{q_off}, s[6:7] offset:{}",
                     code(0, 0),
                     code(0, 3),
-                    32 * (q + 1)
+                    (if compact { 16 } else { 32 }) * (q + 1)
                 ));
                 queue.issue("next raw0", 1);
             }
@@ -738,7 +842,7 @@ pub fn write(tile: Tile, file: &str) -> String {
                 out.line(&format!(
                     "ds_store_b64 v{store_at}, v[{first}:{}] offset:{}",
                     first + 1,
-                    buffer + step * 8 * 256 + lane_half * 128
+                    buffer + step * 8 * 256 + lane_half * if compact { 2048 } else { 128 }
                 ));
             }
         }
@@ -839,6 +943,9 @@ pub fn write(tile: Tile, file: &str) -> String {
                 out.line(&format!("s_cselect_b32 s32, {}, 0", 16 * TILE_BYTES));
                 out.line("s_cselect_b32 s33, 64, 0");
                 out.line(&format!("v_add_u32 v{w_off}, s25, v{w_off}"));
+                if compact {
+                    out.line("s_lshl_b32 s25, s25, 4");
+                }
                 out.line(&format!("v_add_u32 v{q_off}, s25, v{q_off}"));
                 out.line(&format!("v_add_u32 v{a_off}, s32, v{a_off}"));
                 for i in 0..tm {
@@ -894,9 +1001,21 @@ pub fn write(tile: Tile, file: &str) -> String {
     out.line(&format!("s_mul_i32 s26, s30, {}", 16 * tn));
     out.line("s_add_u32 s26, s26, s19");
     out.line("v_add_u32 v7, s26, v3");
+    if compact {
+        out.line("s_mov_b32 s35, exec_lo");
+        out.line("s_cmp_eq_u32 s13, 0");
+        out.line("s_cselect_b32 s13, -1, s13");
+    }
     for i in 0..tm {
         for e in 0..8 {
+            if compact {
+                out.line("s_mov_b32 exec_lo, s35");
+            }
             out.line(&format!("v_add_u32 v{t0}, {}, v5", 16 * i + e));
+            if compact {
+                out.line(&format!("v_cmp_gt_u32 vcc_lo, s13, v{t0}"));
+                out.line("s_and_b32 exec_lo, s35, vcc_lo");
+            }
             out.line(&format!("v_mul_lo_u32 v{t0}, s11, v{t0}"));
             out.line(&format!("v_add_u32 v{t0}, v7, v{t0}"));
             out.line(&format!("v_lshlrev_b32 v{t0}, 2, v{t0}"));
@@ -908,6 +1027,9 @@ pub fn write(tile: Tile, file: &str) -> String {
                 ));
             }
         }
+    }
+    if compact {
+        out.line("s_mov_b32 exec_lo, s35");
     }
     mirror(&mut out, tm, tn, &acc, (t0, t1, t2));
     out.line("s_waitcnt vmcnt(0)");
@@ -924,7 +1046,7 @@ pub fn write(tile: Tile, file: &str) -> String {
 /// sets. The same definition as [`write`]'s tiles, so the same bits. Arguments as [`write`]'s; grid: `rows / 32` times
 /// the sixteen-token tiles.
 #[allow(clippy::too_many_lines)]
-pub fn write_direct(file: &str) -> String {
+pub fn write_direct(file: &str, compact: bool) -> String {
     let mut next = 8;
     let mut take = |count: usize| {
         let first = next;
@@ -949,16 +1071,22 @@ pub fn write_direct(file: &str) -> String {
     let (w_off, q_off, a_off, sum_off) = (take(1), take(1), take(1), take(1));
     let (t0, t1, t2) = (take(1), take(1), take(1));
     assert!(next <= 256, "{file}: {next} vector registers");
-    let loads = 1 + 8 + 16 + 2;
+    let loads = 1 + if compact { 4 } else { 8 } + 16 + 2;
 
     let mut out = Source::new(
         file,
         "gfx1201 Q4_K product of one-run superblocks by per-token INT8 activations on v_wmma_i32_16x16x16_iu8, a wave's sixteen rows by sixteen tokens loaded straight into the matrix fragments (Muse Glimmer 1.5's INT4w / INT8a, ADR-0050 amendment of 2026-12-19): a superblock's sixteen matrix steps one exact integer from the bits of 1.5 * 2^23, then acc = fma(wm, A_b, fma(ws, S_b, acc)) over the row's superblocks in order and the token's scale applied once at the end (tenta_quant::token_int8).",
     );
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
-    out.line(&format!(
-        "s_load_dword s12, s[0:1], {TOKEN_TILES_ARGUMENT:#x}"
-    ));
+    if compact {
+        out.line(&format!(
+            "s_load_dwordx2 s[12:13], s[0:1], {TOKEN_TILES_ARGUMENT:#x}"
+        ));
+    } else {
+        out.line(&format!(
+            "s_load_dword s12, s[0:1], {TOKEN_TILES_ARGUMENT:#x}"
+        ));
+    }
     out.line(&format!(
         "s_load_dword s13, s[0:1], {LIVE_TOKENS_ARGUMENT:#x}"
     ));
@@ -998,23 +1126,43 @@ pub fn write_direct(file: &str) -> String {
     out.line(&format!("s_mul_i32 s25, s28, {DIRECT_ROWS}"));
     out.line("s_add_u32 s19, s19, s25");
     out.line("s_lshl_b32 s21, s20, 4");
-    out.comment("the plane's strides: a group of 1 << shift rows holds its superblocks together");
-    out.line(&format!("s_mul_i32 s22, s10, {STEP_BYTES}"));
-    out.line("s_lshl_b32 s22, s22, s14");
-    out.line(&format!("s_lshl_b32 s23, {STEP_BYTES}, s14"));
-    out.line("s_lshl_b32 s24, 1, s14");
-    out.line("s_add_i32 s24, s24, -1");
-    out.comment(
+    if compact {
+        out.comment("Compact codes first, then exact factor pairs in the same grouped order");
+        out.line("s_mul_i32 s22, s10, s11");
+        out.line("s_lshl_b32 s22, s22, 7");
+        out.line("s_lshl_b32 s23, 8, s14");
+        out.line("s_lshl_b32 s24, 1, s14");
+        out.line("s_add_i32 s24, s24, -1");
+        out.line("v_add_u32 v6, s19, v3");
+        out.line("v_lshrrev_b32 v7, s14, v6");
+        out.line("v_mul_lo_u32 v7, s10, v7");
+        out.line("v_and_b32 v6, s24, v6");
+        out.line("v_lshlrev_b32 v7, s14, v7");
+        out.line("v_add_u32 v7, v6, v7");
+        out.line(&format!("v_lshl_add_u32 v{w_off}, v7, 3, s22"));
+        out.line("v_lshlrev_b32 v7, 7, v7");
+        out.line(&format!("v_lshl_add_u32 v{q_off}, v4, 6, v7"));
+    } else {
+        out.comment(
+            "the plane's strides: a group of 1 << shift rows holds its superblocks together",
+        );
+        out.line(&format!("s_mul_i32 s22, s10, {STEP_BYTES}"));
+        out.line("s_lshl_b32 s22, s22, s14");
+        out.line(&format!("s_lshl_b32 s23, {STEP_BYTES}, s14"));
+        out.line("s_lshl_b32 s24, 1, s14");
+        out.line("s_add_i32 s24, s24, -1");
+        out.comment(
         "the lane's row's first superblock (w_off) and its half's codes, 16 + 8h bytes on (q_off)",
     );
-    out.line("v_add_u32 v6, s19, v3");
-    out.line("v_lshrrev_b32 v7, s14, v6");
-    out.line(&format!("v_mul_lo_u32 v{w_off}, s22, v7"));
-    out.line("v_and_b32 v7, s24, v6");
-    out.line(&format!("v_mul_u32_u24 v7, {STEP_BYTES}, v7"));
-    out.line(&format!("v_add_u32 v{w_off}, v7, v{w_off}"));
-    out.line("v_lshlrev_b32 v7, 3, v4");
-    out.line(&format!("v_add3_u32 v{q_off}, v{w_off}, v7, {CODES_AT}"));
+        out.line("v_add_u32 v6, s19, v3");
+        out.line("v_lshrrev_b32 v7, s14, v6");
+        out.line(&format!("v_mul_lo_u32 v{w_off}, s22, v7"));
+        out.line("v_and_b32 v7, s24, v6");
+        out.line(&format!("v_mul_u32_u24 v7, {STEP_BYTES}, v7"));
+        out.line(&format!("v_add_u32 v{w_off}, v7, v{w_off}"));
+        out.line("v_lshlrev_b32 v7, 3, v4");
+        out.line(&format!("v_add3_u32 v{q_off}, v{w_off}, v7, {CODES_AT}"));
+    }
     out.comment("the token group's fragments (s[40:41], superblocks * 16 tiles a group) at the lane's eight bytes");
     out.line(&format!(
         "s_lshl_b32 s25, s10, {}",
@@ -1051,19 +1199,35 @@ pub fn write_direct(file: &str) -> String {
     out.line("s_add_i32 s39, s10, -1");
     // a superblock's loads into `set`, then the pointers on to the next (the last's again)
     let issue = |out: &mut Source, set: usize| {
-        out.line(&format!(
-            "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
-            header(set, 0),
-            header(set, 2)
-        ));
-        for chunk in 0..4 {
-            for piece in 0..2 {
+        if compact {
+            out.line(&format!(
+                "global_load_dwordx2 v[{}:{}], v{w_off}, s[6:7]",
+                header(set, 0),
+                header(set, 1)
+            ));
+            for chunk in 0..4 {
                 out.line(&format!(
-                    "global_load_dwordx2 v[{}:{}], v{q_off}, s[6:7] offset:{}",
-                    code(set, chunk, piece),
-                    code(set, chunk, piece) + 1,
-                    32 * chunk + 16 * piece
+                    "global_load_dwordx4 v[{}:{}], v{q_off}, s[6:7] offset:{}",
+                    code(set, chunk, 0),
+                    code(set, chunk, 0) + 3,
+                    16 * chunk
                 ));
+            }
+        } else {
+            out.line(&format!(
+                "global_load_dwordx3 v[{}:{}], v{w_off}, s[6:7]",
+                header(set, 0),
+                header(set, 2)
+            ));
+            for chunk in 0..4 {
+                for piece in 0..2 {
+                    out.line(&format!(
+                        "global_load_dwordx2 v[{}:{}], v{q_off}, s[6:7] offset:{}",
+                        code(set, chunk, piece),
+                        code(set, chunk, piece) + 1,
+                        32 * chunk + 16 * piece
+                    ));
+                }
             }
         }
         out.line("s_mov_b32 s35, exec_lo");
@@ -1094,22 +1258,30 @@ pub fn write_direct(file: &str) -> String {
         out.line("s_cselect_b32 s34, 1, 0");
         out.line("s_add_u32 s26, s26, s34");
         out.line(&format!("v_add_u32 v{w_off}, s25, v{w_off}"));
+        if compact {
+            out.line("s_lshl_b32 s25, s25, 4");
+        }
         out.line(&format!("v_add_u32 v{q_off}, s25, v{q_off}"));
         out.line(&format!("v_add_u32 v{a_off}, s32, v{a_off}"));
         out.line(&format!("v_add_u32 v{sum_off}, s33, v{sum_off}"));
     };
     // a superblock's sixteen matrix steps from `set` and its two fused multiply-adds
     let compute = |out: &mut Source, set: usize| {
-        out.comment("the row's ws = f32(d) * sc and wm = -(f32(dmin) * m) (sub-block 0's: the block is one run)");
-        out.line(&format!("v_cvt_f32_f16 v{t0}, v{}", header(set, 0)));
-        out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(set, 1)));
-        out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
-        out.line(&format!("v_mul_f32 v{pair}, v{t0}, v{t1}"));
-        out.line(&format!("v_lshrrev_b32 v{t0}, 16, v{}", header(set, 0)));
-        out.line(&format!("v_cvt_f32_f16 v{t0}, v{t0}"));
-        out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(set, 2)));
-        out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
-        out.line(&format!("v_mul_f32 v{}, -v{t0}, v{t1}", pair + 1));
+        if compact {
+            out.line(&format!("v_mov_b32 v{pair}, v{}", header(set, 0)));
+            out.line(&format!("v_mov_b32 v{}, v{}", pair + 1, header(set, 1)));
+        } else {
+            out.comment("the row's ws = f32(d) * sc and wm = -(f32(dmin) * m) (sub-block 0's: the block is one run)");
+            out.line(&format!("v_cvt_f32_f16 v{t0}, v{}", header(set, 0)));
+            out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(set, 1)));
+            out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
+            out.line(&format!("v_mul_f32 v{pair}, v{t0}, v{t1}"));
+            out.line(&format!("v_lshrrev_b32 v{t0}, 16, v{}", header(set, 0)));
+            out.line(&format!("v_cvt_f32_f16 v{t0}, v{t0}"));
+            out.line(&format!("v_and_b32 v{t1}, 63, v{}", header(set, 2)));
+            out.line(&format!("v_cvt_f32_u32 v{t1}, v{t1}"));
+            out.line(&format!("v_mul_f32 v{}, -v{t0}, v{t1}", pair + 1));
+        }
         for k in 0..16 {
             let (chunk, step) = (k / 4, k % 4);
             let source = code(set, chunk, step % 2);
@@ -1236,6 +1408,59 @@ pub fn write_direct(file: &str) -> String {
     out.finish()
 }
 
+/// One lane per physical block. Both outputs are disjoint from the source.
+/// The load already verified every sub-block against the first pair.
+fn repack() -> String {
+    let mut out = Source::new(
+        "q4k_int8_repack_gfx1201_v1.s",
+        "Muse Glimmer one-run Q4_K to compact codes and binary32 factor pairs in physical order.",
+    );
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_mov_b32 s12, ttmp9");
+    out.line("s_lshl_b32 s12, s12, 6");
+    out.line("v_add_u32 v1, s12, v0");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("v_cmp_gt_u32 vcc_lo, s10, v1");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("v_mul_lo_u32 v2, 144, v1");
+    out.line("global_load_dwordx3 v[4:6], v2, s[6:7]");
+    for i in 0..8 {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v2, s[6:7] offset:{}",
+            8 + 4 * i,
+            11 + 4 * i,
+            16 + 16 * i
+        ));
+    }
+    out.line("v_lshlrev_b32 v3, 7, v1");
+    out.line("v_lshlrev_b32 v1, 3, v1");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_lshrrev_b32 v7, 16, v4");
+    out.line("v_cvt_f32_f16 v4, v4");
+    out.line("v_cvt_f32_f16 v7, v7");
+    out.line("v_and_b32 v5, 63, v5");
+    out.line("v_and_b32 v6, 63, v6");
+    out.line("v_cvt_f32_u32 v5, v5");
+    out.line("v_cvt_f32_u32 v6, v6");
+    out.line("v_mul_f32 v4, v4, v5");
+    out.line("v_mul_f32 v5, v7, v6");
+    out.line("v_xor_b32 v5, 0x80000000, v5");
+    out.line("global_store_dwordx2 v1, v[4:5], s[8:9]");
+    for half in 0..2 {
+        for piece in 0..8 {
+            let v = 8 + 4 * piece + 2 * half;
+            out.line(&format!(
+                "global_store_dwordx2 v3, v[{v}:{}], s[4:5] offset:{}",
+                v + 1,
+                64 * half + 8 * piece
+            ));
+        }
+    }
+    out.line("s_wait_storecnt 0x0");
+    out.line("s_endpgm");
+    out.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,12 +1468,8 @@ mod tests {
     /// **Every tile assembles within 256 vector registers** and runs the integer instruction, never the float one.
     #[test]
     fn every_tile_stays_within_its_registers() {
-        for (name, tile, file, _) in PRODUCTS {
-            let text = match tile {
-                Some(n) => write(TILES[n], file),
-                None if name == DIRECT_NAME => write_direct(file),
-                None => write_quantize(),
-            };
+        for (name, _, file, _) in PRODUCTS {
+            let (text, _) = source(name).unwrap();
             assert!(!text.contains("v256"), "{file}");
             assert!(!text.contains("fp8_fp8"), "{file}");
             assert!(text.contains("s_endpgm"), "{file}");

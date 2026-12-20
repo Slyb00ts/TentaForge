@@ -197,6 +197,7 @@ pub(crate) enum Gemma4Kernel {
     /// A `Q4_0` plane's rows copied into the interleaved layout, or as they lie (the load's repack of the products'
     /// planes, [`InterleaveArguments`]): loads and stores alone, every bit kept.
     Interleave,
+    Q4kInt8Repack,
     /// **A tensor group's exchange** (ADR-0049 amendment of 2026-12-06): the dense engine's elementwise sums of the
     /// partials (the pair's two-operand add, the rank tree's adds) and its list copies of a partial into the peers'
     /// slots (`kernels::group::frame`).
@@ -347,9 +348,13 @@ pub(crate) enum Gemma4Kernel {
     /// at its three tiles, and the embedding gather.
     Q4kInt8Quantize,
     Q4kInt8T32,
+    Q4kInt8C32,
     Q4kInt8T64,
+    Q4kInt8C64,
     Q4kInt8T128,
+    Q4kInt8C128,
     Q4kInt8D16,
+    Q4kInt8Compact,
     Q4k,
     Q4kT32,
     Q4kT16,
@@ -364,7 +369,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 114] = [
+    pub(crate) const ALL: [Self; 119] = [
         Self::Half,
         Self::Q40,
         Self::Q40T128,
@@ -404,6 +409,7 @@ impl Gemma4Kernel {
         Self::AttentionTiledFullQ4Kv1,
         Self::SoftCap,
         Self::Interleave,
+        Self::Q4kInt8Repack,
         Self::Elementwise,
         Self::CopyList,
         Self::GridMerge,
@@ -465,9 +471,13 @@ impl Gemma4Kernel {
         Self::AttentionGridHeadRowsSpreadFullQ16Kv1Deep,
         Self::Q4kInt8Quantize,
         Self::Q4kInt8T32,
+        Self::Q4kInt8C32,
         Self::Q4kInt8T64,
+        Self::Q4kInt8C64,
         Self::Q4kInt8T128,
+        Self::Q4kInt8C128,
         Self::Q4kInt8D16,
+        Self::Q4kInt8Compact,
         Self::Q4k,
         Self::Q4kT32,
         Self::Q4kT16,
@@ -537,9 +547,13 @@ impl Gemma4Kernel {
             Self::HalfFp8 => Program::HalfFp8,
             Self::Q4kInt8Quantize => Program::Q4kInt8Quantize,
             Self::Q4kInt8T32 => Program::Q4kInt8T32,
+            Self::Q4kInt8C32 => Program::Q4kInt8C32,
             Self::Q4kInt8T64 => Program::Q4kInt8T64,
+            Self::Q4kInt8C64 => Program::Q4kInt8C64,
             Self::Q4kInt8T128 => Program::Q4kInt8T128,
+            Self::Q4kInt8C128 => Program::Q4kInt8C128,
             Self::Q4kInt8D16 => Program::Q4kInt8D16,
+            Self::Q4kInt8Compact => Program::Q4kInt8Compact,
             Self::Q4k => Program::Q4kStepGemmF16,
             Self::Q4kT32 => Program::Q4kStepGemmF16T32,
             Self::Q4kT16 => Program::Q4kStepGemmF16T16,
@@ -571,6 +585,7 @@ impl Gemma4Kernel {
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
             Self::Interleave => GEMMA4_INTERLEAVE_THREADS as u16,
+            Self::Q4kInt8Repack => GEMMA4_INTERLEAVE_THREADS as u16,
             // a wave a head of 256, one wave each of the sliding walk's units; two split a head of 512, a pair of
             // them each of the full walk's pairs (`gemma4_walk_rule`)
             Self::AttentionTiledSliding
@@ -671,9 +686,14 @@ impl Gemma4Kernel {
             Self::AffineQ4W4a8 => super::MlxAffineQ4W4a8T256KernelIr::V1.kernarg_bytes,
             Self::HalfFp8 => super::HalfFp8KernelIr::V1.kernarg_bytes,
             Self::Q4kInt8Quantize => super::object::Q4K_INT8_QUANTIZE_KERNARG_BYTES,
-            Self::Q4kInt8T32 | Self::Q4kInt8T64 | Self::Q4kInt8T128 | Self::Q4kInt8D16 => {
-                super::object::Q4K_INT8_KERNARG_BYTES
-            }
+            Self::Q4kInt8T32
+            | Self::Q4kInt8C32
+            | Self::Q4kInt8T64
+            | Self::Q4kInt8C64
+            | Self::Q4kInt8T128
+            | Self::Q4kInt8C128
+            | Self::Q4kInt8D16
+            | Self::Q4kInt8Compact => super::object::Q4K_INT8_KERNARG_BYTES,
             Self::Q4k | Self::Q4kT32 | Self::Q4kT16 => {
                 super::MlxAffineKernelIr::Q4K_STEP_KERNARG_BYTES
             }
@@ -691,6 +711,7 @@ impl Gemma4Kernel {
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
             Self::SoftCap => SOFT_CAP_KERNARG_BYTES,
             Self::Interleave => INTERLEAVE_KERNARG_BYTES,
+            Self::Q4kInt8Repack => INTERLEAVE_KERNARG_BYTES,
             Self::AttentionTiledSliding
             | Self::AttentionTiledFull
             | Self::AttentionTiledSlidingKv2
@@ -811,6 +832,7 @@ impl Gemma4Kernel {
             Self::ScaleAdd => b"tf.gemma4.scale_add",
             Self::SoftCap => b"tf.gemma4.soft_cap",
             Self::Interleave => b"tf.gemma4.interleave",
+            Self::Q4kInt8Repack => b"tf.q4k.int8.repack",
             Self::AttentionGridSliding => b"tf.gemma4.att_gslide",
             Self::AttentionTiledSliding => b"tf.gemma4.att_slide",
             Self::AttentionGridFull => b"tf.gemma4.att_gfull",
@@ -894,6 +916,7 @@ impl Gemma4Kernel {
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
             Self::SoftCap => emitter.emit_gemma4_soft_cap(),
             Self::Interleave => emitter.emit_gemma4_interleave(),
+            Self::Q4kInt8Repack => emitter.emit_q4k_int8_repack(),
             Self::AttentionGridSliding => emitter.emit_gemma4_attention_grid_sliding(),
             Self::AttentionGridFull => emitter.emit_gemma4_attention_grid_full(),
             Self::AttentionGridSlidingQ16Kv8 => {

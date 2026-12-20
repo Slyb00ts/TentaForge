@@ -276,7 +276,8 @@ use super::{
     gemma4_scale_add_program, gemma4_soft_cap_program, muse_glimmer_attention_full_program,
     muse_glimmer_attention_rank_full_program, muse_glimmer_attention_rank_sliding_program,
     muse_glimmer_attention_sliding_program, muse_glimmer_gate_program,
-    muse_glimmer_head_norm_program, muse_glimmer_norm_program,
+    muse_glimmer_head_norm_program, muse_glimmer_norm_program, q4k_int8_c32_program,
+    q4k_int8_c64_program, q4k_int8_c128_program, q4k_int8_compact_program, q4k_int8_repack_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -817,17 +818,29 @@ pub(super) fn build_q4k_int8_quantize(emitter: Emitter) -> Result<NativeModule, 
 pub(super) fn build_q4k_int8_d16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4k_int8_d16_spec())
 }
+pub(super) fn build_q4k_int8_compact(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_compact_spec())
+}
 
 pub(super) fn build_q4k_int8_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4k_int8_t32_spec())
+}
+pub(super) fn build_q4k_int8_c32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_c32_spec())
 }
 
 pub(super) fn build_q4k_int8_t64(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4k_int8_t64_spec())
 }
+pub(super) fn build_q4k_int8_c64(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_c64_spec())
+}
 
 pub(super) fn build_q4k_int8_t128(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4k_int8_t128_spec())
+}
+pub(super) fn build_q4k_int8_c128(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4k_int8_c128_spec())
 }
 
 pub(super) fn build_mlx_affine_q4_gemm_f16_t1(
@@ -1705,6 +1718,7 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
         Gemma4Kernel::SoftCap => gemma4_soft_cap_spec(),
         Gemma4Kernel::Interleave => gemma4_interleave_spec(),
+        Gemma4Kernel::Q4kInt8Repack => q4k_int8_repack_spec(),
         Gemma4Kernel::AttentionTiledSliding => gemma4_attention_tiled_sliding_spec(),
         Gemma4Kernel::AttentionTiledFull => gemma4_attention_tiled_full_spec(),
         Gemma4Kernel::AttentionTiledSlidingKv2 => gemma4_attention_tiled_sliding_kv2_spec(),
@@ -2515,6 +2529,16 @@ fn gemma4_interleave_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0011,
         source_bytes: Gemma4Kernel::Interleave.source_ir(),
         program: gemma4_interleave_program().to_vec(),
+    }
+}
+fn q4k_int8_repack_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-repack-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::Q4kInt8Repack.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0004,
+        source_bytes: Gemma4Kernel::Q4kInt8Repack.source_ir(),
+        program: q4k_int8_repack_program().to_vec(),
     }
 }
 
@@ -4380,6 +4404,16 @@ fn q4k_int8_d16_spec() -> ModuleSpec {
         program: q4k_int8_d16_program().to_vec(),
     }
 }
+fn q4k_int8_compact_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-compact-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00f_001c,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.cmp\0", 64, 120).canonical_bytes(),
+        program: q4k_int8_compact_program().to_vec(),
+    }
+}
 
 /// Muse Glimmer's per-token INT8 `Q4_K` product at 32 tokens (ADR-0050 amendment of 2026-12-19). Highest `v147`, so the granule is 18; single-precision subnormals kept (the fused multiply-adds are IEEE's).
 fn q4k_int8_t32_spec() -> ModuleSpec {
@@ -4390,6 +4424,16 @@ fn q4k_int8_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0012,
         source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t32\0", 256, 120).canonical_bytes(),
         program: q4k_int8_t32_program().to_vec(),
+    }
+}
+fn q4k_int8_c32_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-c32-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00f_0012,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.c32\0", 256, 120).canonical_bytes(),
+        program: q4k_int8_c32_program().to_vec(),
     }
 }
 
@@ -4404,6 +4448,16 @@ fn q4k_int8_t64_spec() -> ModuleSpec {
         program: q4k_int8_t64_program().to_vec(),
     }
 }
+fn q4k_int8_c64_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-c64-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00f_0018,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.c64\0", 256, 120).canonical_bytes(),
+        program: q4k_int8_c64_program().to_vec(),
+    }
+}
 
 /// Muse Glimmer's per-token INT8 `Q4_K` product at 128 tokens (ADR-0050 amendment of 2026-12-19). Highest `v244`, so the granule is 30; single-precision subnormals kept (the fused multiply-adds are IEEE's).
 fn q4k_int8_t128_spec() -> ModuleSpec {
@@ -4414,6 +4468,16 @@ fn q4k_int8_t128_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001e,
         source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.t128", 256, 120).canonical_bytes(),
         program: q4k_int8_t128_program().to_vec(),
+    }
+}
+fn q4k_int8_c128_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4k-int8-c128-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q4K_INT8_KERNARG_BYTES,
+        compute_pgm_rsrc1: 0xe00f_001e,
+        source_bytes: MlxAffineKernelIr::new(b"tf.q4k.int8.c128", 256, 120).canonical_bytes(),
+        program: q4k_int8_c128_program().to_vec(),
     }
 }
 
@@ -8755,6 +8819,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),
         "gfx1201-gemma4-soft-cap-v2" => Ok(gemma4_soft_cap_spec()),
         "gfx1201-gemma4-interleave-v1" => Ok(gemma4_interleave_spec()),
+        "gfx1201-q4k-int8-repack-v1" => Ok(q4k_int8_repack_spec()),
         "gfx1201-post-norm-linear-narrow-v1" => Ok(post_norm_linear_narrow_spec()),
         "gfx1201-post-norm-attention-v1" => Ok(post_norm_attention_spec()),
         "gfx1201-post-norm-layer-norm-v1" => Ok(post_norm_layer_norm_spec()),
@@ -8938,9 +9003,13 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-q4k-step-gemm-f16-t16-v1" => Ok(q4k_step_gemm_f16_t16_spec()),
         "gfx1201-q4k-int8-quantize-v1" => Ok(q4k_int8_quantize_spec()),
         "gfx1201-q4k-int8-d16-v1" => Ok(q4k_int8_d16_spec()),
+        "gfx1201-q4k-int8-compact-v1" => Ok(q4k_int8_compact_spec()),
         "gfx1201-q4k-int8-t32-v1" => Ok(q4k_int8_t32_spec()),
+        "gfx1201-q4k-int8-c32-v1" => Ok(q4k_int8_c32_spec()),
         "gfx1201-q4k-int8-t64-v1" => Ok(q4k_int8_t64_spec()),
+        "gfx1201-q4k-int8-c64-v1" => Ok(q4k_int8_c64_spec()),
         "gfx1201-q4k-int8-t128-v1" => Ok(q4k_int8_t128_spec()),
+        "gfx1201-q4k-int8-c128-v1" => Ok(q4k_int8_c128_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t1-v1" => Ok(mlx_affine_q4_gemm_f16_t1_spec()),
         "gfx1201-mlx-affine-q4-gemm-f16-t1c-v1" => Ok(mlx_affine_q4_gemm_f16_t1c_spec()),
         "gfx1201-mlx-affine-q5-gemm-f16-v1" => Ok(mlx_affine_q5_gemm_f16_spec()),

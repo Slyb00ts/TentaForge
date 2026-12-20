@@ -304,3 +304,250 @@ fn q4k_int8_tiles_answer_the_definition() {
         );
     }
 }
+
+#[test]
+#[ignore = "opens /dev/kfd"]
+#[allow(clippy::too_many_lines)]
+fn compact_products_match_original_tiles() {
+    let mut runner = DispatchRunner::open_unprobed().unwrap();
+    for (rows, steps, shift) in [
+        (39936usize, 26usize, 5u32),
+        (19968, 26, 5),
+        (6656, 78, 5),
+        (6656, 39, 5),
+        (256, 8, 0),
+    ] {
+        let columns = steps * 256;
+        let bytes = rows * steps * 144;
+        let plane = Plane {
+            offset: 0,
+            scales: 0,
+            rows,
+            groups: rows >> shift,
+            columns,
+            kind: Kind::Q4,
+            bytes,
+            block_bytes: GEMM_Q4_BLOCK_BYTES,
+            group_shift: shift,
+            tensor_scale: 1.0,
+        };
+        let raw = match (rows, steps) {
+            (19968, 26) => one_run_plane(39936, 26, 141)
+                .as_chunks::<{ 19968 * 26 * 144 }>()
+                .0
+                .iter()
+                .flat_map(|p| p[9984 * 26 * 144..].iter().copied())
+                .collect(),
+            (6656, 39) => one_run_plane(rows, 78, 141)
+                .as_chunks::<{ 78 * 144 }>()
+                .0
+                .iter()
+                .flat_map(|p| p[39 * 144..].iter().copied())
+                .collect(),
+            _ => one_run_plane(rows, steps, 141),
+        };
+        let mut packed = vec![0u8; 4096];
+        packed.extend(grouped(&raw, rows, steps, shift));
+        let weights = [upload(&runner, &packed), upload(&runner, &packed)];
+        convert(&runner, &weights[1], rows * steps, 65536);
+        let [codes, scales, sums] = q4k_int8_activation_bytes(columns, 16);
+        let buffers = [codes, scales, sums].map(|n| zeros(&runner, n + 4096));
+        let a = Int8Activations {
+            codes: buffers[0].va() + 4096,
+            scales: buffers[1].va() + 4096,
+            sums: buffers[2].va() + 4096,
+        };
+        let outputs = [0x55, 0xaa].map(|b| upload(&runner, &vec![b; rows * 16 * 4 + 4096]));
+        let plans = [0, 1].map(|i| {
+            let product = if i == 0 {
+                q4k_int8_product
+            } else {
+                super::q4k_int8::compact_product
+            };
+            product(
+                plane,
+                weights[i].va() + 4096,
+                outputs[i].va() + 4096,
+                a,
+                (16, 1),
+            )
+            .unwrap()
+        });
+        assert_eq!(plans[0].arguments[2..], plans[1].arguments[2..]);
+        assert_eq!(plans[0].workgroups, plans[1].workgroups);
+        let values = tokens(columns, 142);
+        for t in [0, 1, 2, 3, 4, 7, 100, 383] {
+            let input = upload(
+                &runner,
+                &values[t]
+                    .iter()
+                    .chain(values[..15].iter().flatten())
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            runner
+                .submit(&[q4k_int8_quantize(
+                    input.va(),
+                    Int8Activations {
+                        codes: a.codes,
+                        scales: a.scales,
+                        sums: a.sums,
+                    },
+                    (columns, 0),
+                    16,
+                )
+                .unwrap()])
+                .unwrap();
+            for plan in &plans {
+                runner.submit(std::slice::from_ref(plan)).unwrap();
+            }
+            let [x, y] = outputs.each_ref().map(|b| b.read_f32(4096, rows).unwrap());
+            for r in 0..rows {
+                assert_eq!(
+                    x[r].to_bits(),
+                    y[r].to_bits(),
+                    "rows={rows} steps={steps} t={t} r={r}"
+                );
+            }
+            for (i, b) in outputs.iter().enumerate() {
+                for pos in [4092, 4096 + rows * 4] {
+                    assert_eq!(
+                        b.read_f32(pos, 1).unwrap()[0].to_bits(),
+                        [0x55555555, 0xaaaaaaaa][i]
+                    );
+                }
+            }
+        }
+
+        // A wide prompt and an incomplete last tile against the original tiled product.
+        let count = 256;
+        let input = upload(
+            &runner,
+            &values[..count]
+                .iter()
+                .flatten()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let b = q4k_int8_activation_bytes(columns, count).map(|size| zeros(&runner, size));
+        let acts = Int8Activations {
+            codes: b[0].va(),
+            scales: b[1].va(),
+            sums: b[2].va(),
+        };
+        runner
+            .submit(&[q4k_int8_quantize(input.va(), acts, (columns, 0), count).unwrap()])
+            .unwrap();
+        let base = zeros(&runner, rows * count * 4);
+        let reference = q4k_int8_product(
+            plane,
+            weights[0].va() + 4096,
+            base.va(),
+            acts,
+            (count, count),
+        )
+        .unwrap();
+        runner.submit(&[reference]).unwrap();
+        let want = base.read_f32(0, rows * count).unwrap();
+        for live in [16usize, 17, 32, 33, 64, 65, 128, 129, 159, 191, 255, 256] {
+            let got = zeros(&runner, rows * count * 4);
+            let padded = live.next_multiple_of(16);
+            let d = super::q4k_int8::compact_product(
+                plane,
+                weights[1].va() + 4096,
+                got.va(),
+                acts,
+                (padded, live),
+            )
+            .unwrap();
+
+            runner.submit(&[d]).unwrap();
+            let read = got.read_f32(0, rows * count).unwrap();
+            for j in 0..rows * live {
+                assert_eq!(
+                    want[j].to_bits(),
+                    read[j].to_bits(),
+                    "prompt row {} token {}",
+                    j % rows,
+                    j / rows
+                );
+            }
+            assert!(read[rows * live..].iter().all(|v| v.to_bits() == 0));
+        }
+    }
+}
+
+fn convert(card: &DispatchRunner, weights: &MemoryBuffer, blocks: usize, batch: usize) {
+    use crate::emitter::gemma4_program::Gemma4Kernel;
+    let mut runner =
+        super::whisper_runner::WhisperRunner::<Gemma4Kernel>::open(card.context()).unwrap();
+    let gate = zeros(card, batch * 128);
+    let up = zeros(card, blocks * 8);
+    super::gemma4::compact_batches(
+        weights.va() + 4096,
+        blocks,
+        (gate.va(), batch * 128),
+        up.va(),
+        |kernel, groups, args| runner.push(kernel, groups, args),
+    )
+    .unwrap();
+    runner.flush().unwrap();
+}
+
+/// All half encodings including subnormals, signed zeros, infinities and
+/// NaNs. Odd batches exercise partial waves and guard both ends of a plane.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn compact_factors_match_shared_bits() {
+    let card = DispatchRunner::open_unprobed().unwrap();
+    let blocks = 65536;
+    for scale in [0u8, 1, 63] {
+        let mut bytes = vec![0xa5; 4096 + blocks * 144 + 4096];
+        for (i, b) in bytes[4096..][..blocks * 144]
+            .as_chunks_mut::<144>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let bits = (i as u16).to_le_bytes();
+            b[..2].copy_from_slice(&bits);
+            b[2..4].copy_from_slice(&bits);
+            b[4..12].fill(scale | ((scale >> 4) << 6));
+            b[12..16].fill((scale & 15) * 17);
+            for (j, code) in b[16..].iter_mut().enumerate() {
+                *code = (i + j) as u8;
+            }
+        }
+        let weights = upload(&card, &bytes);
+        convert(&card, &weights, blocks, 2049);
+        let mut actual = vec![0; bytes.len()];
+        weights.read(0, &mut actual).unwrap();
+        assert_eq!(&actual[..4096], &bytes[..4096]);
+        let end = 4096 + 136 * blocks;
+        assert_eq!(&actual[end..], &bytes[end..]);
+        for (i, b) in bytes[4096..][..blocks * 144]
+            .as_chunks::<144>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let (ws, wm) = q4_k_one_run(b).unwrap();
+            let at = 4096 + 128 * blocks + 8 * i;
+            assert_eq!(
+                actual[at..at + 4],
+                ws.to_le_bytes(),
+                "scale {scale} half {i:#x}"
+            );
+            assert_eq!(
+                actual[at + 4..at + 8],
+                wm.to_le_bytes(),
+                "minimum {scale} half {i:#x}"
+            );
+            for j in 0..16 {
+                let src = 16 + (j % 8) * 16 + (j / 8) * 8;
+                let dst = 4096 + i * 128 + j * 8;
+                assert_eq!(actual[dst..dst + 8], b[src..src + 8]);
+            }
+        }
+    }
+}

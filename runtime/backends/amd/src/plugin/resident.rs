@@ -10321,6 +10321,22 @@ pub fn resident_bytes_of_manifest(
 const GEMMA4_GROUP_FP8_CACHE_REFUSED: &str = "a Gemma 4 tensor group whose ranks' layers have no FP8 attention \
      programs holds its cache in half precision (the 31B's pair reads the FP8 cache)";
 
+/// Keep the entire rank set private until every check, write and wait succeeds.
+/// No scratch allocation or rank admission follows the first layout write.
+fn seal_layouts<T, E>(
+    first: &mut T,
+    others: &mut [T],
+    mut check: impl FnMut(&mut T) -> Result<(), E>,
+    mut finish: impl FnMut(&mut T) -> Result<(), E>,
+) -> Result<(), E> {
+    std::iter::once(&mut *first)
+        .chain(others.iter_mut())
+        .try_for_each(&mut check)?;
+    std::iter::once(first)
+        .chain(others.iter_mut())
+        .try_for_each(&mut finish)
+}
+
 impl PendingLoad {
     /// Admits a manifest and opens a load session. Allocates nothing.
     ///
@@ -13083,6 +13099,27 @@ impl PendingLoad {
             }
             .map_err(|error| load_refusal(&error))?;
         }
+        seal_layouts(
+            &mut model.engine,
+            &mut model.stages,
+            |engine| {
+                if let ResidentEngine::Dense(engine) = engine
+                    && let Some(program) = engine.gemma4_program_mut()
+                {
+                    program.check_muse_layout()?;
+                }
+                Ok(())
+            },
+            |engine| {
+                if let ResidentEngine::Dense(engine) = engine
+                    && let Some(program) = engine.gemma4_program_mut()
+                {
+                    program.finish_muse_layout()?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error: std::io::Error| load_refusal(&error))?;
         Ok(model)
     }
 
@@ -14466,6 +14503,27 @@ mod tests {
     use crate::kernels::resident::{Kind, row_major};
     use tenta_core_types::{ContentHash, ModelShape, RecurrenceShape, SchemaId};
     use tenta_device::plugin::repr::{ModelShapeRepr, ProfileRefRepr};
+
+    #[test]
+    fn compact_second_rank_failure_never_finishes_the_group() {
+        for fail in [1, 4, 6] {
+            let mut first = 0;
+            let mut others = [1, 2];
+            let events = std::cell::RefCell::new(Vec::new());
+            let visit = |n| {
+                events.borrow_mut().push(n);
+                if n == fail { Err(n) } else { Ok(()) }
+            };
+            let answer = seal_layouts(
+                &mut first,
+                &mut others,
+                |rank| visit(*rank),
+                |rank| visit(*rank + 3),
+            );
+            assert_eq!(answer.is_ok(), fail == 6);
+            assert_eq!(*events.borrow(), (0..=fail.min(5)).collect::<Vec<_>>());
+        }
+    }
 
     /// **Every card's answer to one promise is one answer of the model** (`stage_answers`): a pair's
     /// two budgets back their own rooms, so refusals of the same blocks answer the least room; a
@@ -15957,6 +16015,62 @@ mod tests {
     // ---- ADR-0035: every weights write is checked against the manifest's leaves ----------------
 
     const LEAF: usize = TREE_CHUNK_BYTES as usize;
+    /// The fake arena is the card-free seam inside PendingLoad::seal. Route
+    /// its finish through the same two-pass rank ordering and fail after the
+    /// first rank wrote. The executor must retire the private load exactly once.
+    #[test]
+    fn compact_second_rank_refusal_consumes_the_load_without_publishing() {
+        struct Pair(Box<dyn MixedWeights>);
+        impl MixedWeights for Pair {
+            fn place(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+                self.0.place(offset, bytes)
+            }
+            fn finish(mut self: Box<Self>) -> io::Result<ScheduleEngine> {
+                seal_layouts(
+                    &mut 0,
+                    &mut [1],
+                    |_| Ok(()),
+                    |rank| {
+                        if *rank == 1 {
+                            return Err(io::Error::other("second layout refused"));
+                        }
+                        self.0.place(0, &[7])
+                    },
+                )?;
+                panic!("second rank must fail")
+            }
+        }
+        let bytes = leaf_bytes(256, 5);
+        let (mut load, log) = a_logged_leaf_load(0, &bytes);
+        load.write_chunk(COMPONENT_WEIGHTS, 0, &bytes, write_hash(&bytes))
+            .unwrap();
+        let WeightsDestination::Mixed { plan, arena } = load.weights else {
+            panic!("mixed fixture")
+        };
+        load.weights = WeightsDestination::Mixed {
+            plan,
+            arena: Box::new(Pair(arena)),
+        };
+        let refusal = crate::plugin::executor::rejected_seal_for_a_test(load, a_policy());
+        assert!(
+            matches!(refusal,AmdPluginRefusal::Device(ref message) if message.contains("second layout refused")),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            log.events(),
+            vec![
+                ArenaEvent::Placed {
+                    offset: 0,
+                    length: 256
+                },
+                ArenaEvent::Placed {
+                    offset: 0,
+                    length: 1
+                },
+                ArenaEvent::Released
+            ]
+        );
+    }
 
     fn leaf_bytes(length: usize, salt: u8) -> Vec<u8> {
         (0..length)

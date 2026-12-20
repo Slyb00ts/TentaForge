@@ -191,7 +191,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 188 * 65_536;
+pub const CODE_BYTES: u64 = 191 * 65_536; // Includes four compact Q4_K products.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -937,9 +937,13 @@ pub enum Program {
     Q4kStepGemmF16T16,
     Q4kInt8Quantize,
     Q4kInt8T32,
+    Q4kInt8C32,
     Q4kInt8T64,
+    Q4kInt8C64,
     Q4kInt8T128,
+    Q4kInt8C128,
     Q4kInt8D16,
+    Q4kInt8Compact,
     MlxAffineQ4GemmF16T1,
     MlxAffineQ4GemmF16T1c,
     MlxAffineQ5GemmF16,
@@ -1108,7 +1112,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 334;
+    pub const COUNT: usize = 338;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1368,9 +1372,13 @@ impl Program {
         Self::Q4kStepGemmF16T16,
         Self::Q4kInt8Quantize,
         Self::Q4kInt8T32,
+        Self::Q4kInt8C32,
         Self::Q4kInt8T64,
+        Self::Q4kInt8C64,
         Self::Q4kInt8T128,
+        Self::Q4kInt8C128,
         Self::Q4kInt8D16,
+        Self::Q4kInt8Compact,
         Self::MlxAffineQ4GemmF16T1,
         Self::MlxAffineQ4GemmF16T1c,
         Self::MlxAffineQ5GemmF16,
@@ -1820,9 +1828,13 @@ impl Program {
             Self::Q4kStepGemmF16T16 => "emit_q4k_step_gemm_f16_t16",
             Self::Q4kInt8Quantize => "emit_q4k_int8_quantize",
             Self::Q4kInt8T32 => "emit_q4k_int8_t32",
+            Self::Q4kInt8C32 => "emit_q4k_int8_c32",
             Self::Q4kInt8T64 => "emit_q4k_int8_t64",
+            Self::Q4kInt8C64 => "emit_q4k_int8_c64",
             Self::Q4kInt8T128 => "emit_q4k_int8_t128",
+            Self::Q4kInt8C128 => "emit_q4k_int8_c128",
             Self::Q4kInt8D16 => "emit_q4k_int8_d16",
+            Self::Q4kInt8Compact => "emit_q4k_int8_compact",
             Self::MlxAffineQ4GemmF16T1 => "emit_mlx_affine_q4_gemm_f16_t1",
             Self::MlxAffineQ4GemmF16T1c => "emit_mlx_affine_q4_gemm_f16_t1c",
             Self::MlxAffineQ5GemmF16 => "emit_mlx_affine_q5_gemm_f16",
@@ -2210,9 +2222,13 @@ impl Program {
             Self::Q4kStepGemmF16T16 => emitter.emit_q4k_step_gemm_f16_t16(),
             Self::Q4kInt8Quantize => emitter.emit_q4k_int8_quantize(),
             Self::Q4kInt8T32 => emitter.emit_q4k_int8_t32(),
+            Self::Q4kInt8C32 => emitter.emit_q4k_int8_c32(),
             Self::Q4kInt8T64 => emitter.emit_q4k_int8_t64(),
+            Self::Q4kInt8C64 => emitter.emit_q4k_int8_c64(),
             Self::Q4kInt8T128 => emitter.emit_q4k_int8_t128(),
+            Self::Q4kInt8C128 => emitter.emit_q4k_int8_c128(),
             Self::Q4kInt8D16 => emitter.emit_q4k_int8_d16(),
+            Self::Q4kInt8Compact => emitter.emit_q4k_int8_compact(),
             Self::MlxAffineQ4GemmF16T1 => emitter.emit_mlx_affine_q4_gemm_f16_t1(),
             Self::MlxAffineQ4GemmF16T1c => emitter.emit_mlx_affine_q4_gemm_f16_t1c(),
             Self::MlxAffineQ5GemmF16 => emitter.emit_mlx_affine_q5_gemm_f16(),
@@ -2612,9 +2628,13 @@ impl Program {
             Self::Q4kStepGemmF16T16 => Some("q4k_step_gemm_f16_t16_gfx1201_v1.s"),
             Self::Q4kInt8Quantize => Some("q4k_int8_quantize_gfx1201_v1.s"),
             Self::Q4kInt8T32 => Some("q4k_int8_t32_gfx1201_v1.s"),
+            Self::Q4kInt8C32 => Some("q4k_int8_c32_gfx1201_v1.s"),
             Self::Q4kInt8T64 => Some("q4k_int8_t64_gfx1201_v1.s"),
+            Self::Q4kInt8C64 => Some("q4k_int8_c64_gfx1201_v1.s"),
             Self::Q4kInt8T128 => Some("q4k_int8_t128_gfx1201_v1.s"),
+            Self::Q4kInt8C128 => Some("q4k_int8_c128_gfx1201_v1.s"),
             Self::Q4kInt8D16 => Some("q4k_int8_d16_gfx1201_v1.s"),
+            Self::Q4kInt8Compact => Some("q4k_int8_compact_gfx1201_v1.s"),
             Self::MlxAffineQ4GemmF16T1 => Some("mlx_affine_q4_gemm_f16_t1_gfx1201_v1.s"),
             Self::MlxAffineQ4GemmF16T1c => Some("mlx_affine_q4_gemm_f16_t1c_gfx1201_v1.s"),
             Self::MlxAffineQ5GemmF16 => Some("mlx_affine_q5_gemm_f16_gfx1201_v1.s"),
@@ -3002,9 +3022,13 @@ impl Program {
             Self::Q4kStepGemmF16T16 => 2 * GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q4kInt8Quantize => 4 * GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q4kInt8T32 => 4 * GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4kInt8C32 => 4 * GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q4kInt8T64 => 4 * GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4kInt8C64 => 4 * GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q4kInt8T128 => 4 * GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4kInt8C128 => 4 * GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q4kInt8D16 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4kInt8Compact => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::MlxAffineQ4GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::MlxAffineQ4GemmF16T1c => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::MlxAffineQ5GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
@@ -3376,9 +3400,13 @@ impl Program {
             Self::Q4kInt8Quantize => 32,
             // two 64-value slab buffers of 128 rows in fragment order and two buffers of the rows' (c, -e) pairs
             Self::Q4kInt8T32 => 18432,
+            Self::Q4kInt8C32 => 18432,
             Self::Q4kInt8T64 => 18432,
+            Self::Q4kInt8C64 => 18432,
             Self::Q4kInt8D16 => 0,
+            Self::Q4kInt8Compact => 0,
             Self::Q4kInt8T128 => 18432,
+            Self::Q4kInt8C128 => 18432,
             Self::MlxAffineQ4GemmF16T1 => 0,
             Self::MlxAffineQ4GemmF16T1c => 0,
             Self::MlxAffineQ5GemmF16 => 0,

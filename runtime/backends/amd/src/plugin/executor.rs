@@ -9253,3 +9253,55 @@ mod settle_beside_tests {
         );
     }
 }
+
+/// Exercise the real consumed load handle and workspace publication around a
+/// card-free fixture whose seal reaches a failing second rank.
+#[cfg(test)]
+pub(super) fn rejected_seal_for_a_test(
+    session: PendingLoad,
+    policy: WorkspacePolicyRepr,
+) -> AmdPluginRefusal {
+    use tenta_device::plugin::repr::SourceOperationContext;
+    let mut state = AmdBackend::isolated();
+    state.generation = session.incarnation;
+    let context = ModelLoadContextRepr {
+        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+        security: session.security,
+        device_incarnation: session.incarnation,
+        source_operation: SourceOperationContext {
+            struct_size: std::mem::size_of::<SourceOperationContext>() as u64,
+            revision: 1,
+            reserved: 0,
+            endpoint_id: 23,
+            parent_incarnation: 29,
+            row_id: 1,
+            row_incarnation: 1,
+            transport_incarnation: 19,
+            operation_nonce: 1,
+        },
+    };
+    let load = ModelLoadHandle::new(2, state.generation);
+    let workspace = WorkspaceHandle::new(session.workspace, state.generation);
+    state.workspaces.insert(
+        session.workspace,
+        WorkspaceRecord {
+            device: session.device,
+            security: session.security,
+            model: None,
+            policy,
+            released: false,
+        },
+    );
+    state.loads.insert(load.0.raw, session);
+    let refusal = state
+        .seal_model(load, workspace, &context)
+        .expect_err("second rank refused");
+    assert!(state.loads.is_empty());
+    assert!(state.models.is_empty());
+    assert_eq!(state.workspaces[&workspace.0.raw].model, None);
+    assert!(matches!(
+        state.seal_model(load, workspace, &context),
+        Err(AmdPluginRefusal::UnknownHandle(AmdHandleKind::Executable))
+    ));
+    refusal
+}

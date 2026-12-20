@@ -386,8 +386,13 @@ mod q4_gemv_rows;
 mod q4_gemv_wave32;
 mod q4_lone_row;
 mod q4_lone_row_c;
+mod q4k_int8_c128;
+mod q4k_int8_c32;
+mod q4k_int8_c64;
+mod q4k_int8_compact;
 mod q4k_int8_d16;
 mod q4k_int8_quantize;
+mod q4k_int8_repack;
 mod q4k_int8_t128;
 mod q4k_int8_t32;
 mod q4k_int8_t64;
@@ -656,9 +661,13 @@ pub enum Instruction {
     Q4kStepGemmF16T16Program,
     Q4kInt8QuantizeProgram,
     Q4kInt8D16Program,
+    Q4kInt8CompactProgram,
     Q4kInt8T32Program,
+    Q4kInt8C32Program,
     Q4kInt8T64Program,
+    Q4kInt8C64Program,
     Q4kInt8T128Program,
+    Q4kInt8C128Program,
     MlxAffineQ4GemmF16T1Program,
     MlxAffineQ4GemmF16T1cProgram,
     MlxAffineQ5GemmF16Program,
@@ -937,6 +946,7 @@ pub enum Instruction {
     Gemma4ScaleAddProgram,
     Gemma4SoftCapProgram,
     Gemma4InterleaveProgram,
+    Q4kInt8RepackProgram,
     PostNormLinearNarrowProgram,
     PostNormAttentionProgram,
     PostNormLayerNormProgram,
@@ -7893,16 +7903,32 @@ impl Emitter {
                 output.extend_from_slice(&q4k_int8_d16::program());
                 return Ok(());
             }
+            Instruction::Q4kInt8CompactProgram => {
+                output.extend_from_slice(&q4k_int8_compact::program());
+                return Ok(());
+            }
             Instruction::Q4kInt8T32Program => {
                 output.extend_from_slice(&q4k_int8_t32::program());
+                return Ok(());
+            }
+            Instruction::Q4kInt8C32Program => {
+                output.extend_from_slice(&q4k_int8_c32::program());
                 return Ok(());
             }
             Instruction::Q4kInt8T64Program => {
                 output.extend_from_slice(&q4k_int8_t64::program());
                 return Ok(());
             }
+            Instruction::Q4kInt8C64Program => {
+                output.extend_from_slice(&q4k_int8_c64::program());
+                return Ok(());
+            }
             Instruction::Q4kInt8T128Program => {
                 output.extend_from_slice(&q4k_int8_t128::program());
+                return Ok(());
+            }
+            Instruction::Q4kInt8C128Program => {
+                output.extend_from_slice(&q4k_int8_c128::program());
                 return Ok(());
             }
             Instruction::MlxAffineQ4GemmF16T1Program => {
@@ -9203,6 +9229,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_interleave::program());
                 return Ok(());
             }
+            Instruction::Q4kInt8RepackProgram => {
+                output.extend_from_slice(&q4k_int8_repack::program());
+                return Ok(());
+            }
             Instruction::PostNormLinearNarrowProgram => {
                 output.extend_from_slice(&post_norm_linear_narrow::program());
                 return Ok(());
@@ -9879,17 +9909,29 @@ impl Emitter {
     pub fn emit_q4k_int8_d16(self) -> Result<NativeModule, EmitterError> {
         object::build_q4k_int8_d16(self)
     }
+    pub fn emit_q4k_int8_compact(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_compact(self)
+    }
 
     pub fn emit_q4k_int8_t32(self) -> Result<NativeModule, EmitterError> {
         object::build_q4k_int8_t32(self)
+    }
+    pub fn emit_q4k_int8_c32(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_c32(self)
     }
 
     pub fn emit_q4k_int8_t64(self) -> Result<NativeModule, EmitterError> {
         object::build_q4k_int8_t64(self)
     }
+    pub fn emit_q4k_int8_c64(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_c64(self)
+    }
 
     pub fn emit_q4k_int8_t128(self) -> Result<NativeModule, EmitterError> {
         object::build_q4k_int8_t128(self)
+    }
+    pub fn emit_q4k_int8_c128(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4k_int8_c128(self)
     }
 
     pub fn emit_mlx_affine_q4_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
@@ -11412,6 +11454,9 @@ impl Emitter {
     pub fn emit_gemma4_interleave(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::Interleave)
     }
+    pub fn emit_q4k_int8_repack(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Q4kInt8Repack)
+    }
 
     pub fn emit_post_norm_linear_narrow(self) -> Result<NativeModule, EmitterError> {
         object::build_post_norm(self, post_norm_program::PostNormKernel::LinearNarrow)
@@ -12050,17 +12095,29 @@ fn q4k_int8_quantize_program() -> [Instruction; 1] {
 fn q4k_int8_d16_program() -> [Instruction; 1] {
     [Instruction::Q4kInt8D16Program]
 }
+fn q4k_int8_compact_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8CompactProgram]
+}
 
 fn q4k_int8_t32_program() -> [Instruction; 1] {
     [Instruction::Q4kInt8T32Program]
+}
+fn q4k_int8_c32_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8C32Program]
 }
 
 fn q4k_int8_t64_program() -> [Instruction; 1] {
     [Instruction::Q4kInt8T64Program]
 }
+fn q4k_int8_c64_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8C64Program]
+}
 
 fn q4k_int8_t128_program() -> [Instruction; 1] {
     [Instruction::Q4kInt8T128Program]
+}
+fn q4k_int8_c128_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8C128Program]
 }
 
 fn mlx_affine_q4_gemm_f16_t1_program() -> [Instruction; 1] {
@@ -13266,6 +13323,9 @@ fn gemma4_soft_cap_program() -> [Instruction; 1] {
 
 fn gemma4_interleave_program() -> [Instruction; 1] {
     [Instruction::Gemma4InterleaveProgram]
+}
+fn q4k_int8_repack_program() -> [Instruction; 1] {
+    [Instruction::Q4kInt8RepackProgram]
 }
 
 fn post_norm_linear_narrow_program() -> [Instruction; 1] {

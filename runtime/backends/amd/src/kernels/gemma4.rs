@@ -3283,11 +3283,157 @@ fn model_planes(
 /// eight-bit activations (`q4k_int8`), sized for the engine's widest wave and widest product input.
 #[derive(Debug)]
 struct MuseRoad {
+    layout: MuseLayout,
     figures: muse::MuseFigures,
     head: Plane,
     codes: MemoryBuffer,
     scales: MemoryBuffer,
     sums: MemoryBuffer,
+}
+
+/// Only a sealed compact layout may select compact readers. Taking the pending
+/// planes before the first write makes an unsuccessful seal non-retryable.
+#[derive(Debug)]
+enum MuseLayout {
+    Preparing,
+    Pending(Vec<Plane>),
+    Admitted { planes: Vec<Plane>, compact: bool },
+    Original,
+    Compact,
+    Failed,
+}
+
+impl MuseLayout {
+    fn admit(
+        &mut self,
+        roads: super::precision::TokenInt8,
+        arena: u64,
+        gate: usize,
+        up: usize,
+    ) -> io::Result<()> {
+        let Self::Pending(planes) = std::mem::replace(self, Self::Failed) else {
+            return Err(invalid("no pending Muse layout"));
+        };
+        let compact = roads.prompt && roads.decode;
+        if compact {
+            compact_preflight(&planes, arena, gate, up)?;
+        }
+        *self = Self::Admitted { planes, compact };
+        Ok(())
+    }
+
+    fn finish(&mut self, convert: impl FnOnce(&[Plane], bool) -> io::Result<()>) -> io::Result<()> {
+        let Self::Admitted { planes, compact } = std::mem::replace(self, Self::Failed) else {
+            return Err(invalid(
+                "Muse layout was not admitted or was already consumed",
+            ));
+        };
+        convert(&planes, compact)?;
+        *self = if compact {
+            Self::Compact
+        } else {
+            Self::Original
+        };
+        Ok(())
+    }
+}
+
+fn compact_extent(p: Plane, arena: u64) -> io::Result<std::ops::Range<u64>> {
+    if p.rows == 0 || p.columns == 0 || !p.columns.is_multiple_of(256) {
+        return Err(invalid("incomplete Muse weight plane"));
+    }
+    let end = p
+        .rows
+        .checked_mul(p.columns / 256)
+        .and_then(|n| n.checked_mul(kernel_block_bytes(p.kind)))
+        .and_then(|bytes| p.offset.checked_add(bytes as u64))
+        .filter(|&end| end <= arena)
+        .ok_or_else(|| invalid("Muse weight plane outside its rank arena"))?;
+    Ok(p.offset..end)
+}
+
+/// The first two planes are the embedding and untied output. Every other
+/// plane is a layer product, already translated to this rank's packed window.
+fn compact_preflight(planes: &[Plane], arena: u64, gate: usize, up: usize) -> io::Result<()> {
+    if planes.len() < 3 || !(planes.len() - 2).is_multiple_of(5) {
+        return Err(invalid("incomplete Muse layer plane set"));
+    }
+    for (index, &p) in planes.iter().enumerate() {
+        let span = compact_extent(p, arena)?;
+        if p.interleaves() && p.row_bytes() > (gate / GEMMA4_INTERLEAVE_GROUP_ROWS) as u64 {
+            return Err(refused("Muse interleave group exceeds gate scratch"));
+        }
+        for &earlier in &planes[..index] {
+            let other = compact_extent(earlier, arena)?;
+            if other.start < span.end && span.start < other.end {
+                return Err(invalid("overlapping Muse weight planes"));
+            }
+        }
+        if index < 2 {
+            continue;
+        }
+        let blocks = p.rows * (p.columns / 256);
+        if p.kind != Kind::Q4
+            || p.head
+            || !p.rows.is_multiple_of(super::q4k_int8::Q4K_INT8_ROWS)
+            || p.columns > super::q4k_int8::Q4K_INT8_QUANTIZE_WIDEST
+            || !p.offset.is_multiple_of(16)
+            || span.end - span.start > u64::from(u32::MAX)
+            || gate < 128
+            || blocks > up / 8
+        {
+            return Err(refused(
+                "Muse compact product exceeds its tile, offsets or charged scratch",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Each push has the runner's barrier bit. One batch reads [144*i,144*(i+k))
+/// into disjoint scratch before its copy writes [128*i,128*(i+k)). The write
+/// ends before the next unread block. Factors wait until the last read.
+pub(super) fn compact_batches(
+    source: u64,
+    blocks: usize,
+    gate: (u64, usize),
+    factors: u64,
+    mut push: impl FnMut(Gemma4Kernel, u32, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let batch = gate.1 / 128;
+    if batch == 0 || blocks == 0 || !blocks.is_multiple_of(2) {
+        return Err(invalid("invalid compact batch"));
+    }
+    let copy = |dst: u64, src: u64, bytes: usize| {
+        let quads = bytes / COPY_QUAD_BYTES;
+        let mut args = [0; 24];
+        args[..8].copy_from_slice(&dst.to_le_bytes());
+        args[8..16].copy_from_slice(&src.to_le_bytes());
+        args[16..].copy_from_slice(&(quads as u64).to_le_bytes());
+        (quads.div_ceil(COPY_QUADS_PER_WORKGROUP) as u32, args)
+    };
+    for first in (0..blocks).step_by(batch) {
+        let count = batch.min(blocks - first);
+        let mut args = [0; 32];
+        for (word, value) in args.as_chunks_mut::<8>().0.iter_mut().zip([
+            gate.0,
+            source + (144 * first) as u64,
+            factors + (8 * first) as u64,
+            count as u64,
+        ]) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        let kernel = Gemma4Kernel::Q4kInt8Repack;
+        push(
+            kernel,
+            count.div_ceil(usize::from(kernel.threads())) as u32,
+            &args,
+        )?;
+        let (groups, args) = copy(source + (128 * first) as u64, gate.0, 128 * count);
+        push(Gemma4Kernel::CopyFlat, groups, &args)?;
+    }
+    let (groups, args) = copy(source + (128 * blocks) as u64, factors, 8 * blocks);
+    push(Gemma4Kernel::CopyFlat, groups, &args)
 }
 
 impl MuseRoad {
@@ -3699,6 +3845,11 @@ impl Gemma4Engine {
                 ]);
             }
         }
+        if muse_block.is_some() {
+            for &plane in &planes {
+                compact_extent(plane, weights.card_bytes)?;
+            }
+        }
         let end = |plane: &Plane| plane.offset + plane.dense().bytes as u64;
         let [_, part] = gemma4_weight_parts(metadata)
             .map_err(|error| invalid(format!("the Gemma 4 weights parts: {error}")))?;
@@ -3779,6 +3930,7 @@ impl Gemma4Engine {
                 let [codes, scales, sums] =
                     super::q4k_int8::q4k_int8_activation_bytes(figures.widest_input, tokens);
                 Some(MuseRoad {
+                    layout: MuseLayout::Preparing,
                     figures: muse::MuseFigures::of(block)?,
                     head,
                     codes: device(context, codes)?,
@@ -3836,13 +3988,16 @@ impl Gemma4Engine {
             word
         })?;
         let mut runner = WhisperRunner::open(context)?;
-        let began = std::time::Instant::now();
-        let (laid, laid_bytes) =
-            interleave_planes(&mut runner, weights.card, &planes, &scratch.gate)?;
-        eprintln!(
-            "tenta-backend-amd gemma4_interleaved planes={laid} bytes={laid_bytes} seconds={:.3}",
-            began.elapsed().as_secs_f64()
-        );
+        // A Muse load waits for every rank's admission before writing any weights.
+        if muse.is_none() {
+            let began = std::time::Instant::now();
+            let (laid, laid_bytes) =
+                interleave_planes(&mut runner, weights.card, &planes, &scratch.gate)?;
+            eprintln!(
+                "tenta-backend-amd gemma4_interleaved planes={laid} bytes={laid_bytes} seconds={:.3}",
+                began.elapsed().as_secs_f64()
+            );
+        }
         // **the `BF16` products' widening** from every plane's measured magnitude: the head's alone keeps `2^16`, any
         // other plane in `BF16` takes `2^8`, and a plane past the scale's range lowers it, or is refused by name
         let began = std::time::Instant::now();
@@ -3891,6 +4046,10 @@ impl Gemma4Engine {
                 )
             })
             .transpose()?;
+        let mut muse = muse;
+        if let Some(road) = &mut muse {
+            road.layout = MuseLayout::Pending(planes);
+        }
         let tile_at = scratch.tile.va();
         // **the layers past the card copied to its slot once a pass** (slice 5's staging): a layer whose planes reach past
         // the card's part, its span, held to the slot (the FP8 prompt keys its references by a plane's arena address, so
@@ -4054,6 +4213,62 @@ impl Gemma4Engine {
         self.muse.is_some()
     }
 
+    pub(crate) fn check_muse_layout(&mut self) -> io::Result<()> {
+        if let Some(muse) = &mut self.muse {
+            self.weights
+                .card
+                .checked_add(self.weights.card_bytes)
+                .ok_or_else(|| invalid("Muse arena address overflow"))?;
+            muse.layout.admit(
+                muse.figures.int8,
+                self.weights.card_bytes,
+                self.scratch.gate.size(),
+                self.scratch.up.size(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Seal consumes the load session. On a submission error the private engine
+    /// is dropped. ADR-0032 blocks retirement of every parked allocation until
+    /// the queue's successful wait or destruction, freezing on uncertain destroy.
+    pub(crate) fn finish_muse_layout(&mut self) -> io::Result<()> {
+        let Some(muse) = &mut self.muse else {
+            return Ok(());
+        };
+        let mut layout = std::mem::replace(&mut muse.layout, MuseLayout::Failed);
+        if self.next_beside {
+            return Err(invalid("a Muse layout requires ordered dispatches"));
+        }
+        layout.finish(|planes, compact| {
+            let gate = (self.scratch.gate.va(), self.scratch.gate.size());
+            interleave_planes(
+                &mut self.runner,
+                self.weights.card,
+                planes,
+                &self.scratch.gate,
+            )?;
+            if compact {
+                for plane in &planes[2..] {
+                    compact_batches(
+                        self.weights.card + plane.offset,
+                        plane.rows * (plane.columns / 256),
+                        gate,
+                        self.scratch.up.va(),
+                        |kernel, groups, args| self.push(kernel, groups, args),
+                    )?;
+                }
+                self.flush(None)?;
+            }
+            Ok(())
+        })?;
+        self.muse
+            .as_mut()
+            .ok_or_else(|| invalid("missing Muse layout owner"))?
+            .layout = layout;
+        Ok(())
+    }
+
     /// **Which passes' products read eight-bit activations** ([`Self::admit_muse_int8`]): neither on a Gemma 4 model.
     pub(crate) fn muse_int8_roads(&self) -> super::precision::TokenInt8 {
         self.muse
@@ -4180,11 +4395,24 @@ impl Gemma4Engine {
             activations.sums,
         ];
         if !head {
-            let dispatch =
-                super::q4k_int8::q4k_int8_product(dense, weights, out, activations, (tokens, rows))
-                    .ok_or_else(|| {
-                        invalid("a Muse Glimmer eight-bit product the tiles do not take")
-                    })?;
+            let dispatch = match muse.layout {
+                MuseLayout::Compact => super::q4k_int8::compact_product(
+                    dense,
+                    weights,
+                    out,
+                    activations,
+                    (tokens, rows),
+                ),
+                MuseLayout::Original => super::q4k_int8::q4k_int8_product(
+                    dense,
+                    weights,
+                    out,
+                    activations,
+                    (tokens, rows),
+                ),
+                _ => return Err(invalid("unsealed Muse product")),
+            }
+            .ok_or_else(|| invalid("a Muse Glimmer eight-bit product the tiles do not take"))?;
             self.state_plain(&reads, &[out]);
             return self.dense(&dispatch);
         }
@@ -9088,5 +9316,115 @@ mod head_split_tests {
         )
         .expect("a tiled product");
         assert!(q4k_int8_direct_with_stride(tiled, 202_048).is_none());
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    use crate::kernels::precision::TokenInt8;
+
+    const SIZE: usize = 128 * 144;
+    fn planes() -> Vec<Plane> {
+        (0..7)
+            .map(|i| Plane {
+                offset: (i * SIZE) as u64,
+                rows: 128,
+                columns: 256,
+                kind: Kind::Q4,
+                head: i == 1,
+                resident: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compact_rejects_bad_extents_protected_aliases_and_short_scratch() {
+        let check = |p: &[Plane], gate, up| compact_preflight(p, (SIZE * 7) as u64, gate, up);
+        assert!(check(&planes(), SIZE, 1024).is_ok());
+        assert!(check(&planes(), 1, 1024).is_err());
+        assert!(check(&planes(), SIZE, 1023).is_err());
+        for offset in [
+            0,
+            SIZE as u64,
+            2 * SIZE as u64,
+            6 * SIZE as u64 + 16,
+            u64::MAX,
+        ] {
+            let mut p = planes();
+            p[6].offset = offset;
+            assert!(check(&p, SIZE, 1024).is_err());
+        }
+        for (rows, columns) in [(0, 256), (32, 256), (128, 257), (usize::MAX, 512)] {
+            let mut p = planes();
+            p[2].rows = rows;
+            p[2].columns = columns;
+            assert!(check(&p, SIZE, 1024).is_err());
+        }
+    }
+
+    #[test]
+    fn compact_only_for_both_admitted_passes() {
+        for prompt in [false, true] {
+            for decode in [false, true] {
+                let mut layout = MuseLayout::Pending(planes());
+                layout
+                    .admit(TokenInt8 { prompt, decode }, (SIZE * 7) as u64, SIZE, 1024)
+                    .unwrap();
+                layout
+                    .finish(|_, compact| {
+                        assert_eq!(compact, prompt && decode);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(matches!(layout, MuseLayout::Compact), prompt && decode);
+                assert!(layout.finish(|_, _| panic!("second write")).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn compact_failed_transform_copy_or_wait_is_terminal() {
+        for fail in 0..=5 {
+            let mut layout = MuseLayout::Pending(planes());
+            layout
+                .admit(
+                    TokenInt8 {
+                        prompt: true,
+                        decode: true,
+                    },
+                    (SIZE * 7) as u64,
+                    SIZE,
+                    1024,
+                )
+                .unwrap();
+            let mut calls = 0;
+            let result = layout.finish(|_, _| {
+                compact_batches(0, 128, (100000, 64 * 128), 200000, |kernel, _, _| {
+                    assert_eq!(
+                        kernel,
+                        if calls == 0 || calls == 2 {
+                            Gemma4Kernel::Q4kInt8Repack
+                        } else {
+                            Gemma4Kernel::CopyFlat
+                        }
+                    );
+                    if calls == fail {
+                        return Err(invalid("injected submission failure"));
+                    }
+                    calls += 1;
+                    Ok(())
+                })?;
+                Err(invalid("injected wait failure"))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, fail);
+            assert!(matches!(layout, MuseLayout::Failed));
+            assert!(
+                layout
+                    .finish(|_, _| panic!("retried failed layout"))
+                    .is_err()
+            );
+        }
     }
 }

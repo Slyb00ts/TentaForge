@@ -143,9 +143,12 @@ pub(crate) fn q4k_int8_product_on(
 ) -> Option<Dispatch> {
     let (width, group_rows) = match program {
         Program::Q4kInt8T128 => (128, Q4K_INT8_ROWS),
+        Program::Q4kInt8C128 => (128, Q4K_INT8_ROWS),
         Program::Q4kInt8T64 => (64, Q4K_INT8_ROWS),
+        Program::Q4kInt8C64 => (64, Q4K_INT8_ROWS),
         Program::Q4kInt8T32 => (32, Q4K_INT8_ROWS),
-        Program::Q4kInt8D16 => (16, DIRECT_ROWS),
+        Program::Q4kInt8C32 => (32, Q4K_INT8_ROWS),
+        Program::Q4kInt8D16 | Program::Q4kInt8Compact => (16, DIRECT_ROWS),
         _ => return None,
     };
     if plane.kind != Kind::Q4
@@ -181,4 +184,21 @@ pub(crate) fn q4k_int8_product_on(
             (crate::kernels::qwen::GEMM_MXFP4_MIRROR_ARGUMENT, 0),
         ],
     })
+}
+
+pub(crate) fn compact_product(
+    plane: Plane,
+    weights: u64,
+    output: u64,
+    activations: Int8Activations,
+    pass: (usize, usize),
+) -> Option<Dispatch> {
+    let program = match q4k_int8_tile(pass.0)?.1 {
+        Program::Q4kInt8T128 => Program::Q4kInt8C128,
+        Program::Q4kInt8T64 => Program::Q4kInt8C64,
+        Program::Q4kInt8T32 => Program::Q4kInt8C32,
+        Program::Q4kInt8D16 => Program::Q4kInt8Compact,
+        _ => return None,
+    };
+    q4k_int8_product_on(program, plane, weights, output, activations, pass)
 }
