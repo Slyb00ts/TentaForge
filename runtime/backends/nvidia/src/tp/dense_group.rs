@@ -103,6 +103,14 @@ fn ranks_apart<T: PartialEq>(answers: &[R<T>]) -> Option<String> {
     ))
 }
 
+/// Every rank keeps its old drafter and graphs until the last preparation succeeds.
+fn install_together<F: FnOnce()>(prepared: impl Iterator<Item = R<F>>) -> R<()> {
+    for install in prepared.collect::<R<Vec<_>>>()? {
+        install();
+    }
+    Ok(())
+}
+
 impl TensorGroup<DenseEngine> {
     /// **The group of a dense model over `cards`** (rank `r` on `cards[r]`, 2 or 4 of them): each rank in turn cut by
     /// [`DenseCut::of`] over `weights`, its engine cut and filled from its pieces ([`DenseShardSource`] over `inner`, the
@@ -604,9 +612,9 @@ impl TensorGroup<DenseEngine> {
         self.head()?.sampled_picks(picks)
     }
 
-    /// **Attaches Gemma 4's DFlash drafter split over the ranks**: every rank its share
+    /// **Attaches the dense program's DFlash drafter split over the ranks**: every rank its share
     /// ([`DenseEngine::attach_layered_drafter`], `DrafterShare` of its rank), each checked to divide before any rank's
-    /// drafter is given up; a rank that refuses leaves the group with no drafter.
+    /// drafter is given up; a refusal leaves every old drafter in place.
     ///
     /// # Errors
     /// A fenced group, a drafter that does not divide over the group, or a rank's refusal.
@@ -624,15 +632,11 @@ impl TensorGroup<DenseEngine> {
                 shape.heads, shape.kv_heads, shape.hidden_dim
             )));
         }
-        self.detach_layered_drafter();
-        let attached = self
-            .ranks
-            .iter_mut()
-            .try_for_each(|rank| rank.attach_layered_drafter(shape, projections, image));
-        if attached.is_err() {
-            self.detach_layered_drafter();
-        }
-        attached
+        install_together(
+            self.ranks
+                .iter_mut()
+                .map(|rank| rank.prepare_layered_drafter(shape, projections, image)),
+        )
     }
 
     /// Takes Gemma 4's drafter away from every rank.
@@ -938,6 +942,47 @@ impl DenseFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed second preparation drops the first candidate and leaves both
+    /// live states callable, including a retry of the original host link.
+    #[test]
+    fn a_pair_installs_only_after_both_drafters_are_ready() {
+        use std::rc::Rc;
+        let old = Rc::new(1);
+        let new = Rc::new(2);
+        let mut ranks = [(None, 0), (None, 0)];
+        let replace =
+            |ranks: &mut [(Option<Rc<i32>>, usize); 2], next: &Rc<i32>, fail: Option<usize>| {
+                install_together(ranks.iter_mut().enumerate().map(|(rank, (slot, epoch))| {
+                    if Some(rank) == fail {
+                        return Err(EngineError("injected construction failure".into()));
+                    }
+                    let candidate = Rc::clone(next);
+                    Ok(move || {
+                        *epoch += 1;
+                        *slot = Some(candidate);
+                    })
+                }))
+            };
+        assert!(replace(&mut ranks, &old, Some(1)).is_err());
+        assert_eq!(ranks, [(None, 0), (None, 0)]);
+        replace(&mut ranks, &old, None).expect("first attach");
+        for fail in [0, 1] {
+            assert!(replace(&mut ranks, &new, Some(fail)).is_err());
+            assert_eq!(Rc::strong_count(&new), 1);
+            for (slot, epoch) in &ranks {
+                assert!(Rc::ptr_eq(slot.as_ref().expect("old drafter"), &old));
+                assert_eq!(*epoch, 1);
+            }
+        }
+        replace(&mut ranks, &new, None).expect("swap");
+        assert_eq!(Rc::strong_count(&old), 1);
+        assert!(
+            ranks
+                .iter()
+                .all(|(slot, epoch)| slot.as_deref() == Some(&2) && *epoch == 2)
+        );
+    }
 
     /// **Ranks answer apart where one refused and another answered, or where their answers or refusals differ** (the
     /// review of 670c54766, its Mediums 3 and 4): a draft plan one rank failed releases the seats instead of fencing the

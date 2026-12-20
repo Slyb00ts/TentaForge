@@ -26,8 +26,7 @@
 //! Nothing here is exact: the target's verify decides every token, so a wrong or stale draft can only cost speed.
 
 use tenta_execution_artifact::{
-    DFLASH_Q8_STEP_BYTES, DFLASH_Q8_STEP_COLUMNS, DFlashLayout, DFlashMatrix, DFlashShape,
-    DFlashTable, DFlashVector, INTERLEAVE_ROWS,
+    DFLASH_Q8_STEP_COLUMNS, DFlashLayout, DFlashMatrix, DFlashShape, DFlashTable, DFlashVector,
 };
 use tenta_pool_runtime::selector::{SELECTOR_TOP_K, walk_paths};
 
@@ -262,7 +261,11 @@ impl DrafterShare {
         let bad = || EngineError("a drafter share that is not the drafter's cut".into());
         for (kind, index, to) in local.matrices() {
             let from = whole.placed_matrix(*kind, *index).map_err(fail)?;
-            let row_bytes = (from.columns / DFLASH_Q8_STEP_COLUMNS) * DFLASH_Q8_STEP_BYTES;
+            if to.encoding != from.encoding {
+                return Err(bad());
+            }
+            let group_rows = from.encoding.group_rows();
+            let row_bytes = (from.columns / DFLASH_Q8_STEP_COLUMNS) * from.encoding.step_bytes();
             match self.cut(*kind) {
                 ShareCut::Whole => {
                     if (to.rows, to.columns) != (from.rows, from.columns) {
@@ -272,7 +275,7 @@ impl DrafterShare {
                 }
                 ShareCut::Rows(first, end) => {
                     if (to.rows, to.columns) != (end - first, from.columns)
-                        || !first.is_multiple_of(INTERLEAVE_ROWS)
+                        || !first.is_multiple_of(group_rows)
                         || end > from.rows
                     {
                         return Err(bad());
@@ -286,14 +289,14 @@ impl DrafterShare {
                     {
                         return Err(bad());
                     }
-                    // a row group holds its rows' steps in step order, `INTERLEAVE_ROWS` rows a step
+                    // a row group holds its rows' steps in step order, `group_rows` rows a step
                     let (steps, own) = (
                         from.columns / DFLASH_Q8_STEP_COLUMNS,
                         to.columns / DFLASH_Q8_STEP_COLUMNS,
                     );
-                    let step_bytes = INTERLEAVE_ROWS * DFLASH_Q8_STEP_BYTES;
+                    let step_bytes = group_rows * from.encoding.step_bytes();
                     let skip = first / DFLASH_Q8_STEP_COLUMNS;
-                    for group in 0..from.rows / INTERLEAVE_ROWS {
+                    for group in 0..from.rows / group_rows {
                         copies.push((
                             to.offset + group * own * step_bytes,
                             from.offset + (group * steps + skip) * step_bytes,

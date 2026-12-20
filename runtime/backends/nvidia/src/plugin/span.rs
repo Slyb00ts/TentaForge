@@ -3419,16 +3419,8 @@ impl StepEngine for NvidiaResidentEngine {
                 crate::plugin::serving::q8_projections_only(p)?;
                 group.engine.attach_dflash(shape, image)
             }
-            // Gemma 4's drafter split over the ranks by its key heads, a pair cut in sequence slices too (ADR-0016
-            // amendment of 2026-12-16): the drafter keeps its own pool and table and reads the target's residual alone,
-            // which every rank holds whole whatever its cache's cut; any other is refused by name
+            // The dense program checks its own shape and projection encoding before cutting the image.
             Self::DenseGroup(group) => {
-                if !shape.has_layer_windows() {
-                    return Err(EngineError(
-                        "the DFlash drafter is not built for the dense engine".into(),
-                    ));
-                }
-                crate::plugin::serving::q8_projections_only(p)?;
                 group.told(|engine| engine.attach_layered_drafter(shape, p, image))
             }
         }

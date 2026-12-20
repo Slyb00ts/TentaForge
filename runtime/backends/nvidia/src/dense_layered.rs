@@ -791,6 +791,11 @@ fn pass_gives_up_cut(
 }
 
 impl PromptCut {
+    /// The next prompt starts at its first layer.
+    pub(super) fn forget_kept(&mut self) {
+        self.kept = None;
+    }
+
     /// **The pass scratch was zeroed or unmapped**: a kept pass's rows are gone, so its next call runs from its first layer.
     pub(crate) fn scratch_moved(&self) {
         self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -954,7 +959,7 @@ impl DenseEngine {
                 "{PROMPT_PASS_CUT}: a segment from layer {from} that goes on with no pass a cut kept"
             )));
         }
-        self.prompt_cut.kept = None;
+        self.prompt_cut.forget_kept();
         self.prompt_cut.segment = Some((from, to));
         let started = std::time::Instant::now();
         let queued = self.queue_reading(rows, per_seat, true, read);
@@ -1030,7 +1035,7 @@ impl DenseEngine {
     /// **Gives up the kept pass, if any** (ABI 80): its next call runs from its first layer, and the drafter's slot it held
     /// is free again.
     pub(crate) fn give_up_cut(&mut self) {
-        self.prompt_cut.kept = None;
+        self.prompt_cut.forget_kept();
         if let Some(drafter) = self.layered_drafter_mut() {
             drafter.release_kept();
         }

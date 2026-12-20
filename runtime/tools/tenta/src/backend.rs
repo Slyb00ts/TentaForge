@@ -4782,27 +4782,36 @@ pub(crate) fn drafter_group_device_bytes(
                 .ok()
             }
         }
-        // **Gemma 4's drafter split over an NVIDIA group** (vLLM's layout): each rank's share, the head's buffers on rank
+        // **Gemma 4's or Muse Glimmer's drafter split over an NVIDIA group** (vLLM's layout): each rank's share, the head's buffers on rank
         // zero; a group's ranks are never one budget, so each share holds its contexts and rings whole at the attach
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) if shape.has_layer_windows() => (0
-            ..ranks)
-            .map(|rank| {
-                tenta_backend_nvidia::dense::drafter_device_bytes(
-                    shape,
-                    tenta_backend_nvidia::dense::DrafterProducts::Q8,
-                    (
-                        seats,
-                        nvidia_drafter_rows(target, ranks as u64),
-                        usize::try_from(target.window).unwrap_or(usize::MAX),
-                    ),
-                    (rank, ranks),
-                    target.unified,
-                    false,
-                )
-                .ok()
-            })
-            .collect(),
+        (Backend::Nvidia, DrafterSizing::DFlash(shape, products))
+            if shape.has_layer_windows() || products.muse_glimmer =>
+        {
+            (0..ranks)
+                .map(|rank| {
+                    tenta_backend_nvidia::dense::drafter_device_bytes(
+                        shape,
+                        if products.muse_glimmer {
+                            tenta_backend_nvidia::dense::DrafterProducts::muse_glimmer(
+                                products.projections,
+                            )
+                        } else {
+                            tenta_backend_nvidia::dense::DrafterProducts::Q8
+                        },
+                        (
+                            seats,
+                            nvidia_drafter_rows(target, ranks as u64),
+                            usize::try_from(target.window).unwrap_or(usize::MAX),
+                        ),
+                        (rank, ranks),
+                        target.unified,
+                        false,
+                    )
+                    .ok()
+                })
+                .collect()
+        }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) => {
             tenta_backend_nvidia::engine::dflash_group_device_bytes(
@@ -7725,6 +7734,35 @@ pub(crate) mod drafter_sizing_tests {
         }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {
+            let group = |products, ranks| {
+                drafter_group_device_bytes(
+                    Backend::Nvidia,
+                    &DrafterSizing::DFlash(&shape, products),
+                    39,
+                    ranks,
+                    at,
+                )
+            };
+            let shares = group(int4, 2).expect("Muse TP2");
+            assert!(shares[0] > shares[1]);
+            for (rank, price) in shares.into_iter().enumerate() {
+                assert_eq!(
+                    price,
+                    tenta_backend_nvidia::dense::drafter_device_bytes(
+                        &shape,
+                        tenta_backend_nvidia::dense::DrafterProducts::muse_glimmer(
+                            int4.projections
+                        ),
+                        (39, nvidia_drafter_rows(at, 2), 65_536),
+                        (rank, 2),
+                        false,
+                        false
+                    )
+                    .expect("rank price")
+                );
+            }
+            assert!(group(bf16, 2).is_none());
+            assert!(group(int4, 4).is_none());
             let layered = |projections| {
                 tenta_backend_nvidia::dense::drafter_device_bytes(
                     &shape,

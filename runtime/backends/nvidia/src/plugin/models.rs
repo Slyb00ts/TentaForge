@@ -4456,6 +4456,40 @@ mod tests {
             "no copy is held"
         );
         assert_eq!(lock(&map).drafter_links.get(&target), Some(&draft_model));
+        // A failed replacement returns its image and restores the original
+        // link. A retry of that link will not rebuild any rank.
+        let replacement = 30;
+        let dev = lock(&map).drafters[&draft_model].dev.clone();
+        lock(&map).drafters.insert(
+            replacement,
+            DrafterRecord {
+                dev,
+                security,
+                workspace,
+                shape: shape.clone(),
+                projections: tenta_execution_artifact::DFlashEncoding::Q8_0,
+                image: Some(image.clone()),
+            },
+        );
+        let other = SeatContextRepr {
+            model: ModelHandle::new(replacement, 1),
+            ..drafter
+        };
+        let lent = lock(&map)
+            .lend_drafter(target, security, &other)
+            .expect("replacement")
+            .expect("new link");
+        assert!(
+            attach_lent(&map, (target, replacement), lent, |_, _, _| Err(
+                NvidiaRefusal::NotComputed("second rank refused".into())
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            lock(&map).drafters[&replacement].image.as_ref(),
+            Some(&image)
+        );
+        assert_eq!(lock(&map).drafter_links.get(&target), Some(&draft_model));
         // the same pairing again is answered unchanged, never refused
         assert!(lend().expect("unchanged").is_none());
         // a detach lets the drafter go; an attach after it is refused, and the refusal changes nothing
