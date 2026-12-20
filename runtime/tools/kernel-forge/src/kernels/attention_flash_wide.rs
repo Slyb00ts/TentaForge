@@ -4023,6 +4023,28 @@ fn emit_body(
         }
     }
     let stages = DIM_TILES / stage;
+    // For the full 32-head walk, stage the second key half above the live address registers.
+    // Once the dot finishes, both value halves can reuse this bank without touching the weights.
+    let early_values = seats
+        && radius == Some(MUSE_FULL_RADIUS)
+        && HEAD_DIM == 128
+        && HEADS == 32
+        && !shared
+        && !narrow
+        && !codes
+        && !grouped
+        && !products
+        && !grid;
+    if early_values {
+        assert_eq!((stage, stages, vbase), (4, 2, 143));
+    }
+    let key_slot = |group: usize, slot: usize| {
+        (if early_values && group == 1 {
+            vbase + 1
+        } else {
+            kv
+        }) + 4 * slot
+    };
     // the second accumulator of the eight-bit products: the query's registers past its codes
     // (the fetch registers between the keys' and the values' landing places, idle until the next tile's values are put)
     let second = vbase + 1 + 4;
@@ -4184,13 +4206,16 @@ fn emit_body(
             for slot in 0..stage {
                 widen_key_operand(&mut out, kv + 4 * slot, tmp + 4);
             }
-        } else {
-            for slot in 0..stage {
-                let dimension = group * stage + slot;
+        } else if !early_values || group == 0 {
+            for dimension in group * stage..if early_values {
+                DIM_TILES
+            } else {
+                (group + 1) * stage
+            } {
+                let at = key_slot(dimension / stage, dimension % stage);
                 out.line(&format!(
-                    "global_load_dwordx4 v[{}:{}], v{kaddr}, {keys} offset:{}",
-                    kv + 4 * slot,
-                    kv + 4 * slot + 3,
+                    "global_load_dwordx4 v[{at}:{}], v{kaddr}, {keys} offset:{}",
+                    at + 3,
                     32 * dimension
                 ));
             }
@@ -4201,11 +4226,22 @@ fn emit_body(
             out.line(&format!(
                 "v_wmma_f32_16x16x16_f16 v[{s}:{}], v[{}:{}], v[{}:{}], v[{s}:{}]",
                 s + 7,
-                kv + 4 * slot,
-                kv + 4 * slot + 3,
+                key_slot(group, slot),
+                key_slot(group, slot) + 3,
                 qf + 4 * dimension,
                 qf + 4 * dimension + 3,
                 s + 7
+            ));
+        }
+    }
+    if early_values {
+        out.comment("Overlap transposed value reads with softmax, above the conversion scratch.");
+        for dimension in 0..DIM_TILES {
+            let at = vbase + 1 + 4 * dimension;
+            out.line(&format!(
+                "global_load_tr_b128 v[{at}:{}], v{vaddr}, {values} offset:{}",
+                at + 3,
+                32 * dimension
             ));
         }
     }
@@ -4679,6 +4715,11 @@ fn emit_body(
                 }
             }
         } else {
+            let kv = if early_values {
+                vbase + 1 + 4 * group * stage
+            } else {
+                kv
+            };
             if codes {
                 out.comment("a run of 32 dimensions a transposed load, into the top half of its two operands' slots");
                 for pair in 0..stage / 2 {
@@ -4694,7 +4735,7 @@ fn emit_body(
                     widen_value_run(&mut out, kv + 8 * pair, tmp + 4);
                 }
             }
-            for slot in 0..if codes { 0 } else { stage } {
+            for slot in 0..if codes || early_values { 0 } else { stage } {
                 let dimension = group * stage + slot;
                 if grouped {
                     out.line(&format!(
@@ -4721,7 +4762,7 @@ fn emit_body(
             }
             if grouped || shared {
                 out.line("s_wait_dscnt 0x0");
-            } else if !codes {
+            } else if !codes && (!early_values || group == 0) {
                 out.line("s_waitcnt vmcnt(0)");
             }
             if seat_tiles > 1 && !shared {

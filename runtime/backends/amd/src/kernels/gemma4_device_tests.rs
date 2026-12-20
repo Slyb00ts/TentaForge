@@ -2978,7 +2978,7 @@ fn attention_answers_the_reference(
 #[ignore = "opens /dev/kfd"]
 fn muse_glimmers_attention_answers_the_reference_alone_and_in_a_batch() {
     const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
-    const ROWS: [(usize, usize); 12] = [
+    const ROWS: [(usize, usize); 24] = [
         (0, 0),
         (0, 15),
         (0, 16),
@@ -2991,6 +2991,18 @@ fn muse_glimmers_attention_answers_the_reference_alone_and_in_a_batch() {
         (2, 2049),
         (2, 2050),
         (2, 2200),
+        (0, 14),
+        (0, 17),
+        (1, 510),
+        (1, 512),
+        (2, 1022),
+        (2, 1023),
+        (2, 1024),
+        (2, 8190),
+        (2, 8191),
+        (2, 8192),
+        (2, 8308),
+        (2, 8459),
     ];
     let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
@@ -3003,7 +3015,7 @@ fn muse_glimmers_attention_answers_the_reference_alone_and_in_a_batch() {
         rows.rows(),
         rows.row_elements()
     );
-    let pool = Pool::with(&rows, 211, &[8, 50, 140], 140);
+    let pool = Pool::with(&rows, 601, &[8, 50, 530], 530);
     let cards = PoolCards::new(&context, &pool);
     // (and two prompt runs: 150 rows of the second seat from its start, 161 of the third across its window's edge)
     let long: Vec<(usize, usize)> = (0..150)
@@ -3041,6 +3053,7 @@ fn muse_glimmers_attention_answers_the_reference_alone_and_in_a_batch() {
             sites,
             reading,
         );
+        assert!(batch.iter().all(|v| v.is_finite()));
         let worst = batch
             .iter()
             .zip(&want)
