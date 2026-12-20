@@ -341,21 +341,29 @@
         global_load_dwordx4 v[116:119], v130, s[36:37] offset:32
         global_load_dwordx4 v[120:123], v130, s[36:37] offset:64
         global_load_dwordx4 v[124:127], v130, s[36:37] offset:96
+        global_load_dwordx4 v[144:147], v130, s[36:37] offset:128
+        global_load_dwordx4 v[148:151], v130, s[36:37] offset:160
+        global_load_dwordx4 v[152:155], v130, s[36:37] offset:192
+        global_load_dwordx4 v[156:159], v130, s[36:37] offset:224
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_wmma_f32_16x16x16_f16 v[104:111], v[112:115], v[8:11], v[104:111]
         v_wmma_f32_16x16x16_f16 v[104:111], v[116:119], v[12:15], v[104:111]
         v_wmma_f32_16x16x16_f16 v[104:111], v[120:123], v[16:19], v[104:111]
         v_wmma_f32_16x16x16_f16 v[104:111], v[124:127], v[20:23], v[104:111]
-        global_load_dwordx4 v[112:115], v130, s[36:37] offset:128
-        global_load_dwordx4 v[116:119], v130, s[36:37] offset:160
-        global_load_dwordx4 v[120:123], v130, s[36:37] offset:192
-        global_load_dwordx4 v[124:127], v130, s[36:37] offset:224
-        s_wait_loadcnt 0x0
-        v_wmma_f32_16x16x16_f16 v[104:111], v[112:115], v[24:27], v[104:111]
-        v_wmma_f32_16x16x16_f16 v[104:111], v[116:119], v[28:31], v[104:111]
-        v_wmma_f32_16x16x16_f16 v[104:111], v[120:123], v[32:35], v[104:111]
-        v_wmma_f32_16x16x16_f16 v[104:111], v[124:127], v[36:39], v[104:111]
+        v_wmma_f32_16x16x16_f16 v[104:111], v[144:147], v[24:27], v[104:111]
+        v_wmma_f32_16x16x16_f16 v[104:111], v[148:151], v[28:31], v[104:111]
+        v_wmma_f32_16x16x16_f16 v[104:111], v[152:155], v[32:35], v[104:111]
+        v_wmma_f32_16x16x16_f16 v[104:111], v[156:159], v[36:39], v[104:111]
+        // Overlap transposed value reads with softmax, above the conversion scratch.
+        global_load_tr_b128 v[144:147], v131, s[38:39] offset:0
+        global_load_tr_b128 v[148:151], v131, s[38:39] offset:32
+        global_load_tr_b128 v[152:155], v131, s[38:39] offset:64
+        global_load_tr_b128 v[156:159], v131, s[38:39] offset:96
+        global_load_tr_b128 v[160:163], v131, s[38:39] offset:128
+        global_load_tr_b128 v[164:167], v131, s[38:39] offset:160
+        global_load_tr_b128 v[168:171], v131, s[38:39] offset:192
+        global_load_tr_b128 v[172:175], v131, s[38:39] offset:224
         v_mul_f32 v104, 0x3db504f3, v104
         v_mul_f32 v105, 0x3db504f3, v105
         v_mul_f32 v106, 0x3db504f3, v106
@@ -607,64 +615,54 @@
         v_cndmask_b32_e64 v141, 0, 0xffff0000, vcc_lo
         v_or_b32 v139, v139, v141
 .Lvalues_whole:
-        global_load_tr_b128 v[112:115], v131, s[38:39] offset:0
-        global_load_tr_b128 v[116:119], v131, s[38:39] offset:32
-        global_load_tr_b128 v[120:123], v131, s[38:39] offset:64
-        global_load_tr_b128 v[124:127], v131, s[38:39] offset:96
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_cmp_eq_u32 s47, 0
         s_cbranch_scc1 .Lstage_whole0
-        v_and_b32 v112, v136, v112
-        v_and_b32 v113, v137, v113
-        v_and_b32 v114, v138, v114
-        v_and_b32 v115, v139, v115
-        v_and_b32 v116, v136, v116
-        v_and_b32 v117, v137, v117
-        v_and_b32 v118, v138, v118
-        v_and_b32 v119, v139, v119
-        v_and_b32 v120, v136, v120
-        v_and_b32 v121, v137, v121
-        v_and_b32 v122, v138, v122
-        v_and_b32 v123, v139, v123
-        v_and_b32 v124, v136, v124
-        v_and_b32 v125, v137, v125
-        v_and_b32 v126, v138, v126
-        v_and_b32 v127, v139, v127
+        v_and_b32 v144, v136, v144
+        v_and_b32 v145, v137, v145
+        v_and_b32 v146, v138, v146
+        v_and_b32 v147, v139, v147
+        v_and_b32 v148, v136, v148
+        v_and_b32 v149, v137, v149
+        v_and_b32 v150, v138, v150
+        v_and_b32 v151, v139, v151
+        v_and_b32 v152, v136, v152
+        v_and_b32 v153, v137, v153
+        v_and_b32 v154, v138, v154
+        v_and_b32 v155, v139, v155
+        v_and_b32 v156, v136, v156
+        v_and_b32 v157, v137, v157
+        v_and_b32 v158, v138, v158
+        v_and_b32 v159, v139, v159
 .Lstage_whole0:
-        v_wmma_f32_16x16x16_f16 v[40:47], v[112:115], v[104:107], v[40:47]
-        v_wmma_f32_16x16x16_f16 v[48:55], v[116:119], v[104:107], v[48:55]
-        v_wmma_f32_16x16x16_f16 v[56:63], v[120:123], v[104:107], v[56:63]
-        v_wmma_f32_16x16x16_f16 v[64:71], v[124:127], v[104:107], v[64:71]
-        global_load_tr_b128 v[112:115], v131, s[38:39] offset:128
-        global_load_tr_b128 v[116:119], v131, s[38:39] offset:160
-        global_load_tr_b128 v[120:123], v131, s[38:39] offset:192
-        global_load_tr_b128 v[124:127], v131, s[38:39] offset:224
-        s_wait_loadcnt 0x0
-        s_wait_storecnt 0x0
+        v_wmma_f32_16x16x16_f16 v[40:47], v[144:147], v[104:107], v[40:47]
+        v_wmma_f32_16x16x16_f16 v[48:55], v[148:151], v[104:107], v[48:55]
+        v_wmma_f32_16x16x16_f16 v[56:63], v[152:155], v[104:107], v[56:63]
+        v_wmma_f32_16x16x16_f16 v[64:71], v[156:159], v[104:107], v[64:71]
         s_cmp_eq_u32 s47, 0
         s_cbranch_scc1 .Lstage_whole1
-        v_and_b32 v112, v136, v112
-        v_and_b32 v113, v137, v113
-        v_and_b32 v114, v138, v114
-        v_and_b32 v115, v139, v115
-        v_and_b32 v116, v136, v116
-        v_and_b32 v117, v137, v117
-        v_and_b32 v118, v138, v118
-        v_and_b32 v119, v139, v119
-        v_and_b32 v120, v136, v120
-        v_and_b32 v121, v137, v121
-        v_and_b32 v122, v138, v122
-        v_and_b32 v123, v139, v123
-        v_and_b32 v124, v136, v124
-        v_and_b32 v125, v137, v125
-        v_and_b32 v126, v138, v126
-        v_and_b32 v127, v139, v127
+        v_and_b32 v160, v136, v160
+        v_and_b32 v161, v137, v161
+        v_and_b32 v162, v138, v162
+        v_and_b32 v163, v139, v163
+        v_and_b32 v164, v136, v164
+        v_and_b32 v165, v137, v165
+        v_and_b32 v166, v138, v166
+        v_and_b32 v167, v139, v167
+        v_and_b32 v168, v136, v168
+        v_and_b32 v169, v137, v169
+        v_and_b32 v170, v138, v170
+        v_and_b32 v171, v139, v171
+        v_and_b32 v172, v136, v172
+        v_and_b32 v173, v137, v173
+        v_and_b32 v174, v138, v174
+        v_and_b32 v175, v139, v175
 .Lstage_whole1:
-        v_wmma_f32_16x16x16_f16 v[72:79], v[112:115], v[104:107], v[72:79]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[116:119], v[104:107], v[80:87]
-        v_wmma_f32_16x16x16_f16 v[88:95], v[120:123], v[104:107], v[88:95]
-        v_wmma_f32_16x16x16_f16 v[96:103], v[124:127], v[104:107], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[72:79], v[160:163], v[104:107], v[72:79]
+        v_wmma_f32_16x16x16_f16 v[80:87], v[164:167], v[104:107], v[80:87]
+        v_wmma_f32_16x16x16_f16 v[88:95], v[168:171], v[104:107], v[88:95]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[172:175], v[104:107], v[96:103]
         // the next tile, past the other pairs' ranges at the end of one of this pair's
         s_add_u32 s27, s27, 1
         s_and_b32 s59, s27, 3

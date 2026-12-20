@@ -1881,13 +1881,13 @@ fn muse_glimmer_gate_spec() -> ModuleSpec {
     }
 }
 
-/// Muse Glimmer's sliding layers' attention, 32 heads of 128 over 2 key heads: `v0` to `v143`, eighteen granules.
+/// Muse Glimmer's sliding layers' attention, 32 heads of 128 over 2 key heads: `v0` to `v175`, twenty-two granules.
 fn muse_glimmer_attention_sliding_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-muse-glimmer-attention-sliding-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::MuseAttentionSliding.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0011,
+        compute_pgm_rsrc1: 0xe00f_0015,
         source_bytes: Gemma4Kernel::MuseAttentionSliding.source_ir(),
         program: muse_glimmer_attention_sliding_program().to_vec(),
     }

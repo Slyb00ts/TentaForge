@@ -4023,10 +4023,11 @@ fn emit_body(
         }
     }
     let stages = DIM_TILES / stage;
-    // For the full 32-head walk, stage the second key half above the live address registers.
+    // For the 32-head Muse walk, stage the second key half above the live address registers.
     // Once the dot finishes, both value halves can reuse this bank without touching the weights.
     let early_values = seats
-        && radius == Some(MUSE_FULL_RADIUS)
+        && (radius == Some(MUSE_FULL_RADIUS)
+            || geometry == MUSE_ATTENTION_PROGRAMS[0].shape.geometry())
         && HEAD_DIM == 128
         && HEADS == 32
         && !shared
