@@ -2065,7 +2065,7 @@ pub(crate) fn encoder_decoder_pricing(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::kernels::chunk::layer_kv_bytes;
     use crate::kernels::working::CHUNK_TOKENS;
@@ -2295,7 +2295,7 @@ mod tests {
         }
     }
 
-    fn repr(shape: &ModelShape) -> ModelShapeRepr {
+    pub(crate) fn repr(shape: &ModelShape) -> ModelShapeRepr {
         let recurrence = shape.recurrence;
         ModelShapeRepr {
             struct_size: std::mem::size_of::<ModelShapeRepr>(),

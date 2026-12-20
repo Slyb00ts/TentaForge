@@ -2657,7 +2657,11 @@ pub(crate) fn dflash_verify_rows(
     let _ = compute_capability;
     match backend {
         Backend::Amd if shape.stream.stream_present == 0 => Some(
-            tenta_backend_amd::kernels::dflash::dflash_verify_rows(ranks),
+            tenta_backend_amd::kernels::dflash::muse_glimmer_dflash_verify(shape, ranks)
+                .map_or_else(
+                    || tenta_backend_amd::kernels::dflash::dflash_verify_rows(ranks),
+                    |(rows, _)| rows,
+                ),
         ),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => {
@@ -2670,9 +2674,10 @@ pub(crate) fn dflash_verify_rows(
 /// **The verify round's cost of a DFlash 2 drafter on `backend`'s card** over a group of `ranks` cards (the
 /// coordinator's ruling of 2026-12-19: a kind of its own, never the DSpine slot of [`pass_cost`]): a [`PassCost`] in
 /// units of the round's own fixed part, which a drafting request's adaptive width reads under the table's entry
-/// ([`dflash_verify_rows`]). NVIDIA states Muse Glimmer's on one GB10 card; AMD and the Apple GPU state none yet (their
-/// DFlash rounds' cost is a row each can add, `evidence/PERF-EXCHANGE/README.md`), so their tables' widths stand at
-/// every length, as before.
+/// ([`dflash_verify_rows`]). NVIDIA states Muse Glimmer's on one GB10 card, AMD Muse Glimmer's on one R9700 and the
+/// pair (`tenta_backend_amd::kernels::dflash::MUSE_GLIMMER_DFLASH_VERIFY`, 2026-12-20); the Apple GPU states none yet
+/// (a row it can add, `evidence/PERF-EXCHANGE/README.md`), and every other model's table width stands at every length,
+/// as before.
 ///
 /// [`PassCost`]: tenta_serving::execute::PassCost
 pub(crate) fn dflash_verify_cost(
@@ -2683,6 +2688,10 @@ pub(crate) fn dflash_verify_cost(
 ) -> Option<tenta_serving::execute::PassCost> {
     let _ = (ranks, shape, compute_capability);
     match backend {
+        Backend::Amd if shape.stream.stream_present == 0 => {
+            tenta_backend_amd::kernels::dflash::muse_glimmer_dflash_verify(shape, ranks)
+                .map(|(_, cost)| cost)
+        }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => {
             nvidia_dflash_verify(shape, compute_capability, ranks).map(|(_, cost)| cost)
@@ -9616,7 +9625,7 @@ mod pass_rules_tests {
     /// coordinator's rulings of 2026-12-19): beside a DFlash 2 drafter on sm_121a the rules carry NVIDIA's row
     /// (`MUSE_GLIMMER_DFLASH_VERIFY`) and the verify part is that row's cost, not the DSpine slot; on sm_86 (not yet
     /// measured), over a group, without a drafter or for another model's shape (the hybrid Qwen 3.8 27B) the rules carry
-    /// neither, as before; AMD states no DFlash round cost.
+    /// neither, as before; AMD states its own (its R9700 row).
     ///
     /// **Mutation caught:** the DFlash arm of `card_pass_cost` left at `None`, or the DSpine slot read for it; the
     /// capability not passed to `dflash_verify_rows`.
@@ -9670,9 +9679,14 @@ mod pass_rules_tests {
         );
         assert_eq!(undrafted.drafter_verify_rows, None);
         assert_eq!(undrafted.pass_cost, None);
+        // (AMD states its own, measured on the R9700: `MUSE_GLIMMER_DFLASH_VERIFY`, 2026-12-20)
         assert_eq!(
             dflash_verify_cost(Backend::Amd, 1, &muse, Some((12, 1))),
-            None
+            Some(tenta_backend_amd::kernels::dflash::MUSE_GLIMMER_DFLASH_VERIFY[0].2)
+        );
+        assert_eq!(
+            dflash_verify_rows(Backend::Amd, 2, &muse, None),
+            Some(tenta_backend_amd::kernels::dflash::MUSE_GLIMMER_DFLASH_VERIFY[1].1)
         );
     }
 

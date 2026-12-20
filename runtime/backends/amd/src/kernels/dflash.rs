@@ -57,6 +57,7 @@
 use std::io;
 
 use tenta_cache::{BlockTable, CacheGeometry};
+use tenta_execution_artifact::pass_cost::PassCost;
 use tenta_execution_artifact::{
     DFLASH_Q8_STEP_BYTES, DFlashLayout, DFlashMatrix, DFlashShape, DFlashTable, DFlashVector,
 };
@@ -132,6 +133,77 @@ pub const DFLASH_POOL_MEASURED: [(usize, f64, f64); 3] =
 /// the round gate, the adaptive length).
 pub const DFLASH_VERIFY_ROWS: [usize; tenta_execution_artifact::DSPINE_VERIFY_SEATS] =
     [0, 0, 0, 0, 0, 0, 0, 8];
+
+/// **Muse Glimmer's DFlash 2 drafter beside its dense program, by the cards it spans** (TF-P02-141, the coordinator's
+/// ruling of 2026-12-20, after NVIDIA's `MUSE_GLIMMER_DFLASH_VERIFY`): the verify rows a request's run carries beside
+/// `n` live requests (entry `n - 1`, a ceiling the round's cost chooses under) and the verify round's cost
+/// ([`PassCost`], in units of the round's own fixed part), on one R9700 (`1`) and the pair under `--span tensor` (`2`).
+///
+/// **From the sweep of 2026-12-20 at 7a1e07dae** (`evidence/TF-P02-141/amd-muse-glimmer-width-sweep-20261220.md`, HTTP,
+/// `--diagnostics verify-width`, Meta's drafter, T=0, every text speculation off's):
+/// - **One card.** Entry 1 measured: a lone seat at low effort is flat in its width, best at 10 rows (85.45, 78.22 and
+///   86.01 t/s at chat-1k, chat-8k and a 22.8K prompt; 16 rows 83.21, 77.80, 83.05). Entry 4 measured: four clients at
+///   the default effort best at 16 rows a seat (281.22 t/s over the wall, median client 144.62; 12 rows 270.03, 131.89;
+///   the shared cap's share 248.89, 108.92). Entry 8 measured: eight clients at the default effort best at today's 8 rows
+///   under the round gate (295.42, 69.50; forced 8, 12 and 16 rows 244.59, 194.68 and 198.44): a round past 64 rows
+///   is a second verify call (`verify_call_rows`' default), and on one card that loses. Entries 2, 3 and 5 to 7 are
+///   the most rows under one 64-row call, at most 16: unmeasured.
+/// - **The pair.** Entry 1 measured: best at 10 rows (112.14, 114.47 and 126.23 t/s; 16 rows 107.50, 111.52, 121.81).
+///   Entries 4 and 8 measured: best at 16 rows a seat (four clients 395.06 over the wall, median 227.57, against
+///   374.65 and 174.80; eight 444.49 and 131.62 against 429.05 and 96.62). Entries 2, 3 and 5 to 7 are 16:
+///   unmeasured.
+/// - **Cost.** A lone seat's round time `tokens a round / rate` over the forced widths 4 to 16 at three contexts (k =
+///   1.3, 7.5 and 22.9 thousand positions, the prompt and half its 256 outputs), least squares a context, then over the
+///   contexts: one card's fixed part 34.99 ms + 0.1130 ms a thousand positions and a row 0.1121 ms + 0.002026 ms a
+///   thousand, so `base_per_k` 0.00323, `row` 0.00320, `row_per_k` 0.000058; the pair's 22.59 ms + 0.1221 ms and a row
+///   0.1325 ms (its slope in the context below zero, taken as none), so 0.00541, 0.00586 and 0.
+pub const MUSE_GLIMMER_DFLASH_VERIFY: [(
+    usize,
+    [usize; tenta_execution_artifact::DSPINE_VERIFY_SEATS],
+    PassCost,
+); 2] = [
+    (
+        1,
+        [10, 16, 16, 16, 12, 10, 9, 8],
+        PassCost {
+            base_per_k: 0.00323,
+            row: 0.00320,
+            row_per_k: 0.000058,
+        },
+    ),
+    (
+        2,
+        [10, 16, 16, 16, 16, 16, 16, 16],
+        PassCost {
+            base_per_k: 0.00541,
+            row: 0.00586,
+            row_per_k: 0.0,
+        },
+    ),
+];
+
+/// **[`MUSE_GLIMMER_DFLASH_VERIFY`]'s row for a model of `shape` over `ranks` cards**: Muse Glimmer's (its layered
+/// shape, `tenta_pool_runtime::layered_of`) on one card or the pair; `None` for another model or another group, which
+/// read [`dflash_verify_rows`] and no cost, as before.
+#[must_use]
+pub fn muse_glimmer_dflash_verify(
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+    ranks: usize,
+) -> Option<(
+    [usize; tenta_execution_artifact::DSPINE_VERIFY_SEATS],
+    PassCost,
+)> {
+    if !matches!(
+        tenta_pool_runtime::layered_of(shape),
+        Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { .. }))
+    ) {
+        return None;
+    }
+    MUSE_GLIMMER_DFLASH_VERIFY
+        .iter()
+        .find(|(cards, ..)| *cards == ranks)
+        .map(|&(_, rows, cost)| (rows, cost))
+}
 
 /// [`DFLASH_VERIFY_ROWS`] for a group of `ranks` cards: the pair's row serves one card too until one
 /// card is measured.
@@ -5674,5 +5746,60 @@ mod pass_over_tests {
             }
             assert!(short > 0, "chunk {chunk}: some boundary carries less");
         }
+    }
+}
+
+#[cfg(test)]
+mod muse_glimmer_verify_tests {
+    use super::{MUSE_GLIMMER_DFLASH_VERIFY, dflash_verify_rows, muse_glimmer_dflash_verify};
+
+    /// **Muse Glimmer's drafter states its rows and its round cost on one card and on the pair alone** (TF-P02-141): one
+    /// card's lone seat at 10 rows, four clients at 16, eight at 8 (a round never past one 64-row call), the pair's 10
+    /// and then 16; nothing over four cards or for Gemma 4 12B, which keep the shared row. At a lone seat's acceptance the
+    /// cost leaves the ceiling standing (a row is a third of a percent of the round's fixed part); a request that keeps
+    /// little is narrowed.
+    ///
+    /// **Mutation caught:** a row stated for another group or model; an entry of one card past 64 rows a round beside
+    /// two to eight live requests; the cost's row figure scaled up tenfold (the lone seat would verify fewer rows).
+    #[test]
+    fn muse_glimmers_drafter_states_its_rows_and_cost_on_one_card_and_the_pair() {
+        let muse = crate::plugin::placement::tests::repr(
+            &tenta_execution_artifact::muse_glimmer_30b_block()
+                .model_shape()
+                .expect("the 30B's shape"),
+        );
+        let (one, cost) = muse_glimmer_dflash_verify(&muse, 1).expect("one card's row");
+        assert_eq!(one, [10, 16, 16, 16, 12, 10, 9, 8]);
+        for (live, rows) in one.iter().enumerate().skip(1) {
+            assert!((live + 1) * rows <= 64, "{} live at {rows} rows", live + 1);
+        }
+        let (pair, _) = muse_glimmer_dflash_verify(&muse, 2).expect("the pair's row");
+        assert_eq!(pair, [10, 16, 16, 16, 16, 16, 16, 16]);
+        assert_eq!(muse_glimmer_dflash_verify(&muse, 4), None);
+        let twelve = crate::plugin::placement::tests::repr(
+            &tenta_execution_artifact::gemma4_12b_block()
+                .and_then(|block| block.model_shape())
+                .expect("the 12B's shape"),
+        );
+        assert_eq!(muse_glimmer_dflash_verify(&twelve, 1), None);
+        assert_eq!(dflash_verify_rows(1), super::DFLASH_VERIFY_ROWS);
+        for (_, rows, cost) in MUSE_GLIMMER_DFLASH_VERIFY {
+            let width = |acceptance: f64, position: u64| {
+                tenta_schedule::planner::adaptive_verify_rows(rows[0], acceptance, position, cost)
+            };
+            assert_eq!(width(0.65, 1_300), rows[0]);
+            assert_eq!(width(0.65, 22_900), rows[0]);
+            assert!(width(0.2, 1_300) < 6, "{}", width(0.2, 1_300));
+        }
+        let narrower = tenta_schedule::planner::adaptive_verify_rows(
+            16,
+            0.5,
+            1_300,
+            tenta_execution_artifact::pass_cost::PassCost {
+                row: cost.row * 10.0,
+                ..cost
+            },
+        );
+        assert!(narrower < 10, "{narrower}");
     }
 }
