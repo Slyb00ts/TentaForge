@@ -901,6 +901,21 @@ fn write_row(
     }
 }
 
+impl Drop for LayeredDrafter {
+    fn drop(&mut self) {
+        // Slot zero belongs to the fixed drafter holding. Return only the
+        // later slots through the target's account before the region drops.
+        if self.slot_region.account().is_some() {
+            let deferred = self.slot_stride * (DEFERRED_PROMPT_PASSES - 1);
+            if let Err(error) = self.slot_region.unmap(self.slot_stride, deferred) {
+                // Leave the charge outstanding if the wait or bind failed.
+                eprintln!("tenta-backend-nvidia deferred_slot_unmap=refused refusal={error:?}");
+            }
+            self.slot_region.detach_account();
+        }
+    }
+}
+
 impl LayeredDrafter {
     /// **Cuts rank `rank`'s share of the drafter of a group of `ranks` on `card`** (one card: rank 0 of 1, the whole
     /// drafter) for a target of `seats` seats, passes of `rows` rows and a window of `window` positions, from the whole
@@ -4262,6 +4277,101 @@ mod tests {
     use super::*;
     use crate::driver::Driver;
     use crate::emitter::kernels::{q8_gemm, q8_gemm_f16};
+
+    /// A target's KV mappings survive a replaced or discarded drafter. An
+    /// uncharged slot must never grant room against those surviving maps.
+    #[test]
+    #[ignore = "opens card 0 and reads Muse Glimmer DFlash2 Q4_K"]
+    fn dropping_a_drafter_preserves_the_targets_pool_grants() {
+        use tenta_serving::dflash::{CATALOGUE, drafter_by_id, load_pinned, pinned_projections};
+        let _turn = ONE_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let id = "meta-muse-glimmer-1.5-30b-dflash2-int4-q4k";
+        let entry = drafter_by_id(CATALOGUE, id).unwrap();
+        let directory = tenta_test_models::path(&format!("drafters/{id}"));
+        let image = load_pinned(entry, std::path::Path::new(directory), 4).unwrap();
+        let granule = card.growable_granule().unwrap();
+        let budget = 1_u64 << 30;
+        let sentinel = 128 * granule;
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let account = Arc::new(ledger.account(budget, granule as u64).unwrap());
+        let mut kv = card.reserve_growable(sentinel, granule).unwrap();
+        kv.attach_account(account.clone()).unwrap();
+        kv.map(0, sentinel).unwrap();
+        let build = || {
+            let mut d = LayeredDrafter::new(
+                &card,
+                &image.shape,
+                (
+                    &image.bytes,
+                    DrafterProducts::muse_glimmer(pinned_projections(entry)),
+                ),
+                (2, 256, 4096),
+                (0, 1),
+            )
+            .unwrap();
+            d.draw_contexts_on(&card, Some(&account)).unwrap();
+            assert!(d.slot_mapped(0));
+            d
+        };
+        let mut failures = Vec::new();
+        let mut check = |phase: &'static str, extra: usize| {
+            assert_eq!(kv.mapped_bytes(), sentinel);
+            let held = account.device_mapped();
+            let free = account.free();
+            let expected = (sentinel + extra) as u64;
+            let fit = |bytes| match account.request(bytes) {
+                Ok(grant) => {
+                    account.cancelled(grant);
+                    true
+                }
+                Err(_) => false,
+            };
+            let fits = fit(budget - expected);
+            let over = fit(budget - expected + granule as u64);
+            eprintln!(
+                "{phase} sentinel={sentinel} extra={extra} held={held} expected={expected} free={free} fits={fits} over={over}"
+            );
+            if held != expected || free != budget - expected || !fits || over {
+                failures.push(phase);
+            }
+        };
+        check("initial", 0);
+        let mut d = build();
+        let stride = d.slot_stride;
+        check("fixed-only", 0);
+        drop(d);
+        check("detached", 0);
+        d = build();
+        check("reattached", 0);
+        assert!(d.map_slot(1) && d.map_slot(2));
+        check("deferred", 2 * stride);
+        assert_eq!(d.slot_region.unmap(stride, stride).unwrap(), stride);
+        check("partial", stride);
+        let mut live = Some(d);
+        let prepared = build();
+        assert!(
+            replace_whole(
+                Err(refused("injected replacement refusal")),
+                || panic!("invalidated"),
+                &mut live
+            )
+            .is_err()
+        );
+        drop(prepared);
+        assert!(live.as_ref().unwrap().slot_mapped(2));
+        check("rejected", stride);
+        replace_whole(Ok(build()), || {}, &mut live).unwrap();
+        check("replaced", 0);
+        let current = live.as_mut().unwrap();
+        assert!(current.map_slot(1));
+        check("new-deferred", stride);
+        drop(live);
+        check("final", 0);
+        assert!(failures.is_empty(), "{failures:?}");
+    }
 
     /// **A drafter is replaced whole or not at all** (the review of 4c2748e3a, its H1, [`replace_whole`]): a refused build
     /// leaves the old drafter in its slot, alive, and the recorded graphs unrecorded-over (they still name its live
