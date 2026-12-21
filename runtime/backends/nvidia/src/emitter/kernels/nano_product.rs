@@ -181,6 +181,47 @@ fn indexed(k: &mut KernelBuilder, code: u32, w: Reg, book: Reg, plan: Reg, weigh
     k.line(format!("mul.rn.f32 {weight}, {weight}, {d};"));
 }
 
+// Q6_K stores four low-byte groups and two high-byte groups per lane.
+// Accumulate in the same eight 32-column steps as the table program.
+fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
+    let at = k.reg(RegClass::B64);
+    let half = k.reg(RegClass::B16);
+    let [base, code, high, scale] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [d, a, b, m] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    k.line(format!("ld.global.b16 {half}, [{w}+208];"));
+    k.line(format!("cvt.f32.f16 {d}, {half};"));
+    k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
+    let low: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let top: [Reg; 2] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    for (i, r) in low.iter().chain(&top).enumerate() {
+        k.line(format!("ld.global.u8 {r}, [{at}+{}];", 32 * i));
+    }
+    k.line(format!("shr.u32 {base}, {lane}, 4;"));
+    k.line(format!("mad.wide.u32 {at}, {base}, 1, {w};"));
+    for step in 0..8 {
+        k.line(format!("ld.global.s8 {scale}, [{at}+{}];", 192 + 2 * step));
+        k.line(format!("ld.global.f32 {a}, [{x}+{}];", 128 * step));
+        k.line(format!(
+            "bfe.u32 {code}, {}, {}, 4;",
+            low[step / 4 * 2 + step % 2],
+            step / 2 % 2 * 4
+        ));
+        k.line(format!(
+            "bfe.u32 {high}, {}, {}, 2;",
+            top[step / 4],
+            step % 4 * 2
+        ));
+        k.line(format!("mad.lo.u32 {code}, {high}, 16, {code};"));
+        k.line(format!("sub.s32 {code}, {code}, 32;"));
+        k.line(format!("cvt.rn.f32.s32 {m}, {scale};"));
+        k.line(format!("cvt.rn.f32.s32 {b}, {code};"));
+        k.line(format!("mul.rn.f32 {b}, {b}, {m};"));
+        k.line(format!("mul.rn.f32 {b}, {b}, {d};"));
+        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+    }
+    k.line(format!("add.u64 {x}, {x}, 1024;"));
+}
+
 /// Bind weight rows, input, output and width in that order.
 /// K and IQ types also require a fifth pointer to the unmodified byte
 /// table returned by tenta_quant::packed_lanes::compile for this type.
@@ -227,51 +268,55 @@ pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
         None
     };
     k.label("block_loop")?;
-    if let Some(table) = book {
-        k.line(format!("mad.wide.u32 {plan}, {lane}, 16, {table};"));
-        k.line(format!("mov.u32 {sub}, 8;"));
-        k.label("sub_loop")?;
-    }
-    k.line(format!("ld.global.f32 {a}, [{x}];"));
-    let at = k.reg(RegClass::B64);
-    match ggml {
-        0 => {
-            k.line(format!("mad.wide.u32 {at}, {lane}, 4, {w};"));
-            k.line(format!("ld.global.f32 {b}, [{at}];"));
+    if ggml == 14 {
+        q6_block(&mut k, w, x, lane, sum);
+    } else {
+        if let Some(table) = book {
+            k.line(format!("mad.wide.u32 {plan}, {lane}, 16, {table};"));
+            k.line(format!("mov.u32 {sub}, 8;"));
+            k.label("sub_loop")?;
         }
-        30 => {
-            k.line(format!("mad.wide.u32 {at}, {lane}, 2, {w};"));
-            k.line(format!("ld.global.u16 {t}, [{at}];"));
-            k.line(format!("shl.b32 {t}, {t}, 16;"));
-            k.line(format!("mov.b32 {b}, {t};"));
+        k.line(format!("ld.global.f32 {a}, [{x}];"));
+        let at = k.reg(RegClass::B64);
+        match ggml {
+            0 => {
+                k.line(format!("mad.wide.u32 {at}, {lane}, 4, {w};"));
+                k.line(format!("ld.global.f32 {b}, [{at}];"));
+            }
+            30 => {
+                k.line(format!("mad.wide.u32 {at}, {lane}, 2, {w};"));
+                k.line(format!("ld.global.u16 {t}, [{at}];"));
+                k.line(format!("shl.b32 {t}, {t}, 16;"));
+                k.line(format!("mov.b32 {b}, {t};"));
+            }
+            8 => {
+                let half = k.reg(RegClass::B16);
+                let scale = k.reg(RegClass::F32);
+                k.line(format!("ld.global.b16 {half}, [{w}];"));
+                k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
+                k.line(format!("ld.global.s8 {t}, [{at}+2];"));
+                k.line(format!("cvt.f32.f16 {scale}, {half};"));
+                k.line(format!("cvt.rn.f32.s32 {b}, {t};"));
+                k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
+            }
+            39 => mx(&mut k, w, lane, b),
+            _ => indexed(
+                &mut k,
+                ggml,
+                w,
+                book.ok_or(EmitError::BadOperand("missing Nano map"))?,
+                plan,
+                b,
+            ),
         }
-        8 => {
-            let half = k.reg(RegClass::B16);
-            let scale = k.reg(RegClass::F32);
-            k.line(format!("ld.global.b16 {half}, [{w}];"));
-            k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
-            k.line(format!("ld.global.s8 {t}, [{at}+2];"));
-            k.line(format!("cvt.f32.f16 {scale}, {half};"));
-            k.line(format!("cvt.rn.f32.s32 {b}, {t};"));
-            k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
+        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+        k.line(format!("add.u64 {x}, {x}, 128;"));
+        if mapped {
+            k.line(format!("add.u64 {plan}, {plan}, 512;"));
+            k.line(format!("sub.u32 {sub}, {sub}, 1;"));
+            k.line(format!("setp.ne.u32 {p}, {sub}, 0;"));
+            k.line(format!("@{p} bra sub_loop;"));
         }
-        39 => mx(&mut k, w, lane, b),
-        _ => indexed(
-            &mut k,
-            ggml,
-            w,
-            book.ok_or(EmitError::BadOperand("missing Nano map"))?,
-            plan,
-            b,
-        ),
-    }
-    k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
-    k.line(format!("add.u64 {x}, {x}, 128;"));
-    if mapped {
-        k.line(format!("add.u64 {plan}, {plan}, 512;"));
-        k.line(format!("sub.u32 {sub}, {sub}, 1;"));
-        k.line(format!("setp.ne.u32 {p}, {sub}, 0;"));
-        k.line(format!("@{p} bra sub_loop;"));
     }
     k.line(format!("add.u64 {w}, {w}, {bytes};"));
     k.line(format!("sub.u32 {n}, {n}, 1;"));
@@ -294,6 +339,22 @@ pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_six_bit_columns_match_both_registry_fields() {
+        let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+        let data = tenta_quant::packed_lanes::compile(&registry, 14).unwrap();
+        for col in 0..256_u32 {
+            let at = col as usize * 16;
+            let q = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            let m = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap());
+            let i = col / 32;
+            let lane = col % 32;
+            let lo = (i / 4 * 64 + i % 2 * 32 + lane) * 8 + i / 2 % 2 * 4;
+            let hi = (128 + i / 4 * 32 + lane) * 8 + i % 4 * 2;
+            assert_eq!(q, lo | (4 << 11) | ((hi | (2 << 11)) << 16));
+            assert_eq!(m, ((192 + col / 16) * 8) | (8 << 11));
+        }
+    }
     #[test]
     fn exact_matrix_span_and_instruction_forms() {
         for (code, stride) in [(0, 12288), (8, 3264), (30, 6144), (39, 1632)] {

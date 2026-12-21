@@ -115,6 +115,42 @@ impl NanoRankLayout {
         &self.totals
     }
 
+    /// Deliver an already authenticated logical range to rank-local destinations.
+    /// Check the entire range before the first write. A destination failure
+    /// stops the transfer immediately. The caller must discard the partial load.
+    pub fn write_verified(
+        &self,
+        span: u32,
+        offset: u64,
+        data: &[u8],
+        mut put: impl FnMut(usize, u64, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if data.is_empty() {
+            return Err("empty Nano transfer".into());
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or("Nano transfer offset overflow")?;
+        let mut cursor = offset;
+        while cursor < end {
+            let (_, _, remaining) = self.locate(span, cursor).map_err(|e| e.to_string())?;
+            cursor += remaining.min(end - cursor);
+        }
+        let mut cursor = offset;
+        let mut rest = data;
+        while !rest.is_empty() {
+            let (rank, local, remaining) = self.locate(span, cursor).map_err(|e| e.to_string())?;
+            let n = rest
+                .len()
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            let (part, tail) = rest.split_at(n);
+            put(rank, local, part)?;
+            cursor += n as u64;
+            rest = tail;
+        }
+        Ok(())
+    }
+
     /// Rank, local offset and contiguous bytes left in this interval.
     pub fn locate(&self, span: u32, offset: u64) -> TensorParallelResult<(usize, u64, u64)> {
         let (&(_, start), cut) = self
@@ -159,6 +195,44 @@ mod tests {
             assert!(layout.add(0, start, bytes, 1).is_err());
         }
         assert_eq!(layout.arena_bytes(), [287, 41]);
+    }
+
+    #[test]
+    fn verified_ranges_check_gaps_before_writing_and_stop_at_the_first_sink_error() {
+        let mut layout = NanoRankLayout {
+            cuts: BTreeMap::new(),
+            totals: vec![0; 3],
+        };
+        layout.add(0, 10, 4, 0).unwrap();
+        layout.add(0, 14, 3, 1).unwrap();
+        layout.add(0, 17, 1, 2).unwrap();
+        layout.add(0, 19, 3, 0).unwrap();
+        let data = [1, 2, 3, 4, 5, 6];
+        for (off, count) in [(12, 0), (13, 6), (18, 1), (u64::MAX, 1)] {
+            assert!(
+                layout
+                    .write_verified(0, off, &data[..count], |_, _, _| panic!("unexpected write"))
+                    .is_err()
+            );
+        }
+        let mut writes = Vec::new();
+        let mut transfer = |fail| {
+            writes.clear();
+            layout.write_verified(0, 12, &data, |rank, local, part| {
+                writes.push((rank, local, part.to_vec()));
+                if fail && rank == 1 {
+                    return Err("destination refused".into());
+                }
+                Ok(())
+            })?;
+            Ok::<_, String>(writes.clone())
+        };
+        assert_eq!(
+            transfer(false).unwrap(),
+            [(0, 2, vec![1, 2]), (1, 0, vec![3, 4, 5]), (2, 0, vec![6])]
+        );
+        assert_eq!(transfer(true).unwrap_err(), "destination refused");
+        assert_eq!(writes.len(), 2);
     }
 
     #[test]

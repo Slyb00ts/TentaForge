@@ -1712,27 +1712,10 @@ impl NanoRankUpload<'_> {
         mut cancelled: impl FnMut() -> bool,
         mut put: impl FnMut(usize, u64, &[u8]) -> Result<(), String>,
     ) -> ServingResult<()> {
-        self.target.upload(
-            set,
-            scratch,
-            &mut cancelled,
-            |span, mut offset, mut bytes, _| {
-                while !bytes.is_empty() {
-                    let (rank, local, remaining) = self
-                        .layout
-                        .locate(span, offset)
-                        .map_err(|e| e.to_string())?;
-                    let count = bytes
-                        .len()
-                        .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-                    let (part, rest) = bytes.split_at(count);
-                    put(rank, local, part)?;
-                    offset += count as u64;
-                    bytes = rest;
-                }
-                Ok(())
-            },
-        )?;
+        self.target
+            .upload(set, scratch, &mut cancelled, |span, offset, bytes, _| {
+                self.layout.write_verified(span, offset, bytes, &mut put)
+            })?;
         if cancelled() {
             return Err(model_identity_refusal(
                 "interrupted Nano metadata upload".to_owned(),
