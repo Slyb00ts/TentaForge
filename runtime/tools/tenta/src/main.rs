@@ -822,6 +822,8 @@ struct DeclaredModel {
 }
 
 struct Arguments {
+    /// Sample before window resolution can prefetch a drafter. Only an admitted budget consumes it.
+    agreement_ram: std::sync::OnceLock<InitialRam>,
     /// **Every model this invocation was given**, in the order they were written. Non-empty, and
     /// exactly one for every command but `serve`: the parser refuses a second `--model` to any
     /// other command by name, which is what makes [`Arguments::model`] total.
@@ -5282,6 +5284,7 @@ where
     }
     let nvme_seal = nvme_seal_of(parser.nvme_seal.take().as_deref(), parser.nvme.is_some())?;
     let arguments = Arguments {
+        agreement_ram: std::sync::OnceLock::new(),
         models: std::mem::take(&mut parser.models),
         command,
         prompt,
@@ -12573,6 +12576,26 @@ const fn one_shot_under_a_ceiling(command: Command) -> bool {
 ///
 /// What [`memory_ceiling::RamState::new`] refuses.
 fn hold_the_ram_ceiling(arguments: &Arguments) -> Result<(), String> {
+    hold_initial_ram(arguments, || InitialRam {
+        available: crate::backend::cpu_system_memory().available(),
+        total: memory_ceiling::host_memory_total(),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct InitialRam {
+    available: Option<u64>,
+    total: Option<u64>,
+}
+
+fn hold_initial_ram(
+    arguments: &Arguments,
+    read: impl FnOnce() -> InitialRam,
+) -> Result<(), String> {
+    if single_device_agreement(arguments) {
+        arguments.agreement_ram.get_or_init(read);
+        return Ok(());
+    }
     // a one-shot command holds host memory under a ceiling only where `--ram` was written (its default ceiling is
     // the device's, which on a device whose memory is the host's own is the same memory); written beside a discrete
     // card it is refused at that card's first reading
@@ -12588,12 +12611,12 @@ fn hold_the_ram_ceiling(arguments: &Arguments) -> Result<(), String> {
     if arguments.command != Command::Serve && !one_shot {
         return Ok(());
     }
+    install_ram_ceiling(arguments, read())
+}
+
+fn install_ram_ceiling(arguments: &Arguments, initial: InitialRam) -> Result<(), String> {
     let ceiling = memory_ceiling::MemoryCeiling::ram(arguments.ram);
-    let state = memory_ceiling::RamState::new(
-        ceiling,
-        crate::backend::cpu_system_memory().available(),
-        memory_ceiling::host_memory_total(),
-    )?;
+    let state = memory_ceiling::RamState::new(ceiling, initial.available, initial.total)?;
     memory_ceiling::hold_ram_under(state);
     // serve says its ceiling now; a one-shot command's is said by its plan, once its device is known to share the
     // host's memory (on a discrete card the flag is refused at the card's first reading and no line stands)
@@ -12682,11 +12705,7 @@ fn soft_cap_of(arguments: &Arguments) -> io::Result<Option<usize>> {
 fn one_budget_applies(
     arguments: &Arguments,
     host: &impl plugin_session::PlanReadings,
-    admitted: &[(
-        &DeclaredModel,
-        bool,
-        std::rc::Rc<impl plugin_session::PlanModel>,
-    )],
+    admitted: &[impl Sized],
 ) -> io::Result<bool> {
     // a tensor group is one card's budget per rank (the backend caps each rank's own cut at `P`); NVIDIA's group is not built
     // under it (its backend refuses the pool kind with a group by name), a group across processes keeps its count
@@ -14382,6 +14401,46 @@ fn execute_serve(
     }
     let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?;
     host.admit_model_roads()?;
+    execute_admitted_server(arguments, host, sources)
+}
+
+// Agreement on one device shares the server's admission, planning and seal. Spans and
+// backends without dynamic seats keep their original workspace and refusal order.
+fn single_device_agreement(arguments: &Arguments) -> bool {
+    arguments.command == Command::Agreement
+        && arguments.models.len() == 1
+        && arguments.devices.len() <= 1
+        && !arguments.tensor_span
+        && !arguments.replicas
+        && arguments.member.is_none()
+}
+
+fn agreement_uses_server_budget(
+    arguments: &Arguments,
+    host: &impl plugin_session::PlanReadings,
+) -> io::Result<bool> {
+    Ok(single_device_agreement(arguments)
+        && one_budget_applies(arguments, host, &arguments.models)?)
+}
+
+fn initial_agreement_ram(arguments: &Arguments) -> io::Result<InitialRam> {
+    arguments
+        .agreement_ram
+        .get()
+        .copied()
+        .ok_or_else(|| io::Error::other("agreement has no initial RAM reading"))
+}
+
+fn install_agreement_ram(arguments: &Arguments) -> io::Result<()> {
+    install_ram_ceiling(arguments, initial_agreement_ram(arguments)?).map_err(io::Error::other)
+}
+
+fn execute_admitted_server(
+    arguments: &Arguments,
+    host: plugin_session::PluginHost,
+    sources: &plugin_session::OriginalCommandSources,
+) -> io::Result<()> {
+    let several = arguments.models.len() > 1;
     // **The ceiling over everything this server holds on each device** (`--vram`, owner decision
     // of 2026-11-12): set before the first reading, so every report the plan reads holds the
     // device's free memory under it, and what the server loads comes off it. Then the card's word on
@@ -15291,6 +15350,12 @@ fn execute_serve(
         });
     }
     hold_every_card_to_its_ceiling(arguments, &host)?;
+    if arguments.command == Command::Agreement {
+        let [(_, resident)] = <[_; 1]>::try_from(residents)
+            .map_err(|_| io::Error::other("agreement requires one resident"))?;
+        let (framing, tokenize) = serve_framing_of(arguments)?;
+        return measure_agreement(arguments, resident, framing, tokenize);
+    }
     run_serve(residents, arguments)
 }
 
@@ -19997,6 +20062,10 @@ fn execute_one_model(
         host.hold_under(ceiling);
     }
     host.admit_model_roads()?;
+    if agreement_uses_server_budget(arguments, &host)? {
+        install_agreement_ram(arguments)?;
+        return execute_admitted_server(arguments, host, sources);
+    }
     // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a
     // discrete card is refused here by name, as the first thing the card says
     if one_shot_ceiling.is_some() {
@@ -24033,7 +24102,7 @@ mod tests {
                 .0
         };
         assert!(body("loaded_resident").contains("resident.reserve_move_pool_after_load(label)?;"));
-        for road in ["execute_serve", "load_and_serve_replicas"] {
+        for road in ["execute_admitted_server", "load_and_serve_replicas"] {
             let (_, sealed) = body(road)
                 .split_once("seal_served(")
                 .unwrap_or_else(|| panic!("{road} seals a model"));
@@ -35537,7 +35606,7 @@ mod ",
         let configure = body("configure_precision");
         assert!(configure.contains("precision_of(arguments, std::slice::from_ref(declared))"));
         assert!(configure.contains("precision::keep_startups(startups);"));
-        let serve = body("execute_serve");
+        let serve = body("execute_admitted_server");
         assert!(serve.contains("let windows = model_windows(&admitted, shape)?;"));
         assert!(serve.contains("precision::select(&declared.name);"));
         assert!(body("run_serve_resident").contains("precision::select(&name);"));
@@ -35563,7 +35632,7 @@ mod ",
         assert!(!source.contains(gone) && !session.contains(gone));
         let serve = flat(
             source
-                .split_once("\nfn execute_serve(")
+                .split_once("\nfn execute_admitted_server(")
                 .expect("the server")
                 .1
                 .split_once("\n}\n")
@@ -37775,7 +37844,7 @@ fn one_budget_applies(",
         // allowance the check did not answer.
         assert!(
             one_model.contains(
-                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's // plan and the first report, as `server_seats` decides it for a server let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0; decide_host_embedding(&arguments.models[0].name, keep); set_host_embedding(arguments.backend, keep); // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(&host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
+                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; if agreement_uses_server_budget(arguments, &host)? { install_agreement_ram(arguments)?; return execute_admitted_server(arguments, host, sources); } // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's // plan and the first report, as `server_seats` decides it for a server let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0; decide_host_embedding(&arguments.models[0].name, keep); set_host_embedding(arguments.backend, keep); // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(&host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
             ),
             "the one-model root does not read the device's reports and run the one pre-load \
              check on every road, or its plan does not take the allowance it resolved"
@@ -38807,6 +38876,204 @@ fn one_budget_applies(",
                 .expect("exactly one page");
             admit_weights_on_card_page(WeightsOnCard::Fit, backend_page).expect("fitting");
         }
+    }
+
+    #[test]
+    fn agreement_prices_an_omitted_window_before_drafter_prefetch() {
+        let arguments = parsed_arguments(words(&[
+            "agreement",
+            "--model",
+            "a.gguf",
+            "--drafter",
+            "on",
+        ]))
+        .expect("agreement");
+        assert_eq!(arguments.positions, 0);
+        assert!(arguments.speculation && arguments.drafter);
+        let host = agreement_fixture(true);
+        let free = std::cell::Cell::new(40_u64 << 30);
+        let read = || InitialRam {
+            available: Some(free.get()),
+            total: Some(48 << 30),
+        };
+        hold_initial_ram(&arguments, read).expect("before resolution");
+        // Model the pinned image leaving the available host memory during window resolution.
+        host.drafter.set(2 << 30);
+        host.image.set(host.drafter.get());
+        free.set(free.get() - host.image.get());
+        assert!(agreement_uses_server_budget(&arguments, &host).expect("budget"));
+        let initial = initial_agreement_ram(&arguments).expect("saved reading");
+        let state = |sample: InitialRam| {
+            memory_ceiling::RamState::new(
+                memory_ceiling::MemoryCeiling::ram(arguments.ram),
+                sample.available,
+                sample.total,
+            )
+            .expect("RAM state")
+        };
+        assert_eq!(initial.available, Some(40 << 30));
+        assert_ne!(state(initial), state(read()));
+        let main = include_str!("main.rs")
+            .split_once("fn main() -> ExitCode {")
+            .expect("main")
+            .1;
+        assert!(
+            main.find("hold_the_ram_ceiling(arguments)")
+                .expect("capture")
+                < main
+                    .find("startup.resolve_original_window()")
+                    .expect("window")
+        );
+    }
+
+    fn agreement_fixture(one_budget: bool) -> ScriptedHost {
+        let available = 40 << 30;
+        let total = 48 << 30;
+        let ceiling = memory_ceiling::MemoryCeiling::device(None);
+        let bytes = ceiling.bytes_on(available, total).expect("device ceiling");
+        ScriptedHost {
+            ceiling: Some((ceiling, bytes, available, total, 0)),
+            reports: |_| unified_reports_of(40 << 30, 48 << 30, 160_776_192),
+            unified: false,
+            drafter: std::cell::Cell::new(0),
+            slope: std::cell::Cell::new(None),
+            ram: Some(
+                memory_ceiling::RamState::new(
+                    memory_ceiling::MemoryCeiling::ram(None),
+                    Some(available),
+                    Some(total),
+                )
+                .expect("RAM ceiling"),
+            ),
+            host_free: Some(available),
+            image: std::cell::Cell::new(0),
+            aside: std::cell::Cell::new(0),
+            one_budget,
+            seat_ring: std::cell::Cell::new(0),
+            roles: &[],
+            mapped_cost: 0,
+        }
+    }
+
+    fn agreement_arguments(extra: &[&str]) -> Arguments {
+        let mut args = vec!["agreement", "--model", "a.gguf", "--positions", "4096"];
+        args.extend_from_slice(extra);
+        parsed_arguments(words(&args)).expect("agreement command")
+    }
+
+    fn agreement_pool(extra: &[&str]) -> io::Result<KvPoolSize> {
+        let arguments = agreement_arguments(extra);
+        let host = agreement_fixture(true);
+        assert!(agreement_uses_server_budget(&arguments, &host)?);
+        memory_ceiling::clear_store_defaults();
+        let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
+        shape.recurrence_present = 0;
+        let model = std::rc::Rc::new(ScriptedModel {
+            shape,
+            weights: 4 << 30,
+        });
+        let need = PlanNeed::serving(&arguments, arguments.positions)?;
+        Ok(one_model_plan(
+            &arguments,
+            &host,
+            &[(&arguments.models[0], false, model)],
+            1,
+            true,
+            &need,
+        )?
+        .0)
+    }
+
+    #[test]
+    fn agreement_fits_the_default_pool_as_a_server_byte_budget() {
+        assert!(
+            matches!(agreement_pool(&[]), Ok(KvPoolSize::FitBudget(bytes)) if bytes > 512 << 20)
+        );
+    }
+
+    #[test]
+    fn agreement_caps_the_budget_at_the_declared_blocks() {
+        // 8192 positions / 16 positions per block, 16 layers, 32 KiB each for keys and values.
+        assert_eq!(
+            agreement_pool(&["--kv-positions", "8192"]).expect("bounded pool"),
+            KvPoolSize::FitBudget(512 << 20)
+        );
+    }
+
+    #[test]
+    fn agreement_refuses_a_short_window_before_loading_without_a_host_store() {
+        let error = agreement_pool(&["--kv-positions", "2048"]).expect_err("no host store");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("--kv-positions 2048 holds less than one window of 4096 positions"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn agreement_keeps_counted_and_spanned_workspaces_and_existing_ceiling_flags() {
+        let mut arguments = agreement_arguments(&[]);
+        assert!(
+            !agreement_uses_server_budget(&arguments, &agreement_fixture(false)).expect("counted")
+        );
+        arguments.replicas = true;
+        assert!(
+            !agreement_uses_server_budget(&arguments, &agreement_fixture(true)).expect("replicas")
+        );
+        arguments.replicas = false;
+        arguments.devices = vec![0, 1];
+        assert!(
+            !agreement_uses_server_budget(&arguments, &agreement_fixture(true)).expect("stages")
+        );
+        arguments.tensor_span = true;
+        assert!(
+            !agreement_uses_server_budget(&arguments, &agreement_fixture(true)).expect("tensor")
+        );
+        for flag in ["--ram", "--vram"] {
+            assert!(
+                parsed_arguments(words(&["agreement", "--model", "a.gguf", flag, "4GiB"])).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn agreement_reuses_the_open_host_and_answers_without_a_socket() {
+        let code = include_str!("main.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("tests")
+            .0;
+        for name in ["execute_one_model", "execute_serve"] {
+            let root = code
+                .split_once(&format!("\nfn {name}("))
+                .expect("root")
+                .1
+                .split_once("\n}\n")
+                .expect("root end")
+                .0;
+            assert_eq!(root.matches("PluginHost::opened_on(").count(), 1);
+            assert!(root.contains("execute_admitted_server(arguments, host, sources)"));
+        }
+        let body = code
+            .split_once("\nfn execute_admitted_server(")
+            .expect("shared server")
+            .1
+            .split_once("\n}\n")
+            .expect("body")
+            .0;
+        assert!(!body.contains("PluginHost::opened_on"));
+        let answer = body
+            .split_once("if arguments.command == Command::Agreement {")
+            .expect("agreement")
+            .1;
+        assert!(
+            answer
+                .split_once("run_serve(residents, arguments)")
+                .expect("socket")
+                .0
+                .contains("return measure_agreement(arguments, resident, framing, tokenize);")
+        );
     }
 
     /// **A pool is declared for a server and refused for a one-shot command, and never as zero.**
