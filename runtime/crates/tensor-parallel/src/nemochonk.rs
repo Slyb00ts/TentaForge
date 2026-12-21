@@ -214,6 +214,63 @@ pub fn sparse_backing(
     .collect()
 }
 
+/// Locate a target sparse row in the same rank-local planes priced by
+/// sparse_backing. The returned pair is (physical rank, row within each
+/// plane). Capacity includes speculative spares and excludes alignment
+/// padding. Layer is the original model layer, not a dense ordinal.
+pub fn target_sparse_row(
+    layer: usize,
+    position: usize,
+    capacity: usize,
+    ranks: usize,
+) -> TensorParallelResult<(usize, usize)> {
+    let shape = tenta_core_types::ModelShape::nemochonk_nano();
+    let schedule = shape
+        .recurrence
+        .ok_or_else(|| refuse("missing Nano recurrence"))?;
+    if layer >= shape.layers || !schedule.attends(layer) {
+        return Err(refuse("no sparse rows for this Nano layer"));
+    }
+    sparse_row(schedule.attention_layers(layer), position, capacity, ranks)
+}
+
+/// Locate the one MTP layer's row. The rank and compact position are
+/// shared with the target. MTP has its own independent three planes.
+pub fn mtp_sparse_row(
+    position: usize,
+    capacity: usize,
+    ranks: usize,
+) -> TensorParallelResult<(usize, usize)> {
+    sparse_row(0, position, capacity, ranks)
+}
+
+fn sparse_row(
+    ordinal: usize,
+    position: usize,
+    capacity: usize,
+    ranks: usize,
+) -> TensorParallelResult<(usize, usize)> {
+    use crate::partition::{block_slice, slice_compact_row};
+    if position >= capacity || capacity > WINDOW || !(1..=MAX_TENSOR_RANKS).contains(&ranks) {
+        return Err(refuse("invalid Nano sparse address"));
+    }
+    // The GDP value projection must retain at least one whole
+    // contraction step per rank, just as in recurrence_shares.
+    let recurrence = tenta_core_types::ModelShape::nemochonk_nano()
+        .recurrence
+        .ok_or_else(|| refuse("missing Nano recurrence"))?;
+    let width = recurrence
+        .gdp
+        .ok_or_else(|| refuse("missing Nano GDP"))?
+        .words()[1] as usize;
+    if ranks > recurrence.value_heads / crate::partition::output_unit_heads(width) {
+        return Err(refuse("too few Nano GDP units for the sparse grid"));
+    }
+    let rank = block_slice(position / GRID_BLOCK_POSITIONS, ranks);
+    let stride = slice_positions(capacity.next_multiple_of(GRID_BLOCK_POSITIONS), rank, ranks);
+    Ok((rank, ordinal * stride + slice_compact_row(position, ranks)))
+}
+
 /// Relative byte ranges within one authenticated expert tensor. The caller
 /// supplies the validated row stride of this tensor, including block scales.
 /// Unequal shares never split a row or one expert between ranks.
@@ -374,6 +431,72 @@ mod tests {
     }
 
     #[test]
+    fn original_layers_use_the_same_striped_rows_as_the_separate_cache_prices() {
+        use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
+        let target = cache_request(PLAN_FP8_E4M3);
+        let draft = cache_request(PLAN_FP16);
+        let ids = [3, 7, 12, 17, 22, 27, 32, 36];
+        for ranks in 1..=MAX_TENSOR_RANKS {
+            if ranks > 6 {
+                assert!(seat_state(1, ranks).is_err());
+                assert!(target_sparse_row(3, 0, 1, ranks).is_err());
+                assert!(mtp_sparse_row(0, 1, ranks).is_err());
+                continue;
+            }
+            for capacity in [1, 15, 16, 17, 33, 127, 128, 129, 2047, 2048, 2049, WINDOW] {
+                let plan = sparse_backing(
+                    capacity,
+                    0,
+                    &vec![1; ranks],
+                    (&target, &target),
+                    Some((&draft, &draft)),
+                )
+                .unwrap();
+                let mut positions = (0..capacity.min(2049)).collect::<Vec<_>>();
+                if capacity > 2049 {
+                    positions.extend(capacity - 16 * ranks..capacity);
+                }
+                for pos in positions {
+                    let owner = (pos / 16) % ranks;
+                    let local = pos / (ranks * 16) * 16 + pos % 16;
+                    let (main, mtp) = plan[owner];
+                    assert_eq!(
+                        mtp_sparse_row(pos, capacity, ranks).unwrap(),
+                        (owner, local)
+                    );
+                    assert!((local as u64 + 1) * 128 <= mtp.index);
+                    assert!((local as u64 + 1) * 512 <= mtp.keys);
+                    for (ord, layer) in ids.into_iter().enumerate() {
+                        let (rank, row) = target_sparse_row(layer, pos, capacity, ranks).unwrap();
+                        let stride = mtp.index as usize / 128;
+                        assert_eq!((rank, row), (owner, ord * stride + local));
+                        assert!((row as u64 + 1) * 128 <= main.index);
+                        assert!((row as u64 + 1) * 256 <= main.keys);
+                    }
+                }
+                assert!(target_sparse_row(3, capacity, capacity, ranks).is_err());
+                assert!(mtp_sparse_row(capacity, capacity, ranks).is_err());
+            }
+        }
+        for layer in 0..=40 {
+            assert_eq!(
+                target_sparse_row(layer, 0, 1, 1).is_ok(),
+                ids.contains(&layer)
+            );
+        }
+        for (pos, cap, ranks) in [
+            (0, 0, 1),
+            (0, 1, 0),
+            (0, 1, MAX_TENSOR_RANKS + 1),
+            (0, WINDOW + 1, 1),
+            (usize::MAX, 1, 1),
+        ] {
+            assert!(target_sparse_row(36, pos, cap, ranks).is_err());
+            assert!(mtp_sparse_row(pos, cap, ranks).is_err());
+        }
+    }
+
+    #[test]
     fn charge_owned_sparse_blocks_once_with_independent_mtp_rounding() {
         use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
         let target = cache_request(PLAN_FP8_E4M3);
@@ -382,6 +505,11 @@ mod tests {
             sparse_backing(n, extra, g, (&target, &target), Some((&draft, &draft)))
         };
         let p = plan(16, 1, &[1, 8192, 4096]).unwrap();
+        // The spare enters rank one. Its padded index holds 64 rows
+        // but the layer stride is still exactly one block of 16.
+        assert_eq!(mtp_sparse_row(16, 17, 3).unwrap(), (1, 0));
+        assert_eq!(target_sparse_row(36, 16, 17, 3).unwrap(), (1, 7 * 16));
+        assert!(target_sparse_row(36, 17, 17, 3).is_err());
         assert_eq!(
             p[0].0,
             SparsePlanes {

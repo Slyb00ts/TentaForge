@@ -231,8 +231,92 @@ fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
+    product_program(target, ggml, false)
+}
+
+/// Pack the up or down projections of one token in local gate order.
+/// Bind exactly the contiguous expert bank described by `bank_bytes`.
+/// The 16-byte descriptors contain a weight byte offset (u64), an
+/// activation offset and an output offset (u32 each). Up projections
+/// share one latent vector. Down projections each read one activation.
+/// The first byte of the packet must be eight-byte aligned on the device.
+/// Invalid input leaves the packet untouched. Skip ranks with no jobs.
+pub fn pack_experts(
+    ggml: u32,
+    width: u32,
+    bank_bytes: u64,
+    selected: &[usize],
+    activations: &[f32],
+    output_bytes: usize,
+    packet: &mut [u8],
+) -> Option<LaunchConfig> {
+    let count = selected.len();
+    if !(1..=10).contains(&count) {
+        return None;
+    }
+    let (rows, vectors) = match width {
+        768 => (4096, 1),
+        4096 => (768, count),
+        _ => return None,
+    };
+    let block = if (12..=23).contains(&ggml) { 256 } else { 32 };
+    let bytes = u64::from(width / block * step(ggml)? * rows);
+    let experts = bank_bytes / bytes;
+    let header = count * 16;
+    if !(1..=512).contains(&experts)
+        || !bank_bytes.is_multiple_of(bytes)
+        || activations.len() != vectors * width as usize
+        || packet.len() != header + std::mem::size_of_val(activations)
+        || output_bytes != count * rows as usize * 4
+        || selected
+            .iter()
+            .enumerate()
+            .any(|(i, &id)| id >= experts as usize || selected[..i].contains(&id))
+    {
+        return None;
+    }
+    let mut launch = product_grid(ggml, width, rows, bytes)?;
+    launch.grid[1] = count as u32;
+    let (descriptors, payload) = packet.split_at_mut(header);
+    for (slot, (desc, &id)) in descriptors
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(selected)
+        .enumerate()
+    {
+        let input = if vectors == 1 {
+            0
+        } else {
+            slot * width as usize * 4
+        };
+        desc[..8].copy_from_slice(&(bytes * id as u64).to_le_bytes());
+        desc[8..12].copy_from_slice(&((header + input) as u32).to_le_bytes());
+        desc[12..].copy_from_slice(&(slot as u32 * rows * 4).to_le_bytes());
+    }
+    for (dst, x) in payload.as_chunks_mut::<4>().0.iter_mut().zip(activations) {
+        dst.copy_from_slice(&x.to_le_bytes());
+    }
+    Some(launch)
+}
+
+/// Use the same argument order as nano_product with the bank, packet
+/// and disjoint output checked by pack_experts. Never accept descriptors
+/// from the model or the client. Keep the packet unchanged until completion.
+/// # Errors
+/// Unsupported physical format or invalid PTX.
+pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
+    product_program(target, ggml, true)
+}
+
+fn product_program(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel, EmitError> {
     let bytes = step(ggml).ok_or(EmitError::BadOperand("Nano matrix encoding"))?;
-    let mut k = KernelBuilder::new(target, &format!("nano_product_{ggml}"))?;
+    let name = if grouped {
+        "nano_experts"
+    } else {
+        "nano_product"
+    };
+    let mut k = KernelBuilder::new(target, &format!("{name}_{ggml}"))?;
     k.exact_block([32, 1, 1])?;
     for name in ["weights", "input", "out"] {
         k.param(name, ArgKind::Ptr)?;
@@ -251,6 +335,19 @@ pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
     let p = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    if grouped {
+        let slot = k.reg(RegClass::B32);
+        let desc = k.reg(RegClass::B64);
+        let offset = k.reg(RegClass::B64);
+        k.line(format!("mov.u32 {slot}, %ctaid.y;"));
+        k.line(format!("mad.wide.u32 {desc}, {slot}, 16, {x};"));
+        k.line(format!("ld.global.u64 {offset}, [{desc}];"));
+        k.line(format!("add.u64 {w}, {w}, {offset};"));
+        k.line(format!("ld.global.u32 {t}, [{desc}+8];"));
+        k.line(format!("mad.wide.u32 {x}, {t}, 1, {x};"));
+        k.line(format!("ld.global.u32 {t}, [{desc}+12];"));
+        k.line(format!("mad.wide.u32 {y}, {t}, 1, {y};"));
+    }
     let shift = if mapped { 8 } else { 5 };
     k.line(format!("shr.u32 {n}, {n}, {shift};"));
     k.line(format!("setp.eq.u32 {p}, {n}, 0;"));
@@ -339,6 +436,71 @@ pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_packet_shares_latent_inputs_and_separates_down_inputs() {
+        for width in [768_u32, 4096] {
+            let count = 10;
+            let rows = if width == 768 { 4096_u32 } else { 768 };
+            let codes = [0, 8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 30, 39];
+            let n = width as usize * if width == 768 { 1 } else { count };
+            let xs: Vec<_> = (0..n).map(|i| i as f32 - 200.).collect();
+            let ids = [127, 0, 38, 19, 2, 9, 65, 112, 81, 3];
+            let out = rows as usize * 4 * count;
+            for code in codes {
+                let cols = if (12..=23).contains(&code) { 256 } else { 32 };
+                let matrix = u64::from(rows * (width / cols) * step(code).unwrap());
+                let mut packet = vec![0; 160 + n * 4];
+                let grid =
+                    pack_experts(code, width, 128 * matrix, &ids, &xs, out, &mut packet).unwrap();
+                assert_eq!(grid.grid, [rows, 10, 1]);
+                for (i, id) in ids.into_iter().enumerate() {
+                    let at = i * 16;
+                    assert_eq!(&packet[at..at + 8], &(matrix * id as u64).to_le_bytes());
+                    let x = 160
+                        + if width == 768 {
+                            0
+                        } else {
+                            i as u32 * width * 4
+                        };
+                    assert_eq!(&packet[at + 8..at + 12], &x.to_le_bytes());
+                    assert_eq!(
+                        &packet[at + 12..at + 16],
+                        &(i as u32 * rows * 4).to_le_bytes()
+                    );
+                }
+                for (raw, x) in packet[160..].as_chunks::<4>().0.iter().zip(&xs) {
+                    assert_eq!(*raw, x.to_le_bytes());
+                }
+                for target in [Target::Sm86, Target::Sm121a] {
+                    experts(target, code).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packet_refuses_wrong_ranges_before_mutation() {
+        let matrix = 4096 * 3 * 144;
+        let x = vec![1.; 768];
+        let out = 2 * 4096 * 4;
+        let mut packet = vec![42; 32 + 768 * 4];
+        for (bank, ids) in [
+            (2 * matrix, &[0, 2][..]),
+            (2 * matrix, &[0, 0]),
+            (2 * matrix - 1, &[0, 1]),
+            (513 * matrix, &[0, 1]),
+            (0, &[0, 1]),
+            (matrix, &[]),
+            (matrix, &[0; 11]),
+        ] {
+            assert!(pack_experts(12, 768, bank, ids, &x, out, &mut packet).is_none());
+        }
+        assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x, out - 1, &mut packet).is_none());
+        assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x, out, &mut packet[1..]).is_none());
+        assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x[1..], out, &mut packet).is_none());
+        assert!(packet.iter().all(|&b| b == 42));
+    }
+
     #[test]
     fn direct_six_bit_columns_match_both_registry_fields() {
         let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
