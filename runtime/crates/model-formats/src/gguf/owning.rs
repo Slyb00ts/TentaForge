@@ -409,6 +409,71 @@ pub enum GgufReadOutcome<R: Read> {
 }
 
 impl<R: Read> GgufReadConstruction<R> {
+    pub(crate) fn directory_source(
+        &mut self,
+    ) -> Result<Option<(PathBuf, GgufLimits, bool)>, GgufReadInterrupted> {
+        let OriginalInput::Path(path) = &self.input else {
+            return Ok(None);
+        };
+        let result = (|| -> io::Result<_> {
+            if !path.path.metadata()?.is_dir() {
+                return Ok(None);
+            }
+            let release = match path.path.join("config.json").metadata() {
+                Ok(metadata) => metadata.is_file(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            Ok(Some((path.path.clone(), self.limits, release)))
+        })();
+        result.map_err(|cause| {
+            self.state.error = Some(GgufError::Io(cause));
+            self.interrupted = Some(GgufReadInterrupted::Source);
+            GgufReadInterrupted::Source
+        })
+    }
+
+    pub(super) fn acquire_regular(&mut self, discovered: &Metadata) -> io::Result<()> {
+        let OriginalInput::Path(path) = &mut self.input else {
+            return Err(io::Error::other("expected path reader"));
+        };
+        let mut options = File::options();
+        options.read(true);
+        // O_NOFOLLOW | O_NONBLOCK. A racing FIFO must not block acquisition.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "macos")]
+            options.custom_flags(0x100 | 0x4);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            options.custom_flags(0o400000 | 0o4000);
+        }
+        let file = path.file.insert(options.open(&path.path)?);
+        let opened = file.metadata()?;
+        let named = path.path.symlink_metadata()?;
+        if !opened.is_file()
+            || !named.is_file()
+            || !discovered.is_file()
+            || opened.len() != discovered.len()
+        {
+            return Err(io::Error::other("expected regular Nano member"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (opened.dev(), opened.ino()) != (named.dev(), named.ino())
+                || (opened.dev(), opened.ino()) != (discovered.dev(), discovered.ino())
+            {
+                return Err(io::Error::other("Nano member changed during open"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) const fn parsed_order(&self) -> GgufByteOrder {
+        self.state.byte_order
+    }
+
     pub(crate) fn parser_entered(&self) -> bool {
         self.state.parser_entered
     }
@@ -718,9 +783,8 @@ impl<R: Read> OriginalInput<R> {
         let Self::Path(path) = self else {
             return Ok(());
         };
-        match File::open(&path.path) {
-            Ok(file) => path.file = Some(file),
-            Err(cause) => return Err(GgufError::Io(cause)),
+        if path.file.is_none() {
+            path.file = Some(File::open(&path.path).map_err(GgufError::Io)?);
         }
         let file = path
             .file
@@ -2202,6 +2266,12 @@ pub(crate) fn read_frozen(
 }
 
 impl GgufReadReady<io::Empty> {
+    pub(crate) const fn path_file(&self) -> Option<&File> {
+        match &self.original.input {
+            CompletedInput::Path(path) => Some(&path.file),
+            _ => None,
+        }
+    }
     pub(crate) fn is_path(&self) -> bool {
         matches!(self.original.input, CompletedInput::Path(_))
     }

@@ -17,6 +17,7 @@ use std::sync::{Arc, mpsc};
 pub type StreamWatermark = Arc<AtomicU64>;
 
 pub(crate) mod frozen;
+pub(crate) mod nano_pair;
 pub(crate) mod owning;
 pub(crate) mod writer;
 pub use owning::{

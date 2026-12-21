@@ -154,6 +154,8 @@ impl fmt::Display for FrozenRefusalView<'_> {
 }
 
 pub struct FrozenGgufConstruction {
+    pub(crate) pair: Option<Box<super::nano_pair::NanoPair>>,
+    pub(crate) joined: Option<Box<GgufDocument>>,
     pub(crate) read: Option<GgufReadConstruction<io::Empty>>,
     pub(crate) ready: Option<crate::GgufReadReady<io::Empty>>,
     pub(crate) entered: bool,
@@ -174,21 +176,14 @@ pub struct FrozenGgufConstruction {
 impl FrozenGgufConstruction {
     /// Holds a GGUF file, or a release directory ([`crate::is_release_directory`]) read by its own metadata.
     pub fn holding(path: PathBuf, limits: GgufLimits) -> Self {
-        let release = crate::is_release_directory(&path);
-        let (read, release_path) = if release {
-            (None, Some(path))
-        } else {
-            (
-                Some(GgufReadConstruction::holding(
-                    GgufReadInput::Path { path },
-                    limits,
-                )),
-                None,
-            )
-        };
         Self {
-            read,
-            release_path,
+            pair: None,
+            joined: None,
+            read: Some(GgufReadConstruction::holding(
+                GgufReadInput::Path { path },
+                limits,
+            )),
+            release_path: None,
             release: None,
             release_error: None,
             ready: None,
@@ -203,7 +198,9 @@ impl FrozenGgufConstruction {
         }
     }
     pub fn document(&self) -> Option<&GgufDocument> {
-        if let Some((document, _)) = self.release.as_ref() {
+        if let Some(joined) = self.joined.as_deref() {
+            Some(joined)
+        } else if let Some((document, _)) = self.release.as_ref() {
             Some(document)
         } else if let Some(ready) = self.ready.as_ref() {
             Some(ready.document())
@@ -212,8 +209,15 @@ impl FrozenGgufConstruction {
         }
     }
     pub fn refusal(&self) -> Option<FrozenRefusalView<'_>> {
+        if let Some(cause) = self.pair.as_ref().and_then(|pair| pair.discovery.as_ref()) {
+            return Some(FrozenRefusalView::Io(cause));
+        }
         match self.interruption? {
-            FrozenInterrupted::Read(_) => self.read.as_ref().and_then(FrozenRefusalView::read),
+            FrozenInterrupted::Read(_) => self
+                .read
+                .as_ref()
+                .or_else(|| self.pair.as_ref()?.current.as_ref())
+                .and_then(FrozenRefusalView::read),
             FrozenInterrupted::Release => {
                 self.release_error.as_ref().map(FrozenRefusalView::Release)
             }

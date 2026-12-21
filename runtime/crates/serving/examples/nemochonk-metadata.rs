@@ -39,7 +39,7 @@ fn main() -> Result<(), String> {
     let mut set = NanoGgufSet::from_files("target", &mut owners)?;
     let pin = |name: &str| {
         SchemaId::new(name, 1)
-            .map(|id| ContentHash::new(id, Sha256::digest(name.as_bytes()).into()))
+            .map(|id| ContentHash::new(id, *set.identity().1.digest()))
             .map_err(|e| e.to_string())
     };
     let pins = PinnedVersions::pin(
@@ -47,8 +47,8 @@ fn main() -> Result<(), String> {
             SchemaId::new("tenta-serving-model-version", 1).map_err(|e| e.to_string())?,
             *set.identity().1.digest(),
         ),
-        pin("nano-test-processors")?,
-        pin("nano-test-configuration")?,
+        pin("tenta-serving-tokenizer-version")?,
+        pin("tenta-serving-configuration")?,
         1048576,
     );
     let target =

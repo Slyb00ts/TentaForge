@@ -970,7 +970,7 @@ pub(crate) const fn tensor_rules(family: ModelFamily) -> &'static [TensorRule] {
         ModelFamily::Gemma4Text => GEMMA4_TEXT,
         ModelFamily::MuseGlimmerText => MUSE_GLIMMER_TEXT,
         // its grammar is `read_qwen4exp`'s, which `recognise` hands the file to
-        ModelFamily::Qwen4Exp => &[],
+        ModelFamily::Qwen4Exp | ModelFamily::NemoChonkNano => &[],
     }
 }
 
@@ -1205,6 +1205,7 @@ fn family_named<'a>(
         "roberta" => ModelFamily::RobertaPostNorm,
         "gemma4" => ModelFamily::Gemma4Text,
         "muse-glimmer" => ModelFamily::MuseGlimmerText,
+        "nemochonk" => ModelFamily::NemoChonkNano,
         crate::qwen4exp::QWEN4EXP_ARCHITECTURE => ModelFamily::Qwen4Exp,
         other => {
             return Err(RecognitionError::UnsupportedArchitecture {
@@ -1748,6 +1749,41 @@ pub fn vocabulary_digest(document: &dyn GgufMetadata) -> [u8; 32] {
 /// The first thing that does not fit the family the file names, by name.
 pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, RecognitionError> {
     let family = family_of(document)?;
+    if family == ModelFamily::NemoChonkNano {
+        rotary_scaling(document, family)?;
+        crate::validate_nemochonk_directory("target", &[document]).map_err(|reason| {
+            RecognitionError::Key {
+                key: family.architecture().to_owned(),
+                reason,
+            }
+        })?;
+        let shape = tenta_core_types::ModelShape::nemochonk_nano();
+        let mut tensors = Vec::with_capacity(document.tensors().len());
+        for (index, tensor) in document.tensors().iter().enumerate() {
+            let (layer, rule) = crate::nemochonk::target_rule(&tensor.name).ok_or_else(|| {
+                RecognitionError::MissingTensor {
+                    name: tensor.name.clone(),
+                }
+            })?;
+            tensors.push(RecognisedTensor {
+                index,
+                layer,
+                rule,
+                part: TensorPart::Whole,
+                quantization: tensor.quantization,
+            });
+        }
+        return Ok(RecognisedModel {
+            family,
+            blocks: shape.layers,
+            decoder_layers: shape.layers,
+            hidden: shape.hidden,
+            vocabulary: shape.vocabulary,
+            tensors,
+            lineage: Lineage::read(document),
+            suppressed: suppressed_tokens(document, shape.vocabulary)?,
+        });
+    }
     if family == ModelFamily::Qwen4Exp {
         return recognise_qwen4exp(document);
     }

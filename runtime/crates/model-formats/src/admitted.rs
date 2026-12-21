@@ -131,6 +131,7 @@ pub struct FrozenGguf {
 
 /// **What an admitted model's bytes are read from**: one GGUF file, or a release directory's shards.
 enum FrozenRead {
+    Pair(Box<crate::gguf::nano_pair::NanoPair>, Box<GgufDocument>),
     Path(Box<crate::gguf::owning::CompletedPathRead>),
     Release {
         document: GgufDocument,
@@ -141,12 +142,14 @@ enum FrozenRead {
 impl FrozenRead {
     const fn document(&self) -> &GgufDocument {
         match self {
+            Self::Pair(_, doc) => doc,
             Self::Path(read) => read.document(),
             Self::Release { document, .. } => document,
         }
     }
     const fn files(&self) -> WeightFiles<'_> {
         match self {
+            Self::Pair(pair, _) => WeightFiles::Pair(pair.view()),
             Self::Path(read) => WeightFiles::File(read.file()),
             Self::Release { files, .. } => WeightFiles::Release(files),
         }
@@ -157,6 +160,7 @@ impl FrozenRead {
 /// release's virtual stream, whose shards are.
 #[derive(Clone, Copy, Debug)]
 enum WeightFiles<'a> {
+    Pair(crate::gguf::nano_pair::View<'a>),
     File(&'a File),
     Release(&'a crate::ReleaseFiles),
 }
@@ -169,6 +173,7 @@ impl WeightFiles<'_> {
         admitted_len: u64,
     ) -> Result<(), PayloadError> {
         match self {
+            Self::Pair(pair) => pair.read(offset, destination),
             Self::File(file) => {
                 let current_len = file.metadata().map_err(PayloadError::Io)?.len();
                 if current_len != admitted_len {
@@ -229,6 +234,19 @@ pub struct FrozenPayloadSource<'owner> {
 }
 
 impl FrozenGguf {
+    /// Borrow the authenticated Nano directory and original handle for a verified transfer.
+    pub fn nano_target(&self) -> Result<crate::NanoGgufSet<'_>, String> {
+        if let FrozenRead::Pair(pair, _) = &self.original.read {
+            return pair.target();
+        }
+        let FrozenRead::Path(read) = &self.original.read else {
+            return Err("expected a retained Nano GGUF".into());
+        };
+        crate::NanoGgufSet::from_retained("target", vec![(read.document(), read.file())])
+    }
+}
+
+impl FrozenGguf {
     pub fn open(
         original: &mut FrozenGgufConstruction,
         directory: Option<&mut OriginalFrozenDirectoryTarget<'_>>,
@@ -241,20 +259,48 @@ impl FrozenGguf {
             return Err(FrozenInterrupted::Reentry);
         }
         original.entered = true;
-        if let Some(path) = original.release_path.take() {
-            return open_release(original, &path);
-        }
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Some(read) = original.read.as_mut() else {
-                return Err(FrozenInterrupted::Reentry);
-            };
-            match crate::gguf::owning::read_frozen(read, directory) {
-                Ok(()) => {}
-                Err(crate::gguf::owning::FrozenInputFailure::Read(cause)) => {
-                    return Err(FrozenInterrupted::Read(cause));
+            if let Some((path, limits, release)) = original
+                .read
+                .as_mut()
+                .ok_or(FrozenInterrupted::Reentry)?
+                .directory_source()
+                .map_err(FrozenInterrupted::Read)?
+            {
+                if release {
+                    return open_release(original, &path);
                 }
+                original.pair = Some(Box::new(crate::gguf::nano_pair::NanoPair::new(
+                    path, limits,
+                )));
+                original.read = None;
             }
-            if let Some(document) = read.document() {
+            let document = if let Some(pair) = original.pair.as_mut() {
+                match pair.open(directory) {
+                    Ok(doc) => &**original.joined.insert(Box::new(doc)),
+                    Err(reason) => {
+                        if let Some(cause) = pair.failed {
+                            return Err(FrozenInterrupted::Read(cause));
+                        }
+                        original.profile_error =
+                            Some(ProfileError::Recognition(crate::RecognitionError::Key {
+                                key: "split.count".to_owned(),
+                                reason,
+                            }));
+                        return Err(FrozenInterrupted::Profile);
+                    }
+                }
+            } else {
+                let read = original.read.as_mut().ok_or(FrozenInterrupted::Reentry)?;
+                match crate::gguf::owning::read_frozen(read, directory) {
+                    Ok(()) => {}
+                    Err(crate::gguf::owning::FrozenInputFailure::Read(cause)) => {
+                        return Err(FrozenInterrupted::Read(cause));
+                    }
+                }
+                read.document().ok_or(FrozenInterrupted::Reentry)?
+            };
+            {
                 // ADR-0070: the file is what its own metadata says, never a pinned length or digest
                 let family = match validate_frozen(document) {
                     Ok(recognised) => {
@@ -281,8 +327,10 @@ impl FrozenGguf {
                         return Err(FrozenInterrupted::Profile);
                     }
                 }
-            } else {
-                return Err(FrozenInterrupted::Reentry);
+            }
+            if original.pair.is_some() {
+                original.complete = true;
+                return Ok(());
             }
             let Some(read) = original.read.take() else {
                 return Err(FrozenInterrupted::Reentry);
@@ -381,6 +429,37 @@ fn open_release(
 
 impl FrozenGgufConstruction {
     pub fn into_ready(mut self) -> FrozenOutcome {
+        if self.is_complete() && self.pair.is_some() {
+            return match (
+                self.pair.take(),
+                self.joined.take(),
+                self.rope_frequency_base,
+                self.rms_norm_epsilon,
+                self.recognised.take(),
+            ) {
+                (Some(pair), Some(doc), Some(rope), Some(rms), Some(recognised)) => {
+                    FrozenOutcome::Ready(FrozenGguf {
+                        original: FrozenCompleted {
+                            read: FrozenRead::Pair(pair, doc),
+                            rope_frequency_base: rope,
+                            rms_norm_epsilon: rms,
+                            recognised,
+                            entered: self.entered,
+                            complete: self.complete,
+                            interruption: self.interruption,
+                            profile_error: self.profile_error,
+                            panic: self.panic,
+                        },
+                    })
+                }
+                (pair, joined, _, _, recognised) => {
+                    self.pair = pair;
+                    self.joined = joined;
+                    self.recognised = recognised;
+                    FrozenOutcome::Interrupted(self)
+                }
+            };
+        }
         if self.is_complete()
             && let Some((document, files)) = self.release.take()
         {
@@ -431,6 +510,8 @@ impl FrozenGgufConstruction {
             release_path,
             release,
             release_error,
+            pair,
+            joined,
         } = self;
         match (ready, rope_frequency_base, rms_norm_epsilon, recognised) {
             (Some(ready), Some(rope), Some(rms), Some(recognised)) => match ready.into_path() {
@@ -464,6 +545,8 @@ impl FrozenGgufConstruction {
                         release_path,
                         release,
                         release_error,
+                        pair,
+                        joined,
                     })
                 }
             },
@@ -482,6 +565,8 @@ impl FrozenGgufConstruction {
                     release_path,
                     release,
                     release_error,
+                    pair,
+                    joined,
                 })
             }
         }
@@ -567,6 +652,11 @@ impl<'owner> FrozenPayloadSource<'owner> {
     /// file's own and the multiplication is checked, so a file declaring something absurd is a
     /// refusal rather than a wrapped number.
     pub fn kv_elements(&self) -> Result<u32, PayloadError> {
+        if self.recognised.family == tenta_core_types::ModelFamily::NemoChonkNano {
+            // The checked per-layer table selects one KV head on sparse blocks.
+            return u32::try_from(self.shape()?.kv_elements)
+                .map_err(|_| PayloadError::ArithmeticOverflow);
+        }
         let heads = self.unsigned("attention.head_count_kv")?;
         let key_length = self.unsigned("attention.key_length")?;
         heads
@@ -639,6 +729,8 @@ pub mod test_support {
         });
         FrozenGgufConstruction {
             read: None,
+            pair: None,
+            joined: None,
             ready: Some(read),
             entered: true,
             complete: true,
@@ -666,6 +758,10 @@ impl FrozenGguf {
     /// The system's refusal to duplicate a descriptor.
     pub fn admitted_bytes(&self) -> io::Result<AdmittedBytes> {
         match &self.original.read {
+            FrozenRead::Pair(..) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Nano sets require authenticated tensor reads",
+            )),
             FrozenRead::Path(read) => read.file().try_clone().map(AdmittedBytes::File),
             FrozenRead::Release { files, .. } => files.try_clone().map(AdmittedBytes::Release),
         }
@@ -713,6 +809,10 @@ impl FrozenGguf {
         self.original.read.document()
     }
     /// Whether the model was admitted from a release directory rather than a GGUF file.
+    /// Only the original two-member owner has a set identity.
+    pub const fn is_nano_pair(&self) -> bool {
+        matches!(self.original.read, FrozenRead::Pair(..))
+    }
     pub const fn is_release(&self) -> bool {
         matches!(self.original.read, FrozenRead::Release { .. })
     }

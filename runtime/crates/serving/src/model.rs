@@ -704,11 +704,17 @@ impl AdmittedModel {
     /// source identity only; snapshot, binding-schema and publication identities are supplied by
     /// their respective owners in a later integration step.
     pub fn source_artifact_hash(&self) -> ServingResult<ContentHash> {
-        let domain = SchemaId::new("gguf-artifact", 1).map_err(|error| {
-            ServingRefusal::ModelAdmissionRefused {
-                subject: "GGUF artifact identity schema",
-                reason: error.to_string(),
-            }
+        let domain = SchemaId::new(
+            if self.source().is_nano_pair() {
+                "gguf-set"
+            } else {
+                "gguf-artifact"
+            },
+            1,
+        )
+        .map_err(|error| ServingRefusal::ModelAdmissionRefused {
+            subject: "GGUF artifact identity schema",
+            reason: error.to_string(),
         })?;
         Ok(ContentHash::new(domain, self.source().sha256()))
     }
@@ -966,6 +972,11 @@ impl AdmittedModel {
 
     /// Creates the immutable identity used by a production manifest.
     pub fn snapshot(&self) -> ServingResult<AdmittedModelSnapshot> {
+        if self.recognised().family == tenta_core_types::ModelFamily::NemoChonkNano {
+            return Err(model_identity_refusal(
+                "Nano uses its authenticated target snapshot".to_owned(),
+            ));
+        }
         if self.recognised().family == tenta_core_types::ModelFamily::Gemma4Text {
             // one snapshot a model: a Gemma 4 text file's is its resident metadata's
             return Err(ServingRefusal::ModelAdmissionRefused {
@@ -1220,6 +1231,7 @@ pub fn resident_profile_kind(
         ModelFamily::OlmoeRouted => ResidentProfileKind::RoutedExperts,
         ModelFamily::RobertaPostNorm => ResidentProfileKind::PostNormEncoder,
         ModelFamily::Gemma4Text => ResidentProfileKind::Gemma4Text,
+        ModelFamily::NemoChonkNano => ResidentProfileKind::NemoChonkNano,
         ModelFamily::MuseGlimmerText => ResidentProfileKind::MuseGlimmerText,
         // a `qwen4exp` member kept as stored (a llama.cpp file or an MLX release): the routed-stream kind's version 3
         // (ADR-0068 amendments of 2026-12-08 and 2026-12-09)
@@ -1469,6 +1481,12 @@ fn read_header(path: &std::path::Path) -> HeaderAnswer {
         let target = class.draft_target(&model);
         return Ok((class, target));
     }
+    if path.is_dir() {
+        let header = GgufHeader::nano_pair(path, GgufLimits::default())?;
+        let model = tenta_model_formats::recognise(&header).map_err(|e| e.to_string())?;
+        let class = ModelClass::of(&model, &header);
+        return Ok((class, class.draft_target(&model)));
+    }
     let mut original = GgufReadConstruction::<std::fs::File>::holding(
         GgufReadInput::Path {
             path: path.to_path_buf(),
@@ -1664,6 +1682,7 @@ fn write_shape(
 /// Verified metadata and the canonical load snapshot for one Nano target.
 /// Keep the destination private until all writes and the final seal succeed.
 pub struct NanoPreparedTarget {
+    resident: tenta_execution_artifact::ResidentMetadata,
     snapshot: AdmittedModelSnapshot,
     manifest: tenta_execution_artifact::ExecutionManifest,
     metadata: Vec<u8>,
@@ -1739,6 +1758,16 @@ impl NanoRankUpload<'_> {
 }
 
 impl NanoPreparedTarget {
+    pub(crate) fn into_production(
+        self,
+    ) -> (
+        tenta_execution_artifact::ExecutionManifest,
+        Vec<u8>,
+        tenta_execution_artifact::ResidentMetadata,
+    ) {
+        (self.manifest, self.metadata, self.resident)
+    }
+
     /// Plan only within the per-rank space left for target bytes.
     pub fn rank_upload(&self, limits: &[u64]) -> ServingResult<NanoRankUpload<'_>> {
         let layout = tenta_tensor_parallel::nemochonk::NanoRankLayout::new(&self.manifest, limits)
@@ -1846,6 +1875,8 @@ pub fn prepare_nano_target(
     let (length, source) = set.identity();
     if pins.context_window() != shape.context
         || pins.model() != &version_of(MODEL_VERSION_DOMAIN, *source.digest())?
+        || pins.processors() != &version_of(TOKENIZER_VERSION_DOMAIN, *source.digest())?
+        || pins.configuration() != &version_of(CONFIGURATION_VERSION_DOMAIN, *source.digest())?
         || set.tensors().len() != 1048
     {
         return Err(model_identity_refusal(
@@ -1933,6 +1964,7 @@ pub fn prepare_nano_target(
         ));
     }
     Ok(NanoPreparedTarget {
+        resident: roundtrip,
         snapshot: AdmittedModelSnapshot {
             source: admitted.identity,
             source_length: length,
@@ -4286,4 +4318,232 @@ pub(crate) mod tests {
             assert!(!other.served_by(true).takes_fp8_prompt(), "{other:?}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads real Nano targets, split members and MTP weights"]
+fn nano_target_admission() {
+    for (prefix, weight, target) in [
+        ("", "UD-IQ2_XXS", true),
+        ("", "MXFP4", true),
+        ("", "UD-Q3_K_XL", true),
+        ("", "UD-Q4_K_XL-00001-of-00002", false),
+        ("", "UD-Q4_K_XL-00002-of-00002", false),
+        ("mtp-", "MXFP4", false),
+    ] {
+        let path = tenta_test_models::path(&format!(
+            "whole/{prefix}NemoChonk-Nano-95B-A7B-Preview-{weight}.gguf"
+        ));
+        let path = Path::new(path);
+        assert!(path.is_file());
+        let mut body = ModelAdmissionBody::prepare();
+        assert_eq!(
+            AdmittedModel::admit(&mut body, path),
+            target,
+            "{path:?} {:?}",
+            body.refusal().map(|cause| cause.to_string())
+        );
+        if target {
+            let model = body.model().unwrap();
+            assert_eq!(
+                model.recognised().family,
+                tenta_core_types::ModelFamily::NemoChonkNano
+            );
+            assert_eq!(
+                model.declared_shape().unwrap(),
+                tenta_core_types::ModelShape::nemochonk_nano()
+            );
+            assert_eq!(
+                ModelClass::read(path).unwrap().kind,
+                ResidentProfileKind::NemoChonkNano
+            );
+            crate::template::ModelDeclaredTemplate::of(model).unwrap();
+            assert!(model.snapshot().is_err());
+            assert_eq!(model.rope_frequency_base(), 10_000.0);
+            assert_eq!(model.kv_elements().unwrap(), 256);
+            let mut retained = model.source().nano_target().unwrap();
+            let pins = model
+                .pinned_versions(model.declared_shape().unwrap().context)
+                .unwrap();
+            for wrong in [
+                PinnedVersions::pin(
+                    pins.model().clone(),
+                    pins.model().clone(),
+                    pins.configuration().clone(),
+                    pins.context_window(),
+                ),
+                PinnedVersions::pin(
+                    pins.model().clone(),
+                    pins.processors().clone(),
+                    pins.model().clone(),
+                    pins.context_window(),
+                ),
+            ] {
+                assert!(prepare_nano_target(&mut retained, &wrong).is_err());
+            }
+            use crate::producer::{
+                COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, ManifestProducer,
+            };
+            let schema = ManifestProducer::decoder_binding_schema().unwrap();
+            let produced = ManifestProducer::produce(model, &schema).unwrap();
+            assert_eq!(produced.manifest().schedule_class, 7);
+            assert!(produced.resident_metadata().nemochonk.is_some());
+            let mut calls = 0;
+            let stopped = produced.upload(model, |_| {
+                calls += 1;
+                Err(model_identity_refusal("interrupted upload".to_owned()))
+            });
+            assert!(stopped.is_err());
+            assert_eq!(calls, 1);
+            let mut writes = 0;
+            let stopped = produced.upload(model, |part| {
+                assert!(writes < 2, "writes continued after interruption");
+                if part.component == COMPONENT_WEIGHTS {
+                    writes += 1;
+                    if writes == 2 {
+                        return Err(model_identity_refusal(
+                            "interrupted weight transfer".to_owned(),
+                        ));
+                    }
+                }
+                Ok(())
+            });
+            assert!(
+                stopped
+                    .unwrap_err()
+                    .to_string()
+                    .contains("interrupted weight transfer")
+            );
+            assert_eq!(writes, 2);
+            let mut counts = [0u64; 3];
+            let report = produced
+                .upload(model, |part| {
+                    let slot = match part.component {
+                        COMPONENT_METADATA => 0,
+                        COMPONENT_WEIGHTS => 1,
+                        COMPONENT_CONSTANTS => 2,
+                        _ => panic!("unexpected upload component"),
+                    };
+                    counts[slot] += part.bytes.len() as u64;
+                    Ok::<_, ServingRefusal>(())
+                })
+                .unwrap();
+            assert_eq!(counts[0], produced.metadata().len() as u64);
+            assert_eq!(report.weight_bytes, counts[1]);
+            assert!(counts.iter().all(|n| *n > 0));
+            assert_eq!(
+                counts[1] + counts[2],
+                model
+                    .source()
+                    .document()
+                    .tensors()
+                    .iter()
+                    .map(|t| t.byte_len)
+                    .sum::<u64>()
+            );
+            eprintln!(
+                "{weight} verified bytes={counts:?} writes={}",
+                report.chunks
+            );
+        } else {
+            assert!(body.model().is_none());
+            assert!(ModelClass::read(path).is_err());
+        }
+        eprintln!("{prefix}{weight} target={target}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads the two ordered Nano Q4 members and verifies every transfer"]
+fn nano_ordered_pair() {
+    use crate::producer::{
+        COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, ManifestProducer,
+    };
+    let path = Path::new(tenta_test_models::path("nano-pair"));
+    let class = ModelClass::read(path).unwrap();
+    assert_eq!(class.kind, ResidentProfileKind::NemoChonkNano);
+    use crate::producer::{OriginalModelProduction, ProducerPass, SequentialCause};
+    let schema = ManifestProducer::decoder_binding_schema().unwrap();
+    let mut body = OriginalModelProduction::prepare(
+        crate::moe_artifact::RoutedEngine::Declared,
+        crate::products::ProductTable::of_backend(
+            crate::graph::AMD_REALIZATION_ID,
+            crate::producer::WeightBridges::NONE,
+        ),
+    );
+    assert!(
+        ManifestProducer::admit_and_produce(&mut body, path, &schema),
+        "{:?}",
+        body.refusal().map(|e| e.to_string())
+    );
+    assert_eq!(
+        body.pass(),
+        Some(&ProducerPass::Sequential(SequentialCause::NemoChonkNano))
+    );
+    let model = body.model().unwrap();
+    let identity = model.source_artifact_hash().unwrap();
+    assert_eq!(identity.domain().name(), "gguf-set");
+    assert_eq!(model.source_artifact_length(), 53_382_844_864);
+    assert_eq!(
+        model
+            .source_sha256()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>(),
+        "54bc670c58dea442eea85030574e2ce4ab0992c50a6503eb7a1de0ca20945962"
+    );
+    crate::template::ModelDeclaredTemplate::of(model).unwrap();
+    let set = model.source().nano_target().unwrap();
+    assert_eq!(set.identity().1, &identity);
+    let boundary = set.members()[0].0;
+    for offset in [0, boundary - 1, boundary] {
+        assert!(model.read_into(offset, &mut [0; 2]).is_err());
+    }
+    let last = set
+        .tensors()
+        .filter(|t| t.member() == 0)
+        .map(|t| t.aggregate_offset() + t.tensor().byte_len)
+        .max()
+        .unwrap();
+    let first = set
+        .tensors()
+        .filter(|t| t.member() == 1)
+        .map(|t| t.aggregate_offset())
+        .min()
+        .unwrap();
+    assert!(last <= boundary && first > boundary);
+    model.read_into(last - 1, &mut [0]).unwrap();
+    model.read_into(first, &mut [0]).unwrap();
+    assert!(model.read_into(last - 1, &mut [0; 2]).is_err());
+    assert!(model.read_into(first - 1, &mut [0; 2]).is_err());
+    let produced = body.produced().unwrap();
+    assert_eq!(produced.manifest().schedule_class, 7);
+    let mut bytes = 0u64;
+    let mut constants = 0u64;
+    let mut metadata = 0u64;
+    let report = produced
+        .upload(model, |part| {
+            let n = part.bytes.len() as u64;
+            match part.component {
+                COMPONENT_WEIGHTS => bytes += n,
+                COMPONENT_CONSTANTS => constants += n,
+                COMPONENT_METADATA => metadata += n,
+                _ => panic!("unexpected upload component"),
+            }
+            Ok::<_, ServingRefusal>(())
+        })
+        .unwrap();
+    assert_eq!(bytes, report.weight_bytes);
+    assert_eq!(metadata, produced.metadata().len() as u64);
+    assert_eq!((bytes, constants), (53_361_773_088, 1_794_076));
+    assert_eq!(
+        bytes + constants,
+        set.tensors().map(|t| t.tensor().byte_len).sum::<u64>()
+    );
+    eprintln!(
+        "pair boundary={boundary} first_end={last} second_start={first} weights={bytes} constants={constants} metadata={metadata} writes={}",
+        report.chunks
+    );
 }

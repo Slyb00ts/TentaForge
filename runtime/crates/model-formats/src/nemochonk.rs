@@ -8,11 +8,11 @@ use crate::{GgufByteOrder, GgufReadReady};
 use crate::{GgufMetadata, MetadataValue as Value, QuantizationType as Q, TensorDescriptor};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::{
-    collections::BTreeMap,
-    io::{Read, Seek, SeekFrom},
-};
+#[cfg(test)]
+use std::io::{Seek, SeekFrom};
+use std::{collections::BTreeMap, io::Read};
 use tenta_core_types::{ContentHash, SchemaId};
+use tenta_ngram::PositionalRead;
 
 const LEAF_BYTES: usize = 1024 * 1024;
 
@@ -26,6 +26,17 @@ fn layer_widths(layer: usize) -> [i32; 3] {
         _ => (0, 4096),
     };
     [kv, dense, expert]
+}
+
+pub(crate) fn target_rule(name: &str) -> Option<(Option<usize>, &'static str)> {
+    static TARGET: std::sync::LazyLock<Layout> = std::sync::LazyLock::new(|| layout("target"));
+    let name = TARGET.get_key_value(name)?.0.as_str();
+    if let Some(block) = name.strip_prefix("blk.") {
+        let (index, rule) = block.split_once('.')?;
+        Some((Some(index.parse().ok()?), rule))
+    } else {
+        Some((None, name))
+    }
 }
 
 fn layout(role: &str) -> Layout {
@@ -126,6 +137,55 @@ fn layout(role: &str) -> Layout {
     result
 }
 
+fn check_target_fields(
+    tokens: Option<&crate::MetadataArray>,
+    frequency: Option<&Value>,
+    dimensions: Option<&Value>,
+) -> Result<(), String> {
+    let shape = tenta_core_types::ModelShape::nemochonk_nano();
+    if !matches!(tokens, Some(crate::MetadataArray::String(items)) if items.len() == shape.vocabulary)
+    {
+        return Err("Nano tokenizer does not match the embedding and output vocabulary".into());
+    }
+    if !frequency
+        .and_then(Value::as_f64)
+        .is_some_and(|x| (x as f32).is_finite() && (x as f32) > 0.0)
+    {
+        return Err("invalid Nano rotary base declaration".into());
+    }
+    if !matches!(dimensions, None | Some(Value::Unsigned(0))) {
+        return Err("Nano GDP has no rotary dimensions".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn nano_target_fields_bind_the_token_count_and_zero_rotary_width() {
+    let mut tokens = crate::MetadataArray::String(vec![Box::default(); 262144]);
+    let valid = Value::Float(10_000.);
+    let check = |freq, dims| check_target_fields(Some(&tokens), freq, dims);
+    check(Some(&valid), None).unwrap();
+    check(Some(&valid), Some(&Value::Unsigned(0))).unwrap();
+    for x in [
+        0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+    ] {
+        assert!(check_target_fields(Some(&tokens), Some(&Value::Float(x)), None).is_err());
+    }
+    assert!(check(None, None).is_err());
+    assert!(check(Some(&valid), Some(&Value::Unsigned(1))).is_err());
+    assert!(check_target_fields(None, Some(&valid), None).is_err());
+    let crate::MetadataArray::String(items) = &mut tokens else {
+        unreachable!()
+    };
+    items.pop();
+    assert!(check_target_fields(Some(&tokens), Some(&valid), None).is_err());
+}
+
 fn check_role(h: &dyn GgufMetadata, role: &str) -> Result<(), String> {
     let require = |key: &str, value: Value| {
         if h.metadata(key) == Some(&value) {
@@ -219,6 +279,11 @@ fn check_role(h: &dyn GgufMetadata, role: &str) -> Result<(), String> {
         } else {
             text("tokenizer.ggml.model", "gpt2")?;
             text("tokenizer.ggml.pre", "tekken-num3")?;
+            check_target_fields(
+                h.array("tokenizer.ggml.tokens"),
+                h.metadata("nemochonk.rope.freq_base"),
+                h.metadata("nemochonk.rope.dimension_count"),
+            )?;
             require("nemochonk.hyper_connection.count", Value::Unsigned(3))?;
             if h.metadata("nemochonk.nextn_predict_layers").is_some() {
                 return Err("unexpected MTP metadata".into());
@@ -476,7 +541,7 @@ pub struct NanoGgufSet<'a> {
     digest: ContentHash,
     members: Vec<(u64, [u8; 32])>,
     chunks: Option<Vec<Vec<[u8; 32]>>>,
-    inputs: Vec<(&'a mut File, u64)>,
+    inputs: Vec<(&'a File, u64)>,
     entries: BTreeMap<&'a str, NanoTensorSource<'a>>,
 }
 
@@ -494,13 +559,22 @@ impl<'a> NanoGgufSet<'a> {
         if !(1..=2).contains(&owners.len()) {
             return Err("unexpected member count".into());
         }
-        let mut documents = Vec::new();
-        let mut inputs = Vec::new();
+        let mut retained = Vec::with_capacity(owners.len());
         for owner in owners {
             let (document, file) = owner.retained_file().ok_or("missing retained file")?;
-            documents.push(document);
-            inputs.push((file, document.file_len()));
+            retained.push((document, &*file));
         }
+        Self::from_retained(role, retained)
+    }
+
+    pub(crate) fn from_retained(
+        role: &str,
+        retained: Vec<(&'a crate::GgufDocument, &'a File)>,
+    ) -> Result<Self, String> {
+        let (documents, inputs): (Vec<_>, Vec<_>) = retained
+            .into_iter()
+            .map(|(doc, file)| (doc, (file, doc.file_len())))
+            .unzip();
         if documents
             .iter()
             .any(|d| d.byte_order() != GgufByteOrder::Little)
@@ -625,20 +699,15 @@ impl<'a> NanoGgufSet<'a> {
                 .inputs
                 .get_mut(entry.member)
                 .ok_or("missing Nano member")?;
-            if input
-                .seek(SeekFrom::Start(entry.local))
-                .map_err(|e| e.to_string())?
-                != entry.local
-            {
-                return Err("inexact Nano leaf seek".into());
-            }
             let mut chunks = Vec::new();
             let mut digest = Sha256::new();
             let mut left = entry.tensor.byte_len;
             while left != 0 {
                 let take = left.min(buffer.len() as u64) as usize;
                 let data = buffer.get_mut(..take).ok_or("invalid Nano leaf size")?;
-                input.read_exact(data).map_err(|e| e.to_string())?;
+                input
+                    .read_exact_at(data, entry.local + (entry.tensor.byte_len - left))
+                    .map_err(|e| e.to_string())?;
                 digest.update(&*data);
                 chunks.push(Sha256::digest(&*data).into());
                 left -= take as u64;
@@ -682,13 +751,6 @@ impl<'a> NanoGgufSet<'a> {
             if cancelled() {
                 return Err("Nano upload cancelled".into());
             }
-            if input
-                .seek(SeekFrom::Start(entry.local))
-                .map_err(|e| e.to_string())?
-                != entry.local
-            {
-                return Err("inexact Nano upload seek".into());
-            }
             let mut offset = 0;
             for expected in tree {
                 let left = entry
@@ -704,7 +766,9 @@ impl<'a> NanoGgufSet<'a> {
                     return Err("Nano upload cancelled".into());
                 }
                 let data = &mut buffer[..take];
-                input.read_exact(data).map_err(|e| e.to_string())?;
+                input
+                    .read_exact_at(data, entry.local + offset)
+                    .map_err(|e| e.to_string())?;
                 if <[u8; 32]>::from(Sha256::digest(&*data)) != *expected {
                     return Err("Nano upload source changed".into());
                 }
@@ -733,7 +797,7 @@ impl<'a> NanoGgufSet<'a> {
         for (member, (input, length)) in self.inputs.iter_mut().enumerate() {
             check_length(input, *length)?;
             for entry in self.entries.values().filter(|e| e.member == member) {
-                entry.verify(*input, scratch)?;
+                entry.verify(input, scratch)?;
             }
         }
         for (input, length) in &self.inputs {
@@ -750,16 +814,30 @@ fn check_length(input: &File, length: u64) -> Result<(), String> {
     Ok(())
 }
 
+// Read against the retained descriptor without disturbing another payload loan.
+struct TensorReader<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+impl Read for TensorReader<'_> {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read_exact_at(data, self.offset)?;
+        self.offset = self
+            .offset
+            .checked_add(data.len() as u64)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(data.len())
+    }
+}
+
 impl NanoTensorSource<'_> {
-    fn verify(&self, input: &mut (impl Read + Seek), scratch: &mut [u8]) -> Result<(), String> {
-        if input
-            .seek(SeekFrom::Start(self.local))
-            .map_err(|e| e.to_string())?
-            != self.local
-        {
-            return Err("inexact tensor seek".into());
-        }
-        verify(input, self.tensor.byte_len, self.digest, scratch)
+    fn verify(&self, file: &File, scratch: &mut [u8]) -> Result<(), String> {
+        let mut reader = TensorReader {
+            file,
+            offset: self.local,
+        };
+        verify(&mut reader, self.tensor.byte_len, self.digest, scratch)
     }
     pub fn tensor(&self) -> &TensorDescriptor {
         self.tensor
@@ -780,14 +858,14 @@ impl NanoTensorSource<'_> {
 
 #[test]
 fn retained_member_length_must_still_match() {
-    let mut file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     let len = file.metadata().unwrap().len();
     let mut set = NanoGgufSet {
         members: vec![(len, [0; 32])],
         length: len,
         digest: ContentHash::new(SchemaId::new("gguf-artifact", 1).unwrap(), [0; 32]),
         chunks: None,
-        inputs: vec![(&mut file, len)],
+        inputs: vec![(&file, len)],
         entries: BTreeMap::new(),
     };
     set.verify_all(&mut [0; 4]).unwrap();
@@ -840,7 +918,7 @@ fn ordered_identity_binds_both_handles() {
 
 #[test]
 fn virtual_binding_requires_the_exact_tensor_and_original_digest() {
-    use std::io::Cursor;
+    use std::io::Write;
     let tensor = TensorDescriptor {
         name: "x".into(),
         dimensions: vec![1],
@@ -904,14 +982,20 @@ fn virtual_binding_requires_the_exact_tensor_and_original_digest() {
     }
     let mut scratch = [0; 3];
     let entry = &set.entries["x"];
-    entry
-        .verify(&mut Cursor::new(*b"--abcd"), &mut scratch)
+    let path = std::env::temp_dir().join(format!("tenta-nano-binding-{}", std::process::id()));
+    let mut file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
         .unwrap();
-    assert!(
-        entry
-            .verify(&mut Cursor::new(*b"------"), &mut scratch)
-            .is_err()
-    );
+    file.write_all(b"--abcd").unwrap();
+    entry.verify(&file, &mut scratch).unwrap();
+    file.rewind().unwrap();
+    file.write_all(b"------").unwrap();
+    assert!(entry.verify(&file, &mut scratch).is_err());
+    drop(file);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -926,7 +1010,7 @@ fn upload_rechecks_the_bytes_and_stops_before_a_changed_second_leaf() {
     let data = vec![3; LEAF_BYTES + 4];
     writer.write_all(b"head").unwrap();
     writer.write_all(&data).unwrap();
-    let mut input = File::open(&path).unwrap();
+    let input = File::open(&path).unwrap();
     let len = data.len() as u64;
     let tensor = TensorDescriptor {
         name: "x".into(),
@@ -942,13 +1026,13 @@ fn upload_rechecks_the_bytes_and_stops_before_a_changed_second_leaf() {
         global: 12,
         digest: Sha256::digest(&data).into(),
     };
-    let mut first = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let first = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     let first_len = first.metadata().unwrap().len();
     let mut set = NanoGgufSet {
         members: vec![(first_len, [1; 32]), (len + 4, [2; 32])],
         length: first_len + len + 4,
         digest: ContentHash::new(SchemaId::new("gguf-set", 1).unwrap(), [7; 32]),
-        inputs: vec![(&mut first, first_len), (&mut input, len + 4)],
+        inputs: vec![(&first, first_len), (&input, len + 4)],
         entries: BTreeMap::from([(
             "x",
             NanoTensorSource {

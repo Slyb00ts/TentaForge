@@ -2057,6 +2057,7 @@ impl PreparedModelConstruction {
                             | SequentialCause::PostNormEncoder
                             | SequentialCause::Gemma4Text
                             | SequentialCause::MuseGlimmerText
+                            | SequentialCause::NemoChonkNano
                             | SequentialCause::Qwen4Exp
                     )
                 )

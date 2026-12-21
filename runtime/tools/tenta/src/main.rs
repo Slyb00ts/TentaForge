@@ -5543,7 +5543,7 @@ const fn engine_family_of(family: tenta_serving::ModelFamily) -> EngineFamily {
         | ModelFamily::RobertaPostNorm => Mixed,
         // a llama.cpp `qwen4exp` file (kind 14, schedule class 5, ADR-0068 amendment of 2026-12-08): a recurrent hybrid,
         // the mixed road's; no backend admits its profile yet, and each refuses it by name at its load
-        ModelFamily::Qwen4Exp => Mixed,
+        ModelFamily::Qwen4Exp | ModelFamily::NemoChonkNano => Mixed,
     }
 }
 

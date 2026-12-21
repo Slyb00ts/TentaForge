@@ -48,11 +48,13 @@ pub enum ModelFamily {
     /// embedding, sandwich norms, weightless query and key norms, a sigmoid-gated attention output, a SiLU feed-forward
     /// and an untied head scaled inside its soft cap.
     MuseGlimmerText,
+    /// Nano Preview uses a validated GDP layer schedule and its own expert grammar.
+    NemoChonkNano,
 }
 
 impl ModelFamily {
     /// Every family, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::LlamaDense,
         Self::LlamaBidirectional,
         Self::Qwen35Hybrid,
@@ -63,6 +65,7 @@ impl ModelFamily {
         Self::Gemma4Text,
         Self::Qwen4Exp,
         Self::MuseGlimmerText,
+        Self::NemoChonkNano,
     ];
 
     /// **The `general.architecture` this family answers to**, which is also the prefix of every one of its keys.
@@ -78,6 +81,7 @@ impl ModelFamily {
             Self::Gemma4Text => "gemma4",
             Self::Qwen4Exp => "qwen4exp",
             Self::MuseGlimmerText => "muse-glimmer",
+            Self::NemoChonkNano => "nemochonk",
         }
     }
 
@@ -122,7 +126,7 @@ impl ModelFamily {
     /// rotary base, and one it declares is refused.
     #[must_use]
     pub const fn has_rotary(self) -> bool {
-        !matches!(self, Self::RobertaPostNorm)
+        !matches!(self, Self::RobertaPostNorm | Self::NemoChonkNano)
     }
 
     /// **The suffix of the key carrying the family's normalization epsilon**: RMS everywhere but the post-norm

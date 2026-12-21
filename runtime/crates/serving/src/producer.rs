@@ -468,6 +468,9 @@ impl ManifestProducer {
             };
             match produced {
                 Ok(produced) => {
+                    if model.recognised().family == tenta_core_types::ModelFamily::NemoChonkNano {
+                        body.schema_digest = Some(*produced.manifest.binding_schema_hash.digest());
+                    }
                     body.produced = Some(produced);
                     body.production_returned = true;
                     true
@@ -933,6 +936,26 @@ impl ManifestProducer {
         if model.recognised().family == tenta_core_types::ModelFamily::Qwen4Exp {
             return Self::produce_qwen4exp(model);
         }
+        if model.recognised().family == tenta_core_types::ModelFamily::NemoChonkNano {
+            if !model.recognised().suppressed.is_empty() {
+                return Err(refusal(
+                    "Nano cannot represent suppressed tokens in this profile".to_owned(),
+                ));
+            }
+            let mut retained = model.source().nano_target().map_err(refusal)?;
+            let pins = model.pinned_versions(model.declared_shape()?.context)?;
+            let target = crate::model::prepare_nano_target(&mut retained, &pins)?;
+            let (manifest, metadata, resident) = target.into_production();
+            let content_address = manifest
+                .content_address()
+                .map_err(|error| refusal(error.to_string()))?;
+            return Ok(ProducedManifest {
+                manifest,
+                metadata,
+                resident,
+                content_address,
+            });
+        }
         let snapshot = model.snapshot()?;
         let descriptors = sorted_descriptors(model);
         let profile_kind = profile_kind(snapshot.profile())?;
@@ -1116,6 +1139,8 @@ pub enum SequentialCause {
     Gemma4Text,
     /// Muse Glimmer's text decoder, placed by its own table (ADR-0016 amendment of 2026-12-19): no overlapped pass.
     MuseGlimmerText,
+    /// Nano authenticates its source spans before preparing the schedule-class-seven manifest.
+    NemoChonkNano,
     /// A llama.cpp `qwen4exp` file (ADR-0068 amendment of 2026-12-08): its producer places the file's tensors by its own
     /// table after admission, so no overlapped pass runs (by design, not a fallback).
     Qwen4Exp,
@@ -1280,6 +1305,10 @@ fn overlap_admission<M, E>(
                 }
                 if family == tenta_core_types::ModelFamily::MuseGlimmerText {
                     cause = SequentialCause::MuseGlimmerText;
+                    return;
+                }
+                if family == tenta_core_types::ModelFamily::NemoChonkNano {
+                    cause = SequentialCause::NemoChonkNano;
                     return;
                 }
                 if family == tenta_core_types::ModelFamily::Qwen4Exp {
@@ -3887,6 +3916,20 @@ impl ProducedManifest {
         model: &AdmittedModel,
         mut write: impl FnMut(ModelChunk<'_>) -> Result<(), E>,
     ) -> Result<UploadReport, E> {
+        let nano = self.resident.nemochonk.is_some();
+        if nano != (model.recognised().family == tenta_core_types::ModelFamily::NemoChonkNano) {
+            return Err(refusal("Nano upload family mismatch").into());
+        }
+        if let Some(block) = &self.resident.nemochonk {
+            let source = block
+                .identity()
+                .map_err(|error| refusal(error.to_string()))?;
+            if source.identity != model.source_artifact_hash()?
+                || source.length != model.source_artifact_length()
+            {
+                return Err(refusal("Nano upload source mismatch").into());
+            }
+        }
         let mut report = UploadReport::default();
         for (index, piece) in self.metadata.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
             write(ModelChunk {
@@ -3896,6 +3939,9 @@ impl ProducedManifest {
                 hash: chunk_hash(piece).map_err(|error| refusal(error.to_string()))?,
             })?;
             report.chunks += 1;
+        }
+        if nano {
+            return self.upload_nano(model, &mut write, report);
         }
         let constants = self.constants(model)?;
         for (index, piece) in constants.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
@@ -3986,6 +4032,66 @@ impl ProducedManifest {
             }
             Ok(())
         })?;
+        Ok(report)
+    }
+
+    // Nano preserves every encoding. Authenticate the bytes of each retained
+    // tensor before they leave the host, including the plain-hash constants.
+    fn upload_nano<E: From<ServingRefusal>>(
+        &self,
+        model: &AdmittedModel,
+        write: &mut impl FnMut(ModelChunk<'_>) -> Result<(), E>,
+        mut report: UploadReport,
+    ) -> Result<UploadReport, E> {
+        let mut buffer = bounded_buffer(UPLOAD_CHUNK_BYTES)?;
+        for span in [1, 0] {
+            for tensor in self.manifest.tensors.iter().filter(|t| t.span == span) {
+                let source = model.tensor(&tensor.name)?;
+                let mut offset = 0u64;
+                for leaves in tensor.chunks.chunks(UPLOAD_CHUNK_BYTES / LEAF_BYTES) {
+                    let left = tensor
+                        .length
+                        .checked_sub(offset)
+                        .ok_or_else(|| refusal("invalid Nano leaf offset"))?;
+                    let len = left.min(UPLOAD_CHUNK_BYTES as u64) as usize;
+                    let data = buffer
+                        .get_mut(..len)
+                        .ok_or_else(|| refusal("invalid Nano upload buffer"))?;
+                    source.read_into(offset, data)?;
+                    if data
+                        .chunks(LEAF_BYTES)
+                        .map(|piece| <[u8; 32]>::from(Sha256::digest(piece)))
+                        .ne(leaves.iter().copied())
+                    {
+                        return Err(
+                            refusal(format!("Nano source changed for {}", tensor.name)).into()
+                        );
+                    }
+                    let (component, hash) = if span == 0 {
+                        (COMPONENT_WEIGHTS, write_tree_hash(len as u64, leaves))
+                    } else {
+                        (COMPONENT_CONSTANTS, chunk_hash(data))
+                    };
+                    write(ModelChunk {
+                        component,
+                        offset: tensor
+                            .offset
+                            .checked_add(offset)
+                            .ok_or_else(|| refusal("Nano write offset overflow"))?,
+                        bytes: data,
+                        hash: hash.map_err(|error| refusal(error.to_string()))?,
+                    })?;
+                    report.chunks += 1;
+                    if span == 0 {
+                        report.weight_bytes += len as u64;
+                    }
+                    offset += len as u64;
+                }
+                if offset != tensor.length {
+                    return Err(refusal("incomplete Nano tensor upload").into());
+                }
+            }
+        }
         Ok(report)
     }
 

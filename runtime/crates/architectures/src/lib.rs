@@ -812,6 +812,11 @@ fn read_architecture(
         ModelFamily::Qwen4Exp => {
             return Err(ArchitectureError::InvalidConfig(QWEN4EXP_HAS_NO_P01_CONTRACT).into());
         }
+        ModelFamily::NemoChonkNano => {
+            return Err(
+                ArchitectureError::InvalidConfig("Nano has no P01 generation contract").into(),
+            );
+        }
         ModelFamily::MuseGlimmerText => {
             return Err(ArchitectureError::InvalidConfig(MUSE_GLIMMER_HAS_NO_P01_CONTRACT).into());
         }

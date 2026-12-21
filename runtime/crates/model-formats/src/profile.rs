@@ -20,7 +20,9 @@ pub fn declared_rope_frequency_base(
     family: ModelFamily,
 ) -> Result<f32, ProfileError> {
     let key = family.key("rope.freq_base");
-    if !family.has_rotary() {
+    // Nano GGUF carries a frequency declaration even though its GDP target has
+    // zero rotary dimensions. Preserve the file value apart from the execution shape.
+    if !family.has_rotary() && family != ModelFamily::NemoChonkNano {
         return match document.metadata(&key) {
             None => Ok(0.0),
             Some(value) => Err(ProfileError::RopeFrequencyBaseInvalid {

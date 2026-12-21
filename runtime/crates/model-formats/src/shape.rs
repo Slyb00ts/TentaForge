@@ -230,6 +230,11 @@ pub fn read_shape(
     document: &dyn GgufMetadata,
     family: ModelFamily,
 ) -> Result<ModelShape, ShapeError> {
+    if family == ModelFamily::NemoChonkNano {
+        crate::validate_nemochonk_directory("target", &[document])
+            .map_err(|_| ShapeError::Inconsistent("an invalid Nano target directory"))?;
+        return Ok(ModelShape::nemochonk_nano());
+    }
     refuse_foreign_geometry(document, family)?;
     let architecture = family.architecture();
     let key = |suffix: &str| format!("{architecture}.{suffix}");
