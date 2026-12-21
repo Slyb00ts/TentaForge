@@ -8,13 +8,47 @@ use std::{collections::BTreeMap, fs, path::Path};
 use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
 use tenta_device::plugin::repr::{PrecisionRoleRepr, precision_role};
 use tenta_tensor_parallel::nemochonk::{
-    remaining_bytes, seat_state, selected_positions, sparse_backing,
+    expert_dispatch, expert_ranges, remaining_bytes, seat_state, selected_positions, sparse_backing,
 };
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, block_slice};
 
 fn main() {
     let dir = std::env::args_os().nth(1).expect("fixture root");
     let root = Path::new(&dir);
+    let trace = fs::read_to_string(root.join("whole/routes.tsv")).unwrap();
+    let routes: Vec<[usize; 10]> = trace
+        .lines()
+        .skip(1)
+        .map(|row| {
+            row.split('\t')
+                .nth(2)
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(routes.len(), 112);
+    for ranks in 1..=64 {
+        let jobs = expert_dispatch(&routes, ranks).unwrap();
+        let mut restored = vec![usize::MAX; 1120];
+        let cuts = expert_ranges(4096, 408, 855638016, ranks).unwrap();
+        for (cut, batch) in cuts.iter().zip(jobs) {
+            for job in batch {
+                let offset = cut.start + job.local_expert as u64 * 4096 * 408;
+                assert!(cut.contains(&offset));
+                restored[job.destination] = (offset / (4096 * 408)) as usize;
+            }
+        }
+        assert!(restored.iter().eq(routes.iter().flatten()));
+    }
+    println!(
+        "external routes={} jobs={} ranks=1..64",
+        routes.len(),
+        routes.len() * 10
+    );
     let bytes = fs::read(root.join("nemochonk/index.bin")).unwrap();
     let (words, tail) = bytes.as_chunks::<4>();
     assert!(tail.is_empty());

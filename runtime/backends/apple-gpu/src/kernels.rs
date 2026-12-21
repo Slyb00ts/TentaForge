@@ -8133,3 +8133,113 @@ impl NanoDelta {
         ))
     }
 }
+
+/// Isolated Nano matrix pipeline with optional registry-derived IQ and K maps.
+pub struct NanoProduct {
+    pipeline: MetalPipeline,
+    indexed: MetalPipeline,
+    tables: std::collections::BTreeMap<u32, MetalBuffer>,
+}
+
+impl NanoProduct {
+    pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        let library = device.compile(include_str!("nano_product.metal"))?;
+        Ok(Self {
+            pipeline: device.pipeline(&library, "nano_product")?,
+            indexed: device.pipeline(&library, "nano_indexed_product")?,
+            tables: Default::default(),
+        })
+    }
+
+    /// Allocate each requested K or IQ map once. Keep the table private
+    /// so a dispatch cannot substitute arbitrary addresses or widths.
+    pub fn compile_mixed(
+        device: &MetalDevice,
+        registry: &tenta_quant::NumericRegistry,
+        types: &[u32],
+    ) -> Result<Self, MetalError> {
+        let mut kernels = Self::compile(device)?;
+        for &code in types {
+            if kernels.tables.contains_key(&code) {
+                continue;
+            }
+            let bytes = tenta_quant::packed_lanes::compile(registry, code).ok_or_else(|| {
+                MetalError::InvalidShape {
+                    kernel: "nano_indexed_product",
+                    reason: "unsupported Nano lane map".into(),
+                }
+            })?;
+            let mut buffer = device.allocate(bytes.len())?;
+            buffer.write(&bytes)?;
+            kernels.tables.insert(code, buffer);
+        }
+        Ok(kernels)
+    }
+
+    /// The matrix starts at a byte offset within one packed tensor.
+    /// The encoding is the original GGUF type, not the manifest tag.
+    pub fn product<'a>(
+        &'a self,
+        code: u32,
+        [width, rows]: [u32; 2],
+        offset: usize,
+        weights: &'a MetalBuffer,
+        input: &'a MetalBuffer,
+        output: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let bad = || MetalError::InvalidShape {
+            kernel: "nano_product",
+            reason: "invalid Nano product geometry, encoding or offset".into(),
+        };
+        let (stride, align) = match code {
+            0 => (128u32, 4),
+            30 => (64, 2),
+            8 => (34, 2),
+            39 => (17, 1),
+            12 => (144, 2),
+            13 => (176, 2),
+            14 => (210, 2),
+            16 => (66, 2),
+            17 => (74, 2),
+            18 => (98, 2),
+            19 => (50, 2),
+            21 => (110, 2),
+            22 => (82, 2),
+            23 => (136, 2),
+            _ => return Err(bad()),
+        };
+        let group = if (12..=23).contains(&code) { 256 } else { 32 };
+        if width == 0 || !width.is_multiple_of(group) || rows == 0 || !offset.is_multiple_of(align)
+        {
+            return Err(bad());
+        }
+        let base = u32::try_from(offset).map_err(|_| bad())?;
+        let blocks = width / group;
+        let end = blocks
+            .checked_mul(stride)
+            .and_then(|v| v.checked_mul(rows))
+            .and_then(|v| v.checked_add(base))
+            .ok_or_else(bad)?;
+        at_least("weights", weights.byte_len(), end as usize)?;
+        at_least("input", input.byte_len(), width as usize * 4)?;
+        at_least("output", output.byte_len(), rows as usize * 4)?;
+        let mut bindings = vec![
+            MetalBinding::Read(weights),
+            MetalBinding::Read(input),
+            MetalBinding::Write(output),
+            MetalBinding::Inline(words(&[code, blocks, stride, base])),
+        ];
+        let pipeline = if group == 256 {
+            bindings.push(MetalBinding::Read(self.tables.get(&code).ok_or_else(bad)?));
+            &self.indexed
+        } else {
+            &self.pipeline
+        };
+        Ok(MetalDispatch::checked(
+            pipeline,
+            bindings,
+            [rows as usize, 1, 1],
+            [fixed_threads(pipeline, SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+}

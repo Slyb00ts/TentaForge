@@ -235,6 +235,45 @@ pub fn expert_ranges(
         .collect())
 }
 
+/// A selected matrix and its result position in the original routing order.
+/// The destination also identifies the input row by division by ten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertJob {
+    pub local_expert: usize,
+    pub destination: usize,
+}
+
+/// Schedule one up/down pair per selection on the owner of the whole expert.
+/// Entries within a rank follow the input rows and their gate order. Scatter
+/// the outputs to their destinations before accumulating in gate order. A
+/// rank with no selections must not contribute an extra zero to that sum.
+pub fn expert_dispatch(
+    routes: &[[usize; 10]],
+    ranks: usize,
+) -> TensorParallelResult<Vec<Vec<ExpertJob>>> {
+    let cuts = floor_partition(NANO_ROUTED_EXPERTS, ranks)?;
+    let mut jobs = vec![Vec::new(); ranks];
+    for (row, selected) in routes.iter().enumerate() {
+        for (slot, &expert) in selected.iter().enumerate() {
+            if expert >= NANO_ROUTED_EXPERTS
+                || selected.iter().take(slot).any(|&prior| prior == expert)
+            {
+                return Err(refuse("invalid Nano expert selection"));
+            }
+            let rank = cuts.partition_point(|cut| cut.end <= expert);
+            let (cut, queue) = cuts
+                .get(rank)
+                .zip(jobs.get_mut(rank))
+                .ok_or_else(|| refuse("missing Nano expert owner"))?;
+            queue.push(ExpertJob {
+                local_expert: expert - cut.start,
+                destination: row * selected.len() + slot,
+            });
+        }
+    }
+    Ok(jobs)
+}
+
 /// Check the sum of routed matrices and previously priced rank-local costs.
 /// Each pair holds the authenticated up and down (stride, tensor bytes)
 /// in model order. Source layout and encoding are checked by the reader.
@@ -500,6 +539,45 @@ mod tests {
         assert!(expert_ranges(4096, u64::MAX, 1, 1).is_err());
         assert!(expert_ranges(4096, 408, 855638015, 2).is_err());
         assert!(expert_ranges(768, 2176, 855638016, 0).is_err());
+    }
+
+    #[test]
+    fn routed_jobs_restore_gate_order_across_uneven_and_idle_ranks() {
+        let routes: Vec<[usize; 10]> = (0..52)
+            .map(|r| std::array::from_fn(|i| (10 * r + 9 - i) % 512))
+            .collect();
+        for ranks in 1..=MAX_TENSOR_RANKS {
+            let cuts = expert_ranges(768, 2176, 855638016, ranks).unwrap();
+            let mut restored = vec![None; routes.len() * 10];
+            let jobs = expert_dispatch(&routes, ranks).unwrap();
+            assert_eq!(jobs.len(), ranks);
+            for (cut, jobs) in cuts.iter().zip(jobs) {
+                assert!(jobs.windows(2).all(|p| p[0].destination < p[1].destination));
+                for job in jobs {
+                    let offset = cut.start + job.local_expert as u64 * 768 * 2176;
+                    assert!(cut.contains(&offset));
+                    let expert = offset / (768 * 2176);
+                    assert!(restored[job.destination].replace(expert as usize).is_none());
+                }
+            }
+            assert!(
+                restored
+                    .iter()
+                    .map(|x| x.unwrap())
+                    .eq(routes.iter().flatten().copied())
+            );
+        }
+        let idle = expert_dispatch(&routes[..1], 4).unwrap();
+        assert_eq!(idle[0].len(), 10);
+        assert!(idle[1..].iter().all(Vec::is_empty));
+        let mut bad = routes[0];
+        bad[9] = bad[0];
+        assert!(expert_dispatch(&[routes[0], bad], 2).is_err());
+        bad[9] = usize::MAX;
+        assert!(expert_dispatch(&[bad], 2).is_err());
+        for ranks in [0, MAX_TENSOR_RANKS + 1, usize::MAX] {
+            assert!(expert_dispatch(&[], ranks).is_err());
+        }
     }
 
     #[test]

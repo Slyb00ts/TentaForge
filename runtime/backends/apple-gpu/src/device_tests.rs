@@ -7056,3 +7056,178 @@ fn nano_three_corrections_preserve_state_across_chunks() {
         }
     }
 }
+
+#[test]
+#[ignore = "opens the Metal device"]
+fn nano_products_read_only_the_requested_matrix() {
+    let Opened { device, .. } = &open!();
+    let kernel = crate::kernels::NanoProduct::compile(device).unwrap();
+    let mut output = device.allocate(8).unwrap();
+    for code in [0, 8, 30, 39] {
+        let mut bytes = vec![0xff; 4];
+        let mut expected = Vec::new();
+        for block in 0..4 {
+            let scale = if block < 2 { 1.0_f32 } else { 0.25 };
+            let digit = |lane: usize| (lane * 3 + lane / 16 + block) & 15;
+            match code {
+                8 => bytes.extend_from_slice(
+                    &(if block < 2 { 0x3c00_u16 } else { 0x3400 }).to_le_bytes(),
+                ),
+                39 => {
+                    bytes.push(if block < 2 { 127 } else { 125 });
+                    bytes.extend((0..16).map(|i| (digit(i) | digit(i + 16) << 4) as u8));
+                }
+                _ => {}
+            }
+            for i in 0..32 {
+                let d = digit(i);
+                let q = d as i8 - 8;
+                let v = if code == 39 {
+                    [0., 0.5, 1., 1.5, 2., 3., 4., 6.][d % 8] * if d < 8 { scale } else { -scale }
+                } else {
+                    f32::from(q) * scale
+                };
+                match code {
+                    0 => bytes.extend_from_slice(&v.to_le_bytes()),
+                    30 => bytes.extend_from_slice(&v.to_le_bytes()[2..]),
+                    8 => bytes.push(q as u8),
+                    _ => {}
+                }
+                expected.push(v);
+            }
+        }
+        let weights = filled(device, &bytes);
+        for col in 0..=64 {
+            let x = (0..64)
+                .map(|i| {
+                    if col == 64 {
+                        (i % 5) as f32 - 2.
+                    } else {
+                        f32::from(i == col)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let input = filled(device, &f32_bytes(&x));
+            device
+                .run(&[kernel
+                    .product(code, [64, 2], 4, &weights, &input, &mut output)
+                    .unwrap()])
+                .unwrap();
+            let wanted = expected
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .map(|row| row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>())
+                .collect::<Vec<_>>();
+            assert_eq!(read_f32s(&output), wanted, "code={code} col={col}");
+        }
+        let x = filled(device, &[0; 256]);
+        for (c, dims, offset) in [
+            (code, [64, 2], 5),
+            (code, [0, 1], 4),
+            (code, [33, 1], 4),
+            (code, [32, 0], 4),
+            (42, [32, 1], 4),
+            (code, [32, 1], usize::MAX),
+            (code, [64, u32::MAX], 4),
+        ] {
+            assert!(
+                kernel
+                    .product(c, dims, offset, &weights, &x, &mut output)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "opens the Metal device"]
+fn nano_indexed_products_preserve_block_scales_and_literal_books() {
+    let Opened { device, .. } = &open!();
+    let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+    let formats = [
+        (12, 144),
+        (13, 176),
+        (14, 210),
+        (16, 66),
+        (17, 74),
+        (18, 98),
+        (19, 50),
+        (21, 110),
+        (22, 82),
+        (23, 136),
+    ];
+    let kernel = crate::kernels::NanoProduct::compile_mixed(
+        device,
+        &registry,
+        &formats.map(|(code, _)| code),
+    )
+    .unwrap();
+    let mut output = device.allocate(16).unwrap();
+    let mut order_sensitive = false;
+    for (code, stride) in formats {
+        let mut data = vec![0; stride * 8];
+        let mut seed = code;
+        for (i, block) in data.chunks_exact_mut(stride).enumerate() {
+            for b in &mut *block {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (seed >> 24) as u8;
+            }
+            let scale = if code == 14 { 208 } else { 0 };
+            let d = [
+                0x3000u16, 0xb400, 0x3800, 0xbc00, 0x3400, 0xb800, 0x3c00, 0xb000,
+            ][i];
+            block[scale..scale + 2].copy_from_slice(&d.to_le_bytes());
+            if code == 12 || code == 13 {
+                block[2..4].copy_from_slice(&(d ^ 0x8400).to_le_bytes());
+            }
+        }
+        let matrix = filled(device, &data);
+        let mut decoded = vec![0.; 512 * 4];
+        tenta_reference::nemochonk::decode_weight_row(&registry, code, &data, &mut decoded)
+            .unwrap();
+        for col in (0..512).step_by(13).chain([255, 256, 511, 512, 513]) {
+            let x = (0..512)
+                .map(|i| {
+                    if col == 513 {
+                        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                        sign * (((i * 13 + 19) % 97) as f32 / 37.0 + 1.0)
+                    } else if col == 512 {
+                        (i % 5) as f32 - 2.
+                    } else {
+                        f32::from(i == col)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let input = filled(device, &f32_bytes(&x));
+            device
+                .run(&[kernel
+                    .product(code, [512, 4], 0, &matrix, &input, &mut output)
+                    .unwrap()])
+                .unwrap();
+            let got = read_f32s(&output);
+            for (row, values) in decoded.as_chunks::<512>().0.iter().enumerate() {
+                // Match the wave's FMA chain, then combine the two halves at each XOR distance.
+                let mut lanes = [0f32; 32];
+                for (i, (&a, &b)) in values.iter().zip(&x).enumerate() {
+                    lanes[i % 32] = a.mul_add(b, lanes[i % 32]);
+                }
+                for distance in [16, 8, 4, 2, 1] {
+                    for i in 0..distance {
+                        lanes[i] += lanes[i + distance];
+                    }
+                }
+                let expected = lanes[0];
+                if col == 513 {
+                    let sequential = values.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>();
+                    order_sensitive |= sequential != expected;
+                }
+                assert_eq!(got[row], expected, "type={code} row={row} col={col}");
+            }
+        }
+    }
+    assert!(
+        order_sensitive,
+        "fixture must distinguish the reduction order"
+    );
+}

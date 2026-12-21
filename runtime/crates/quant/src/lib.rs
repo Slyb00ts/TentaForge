@@ -56,6 +56,7 @@ numeric_module!(codebook);
 numeric_module!(grid_facts);
 numeric_module!(encode);
 numeric_module!(ggml_blocks);
+numeric_module!(packed_lanes);
 numeric_module!(affine);
 numeric_module!(token_int8);
 
