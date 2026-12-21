@@ -7231,3 +7231,110 @@ fn nano_indexed_products_preserve_block_scales_and_literal_books() {
         "fixture must distinguish the reduction order"
     );
 }
+
+#[test]
+#[ignore = "opens the Metal device"]
+fn nano_index_checks_each_score_and_excludes_the_tail() {
+    use tenta_numerics::nvfp4::e4m3_value;
+    let Opened { device: card, .. } = &open!();
+    let pipe = crate::kernels::NanoIndex::compile(card).unwrap();
+    let keys = card.allocate(128).unwrap();
+    let queries = card.allocate(2048).unwrap();
+    let weights = card.allocate(16).unwrap();
+    let short = card.allocate(4).unwrap();
+    let mut scores = card.allocate(8).unwrap();
+    for count in [0, 2, (1 << 20) + 1] {
+        assert!(
+            pipe.score(count, &keys, &queries, &weights, &mut scores)
+                .is_err()
+        );
+    }
+    for (k, q, w) in [
+        (&short, &queries, &weights),
+        (&keys, &short, &weights),
+        (&keys, &queries, &short),
+    ] {
+        assert!(pipe.score(1, k, q, w, &mut scores).is_err());
+    }
+    let mut small = card.allocate(4).unwrap();
+    let pair = card.allocate(256).unwrap();
+    assert!(
+        pipe.score(2, &pair, &queries, &weights, &mut small)
+            .is_err()
+    );
+    let q: [f32; 512] = std::array::from_fn(|i| ((i * 37 % 97) as f32 - 48.) / 47.);
+    let weights = [-1.25f32, 0.875, -0.5, 1.];
+    let bytes = |x: &[f32]| x.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let mut keys = vec![[0u8; 128]; 8193];
+    let mut seed = 17u32;
+    for key in &mut keys {
+        for b in key {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (seed >> 24) as u8;
+            if *b & 127 == 127 {
+                *b -= 1;
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for key in &keys {
+        let mut sum = 0f32;
+        for (h, &w) in weights.iter().enumerate() {
+            let mut warp = [0f32; 32];
+            for (lane, t) in warp.iter_mut().enumerate() {
+                for i in lane * 4..lane * 4 + 4 {
+                    let a = q[h * 128 + i];
+                    let b = e4m3_value(key[i]);
+                    *t = if i % 4 == 0 { a * b } else { a.mul_add(b, *t) };
+                }
+            }
+            for d in [16, 8, 4, 2, 1] {
+                let prev = warp;
+                for i in 0..32 {
+                    warp[i] += prev[i ^ d];
+                }
+            }
+            sum = warp[0].max(0.).mul_add(w * 512f32.sqrt().recip(), sum);
+        }
+        all.push(sum);
+    }
+    for visible in [1, 15, 16, 17, 63, 64, 65, 2047, 2048, 2049, 8193] {
+        let n = visible;
+        let input = keys[..n]
+            .iter()
+            .chain([&[127; 128]])
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let upload = |data: &[u8]| {
+            let mut b = card.allocate(data.len()).unwrap();
+            b.write(data).unwrap();
+            b
+        };
+        let b = upload(&input);
+        let v = upload(&bytes(&q));
+        let w = upload(&bytes(&weights));
+        let run = |count: usize| {
+            assert!((1..=n + 1).contains(&count));
+            assert_eq!(input.len(), (n + 1) * 128);
+            let mut y = card.allocate((n + 1) * 4).unwrap();
+            y.as_bytes_mut().fill(if count == n { 255 } else { 0 });
+            let dispatch = pipe.score(count as u32, &b, &v, &w, &mut y).unwrap();
+            card.run(&[dispatch]).unwrap();
+            y.as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| f32::from_le_bytes(*p))
+                .collect::<Vec<_>>()
+        };
+        let result = run(n);
+        assert_eq!(result[n].to_bits(), u32::MAX);
+        for (id, value) in result.iter().take(n).enumerate() {
+            assert_eq!(value.to_bits(), all[id].to_bits(), "id={id}");
+        }
+        if visible == 8193 {
+            assert!(run(n + 1)[n].is_nan());
+        }
+    }
+}

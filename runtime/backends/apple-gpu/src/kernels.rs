@@ -8134,6 +8134,54 @@ impl NanoDelta {
     }
 }
 
+/// Score one normalized query against a compact local prefix of Nano index keys.
+pub struct NanoIndex {
+    pipeline: MetalPipeline,
+}
+
+impl NanoIndex {
+    pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        let library = device.compile(include_str!("nano_index.metal"))?;
+        Ok(Self {
+            pipeline: device.pipeline(&library, "nano_index_f32")?,
+        })
+    }
+
+    /// The caller merges only finite scores from the visible prefix.
+    /// Empty ranks do not dispatch.
+    pub fn score<'a>(
+        &'a self,
+        visible: u32,
+        keys: &'a MetalBuffer,
+        queries: &'a MetalBuffer,
+        weights: &'a MetalBuffer,
+        scores: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if !(1..=1 << 20).contains(&visible) {
+            return Err(MetalError::InvalidShape {
+                kernel: "nano_index_f32",
+                reason: "invalid Nano index prefix".into(),
+            });
+        }
+        let count = visible as usize;
+        at_least("keys", keys.byte_len(), count * 128)?;
+        at_least("queries", queries.byte_len(), 4 * 128 * 4)?;
+        at_least("weights", weights.byte_len(), 4 * 4)?;
+        at_least("scores", scores.byte_len(), count * 4)?;
+        Ok(MetalDispatch::checked(
+            &self.pipeline,
+            vec![
+                MetalBinding::Read(keys),
+                MetalBinding::Read(queries),
+                MetalBinding::Read(weights),
+                MetalBinding::Write(scores),
+            ],
+            [count, 1, 1],
+            [fixed_threads(&self.pipeline, SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+}
+
 /// Isolated Nano matrix pipeline with optional registry-derived IQ and K maps.
 pub struct NanoProduct {
     pipeline: MetalPipeline,

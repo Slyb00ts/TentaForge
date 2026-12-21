@@ -334,6 +334,7 @@ mod mxfp4_w4a8_r64_t16;
 mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
 mod nano_delta;
+mod nano_index;
 mod nano_product;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
@@ -815,6 +816,7 @@ pub enum Instruction {
     KvAppendFp8R512Program,
     KvAppendFp8R256Program,
     NanoDeltaProgram,
+    NanoIndexProgram,
     NanoProductProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
@@ -9301,6 +9303,10 @@ impl Emitter {
                 output.extend_from_slice(&nano_delta::program());
                 return Ok(());
             }
+            Instruction::NanoIndexProgram => {
+                output.extend_from_slice(&nano_index::program());
+                return Ok(());
+            }
             Instruction::NanoProductProgram => {
                 output.extend_from_slice(&nano_product::program());
                 return Ok(());
@@ -11537,6 +11543,9 @@ impl Emitter {
     pub fn emit_nano_delta(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_delta(self)
     }
+    pub fn emit_nano_index(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_index(self)
+    }
     pub fn emit_nano_product(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_product(self)
     }
@@ -13409,6 +13418,9 @@ fn conv_causal_program() -> [Instruction; 1] {
 
 fn nano_delta_program() -> [Instruction; 1] {
     [Instruction::NanoDeltaProgram]
+}
+fn nano_index_program() -> [Instruction; 1] {
+    [Instruction::NanoIndexProgram]
 }
 fn nano_product_program() -> [Instruction; 1] {
     [Instruction::NanoProductProgram]

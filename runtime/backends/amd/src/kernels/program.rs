@@ -1111,11 +1111,12 @@ pub enum Program {
     /// One wave per value and local Nano GDP head.
     NanoDelta,
     NanoProduct,
+    NanoIndex,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 340;
+    pub const COUNT: usize = 341;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1463,6 +1464,7 @@ impl Program {
         Self::MoeCombine,
         Self::NanoDelta,
         Self::NanoProduct,
+        Self::NanoIndex,
     ];
 
     /// Where this program's descriptor sits.
@@ -1631,6 +1633,7 @@ impl Program {
             Self::ConvCausal => "emit_conv_causal",
             Self::NanoDelta => "emit_nano_delta",
             Self::NanoProduct => "emit_nano_product",
+            Self::NanoIndex => "emit_nano_index",
             Self::DeltaRule => "emit_delta_rule",
             Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
@@ -2025,6 +2028,7 @@ impl Program {
             Self::ConvCausal => emitter.emit_conv_causal(),
             Self::NanoDelta => emitter.emit_nano_delta(),
             Self::NanoProduct => emitter.emit_nano_product(),
+            Self::NanoIndex => emitter.emit_nano_index(),
             Self::DeltaRule => emitter.emit_delta_rule(),
             Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
@@ -2429,6 +2433,7 @@ impl Program {
             Self::ConvCausal => Some("conv_causal_gfx1201_v1.s"),
             Self::NanoDelta => Some("nano_delta_gfx1201_v1.s"),
             Self::NanoProduct => Some("nano_product_gfx1201_v1.s"),
+            Self::NanoIndex => Some("nano_index_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
             Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
@@ -2832,6 +2837,7 @@ impl Program {
             Self::ConvCausal => 128,
             Self::NanoDelta => 32,
             Self::NanoProduct => 32,
+            Self::NanoIndex => 32,
             Self::DeltaRule => 128,
             Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
@@ -3189,6 +3195,7 @@ impl Program {
             Self::ConvCausal => 32,
             Self::NanoDelta => 0,
             Self::NanoProduct => 0,
+            Self::NanoIndex => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,

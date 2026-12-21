@@ -508,6 +508,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "kv_append_batched_int4k_fp8v_gfx1201_v1.s",
         ),
         "nano-delta" => (kernels::nano_delta::write(), "nano_delta_gfx1201_v1.s"),
+        "nano-index" => (kernels::nano_index::write(), "nano_index_gfx1201_v1.s"),
         "nano-product" => (kernels::nano_product::write(), "nano_product_gfx1201_v1.s"),
         "delta-rule" => (kernels::recurrence::delta_rule(), "delta_rule_gfx1201_v1.s"),
         "delta-rule-sigmoid" => (
@@ -1689,6 +1690,7 @@ const EVERY: &[(&str, &str)] = &[
         "kv_append_batched_int4_keys_fp8_values",
     ),
     ("nano-delta", "nano_delta"),
+    ("nano-index", "nano_index"),
     ("nano-product", "nano_product"),
     ("delta-rule", "delta_rule"),
     ("delta-rule-sigmoid", "delta_rule_sigmoid"),

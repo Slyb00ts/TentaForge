@@ -6728,6 +6728,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::RotaryImrope
         | Program::ConvCausal
         | Program::NanoDelta
+        | Program::NanoIndex
         | Program::NanoProduct
         | Program::DeltaRule
         | Program::DeltaRuleSigmoid

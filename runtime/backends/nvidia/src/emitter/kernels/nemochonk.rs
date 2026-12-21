@@ -135,9 +135,93 @@ pub fn nano_delta_f32(target: Target, heads: u32) -> Result<PtxKernel, EmitError
     k.finish()
 }
 
+/// One causal query over the local, compacted index prefix. Empty ranks
+/// participate in selection without launching this program.
+pub fn nano_index_grid(visible: u32) -> Option<LaunchConfig> {
+    (1..=1 << 20).contains(&visible).then_some(LaunchConfig {
+        grid: [visible, 1, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Score normalized, unit-scale E4M3 index rows. Bind the compact local
+/// prefix [visible,128], four FP32 queries [4,128], four signed FP32
+/// weights and a disjoint FP32 result [visible]. Reject nonfinite results
+/// before merging the local candidates.
+/// # Errors
+/// Invalid PTX program.
+pub fn nano_index_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_index_f32")?;
+    k.exact_block([32, 1, 1])?;
+    for name in ["index_rows", "queries", "weights", "scores"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    let base = k.ld_param("index_rows")?;
+    let q = k.ld_param("queries")?;
+    let w = k.ld_param("weights")?;
+    let out = k.ld_param("scores")?;
+    let [lane, row, off, code] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [value, weight, score] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let pred = k.reg(RegClass::Pred);
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {off}, {row}, 32, {lane};"));
+    k.line(format!("mad.wide.u32 {base}, {off}, 4, {base};"));
+    k.line(format!("mad.wide.u32 {q}, {lane}, 16, {q};"));
+    k.line(format!("mad.wide.u32 {out}, {row}, 4, {out};"));
+    k.line(format!("ld.global.u32 {code}, [{base}];"));
+    let keys = std::array::from_fn(|_| {
+        let v = k.reg(RegClass::F32);
+        super::kv_e4m3::emit_e4m3_decode(&mut k, v, code);
+        k.line(format!("shr.u32 {code}, {code}, 8;"));
+        v
+    });
+    k.line(format!("mov.f32 {score}, 0f00000000;"));
+    for head in 0..4 {
+        let query = std::array::from_fn(|i| {
+            let v = k.reg(RegClass::F32);
+            k.line(format!("ld.global.f32 {v}, [{q}+{}];", head * 512 + i * 4));
+            v
+        });
+        let s = dot(&mut k, query, keys);
+        k.line(format!("testp.finite.f32 {pred}, {s};"));
+        k.line(format!("max.f32 {value}, {s}, 0f00000000;"));
+        k.line(format!("@!{pred} mov.f32 {value}, 0f7fc00000;"));
+        k.line(format!("ld.global.f32 {weight}, [{w}+{}];", head * 4));
+        k.line(format!(
+            "mul.rn.f32 {weight}, {weight}, 0f{:08x};",
+            512f32.sqrt().recip().to_bits()
+        ));
+        k.line(format!("fma.rn.f32 {score}, {value}, {weight}, {score};"));
+    }
+    k.line(format!("setp.eq.u32 {pred}, {lane}, 0;"));
+    k.line(format!("@{pred} st.global.f32 [{out}], {score};"));
+    k.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_query_scores_only_the_compact_prefix() {
+        for visible in [1, 2048, 2049, 1 << 20] {
+            let plan = nano_index_grid(visible).unwrap();
+            assert_eq!(plan.grid, [visible, 1, 1]);
+            assert_eq!(plan.block, [32, 1, 1]);
+        }
+        for bad in [0, (1 << 20) + 1, u32::MAX] {
+            assert!(nano_index_grid(bad).is_none());
+        }
+        for target in [Target::Sm86, Target::Sm121a] {
+            let module = nano_index_f32(target).unwrap();
+            let text = module.image.text();
+            assert_eq!(text.matches("shfl.sync.bfly").count(), 20);
+            assert_eq!(text.matches("testp.finite.f32").count(), 4);
+            assert_eq!(text.matches("st.global.f32").count(), 1);
+        }
+    }
+
     #[test]
     fn one_warp_per_value_for_every_local_partition() {
         for target in [Target::Sm86, Target::Sm121a] {

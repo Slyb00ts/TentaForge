@@ -193,11 +193,11 @@ use super::{
     mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program, mxfp4_gemm_f16_t48_program,
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
-    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program, nano_product_program,
-    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
-    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
-    phase_bf16_gemm_f16_t1_program, phase_conv_causal_program, phase_elementwise_program,
-    phase_exchange_flags_program, phase_moe_route_e256_shared_program,
+    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program, nano_index_program,
+    nano_product_program, nucleus_sampling_program, nvfp4_gemm_f16_program,
+    nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program,
+    nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program, phase_conv_causal_program,
+    phase_elementwise_program, phase_exchange_flags_program, phase_moe_route_e256_shared_program,
     phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
     phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
     phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
@@ -2657,6 +2657,9 @@ pub(super) fn build_delta_rule_f16(emitter: Emitter) -> Result<NativeModule, Emi
 
 pub(super) fn build_nano_delta(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_delta_spec())
+}
+pub(super) fn build_nano_index(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_index_spec())
 }
 pub(super) fn build_nano_product(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_product_spec())
@@ -6909,6 +6912,20 @@ fn nano_delta_spec() -> ModuleSpec {
         program: nano_delta_program().to_vec(),
     }
 }
+fn nano_index_spec() -> ModuleSpec {
+    let mut source_bytes = [0; 24];
+    source_bytes[..16].copy_from_slice(b"gfx1201-nanoidx1");
+    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
+    source_bytes[18..20].copy_from_slice(&32_u16.to_le_bytes());
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-index-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 32,
+        compute_pgm_rsrc1: 0xe00c_0002,
+        source_bytes,
+        program: nano_index_program().to_vec(),
+    }
+}
 fn nano_product_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanodot1");
@@ -8665,6 +8682,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
             Ok(attention_flash_wide_int4_keys_fp8_values_spec())
         }
         "gfx1201-nano-delta-v1" => Ok(nano_delta_spec()),
+        "gfx1201-nano-index-v1" => Ok(nano_index_spec()),
         "gfx1201-nano-product-v1" => Ok(nano_product_spec()),
         "gfx1201-delta-rule-v1" => Ok(delta_rule_spec()),
         "gfx1201-delta-rule-sigmoid-v1" => Ok(delta_rule_sigmoid_spec()),
