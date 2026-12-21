@@ -663,3 +663,26 @@ fn a_prompts_cut_ends_a_piece() {
     trailing.push_cut();
     assert_eq!(encode(&trailing), vec![256]);
 }
+
+#[test]
+fn tekken_groups_numbers_from_the_right_and_separates_contractions() {
+    let source = Builder::byte_level()
+        .model("gpt2", "tekken-num3")
+        .byte_alphabet()
+        .text("123", 0.)
+        .text("234", 0.)
+        .text("567", 0.)
+        .text("I'm", 0.)
+        .text("'m", 0.)
+        .merge("a", "b")
+        .build();
+    let t = source.tokenizer().unwrap();
+    let ids = |s: &str| {
+        t.encode(s.as_bytes(), EncodeOptions::without_framing())
+            .unwrap()
+    };
+    assert_eq!(ids("1234567"), [49, 257, 258]);
+    assert_eq!(ids("123"), [256]);
+    assert_eq!(ids("I'm"), [73, 260]);
+    assert_eq!(ids(&"123".repeat(4096)), vec![256; 4096]);
+}

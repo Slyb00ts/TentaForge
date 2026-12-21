@@ -39,3 +39,8 @@ test = true
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.
 tenta-test-models = { path = "../test-models" }
+
+[[example]]
+name = "nemochonk-directory"
+path = "examples/nemochonk-directory.rs"
+test = true

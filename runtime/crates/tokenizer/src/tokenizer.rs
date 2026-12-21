@@ -67,6 +67,8 @@ pub enum TokenizerAlgorithm {
     /// GPT-4o's pre-tokenizer, merged by the list, no beginning-of-text token added whatever the file declares: the release's chat template writes its `bos_token`
     /// itself and `transformers` applies it without special tokens (llama.cpp's `inkling2` sets none at all).
     Gpt4oByteLevel,
+    /// Tekken v15 ordinary ranks, with numbers grouped from the right.
+    TekkenNum3,
     /// `gemma4` with no `tokenizer.ggml.pre` (EmbeddingGemma 2, TF-P02-089; Gemma 4): spaces
     /// written as U+2581 with no prefix space, the text between two markers cut into runs of
     /// newlines and runs of anything else as llama.cpp cuts it, each run merged by rank on its own
@@ -92,6 +94,7 @@ impl TokenizerAlgorithm {
             ("gpt2", "qwen2") => Self::Qwen2ByteLevel,
             ("gpt2", "llama-bpe") => Self::Llama3ByteLevel,
             ("gpt2", "olmo") => Self::Gpt2ByteLevel,
+            ("gpt2", "tekken-num3") => Self::TekkenNum3,
             ("gpt2", "inkling2") => Self::Gpt4oByteLevel,
             // The empty pre-tokenizer is the contract's spelling of an absent key, which it admits
             // for `gemma4` alone. A `gemma4` file that does declare one names something this crate
@@ -115,6 +118,7 @@ impl TokenizerAlgorithm {
             Self::Qwen2ByteLevel => ("gpt2/qwen2", TokenizerKind::BytePairEncoding, true),
             Self::Llama3ByteLevel => ("gpt2/llama-bpe", TokenizerKind::BytePairEncoding, true),
             Self::Gpt2ByteLevel => ("gpt2/olmo", TokenizerKind::BytePairEncoding, true),
+            Self::TekkenNum3 => ("gpt2/tekken-num3", TokenizerKind::BytePairEncoding, true),
             Self::Gpt4oByteLevel => ("gpt2/inkling2", TokenizerKind::BytePairEncoding, true),
             Self::Gemma4 => ("gemma4", TokenizerKind::SentencePiece, true),
             Self::Unigram => (
@@ -167,6 +171,7 @@ impl TokenizerAlgorithm {
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
             | Self::Gpt2ByteLevel
+            | Self::TekkenNum3
             | Self::Gpt4oByteLevel => None,
         }
     }
@@ -194,6 +199,7 @@ impl TokenizerAlgorithm {
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
             | Self::Gpt2ByteLevel
+            | Self::TekkenNum3
             | Self::Gpt4oByteLevel => TokenizerKind::BytePairEncoding,
         }
     }
@@ -874,6 +880,7 @@ impl Tokenizer {
                 | TokenizerAlgorithm::Qwen2ByteLevel
                 | TokenizerAlgorithm::Llama3ByteLevel
                 | TokenizerAlgorithm::Gpt2ByteLevel
+                | TokenizerAlgorithm::TekkenNum3
                 | TokenizerAlgorithm::Gpt4oByteLevel => {
                     if raw.declared_add_space_prefix.is_some() {
                         return Err(TokenizerAlgorithm::unsupported(
@@ -1145,8 +1152,12 @@ impl Tokenizer {
             | TokenizerAlgorithm::Qwen2ByteLevel
             | TokenizerAlgorithm::Llama3ByteLevel
             | TokenizerAlgorithm::Gpt2ByteLevel
+            | TokenizerAlgorithm::TekkenNum3
             | TokenizerAlgorithm::Gpt4oByteLevel => {
-                let rule = if self.algorithm == TokenizerAlgorithm::Qwen4ByteLevel {
+                let rule = if matches!(
+                    self.algorithm,
+                    TokenizerAlgorithm::Qwen4ByteLevel | TokenizerAlgorithm::TekkenNum3
+                ) {
                     bpe::MergeRule::Joined
                 } else {
                     bpe::MergeRule::Listed
@@ -1155,6 +1166,7 @@ impl Tokenizer {
                     TokenizerAlgorithm::Qwen2ByteLevel => bpe::QwenPreTokenizer::Qwen2,
                     TokenizerAlgorithm::Llama3ByteLevel => bpe::QwenPreTokenizer::Llama3,
                     TokenizerAlgorithm::Gpt2ByteLevel => bpe::QwenPreTokenizer::Gpt2,
+                    TokenizerAlgorithm::TekkenNum3 => bpe::QwenPreTokenizer::TekkenNum3,
                     TokenizerAlgorithm::Gpt4oByteLevel => bpe::QwenPreTokenizer::Gpt4o,
                     _ => bpe::QwenPreTokenizer::Qwen35,
                 };

@@ -15,6 +15,7 @@ pub mod llama;
 pub mod mlx;
 pub mod muse_glimmer;
 pub mod mxfp4;
+pub mod nemochonk;
 pub mod olmoe;
 pub mod onnx;
 pub mod q8;

@@ -16,6 +16,7 @@ mod muse_glimmer;
 mod qwen4;
 mod streaming;
 mod synthetic;
+mod tekken;
 mod vocabulary_source;
 
 use crate::contract::{SpecialTokenIds, TokenizerContract, TokenizerKind};

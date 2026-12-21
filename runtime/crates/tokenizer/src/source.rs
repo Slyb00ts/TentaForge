@@ -134,7 +134,20 @@ pub(crate) fn read_vocabulary(
             KEY_TOKEN_TYPE,
             limits.tokens,
         )?;
-        optional_float32(&mut raw.scores, document, KEY_SCORES, limits.tokens)?;
+        // Tekken GGUFs store a zero i32 placeholder per token. These are not
+        // scores. Validate them before leaving the ranked BPE score list empty.
+        if matches!(document.metadata("tokenizer.ggml.model"),Some(MetadataValue::String(model)) if model=="gpt2")
+            && matches!(document.metadata("tokenizer.ggml.pre"),Some(MetadataValue::String(pre)) if pre=="tekken-num3")
+            && let Some(MetadataArray::Int32(values)) = document.array(KEY_SCORES)
+        {
+            if values.len() != raw.tokens.len() || values.iter().any(|&value| value != 0) {
+                return Err(TokenizerError::MalformedSource(
+                    "invalid Tekken score placeholders",
+                ));
+            }
+        } else {
+            optional_float32(&mut raw.scores, document, KEY_SCORES, limits.tokens)?;
+        }
         optional_strings(
             &mut raw.merges,
             &mut original.pending_string,

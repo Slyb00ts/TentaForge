@@ -95,6 +95,8 @@ pub(crate) enum QwenPreTokenizer {
     /// letters (a caseless letter or a mark either), its contraction kept with it. llama.cpp gives case to ASCII letters
     /// alone here (its `tekken_words_c`); this walks every letter's case, as the release's tokenizer does.
     Gpt4o,
+    /// Tekken v15 excludes contraction suffixes and aligns number triples to the right.
+    TekkenNum3,
 }
 
 /// **How a pre-tokenized word's symbols are joined.**
@@ -123,7 +125,9 @@ pub(crate) fn encode(
     let mut start = 0usize;
     let lengths = match pre_tokenizer {
         QwenPreTokenizer::Gpt2 => pre_tokenize_gpt2(&codepoints),
-        QwenPreTokenizer::Gpt4o => pre_tokenize_gpt4o(&codepoints),
+        QwenPreTokenizer::Gpt4o | QwenPreTokenizer::TekkenNum3 => {
+            pre_tokenize_cased(&codepoints, pre_tokenizer)
+        }
         _ => pre_tokenize_qwen(&codepoints, pre_tokenizer),
     };
     let mut merge = RankMerge::new();
@@ -727,7 +731,8 @@ fn pre_tokenize_gpt2(codepoints: &[char]) -> Vec<usize> {
 /// - the second, `P? U+ L* C?`, the same way round;
 /// - a number run of one to three digits; punctuation with one leading space and the line breaks and slashes after it;
 ///   the whitespace runs as the Qwen pattern takes them.
-fn pre_tokenize_gpt4o(codepoints: &[char]) -> Vec<usize> {
+fn pre_tokenize_cased(codepoints: &[char], pattern: QwenPreTokenizer) -> Vec<usize> {
+    let tekken = pattern == QwenPreTokenizer::TekkenNum3;
     let end = codepoints.len();
     let class = |position: usize| codepoints.get(position).and_then(|c| class_of(*c));
     let capital = |position: usize| {
@@ -815,16 +820,27 @@ fn pre_tokenize_gpt4o(codepoints: &[char]) -> Vec<usize> {
                 .or_else(|| branch(position))
         });
         if let Some(word_end) = word {
-            position = word_end + contraction(word_end);
+            position = if tekken {
+                word_end
+            } else {
+                word_end + contraction(word_end)
+            };
             emit(position, &mut emitted, &mut lengths);
             continue;
         }
-        // `\p{N}{1,3}`
+        // Find the end once. Repeating the right-aligned lookahead at every
+        // triple would be quadratic on a long string of numbers.
         if number(position) {
-            let mut taken = 0;
-            while taken < 3 && number(position) {
+            let start = position;
+            while number(position) {
                 position += 1;
-                taken += 1;
+            }
+            let remainder = (position - start) % 3;
+            if tekken && remainder != 0 {
+                emit(start + remainder, &mut emitted, &mut lengths);
+            }
+            while position - emitted > 3 {
+                emit(emitted + 3, &mut emitted, &mut lengths);
             }
             emit(position, &mut emitted, &mut lengths);
             continue;

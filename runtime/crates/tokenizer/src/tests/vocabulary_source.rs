@@ -499,3 +499,31 @@ fn successful_reader_retry_keeps_tokenizer_source_healthy() {
     );
     assert!(original.cause().is_none());
 }
+
+#[test]
+fn tekken_score_placeholders_are_zero_and_one_per_token_only_for_tekken() {
+    let reads = |model, pre, scores: &[i32]| {
+        let bytes = GgufWriter::new()
+            .string("tokenizer.ggml.model", model)
+            .string("tokenizer.ggml.pre", pre)
+            .byte_strings("tokenizer.ggml.tokens", &[b"a", b"b"])
+            .signed_array("tokenizer.ggml.token_type", &[1, 1])
+            .signed_array("tokenizer.ggml.scores", scores)
+            .tensor("token_embd.weight")
+            .finish();
+        let source = document(&bytes);
+        let mut original = RawVocabularyConstruction::prepare();
+        let accepted = read_vocabulary(
+            &mut original,
+            source.document(),
+            VocabularyLimits::default(),
+        );
+        assert!(original.raw.as_ref().unwrap().scores.is_empty());
+        accepted
+    };
+    assert!(reads("gpt2", "tekken-num3", &[0, 0]));
+    assert!(!reads("gpt2", "tekken-num3", &[0]));
+    assert!(!reads("gpt2", "tekken-num3", &[0, 1]));
+    assert!(!reads("gpt2", "inkling2", &[0, 0]));
+    assert!(!reads("llama", "tekken-num3", &[0, 0]));
+}
