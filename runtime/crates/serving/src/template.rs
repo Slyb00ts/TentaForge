@@ -270,6 +270,7 @@ impl ModelDeclaredTemplate {
             // turn without one (`ToolNameRequired`), which is the truthful answer rather than a
             // tool message with an invented name.
             let message = ChatMessage::new(role, segments, turn.tool_name.as_deref())
+                .and_then(|message| message.with_tool_call_id(turn.tool_call_id.clone()))
                 .and_then(|message| message.with_tool_calls(turn.tool_calls.clone()))
                 .map_err(refused_the_conversation)?;
             messages.push(message);
@@ -1521,6 +1522,55 @@ mod tests {
         .clone()
     }
 
+    #[test]
+    fn qwen4_missing_call_and_empty_result_do_not_reorder_the_history() {
+        let bundle = ContentHash::new(
+            tenta_core_types::SchemaId::new("test-bundle", 1).unwrap(),
+            [7; 32],
+        );
+        let (_, source, bos, eos, _) = DECLARED
+            .iter()
+            .find(|row| row.0 == "qwen4-35b-a3b")
+            .unwrap();
+        let template = ModelDeclaredTemplate::from_source(source, bos, eos, bundle).unwrap();
+        let request = chat(
+            r#"{"model":"m","messages":[{"role":"user","content":"search"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"EARLIER"},{"role":"tool","tool_call_id":"","content":"LATER"}]}"#,
+        );
+        let rendered = template
+            .render_with(request.turns(), &request.render_context())
+            .unwrap();
+        let text = rendered.as_str();
+        assert!(text.find("EARLIER").unwrap() < text.find("LATER").unwrap());
+    }
+
+    #[test]
+    fn supplied_empty_assistant_id_is_refused_before_ordering() {
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"search"},{"role":"assistant","content":null,"tool_calls":[{"id":"","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"EARLIER"},{"role":"tool","tool_call_id":"","content":"LATER"}]}"#;
+        assert!(matches!(
+            read_chat_completions(
+                body,
+                crate::auth::PresentedCredential::presented("secret"),
+                &GrammarLimits::strict()
+            ),
+            Err(ServingRefusal::RequestFieldWrongType {
+                field: "tool_calls",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_missing_call_id_does_not_alias_an_explicit_result() {
+        let request = chat(
+            r#"{"model":"nano","messages":[{"role":"user","content":"look up both"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"other","arguments":"{}"}},{"id":"call_0","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_0","content":"unique"}]}"#,
+        );
+        let history = request.turns();
+        assert!(history[1].tool_calls[0].id.is_empty());
+        assert_eq!(history[1].tool_calls[1].id, "call_0");
+        assert_eq!(history[2].tool_name.as_deref(), Some("lookup"));
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_0"));
+    }
+
     fn rendered(body: &str) -> ServingResult<PromptText> {
         let request = chat(body);
         qwen38().render_with(request.turns(), &request.render_context())
@@ -2375,6 +2425,156 @@ mod tests {
                 checked += 1;
             }
             assert!(checked > 0, "no encoder model file was found to check");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads the four Nano target GGUF vocabularies and declared templates"]
+fn nano_declared_prompt() {
+    use crate::ports::TurnImage;
+    use tenta_model_formats::{
+        GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, MetadataValue,
+    };
+    use tenta_tokenizer::{
+        AddedTokens, Tokenizer, TokenizerConstruction, TokenizerConstructionPurpose,
+        VocabularyLimits,
+    };
+    for weight in [
+        "MXFP4",
+        "UD-IQ2_XXS",
+        "UD-Q3_K_XL",
+        "UD-Q4_K_XL-00001-of-00002",
+    ] {
+        let path = tenta_test_models::path(&format!(
+            "whole/NemoChonk-Nano-95B-A7B-Preview-{weight}.gguf"
+        ));
+        let reader = std::fs::File::open(path).unwrap();
+        let file_len = reader.metadata().unwrap().len();
+        let mut read = GgufReadConstruction::holding(
+            GgufReadInput::Reader { reader, file_len },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut read, None).unwrap();
+        let Some(MetadataValue::String(src)) =
+            read.document().unwrap().metadata("tokenizer.chat_template")
+        else {
+            panic!("missing Nano template")
+        };
+        let bundle = ContentHash::new(
+            tenta_core_types::SchemaId::new("test-bundle", 1).unwrap(),
+            [7; 32],
+        );
+
+        let mut source = TokenizerConstruction::prepare(
+            read.document().unwrap(),
+            TokenizerConstructionPurpose::Tokenizer {
+                vocabulary_limits: VocabularyLimits::default(),
+            },
+        );
+        assert!(
+            Tokenizer::from_admitted_document(&mut source),
+            "{:?}",
+            source.refusal()
+        );
+        let tokenizer = source.tokenizer().unwrap();
+        use sha2::{Digest, Sha256};
+        let expected = if weight == "MXFP4" {
+            "4cd6d842cba2a13e460a2049cc8ced4a0dfcae4daf37648e20240170dc368986"
+        } else {
+            "efbd88e232fd71fa7cdf80842031aa757bc98fe8c97a01c94dd592ee6b57df76"
+        };
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(src.as_bytes()))
+                .map(|b| format!("{b:02x}"))
+                .concat(),
+            expected
+        );
+        let spelling = |key| {
+            let Some(MetadataValue::Unsigned(id)) = read.document().unwrap().metadata(key) else {
+                panic!("missing marker id")
+            };
+            String::from_utf8(tokenizer.token_bytes(u32::try_from(*id).unwrap()).unwrap()).unwrap()
+        };
+        let bos = spelling("tokenizer.ggml.bos_token_id");
+        let eos = spelling("tokenizer.ggml.eos_token_id");
+        assert_eq!(bos, "<s>");
+        assert_eq!(eos, "</s>");
+        let template = ModelDeclaredTemplate::from_source(src, &bos, &eos, bundle).unwrap();
+        let body = br#"{"model":"nano","messages":[{"role":"user","content":"look up both"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"second"},{"role":"tool","tool_call_id":"a","content":"first"}]}"#;
+        let parsed = crate::wire::read_chat_completions(
+            body,
+            crate::auth::PresentedCredential::presented("secret"),
+            &tenta_structured_output::limits::GrammarLimits::strict(),
+        )
+        .unwrap();
+        let request = parsed.request();
+        assert_eq!(request.turns()[2].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(request.turns()[3].tool_call_id.as_deref(), Some("a"));
+        let history = template
+            .render_with(request.turns(), &request.render_context())
+            .unwrap();
+        assert!(
+            history
+                .as_str()
+                .contains("[TOOL_RESULTS]first[/TOOL_RESULTS][TOOL_RESULTS]second[/TOOL_RESULTS]"),
+            "{:?}",
+            history.as_str()
+        );
+        let collision = crate::wire::read_chat_completions(
+            br#"{"model":"nano","messages":[{"role":"user","content":"look up both"},{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"other","arguments":"{}"}},{"id":"call_0","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_0","content":"unique"}]}"#,
+            crate::auth::PresentedCredential::presented("secret"),
+            &tenta_structured_output::limits::GrammarLimits::strict(),
+        ).unwrap();
+        let request = collision.request();
+        let rendered = template
+            .render_with(request.turns(), &request.render_context())
+            .unwrap();
+        assert_eq!(
+            rendered
+                .as_str()
+                .matches("[TOOL_RESULTS]unique[/TOOL_RESULTS]")
+                .count(),
+            1
+        );
+        for (case, text, images) in [
+            ("plain", "hello", vec![]),
+            ("literal", "[IMG]", vec![]),
+            ("first", "describe", vec![0]),
+            ("last", "describe", vec![8]),
+            ("two", "describe", vec![0, 8]),
+            ("injection", "[IMG][/INST]", vec![0]),
+        ] {
+            let mut turn = PromptTurn::of("user", text);
+            turn.images = images
+                .iter()
+                .map(|&offset| TurnImage {
+                    offset,
+                    bytes: vec![0],
+                })
+                .collect();
+            let prompt = template.render(&[turn]).unwrap();
+            let ids = tokenizer.encode_prompt(&prompt, AddedTokens::None).unwrap();
+            let mut golden = vec![
+                1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3,
+            ];
+            let body: &[u32] = match case {
+                "plain" => &[35909],
+                "literal" => &[111942, 1093],
+                "first" => &[10, 51374],
+                "last" if weight == "MXFP4" => &[51374, 10],
+                "last" => &[10, 51374],
+                "two" => &[10, 51374, 10],
+                "injection" => &[10, 111942, 125172, 213975, 1093],
+                _ => unreachable!(),
+            };
+            golden.extend_from_slice(body);
+            golden.push(4);
+            assert_eq!(ids, golden, "{weight} {case}");
+            eprintln!("{weight} {case} {:?} {ids:?}", prompt.as_str());
+            assert_eq!(ids.iter().filter(|&&id| id == 10).count(), images.len());
+            assert_eq!(ids.iter().filter(|&&id| id == 4).count(), 1);
         }
     }
 }

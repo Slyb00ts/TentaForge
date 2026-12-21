@@ -302,7 +302,7 @@ impl TemplateData {
 /// One function call an assistant turn made, as the conversation history carries it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCall {
-    /// The identifier the client matches a tool result to.
+    /// The identifier the client matches a tool result to, empty when absent.
     pub id: String,
     /// The function called.
     pub name: String,
@@ -316,6 +316,7 @@ pub struct ChatMessage {
     role: ChatRole,
     content: Vec<MessageSegment>,
     tool_name: Option<String>,
+    pub(crate) tool_call_id: Option<String>,
     tool_calls: Vec<ToolCall>,
 }
 
@@ -348,6 +349,7 @@ impl ChatMessage {
             role,
             content,
             tool_name,
+            tool_call_id: None,
             tool_calls: Vec::new(),
         })
     }
@@ -359,6 +361,15 @@ impl ChatMessage {
             return Err(TemplateRefusal::ToolNameNotPermitted { role: self.role });
         }
         self.tool_calls = calls;
+        Ok(self)
+    }
+
+    /// Retain the client-provided result identifier independently of the function name.
+    pub fn with_tool_call_id(mut self, id: Option<String>) -> TemplateResult<Self> {
+        if id.is_some() && self.role != ChatRole::Tool {
+            return Err(TemplateRefusal::ToolNameNotPermitted { role: self.role });
+        }
+        self.tool_call_id = id;
         Ok(self)
     }
 
@@ -408,7 +419,8 @@ impl ChatMessage {
         let mut total = self
             .tool_name
             .as_ref()
-            .map_or(0_u64, |name| name.len() as u64);
+            .map_or(0_u64, |name| name.len() as u64)
+            .saturating_add(self.tool_call_id.as_ref().map_or(0, |id| id.len() as u64));
         for segment in &self.content {
             total = total.checked_add(segment.byte_len()).ok_or(
                 TemplateRefusal::ConversationTooLarge {

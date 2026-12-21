@@ -73,7 +73,7 @@
 //! | closed set | members | anything else |
 //! |---|---|---|
 //! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` `dictsort` `map` `list` `sort` `replace` `join` `unique` | [`TemplateRefusal::UnknownFilter`] |
-//! | filter arguments | `default(value, boolean)`, `map(filter)`, `replace(old, new)`, `join(separator)`, `sort(attribute=…, case_sensitive=…)`, `unique(case_sensitive=…)` | [`TemplateRefusal::FilterArity`], and a named argument outside these [`TemplateRefusal::UnknownFilter`] naming it (`sort(reverse=…)`) |
+//! | filter arguments | `default(value, boolean)`, `map(filter)`, `map(attribute=…)`, `replace(old, new)`, `join(separator)`, `sort(attribute=…, case_sensitive=…)`, `unique(case_sensitive=…)` | [`TemplateRefusal::FilterArity`], and a named argument outside these [`TemplateRefusal::UnknownFilter`] naming it (`sort(reverse=…)`) |
 //! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `sequence` `true` `false` `boolean`, and `sameas` against `true`, `false` or `none` | [`TemplateRefusal::UnknownTest`] |
 //! | functions | `namespace` `raise_exception` `range` `strftime_now` (the caller's date) | [`TemplateRefusal::UnknownCallable`] |
 //! | methods | `startswith` `endswith` `split` `strip` `lstrip` `rstrip` on text, `get` and `items` on a map; `strftime` parsed and refused where reached (no value is a date) | [`TemplateRefusal::UnknownCallable`] |
@@ -500,7 +500,7 @@ enum Filter {
     /// tool's parameters and a call's arguments this way.
     DictSort,
     /// `map('filter')`: the named filter of this set applied to every item of a list. Only a filter
-    /// that takes no argument may be named; an attribute map (`map(attribute=…)`) is not here.
+    /// that takes no argument may be named; the alternative `map(attribute=…)` selects one key per map.
     Map,
     /// A list as itself: what `map` answers is already a list, so `| list` keeps it.
     List,
@@ -572,6 +572,7 @@ impl Filter {
         match self {
             Self::Sort => &["attribute", "case_sensitive"],
             Self::Unique => &["case_sensitive"],
+            Self::Map => &["attribute"],
             _ => &[],
         }
     }
@@ -851,6 +852,59 @@ enum Node {
     },
 }
 
+impl Node {
+    // A loop filter must mention its own binding. Otherwise retain the
+    // conditional iterable semantics, including refusal on a false branch
+    // that has no else. Attribute names and string literals are not bindings.
+    fn refers_to(&self, name: &str) -> bool {
+        let reads = |n: &Node| n.refers_to(name);
+        match self {
+            Self::Text(_) | Self::Number(_) | Self::Bool(_) | Self::None => false,
+            Self::Name(n) => n == name,
+            Self::Tuple(nodes) => nodes.iter().any(reads),
+            Self::Map(fields) => fields.iter().any(|(k, v)| reads(k) || reads(v)),
+            Self::Attribute { base, .. } | Self::Negate(base) | Self::Not(base) => reads(base),
+            Self::Index { base, key }
+            | Self::Binary {
+                left: base,
+                right: key,
+                ..
+            } => reads(base) || reads(key),
+            Self::Slice {
+                base,
+                start,
+                stop,
+                step,
+            } => {
+                reads(base)
+                    || [start, stop, step]
+                        .into_iter()
+                        .any(|n| n.as_deref().is_some_and(reads))
+            }
+            Self::Filtered {
+                base,
+                arguments,
+                keywords,
+                ..
+            } => {
+                reads(base) || arguments.iter().any(reads) || keywords.iter().any(|(_, v)| reads(v))
+            }
+            Self::Call { arguments, .. } => arguments.iter().any(|arg| reads(&arg.value)),
+            Self::MethodCall {
+                base, arguments, ..
+            } => reads(base) || arguments.iter().any(reads),
+            Self::Tested { base, argument, .. } => {
+                reads(base) || argument.as_deref().is_some_and(reads)
+            }
+            Self::Conditional {
+                then,
+                condition,
+                otherwise,
+            } => reads(then) || reads(condition) || otherwise.as_deref().is_some_and(reads),
+        }
+    }
+}
+
 /// One expression together with the source it was written as, for a refusal that has to quote it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Expression {
@@ -889,6 +943,7 @@ enum Statement {
     For {
         names: Vec<String>,
         iterable: Expression,
+        predicate: Option<Expression>,
         body: Vec<Statement>,
     },
     Set {
@@ -1683,7 +1738,11 @@ fn parse_filtered(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
             }
         }
         // `default(value, true)` also replaces a value that tests false (Jinja's `boolean` argument)
-        let (fewest, most) = filter.arity();
+        let (fewest, most) = if matches!(filter, Filter::Map) && !keywords.is_empty() {
+            (0, 0)
+        } else {
+            filter.arity()
+        };
         if arguments.len() < fewest || arguments.len() > most {
             return Err(TemplateRefusal::FilterArity {
                 name: name.clone(),
@@ -2138,10 +2197,31 @@ fn parse_for(
     if rest.is_empty() {
         return Err(parser.malformed("opens a `for` with nothing to iterate"));
     }
-    // `{% for x in y if cond %}` and `{% for %}…{% else %}` are Jinja and are not here; the
-    // expression parser refuses the first as a trailing `if` with no `else` it can place, and the
-    // block parser refuses the second as an unbalanced `else`.
-    let iterable = parse_expression_from(rest, body, at)?;
+    // A top-level trailing if filters each item. A parenthesized
+    // conditional belongs to the iterable. Preserve the existing full
+    // conditional form with an explicit else.
+    let mut head = Parser::new(rest, at);
+    let root = parse_or(&mut head, 0)?;
+    let expression = |root| Expression {
+        root,
+        spelling: body.trim().to_owned(),
+    };
+    let (iterable, predicate) = if head.take_keyword("if") {
+        let condition = parse_or(&mut head, 0)?;
+        if head.at_keyword("else") || !names.iter().any(|n| condition.refers_to(n)) {
+            (parse_expression_from(rest, body, at)?, None)
+        } else if names.len() == 1 && head.finished() {
+            (expression(root), Some(expression(condition)))
+        } else {
+            return Err(
+                head.malformed("requires one loop variable and one complete filter condition")
+            );
+        }
+    } else if head.finished() {
+        (expression(root), None)
+    } else {
+        return Err(head.malformed("writes more after the loop iterable"));
+    };
     let inner = parse_block(
         tokens,
         cursor,
@@ -2153,6 +2233,7 @@ fn parse_for(
     Ok(Statement::For {
         names,
         iterable,
+        predicate,
         body: inner,
     })
 }
@@ -2499,8 +2580,9 @@ impl Machine<'_> {
                 Statement::For {
                     names,
                     iterable,
+                    predicate,
                     body,
-                } => self.execute_for(names, iterable, body, depth)?,
+                } => self.execute_for(names, iterable, predicate.as_ref(), body, depth)?,
             }
         }
         Ok(())
@@ -2556,6 +2638,7 @@ impl Machine<'_> {
         &mut self,
         names: &[String],
         iterable: &Expression,
+        predicate: Option<&Expression>,
         body: &[Statement],
         depth: u32,
     ) -> TemplateResult<()> {
@@ -2588,6 +2671,24 @@ impl Machine<'_> {
                 expected: "a list or a map, which `for` needs",
                 found: value.kind(),
             });
+        };
+        let items = if let (Some(cond), [name]) = (predicate, names) {
+            let mut kept = Vec::new();
+            for item in items {
+                self.session.step()?;
+                let size = item.byte_size();
+                self.session.hold(size)?;
+                self.scopes.push(vec![(name.clone(), item.clone())]);
+                let result = self.eval(&cond.root, &cond.spelling);
+                self.scopes.pop();
+                self.session.release(size);
+                if result?.is_truthy() {
+                    kept.push(item);
+                }
+            }
+            kept
+        } else {
+            items
         };
         let length = items.len();
         for (index, item) in items.iter().enumerate() {
@@ -3129,6 +3230,40 @@ impl Machine<'_> {
                 Ok(pairs)
             }
             (Filter::Map, Value::List(items)) => {
+                if let Some(key) = keyword(keywords, "attribute", spelling)? {
+                    let Value::Text(name, _) = key else {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: spelling.into(),
+                            expected: "an attribute name",
+                            found: key.kind(),
+                        });
+                    };
+                    if name.is_empty() || name.contains('.') {
+                        return Err(TemplateRefusal::UnknownFilter {
+                            name: "map(attribute=…)".into(),
+                        });
+                    }
+                    // Move the existing field and its provenance. Avoid
+                    // dereferencing namespace aliases or amplifying a value.
+                    let mut mapped = Vec::with_capacity(items.len());
+                    for item in items {
+                        self.session.step()?;
+                        let Value::Map(fields) = item else {
+                            return Err(TemplateRefusal::TypeMismatch {
+                                path: spelling.into(),
+                                expected: "a map for attribute selection",
+                                found: item.kind(),
+                            });
+                        };
+                        mapped.push(
+                            fields
+                                .into_iter()
+                                .find(|(k, _, _)| k == name)
+                                .map_or(Value::Unset(MISSING_KEY), |(_, _, field)| field),
+                        );
+                    }
+                    return Ok(Value::List(mapped));
+                }
                 let named = match arguments.first() {
                     Some(Value::Text(name, _)) => Filter::parse(name)?,
                     _ => {

@@ -602,3 +602,7 @@ mod tests {
 #[cfg(test)]
 #[path = "nemochonk_forward.rs"]
 mod forward;
+
+#[cfg(test)]
+#[path = "nemochonk_draft.rs"]
+mod draft;

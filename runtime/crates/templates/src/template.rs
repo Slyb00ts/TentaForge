@@ -594,6 +594,10 @@ impl ConversationTemplate {
             // tool message's field (Gemma 4's template names a response by it, where a request's `tool_call_id`
             // is resolved to it by the host)
             if let Some(name) = message.tool_name() {
+                let id = message.tool_call_id.as_ref().map_or(Value::None, |s| {
+                    Value::Text(s.clone(), Provenance::whole(s.len()))
+                });
+                entries.push(("tool_call_id".to_owned(), id));
                 for key in ["tool_name", "name"] {
                     entries.push((
                         key.to_owned(),
@@ -610,7 +614,14 @@ impl ConversationTemplate {
                             Value::template_map(vec![
                                 (
                                     "id".to_owned(),
-                                    Value::Text(call.id.clone(), Provenance::whole(call.id.len())),
+                                    if call.id.is_empty() {
+                                        Value::None
+                                    } else {
+                                        Value::Text(
+                                            call.id.clone(),
+                                            Provenance::whole(call.id.len()),
+                                        )
+                                    },
                                 ),
                                 (
                                     "type".to_owned(),
@@ -729,6 +740,13 @@ impl ConversationTemplate {
 /// something outside this list and outside [`ConversationTemplate::root_scope`]'s supplied names is
 /// still refused by name.
 const DECLARED_OPTIONAL_NAMES: &[(&str, &str)] = &[
+    // Nano reads this optional name alongside response_format. Both are
+    // environment-wide. The structured-output grammar owns the schema and
+    // does not implicitly copy it into chat markup.
+    (
+        "json_schema",
+        "the template has no schema argument on this request",
+    ),
     (
         "tools",
         "this build has no tool-declaration field on the wire — `PromptTurn` carries a role and \

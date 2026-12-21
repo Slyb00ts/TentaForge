@@ -304,7 +304,9 @@ fn read_turns(document: &JsonValue, limits: &GrammarLimits) -> ServingResult<Vec
             Some(value) => read_tool_calls(value, limits)?,
         };
         for call in &calls {
-            known_calls.push((call.id.clone(), call.name.clone()));
+            if !call.id.is_empty() {
+                known_calls.push((call.id.clone(), call.name.clone()));
+            }
         }
         // An assistant turn that made calls may carry no content at all (`null` or absent).
         let (content, images) =
@@ -326,9 +328,13 @@ fn read_turns(document: &JsonValue, limits: &GrammarLimits) -> ServingResult<Vec
         turn.images = images;
         turn.tool_calls = calls;
         if role == "tool" {
-            let by_id = entry
+            turn.tool_call_id = entry
                 .get("tool_call_id")
                 .and_then(JsonValue::as_str)
+                .map(str::to_owned);
+            let by_id = turn
+                .tool_call_id
+                .as_deref()
                 .and_then(|id| known_calls.iter().find(|(known, _)| known == id))
                 .map(|(_, name)| name.clone());
             let named = entry
@@ -369,7 +375,7 @@ fn read_tool_calls(
         });
     }
     let mut calls = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
+    for entry in entries {
         let function = entry
             .get("function")
             .ok_or_else(|| wrong("objects with a `function`"))?;
@@ -389,10 +395,15 @@ fn read_tool_calls(
         if !matches!(arguments, tenta_templates::TemplateData::Map(_)) {
             return Err(wrong("calls whose arguments are a JSON object"));
         }
-        let id = entry
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .map_or_else(|| format!("call_{index}"), str::to_owned);
+        // An invented ID could alias a later real call and repeat its result.
+        let id = match entry.get("id") {
+            None | Some(JsonValue::Null) => String::new(),
+            Some(value) => value
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| wrong("a nonempty string for a supplied call ID"))?
+                .to_owned(),
+        };
         calls.push(tenta_templates::ToolCall {
             id,
             name: name.to_owned(),

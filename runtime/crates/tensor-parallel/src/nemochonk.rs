@@ -15,6 +15,9 @@ use crate::{TensorParallelError, TensorParallelResult};
 use std::ops::Range;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 
+mod rank_layout;
+pub use rank_layout::NanoRankLayout;
+
 const NANO_ROUTED_EXPERTS: usize = 512;
 const TOP: usize = 2048;
 const WINDOW: usize = 1 << 20;

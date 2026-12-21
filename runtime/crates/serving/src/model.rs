@@ -1669,7 +1669,86 @@ pub struct NanoPreparedTarget {
     metadata: Vec<u8>,
 }
 
+/// A physical upload plan tied to the exact prepared manifest that produced it.
+/// Discard every destination on error. No transfer makes a model visible.
+pub struct NanoRankUpload<'a> {
+    target: &'a NanoPreparedTarget,
+    layout: tenta_tensor_parallel::nemochonk::NanoRankLayout,
+}
+
+impl NanoRankUpload<'_> {
+    #[must_use]
+    pub fn layout(&self) -> &tenta_tensor_parallel::nemochonk::NanoRankLayout {
+        &self.layout
+    }
+
+    /// Divide a verified leaf only at rank boundaries. Deliver the metadata
+    /// after all tensor digests and member identities have been checked.
+    /// Alignment gaps are unwritten. Initialize the destination first if a
+    /// consumer requires zero padding.
+    pub fn upload(
+        &self,
+        set: &mut tenta_model_formats::NanoGgufSet<'_>,
+        scratch: &mut [u8],
+        mut cancelled: impl FnMut() -> bool,
+        mut put: impl FnMut(usize, u64, &[u8]) -> Result<(), String>,
+    ) -> ServingResult<()> {
+        self.target.upload(
+            set,
+            scratch,
+            &mut cancelled,
+            |span, mut offset, mut bytes, _| {
+                while !bytes.is_empty() {
+                    let (rank, local, remaining) = self
+                        .layout
+                        .locate(span, offset)
+                        .map_err(|e| e.to_string())?;
+                    let count = bytes
+                        .len()
+                        .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                    let (part, rest) = bytes.split_at(count);
+                    put(rank, local, part)?;
+                    offset += count as u64;
+                    bytes = rest;
+                }
+                Ok(())
+            },
+        )?;
+        if cancelled() {
+            return Err(model_identity_refusal(
+                "interrupted Nano metadata upload".to_owned(),
+            ));
+        }
+        let section = self
+            .target
+            .manifest
+            .sections
+            .first()
+            .ok_or_else(|| model_identity_refusal("missing Nano metadata".to_owned()))?;
+        let (rank, local, remaining) = self
+            .layout
+            .locate(section.span, section.offset)
+            .map_err(|e| model_identity_refusal(e.to_string()))?;
+        if remaining != self.target.metadata.len() as u64 {
+            return Err(model_identity_refusal(
+                "invalid Nano metadata placement".to_owned(),
+            ));
+        }
+        put(rank, local, &self.target.metadata).map_err(model_identity_refusal)
+    }
+}
+
 impl NanoPreparedTarget {
+    /// Plan only within the per-rank space left for target bytes.
+    pub fn rank_upload(&self, limits: &[u64]) -> ServingResult<NanoRankUpload<'_>> {
+        let layout = tenta_tensor_parallel::nemochonk::NanoRankLayout::new(&self.manifest, limits)
+            .map_err(|e| model_identity_refusal(e.to_string()))?;
+        Ok(NanoRankUpload {
+            target: self,
+            layout,
+        })
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> &AdmittedModelSnapshot {
         &self.snapshot

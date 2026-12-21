@@ -58,6 +58,8 @@ pub struct PromptTurn {
     pub content: String,
     /// For a `tool` turn, the function whose result this is.
     pub tool_name: Option<String>,
+    /// Client-provided ID of the call this tool result answers.
+    pub tool_call_id: Option<String>,
     /// For an `assistant` turn, the function calls it made.
     pub tool_calls: Vec<tenta_templates::ToolCall>,
     /// The images this turn carries, each at a byte offset of [`Self::content`] (on a character
@@ -80,6 +82,7 @@ impl PromptTurn {
             role: role.to_owned(),
             content: content.to_owned(),
             tool_name: None,
+            tool_call_id: None,
             tool_calls: Vec::new(),
             images: Vec::new(),
         }

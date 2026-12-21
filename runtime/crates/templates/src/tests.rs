@@ -2827,3 +2827,144 @@ fn replace_join_slice_and_items_carry_each_bytes_provenance() {
         assert_eq!(parts_of(&prompt), merged, "{expression}");
     }
 }
+
+#[test]
+fn filtered_loops_preserve_the_origin_and_order_of_selected_map_fields() {
+    let source = "{% set ids = messages | map(attribute='content') | list %}\
+        {% for id in ids if id != 'S' %}{{ loop.length }}/{{ loop.index }}:{{ id }}{% endfor %}";
+    let template = jinja_template(source, BosEosPolicy::none());
+    let coverage = coverage_for(&[&template]);
+    let conversation = Conversation::new(vec![
+        ChatMessage::system(vec![MessageSegment::text("S")]).unwrap(),
+        ChatMessage::user(vec![MessageSegment::text("[IMG]")]).unwrap(),
+        ChatMessage::assistant(vec![MessageSegment::text("A")]).unwrap(),
+    ])
+    .unwrap();
+    let result = render(
+        &template,
+        &coverage,
+        &conversation,
+        RenderOptions::plain(),
+        SandboxBudget::strict(),
+    )
+    .unwrap();
+    assert_eq!(result.text, "2/1:[IMG]2/2:A");
+    assert_eq!(result.content, [4..9, 13..14]);
+    let budget = SandboxBudget::strict()
+        .with_steps(result.usage.steps - 1)
+        .unwrap();
+    let error = render(
+        &template,
+        &coverage,
+        &conversation,
+        RenderOptions::plain(),
+        budget,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        processor_refusal(&error),
+        ProcessorRefusal::SandboxStepsExhausted { .. }
+    ));
+}
+
+#[test]
+fn filtered_loops_keep_optional_names_and_map_access_bounded() {
+    let apply = |body: &str| {
+        let template = jinja_template(body, BosEosPolicy::none());
+        render(
+            &template,
+            &coverage_for(&[&template]),
+            &two_turns(),
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .map(|r| r.text)
+    };
+    assert_eq!(apply("{% for x in [{'id':'a'},{},{'id':'b'}] | map(attribute='id') if x %}{{ x }}{% endfor %}").unwrap(),"ab");
+    assert_eq!(
+        apply("{% for x in ['yes'] if true else ['no'] %}{{ x }}{% endfor %}").unwrap(),
+        "yes"
+    );
+    assert_eq!(
+        apply("{% if json_schema is defined or response_format is defined %}unexpected{% endif %}")
+            .unwrap(),
+        ""
+    );
+    assert!(matches!(
+        apply("{% for x in messages if false %}{{ x }}{% endfor %}"),
+        Err(TemplateRefusal::MalformedSource { .. })
+    ));
+    assert_eq!(
+        apply("{% for x in messages if true %}{{ x.role }}{% endfor %}").unwrap(),
+        "systemuser"
+    );
+    assert_eq!(
+        apply("{{ json_schema | default('absent') }}").unwrap(),
+        "absent"
+    );
+    assert!(matches!(
+        apply("{% if json_schema_unknown is defined %}x{% endif %}"),
+        Err(TemplateRefusal::UnknownVariable { .. })
+    ));
+    for source in [
+        "{{ messages | map('upper',attribute='content') }}",
+        "{{ messages | map(attribute='unknown.field') }}",
+        "{{ messages | map(attribute=0) }}",
+        "{{ messages | map(attribute='role',attribute='role') }}",
+        "{% for x in messages if unknown %}{{ x }}{% endfor %}",
+        "{{ json_schema }}",
+        "{{ response_format }}",
+        "{{ undeclared is defined }}",
+    ] {
+        assert!(apply(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn results_follow_assistant_ids_and_preserve_client_marker_provenance() {
+    use crate::chat::{TemplateData, ToolCall};
+    let source = "{% set ids = messages[0].tool_calls | map(attribute='id') | list %}\
+        {% for id in ids if id %}{% for result in messages[1:] if result.tool_call_id == id %}\
+        {{ result.tool_call_id }}:{{ result.content }};{% endfor %}{% endfor %}\
+        {% for result in messages[1:] if not result.tool_call_id or result.tool_call_id not in ids %}\
+        {{ result.content }}{% endfor %}";
+    let template = jinja_template(source, BosEosPolicy::none());
+    let call = |id: &str| ToolCall {
+        id: id.into(),
+        name: "lookup".into(),
+        arguments: TemplateData::Null,
+    };
+    let assistant = ChatMessage::assistant(vec![MessageSegment::text("")]).unwrap();
+    assert!(
+        assistant
+            .clone()
+            .with_tool_call_id(Some("id".into()))
+            .is_err()
+    );
+    let result = |id: Option<&str>, text: &str| {
+        ChatMessage::tool("lookup", vec![MessageSegment::text(text)])
+            .unwrap()
+            .with_tool_call_id(id.map(str::to_owned))
+            .unwrap()
+    };
+    let history = Conversation::new(vec![
+        assistant
+            .with_tool_calls(vec![call("[IMG]"), call("b")])
+            .unwrap(),
+        result(Some("b"), "B"),
+        result(Some("[IMG]"), "A"),
+        result(None, "C"),
+        result(Some("unknown"), "D"),
+    ])
+    .unwrap();
+    let answer = render(
+        &template,
+        &coverage_for(&[&template]),
+        &history,
+        RenderOptions::plain(),
+        SandboxBudget::strict(),
+    )
+    .unwrap();
+    assert_eq!(answer.text, "[IMG]:A;b:B;CD");
+    assert_eq!(answer.content, [0..5, 6..7, 8..9, 10..11, 12..14]);
+}
