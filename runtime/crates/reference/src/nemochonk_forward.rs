@@ -1,6 +1,6 @@
 // =============================================================================
 // File: nemochonk_forward.rs
-// Description: Short-context, single-sequence CPU control for the pinned IQ2 target and MTP block.
+// Description: Short-context, single-sequence CPU control for the pinned IQ2 and split targets and MTP block.
 // Example: cargo test --release -p tenta-reference full_target -- --ignored
 // =============================================================================
 
@@ -16,6 +16,7 @@ use tenta_quant::NumericRegistry;
 type Row = Vec<f64>;
 type Streams = [Row; 3];
 struct Tensor {
+    member: usize,
     code: u32,
     width: usize,
     rows: usize,
@@ -23,7 +24,7 @@ struct Tensor {
     stride: usize,
 }
 struct Weights {
-    file: File,
+    files: Vec<File>,
     registry: NumericRegistry,
     table: BTreeMap<String, Tensor>,
 }
@@ -45,6 +46,22 @@ impl Weights {
         table_digest: &str,
         model_digest: &str,
     ) -> Self {
+        Self::open_set(
+            root,
+            &[(file_name, model_digest)],
+            manifest,
+            count,
+            table_digest,
+        )
+    }
+
+    fn open_set(
+        root: &Path,
+        sources: &[(&str, &str)],
+        manifest: &str,
+        count: usize,
+        table_digest: &str,
+    ) -> Self {
         let directory = std::fs::read_to_string(root.join(manifest)).unwrap();
         assert_eq!(hex(&Sha256::digest(directory.as_bytes())), table_digest);
         let table = directory
@@ -61,24 +78,35 @@ impl Weights {
                         rows: next(),
                         offset: next() as u64,
                         stride: next(),
+                        member: if sources.len() == 1 { 0 } else { next() },
                     },
                 )
             })
             .collect::<BTreeMap<_, _>>();
         assert_eq!(table.len(), count);
-        let mut file = File::open(root.join(file_name)).unwrap();
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0; 1 << 20];
-        loop {
-            let n = file.read(&mut buffer).unwrap();
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n]);
+        let files = sources
+            .iter()
+            .map(|&(file_name, model_digest)| {
+                let mut file = File::open(root.join(file_name)).unwrap();
+                let mut hash = Sha256::new();
+                let mut buffer = vec![0; 1 << 20];
+                loop {
+                    let n = file.read(&mut buffer).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buffer[..n]);
+                }
+                assert_eq!(hex(&hash.finalize()), model_digest);
+                file
+            })
+            .collect::<Vec<_>>();
+        for entry in table.values() {
+            let len = files[entry.member].metadata().unwrap().len();
+            assert!(entry.offset + (entry.rows * entry.stride) as u64 <= len);
         }
-        assert_eq!(hex(&hash.finalize()), model_digest);
         Self {
-            file,
+            files,
             table,
             registry: NumericRegistry::with_standard_formats().unwrap(),
         }
@@ -86,7 +114,7 @@ impl Weights {
     fn rows(&self, name: &str, start: usize, n: usize) -> Vec<f32> {
         let t = &self.table[name];
         assert!(start + n <= t.rows && n * t.width <= 4096 * 3072);
-        let mut f = &self.file;
+        let mut f = &self.files[t.member];
         f.seek(SeekFrom::Start(t.offset + (start * t.stride) as u64))
             .unwrap();
         let mut raw = vec![0; t.stride * n];
@@ -362,7 +390,31 @@ impl Layer<'_> {
         )
     }
 }
-fn compare(token: usize, actual: &[f64], control: &[f64]) {
+fn target_step(w: &Weights, states: &mut [State], token: usize) -> (Row, Row) {
+    assert_eq!(states.len(), 40);
+    let emb = w
+        .rows("token_embd.weight", token, 1)
+        .into_iter()
+        .map(f64::from)
+        .collect::<Row>();
+    let output = target_embedding(w, states, &emb);
+    (w.matrix("output.weight", &output, None), output)
+}
+fn target_embedding(w: &Weights, states: &mut [State], emb: &[f64]) -> Row {
+    assert_eq!((states.len(), emb.len()), (40, 3072));
+    let mut streams = std::array::from_fn(|_| emb.to_vec());
+    for (id, state) in states.iter_mut().enumerate() {
+        streams = Layer { w, id }.step(streams, state);
+        assert!(streams.iter().flatten().all(|v| v.is_finite()));
+    }
+    read(
+        &streams,
+        &w.vector("hc_head_read.weight"),
+        &w.vector("output_norm.weight"),
+    )
+}
+
+fn compare(token: usize, actual: &[f64], control: &[f64]) -> (usize, usize) {
     assert_eq!(actual.len(), 262144);
     assert_eq!(actual.len(), control.len());
     assert!(actual.iter().chain(control).all(|x| x.is_finite()));
@@ -389,6 +441,7 @@ fn compare(token: usize, actual: &[f64], control: &[f64]) {
     );
     // Diagnostic similarity only. This does not certify greedy equality.
     assert!(cosine >= 0.95 && a.contains(&b[0]) && b.contains(&a[0]));
+    (a[0], b[0])
 }
 #[test]
 #[ignore = "reads the complete pinned Nano IQ2 model and external CPU logits"]
@@ -412,24 +465,7 @@ fn full_target() {
         .take(40)
         .collect::<Vec<_>>();
     for (pos, token) in [1, 35909].into_iter().enumerate() {
-        let emb = w
-            .rows("token_embd.weight", token, 1)
-            .into_iter()
-            .map(f64::from)
-            .collect::<Row>();
-        let mut streams = std::array::from_fn(|_| emb.clone());
-        for (id, state) in states.iter_mut().enumerate() {
-            streams = Layer { w: &w, id }.step(streams, state);
-            assert!(streams.iter().flatten().all(|v| v.is_finite()));
-            eprintln!("token={token} layer={id}");
-        }
-        let output = read(
-            &streams,
-            &w.vector("hc_head_read.weight"),
-            &w.vector("output_norm.weight"),
-        );
-        let logits = w.matrix("output.weight", &output, None);
-
+        let (logits, _) = target_step(&w, &mut states, token);
         let control = raw
             .as_chunks::<4>()
             .0
@@ -443,18 +479,236 @@ fn full_target() {
 }
 
 #[test]
-#[ignore = "reads the complete pinned Nano MTP sidecar and NumPy trajectory"]
-fn three_mtp_proposals() {
+#[ignore = "reads both pinned Nano UD-Q4_K_XL members and external CPU logits"]
+fn split_target() {
     let root = Path::new(tenta_test_models::path("whole"));
-    let w = Weights::open(
+    let w = split_weights(root);
+    let mtp = mtp_weights(root);
+    for (case, prompt, digest, expected_prefix, draft) in [
+        (
+            "split",
+            35909,
+            "2123333e39b0fce2f915d5f08fc2c06fcd6c7791704e5bb1b6bf31340a61ba8c",
+            0,
+            [1058, 67951, 1033],
+        ),
+        (
+            "url",
+            4559,
+            "9a00341b98048bac07295ce11b7685d95d16d269f5c04a279a282ca877770ae4",
+            2,
+            [4514, 1046, 3103],
+        ),
+    ] {
+        let mut raw = std::fs::read(root.join(format!("{case}.bin"))).unwrap();
+        assert_eq!(hex(&Sha256::digest(&raw)), digest);
+        // Preserve the external greedy history before loading any forced replay.
+        let mut external_ids = Vec::new();
+        let mut external_hidden = Vec::new();
+        for (i, row) in raw.as_chunks::<ROW_BYTES>().0.iter().enumerate() {
+            let values = row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|x| f64::from(f32::from_le_bytes(*x)))
+                .collect::<Row>();
+            let (scores, hidden) = values.split_at(262144);
+            assert!(values.iter().all(|v| v.is_finite()));
+            if i != 0 {
+                external_ids.push(argmax(scores));
+            }
+            external_hidden.push(hidden.to_vec());
+        }
+        let numpy = std::fs::read(root.join(format!("{case}-mtp.bin"))).unwrap();
+        assert_eq!(numpy.len(), 3 * ROW_BYTES * 2);
+        let (shared, shared_prefix) =
+            check_target_draft(&mtp, prompt, &external_ids, &external_hidden, Some(&numpy));
+        if prompt == 35909 {
+            // The first mismatch is pinned below. Only compare the next row
+            // against a fresh external replay of the actual Rust history.
+            let branch = std::fs::read(root.join("branch.bin")).unwrap();
+            assert_eq!(
+                hex(&Sha256::digest(&branch)),
+                "bc7bc1d7bfb5e491012b5f14df123afa9ff17e03c289e30824502740ec4e6188"
+            );
+            assert_eq!(branch[..4 * ROW_BYTES], raw[..4 * ROW_BYTES]);
+            raw = branch;
+        }
+        let (generated, hidden) = continuation(&w, prompt, &raw);
+        let (proposals, accepted) = check_target_draft(&mtp, prompt, &generated, &hidden, None);
+        assert_eq!(accepted, expected_prefix);
+        eprintln!("native={proposals:?} shared={shared:?}");
+        assert_eq!(shared, draft);
+        assert_eq!(shared_prefix, expected_prefix);
+    }
+}
+
+const ROW_BYTES: usize = (262144 + 3072) * 4;
+fn continuation(w: &Weights, prompt: usize, raw: &[u8]) -> (Vec<usize>, Vec<Row>) {
+    assert_eq!(raw.len(), 5 * ROW_BYTES);
+    let mut states = std::array::from_fn::<_, 40, _>(|_| State::default());
+    let mut token = 1;
+    let mut generated = Vec::new();
+    let mut hidden = Vec::new();
+    for (pos, row) in raw.as_chunks::<ROW_BYTES>().0.iter().enumerate() {
+        let (actual, readout) = target_step(w, &mut states, token);
+
+        let control = row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|x| f64::from(f32::from_le_bytes(*x)))
+            .collect::<Row>();
+        let (scores, external) = control.split_at(262144);
+        let (winner, expected) = compare(token, &actual, scores);
+        assert!(external.iter().all(|v| v.is_finite()));
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let similarity =
+            dot(&readout, external) / (dot(&readout, &readout) * dot(external, external)).sqrt();
+        eprintln!("token={token} readout_cosine={similarity:.8}");
+        assert!(similarity >= 0.95);
+        hidden.push(readout);
+        if pos == 0 {
+            token = prompt;
+        } else {
+            if (prompt, pos) == (35909, 3) {
+                // Characterize the unresolved reversal, never count it as parity.
+                assert_eq!((winner, expected), (4218, 27983));
+                eprintln!(
+                    "divergence rust_gap={} external_gap={}",
+                    actual[winner] - actual[expected],
+                    scores[expected] - scores[winner]
+                );
+            } else {
+                assert_eq!(winner, expected, "greedy disagreement at position {pos}");
+            }
+            generated.push(winner);
+            token = winner;
+        }
+    }
+    eprintln!("generated={generated:?}");
+    (generated, hidden)
+}
+
+fn mtp_weights(root: &Path) -> Weights {
+    Weights::open(
         root,
         "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
         "mtp.tsv",
         29,
         "20cb525cae2cbb7ae2e1668198e221cdae5093a4b7ba76e8af6f51c273d40db0",
         "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
-    );
-    let l = Layer { w: &w, id: 40 };
+    )
+}
+
+fn mtp_step(w: &Weights, state: &mut State, token: usize, mut h: Row) -> Row {
+    let l = Layer { w, id: 40 };
+    let mut e = w
+        .rows("token_embd.weight", token, 1)
+        .into_iter()
+        .map(f64::from)
+        .collect::<Row>();
+    rms(&mut e, &l.vec("nextn.enorm.weight"));
+    rms(&mut h, &l.vec("nextn.hnorm.weight"));
+    e.extend(h);
+    let mut x = l.mat("nextn.eh_proj", &e);
+    let mut input = x.clone();
+    rms(&mut input, &l.vec("attn_norm.weight"));
+    let mut residual = l.attention(state, &input);
+    for (a, b) in residual.iter_mut().zip(&x) {
+        *a += b;
+    }
+    let mut shared = residual.clone();
+    rms(&mut shared, &l.vec("ffn_norm.weight"));
+    rms(&mut x, &l.vec("ffn_pre_exp_norm.weight"));
+    h = l.experts(&shared, &x);
+    for (a, b) in h.iter_mut().zip(residual) {
+        *a += b;
+    }
+    rms(&mut h, &l.vec("nextn.shared_head_norm.weight"));
+
+    assert!(h.iter().all(|v| v.is_finite()));
+    h
+}
+
+fn argmax(logits: &[f64]) -> usize {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+        .unwrap()
+        .0
+}
+
+// Grow a disposable proposal branch. The committed KV cache must use the
+// preceding target hidden row even when a speculative token was accepted.
+fn check_target_draft(
+    w: &Weights,
+    prompt: usize,
+    generated: &[usize],
+    hidden: &[Row],
+    numpy: Option<&[u8]>,
+) -> (Vec<usize>, usize) {
+    let mut max_error = 0f64;
+    let mut state = State::default();
+    let mut prefix = vec![1, prompt];
+    prefix.extend_from_slice(&generated[..3]);
+    assert_eq!(prefix.len(), hidden.len());
+    let mut previous = vec![0.; 3072];
+    for (&token, row) in prefix[..2].iter().zip(hidden) {
+        mtp_step(w, &mut state, token, previous);
+        previous = row.clone();
+    }
+    let mut token = generated[0];
+    let mut proposals = Vec::new();
+    for step in 0..3 {
+        previous = mtp_step(w, &mut state, token, previous);
+        let logits = w.matrix("output.weight", &previous, None);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        if let Some(data) = numpy {
+            let row = &data.as_chunks::<{ ROW_BYTES * 2 }>().0[step];
+            for (v, expected) in previous.iter().chain(&logits).zip(row.as_chunks::<8>().0) {
+                let error = (v - f64::from_le_bytes(*expected)).abs();
+                assert!(error < 1e-9);
+                max_error = max_error.max(error);
+            }
+        }
+        token = argmax(&logits);
+        proposals.push(token);
+    }
+    if numpy.is_some() {
+        eprintln!("shared_input_max_error={max_error:e}");
+    }
+    let accepted = proposals
+        .iter()
+        .zip(&generated[1..])
+        .take_while(|(a, b)| a == b)
+        .count();
+    eprintln!("mtp={proposals:?} accepted_prefix={accepted}");
+    assert_eq!(state.kv.len(), 5);
+    state.kv.truncate(2);
+    // Replay the committed history including any target corrections.
+    for i in 2..prefix.len() {
+        mtp_step(w, &mut state, prefix[i], hidden[i - 1].clone());
+    }
+    let mut clean = State::default();
+    for (i, &id) in prefix.iter().enumerate() {
+        let prior = if i == 0 {
+            vec![0.; 3072]
+        } else {
+            hidden[i - 1].clone()
+        };
+        mtp_step(w, &mut clean, id, prior);
+    }
+    assert_eq!(state.kv, clean.kv);
+    (proposals, accepted)
+}
+
+#[test]
+#[ignore = "reads the complete pinned Nano MTP sidecar and NumPy trajectory"]
+fn three_mtp_proposals() {
+    let root = Path::new(tenta_test_models::path("whole"));
+    let w = mtp_weights(root);
     let mut state = State::default();
     let mut token = 35909;
     let mut h = (0..3072)
@@ -468,29 +722,7 @@ fn three_mtp_proposals() {
         .iter()
         .map(|b| f64::from_le_bytes(*b));
     for winner in [1058, 1268, 6330] {
-        let mut e = w
-            .rows("token_embd.weight", token, 1)
-            .into_iter()
-            .map(f64::from)
-            .collect::<Row>();
-        rms(&mut e, &l.vec("nextn.enorm.weight"));
-        rms(&mut h, &l.vec("nextn.hnorm.weight"));
-        e.extend(h);
-        let mut x = l.mat("nextn.eh_proj", &e);
-        let mut input = x.clone();
-        rms(&mut input, &l.vec("attn_norm.weight"));
-        let mut residual = l.attention(&mut state, &input);
-        for (a, b) in residual.iter_mut().zip(&x) {
-            *a += b;
-        }
-        let mut shared = residual.clone();
-        rms(&mut shared, &l.vec("ffn_norm.weight"));
-        rms(&mut x, &l.vec("ffn_pre_exp_norm.weight"));
-        h = l.experts(&shared, &x);
-        for (a, b) in h.iter_mut().zip(residual) {
-            *a += b;
-        }
-        rms(&mut h, &l.vec("nextn.shared_head_norm.weight"));
+        h = mtp_step(&w, &mut state, token, h);
         let logits = w.matrix("output.weight", &h, None);
         token = logits
             .iter()
@@ -573,6 +805,10 @@ fn add_rows(x: &mut [Row], y: Vec<Row>) {
 #[test]
 #[ignore = "reads the full ggml-org image projector and NumPy tower trajectory"]
 fn aligned_rgb() {
+    aligned_projection();
+}
+
+fn aligned_projection() -> Row {
     let root = Path::new(tenta_test_models::path("whole"));
     let w = Weights::open(
         root,
@@ -664,11 +900,137 @@ fn aligned_rgb() {
     .unwrap();
     assert_eq!(projection.len(), 3 * 3072);
     let mut bridge_error = 0f64;
-    for a in projection {
+    for &a in &projection {
         let error = (a - expected.next().unwrap()).abs();
         assert!(error < 1e-8, "bridge error {error}");
         bridge_error = bridge_error.max(error);
     }
     assert_eq!(expected.next(), None);
     eprintln!("maximum error tower {max:e} bridge {bridge_error:e}");
+    projection
+}
+
+fn split_weights(root: &Path) -> Weights {
+    Weights::open_set(
+        root,
+        &[
+            (
+                "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+                "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d",
+            ),
+            (
+                "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+                "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4",
+            ),
+        ],
+        "split.tsv",
+        1048,
+        "19edc0e5d47ac8ba9048128628573bddf683e3df432d7c6ea82c3579a4d4a55e",
+    )
+}
+
+#[test]
+#[ignore = "reads the split target, image projector and external CPU logits"]
+fn image_conditioned_target() {
+    let root = Path::new(tenta_test_models::path("whole"));
+    let raw = std::fs::read(root.join("image.bin")).unwrap();
+    assert_eq!(raw.len(), 2 * 262144 * 4);
+    assert_eq!(
+        hex(&Sha256::digest(&raw)),
+        "10baec5cabcbf9e3b4d649cff1895c99a22586ce9c5f53b25cd9018e75d89959"
+    );
+    let projection = aligned_projection();
+    let w = split_weights(root);
+    let mut states = std::array::from_fn::<_, 40, _>(|_| State::default());
+    let (bos, _) = target_step(&w, &mut states, 1);
+    let row = |i: usize| {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .skip(262144 * i)
+            .take(262144)
+            .map(|x| f64::from(f32::from_le_bytes(*x)))
+            .collect::<Row>()
+    };
+    compare(1, &bos, &row(0));
+    for input in projection.as_chunks::<3072>().0 {
+        let emb = input.map(|v| f64::from(v as f32));
+        target_embedding(&w, &mut states, &emb);
+    }
+    let (actual, _) = target_step(&w, &mut states, 35909);
+    assert_eq!(compare(35909, &actual, &row(1)), (1266, 1266));
+}
+
+// Compare each block both in the Rust trajectory and with its input replaced
+// by the preceding external readout. Each path maintains independent history.
+#[test]
+#[ignore = "reads the split target and complete CPU residual stream capture"]
+fn split_layer_trace() {
+    const LAYER_BYTES: usize = 3 * 3072 * 4;
+    const FRAME: usize = 40 * LAYER_BYTES + ROW_BYTES;
+    let root = Path::new(tenta_test_models::path("whole"));
+    let trace = std::fs::read(root.join("trace.bin")).unwrap();
+    assert_eq!(trace.len(), 5 * FRAME);
+    assert_eq!(
+        hex(&Sha256::digest(&trace)),
+        "62b1ba5877dd90a35d6887fc674eda3f39b57f99864d4187ccb09b689a146da7"
+    );
+    let mut sha = Sha256::new();
+    for frame in trace.as_chunks::<FRAME>().0 {
+        sha.update(&frame[40 * LAYER_BYTES..]);
+    }
+    assert_eq!(
+        hex(&sha.finalize()),
+        "2123333e39b0fce2f915d5f08fc2c06fcd6c7791704e5bb1b6bf31340a61ba8c"
+    );
+    let w = split_weights(root);
+    let mut natural = std::array::from_fn::<_, 40, _>(|_| State::default());
+    let mut isolated = std::array::from_fn::<_, 40, _>(|_| State::default());
+    // Stop at the last common input, before the free histories diverge.
+    for (pos, token) in [1, 35909, 21410, 27649].into_iter().enumerate() {
+        let frame = &trace.as_chunks::<FRAME>().0[pos];
+        let emb = w
+            .rows("token_embd.weight", token, 1)
+            .into_iter()
+            .map(f64::from)
+            .collect::<Row>();
+        let mut streams: Streams = std::array::from_fn(|_| emb.clone());
+        let mut previous = streams.clone();
+        for (id, chunk) in frame[..40 * LAYER_BYTES]
+            .as_chunks::<LAYER_BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let l = Layer { w: &w, id };
+            streams = l.step(streams, &mut natural[id]);
+            let local = l.step(previous, &mut isolated[id]);
+            let triples = chunk.as_chunks::<12>().0;
+            let reference: Streams = std::array::from_fn(|s| {
+                triples
+                    .iter()
+                    .map(|t| f64::from(f32::from_le_bytes(t.as_chunks::<4>().0[s])))
+                    .collect()
+            });
+            let relative = |x: &Streams| {
+                let mut err = 0.;
+                let mut norm = 0.;
+                for (a, b) in x.iter().flatten().zip(reference.iter().flatten()) {
+                    err += (a - b).powi(2);
+                    norm += b * b;
+                }
+                (err / norm).sqrt()
+            };
+            let propagated = relative(&streams);
+            let conditioned = relative(&local);
+            assert!(propagated.is_finite() && conditioned.is_finite());
+            if id == 0 {
+                assert_eq!(streams, local);
+            }
+            eprintln!(
+                "trace pos={pos} layer={id} propagated={propagated:.9e} conditioned={conditioned:.9e}"
+            );
+            previous = reference;
+        }
+    }
 }

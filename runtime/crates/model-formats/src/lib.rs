@@ -14,6 +14,7 @@ mod gguf;
 mod hf;
 mod json;
 mod mlx;
+mod nemochonk;
 mod profile;
 mod qwen4exp;
 /// A small synthetic `qwen4exp` file, for this crate's tests and (under `fixture`) the serving host's.
@@ -65,6 +66,7 @@ pub use hf::{
     read_hf_unigram_tokenizer,
 };
 pub use json::{JsonError, JsonNumber, JsonValue};
+pub use nemochonk::validate_nemochonk_directory;
 pub use profile::{
     ProfileError, declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen,
 };

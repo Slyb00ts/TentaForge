@@ -81,7 +81,7 @@ pub(super) fn check(config_path: &str, weights: &str) -> Result<(), String> {
     config(&bytes)?;
     let doc = SafetensorsDocument::read_file(weights, SafetensorsLimits::default())
         .map_err(|e| e.to_string())?;
-    let mut shapes = super::Layout::new();
+    let mut shapes = std::collections::BTreeMap::<String, Vec<u64>>::new();
     let mut add = |name: &str, dims: &[u64]| {
         shapes.insert(name.to_owned(), dims.to_vec());
     };
