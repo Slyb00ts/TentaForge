@@ -288,6 +288,7 @@ pub fn read_shape(
         }
         Some(full_attention_interval) => {
             let shape = RecurrenceShape {
+                gdp: None,
                 state: unsigned(document, &key("ssm.state_size"))?,
                 key_heads: unsigned(document, &key("ssm.group_count"))?,
                 value_heads: unsigned(document, &key("ssm.time_step_rank"))?,

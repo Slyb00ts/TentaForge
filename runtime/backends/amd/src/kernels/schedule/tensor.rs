@@ -5181,6 +5181,7 @@ mod head_tests {
 
     fn shape(key_heads: usize, value_heads: usize, state: usize) -> RecurrenceShape {
         RecurrenceShape {
+            gdp: None,
             state,
             key_heads,
             value_heads,
@@ -7374,6 +7375,7 @@ mod tree_tests {
         // two to four (the attention layer then cuts its output projection's all-reduce past a
         // pair), whole past the key heads — and no slot is reused before its read is ordered
         let shape = RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -7660,6 +7662,7 @@ mod residency_tests {
     /// a tail of the head and the embedding; with its shape, recurrence and the layers' starts.
     fn qwen38() -> (Vec<Layer>, ModelShape, RecurrenceShape, Vec<u64>, u64) {
         let recurrence = RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,

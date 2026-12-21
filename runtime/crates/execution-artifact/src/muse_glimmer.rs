@@ -851,6 +851,7 @@ pub fn muse_glimmer_resident_metadata(
         regions: regions(&block),
         gemma4: None,
         vox: None,
+        nemochonk: None,
         muse_glimmer: Some(block),
         sources,
         layers: Vec::new(),
@@ -878,96 +879,15 @@ pub fn muse_glimmer_manifest(
     binding: &super::BindingSchemaExpectation,
     leaves: Vec<Vec<crate::ChunkDigest>>,
 ) -> ExecutionArtifactResult<crate::ExecutionManifest> {
-    use crate::{ManifestTensorDescriptor, RegionDescriptor, SectionDescriptor, SpanDescriptor};
-    use sha2::{Digest, Sha256};
-    use tenta_core_types::SchemaId;
-    let derived = |name: &str, version: u32| -> ExecutionArtifactResult<ContentHash> {
-        Ok(ContentHash::new(
-            SchemaId::new(name, version).map_err(|_| refusal("a manifest schema is invalid"))?,
-            [0; 32],
-        ))
-    };
-    let (weight_length, metadata_offset) = muse_glimmer_layout(metadata)?;
-    if leaves.len() != metadata.sources.len() {
-        return Err(refusal("a source has no destination leaves"));
-    }
-    let metadata_length =
-        u64::try_from(metadata_bytes.len()).map_err(|_| refusal("metadata length"))?;
-    let spans = vec![
-        SpanDescriptor {
-            ordinal: 0,
-            kind: WEIGHTS_SPAN_KIND,
-            arena_offset: 0,
-            length: weight_length,
-            alignment: WEIGHT_ALIGNMENT,
-            hash: derived("tentaforge-model-span", 2)?,
-        },
-        SpanDescriptor {
-            ordinal: 1,
-            kind: CONSTANTS_SPAN_KIND,
-            arena_offset: align_up(weight_length, WEIGHT_ALIGNMENT)?,
-            length: metadata_offset
-                .checked_add(metadata_length)
-                .ok_or_else(|| refusal("constants span overflow"))?,
-            alignment: WEIGHT_ALIGNMENT,
-            hash: derived("tentaforge-model-span", 2)?,
-        },
-    ];
-    let mut tensors = Vec::with_capacity(metadata.sources.len());
-    for (source, chunks) in metadata.sources.iter().zip(leaves) {
-        tensors.push(ManifestTensorDescriptor {
-            // the manifest's role is the generic rule's: an `F32` source is role 1
-            role: u32::from(source.source_encoding == MUSE_GLIMMER_F32),
-            name: source.name.clone(),
-            dimensions: source.source_dimensions.clone(),
-            encoding: source.destination_encoding,
-            span: source.destination_span,
-            offset: source.destination_offset,
-            length: source.destination_length,
-            alignment: source.destination_alignment,
-            chunks,
-            hash: derived("tentaforge-model-tensor", 2)?,
-            provenance: "gguf".to_owned(),
-        });
-    }
-    let metadata_hash = ContentHash::new(
-        SchemaId::new("tentaforge-model-section", 1)
-            .map_err(|_| refusal("metadata section schema is invalid"))?,
-        Sha256::digest(metadata_bytes).into(),
-    );
-    let regions = metadata
-        .regions
-        .iter()
-        .map(|region| RegionDescriptor {
-            ordinal: region.region_ordinal,
-            kind: region.region_kind,
-            section_start: 0,
-            section_count: 1,
-            state_role: region.state_role,
-            hash: metadata.model_snapshot_hash.clone(),
-        })
-        .collect();
-    crate::ExecutionManifest {
-        profile: profile.descriptor(),
-        model_snapshot_hash: metadata.model_snapshot_hash.clone(),
-        binding_schema_id: binding.id.clone(),
-        binding_schema_version: binding.version,
-        binding_schema_hash: binding.hash.clone(),
-        schedule_class: MUSE_GLIMMER_SCHEDULE_CLASS,
-        schedule_hash: metadata_hash.clone(),
-        spans,
-        tensors,
-        sections: vec![SectionDescriptor {
-            kind: super::METADATA_SECTION_KIND,
-            span: 1,
-            offset: metadata_offset,
-            length: metadata_length,
-            alignment: 8,
-            hash: metadata_hash,
-        }],
-        regions,
-    }
-    .with_derived_hashes()
+    super::kept_rows_manifest(
+        metadata,
+        metadata_bytes,
+        profile,
+        binding,
+        leaves,
+        muse_glimmer_layout(metadata)?,
+        MUSE_GLIMMER_SCHEDULE_CLASS,
+    )
 }
 
 #[cfg(test)]

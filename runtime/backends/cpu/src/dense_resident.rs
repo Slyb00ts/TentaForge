@@ -571,6 +571,7 @@ mod tests {
             vocabulary: 0,
             recurrence_present: 0,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 0,
             recurrence_key_heads: 0,
             recurrence_value_heads: 0,

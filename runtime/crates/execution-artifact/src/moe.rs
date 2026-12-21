@@ -1026,6 +1026,7 @@ pub fn moe_resident_metadata(
         post_norm: None,
         gemma4: None,
         vox: None,
+        nemochonk: None,
         muse_glimmer: None,
         head_source_index: index("output.weight")?,
         output_norm_source_index: index("output_norm.weight")?,

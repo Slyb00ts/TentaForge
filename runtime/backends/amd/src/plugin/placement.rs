@@ -164,11 +164,15 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
 
 /// The shape's figures as the wire states them, its layout block read back ([`shape_of`]'s).
 fn shape_figures(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
+    if repr.gdp != [0; 4] {
+        return Err(unanswered("GDP requires dedicated placement"));
+    }
     let word = |value: u64| {
         usize::try_from(value).map_err(|_| unanswered("a shape figure past this platform's word"))
     };
     let recurrence = if repr.recurrence_present == 1 {
         Some(RecurrenceShape {
+            gdp: None,
             state: word(repr.recurrence_state)?,
             key_heads: word(repr.recurrence_key_heads)?,
             value_heads: word(repr.recurrence_value_heads)?,
@@ -2068,6 +2072,18 @@ pub(crate) fn encoder_decoder_pricing(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn periodic_placement_refuses_gdp_even_with_a_forged_interval() {
+        let mut shape = ModelShapeRepr::nemochonk_nano();
+        assert!(shape_of(&shape).is_err());
+        shape.recurrence_full_attention_interval = 4;
+        assert!(shape_of(&shape).is_err());
+        assert_eq!(
+            crate::kernels::schedule::one_budget_seat_record_bytes(&shape, true),
+            None
+        );
+    }
+
     use crate::kernels::chunk::layer_kv_bytes;
     use crate::kernels::working::CHUNK_TOKENS;
     use tenta_cache::CacheGeometry;
@@ -2314,6 +2330,7 @@ pub(crate) mod tests {
             vocabulary: shape.vocabulary as u64,
             recurrence_present: u32::from(recurrence.is_some()),
             recurrence_reserved: 0,
+            gdp: recurrence.and_then(|r| r.gdp).map_or([0; 4], |g| g.words()),
             recurrence_state: recurrence.map_or(0, |it| it.state as u64),
             recurrence_key_heads: recurrence.map_or(0, |it| it.key_heads as u64),
             recurrence_value_heads: recurrence.map_or(0, |it| it.value_heads as u64),
@@ -2446,6 +2463,7 @@ pub(crate) mod tests {
             kv_elements: 512,
             context: 262_144,
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads: 16,
@@ -3150,6 +3168,7 @@ pub(crate) mod tests {
             context: 262_144,
             vocabulary: 248_320,
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads: 48,
@@ -4046,6 +4065,7 @@ pub(crate) mod tests {
             kv_elements: 512,
             context: 262_144,
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads: 16,
@@ -4062,6 +4082,7 @@ pub(crate) mod tests {
             kv_heads: 4,
             kv_elements: 1_024,
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads: 32,
@@ -5253,6 +5274,7 @@ pub(crate) mod tests {
             kv_elements: 512,
             context: 262_144,
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads: 16,

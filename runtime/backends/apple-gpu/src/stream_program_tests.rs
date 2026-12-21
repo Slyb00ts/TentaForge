@@ -44,6 +44,7 @@ fn small_shape() -> ModelShape {
         context: 4_096,
         vocabulary: 512,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 1,
             value_heads: 2,
@@ -95,6 +96,7 @@ fn qwen4_35b_a3b_shape() -> ModelShape {
         context: 262_144,
         vocabulary: 248_320,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 32,
@@ -200,6 +202,7 @@ fn image_of(shape: ModelShape) -> ResidentMetadata {
         post_norm: None,
         gemma4: None,
         vox: None,
+        nemochonk: None,
         muse_glimmer: None,
         sources,
         layers: Vec::new(),

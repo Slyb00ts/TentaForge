@@ -1,6 +1,6 @@
 // =============================================================================
 // File: nemochonk_forward.rs
-// Description: Short-context, single-sequence CPU control for the pinned Nano targets and MTP block.
+// Description: Single-sequence CPU control for the pinned Nano targets and MTP block.
 // Example: cargo test --release -p tenta-reference full_target -- --ignored
 // =============================================================================
 
@@ -189,11 +189,51 @@ fn write(streams: &Streams, mix: &[f64], gain: &[f64], update: &[f64]) -> Stream
             .collect()
     })
 }
+// Diagnostic storage round trips only. The arithmetic around them stays
+// widened. No backend preference or admission is inferred from this test.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum ProbeCache {
+    #[default]
+    Wide,
+    Unit,
+    PerRow,
+    MtpHalf,
+}
+
+impl ProbeCache {
+    fn round(self, row: &mut [f64], index: bool) {
+        use tenta_numerics::nvfp4::{e4m3_byte, e4m3_value};
+        if self == Self::Wide {
+            return;
+        }
+        let peak = row.iter().map(|x| (*x as f32).abs()).fold(0f32, f32::max);
+        let scale = if self == Self::PerRow && peak > 0. {
+            peak / 448.
+        } else {
+            1.
+        };
+        assert!(scale > 0. && scale.is_finite());
+        for v in row {
+            let input = *v as f32;
+            assert!(input.is_finite());
+            let rounded = if self == Self::MtpHalf && !index {
+                crate::q8::f16_to_f32(crate::q8::f32_to_f16(input))
+            } else {
+                let code = e4m3_byte(input.abs() / scale) | u8::from(input.is_sign_negative()) << 7;
+                e4m3_value(code) * scale
+            };
+            assert!(rounded.is_finite());
+            *v = f64::from(rounded);
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    cache: ProbeCache,
     history: Vec<Row>,
     heads: Vec<[[f64; 128]; 64]>,
-    kv: Vec<(Row, Row)>,
+    kv: Vec<(Row, Row, [f64; 128])>,
 }
 struct Layer<'a> {
     w: &'a Weights,
@@ -210,20 +250,58 @@ impl Layer<'_> {
         self.w
             .matrix(&format!("blk.{}.{key}.weight", self.id), x, None)
     }
+    fn index_norm(&self, role: &str, x: &[f64]) -> Row {
+        let mean = x.iter().sum::<f64>() / x.len() as f64;
+        let var = x.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / x.len() as f64;
+        let gain = self.vec(&format!("indexer.{role}_norm.weight"));
+        let bias = self.vec(&format!("indexer.{role}_norm.bias"));
+        assert_eq!((gain.len(), bias.len()), (x.len(), x.len()));
+        x.iter()
+            .zip(gain)
+            .zip(bias)
+            .map(|((&a, g), b)| (a - mean) / (var + 1e-6).sqrt() * g + b)
+            .collect()
+    }
+    fn sparse_rows(&self, state: &State, x: &[f64]) -> Vec<usize> {
+        if state.kv.len() <= 2048 {
+            return (0..state.kv.len()).collect();
+        }
+        let query = self.mat("indexer.attn_q_b", &self.index_norm("q", x));
+        let (heads, tail) = query.as_chunks::<128>();
+        assert!(tail.is_empty());
+        let heads = heads.try_into().unwrap();
+        let weights = self.mat("indexer.proj", x).try_into().unwrap();
+        let scores = state
+            .kv
+            .iter()
+            .map(|(_, _, key)| super::index_score(heads, key, weights).unwrap())
+            .collect::<Row>();
+        super::sparse_positions(&[&scores], state.kv.len()).unwrap()
+    }
     fn attention(&self, state: &mut State, x: &[f64]) -> Row {
         let q = self.mat("attn_q", x);
         let k = self.mat("attn_k", x);
         let v = self.mat("attn_v", x);
         let mut out = Vec::new();
         if q.len() == 4096 {
-            // Every key is visible below the global sparse selection limit.
-            state.kv.push((k, v));
-            assert!(state.kv.len() <= 2048);
+            // Rollback drops the index and its K/V pair together.
+            let mut index = self.index_norm("k", &self.mat("indexer.attn_k", x));
+            let (mut k, mut v) = (k, v);
+            state.cache.round(&mut k, false);
+            state.cache.round(&mut v, false);
+            state.cache.round(&mut index, true);
+            state.kv.push((k, v, index.try_into().unwrap()));
+            let selected = self.sparse_rows(state, x);
             for head in q.as_chunks::<256>().0 {
-                let mut scores = state
-                    .kv
+                let mut scores = selected
                     .iter()
-                    .map(|(k, _)| head.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / 16.)
+                    .map(|&i| {
+                        head.iter()
+                            .zip(&state.kv[i].0)
+                            .map(|(a, b)| a * b)
+                            .sum::<f64>()
+                            / 16.
+                    })
                     .collect::<Row>();
                 let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 for s in &mut scores {
@@ -231,11 +309,10 @@ impl Layer<'_> {
                 }
                 let sum = scores.iter().sum::<f64>();
                 out.extend((0..256).map(|j| {
-                    state
-                        .kv
+                    selected
                         .iter()
                         .zip(&scores)
-                        .map(|((_, v), p)| v[j] * p / sum)
+                        .map(|(&i, p)| state.kv[i].1[j] * p / sum)
                         .sum::<f64>()
                 }));
             }
@@ -1258,4 +1335,130 @@ fn iq2_target() {
         "iq2",
         "e8de710474e2eecb62735057b9c28bd3ef83cdbdb4072ed5d1db37408d4e6136",
     );
+}
+
+#[test]
+#[ignore = "reads the MXFP4 target and independent sparse layer reference"]
+fn sparse_layer_crosses_selection_limit_and_replaces_last_row() {
+    let weights = mxfp4_weights();
+    let layer = Layer { w: &weights, id: 3 };
+    let raw = std::fs::read(Path::new(tenta_test_models::path("whole")).join("sparse-layer.bin"))
+        .unwrap();
+    assert_eq!(
+        hex(&Sha256::digest(&raw)),
+        "e304012447112360b173f49ca2409047bd8dab94671a409206ceb9c3579fb924"
+    );
+    // Multiplication by a basis vector is a column read. Read each
+    // projection once to avoid thousands of redundant GGUF decodes.
+    let key = layer.vec("attn_k.weight");
+    let value = layer.vec("attn_v.weight");
+    let index = layer.vec("indexer.attn_k.weight");
+    let modes = [ProbeCache::Wide, ProbeCache::Unit, ProbeCache::PerRow];
+    assert_eq!(raw.len(), modes.len() * 3 * 32768);
+    for (mode, raw) in modes.into_iter().zip(raw.as_chunks::<{ 3 * 32768 }>().0) {
+        let mut state = State {
+            cache: mode,
+            ..State::default()
+        };
+        for i in 0..2048 {
+            let column = |matrix: &[f64]| {
+                matrix
+                    .iter()
+                    .skip(i)
+                    .step_by(3072)
+                    .copied()
+                    .collect::<Row>()
+            };
+            let mut norm = layer.index_norm("k", &column(&index));
+            let (mut k, mut v) = (column(&key), column(&value));
+            mode.round(&mut k, false);
+            mode.round(&mut v, false);
+            mode.round(&mut norm, true);
+            state.kv.push((k, v, norm.try_into().unwrap()));
+        }
+        let final_basis = state.kv.pop().unwrap();
+        for (case, (length, seed)) in [(2048, 29), (2049, 29), (2049, 53)].into_iter().enumerate() {
+            if case == 1 {
+                state.kv.push(final_basis.clone());
+            }
+            assert_eq!(state.kv.len(), length - 1);
+            let x = (0..3072)
+                .map(|i| f64::from((i * seed + 11) % 97 - 48) / 32.)
+                .collect::<Row>();
+            let actual = layer.attention(&mut state, &x);
+            let start = case * 32768;
+            let (ids, expected) = raw[start..start + 32768].split_at(8192);
+            let ids = ids
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_le_bytes(b) as usize)
+                .collect::<Vec<_>>();
+            assert_eq!(layer.sparse_rows(&state, &x), ids);
+            assert_eq!(actual.len(), 3072);
+            let mut peak = 0f64;
+            for (&v, &bytes) in actual.iter().zip(expected.as_chunks::<8>().0) {
+                let error = (v - f64::from_le_bytes(bytes)).abs();
+                assert!(error < 1e-10, "case {case} failed with {error}");
+                peak = peak.max(error);
+            }
+            eprintln!(
+                "mode={mode:?} length={length} seed={seed} ids={} max_error={peak:e}",
+                ids.len()
+            );
+            state.kv.truncate(length - 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "reads the MXFP4 target and MTP weights for cache precision controls"]
+fn compare_target_cache_rounding() {
+    let weights = mxfp4_weights();
+    let draft = mtp_weights(Path::new(tenta_test_models::path("whole")));
+    for mode in [ProbeCache::Wide, ProbeCache::Unit, ProbeCache::PerRow] {
+        let mut states = std::array::from_fn::<_, 40, _>(|_| State {
+            cache: mode,
+            ..State::default()
+        });
+        let mut hidden = vec![];
+        let mut generated = vec![];
+        let mut token = 1;
+        for i in 0..5 {
+            let (scores, row) = target_step(&weights, &mut states, token);
+            assert!(scores.iter().chain(&row).all(|x| x.is_finite()));
+            hidden.push(row);
+            token = if i == 0 { 4559 } else { argmax(&scores) };
+            if i != 0 {
+                generated.push(token);
+            }
+        }
+        let mut mtp = State {
+            cache: ProbeCache::MtpHalf,
+            ..State::default()
+        };
+        mtp_step(&draft, &mut mtp, 1, vec![0.; 3072]);
+        mtp_step(&draft, &mut mtp, 4559, hidden[0].clone());
+        let mut previous = hidden[1].clone();
+        let mut next = generated[0];
+        let mut proposals = Vec::new();
+        for _ in 0..3 {
+            previous = mtp_step(&draft, &mut mtp, next, previous);
+            let logits = draft.matrix("output.weight", &previous, None);
+            assert!(logits.iter().all(|v| v.is_finite()));
+            next = argmax(&logits);
+            proposals.push(next);
+        }
+        let accepted = proposals
+            .iter()
+            .zip(&generated[1..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        eprintln!(
+            "target={mode:?} generated={generated:?} half_mtp={proposals:?} accepted={accepted}"
+        );
+        assert_eq!(generated, [2487, 4514, 1046, 6079]);
+        assert_eq!(proposals, [4514, 1046, 3103]);
+        assert_eq!(accepted, 2);
+    }
 }

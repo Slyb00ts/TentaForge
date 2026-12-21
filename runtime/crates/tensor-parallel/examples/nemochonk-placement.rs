@@ -5,7 +5,7 @@
 // =============================================================================
 
 use std::{collections::BTreeMap, fs, path::Path};
-use tenta_tensor_parallel::nemochonk::{remaining_bytes, selected_positions};
+use tenta_tensor_parallel::nemochonk::{remaining_bytes, seat_state, selected_positions};
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, block_slice};
 
 fn main() {
@@ -30,6 +30,20 @@ fn main() {
         let views = compact.iter().map(Vec::as_slice).collect::<Vec<_>>();
         assert_eq!(selected_positions(&views, 7415).unwrap(), expected);
         println!("index ranks={ranks} matched={}", expected.len());
+    }
+    for ranks in [1, 2, 3, 4] {
+        for length in [1024, 8192, 131072, 1048576] {
+            for (rank, state) in seat_state(length, ranks).unwrap().iter().enumerate() {
+                println!(
+                    "logical ranks={ranks} length={length} rank={rank} heads={:?} matrix={} history={} kv={} index={}",
+                    state.heads,
+                    state.matrix_elements,
+                    state.history_elements,
+                    state.key_elements + state.value_elements,
+                    state.index_elements
+                );
+            }
+        }
     }
     for case in ["weights", "q3", "split", "mxfp4"] {
         let input = fs::read_to_string(root.join(format!("whole/{case}.tsv"))).unwrap();

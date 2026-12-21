@@ -157,6 +157,7 @@ pub(crate) fn a_snapshot(manifest: &ExecutionManifest, profile: &str) -> ModelSn
             vocabulary: 8,
             recurrence_present: 0,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 0,
             recurrence_key_heads: 0,
             recurrence_value_heads: 0,
@@ -310,7 +311,11 @@ fn the_muse_glimmer_text_profile_is_computed() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 2] = [
+    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
+        (
+            "nemochonk-nano",
+            "no Metal engine for the Nano GDP schedule",
+        ),
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
@@ -596,6 +601,7 @@ fn closed_encoder_loads_refuse_other_geometry_and_storage_before_arena_admission
             vocabulary,
             recurrence_present: 0,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 0,
             recurrence_key_heads: 0,
             recurrence_value_heads: 0,

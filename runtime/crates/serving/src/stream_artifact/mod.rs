@@ -394,6 +394,7 @@ pub fn stream_shape(document: &GgufDocument) -> ServingResult<ModelShape> {
         context: unsigned(document, "context_length")?,
         vocabulary,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: unsigned(document, "ssm.state_size")?,
             key_heads: unsigned(document, "ssm.group_count")?,
             value_heads: unsigned(document, "ssm.time_step_rank")?,

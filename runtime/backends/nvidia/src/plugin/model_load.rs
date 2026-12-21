@@ -852,6 +852,7 @@ pub(crate) fn shape_repr(shape: &ModelShape) -> ModelShapeRepr {
         vocabulary: shape.vocabulary as u64,
         recurrence_present: u32::from(recurrence.is_some()),
         recurrence_reserved: 0,
+        gdp: recurrence.and_then(|r| r.gdp).map_or([0; 4], |g| g.words()),
         recurrence_state: recurrence.map_or(0, |it| it.state as u64),
         recurrence_key_heads: recurrence.map_or(0, |it| it.key_heads as u64),
         recurrence_value_heads: recurrence.map_or(0, |it| it.value_heads as u64),

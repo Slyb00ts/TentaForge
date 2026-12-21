@@ -1560,6 +1560,9 @@ fn model_identity_refusal(reason: String) -> ServingRefusal {
 }
 
 fn validate_snapshot_shape(shape: &tenta_core_types::ModelShape) -> ServingResult<()> {
+    if shape == &tenta_core_types::ModelShape::nemochonk_nano() && shape.rope_base.to_bits() == 0 {
+        return Ok(());
+    }
     let valid = shape.layers > 0
         && shape.hidden > 0
         && shape.feed_forward > 0
@@ -1576,7 +1579,8 @@ fn validate_snapshot_shape(shape: &tenta_core_types::ModelShape) -> ServingResul
         && shape.epsilon.is_finite()
         && shape.epsilon > 0.0
         && shape.recurrence.is_none_or(|recurrence| {
-            recurrence.state > 0
+            recurrence.gdp.is_none()
+                && recurrence.state > 0
                 && recurrence.key_heads > 0
                 && recurrence.value_heads > 0
                 && recurrence.conv_kernel > 0
@@ -1635,13 +1639,145 @@ fn write_shape(
         }
         None => writer.u32(0),
     }
+    if let Some(schedule) = shape.recurrence.and_then(|r| r.gdp) {
+        for word in schedule.words() {
+            writer.u64(word);
+        }
+        let moe = shape
+            .moe
+            .ok_or_else(|| model_identity_refusal("missing Nano experts".to_owned()))?;
+        for width in [
+            moe.expert_count,
+            moe.top_k,
+            moe.expert_width,
+            moe.shared_experts,
+            moe.shared_width,
+            moe.moe_layers,
+            usize::from(moe.shared_gate),
+        ] {
+            writer.u64(as_u64(width, "Nano MoE width")?);
+        }
+    }
     Ok(())
+}
+
+/// Exercise the complete target codec against the retained streams. Returns
+/// only a manifest receipt. No host model, backend or sidecar is admitted.
+pub fn nano_manifest_receipt(
+    set: &mut tenta_model_formats::NanoGgufSet<'_>,
+    pins: &PinnedVersions,
+) -> ServingResult<Vec<u8>> {
+    use tenta_execution_artifact::{
+        BindingSchemaExpectation, ExecutionManifest, NEMOCHONK_BINDING_ID, NanoSourceSpan,
+        NemoChonkMetadata, ResidentMetadata, ResidentMetadataContext, nemochonk_manifest,
+        nemochonk_resident_metadata,
+    };
+    let shape = tenta_core_types::ModelShape::nemochonk_nano();
+    validate_snapshot_shape(&shape)?;
+    let (length, source) = set.identity();
+    if pins.context_window() != shape.context
+        || pins.model() != &version_of(MODEL_VERSION_DOMAIN, *source.digest())?
+        || set.tensors().len() != 1048
+    {
+        return Err(model_identity_refusal(
+            "inconsistent Nano target or context".to_owned(),
+        ));
+    }
+    let profile = resident_profile(ResidentProfileKind::NemoChonkNano)?;
+    let snapshot = hash_snapshot(source, length, &profile, &shape, &hash_shape(&shape)?, pins)?;
+    let block = NemoChonkMetadata {
+        members: set.members().to_vec(),
+    };
+    let admitted = block
+        .identity()
+        .map_err(|e| model_identity_refusal(e.to_string()))?;
+    if (&admitted.identity, admitted.length) != (source, length) {
+        return Err(model_identity_refusal(
+            "inconsistent Nano source set".to_owned(),
+        ));
+    }
+    let spans = set
+        .tensors()
+        .map(|entry| {
+            let t = entry.tensor();
+            NanoSourceSpan {
+                name: t.name.clone(),
+                offset: entry.aggregate_offset(),
+                length: t.byte_len,
+                dimensions: t.dimensions.clone(),
+                ggml_type: t.quantization.ggml_type(),
+                sha256: entry.sha256(),
+            }
+        })
+        .collect();
+    let metadata = nemochonk_resident_metadata(snapshot.clone(), block, spans)
+        .map_err(|e| model_identity_refusal(e.to_string()))?;
+    let id = tenta_plan::BindingSchemaId::new(NEMOCHONK_BINDING_ID)
+        .map_err(|e| model_identity_refusal(e.to_string()))?;
+    let schema = tenta_plan::BindingSchema::seal(
+        id,
+        tenta_plan::BindingSchemaVersion::new(1),
+        Vec::new(),
+        Vec::new(),
+    )
+    .map_err(|e| model_identity_refusal(e.to_string()))?;
+    let binding = BindingSchemaExpectation {
+        id: NEMOCHONK_BINDING_ID.to_owned(),
+        version: 1,
+        hash: schema.canonical_hash().clone(),
+    };
+    let ctx = ResidentMetadataContext {
+        profile: lookup_resident_profile(&profile)
+            .map_err(|e| model_identity_refusal(e.to_string()))?,
+        manifest: None,
+        admitted_source: &admitted,
+        expected_model_snapshot: &snapshot,
+        expected_binding_schema: &binding,
+    };
+    let bytes = metadata
+        .encode(&ctx)
+        .map_err(|e| model_identity_refusal(e.to_string()))?;
+    let leaves = set
+        .verified_leaves(&mut vec![
+            0;
+            tenta_execution_artifact::TREE_CHUNK_BYTES as usize
+        ])
+        .map_err(model_identity_refusal)?;
+    let manifest = nemochonk_manifest(&metadata, &bytes, &ctx, leaves)
+        .map_err(|e| model_identity_refusal(e.to_string()))?;
+    let encoded = manifest
+        .encode()
+        .map_err(|e| model_identity_refusal(e.to_string()))?;
+    let decoded =
+        ExecutionManifest::decode(&encoded).map_err(|e| model_identity_refusal(e.to_string()))?;
+    let roundtrip = ResidentMetadata::decode(
+        &bytes,
+        &ResidentMetadataContext {
+            manifest: Some(&decoded),
+            ..ctx
+        },
+    )
+    .map_err(|e| model_identity_refusal(e.to_string()))?;
+    if roundtrip != metadata || decoded != manifest {
+        return Err(model_identity_refusal(
+            "Nano manifest round trip changed".to_owned(),
+        ));
+    }
+    Ok(encoded)
+}
+
+fn shape_schema_version(shape: &tenta_core_types::ModelShape) -> u32 {
+    if shape.recurrence.is_some_and(|r| r.gdp.is_some()) {
+        2
+    } else {
+        1
+    }
 }
 
 fn hash_shape(shape: &tenta_core_types::ModelShape) -> ServingResult<ContentHash> {
     let mut writer = CanonicalWriter::new();
     write_shape(&mut writer, shape)?;
-    let schema = SchemaId::new("model-shape", 1)
+    let schema = SchemaId::new("model-shape", shape_schema_version(shape))
         .map_err(|error| model_identity_refusal(error.to_string()))?;
     writer
         .hash(schema)
@@ -1656,6 +1792,37 @@ fn hash_snapshot(
     shape_hash: &ContentHash,
     pins: &PinnedVersions,
 ) -> ServingResult<ContentHash> {
+    hash_snapshot_with_attachments(
+        source,
+        source_length,
+        profile,
+        shape,
+        shape_hash,
+        pins,
+        [None; 3],
+    )
+}
+
+/// Configuration and weights in vision, native MTP and DFlash2 order.
+type Attachments<'a> = [Option<(&'a ContentHash, &'a ContentHash)>; 3];
+
+fn hash_snapshot_with_attachments(
+    source: &ContentHash,
+    source_length: u64,
+    profile: &ProfileDescriptor,
+    shape: &tenta_core_types::ModelShape,
+    shape_hash: &ContentHash,
+    pins: &PinnedVersions,
+    attachments: Attachments<'_>,
+) -> ServingResult<ContentHash> {
+    let version = shape_schema_version(shape);
+    if (version == 2) != (profile.name == tenta_execution_artifact::NEMOCHONK_PROFILE_NAME)
+        || (version == 1 && attachments.iter().any(Option::is_some))
+    {
+        return Err(model_identity_refusal(
+            "inconsistent Nano identity inputs".to_owned(),
+        ));
+    }
     let mut writer = CanonicalWriter::new();
     writer.digest(source);
     writer.u64(source_length);
@@ -1668,7 +1835,16 @@ fn hash_snapshot(
     writer.digest(pins.model());
     writer.digest(pins.processors());
     writer.digest(pins.configuration());
-    let schema = SchemaId::new("model-snapshot", 1)
+    if version == 2 {
+        for attachment in attachments {
+            writer.u32(u32::from(attachment.is_some()));
+            if let Some((config, weights)) = attachment {
+                writer.digest(config);
+                writer.digest(weights);
+            }
+        }
+    }
+    let schema = SchemaId::new("model-snapshot", version)
         .map_err(|error| model_identity_refusal(error.to_string()))?;
     writer
         .hash(schema)
@@ -2761,6 +2937,7 @@ pub(crate) mod tests {
         assert_ne!(original, hash_shape(&shape).expect("changed float hash"));
         shape.epsilon = 1.0e-5;
         shape.recurrence = Some(tenta_core_types::RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -2771,6 +2948,82 @@ pub(crate) mod tests {
             original,
             hash_shape(&shape).expect("changed recurrence hash")
         );
+    }
+
+    #[test]
+    fn nano_shape_and_attachment_transcripts_match_independent_v2_goldens() {
+        let pin = |name: &str, n| ContentHash::new(SchemaId::new(name, 1).unwrap(), [n; 32]);
+        let shape = tenta_core_types::ModelShape::nemochonk_nano();
+        validate_snapshot_shape(&shape).unwrap();
+        let profile = resident_profile(ResidentProfileKind::NemoChonkNano).unwrap();
+        let source = pin("gguf-set", 1);
+        let pins = PinnedVersions::pin(
+            pin("tenta-serving-model-version", 1),
+            pin("processor-pin", 2),
+            pin("configuration-pin", 3),
+            shape.context,
+        );
+        let identity = hash_shape(&shape).unwrap();
+        assert_eq!(identity.domain().version(), 2);
+        assert_eq!(
+            identity.digest(),
+            &[
+                104, 15, 107, 18, 134, 253, 144, 124, 172, 145, 3, 41, 121, 247, 221, 83, 94, 100,
+                228, 56, 77, 105, 213, 110, 95, 95, 133, 233, 189, 233, 53, 112
+            ]
+        );
+        let snapshot = |attachments| {
+            hash_snapshot_with_attachments(
+                &source,
+                123456,
+                &profile,
+                &shape,
+                &identity,
+                &pins,
+                attachments,
+            )
+            .unwrap()
+        };
+        let alone = snapshot([None; 3]);
+        assert_eq!(alone.domain().version(), 2);
+        assert_eq!(
+            alone.digest(),
+            &[
+                239, 252, 254, 174, 198, 111, 160, 26, 204, 227, 204, 245, 8, 152, 74, 72, 4, 2,
+                82, 236, 218, 240, 176, 85, 140, 128, 241, 128, 42, 180, 219, 43
+            ]
+        );
+        let image = pin("gguf-artifact", 4);
+        let config = pin("draft-config", 5);
+        let weights = pin("draft-weights", 6);
+        let sides = [
+            Some((&image, &image)),
+            Some((&image, &image)),
+            Some((&config, &weights)),
+        ];
+        let all = snapshot(sides);
+        assert_eq!(
+            all.digest(),
+            &[
+                16, 116, 117, 191, 137, 162, 222, 36, 201, 193, 106, 18, 142, 248, 149, 138, 86,
+                99, 176, 146, 49, 226, 33, 54, 210, 99, 154, 23, 189, 103, 207, 247
+            ]
+        );
+        for index in 0..3 {
+            let mut fewer = sides;
+            fewer[index] = None;
+            assert_ne!(snapshot(fewer), all);
+            let mut changed = sides;
+            changed[index] = Some((&weights, &config));
+            assert_ne!(snapshot(changed), all);
+        }
+        let mut bad = shape;
+        bad.moe.as_mut().unwrap().expert_width += 1;
+        assert_ne!(hash_shape(&bad).unwrap(), identity);
+        assert!(validate_snapshot_shape(&bad).is_err());
+        bad = shape;
+        bad.rope_base = -0.0;
+        assert!(validate_snapshot_shape(&bad).is_err());
     }
 
     #[test]
@@ -2849,6 +3102,7 @@ pub(crate) mod tests {
             context: 9,
             vocabulary: 10,
             recurrence: Some(tenta_core_types::RecurrenceShape {
+                gdp: None,
                 state: 11,
                 key_heads: 12,
                 value_heads: 13,

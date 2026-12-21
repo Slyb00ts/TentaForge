@@ -767,7 +767,8 @@ use std::fmt;
 /// samples were not finite, answered with no samples and its seat ended; an `OK` row's stop is otherwise 0 or 1, and the
 /// host admits stop 2 only with `samples = 0`. No layout moves (`PluginTables` 2512 bytes) and no opcode is added (143);
 /// conformance check 72 `speech-no-number-admitted` (72 checks); ABI 88 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 89;
+/// Version 90 appends four GDP schedule words to the model shape (ADR-0013, 2026-12-21).
+pub const PLUGIN_ABI_VERSION: u32 = 90;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -472,6 +472,7 @@ fn verify(
 pub struct NanoGgufSet<'a> {
     length: u64,
     digest: ContentHash,
+    members: Vec<(u64, [u8; 32])>,
     inputs: Vec<(&'a mut File, u64)>,
     entries: BTreeMap<&'a str, NanoTensorSource<'a>>,
 }
@@ -559,6 +560,7 @@ impl<'a> NanoGgufSet<'a> {
                 .map_err(|e| e.to_string())?,
                 digest,
             ),
+            members: descriptors,
             inputs,
             entries,
         })
@@ -567,6 +569,11 @@ impl<'a> NanoGgufSet<'a> {
     /// The domain is gguf-artifact/1 for one member and gguf-set/1 for two.
     pub fn identity(&self) -> (u64, &ContentHash) {
         (self.length, &self.digest)
+    }
+
+    /// Original lengths and file digests, in authenticated member order.
+    pub fn members(&self) -> &[(u64, [u8; 32])] {
+        &self.members
     }
 
     pub fn tensors(&self) -> impl ExactSizeIterator<Item = &NanoTensorSource<'a>> {
@@ -596,6 +603,50 @@ impl<'a> NanoGgufSet<'a> {
                     && e.tensor.quantization == quantization
             })
             .ok_or_else(|| "tensor binding mismatch".into())
+    }
+
+    /// One-MiB SHA-256 leaves of the exact tensor bytes, in name order.
+    /// No leaf escapes if a payload or the retained length changes.
+    pub fn verified_leaves(&mut self, scratch: &mut [u8]) -> Result<Vec<Vec<[u8; 32]>>, String> {
+        let buffer = scratch
+            .get_mut(..1024 * 1024)
+            .ok_or("Nano requires a one-MiB leaf buffer")?;
+        for (input, length) in &self.inputs {
+            check_length(input, *length)?;
+        }
+        let mut result = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.values() {
+            let (input, _) = self
+                .inputs
+                .get_mut(entry.member)
+                .ok_or("missing Nano member")?;
+            if input
+                .seek(SeekFrom::Start(entry.local))
+                .map_err(|e| e.to_string())?
+                != entry.local
+            {
+                return Err("inexact Nano leaf seek".into());
+            }
+            let mut chunks = Vec::new();
+            let mut digest = Sha256::new();
+            let mut left = entry.tensor.byte_len;
+            while left != 0 {
+                let take = left.min(buffer.len() as u64) as usize;
+                let data = buffer.get_mut(..take).ok_or("invalid Nano leaf size")?;
+                input.read_exact(data).map_err(|e| e.to_string())?;
+                digest.update(&*data);
+                chunks.push(Sha256::digest(&*data).into());
+                left -= take as u64;
+            }
+            if <[u8; 32]>::from(digest.finalize()) != entry.digest {
+                return Err("Nano leaf source changed".into());
+            }
+            result.push(chunks);
+        }
+        for (input, length) in &self.inputs {
+            check_length(input, *length)?;
+        }
+        Ok(result)
     }
 
     /// Recheck every original stream before emitting a receipt. The caller
@@ -654,14 +705,21 @@ fn retained_member_length_must_still_match() {
     let mut file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     let len = file.metadata().unwrap().len();
     let mut set = NanoGgufSet {
+        members: vec![(len, [0; 32])],
         length: len,
         digest: ContentHash::new(SchemaId::new("gguf-artifact", 1).unwrap(), [0; 32]),
         inputs: vec![(&mut file, len)],
         entries: BTreeMap::new(),
     };
     set.verify_all(&mut [0; 4]).unwrap();
+    let mut scratch = vec![0; 1024 * 1024];
+    assert!(set.verified_leaves(&mut scratch[1..]).is_err());
     for wrong in [len - 1, len + 1] {
         set.inputs[0].1 = wrong;
+        assert_eq!(
+            set.verified_leaves(&mut scratch).unwrap_err(),
+            "member length changed"
+        );
         assert_eq!(
             set.verify_all(&mut [0; 4]).unwrap_err(),
             "member length changed"
@@ -719,6 +777,7 @@ fn virtual_binding_requires_the_exact_tensor_and_original_digest() {
         digest: Sha256::digest(b"abcd").into(),
     };
     let set = NanoGgufSet {
+        members: vec![(6, [1; 32]), (6, [2; 32])],
         length: 12,
         digest: ContentHash::new(SchemaId::new("gguf-set", 1).unwrap(), [7; 32]),
         inputs: Vec::new(),

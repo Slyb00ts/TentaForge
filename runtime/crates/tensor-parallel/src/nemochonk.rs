@@ -24,6 +24,76 @@ fn refuse(reason: &str) -> TensorParallelError {
     }
 }
 
+/// One rank's logical target state for one seat. The seven convolution
+/// ranges index the full Q, K0..K2, V0..V2 projection in that order.
+/// Counts exclude scale planes, rollback images, draft state and scratch.
+/// They must never be treated as an allocation bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NanoSeatState {
+    pub heads: Range<usize>,
+    pub channels: [Range<usize>; 7],
+    pub matrix_elements: usize,
+    pub history_elements: usize,
+    pub positions: usize,
+    pub key_elements: usize,
+    pub value_elements: usize,
+    pub index_elements: usize,
+}
+
+/// Partition GDP by whole output contraction steps and sparse KV and index
+/// rows by the same striped position. The result is indexed by physical rank.
+/// Empty sparse slices retain their GDP heads. A truncated final row block
+/// contributes only the logical positions, before any allocator rounding.
+pub fn seat_state(positions: usize, ranks: usize) -> TensorParallelResult<Vec<NanoSeatState>> {
+    let shape = tenta_core_types::ModelShape::nemochonk_nano();
+    if !(1..=shape.context).contains(&positions) {
+        return Err(refuse("invalid Nano seat length"));
+    }
+    let recurrence = shape
+        .recurrence
+        .ok_or_else(|| refuse("missing Nano recurrence"))?;
+    let [_, value, _, _] = recurrence
+        .gdp
+        .ok_or_else(|| refuse("missing Nano GDP"))?
+        .words();
+    let value = value as usize;
+    let sparse = recurrence.attention_layers(shape.layers);
+    let recurrent = shape.layers - sparse;
+    let grid = grid_shares(shape.query_heads, shape.kv_heads, ranks)?;
+    let shares = crate::partition::recurrence_shares(
+        recurrence.value_heads,
+        recurrence.key_heads,
+        value,
+        ranks,
+    )?;
+    Ok(shares
+        .into_iter()
+        .zip(grid)
+        .map(|(share, place)| {
+            let heads = share.heads;
+            let mut start = 0;
+            let channels = std::array::from_fn(|i| {
+                let width = if i < 4 { recurrence.state } else { value };
+                let range = start + heads.start * width..start + heads.end * width;
+                start += width * recurrence.value_heads;
+                range
+            });
+            let lanes: usize = channels.iter().map(Range::len).sum();
+            let positions = slice_positions(positions, place.slice, place.slices);
+            NanoSeatState {
+                matrix_elements: recurrent * heads.len() * value * recurrence.state,
+                history_elements: recurrent * (recurrence.conv_kernel - 1) * lanes,
+                positions,
+                key_elements: sparse * positions * shape.head_dim,
+                value_elements: sparse * positions * shape.kv_elements,
+                index_elements: sparse * positions * 128,
+                heads,
+                channels,
+            }
+        })
+        .collect())
+}
+
 /// Relative byte ranges within one authenticated expert tensor. The caller
 /// supplies the validated row stride of this tensor, including block scales.
 /// Unequal shares never split a row or one expert between ranks.
@@ -137,6 +207,54 @@ pub fn selected_positions(scores: &[&[f32]], visible: usize) -> TensorParallelRe
 mod tests {
     use super::*;
     use crate::partition::{block_slice, slice_compact_row};
+
+    #[test]
+    fn gdp_contractions_and_striped_cache_cover_one_whole_seat() {
+        for ranks in 1..=6 {
+            for n in [1, 15, 16, 17, 47, 48, 49, 2047, 2048, 2049, 131072, WINDOW] {
+                let plan = seat_state(n, ranks).unwrap();
+                assert_eq!(plan.len(), ranks);
+                let mut next = 0;
+                let mut seen = [false; 16896];
+                for (rank, part) in plan.iter().enumerate() {
+                    assert_eq!(part.heads.start, next);
+                    assert!(part.heads.len().is_multiple_of(4));
+                    next = part.heads.end;
+                    let first = rank * 16;
+                    let full = n / (16 * ranks);
+                    let tail = (n % (16 * ranks)).saturating_sub(first).min(16);
+                    assert_eq!(part.positions, full * 16 + tail);
+                    assert_eq!(part.key_elements, part.positions * 8 * 256);
+                    assert_eq!(part.value_elements, part.key_elements);
+                    assert_eq!(part.index_elements, part.positions * 8 * 128);
+                    for (i, lanes) in part.channels.iter().enumerate() {
+                        let offset = [0, 3072, 6144, 9216, 12288, 13824, 15360][i];
+                        let width = [128, 128, 128, 128, 64, 64, 64][i];
+                        assert_eq!(lanes.start, offset + part.heads.start * width);
+                        assert_eq!(lanes.end, offset + part.heads.end * width);
+                        for lane in &mut seen[lanes.clone()] {
+                            assert!(!*lane);
+                            *lane = true;
+                        }
+                    }
+                }
+                assert!(seen.iter().all(|&x| x));
+                assert_eq!(next, 24);
+                assert_eq!(
+                    plan.iter().map(|p| p.matrix_elements).sum::<usize>(),
+                    32 * 24 * 64 * 128
+                );
+                assert_eq!(
+                    plan.iter().map(|p| p.history_elements).sum::<usize>(),
+                    32 * 3 * 16896
+                );
+                assert_eq!(plan.iter().map(|p| p.positions).sum::<usize>(), n);
+            }
+        }
+        for (n, ranks) in [(0, 1), (WINDOW + 1, 1), (1, 0), (1, 7), (1, usize::MAX)] {
+            assert!(seat_state(n, ranks).is_err());
+        }
+    }
 
     #[test]
     fn every_expert_has_one_owner_and_all_devices_must_fit() {

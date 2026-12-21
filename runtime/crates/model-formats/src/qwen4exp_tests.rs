@@ -29,6 +29,7 @@ fn a_qwen4exp_file_is_read_from_its_own_keys() {
         assert_eq!(
             shape.recurrence,
             Some(RecurrenceShape {
+                gdp: None,
                 state: 8,
                 key_heads: 2,
                 value_heads: 4,

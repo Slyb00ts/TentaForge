@@ -264,6 +264,7 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
         vocabulary: shape.vocabulary as u64,
         recurrence_present: u32::from(shape.recurrence.is_some()),
         recurrence_reserved: 0,
+        gdp: [0; 4],
         recurrence_state: 0,
         recurrence_key_heads: 0,
         recurrence_value_heads: 0,

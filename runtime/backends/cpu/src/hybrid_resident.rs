@@ -63,6 +63,9 @@ pub(crate) fn declared_shape(
     s: &tenta_device::plugin::repr::ModelShapeRepr,
 ) -> Result<(HybridWidths, usize, usize), CpuResidentError> {
     let width = |value: u64| usize::try_from(value).map_err(|_| invalid("a hybrid width"));
+    if s.gdp != [0; 4] {
+        return Err(invalid("GDP requires a dedicated CPU schedule"));
+    }
     if s.recurrence_present != 1 {
         return Err(invalid("a qwen35 hybrid declares its recurrence"));
     }
@@ -648,6 +651,7 @@ mod tests {
                 vocabulary: 0,
                 recurrence_present: 0,
                 recurrence_reserved: 0,
+                gdp: [0; 4],
                 recurrence_state: 0,
                 recurrence_key_heads: 0,
                 recurrence_value_heads: 0,
@@ -690,6 +694,7 @@ mod tests {
             context: 262_144,
             vocabulary: 248_320,
             recurrence: Some(tenta_core_types::RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads,
@@ -1122,6 +1127,15 @@ mod tests {
             seats.admit().expect("a report the host admits");
         }
         crate::host::reset();
+    }
+
+    #[test]
+    fn periodic_cpu_placement_rejects_gdp_before_sizing() {
+        let mut shape = snapshot(qwen35(24, 1024, 3584, 8, 2, 16)).shape;
+        assert!(declared_shape(&shape).is_ok());
+        shape.gdp = tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano().gdp;
+        assert!(declared_shape(&shape).is_err());
+        assert!(working_set(PoolMode::OneBudget, &shape, 4, 4096, 256, 4096).is_err());
     }
 
     /// **The plan word prices a hybrid's parts scratch where the load makes one, by the load's own figure**

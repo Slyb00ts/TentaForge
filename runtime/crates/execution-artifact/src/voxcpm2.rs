@@ -974,6 +974,7 @@ pub fn vox_resident_metadata(
         post_norm: None,
         gemma4: None,
         vox: Some(block),
+        nemochonk: None,
         muse_glimmer: None,
         moe: None,
         sources,

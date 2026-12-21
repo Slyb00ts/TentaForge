@@ -788,6 +788,7 @@ pub fn vision_resident_metadata(
         post_norm: None,
         gemma4: None,
         vox: None,
+        nemochonk: None,
         muse_glimmer: None,
         moe: None,
         sources,

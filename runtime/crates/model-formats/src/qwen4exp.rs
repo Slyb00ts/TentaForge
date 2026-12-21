@@ -779,6 +779,7 @@ pub fn read_qwen4exp(document: &dyn GgufMetadata) -> Result<Qwen4ExpGguf, Qwen4E
         return inconsistent("a full-attention interval other than its recurrent blocks' pattern");
     }
     let recurrence = RecurrenceShape {
+        gdp: None,
         state: positive(document, "ssm.state_size")?,
         key_heads: positive(document, "ssm.group_count")?,
         value_heads: positive(document, "ssm.time_step_rank")?,

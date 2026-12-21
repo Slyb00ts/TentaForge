@@ -1208,6 +1208,7 @@ pub(crate) fn shape_repr(shape: &tenta_core_types::ModelShape) -> ModelShapeRepr
         vocabulary: shape.vocabulary as u64,
         recurrence_present: u32::from(recurrence.is_some()),
         recurrence_reserved: 0,
+        gdp: recurrence.and_then(|r| r.gdp).map_or([0; 4], |g| g.words()),
         recurrence_state: recurrence.map_or(0, |it| it.state as u64),
         recurrence_key_heads: recurrence.map_or(0, |it| it.key_heads as u64),
         recurrence_value_heads: recurrence.map_or(0, |it| it.value_heads as u64),
@@ -1756,6 +1757,9 @@ pub(crate) fn hybrid_pass_scratch_buffers(widths: &HybridWidths, chunk: u64) -> 
 /// **The hybrid widths of a placement shape that declares a recurrence**, with the attention
 /// layers its interval implies; `None` for a shape without one or with widths past a word.
 fn hybrid_widths_of(shape: &ModelShapeRepr) -> Option<(HybridWidths, u64)> {
+    if shape.gdp != [0; 4] {
+        return None;
+    }
     if shape.recurrence_present == 0 || shape.recurrence_full_attention_interval == 0 {
         return None;
     }
@@ -2230,6 +2234,13 @@ impl tenta_pool_runtime::Pricing for ApplePricing {
 #[cfg(test)]
 mod seat_record_tests {
     use super::*;
+    #[test]
+    fn periodic_placement_refuses_gdp_even_with_a_forged_interval() {
+        let mut shape = ModelShapeRepr::nemochonk_nano();
+        assert!(hybrid_widths_of(&shape).is_none());
+        shape.recurrence_full_attention_interval = 4;
+        assert!(hybrid_widths_of(&shape).is_none());
+    }
 
     fn qwen38_27b() -> ModelShapeRepr {
         ModelShapeRepr {
@@ -2248,6 +2259,7 @@ mod seat_record_tests {
             vocabulary: 248_320,
             recurrence_present: 1,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 128,
             recurrence_key_heads: 16,
             recurrence_value_heads: 48,

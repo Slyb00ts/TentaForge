@@ -1155,6 +1155,7 @@ pub fn canonical_fixture_snapshot() -> ModelSnapshotRepr {
             vocabulary: 4096,
             recurrence_present: 1,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 16,
             recurrence_key_heads: 2,
             recurrence_value_heads: 2,
@@ -13260,6 +13261,20 @@ const fn fixture_row_bytes(encoding: u32, elements: u64, keys: bool) -> Option<u
         (Kv::ENCODING_INT4, true) => Some(elements / 2 + elements.div_ceil(32) * 2),
         (Kv::ENCODING_FP8_E4M3, false) => Some(elements),
         _ => None,
+    }
+}
+
+#[test]
+fn periodic_fixture_refuses_gdp_before_sizing_the_cache() {
+    let _lock = behaviour_lock();
+    let mut shape = crate::plugin::repr::ModelShapeRepr::nemochonk_nano();
+    let mut output = std::mem::MaybeUninit::uninit();
+    for interval in [0, 4] {
+        shape.recurrence_full_attention_interval = interval;
+        assert_eq!(
+            get_kv_block_bytes(DeviceHandle::NULL, &shape, 1, 1, output.as_mut_ptr()),
+            Status::INVALID
+        );
     }
 }
 

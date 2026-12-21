@@ -1177,6 +1177,7 @@ pub(crate) mod tests {
             context: 4_096,
             vocabulary: 248_320,
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads: 32,

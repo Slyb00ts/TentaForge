@@ -1265,7 +1265,10 @@ pub fn one_budget_seat_record_bytes(
     shape: &tenta_device::plugin::repr::ModelShapeRepr,
     verifies: bool,
 ) -> Option<u64> {
-    if shape.recurrence_present == 0 || shape.recurrence_full_attention_interval == 0 {
+    if shape.gdp != [0; 4]
+        || shape.recurrence_present == 0
+        || shape.recurrence_full_attention_interval == 0
+    {
         return None;
     }
     let size = |value: u64| usize::try_from(value).ok();
@@ -25628,6 +25631,7 @@ mod vector_table_tests {
 
     fn qwen38_27b() -> (ModelShape, RecurrenceShape) {
         let recurrence = RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -30679,6 +30683,7 @@ pub(crate) mod tests {
             context: 262_144,
             vocabulary: 248_320,
             recurrence: Some(tenta_core_types::RecurrenceShape {
+                gdp: None,
                 state: 128,
                 key_heads: 16,
                 value_heads: 48,
@@ -32209,6 +32214,7 @@ mod lossy_prototype_tests {
 
     fn qwen38() -> (ModelShape, RecurrenceShape) {
         let recurrence = RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -35110,6 +35116,7 @@ mod delta_convolution_tests {
     fn a_cards_runs_move_the_tile_and_keep_the_differences() {
         use crate::kernels::qwen::DELTA_CONV_ARGUMENT as AT;
         let recurrence = RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -35332,6 +35339,7 @@ mod attention_residency_tests {
 
     fn qwen38() -> (ModelShape, RecurrenceShape) {
         let recurrence = RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -37340,6 +37348,7 @@ mod seat_record_tests {
             vocabulary: 248_320,
             recurrence_present: 1,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 128,
             recurrence_key_heads: 16,
             recurrence_value_heads: 48,

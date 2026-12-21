@@ -66,8 +66,8 @@ pub use release_pin::{
 };
 // `TF-P02-055`: one shape for both model families, in the crate every engine can reach.
 pub use shape::{
-    AttentionWidths, KV_LAYOUT_MAX_LAYERS, KvLayout, LayerKind, LayerKv, ModelShape, MoeShape,
-    RecurrenceShape, StreamShape, truncation_is_exact,
+    AttentionWidths, GdpSchedule, KV_LAYOUT_MAX_LAYERS, KvLayout, LayerKind, LayerKv, ModelShape,
+    MoeShape, RecurrenceShape, StreamShape, truncation_is_exact,
 };
 pub use trust::{NoSecureClock, ProvisionedClock, RevocationEpoch, SecureClock, SecureTimestamp};
 pub use utf8::{Utf8Boundary, utf8_boundary};

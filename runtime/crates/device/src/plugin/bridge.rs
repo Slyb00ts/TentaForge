@@ -2208,6 +2208,7 @@ wire_struct!(ModelShapeRepr {
     stream: nested,
     kv_layout: nested,
     suppressed: nested,
+    gdp: words4,
 });
 
 wire_struct!(ModelSnapshotRepr {

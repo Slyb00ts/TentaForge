@@ -419,7 +419,11 @@ fn the_routed_stream_profile_is_kind_fourteen_on_schedule_class_five() {
         ResidentProfileKind::from_code(18),
         Ok(ResidentProfileKind::MuseGlimmerText)
     );
-    assert!(ResidentProfileKind::from_code(19).is_err());
+    assert_eq!(
+        ResidentProfileKind::from_code(19),
+        Ok(ResidentProfileKind::NemoChonkNano)
+    );
+    assert!(ResidentProfileKind::from_code(20).is_err());
     for code in 0..13 {
         let other = ResidentProfileKind::from_code(code).expect("registered kind");
         assert_ne!(other.schedule_class(), STREAM_SCHEDULE_CLASS, "kind {code}");
@@ -583,7 +587,7 @@ fn flash_next_metadata_round_trips_through_a_manifest() {
     .expect("decoded");
     assert_eq!(decoded, metadata);
     assert_eq!(decoded.shape, flash_next_shape());
-    // A class past 6 (VoxCPM2's speech-patch schedule since 2026-12-18) is refused by the manifest grammar.
+    // Nano owns class 7. A legacy profile cannot claim it.
     let mut class_seven = manifest;
     class_seven.schedule_class = 7;
     let class_seven = class_seven.with_derived_hashes().expect("rehashed");
@@ -790,6 +794,7 @@ fn qwen4_35b_a3b_shape() -> ModelShape {
         context: 1_048_576,
         vocabulary: 248_320,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 32,

@@ -116,6 +116,9 @@ pub use voxcpm2::*;
 #[path = "muse_glimmer.rs"]
 mod muse_glimmer;
 pub use muse_glimmer::*;
+#[path = "nemochonk.rs"]
+mod nemochonk;
+pub use nemochonk::*;
 
 /// The Qwen3-ASR profile's metadata version 7 (ADR-0016 amendment of 2026-11-05, TF-P02-104).
 #[path = "asr.rs"]
@@ -279,6 +282,8 @@ pub struct ResidentMetadata {
     pub vox: Option<VoxMetadata>,
     /// Metadata version 13's Muse Glimmer text block: present exactly under `muse-glimmer-text`.
     pub muse_glimmer: Option<MuseGlimmerMetadata>,
+    /// Version 14 binds one target GGUF or the ordered target pair.
+    pub nemochonk: Option<NemoChonkMetadata>,
     pub sources: Vec<ResidentMetadataSource>,
     pub layers: Vec<ResidentLayerMetadata>,
     pub head_source_index: u32,
@@ -305,6 +310,7 @@ impl ResidentMetadata {
             10 => GEMMA4_METADATA_DOMAIN,
             VOX_METADATA_VERSION => VOX_METADATA_DOMAIN,
             MUSE_GLIMMER_METADATA_VERSION => MUSE_GLIMMER_METADATA_DOMAIN,
+            NEMOCHONK_METADATA_VERSION => NEMOCHONK_METADATA_DOMAIN,
             2 => GEMMA_METADATA_DOMAIN,
             3 => SPEECH_METADATA_DOMAIN,
             4 => VOICE_METADATA_DOMAIN,
@@ -407,6 +413,9 @@ impl ResidentMetadata {
                 .as_ref()
                 .ok_or_else(|| refusal("metadata version 13 carries the Muse Glimmer text block"))?
                 .encode(&mut writer);
+        }
+        if let Some(block) = &self.nemochonk {
+            block.encode(&mut writer);
         }
         writer.u32(self.sources.len() as u32);
         for source in &self.sources {
@@ -533,6 +542,13 @@ impl ResidentMetadata {
                 reader.take(1)?;
                 MUSE_GLIMMER_METADATA_VERSION
             }
+            domain
+                if domain == RESIDENT_METADATA_DOMAIN
+                    && reader.bytes.get(reader.pos) == NEMOCHONK_METADATA_DOMAIN.last() =>
+            {
+                reader.take(1)?;
+                NEMOCHONK_METADATA_VERSION
+            }
             domain if domain == RESIDENT_METADATA_DOMAIN => 1,
             domain if domain == GEMMA_METADATA_DOMAIN => 2,
             domain if domain == SPEECH_METADATA_DOMAIN => 3,
@@ -555,7 +571,7 @@ impl ResidentMetadata {
         let wire_shape = decode_shape(&mut reader)?;
         let rope_base_bits = reader.u32()?;
         let rms_epsilon_bits = reader.u32()?;
-        let recurrence = match reader
+        let mut recurrence = match reader
             .take(1)?
             .first()
             .copied()
@@ -563,6 +579,7 @@ impl ResidentMetadata {
         {
             0 => None,
             1 => Some(RecurrenceShape {
+                gdp: None,
                 state: reader.u32()? as usize,
                 key_heads: reader.u32()? as usize,
                 value_heads: reader.u32()? as usize,
@@ -644,6 +661,16 @@ impl ResidentMetadata {
         } else {
             None
         };
+        let nemochonk = if metadata_version == NEMOCHONK_METADATA_VERSION {
+            let block = NemoChonkMetadata::decode(&mut reader)?;
+            recurrence
+                .as_mut()
+                .ok_or_else(|| refusal("missing Nano recurrence"))?
+                .gdp = Some(tenta_core_types::GdpSchedule::NanoPreview);
+            Some(block)
+        } else {
+            None
+        };
         let source_count = bounded_count(&mut reader, MAX_SOURCES, 152, "source")?;
         let mut sources = try_vec_with_capacity(source_count, "source allocation failed")?;
         for _ in 0..source_count {
@@ -700,7 +727,12 @@ impl ResidentMetadata {
                 moe: moe
                     .as_ref()
                     .map(MoeMetadata::moe_shape)
-                    .or(routed_stream.as_ref().map(StreamMetadata::moe_shape)),
+                    .or(routed_stream.as_ref().map(StreamMetadata::moe_shape))
+                    .or_else(|| {
+                        nemochonk
+                            .as_ref()
+                            .and_then(|_| ModelShape::nemochonk_nano().moe)
+                    }),
                 layers: wire_shape.layers,
                 hidden: wire_shape.hidden,
                 feed_forward: wire_shape.feed_forward,
@@ -729,6 +761,7 @@ impl ResidentMetadata {
             gemma4,
             vox,
             muse_glimmer,
+            nemochonk,
             sources,
             layers,
             head_source_index: reader.u32()?,
@@ -753,6 +786,15 @@ impl ResidentMetadata {
         let body = context.profile.decode_body()?;
         let profile_kind = body.profile_kind;
         validate_external_context(context, profile_kind)?;
+        if profile_kind == ResidentProfileKind::NemoChonkNano {
+            return nemochonk::validate(self, context);
+        }
+        if self.nemochonk.is_some()
+            || self.metadata_version == NEMOCHONK_METADATA_VERSION
+            || self.shape.recurrence.is_some_and(|r| r.gdp.is_some())
+        {
+            return Err(refusal("periodic metadata cannot encode GDP"));
+        }
         // The routed block (metadata version 6) belongs to `routed-experts` alone and a routed
         // shape to it and `qwen4-exp` (ADR-0016 amendments of 2026-11-05 and 2026-11-12).
         if profile_kind != ResidentProfileKind::RoutedExperts
@@ -978,7 +1020,10 @@ fn validate_external_context(
     profile: ResidentProfileKind,
 ) -> ExecutionArtifactResult<()> {
     // A Whisper GGML file is not a GGUF: it is admitted under its own domain.
-    let source_domain = if profile == ResidentProfileKind::WhisperEncoderDecoder {
+    let nano = profile == ResidentProfileKind::NemoChonkNano;
+    let source_domain = if nano && context.admitted_source.identity.domain().name() == "gguf-set" {
+        "gguf-set"
+    } else if profile == ResidentProfileKind::WhisperEncoderDecoder {
         WHISPER_SOURCE_DOMAIN
     } else if profile == ResidentProfileKind::PiperVits {
         VOICE_SOURCE_DOMAIN
@@ -990,7 +1035,7 @@ fn validate_external_context(
         || context.admitted_source.identity.domain().version() != 1
         || is_zero(context.admitted_source.identity.digest())
         || context.expected_model_snapshot.domain().name() != "model-snapshot"
-        || context.expected_model_snapshot.domain().version() != 1
+        || context.expected_model_snapshot.domain().version() != (if nano { 2 } else { 1 })
         || is_zero(context.expected_model_snapshot.digest())
         || context.expected_binding_schema.id.is_empty()
         || context.expected_binding_schema.version == 0
@@ -1116,6 +1161,7 @@ fn profile_shapes() -> ProfileShapes {
         context: 262144,
         vocabulary: 248320,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -1187,6 +1233,7 @@ fn profile_shapes() -> ProfileShapes {
         context: 262_144,
         vocabulary: 248_320,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads,
@@ -1360,6 +1407,7 @@ fn validate_shape(
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
+        | ResidentProfileKind::NemoChonkNano
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own shape rule"));
         }
@@ -1799,6 +1847,7 @@ fn expected_source(
             | ResidentProfileKind::Gemma4Text
             | ResidentProfileKind::VoxCpm2
             | ResidentProfileKind::MuseGlimmerText
+            | ResidentProfileKind::NemoChonkNano
             | ResidentProfileKind::Qwen3Asr => false,
         } {
         4
@@ -1917,6 +1966,7 @@ fn expected_source(
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
+        | ResidentProfileKind::NemoChonkNano
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own source rule"));
         }
@@ -2429,6 +2479,7 @@ fn expected_destination_encoding(
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
+        | ResidentProfileKind::NemoChonkNano
         | ResidentProfileKind::Qwen3Asr => {
             Err(refusal("source encoding is invalid for the profile"))
         }
@@ -2539,6 +2590,7 @@ fn expected_layer_kind(profile: ResidentProfileKind, ordinal: u32) -> u32 {
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
+        | ResidentProfileKind::NemoChonkNano
         | ResidentProfileKind::Qwen3Asr => u32::MAX,
     }
 }
@@ -2771,6 +2823,7 @@ fn validate_regions(
         | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
+        | ResidentProfileKind::NemoChonkNano
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own region rule"));
         }
@@ -2786,6 +2839,109 @@ fn validate_regions(
         }
     }
     Ok(())
+}
+
+/// Assemble the two canonical arenas for stored rows. Callers establish the
+/// family-specific layout and schedule before sharing this transcript.
+fn kept_rows_manifest(
+    metadata: &ResidentMetadata,
+    metadata_bytes: &[u8],
+    profile: &crate::ResidentProfile,
+    binding: &BindingSchemaExpectation,
+    leaves: Vec<Vec<crate::ChunkDigest>>,
+    layout: (u64, u64),
+    schedule_class: u32,
+) -> ExecutionArtifactResult<crate::ExecutionManifest> {
+    use crate::{ManifestTensorDescriptor, RegionDescriptor, SectionDescriptor, SpanDescriptor};
+    use sha2::{Digest, Sha256};
+    use tenta_core_types::SchemaId;
+    let derived = |name: &str, version: u32| -> ExecutionArtifactResult<ContentHash> {
+        Ok(ContentHash::new(
+            SchemaId::new(name, version).map_err(|_| refusal("a manifest schema is invalid"))?,
+            [0; 32],
+        ))
+    };
+    let (weight_length, metadata_offset) = layout;
+    if leaves.len() != metadata.sources.len() {
+        return Err(refusal("a source has no destination leaves"));
+    }
+    let metadata_length =
+        u64::try_from(metadata_bytes.len()).map_err(|_| refusal("metadata length"))?;
+    let spans = vec![
+        SpanDescriptor {
+            ordinal: 0,
+            kind: WEIGHTS_SPAN_KIND,
+            arena_offset: 0,
+            length: weight_length,
+            alignment: 256,
+            hash: derived("tentaforge-model-span", 2)?,
+        },
+        SpanDescriptor {
+            ordinal: 1,
+            kind: CONSTANTS_SPAN_KIND,
+            arena_offset: align_up(weight_length, 256)?,
+            length: metadata_offset
+                .checked_add(metadata_length)
+                .ok_or_else(|| refusal("constants span overflow"))?,
+            alignment: 256,
+            hash: derived("tentaforge-model-span", 2)?,
+        },
+    ];
+    let mut tensors = Vec::with_capacity(metadata.sources.len());
+    for (source, chunks) in metadata.sources.iter().zip(leaves) {
+        tensors.push(ManifestTensorDescriptor {
+            // the manifest's role is the generic rule's: an `F32` source is role 1
+            role: u32::from(source.source_encoding == 0),
+            name: source.name.clone(),
+            dimensions: source.source_dimensions.clone(),
+            encoding: source.destination_encoding,
+            span: source.destination_span,
+            offset: source.destination_offset,
+            length: source.destination_length,
+            alignment: source.destination_alignment,
+            chunks,
+            hash: derived("tentaforge-model-tensor", 2)?,
+            provenance: "gguf".to_owned(),
+        });
+    }
+    let metadata_hash = ContentHash::new(
+        SchemaId::new("tentaforge-model-section", 1)
+            .map_err(|_| refusal("metadata section schema is invalid"))?,
+        Sha256::digest(metadata_bytes).into(),
+    );
+    let regions = metadata
+        .regions
+        .iter()
+        .map(|region| RegionDescriptor {
+            ordinal: region.region_ordinal,
+            kind: region.region_kind,
+            section_start: 0,
+            section_count: 1,
+            state_role: region.state_role,
+            hash: metadata.model_snapshot_hash.clone(),
+        })
+        .collect();
+    crate::ExecutionManifest {
+        profile: profile.descriptor(),
+        model_snapshot_hash: metadata.model_snapshot_hash.clone(),
+        binding_schema_id: binding.id.clone(),
+        binding_schema_version: binding.version,
+        binding_schema_hash: binding.hash.clone(),
+        schedule_class,
+        schedule_hash: metadata_hash.clone(),
+        spans,
+        tensors,
+        sections: vec![SectionDescriptor {
+            kind: METADATA_SECTION_KIND,
+            span: 1,
+            offset: metadata_offset,
+            length: metadata_length,
+            alignment: 8,
+            hash: metadata_hash,
+        }],
+        regions,
+    }
+    .with_derived_hashes()
 }
 
 fn validate_manifest_descriptors(
@@ -3229,6 +3385,7 @@ fn expected_roles(profile: ResidentProfileKind, kind: u32) -> (&'static [u32], &
             | ResidentProfileKind::Gemma4Text
             | ResidentProfileKind::VoxCpm2
             | ResidentProfileKind::MuseGlimmerText
+            | ResidentProfileKind::NemoChonkNano
             | ResidentProfileKind::Qwen3Asr,
             _,
         ) => (&[], &[]),
@@ -3390,6 +3547,9 @@ fn encoded_metadata_len(metadata: &ResidentMetadata) -> ExecutionArtifactResult<
         .filter(|_| metadata.metadata_version == MUSE_GLIMMER_METADATA_VERSION)
     {
         // and version 13's
+        checked_add(&mut length, 1 + block.encoded_len())?;
+    }
+    if let Some(block) = &metadata.nemochonk {
         checked_add(&mut length, 1 + block.encoded_len())?;
     }
     if metadata.audio.is_some() && metadata.metadata_version == 7 {
@@ -3855,6 +4015,7 @@ mod tests {
         context: 262_144,
         vocabulary: 248_320,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 16,
@@ -3975,6 +4136,7 @@ mod tests {
                     context: 262144,
                     vocabulary: 248320,
                     recurrence: Some(RecurrenceShape {
+                        gdp: None,
                         state: 128,
                         key_heads: 16,
                         value_heads: 48,
@@ -4037,6 +4199,7 @@ mod tests {
             ResidentProfileKind::VoxCpm2 => {
                 panic!("VoxCPM2 has its own fixture (voxcpm2_tests)")
             }
+            ResidentProfileKind::NemoChonkNano => panic!("Nano requires its own fixture"),
             ResidentProfileKind::MuseGlimmerText => {
                 panic!("Muse Glimmer text has its own fixture (muse_glimmer_tests)")
             }
@@ -4166,6 +4329,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            nemochonk: None,
             muse_glimmer: None,
             moe: None,
             model_snapshot_hash: model_snapshot_hash.clone(),
@@ -4538,6 +4702,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            nemochonk: None,
             muse_glimmer: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 43),
@@ -5156,6 +5321,7 @@ mod tests {
         );
         let mut recurrent = metadata.clone();
         recurrent.shape.recurrence = Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -5223,6 +5389,7 @@ mod tests {
             kv_heads: 4,
             kv_elements: 1024,
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 value_heads: 32,
                 ..QWEN35_0_8B_SHAPE.recurrence.expect("a recurrence")
             }),
@@ -5524,6 +5691,7 @@ mod tests {
             |metadata| metadata.shape.rotary_dim = 32,
             |metadata| {
                 metadata.shape.recurrence = Some(RecurrenceShape {
+                    gdp: None,
                     state: 128,
                     key_heads: 16,
                     value_heads: 48,

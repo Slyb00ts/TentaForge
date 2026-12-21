@@ -789,6 +789,11 @@ pub(crate) fn gemma4_engine_of(
 
 /// The engine shape a placement shape names, or the reason the engine does not run it.
 pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> {
+    if shape.gdp != [0; 4] {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "GDP requires dedicated placement",
+        ));
+    }
     if let Some(layered) = layered_engine_shape(shape) {
         return layered;
     }
@@ -2689,6 +2694,7 @@ pub(crate) fn shape_repr_of(engine: &EngineShape) -> ModelShapeRepr {
         vocabulary: u64::from(engine.vocabulary),
         recurrence_present: u32::from(!dense),
         recurrence_reserved: 0,
+        gdp: [0; 4],
         recurrence_state: u64::from(engine.width),
         recurrence_key_heads: u64::from(engine.key_heads),
         recurrence_value_heads: u64::from(engine.value_heads),
@@ -2754,6 +2760,13 @@ pub(crate) fn voxcpm2_cache_falls_back(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn periodic_placement_refuses_gdp_even_with_a_forged_interval() {
+        let mut shape = ModelShapeRepr::nemochonk_nano();
+        assert!(engine_shape(&shape).is_err());
+        shape.recurrence_full_attention_interval = 4;
+        assert!(engine_shape(&shape).is_err());
+    }
 
     /// **A Gemma 4 pool's tables past its first lane are priced as host memory, nothing for one lane**: E2B's lanes, eight
     /// seats of 2,049 blocks: the shared table's rows of the further lanes (a slack entry a row) and the engine's mirror of
@@ -2874,6 +2887,7 @@ mod tests {
             vocabulary: 248_320,
             recurrence_present: 1,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 128,
             recurrence_key_heads: 16,
             recurrence_value_heads: 48,
@@ -3463,6 +3477,7 @@ mod tests {
             vocabulary: 51_865,
             recurrence_present: 0,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 0,
             recurrence_key_heads: 0,
             recurrence_value_heads: 0,
@@ -3543,6 +3558,7 @@ mod tests {
             vocabulary: 5120,
             recurrence_present: 0,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 0,
             recurrence_key_heads: 0,
             recurrence_value_heads: 0,

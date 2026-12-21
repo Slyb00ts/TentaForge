@@ -642,6 +642,9 @@ fn expected_shape(bytes: &mut Vec<u8>, value: super::repr::ModelShapeRepr) {
     for id in value.suppressed.ids {
         bytes.extend_from_slice(&id.to_le_bytes());
     }
+    for word in value.gdp {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
 }
 
 fn expected_snapshot(bytes: &mut Vec<u8>, value: ModelSnapshotRepr) {
@@ -774,7 +777,7 @@ fn abi9_model_operations_match_independent_wire_bytes_and_fixed_totals() {
                 expected_snapshot(bytes, snapshot);
                 expected_policy(bytes, policy);
             });
-            (actual.finish().expect("begin request"), expected, 1412)
+            (actual.finish().expect("begin request"), expected, 1444)
         },
         {
             let mut actual = Encoder::with_opcode(Opcode::WriteModelChunk);
@@ -959,10 +962,10 @@ fn abi9_model_operations_match_independent_wire_bytes_and_fixed_totals() {
             )
         },
     ];
-    let request_bodies = [264, 1412, 204, 128, 128, 112, 180, 112, 112];
+    let request_bodies = [264, 1444, 204, 128, 128, 112, 180, 112, 112];
     let reply_bodies = [292, 40, 0, 16, 0, 0, 16, 40, 0];
-    let payload_totals = [564, 1460, 212, 152, 136, 120, 204, 160, 120];
-    let framed_totals = [572, 1468, 220, 160, 144, 128, 212, 168, 128];
+    let payload_totals = [564, 1492, 212, 152, 136, 120, 204, 160, 120];
+    let framed_totals = [572, 1500, 220, 160, 144, 128, 212, 168, 128];
     for (
         index,
         (
@@ -2071,9 +2074,9 @@ fn model_load_capability_echoes_profile_and_rejects_invalid_rows() {
             value
         },
         {
-            // a class past the routed-stream schedule (class 5) is no class a row may name
+            // a class past the Nano schedule (class 7) is no class a row may name
             let mut value = valid;
-            value.supported_schedule_classes |= 1 << 7;
+            value.supported_schedule_classes |= 1 << 8;
             value
         },
         {
@@ -3305,7 +3308,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(89),
+        supported: AbiVersion(90),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3494,7 +3497,9 @@ fn abi33_refuses_other_versions() {
         ("v87, 2512 bytes", with(87, 2512), mismatch(87)),
         ("v88, 2464 bytes", with(88, 2464), mismatch(88)),
         ("v88, 2512 bytes", with(88, 2512), mismatch(88)),
-        ("v89, 2464 bytes", with(89, 2464), size_mismatch(2464)),
+        ("v89, 2464 bytes", with(89, 2464), mismatch(89)),
+        ("v89, 2512 bytes", with(89, 2512), mismatch(89)),
+        ("v90, 2464 bytes", with(90, 2464), size_mismatch(2464)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3530,7 +3535,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(89, 2512).admit(), Ok(()));
+    assert_eq!(with(90, 2512).admit(), Ok(()));
 }
 
 #[test]
@@ -4936,8 +4941,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 89);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(89));
+    assert_eq!(PLUGIN_ABI_VERSION, 90);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(90));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -4978,8 +4983,8 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("ModelLoadHandle", 16, 8),
         ("ModelHandle", 16, 8),
         ("WorkspaceHandle", 16, 8),
-        ("ModelShapeRepr", 520, 8),
-        ("ModelSnapshotRepr", 1152, 8),
+        ("ModelShapeRepr", 552, 8),
+        ("ModelSnapshotRepr", 1184, 8),
         ("WorkspacePolicyRepr", 72, 8),
         ("ModelLoadWorkspacePairRepr", 40, 8),
         ("WorkspaceCapacityRepr", 40, 8),
@@ -29056,8 +29061,27 @@ fn seat_image_representations_round_trip_on_the_wire() {
     decoder.expect_end().expect("nothing left over");
 }
 
+#[test]
+fn nano_gdp_crosses_the_bridge_as_four_complete_words() {
+    let shape = super::repr::ModelShapeRepr::nemochonk_nano();
+    let mut encoder = Encoder::new();
+    shape.encode(&mut encoder);
+    let bytes = encoder.finish().expect("shape");
+    let mut expected = Vec::new();
+    expected_shape(&mut expected, shape);
+    assert_eq!(bytes, expected);
+    assert_eq!(bytes.len(), 552);
+    for end in 520..552 {
+        let mut decoder = Decoder::new(&bytes[..end]);
+        assert!(super::repr::ModelShapeRepr::decode(&mut decoder).is_err());
+    }
+    let mut decoder = Decoder::new(&bytes);
+    assert_eq!(super::repr::ModelShapeRepr::decode(&mut decoder), Ok(shape));
+    decoder.expect_end().expect("complete shape");
+}
+
 /// **The key/value layout block crosses the worker bridge word for word** (ABI 75): a two-kind shape encodes into the
-/// shape's 520 bytes of words in their laid-out order, decodes to itself, and a load snapshot that carries it stays
+/// shape's 552 bytes of words in their laid-out order, decodes to itself, and a load snapshot that carries it stays
 /// far below the bridge's 64 MiB + 4 KiB payload cap.
 #[test]
 fn the_kv_layout_block_round_trips_on_the_wire() {

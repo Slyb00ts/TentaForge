@@ -787,6 +787,7 @@ pub const fn flash_next_shape() -> ModelShape {
         context: 262_144,
         vocabulary: 248_320,
         recurrence: Some(RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -2350,6 +2351,7 @@ pub fn stream_stored_resident_metadata(
         post_norm: None,
         gemma4: None,
         vox: None,
+        nemochonk: None,
         muse_glimmer: None,
         head_source_index: index_of(&sources, STORED_HEAD)?,
         output_norm_source_index: index_of(&sources, STORED_OUTPUT_NORM)?,
@@ -2453,6 +2455,7 @@ pub fn stream_resident_metadata(
         post_norm: None,
         gemma4: None,
         vox: None,
+        nemochonk: None,
         muse_glimmer: None,
         head_source_index: index_of(&sources, "lm_head.weight")?,
         output_norm_source_index: index_of(&sources, "hyper_connection_mixer.hc_norm.weight")?,

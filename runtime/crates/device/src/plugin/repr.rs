@@ -371,7 +371,8 @@ impl ModelArtifactLoadCapabilityRepr {
     /// first that computes it (ADR-0068 amendment of 2026-12-08, TF-P02-140), and 6 VoxCPM2's
     /// speech-patches schedule, with the Apple GPU's engine the first (ADR-0016 amendment of 2026-12-18,
     /// ADR-0071).
-    pub const KNOWN_SCHEDULE_CLASSES: u64 = 0b111_1111;
+    /// Class 7 is reserved for the Nano Preview hybrid.
+    pub const KNOWN_SCHEDULE_CLASSES: u64 = 0xff;
     /// The most tickets any backend may keep live on one executable (ABI 36).
     pub const MAX_IN_FLIGHT_LIMIT: u32 = 64;
 
@@ -487,6 +488,9 @@ pub struct ModelShapeRepr {
     /// `tokenizer.ggml.suppress_tokens` or a release's `generation_config.json` `suppress_tokens`; none for a file that
     /// names none.
     pub suppressed: SuppressedTokensRepr,
+    /// ABI 90. Sparse layer bits, GDP value width, corrections and streams.
+    /// All four words are zero for periodic and dense shapes.
+    pub gdp: [u64; 4],
 }
 
 /// **The tokens a model's picks never answer** as they cross the boundary (ABI 85, ADR-0013 amendment of 2026-12-17 on a
@@ -930,11 +934,60 @@ impl StreamShapeRepr {
 }
 
 impl ModelShapeRepr {
+    /// Canonical ABI 90 shape. A shape match alone is insufficient to
+    /// authorize a load. The profile, metadata and source bindings must agree.
+    #[must_use]
+    pub fn nemochonk_nano() -> Self {
+        let shape = tenta_core_types::ModelShape::nemochonk_nano();
+        let recurrence = shape.recurrence;
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            layers: shape.layers as u64,
+            hidden: shape.hidden as u64,
+            feed_forward: shape.feed_forward as u64,
+            query_heads: shape.query_heads as u64,
+            kv_heads: shape.kv_heads as u64,
+            head_dim: shape.head_dim as u64,
+            kv_elements: shape.kv_elements as u64,
+            rotary_dim: shape.rotary_dim as u64,
+            rope_base_bits: shape.rope_base.to_bits(),
+            epsilon_bits: shape.epsilon.to_bits(),
+            context: shape.context as u64,
+            vocabulary: shape.vocabulary as u64,
+            recurrence_present: u32::from(recurrence.is_some()),
+            recurrence_reserved: 0,
+            recurrence_state: recurrence.map_or(0, |r| r.state as u64),
+            recurrence_key_heads: recurrence.map_or(0, |r| r.key_heads as u64),
+            recurrence_value_heads: recurrence.map_or(0, |r| r.value_heads as u64),
+            recurrence_conv_kernel: recurrence.map_or(0, |r| r.conv_kernel as u64),
+            recurrence_full_attention_interval: recurrence
+                .map_or(0, |r| r.full_attention_interval as u64),
+            moe: MoeShapeRepr::of(shape.moe.as_ref()),
+            stream: StreamShapeRepr::NONE,
+            kv_layout: KvLayoutRepr::NONE,
+            suppressed: SuppressedTokensRepr::NONE,
+            gdp: recurrence
+                .and_then(|r| r.gdp)
+                .map_or([0; 4], tenta_core_types::GdpSchedule::words),
+        }
+    }
+
+    /// The dedicated shape boundary for a Nano-capable consumer. Periodic
+    /// engines continue to reject this shape through admit_for.
+    pub fn admit_nemochonk(&self, function: GroupFunction) -> PluginResult<()> {
+        if *self == Self::nemochonk_nano() {
+            Ok(())
+        } else {
+            Err(PluginRefusal::MalformedBuffer { function })
+        }
+    }
+
     /// **Whether this shape is exactly `shape`**: every dimension, the rotary base and the epsilon bits, and no recurrence or routed block. The one comparison the
     /// placement words (asked before any load, with a shape and no profile) and the host use to recognise a closed profile shape.
     #[must_use]
     pub fn is_exactly(&self, shape: &tenta_core_types::ModelShape) -> bool {
-        shape.recurrence.is_none()
+        self.gdp == [0; 4]
+            && shape.recurrence.is_none()
             && shape.moe.is_none()
             && shape.stream.is_none()
             && self.recurrence_present == 0
@@ -993,6 +1046,9 @@ impl ModelShapeRepr {
                 .kv_heads
                 .checked_mul(self.head_dim)
                 .is_none_or(|kv_elements| kv_elements != self.kv_elements)
+            // The common placement paths price only periodic or dense shapes.
+            // A GDP implementation must use dedicated profile admission.
+            || self.gdp != [0; 4]
             || self.recurrence_present > 1
             || self.recurrence_reserved != 0
         {

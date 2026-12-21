@@ -14839,6 +14839,7 @@ mod tests {
                 vocabulary: 8,
                 recurrence_present: 0,
                 recurrence_reserved: 0,
+                gdp: [0; 4],
                 recurrence_state: 0,
                 recurrence_key_heads: 0,
                 recurrence_value_heads: 0,
@@ -15783,6 +15784,7 @@ mod tests {
                 context: 64,
                 vocabulary: 8,
                 recurrence: Some(RecurrenceShape {
+                    gdp: None,
                     state: 64,
                     key_heads: 2,
                     value_heads: 4,
@@ -15794,6 +15796,7 @@ mod tests {
             head_norms: true,
             rope_table: None,
             recurrence: RecurrenceShape {
+                gdp: None,
                 state: 64,
                 key_heads: 2,
                 value_heads: 4,

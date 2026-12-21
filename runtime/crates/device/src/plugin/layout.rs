@@ -382,8 +382,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 222] = [
     pinned("ModelLoadHandle", 16, 8),
     pinned("ModelHandle", 16, 8),
     pinned("WorkspaceHandle", 16, 8),
-    pinned("ModelShapeRepr", 520, 8),
-    pinned("ModelSnapshotRepr", 1152, 8),
+    pinned("ModelShapeRepr", 552, 8),
+    pinned("ModelSnapshotRepr", 1184, 8),
     pinned("WorkspacePolicyRepr", 72, 8),
     pinned("ModelLoadWorkspacePairRepr", 40, 8),
     pinned("WorkspaceCapacityRepr", 40, 8),
@@ -574,6 +574,35 @@ mod tests {
     use crate::plugin::error::PluginRefusal;
     use crate::plugin::groups::GroupFunction;
 
+    #[test]
+    fn nano_shape_has_one_encoding_and_never_enters_periodic_placement() {
+        let canonical = ModelShapeRepr::nemochonk_nano();
+        let check = |s: &ModelShapeRepr| s.admit_nemochonk(GroupFunction::BeginModelLoad);
+        assert!(check(&canonical).is_ok());
+        assert_eq!(canonical.gdp[0].count_ones(), 8);
+        assert_eq!(&canonical.gdp[1..], &[64, 3, 3]);
+        assert!(canonical.admit().is_err());
+        assert!(check(&recurrent_shape()).is_err());
+        for i in 0..4 {
+            let mut changed = canonical;
+            changed.gdp[i] ^= 1;
+            assert!(check(&changed).is_err());
+            let mut periodic = recurrent_shape();
+            periodic.gdp[i] = 1;
+            assert!(periodic.admit().is_err());
+        }
+        let mut old = canonical;
+        old.struct_size -= 32;
+        assert!(check(&old).is_err());
+        let mut changed = canonical;
+        changed.rope_base_bits = (-0.0f32).to_bits();
+        assert!(check(&changed).is_err());
+        let mut interval = canonical;
+        interval.recurrence_full_attention_interval = 5;
+        assert!(check(&interval).is_err());
+        assert!(interval.admit().is_err());
+    }
+
     fn dense_shape() -> ModelShapeRepr {
         ModelShapeRepr {
             struct_size: std::mem::size_of::<ModelShapeRepr>(),
@@ -591,6 +620,7 @@ mod tests {
             vocabulary: 4096,
             recurrence_present: 0,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 0,
             recurrence_key_heads: 0,
             recurrence_value_heads: 0,
@@ -644,7 +674,7 @@ mod tests {
     #[test]
     fn abi9_representations_have_independent_c_layouts() {
         // ABI 75 appends the key/value layout block: 336 -> 448 bytes; ABI 85 the suppressed tokens: 448 -> 520.
-        assert_eq!(std::mem::size_of::<ModelShapeRepr>(), 520);
+        assert_eq!(std::mem::size_of::<ModelShapeRepr>(), 552);
         assert_eq!(std::mem::align_of::<ModelShapeRepr>(), 8);
         assert_eq!(std::mem::offset_of!(ModelShapeRepr, struct_size), 0);
         assert_eq!(std::mem::offset_of!(ModelShapeRepr, layers), 8);
@@ -682,7 +712,7 @@ mod tests {
             136
         );
 
-        assert_eq!(std::mem::size_of::<ModelSnapshotRepr>(), 1152);
+        assert_eq!(std::mem::size_of::<ModelSnapshotRepr>(), 1184);
         assert_eq!(std::mem::align_of::<ModelSnapshotRepr>(), 8);
         assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, struct_size), 0);
         assert_eq!(
@@ -698,17 +728,17 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, shape), 344);
         assert_eq!(
             std::mem::offset_of!(ModelSnapshotRepr, pinned_model_hash),
-            864
+            896
         );
         assert_eq!(
             std::mem::offset_of!(ModelSnapshotRepr, pinned_processors_hash),
-            936
+            968
         );
         assert_eq!(
             std::mem::offset_of!(ModelSnapshotRepr, pinned_configuration_hash),
-            1008
+            1040
         );
-        assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, snapshot_hash), 1080);
+        assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, snapshot_hash), 1112);
 
         assert_eq!(std::mem::size_of::<WorkspacePolicyRepr>(), 72);
         assert_eq!(std::mem::align_of::<WorkspacePolicyRepr>(), 8);
@@ -2729,6 +2759,7 @@ mod tests {
         use std::mem::{offset_of, size_of};
         assert_eq!(size_of::<SuppressedTokensRepr>(), 72);
         assert_eq!(offset_of!(ModelShapeRepr, suppressed), 448);
+        assert_eq!(offset_of!(ModelShapeRepr, gdp), 520);
         assert_eq!(offset_of!(SuppressedTokensRepr, count), 0);
         assert_eq!(offset_of!(SuppressedTokensRepr, reserved), 4);
         assert_eq!(offset_of!(SuppressedTokensRepr, ids), 8);

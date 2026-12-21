@@ -364,6 +364,9 @@ pub fn stage_layers_of_manifest(
         .map_err(|error| io::Error::other(format!("the manifest: {error}")))?;
     let layers = usize::try_from(shape.layers)
         .map_err(|_| io::Error::other("a layer count past the host"))?;
+    if shape.gdp != [0; 4] {
+        return Err(io::Error::other("GDP requires a dedicated stage schedule"));
+    }
     let interval = shape.recurrence_full_attention_interval;
     let mut staged: Vec<StageLayer> = (0..layers)
         .map(|layer| StageLayer {
@@ -1323,6 +1326,17 @@ mod tests {
         manifest_of(qwen38_tensors(), 1)
     }
 
+    #[test]
+    fn gdp_requires_an_explicit_stage_schedule() {
+        let manifest = qwen38_manifest();
+        let mut shape = tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano();
+        for interval in [0, 4] {
+            shape.recurrence_full_attention_interval = interval;
+            let error = stage_layers_of_manifest(&manifest, &shape).unwrap_err();
+            assert!(error.to_string().contains("GDP"));
+        }
+    }
+
     /// Qwen 3.8's shape at the test table's width, as the ABI carries it.
     fn qwen38_shape() -> tenta_device::plugin::repr::ModelShapeRepr {
         tenta_device::plugin::repr::ModelShapeRepr {
@@ -1341,6 +1355,7 @@ mod tests {
             vocabulary: 1_000,
             recurrence_present: 1,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 128,
             recurrence_key_heads: 2,
             recurrence_value_heads: 4,

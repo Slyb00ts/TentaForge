@@ -26,9 +26,40 @@ pub enum LayerKind {
     GatedRecurrence,
 }
 
+/// A closed, non-periodic GDP schedule. A decoder must match all four
+/// shape words before constructing this value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdpSchedule {
+    NanoPreview,
+}
+
+impl GdpSchedule {
+    /// Sparse layer bits, value width, corrections per token, residual streams.
+    #[must_use]
+    pub const fn words(self) -> [u64; 4] {
+        match self {
+            Self::NanoPreview => [
+                (1 << 3)
+                    | (1 << 7)
+                    | (1 << 12)
+                    | (1 << 17)
+                    | (1 << 22)
+                    | (1 << 27)
+                    | (1 << 32)
+                    | (1 << 36),
+                64,
+                3,
+                3,
+            ],
+        }
+    }
+}
+
 /// The widths a gated linear recurrence needs, present exactly when the file declares them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecurrenceShape {
+    /// An explicit GDP schedule replaces the periodic interval.
+    pub gdp: Option<GdpSchedule>,
     /// Elements of one recurrent head's state.
     pub state: usize,
     /// Heads of the key stream.
@@ -37,23 +68,32 @@ pub struct RecurrenceShape {
     pub value_heads: usize,
     /// Taps of the causal convolution in front of the recurrence.
     pub conv_kernel: usize,
-    /// One in this many layers is full attention; the rest are recurrent. Every producer refuses
-    /// zero; should one reach a shape anyway, [`RecurrenceShape::attends`] is the one place that
-    /// decides what it means (no full-attention layer), so no reader divides by it.
+    /// One in this many layers is attention. Zero is reserved for explicit GDP.
     pub full_attention_interval: usize,
 }
 
 impl RecurrenceShape {
-    /// Whether block `layer` is full attention: every `full_attention_interval`-th block, counted
-    /// from one. An interval of zero names no full-attention block (and never divides).
+    /// Whether this block attends according to the explicit mask or periodic schedule.
     #[must_use]
     pub const fn attends(&self, layer: usize) -> bool {
-        (layer + 1).is_multiple_of(self.full_attention_interval)
+        if let Some(schedule) = self.gdp {
+            return layer < 64 && schedule.words()[0] & (1_u64 << layer) != 0;
+        }
+        self.full_attention_interval != 0
+            && layer % self.full_attention_interval == self.full_attention_interval - 1
     }
 
     /// How many of `layers` blocks [`RecurrenceShape::attends`] answers true for.
     #[must_use]
     pub const fn attention_layers(&self, layers: usize) -> usize {
+        if let Some(schedule) = self.gdp {
+            let prefix = if layers >= 64 {
+                u64::MAX
+            } else {
+                (1_u64 << layers) - 1
+            };
+            return (schedule.words()[0] & prefix).count_ones() as usize;
+        }
         match layers.checked_div(self.full_attention_interval) {
             Some(count) => count,
             None => 0,
@@ -63,6 +103,12 @@ impl RecurrenceShape {
     /// Channels the convolution covers: the value stream and both key streams.
     #[must_use]
     pub const fn conv_channels(&self) -> usize {
+        if let Some(schedule) = self.gdp {
+            let [_, value, corrections, _] = schedule.words();
+            return self.key_heads * self.state
+                + corrections as usize
+                    * (self.key_heads * self.state + self.value_heads * value as usize);
+        }
         self.value_heads * self.state + 2 * self.key_heads * self.state
     }
 }
@@ -365,6 +411,44 @@ pub struct ModelShape {
 }
 
 impl ModelShape {
+    /// Closed logical geometry of the Nano Preview target (ADR-0013, ABI 90).
+    #[must_use]
+    pub const fn nemochonk_nano() -> Self {
+        Self {
+            layers: 40,
+            hidden: 3072,
+            feed_forward: 12288,
+            query_heads: 16,
+            kv_heads: 1,
+            head_dim: 256,
+            kv_elements: 256,
+            rotary_dim: 0,
+            rope_base: 0.0,
+            epsilon: 1e-5,
+            context: 1048576,
+            vocabulary: 262144,
+            recurrence: Some(RecurrenceShape {
+                gdp: Some(GdpSchedule::NanoPreview),
+                state: 128,
+                key_heads: 24,
+                value_heads: 24,
+                conv_kernel: 4,
+                full_attention_interval: 0,
+            }),
+            moe: Some(MoeShape {
+                expert_count: 512,
+                top_k: 10,
+                expert_width: 4096,
+                shared_experts: 1,
+                shared_width: 4096,
+                moe_layers: 28,
+                shared_gate: false,
+            }),
+            kv_layout: None,
+            stream: None,
+        }
+    }
+
     /// What block `layer` is made of.
     ///
     /// A model with no recurrence answers `FullAttention` for every layer, which is the arm that
@@ -494,6 +578,7 @@ mod tests {
     fn a_recurrent_seat_is_cut_to_zero_or_to_what_it_holds() {
         let dense = shape(None);
         let mixed = shape(Some(RecurrenceShape {
+            gdp: None,
             state: 4,
             key_heads: 1,
             value_heads: 1,
@@ -517,6 +602,7 @@ mod tests {
         for layers in 0..=12 {
             for interval in 0..=5 {
                 let mut mixed = shape(Some(RecurrenceShape {
+                    gdp: None,
                     state: 4,
                     key_heads: 1,
                     value_heads: 1,
@@ -615,6 +701,7 @@ mod tests {
         assert_eq!(dense.kv_elements_per_position(), 16);
         assert_eq!(dense.layer_kv(2).map(|kv| kv.widths.rotated_pairs), Some(2));
         let mixed = shape(Some(RecurrenceShape {
+            gdp: None,
             state: 4,
             key_heads: 1,
             value_heads: 1,
@@ -624,4 +711,23 @@ mod tests {
         assert_eq!(mixed.layer_kv(0), None);
         assert_eq!(mixed.kv_layers(), mixed.attention_layers());
     }
+}
+
+#[test]
+fn nano_explicit_sparse_indices_and_gdp_history_are_exact() {
+    let shape = ModelShape::nemochonk_nano();
+    let recurrence = shape.recurrence.unwrap();
+    let sparse = [3, 7, 12, 17, 22, 27, 32, 36];
+    for layer in 0..=65 {
+        assert_eq!(recurrence.attends(layer), sparse.contains(&layer));
+        assert_eq!(
+            recurrence.attention_layers(layer),
+            sparse.iter().filter(|&&i| i < layer).count()
+        );
+        assert_eq!(shape.layer_kv(layer).is_some(), sparse.contains(&layer));
+    }
+    assert_eq!(shape.attention_layers(), 8);
+    assert_eq!(shape.kv_elements_per_position(), 2048);
+    assert_eq!(recurrence.conv_channels(), 16896);
+    assert!(!shape.rewinds());
 }

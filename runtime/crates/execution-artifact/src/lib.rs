@@ -76,7 +76,8 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 2;
 /// encoder-decoder speech schedule (ADR-0016 amendment of 2026-10-27), 3 the voice schedule (ADR-0016 amendment of
 /// 2026-11-01), 4 the routed-experts schedule (ADR-0016 amendment of 2026-11-05), 5 the routed-stream
 /// schedule (ADR-0016 amendment of 2026-11-12), 6 the speech-patch schedule (ADR-0016 amendment of 2026-12-18, VoxCPM2).
-pub const MAX_SCHEDULE_CLASS: u32 = 6;
+/// Class 7 is the Nano Preview hybrid (ADR-0013 amendment of 2026-12-21).
+pub const MAX_SCHEDULE_CLASS: u32 = 7;
 /// The state roles a region may name: up to 3 as before, and 4 the cross region of an
 /// encoder-decoder (ADR-0016 amendment of 2026-10-27).
 pub const MAX_STATE_ROLE: u32 = 4;
@@ -585,6 +586,13 @@ impl ExecutionManifest {
         }
         if self.schedule_class > MAX_SCHEDULE_CLASS {
             return Err(refusal("unknown schedule class"));
+        }
+        if self.schedule_class == 7 || self.profile.name == NEMOCHONK_PROFILE_NAME {
+            if self.schedule_class != 7 || self.profile.name != NEMOCHONK_PROFILE_NAME {
+                return Err(refusal("Nano schedule requires the Nano profile"));
+            }
+            lookup_resident_profile(&self.profile)?;
+            check_schema_version(&self.model_snapshot_hash, "model-snapshot", 2)?;
         }
         for (i, s) in self.spans.iter().enumerate() {
             if s.ordinal as usize != i
@@ -1100,6 +1108,8 @@ pub enum ResidentProfileKind {
     /// 13 carries the model's constants and the per-layer table. Gemma 4's text schedule (class 1) with no recurrence.
     /// Kind 18.
     MuseGlimmerText,
+    /// Nano Preview target, GDP and sparse attention in explicit layer order.
+    NemoChonkNano,
 }
 
 impl ResidentProfileKind {
@@ -1123,6 +1133,7 @@ impl ResidentProfileKind {
             Self::Gemma4Text => 16,
             Self::VoxCpm2 => 17,
             Self::MuseGlimmerText => 18,
+            Self::NemoChonkNano => 19,
         }
     }
 
@@ -1146,6 +1157,7 @@ impl ResidentProfileKind {
             16 => Ok(Self::Gemma4Text),
             17 => Ok(Self::VoxCpm2),
             18 => Ok(Self::MuseGlimmerText),
+            19 => Ok(Self::NemoChonkNano),
             _ => Err(refusal("resident profile kind is unknown")),
         }
     }
@@ -1168,7 +1180,8 @@ impl ResidentProfileKind {
             | Self::PostNormEncoder
             | Self::Gemma4Text
             | Self::VoxCpm2
-            | Self::MuseGlimmerText => false,
+            | Self::MuseGlimmerText
+            | Self::NemoChonkNano => false,
             Self::Qwen38Mixed | Self::Qwen36Nvfp4Mixed | Self::Qwen35Hybrid | Self::Qwen38Mxfp4 => {
                 true
             }
@@ -1192,6 +1205,7 @@ impl ResidentProfileKind {
                 | Self::Gemma4Text
                 | Self::VoxCpm2
                 | Self::MuseGlimmerText
+                | Self::NemoChonkNano
         )
     }
 
@@ -1214,6 +1228,7 @@ impl ResidentProfileKind {
             | Self::Gemma4Text
             // Muse Glimmer's causal decoder: Gemma 4's text schedule (ADR-0016 amendment of 2026-12-19)
             | Self::MuseGlimmerText => 1,
+            Self::NemoChonkNano => 7,
             // The encoder-decoder speech schedule (ADR-0060), which the vision tower shares
             // (ADR-0065 §1).
             Self::WhisperEncoderDecoder | Self::QwenVisionTower | Self::Qwen3Asr => 2,
@@ -1453,8 +1468,29 @@ impl ResidentProfile {
     }
 }
 
-pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 20]> {
-    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 20]>> =
+pub const NEMOCHONK_PROFILE_NAME: &str = "nemochonk-nano";
+const NEMOCHONK_PROFILE_HASH: &str =
+    "b733dd4f8816e0454c803b478709a1676249bffef5b1aa0ea624e2734f3e8aa4";
+/// GGML type, resident encoding, elements and bytes per block in ADR-0013 order.
+const NEMOCHONK_FORMATS: [(u32, u32, u32, u32); 14] = [
+    (0, 0, 1, 4),
+    (8, 9, 32, 34),
+    (12, 3, 256, 144),
+    (13, 120, 256, 176),
+    (14, 4, 256, 210),
+    (16, 148, 256, 66),
+    (17, 150, 256, 74),
+    (18, 154, 256, 98),
+    (19, 158, 256, 50),
+    (21, 156, 256, 110),
+    (22, 152, 256, 82),
+    (23, 132, 256, 136),
+    (30, 1, 1, 2),
+    (39, 180, 32, 17),
+];
+
+pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 21]> {
+    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 21]>> =
         std::sync::OnceLock::new();
     PROFILES
         .get_or_init(|| {
@@ -1694,6 +1730,13 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     body_hash: profile_hash(MUSE_GLIMMER_TEXT_PROFILE_HASH)?,
                     schema_ref: profile_schema_ref()?,
                 },
+                ResidentProfile {
+                    name: NEMOCHONK_PROFILE_NAME,
+                    version: 1,
+                    body: fixed_profile_body(ResidentProfileKind::NemoChonkNano)?,
+                    body_hash: profile_hash(NEMOCHONK_PROFILE_HASH)?,
+                    schema_ref: profile_schema_ref()?,
+                },
             ])
         })
         .as_ref()
@@ -1721,6 +1764,24 @@ fn profile_recipe(profile_kind: ResidentProfileKind) -> (u32, Vec<ResidentFormat
         ResidentProfileKind::Gemma4Text => (16, gemma4_format_recipes()),
         ResidentProfileKind::VoxCpm2 => (17, vox_format_recipes()),
         ResidentProfileKind::MuseGlimmerText => (18, muse_glimmer_format_recipes()),
+        ResidentProfileKind::NemoChonkNano => (
+            19,
+            NEMOCHONK_FORMATS
+                .iter()
+                .map(|&(_, code, e, b)| ResidentFormatRecipe {
+                    source_encoding: code,
+                    destination_encoding: code,
+                    block_elements: e,
+                    block_bytes: b,
+                    interleave_rows: 1,
+                    row_padding_multiple: 1,
+                    scale_prefix_bytes: 0,
+                    value_bytes: b,
+                    padding_byte: 0,
+                    group_shift: 0,
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -2813,7 +2874,7 @@ mod tests {
     #[test]
     fn resident_profile_goldens_decode_with_all_fixed_fields() {
         let profiles = resident_profiles().expect("fixed profile registry");
-        assert_eq!(profiles.len(), 20);
+        assert_eq!(profiles.len(), 21);
         let expected = [
             (
                 "amd-dense-native",
@@ -2915,11 +2976,18 @@ mod tests {
                 include_bytes!("../goldens/muse-glimmer-text-v1.bin").as_slice(),
                 MUSE_GLIMMER_TEXT_PROFILE_HASH,
             ),
+            (
+                "nemochonk-nano",
+                include_bytes!("../goldens/nemochonk-nano-v1.bin").as_slice(),
+                NEMOCHONK_PROFILE_HASH,
+            ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2,
         // the routed stream's its version 3 (a stored member, ADR-0068 amendment of 2026-12-09), VoxCPM2's its version 3
         // (the MLX int4 release); the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 3, 1];
+        let versions = [
+            1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 3, 1, 1,
+        ];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {

@@ -481,10 +481,13 @@ fn resident_seat_parts(
     dense: bool,
 ) -> Option<(u64, u64)> {
     let interval = shape.recurrence_full_attention_interval;
+    if shape.gdp != [0; 4] {
+        return None;
+    }
     let attention = if dense {
         shape.layers
     } else {
-        shape.layers / interval.max(1)
+        shape.layers.checked_div(interval)?
     };
     let recurrent = shape.layers - attention;
     let channels = (2 * shape.recurrence_key_heads)
@@ -2607,6 +2610,7 @@ mod tests {
             vocabulary: 248_320,
             recurrence_present: 1,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 128,
             recurrence_key_heads: 16,
             recurrence_value_heads: 48,
@@ -2722,6 +2726,7 @@ mod tests {
             vocabulary: seven.vocabulary as u64,
             recurrence_present: 0,
             recurrence_reserved: 0,
+            gdp: [0; 4],
             recurrence_state: 0,
             recurrence_key_heads: 0,
             recurrence_value_heads: 0,

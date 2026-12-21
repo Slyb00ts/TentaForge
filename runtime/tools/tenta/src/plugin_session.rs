@@ -10236,6 +10236,7 @@ fn snapshot_repr(snapshot: &AdmittedModelSnapshot) -> io::Result<ModelSnapshotRe
             vocabulary: words(shape.vocabulary),
             recurrence_present: u32::from(recurrence.is_some()),
             recurrence_reserved: 0,
+            gdp: recurrence.and_then(|r| r.gdp).map_or([0; 4], |g| g.words()),
             recurrence_state: recurrence.map_or(0, |it| words(it.state)),
             recurrence_key_heads: recurrence.map_or(0, |it| words(it.key_heads)),
             recurrence_value_heads: recurrence.map_or(0, |it| words(it.value_heads)),

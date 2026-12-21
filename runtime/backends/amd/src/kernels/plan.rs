@@ -877,6 +877,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            nemochonk: None,
             muse_glimmer: None,
             moe: None,
             model_snapshot_hash: hash(3),
@@ -1271,6 +1272,7 @@ mod tests {
     fn mixed_shape() -> ModelShape {
         ModelShape {
             recurrence: Some(RecurrenceShape {
+                gdp: None,
                 state: 64,
                 key_heads: 2,
                 value_heads: 2,
@@ -1417,6 +1419,7 @@ mod tests {
             post_norm: None,
             gemma4: None,
             vox: None,
+            nemochonk: None,
             muse_glimmer: None,
             moe: None,
             model_snapshot_hash: hash(3),
@@ -1563,6 +1566,7 @@ mod tests {
     fn stock_27b_plan() -> MixedPlan {
         let mut plan = mixed_plan(&mixed_metadata(), &mixed_constants()).expect("mixed plan");
         let recurrence = RecurrenceShape {
+            gdp: None,
             state: 128,
             key_heads: 16,
             value_heads: 48,
@@ -1782,6 +1786,7 @@ mod tests {
                 post_norm: None,
                 gemma4: None,
                 vox: None,
+                nemochonk: None,
                 muse_glimmer: None,
                 moe: None,
                 model_snapshot_hash: hash(3),

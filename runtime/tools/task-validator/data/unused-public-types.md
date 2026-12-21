@@ -1264,7 +1264,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 77 (75 before TF-P02-142 on 2026-12-21. The complete-file example uses `NanoGgufSet` and `NanoTensorSource`. The production adapter remains pending. 76 until TF-P02-140's Apple GPU slice 5, 2026-12-10: the Metal Stream program's real-model test reads the MLX release through `ReleaseFiles`; 77 until `qwen4-exp` version 3, 2026-12-09: the serving crate maps `Qwen4ExpForm` to the stream block's form; 75 until TF-P02-140's MLX release door, 2026-12-09: `Qwen4ExpForm` and `AdmittedBytes`, read through a field and a method; 76 until its producer road, 2026-12-08: `recognise` hands a `qwen4exp` file to `read_qwen4exp`, whose types the serving crate now names)
+- `tenta-model-formats` — 76 (77 until the Nano serving codec consumed `NanoGgufSet`. 75 before TF-P02-142 on 2026-12-21. The complete-file example uses `NanoGgufSet` and `NanoTensorSource`. The production adapter remains pending. 76 until TF-P02-140's Apple GPU slice 5, 2026-12-10: the Metal Stream program's real-model test reads the MLX release through `ReleaseFiles`; 77 until `qwen4-exp` version 3, 2026-12-09: the serving crate maps `Qwen4ExpForm` to the stream block's form; 75 until TF-P02-140's MLX release door, 2026-12-09: `Qwen4ExpForm` and `AdmittedBytes`, read through a field and a method; 76 until its producer road, 2026-12-08: `recognise` hands a `qwen4exp` file to `read_qwen4exp`, whose types the serving crate now names)
 - `tenta-model-runtime` — 147
 - `tenta-ngram` — 1 (2 until TF-P02-140's producer road, 2026-12-08: the execution artifact's table tensor record names its row encoding)
 - `tenta-placement` — 1
@@ -1286,7 +1286,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-telemetry` — 18
 - `tenta-templates` — 5
 - `tenta-tensor` — 9
-- `tenta-tensor-parallel` — 21 (19 from TF-P02-104, 2026-12-07, when NVIDIA's group of rank engines was named `TensorGroup`; 20 since TF-P02-140, 2026-12-12: `partition::SliceRecord`, the sequence split's combine record, which AMD's Gemma 4 adoption names next; 21 since the pair scaling series of 2026-12-12: `exchange::SplitEnd`, the one rule's answer, read through its fields where `exchange::split_end` is called; 20 since NVIDIA's sequence slices of 2026-12-15, whose ranks name `partition::AttentionPlace`; 21 since NVIDIA's routed stream group of 2026-12-16: `residency::StreamAttentionPlace`, a rank's key heads and sequence slice, read through its share's fields)
+- `tenta-tensor-parallel` — 22 (TF-P02-142, 2026-12-21 adds `nemochonk::NanoSeatState` for the rank sizing example pending backend admission. Previously 19 from TF-P02-104, 2026-12-07, when NVIDIA's group of rank engines was named `TensorGroup`; 20 since TF-P02-140, 2026-12-12: `partition::SliceRecord`, the sequence split's combine record, which AMD's Gemma 4 adoption names next; 21 since the pair scaling series of 2026-12-12: `exchange::SplitEnd`, the one rule's answer, read through its fields where `exchange::split_end` is called; 20 since NVIDIA's sequence slices of 2026-12-15, whose ranks name `partition::AttentionPlace`; 21 since NVIDIA's routed stream group of 2026-12-16: `residency::StreamAttentionPlace`, a rank's key heads and sequence slice, read through its share's fields)
 - `tenta-tensor-processors` — 34
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57

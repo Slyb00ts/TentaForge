@@ -39,6 +39,7 @@ pub const SCHEDULE_MIXED: u32 = 1;
 /// a shape that declares no recurrence, so no recurrent block is ever planned; `state` is one only
 /// so that no width here is a divisor of zero.
 pub const NO_RECURRENCE: RecurrenceShape = RecurrenceShape {
+    gdp: None,
     state: 1,
     key_heads: 0,
     value_heads: 0,
@@ -341,6 +342,9 @@ fn plan_of(
         return Err(invalid(
             "sliding attention requires the Gemma geometry table".to_owned(),
         ));
+    }
+    if shape.recurrence.is_some_and(|r| r.gdp.is_some()) {
+        return Err(invalid("GDP requires a dedicated schedule".to_owned()));
     }
     let recurrence = match shape.recurrence {
         Some(recurrence) => recurrence,
