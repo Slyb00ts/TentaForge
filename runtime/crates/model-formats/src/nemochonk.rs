@@ -1,11 +1,18 @@
 // =============================================================================
 // File: nemochonk.rs
-// Description: Metadata-only validation of Nano Preview GGUF tensor directories.
+// Description: Nano Preview GGUF directory checks and authenticated tensor ranges.
 // Example: validate_nemochonk_directory("target", &[&first, &second])?;
 // =============================================================================
 
+use crate::{GgufByteOrder, GgufReadReady};
 use crate::{GgufMetadata, MetadataValue as Value, QuantizationType as Q, TensorDescriptor};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::{
+    collections::BTreeMap,
+    io::{Read, Seek, SeekFrom},
+};
+use tenta_core_types::{ContentHash, SchemaId};
 
 type Layout = BTreeMap<String, Vec<u64>>;
 
@@ -395,4 +402,375 @@ fn storage_is_checked_per_tensor() {
     tensor.dimensions = vec![u64::MAX - 31, 512];
     assert!(check_storage(&tensor).is_err());
     assert!(validate_nemochonk_directory("target", &[]).is_err());
+}
+
+fn identity(members: &[(u64, [u8; 32])]) -> Result<(u64, [u8; 32]), String> {
+    if !matches!(members.len(), 1 | 2) {
+        return Err("unexpected number of members".into());
+    }
+    let mut sha = Sha256::new();
+    sha.update(b"tentaforge-gguf-set/1");
+    sha.update((members.len() as u32).to_be_bytes());
+    let mut total = 0u64;
+    for (i, (len, digest)) in members.iter().enumerate() {
+        if *len == 0 || *digest == [0; 32] {
+            return Err("empty set descriptor".into());
+        }
+        total = total.checked_add(*len).ok_or("set length overflow")?;
+        sha.update((i as u32).to_be_bytes());
+        sha.update(len.to_be_bytes());
+        sha.update(digest);
+    }
+    Ok((
+        total,
+        if members.len() == 1 {
+            members[0].1
+        } else {
+            sha.finalize().into()
+        },
+    ))
+}
+
+fn range(base: u64, len: u64, data: u64, relative: u64, size: u64) -> Result<(u64, u64), String> {
+    let local = data.checked_add(relative).ok_or("local offset overflow")?;
+    if data == 0 || size == 0 || local.checked_add(size).is_none_or(|end| end > len) {
+        return Err("tensor outside member".into());
+    }
+    let global = base.checked_add(local).ok_or("global offset overflow")?;
+    global.checked_add(size).ok_or("global end overflow")?;
+    Ok((local, global))
+}
+
+fn verify(
+    input: &mut impl Read,
+    bytes: u64,
+    expected: [u8; 32],
+    buffer: &mut [u8],
+) -> Result<(), String> {
+    let mut digest = Sha256::new();
+    let mut left = bytes;
+    while left > 0 {
+        let n = left.min(buffer.len() as u64) as usize;
+        if n == 0 {
+            return Err("empty transfer buffer".into());
+        }
+        input
+            .read_exact(&mut buffer[..n])
+            .map_err(|e| e.to_string())?;
+        digest.update(&buffer[..n]);
+        left -= n as u64;
+    }
+    let actual: [u8; 32] = digest.finalize().into();
+    if actual != expected {
+        return Err("tensor changed after first read".into());
+    }
+    Ok(())
+}
+
+/// A complete target or sidecar directory. Only whole-file reads supply the
+/// per-tensor digests. The caller retains the original files and owns cleanup.
+pub struct NanoGgufSet<'a> {
+    length: u64,
+    digest: ContentHash,
+    inputs: Vec<(&'a mut File, u64)>,
+    entries: BTreeMap<&'a str, NanoTensorSource<'a>>,
+}
+
+/// The two offsets name the same bytes. Only the local one is a seek offset.
+pub struct NanoTensorSource<'a> {
+    tensor: &'a TensorDescriptor,
+    member: usize,
+    local: u64,
+    global: u64,
+    digest: [u8; 32],
+}
+
+impl<'a> NanoGgufSet<'a> {
+    pub fn from_files(role: &str, owners: &'a mut [GgufReadReady<File>]) -> Result<Self, String> {
+        if !(1..=2).contains(&owners.len()) {
+            return Err("unexpected member count".into());
+        }
+        let mut documents = Vec::new();
+        let mut inputs = Vec::new();
+        for owner in owners {
+            let (document, file) = owner.retained_file().ok_or("missing retained file")?;
+            documents.push(document);
+            inputs.push((file, document.file_len()));
+        }
+        if documents
+            .iter()
+            .any(|d| d.byte_order() != GgufByteOrder::Little)
+        {
+            return Err("expected one or two little-endian GGUF documents".into());
+        }
+        let headers = documents
+            .iter()
+            .map(|&d| d as &dyn GgufMetadata)
+            .collect::<Vec<_>>();
+        validate_nemochonk_directory(role, &headers)?;
+        let descriptors = documents
+            .iter()
+            .map(|d| (d.file_len(), d.sha256()))
+            .collect::<Vec<_>>();
+        let (length, digest) = identity(&descriptors)?;
+        let mut entries = BTreeMap::new();
+        let mut base = 0u64;
+        for (member, &doc) in documents.iter().enumerate() {
+            let mut end = doc.data_offset();
+            let mut ordered = doc.tensors().iter().enumerate().collect::<Vec<_>>();
+            ordered.sort_unstable_by_key(|(_, t)| t.relative_offset);
+            for (index, tensor) in ordered {
+                let (local, global) = range(
+                    base,
+                    doc.file_len(),
+                    doc.data_offset(),
+                    tensor.relative_offset,
+                    tensor.byte_len,
+                )?;
+                if local < end {
+                    return Err("overlapping tensor ranges".into());
+                }
+                end = local + tensor.byte_len;
+                let digest = doc.tensor_sha256(index).ok_or("missing tensor digest")?;
+                let entry = NanoTensorSource {
+                    tensor,
+                    member,
+                    local,
+                    global,
+                    digest,
+                };
+                if entries.insert(tensor.name.as_str(), entry).is_some() {
+                    return Err("duplicate tensor".into());
+                }
+            }
+            base = base.checked_add(doc.file_len()).ok_or("set overflow")?;
+        }
+        Ok(Self {
+            length,
+            digest: ContentHash::new(
+                SchemaId::new(
+                    if documents.len() == 1 {
+                        "gguf-artifact"
+                    } else {
+                        "gguf-set"
+                    },
+                    1,
+                )
+                .map_err(|e| e.to_string())?,
+                digest,
+            ),
+            inputs,
+            entries,
+        })
+    }
+
+    /// The domain is gguf-artifact/1 for one member and gguf-set/1 for two.
+    pub fn identity(&self) -> (u64, &ContentHash) {
+        (self.length, &self.digest)
+    }
+
+    pub fn tensors(&self) -> impl ExactSizeIterator<Item = &NanoTensorSource<'a>> {
+        self.entries.values()
+    }
+
+    /// Validate a virtual source against its complete authenticated tensor.
+    /// A valid aggregate byte range alone cannot authorize a member read.
+    pub fn resolve(
+        &self,
+        identity: (u64, &ContentHash),
+        name: &str,
+        offset: u64,
+        len: u64,
+        dimensions: &[u64],
+        quantization: Q,
+    ) -> Result<&NanoTensorSource<'a>, String> {
+        if self.identity() != identity {
+            return Err("source identity mismatch".into());
+        }
+        self.entries
+            .get(name)
+            .filter(|e| {
+                e.global == offset
+                    && e.tensor.byte_len == len
+                    && e.tensor.dimensions == dimensions
+                    && e.tensor.quantization == quantization
+            })
+            .ok_or_else(|| "tensor binding mismatch".into())
+    }
+
+    /// Recheck every original stream before emitting a receipt. The caller
+    /// must still authenticate the actual bytes used by any later upload.
+    pub fn verify_all(&mut self, scratch: &mut [u8]) -> Result<(), String> {
+        for (member, (input, length)) in self.inputs.iter_mut().enumerate() {
+            check_length(input, *length)?;
+            for entry in self.entries.values().filter(|e| e.member == member) {
+                entry.verify(*input, scratch)?;
+            }
+        }
+        for (input, length) in &self.inputs {
+            check_length(input, *length)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_length(input: &File, length: u64) -> Result<(), String> {
+    if input.metadata().map_err(|e| e.to_string())?.len() != length {
+        return Err("member length changed".into());
+    }
+    Ok(())
+}
+
+impl NanoTensorSource<'_> {
+    fn verify(&self, input: &mut (impl Read + Seek), scratch: &mut [u8]) -> Result<(), String> {
+        if input
+            .seek(SeekFrom::Start(self.local))
+            .map_err(|e| e.to_string())?
+            != self.local
+        {
+            return Err("inexact tensor seek".into());
+        }
+        verify(input, self.tensor.byte_len, self.digest, scratch)
+    }
+    pub fn tensor(&self) -> &TensorDescriptor {
+        self.tensor
+    }
+    pub fn member(&self) -> usize {
+        self.member
+    }
+    pub fn local_offset(&self) -> u64 {
+        self.local
+    }
+    pub fn aggregate_offset(&self) -> u64 {
+        self.global
+    }
+    pub fn sha256(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+#[test]
+fn retained_member_length_must_still_match() {
+    let mut file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let len = file.metadata().unwrap().len();
+    let mut set = NanoGgufSet {
+        length: len,
+        digest: ContentHash::new(SchemaId::new("gguf-artifact", 1).unwrap(), [0; 32]),
+        inputs: vec![(&mut file, len)],
+        entries: BTreeMap::new(),
+    };
+    set.verify_all(&mut [0; 4]).unwrap();
+    for wrong in [len - 1, len + 1] {
+        set.inputs[0].1 = wrong;
+        assert_eq!(
+            set.verify_all(&mut [0; 4]).unwrap_err(),
+            "member length changed"
+        );
+    }
+}
+
+#[test]
+fn exact_member_boundary_and_overflow() {
+    assert_eq!(range(80, 32, 12, 16, 4).unwrap(), (28, 108));
+    for r in [
+        range(80, 32, 12, 16, 5),
+        range(0, 32, 0, 1, 1),
+        range(0, u64::MAX, 4, u64::MAX, 1),
+        range(u64::MAX - 4, 10, 4, 0, 1),
+    ] {
+        assert!(r.is_err());
+    }
+}
+#[test]
+fn second_read_can_neither_change_nor_end_early() {
+    let mut buf = [0; 2];
+    let hash = Sha256::digest(b"abc").into();
+    verify(&mut &b"abc"[..], 3, hash, &mut buf).unwrap();
+    assert!(verify(&mut &b"abd"[..], 3, hash, &mut buf).is_err());
+    assert!(verify(&mut &b"ab"[..], 3, hash, &mut buf).is_err());
+}
+#[test]
+fn ordered_identity_binds_both_handles() {
+    let a = (17, [1; 32]);
+    let b = (23, [2; 32]);
+    assert_eq!(identity(&[a]).unwrap(), a);
+    let pair = identity(&[a, b]).unwrap();
+    assert_ne!(pair, identity(&[b, a]).unwrap());
+    assert_ne!(pair, identity(&[a, (23, [3; 32])]).unwrap());
+    assert_ne!(pair, identity(&[a, (24, [2; 32])]).unwrap());
+    assert!(identity(&[a, (u64::MAX, [3; 32])]).is_err());
+}
+
+#[test]
+fn virtual_binding_requires_the_exact_tensor_and_original_digest() {
+    use std::io::Cursor;
+    let tensor = TensorDescriptor {
+        name: "x".into(),
+        dimensions: vec![1],
+        quantization: Q::F32,
+        relative_offset: 0,
+        byte_len: 4,
+    };
+    let entry = NanoTensorSource {
+        tensor: &tensor,
+        member: 1,
+        local: 2,
+        global: 8,
+        digest: Sha256::digest(b"abcd").into(),
+    };
+    let set = NanoGgufSet {
+        length: 12,
+        digest: ContentHash::new(SchemaId::new("gguf-set", 1).unwrap(), [7; 32]),
+        inputs: Vec::new(),
+        entries: BTreeMap::from([("x", entry)]),
+    };
+    let id = set.identity();
+    assert_eq!(
+        set.resolve(id, "x", 8, 4, &[1], Q::F32)
+            .unwrap()
+            .local_offset(),
+        2
+    );
+    for (identity, name, offset, len, dim, q) in [
+        (
+            (
+                12,
+                &ContentHash::new(SchemaId::new("gguf-set", 1).unwrap(), [6; 32]),
+            ),
+            "x",
+            8,
+            4,
+            1,
+            Q::F32,
+        ),
+        (
+            (
+                12,
+                &ContentHash::new(SchemaId::new("gguf-artifact", 1).unwrap(), [7; 32]),
+            ),
+            "x",
+            8,
+            4,
+            1,
+            Q::F32,
+        ),
+        (id, "y", 8, 4, 1, Q::F32),
+        (id, "x", 5, 4, 1, Q::F32),
+        (id, "x", 8, 3, 1, Q::F32),
+        (id, "x", 8, 4, 2, Q::F32),
+        (id, "x", 8, 4, 1, Q::Bf16),
+        (id, "x", u64::MAX, 4, 1, Q::F32),
+    ] {
+        assert!(set.resolve(identity, name, offset, len, &[dim], q).is_err());
+    }
+    let mut scratch = [0; 3];
+    let entry = &set.entries["x"];
+    entry
+        .verify(&mut Cursor::new(*b"--abcd"), &mut scratch)
+        .unwrap();
+    assert!(
+        entry
+            .verify(&mut Cursor::new(*b"------"), &mut scratch)
+            .is_err()
+    );
 }

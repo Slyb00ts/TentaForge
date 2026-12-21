@@ -65,6 +65,7 @@ pub mod error;
 pub mod exchange;
 pub mod flags;
 pub mod group;
+pub mod nemochonk;
 pub mod partition;
 pub mod planner;
 pub mod residency;

@@ -353,24 +353,7 @@ struct CompletedPathInput {
     reason = "Whole original custody stays inline; boxing would add an allocation forbidden by the owning-GGUF contract"
 )]
 enum CompletedInput<R> {
-    Reader {
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "Completed original custody is retained by the owning-GGUF contract; payload loans do not inspect it"
-            )
-        )]
-        reader: R,
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "Completed original custody is retained by the owning-GGUF contract; payload loans do not inspect it"
-            )
-        )]
-        file_len: u64,
-    },
+    Reader { reader: R, file_len: u64 },
     Path(CompletedPathInput),
 }
 
@@ -531,6 +514,17 @@ impl<R: Read> GgufReadConstruction<R> {
                 document,
             },
         })
+    }
+}
+
+impl GgufReadReady<std::fs::File> {
+    /// Borrow the completed stream without transferring the original custody.
+    pub(crate) fn retained_file(&mut self) -> Option<(&GgufDocument, &mut std::fs::File)> {
+        let CompletedInput::Reader { reader, file_len } = &mut self.original.input else {
+            return None;
+        };
+        (*file_len == self.original.document.file_len())
+            .then_some((&self.original.document, reader))
     }
 }
 

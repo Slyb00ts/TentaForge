@@ -1,0 +1,74 @@
+// =============================================================================
+// File: nemochonk-placement.rs
+// Description: Replay Nano target tensor sizes and independent sparse winners.
+// Example: cargo run --example nemochonk-placement -- /path/to/TF-P02-142/raw
+// =============================================================================
+
+use std::{collections::BTreeMap, fs, path::Path};
+use tenta_tensor_parallel::nemochonk::{remaining_bytes, selected_positions};
+use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, block_slice};
+
+fn main() {
+    let dir = std::env::args_os().nth(1).expect("fixture root");
+    let root = Path::new(&dir);
+    let bytes = fs::read(root.join("nemochonk/index.bin")).unwrap();
+    let (words, tail) = bytes.as_chunks::<4>();
+    assert!(tail.is_empty());
+    let skip = 4 + 512 + 8192 * 128;
+    let (scores, ids) = words[skip..].split_at(8192);
+    let mut expected = ids
+        .iter()
+        .map(|&x| u32::from_le_bytes(x) as usize)
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 2048);
+    expected.sort_unstable();
+    for ranks in [1, 2, 3, 4, 8, 64] {
+        let mut compact = vec![vec![]; ranks];
+        for (i, &word) in scores.iter().enumerate() {
+            compact[block_slice(i / GRID_BLOCK_POSITIONS, ranks)].push(f32::from_le_bytes(word));
+        }
+        let views = compact.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(selected_positions(&views, 7415).unwrap(), expected);
+        println!("index ranks={ranks} matched={}", expected.len());
+    }
+    for case in ["weights", "q3", "split", "mxfp4"] {
+        let input = fs::read_to_string(root.join(format!("whole/{case}.tsv"))).unwrap();
+        let mut fixed = 0u64;
+        let mut layers = BTreeMap::new();
+        let mut names = std::collections::BTreeSet::new();
+        for line in input.lines() {
+            let fields: Vec<_> = line.split('\t').collect();
+            let name = fields[0];
+            assert!(names.insert(name));
+            let rows = fields[3].parse::<u64>().unwrap();
+            let stride = fields[5].parse::<u64>().unwrap();
+            let bytes = rows.checked_mul(stride).unwrap();
+            if name.ends_with("_exps.weight") {
+                let (layer, slot) = if let Some(id) = name.strip_suffix(".ffn_up_exps.weight") {
+                    (id, 0)
+                } else {
+                    (name.strip_suffix(".ffn_down_exps.weight").unwrap(), 1)
+                };
+                layers.entry(layer).or_insert([(0, 0); 2])[slot] = (stride, bytes);
+            } else {
+                fixed = fixed.checked_add(bytes).unwrap();
+            }
+        }
+        assert_eq!(names.len(), 1048);
+        let matrices = layers.into_values().collect::<Vec<_>>();
+        for ranks in [1, 2, 3, 4, 8] {
+            let free = vec![u64::MAX; ranks];
+            let common = vec![fixed; ranks];
+            let sizes = remaining_bytes(&free, &common, &matrices)
+                .unwrap()
+                .into_iter()
+                .map(|x| u64::MAX - x)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                remaining_bytes(&sizes, &common, &matrices).unwrap(),
+                vec![0; ranks]
+            );
+            println!("{case} ranks={ranks} replicated={fixed} payload={sizes:?}");
+        }
+    }
+}
