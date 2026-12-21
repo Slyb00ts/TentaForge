@@ -767,8 +767,27 @@ pub fn shared_drafter_bytes(
     (append_rows, capture_rows): (usize, usize),
     allocated: impl Fn(usize) -> u64,
 ) -> io::Result<u64> {
+    shared_drafter_bytes_with_rings(
+        shape,
+        (seats, window, ring_count(shape, seats)),
+        (append_rows, capture_rows),
+        allocated,
+    )
+}
+
+/// Price the same buffers with the ring rows the backend actually allocates. The seat rows
+/// of the block table still cover every seat, even when fewer rings are backed at once.
+///
+/// # Errors
+/// A geometry the block table refuses.
+pub fn shared_drafter_bytes_with_rings(
+    shape: &DFlashShape,
+    (seats, window, rings): (usize, usize, usize),
+    (append_rows, capture_rows): (usize, usize),
+    allocated: impl Fn(usize) -> u64,
+) -> io::Result<u64> {
     let mut contexts = DraftContexts::new(seats, window, shape.kv_width())?;
-    contexts.ring_windows(ring_count(shape, seats));
+    contexts.ring_windows(rings);
     let table = allocated(contexts.table_bytes().len());
     Ok(DrafterBuffers::of(shape, append_rows, capture_rows).pass_bytes(allocated) + table)
 }

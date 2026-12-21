@@ -999,7 +999,7 @@ impl ReceiveSlots {
         self.roads.clone()
     }
 
-    /// **The bytes these slots hold in this card's memory**: the slots of a sender on the peer or the local road (a
+    /// **The charge of these slots in this card's memory**, one allocation per slot: the slots of a sender on the peer or the local road (a
     /// host road's and a remote rank's lie in host memory).
     pub(crate) fn card_bytes(&self) -> u64 {
         self.slots
@@ -1007,7 +1007,8 @@ impl ReceiveSlots {
             .zip(&self.roads)
             .map(|(slot, road)| match (slot, road) {
                 (SenderSlots::Held([a, b]), SlotRoad::Peer | SlotRoad::Local) => {
-                    (a.size() + b.size()) as u64
+                    super::chunk::CHARGE.charged(a.size() as u64)
+                        + super::chunk::CHARGE.charged(b.size() as u64)
                 }
                 _ => 0,
             })
@@ -1398,6 +1399,11 @@ impl FlagBlock {
     pub(crate) fn commit(&self, exchanges: u32) {
         self.issued
             .fetch_add(exchanges, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One owning allocation. Frames on either queue share it through the rank's Arc.
+    pub(crate) fn device_bytes(&self) -> u64 {
+        self.buffer.size() as u64
     }
 
     /// The block's address on its card.

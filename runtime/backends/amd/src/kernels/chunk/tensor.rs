@@ -812,13 +812,14 @@ impl NativePrefillEngine {
         // **what the state holds on the card is no more than the placement priced** (the review of `eb021eace`, L2):
         // the partial, the rank tree's sums and the receive slots in the card's memory, read off the buffers
         // themselves (a slot on the host road holds less, never more)
-        let held = state.partial_feed.size() as u64
-            + state.tree.as_ref().map_or(0, |tree| tree.size() as u64)
+        let charge = |buffer: &MemoryBuffer| super::CHARGE.charged(buffer.size() as u64);
+        let held = charge(&state.partial_feed)
+            + state.tree.as_ref().map_or(0, charge)
+            + crate::kernels::gemma4::group_flag_charge(
+                state.flag_block.as_ref().map(|block| block.device_bytes()),
+            )
             + state._received.card_bytes()
-            + state
-                .head_rows
-                .as_ref()
-                .map_or(0, |rows| rows.size() as u64);
+            + state.head_rows.as_ref().map_or(0, |rows| charge(rows));
         let priced = crate::kernels::gemma4::gemma4_group_state_bytes(hidden, group.ranks())
             + head.as_ref().map_or(0, |(_, vocabulary)| {
                 crate::kernels::gemma4::gemma4_head_buffer_bytes(*vocabulary)

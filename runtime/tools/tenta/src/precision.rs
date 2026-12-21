@@ -1571,6 +1571,20 @@ pub(crate) fn compresses_exchange(
             == tenta_serving::plugin::TensorCompositionRepr::ENCODING_E4M3
 }
 
+/// The AMD prompt decision in resolve_plan. An FP8 cache alone never disables staging.
+pub(crate) fn amd_fp8_prompt(plan: &[Role]) -> bool {
+    plan.iter()
+        .find(|entry| entry.role == role::PROMPT_ACTIVATION)
+        .is_some_and(|entry| entry.encoding == FP8_E4M3 && entry.parameters[0] == 0)
+}
+
+#[test]
+fn amd_staging_follows_the_prompt_activation_alone() {
+    let entry = |id| Role::request(id, Role::PREFERRED, FP8_E4M3, [0; 4]);
+    assert!(!amd_fp8_prompt(&[entry(role::DECODE_ACTIVATION)]));
+    assert!(amd_fp8_prompt(&[entry(role::PROMPT_ACTIVATION)]));
+}
+
 /// **Whether this process's load plan asks a tensor group to compress its exchange**, before any
 /// load: the slot count a server derives is held to the compressed exchange's width then
 /// ([`tenta_serving::execute::COMPRESSED_EXCHANGE_PASS_ROWS`]), so no batched step is wider than

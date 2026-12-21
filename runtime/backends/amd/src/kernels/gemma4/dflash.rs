@@ -309,6 +309,11 @@ pub(crate) fn rank_shape_of(
     Ok(rank)
 }
 
+/// Read the published geometry before layering turns Muse's radius into explicit windows.
+fn rank_share_of(shape: &DFlashShape) -> bool {
+    gemma4_rank_geometry(shape) || muse_rank_geometry(shape)
+}
+
 /// **The rings a drafter of the layered `shape` keeps over `seats` seats**: the shared plan's
 /// (`draft_contexts::ring_count`, one a seat where every layer slides), but a pair rank's share of Muse Glimmer's
 /// drafter keeps [`RINGS`] at most: a dense group's rank has no ledger, so every ring is backed whole at the attach
@@ -704,6 +709,7 @@ impl Gemma4Drafter {
         (seats, window): (usize, usize),
         feed: Feed,
     ) -> io::Result<u64> {
+        let rank_share = rank_share_of(shape);
         let (shape, _) = draft_contexts::layered_shape(shape);
         let shape = &shape;
         let buffers = DeviceBuffers::of(shape, feed);
@@ -725,9 +731,9 @@ impl Gemma4Drafter {
             ),
             Feed::Passes(rows) => (rows, draft_contexts::pass_capture_rows(rows)),
         };
-        let shared = draft_contexts::shared_drafter_bytes(
+        let shared = draft_contexts::shared_drafter_bytes_with_rings(
             shape,
-            (seats, window),
+            (seats, window, rings_of(shape, seats, rank_share)),
             (append_rows, capture_rows),
             granules,
         )?;
@@ -771,7 +777,7 @@ impl Gemma4Drafter {
         seats: usize,
         window: usize,
     ) -> io::Result<u64> {
-        let rank_share = muse_rank_geometry(shape);
+        let rank_share = rank_share_of(shape);
         let (shape, _) = draft_contexts::layered_shape(shape);
         let Some(piece) = draft_contexts::shared_drafter_ring_extent_blocks(&shape, DEVICE_GRANULE)
         else {
@@ -842,7 +848,7 @@ impl Gemma4Drafter {
             .map_err(|error| refused(error.to_string()))?;
         let muse = muse_attention(&shape);
         let published = (shape.clone(), projections);
-        let rank_share = gemma4_rank_geometry(&shape) || muse_rank_geometry(&shape);
+        let rank_share = rank_share_of(&shape);
         let (shape, _) = draft_contexts::layered_shape(&shape);
         let feed = Feed::of(&shape, rows);
         // (a pair rank's share of Gemma 4's drafter runs the rank programs at its four key heads)
@@ -3369,6 +3375,63 @@ mod rank_share_tests {
                 top_k: 16,
             }),
             windows: Vec::new(),
+        }
+    }
+
+    /// The difference between window prices is solely the table. Read its bytes independently
+    /// from a loader table, with all seat rows present and only the rank's ring rows capped.
+    #[test]
+    fn only_a_muse_pair_caps_the_sliding_drafter_table_at_the_backed_rings() {
+        let muse = muse_glimmer();
+        let rank = rank_shape_of(&muse, 2, DFlashEncoding::Q4K).expect("Muse pair");
+        let gemma = gemma4_31b();
+        let gemma_rank =
+            tenta_execution_artifact::dflash_rank_shape(&gemma, 2).expect("Gemma pair");
+        let stream = DFlashShape {
+            model_dim: 2048,
+            hidden_dim: 6144,
+            heads: 16,
+            kv_heads: 2,
+            block_size: 8,
+            windows: vec![Some(draft_contexts::DRAFT_RADIUS); 5],
+            ..muse.clone()
+        };
+        let stream_rank =
+            tenta_execution_artifact::dflash_rank_shape(&stream, 2).expect("stream pair");
+        assert!(stream_geometry(&stream) && stream_rank_geometry(&stream_rank));
+        for (original, capped) in [
+            (&muse, false),
+            (&rank, true),
+            (&gemma, false),
+            (&gemma_rank, false),
+            (&stream, false),
+            (&stream_rank, false),
+        ] {
+            let (shape, _) = draft_contexts::layered_shape(original);
+            for seats in [RINGS - 1, RINGS, RINGS + 1, 128] {
+                let rings = if capped {
+                    seats.min(RINGS)
+                } else {
+                    draft_contexts::ring_count(&shape, seats)
+                };
+                let mut fixed = None;
+                for window in [65_536, 1_048_576] {
+                    let mut contexts =
+                        DraftContexts::new(seats, window, shape.kv_width()).expect("table");
+                    contexts.ring_windows(rings);
+                    let table = contexts.table_bytes().len();
+                    assert_eq!(table, (seats + rings) * (window / 16 + 3) * 4);
+                    let price = Gemma4Drafter::device_bytes(
+                        original,
+                        0,
+                        (seats, window),
+                        Feed::of(original, 256),
+                    )
+                    .expect("device price");
+                    let rest = price - granule_bytes(table as u64);
+                    assert_eq!(*fixed.get_or_insert(rest), rest);
+                }
+            }
         }
     }
 

@@ -58,6 +58,17 @@ pub(crate) fn onto_gemma4_road(mut metadata: ResidentMetadata) -> ResidentMetada
     metadata
 }
 
+/// The same resident block selects Muse allocations at pricing and load time.
+pub(super) fn resident_block<'a>(
+    metadata: &'a ResidentMetadata,
+    block: &Gemma4Metadata,
+) -> Option<&'a MuseGlimmerMetadata> {
+    metadata
+        .muse_glimmer
+        .as_ref()
+        .filter(|_| reads_as_muse(block))
+}
+
 /// **A layered shape as the Gemma 4 road prices it** (`tenta_pool_runtime::layered_of`, ABI 75): a Gemma 4 size's honest
 /// shape and block, a Muse Glimmer size's honest shape and its block read as Gemma 4's ([`as_gemma4`]), none for a shape
 /// with no layout.

@@ -1072,7 +1072,11 @@ fn gemma4_tensor_placement(
         }
     };
     // (a lone prompt runs wide waves on every road its products take, never on a group cut in sequence slices)
-    let wide_prompt = crate::kernels::gemma4::gemma4_wide_prompt(&shape, ranks);
+    let waves = crate::kernels::gemma4::Gemma4Waves::of(
+        &shape,
+        ranks,
+        crate::kernels::gemma4::muse::reads_as_muse(&block),
+    );
     let mut answer = Vec::with_capacity(ranks);
     let mut widest_slices = 1;
     // **a group cut in sequence slices** (ADR-0049 amendment of 2026-12-12, the uniform cut): each card caches its key-head
@@ -1107,10 +1111,7 @@ fn gemma4_tensor_placement(
             &pooled,
             constants,
             (figure(query.seats)?, figure(query.positions)?),
-            (
-                cwsr_size,
-                crate::kernels::gemma4::gemma4_wave_rows(wide_prompt, ranks),
-            ),
+            (cwsr_size, waves),
             &fp8,
             (
                 crate::kernels::gemma4::gemma4_rank_spread_bytes(&block, &shape, rank, ranks)
@@ -3668,13 +3669,7 @@ pub(crate) mod tests {
                     (4, 4096),
                     // (a pair rank holds its widest wave whole: a wide one where the group is cut in no sequence
                     // slices, on every road its products take, 2026-12-16)
-                    (
-                        0,
-                        crate::kernels::gemma4::gemma4_wave_rows(
-                            crate::kernels::gemma4::gemma4_wide_prompt(shape, 2),
-                            2,
-                        ),
-                    ),
+                    (0, crate::kernels::gemma4::Gemma4Waves::of(shape, 2, false)),
                     &[],
                     (
                         crate::kernels::gemma4::gemma4_rank_spread_bytes(block, shape, rank, 2)

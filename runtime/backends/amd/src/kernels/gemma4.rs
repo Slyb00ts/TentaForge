@@ -159,6 +159,38 @@ pub(crate) const fn gemma4_scratch_rows(wide_prompt: bool, ranks: usize) -> usiz
     }
 }
 
+/// Permanent rows and the optional wider pass, determined from the whole model before a rank cuts its heads.
+/// Muse keeps its activation buffers even on the exact road, before the product precision is selected.
+#[derive(Clone, Copy)]
+pub(crate) struct Gemma4Waves {
+    permanent: usize,
+    wide: Option<usize>,
+    muse: bool,
+}
+
+impl Gemma4Waves {
+    pub(crate) fn of(shape: &ModelShape, ranks: usize, muse: bool) -> Self {
+        let prompt = gemma4_wide_prompt(shape, ranks);
+        let permanent = gemma4_scratch_rows(prompt, ranks);
+        Self {
+            permanent,
+            wide: Some(gemma4_wave_rows(prompt, ranks)).filter(|rows| *rows > permanent),
+            muse,
+        }
+    }
+
+    fn activations(self, figures: &Figures) -> Option<[usize; 3]> {
+        self.muse.then(|| {
+            let tokens = self
+                .wide
+                .unwrap_or_default()
+                .max(self.permanent)
+                .max(GEMMA4_HEAD_ROWS);
+            super::q4k_int8::q4k_int8_activation_bytes(figures.widest_input, tokens)
+        })
+    }
+}
+
 /// Rows of logits one wave reads at most: the head's rows on the card and across the bus. A wave is cut where its
 /// rows read would pass them ([`wave_ends`]), so the head is priced at what a step reads, never at a wave's rows.
 pub(crate) const GEMMA4_HEAD_ROWS: usize = 128;
@@ -1256,7 +1288,14 @@ pub(crate) fn gemma4_working_set(
         &metadata.shape,
         constants,
         (seats, window),
-        (cwsr_size, GEMMA4_WAVE_ROWS),
+        (
+            cwsr_size,
+            Gemma4Waves::of(
+                &metadata.shape,
+                1,
+                muse::resident_block(metadata, block).is_some(),
+            ),
+        ),
         &fp8,
         (
             gemma4_rank_spread_bytes(block, &metadata.shape, 0, 1)?,
@@ -1384,14 +1423,14 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
 ///
 /// What [`gemma4_working_set`] refuses.
 ///
-/// `wave_rows` is the rows the engine's permanent scratch holds ([`gemma4_scratch_rows`]); beside the spread region's
+/// `waves` describes permanent scratch and the widest pass, beside the spread region's
 /// bytes, the rank's table block and its mirror's tiles ([`gemma4_rank_table`]).
 pub(crate) fn gemma4_working_set_of(
     block: &Gemma4Metadata,
     shape: &ModelShape,
     constants: u64,
     (seats, window): (usize, usize),
-    (cwsr_size, wave_rows): (u32, usize),
+    (cwsr_size, waves): (u32, Gemma4Waves),
     fp8_prompt: &[usize],
     (spread, (table_block, mirror_tiles)): (u64, (usize, usize)),
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
@@ -1410,6 +1449,7 @@ pub(crate) fn gemma4_working_set_of(
         cwsr_size,
         DispatchRunner::kernarg_kind(),
     ));
+    let wave_rows = waves.permanent;
     let bytes = scratch_bytes(&figures, width, lanes, wave_rows);
     let mut scratch: Vec<u64> = bytes
         .iter()
@@ -1417,6 +1457,9 @@ pub(crate) fn gemma4_working_set_of(
         .filter(|(at, _)| *at != LOGITS_AT)
         .map(|(_, bytes)| allocated(*bytes as u64))
         .collect();
+    if let Some(buffers) = waves.activations(&figures) {
+        scratch.extend(buffers.map(|bytes| allocated(bytes as u64)));
+    }
     scratch.push(allocated(constants));
     scratch.push(allocated(
         angle_table_bytes(&figures, angle_positions(window)?) as u64,
@@ -2656,10 +2699,11 @@ pub(crate) const fn gemma4_exchange_slot_bytes(hidden: usize, ranks: usize) -> u
 /// **What a Gemma 4 rank's group state holds on its card** (`NativePrefillEngine::tensor_prepare_gemma4`): its partial,
 /// two receive slots a peer, and past a pair the rank tree's `ranks - 2` intermediate sums, each a slot
 /// ([`gemma4_exchange_slot_bytes`]) in whole allocation granules, what each takes of the card (the 31B's 11.0 MB slot
-/// 12.6 MB: priced in pages, a pair's `vram_parts` gap held 4.7 MB of them, 2026-12-11); its signal bank lies in host
-/// memory.
+/// 12.6 MB: priced in pages, a pair's `vram_parts` gap held 4.7 MB of them, 2026-12-11). The signal bank lies in host
+/// memory. A local rank also owns one DeviceSignals block shared by target and drafter frames. ABI 23 has no
+/// locality bit, so the local price bounds a remote group too, where the link replaces the flag block.
 #[must_use]
-pub(crate) const fn gemma4_group_state_bytes(hidden: usize, ranks: usize) -> u64 {
+pub(crate) fn gemma4_group_state_bytes(hidden: usize, ranks: usize) -> u64 {
     let granule = super::chunk::DEVICE_ALLOCATION_GRANULE_BYTES;
     let one = super::qwen::allocation_bytes(gemma4_exchange_slot_bytes(hidden, ranks))
         .div_ceil(granule)
@@ -2669,7 +2713,13 @@ pub(crate) const fn gemma4_group_state_bytes(hidden: usize, ranks: usize) -> u64
     } else {
         1 + 2 * (ranks as u64 - 1) + (ranks as u64).saturating_sub(2)
     };
-    one * slots
+    let flags = (ranks >= 2).then_some(tenta_tensor_parallel::flags::BLOCK_BYTES as u64);
+    one * slots + group_flag_charge(flags)
+}
+
+/// Read the owning buffer once, irrespective of how many frames hold its mapping.
+pub(crate) fn group_flag_charge(bytes: Option<u64>) -> u64 {
+    bytes.map_or(0, |bytes| super::chunk::CHARGE.charged(bytes))
 }
 
 /// **The residency rule's figures of a Gemma 4 shape**: the dense engine's (ADR-0049 amendment of 2026-12-06, the
@@ -3618,10 +3668,7 @@ impl Gemma4Engine {
         let (held_constants, widened) = widened_constants(metadata, constants)?;
         // (Muse Glimmer's attention scale is its programs', applied to the score after the dot: the query's gain is the
         // file's `attn_q_norm` alone)
-        let muse_block = metadata
-            .muse_glimmer
-            .as_ref()
-            .filter(|_| muse::reads_as_muse(whole));
+        let muse_block = muse::resident_block(metadata, whole);
         if muse_block.is_some() && fp8_prompt {
             return Err(refused(
                 "Muse Glimmer's prompt products are its own (INT8 or exact `Q4_K`): no FP8 prompt mode",
@@ -3907,9 +3954,9 @@ impl Gemma4Engine {
         // (a whole card's prompt on a group cut in no sequence slices runs a lone prompt's wide
         // waves on rows it maps as a record of `P`, its scratch holding the floor's; a pair's rank holds its wide wave
         // whole)
-        let wide_prompt = gemma4_wide_prompt(&metadata.shape, ranks);
-        let wave_rows = gemma4_scratch_rows(wide_prompt, ranks);
-        let wide_rows = Some(gemma4_wave_rows(wide_prompt, ranks)).filter(|rows| *rows > wave_rows);
+        let waves = Gemma4Waves::of(&metadata.shape, ranks, muse_block.is_some());
+        let wave_rows = waves.permanent;
+        let wide_rows = waves.wide;
         let scratch = Self::scratch(
             context,
             &figures,
@@ -3921,23 +3968,15 @@ impl Gemma4Engine {
             cut_rows_bytes(&figures, all * per_layer, wave_rows),
         )?;
         // (the eight-bit activations of the widest wave over the widest product input, the feed-forward's)
-        let muse = match (muse_block, muse_head) {
-            (Some(block), Some(head)) => {
-                let tokens = wide_rows
-                    .unwrap_or(wave_rows)
-                    .max(wave_rows)
-                    .max(GEMMA4_HEAD_ROWS);
-                let [codes, scales, sums] =
-                    super::q4k_int8::q4k_int8_activation_bytes(figures.widest_input, tokens);
-                Some(MuseRoad {
-                    layout: MuseLayout::Preparing,
-                    figures: muse::MuseFigures::of(block)?,
-                    head,
-                    codes: device(context, codes)?,
-                    scales: device(context, scales)?,
-                    sums: device(context, sums)?,
-                })
-            }
+        let muse = match (muse_block, muse_head, waves.activations(&figures)) {
+            (Some(block), Some(head), Some([codes, scales, sums])) => Some(MuseRoad {
+                layout: MuseLayout::Preparing,
+                figures: muse::MuseFigures::of(block)?,
+                head,
+                codes: device(context, codes)?,
+                scales: device(context, scales)?,
+                sums: device(context, sums)?,
+            }),
             _ => None,
         };
         // (a sliced layer's records of a wave lie in the gate's buffer: every run of its heads, a wave's rows each)
@@ -7972,6 +8011,20 @@ pub(crate) mod rank_tests {
     };
     use tenta_tensor_parallel::residency::{AttentionInputs, layer_cache_key_heads};
 
+    #[test]
+    fn one_local_flag_block_per_rank_is_shared_by_the_target_and_drafter() {
+        let block = tenta_tensor_parallel::flags::BLOCK_BYTES as u64;
+        let charge = crate::kernels::chunk::CHARGE;
+        assert_eq!(super::group_flag_charge(None), 0);
+        assert_eq!(super::group_flag_charge(Some(block)), charge.charged(block));
+        assert_eq!(super::gemma4_group_state_bytes(6656, 1), 0);
+        for (ranks, slots) in [(2, 3), (4, 9)] {
+            let slot = super::gemma4_exchange_slot_bytes(6656, ranks);
+            let local = super::gemma4_group_state_bytes(6656, ranks);
+            assert_eq!(local - slots * charge.charged(slot), charge.charged(block));
+        }
+    }
+
     /// **A rank's heads are the residency rule's, layer by layer, and its shape is what its programs are chosen by**
     /// (ADR-0049 amendments of 2026-12-06 and 2026-12-12): over every closed Gemma 4 shape and groups of two and three,
     /// each owning layer's key heads on each rank are `layer_cache_key_heads`' (the pool the host prices), every rank's
@@ -8975,6 +9028,49 @@ mod wave_tests {
     };
     use tenta_pool_runtime::KvRows;
     use tenta_schedule::shared_kv::RowsRead;
+
+    #[test]
+    fn muse_charges_three_permanent_buffers_for_the_widest_pass_even_on_the_exact_road() {
+        let muse = tenta_execution_artifact::muse_glimmer_30b_block();
+        let shape = muse.model_shape().expect("Muse shape");
+        let block = super::muse::as_gemma4(&muse);
+        let figures = super::Figures::of(&block);
+        for ranks in [1, 2] {
+            let waves = super::Gemma4Waves::of(&shape, ranks, true);
+            assert_eq!(waves.permanent, if ranks == 1 { 256 } else { 512 });
+            assert_eq!(
+                waves.activations(&figures),
+                Some([512 * 19_968, 512 * 4, 512 * 78 * 4])
+            );
+            let price = |waves| {
+                super::gemma4_working_set_of(
+                    &block,
+                    &shape,
+                    4096,
+                    (1, 65536),
+                    (0, waves),
+                    &[],
+                    (4096, (16, 1)),
+                )
+                .expect("working set")
+            };
+            let without = price(super::Gemma4Waves {
+                muse: false,
+                ..waves
+            });
+            let with = price(waves);
+            assert_eq!(with.allocations - without.allocations, 3);
+            assert_eq!(with.bytes - without.bytes, 10_223_616 + 4096 + 159_744);
+            assert_eq!(with.budgeted - without.budgeted, 7 * 2_097_152);
+            assert_eq!(with.host_held_bytes, without.host_held_bytes);
+        }
+        for (shape, block) in tenta_execution_artifact::gemma4_text_shapes().expect("Gemma shapes")
+        {
+            assert!(!super::muse::reads_as_muse(&block));
+            let waves = super::Gemma4Waves::of(&shape, 1, false);
+            assert_eq!(waves.activations(&super::Figures::of(&block)), None);
+        }
+    }
 
     fn rows(runs: &[Gemma4Run<'_>]) -> Vec<(usize, usize, u32)> {
         runs.iter()
