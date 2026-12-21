@@ -2290,12 +2290,9 @@ impl PreparedModel {
         self.weight_arena_bytes
     }
 
-    /// **Whether this model is a Gemma 4 text file** (its recognised family, whose kind is 16): the
-    /// host's tables that answer Gemma 4 by its own row read this, never its shape.
-    pub(crate) fn gemma4_text(&self) -> bool {
-        self.source.model().is_some_and(|model| {
-            model.recognised().family == tenta_serving::ModelFamily::Gemma4Text
-        })
+    /// The recognised family used by the host planner, independent of shape.
+    pub(crate) fn plan_family(&self) -> Option<tenta_serving::ModelFamily> {
+        self.source.model().map(|model| model.recognised().family)
     }
 
     pub(crate) const fn shape(&self) -> ModelShapeRepr {
@@ -4389,8 +4386,8 @@ pub(crate) trait PlanModel {
     fn resident_weight_bytes(&self) -> u64;
     /// [`PreparedModel::weight_arena_bytes`].
     fn weight_arena_bytes(&self) -> u64;
-    /// [`PreparedModel::gemma4_text`].
-    fn gemma4_text(&self) -> bool;
+    /// [`PreparedModel::plan_family`].
+    fn plan_family(&self) -> Option<tenta_serving::ModelFamily>;
     /// **The model's key/value lanes on each rank of a group of `ranks`** (`AdmittedModel::kv_lanes`): its rows grouped
     /// by window, a rank's cut by the shared rule past one card; `None` for a model whose shape states none.
     ///
@@ -4416,8 +4413,8 @@ impl PlanModel for PreparedModel {
     fn weight_arena_bytes(&self) -> u64 {
         Self::weight_arena_bytes(self)
     }
-    fn gemma4_text(&self) -> bool {
-        Self::gemma4_text(self)
+    fn plan_family(&self) -> Option<tenta_serving::ModelFamily> {
+        Self::plan_family(self)
     }
     fn kv_lanes(&self, ranks: usize) -> io::Result<Option<tenta_serving::execute::KvLanes>> {
         self.source
@@ -4444,8 +4441,8 @@ impl<M: PlanModel> PlanModel for std::rc::Rc<M> {
     fn weight_arena_bytes(&self) -> u64 {
         M::weight_arena_bytes(self)
     }
-    fn gemma4_text(&self) -> bool {
-        M::gemma4_text(self)
+    fn plan_family(&self) -> Option<tenta_serving::ModelFamily> {
+        M::plan_family(self)
     }
     fn kv_lanes(&self, ranks: usize) -> io::Result<Option<tenta_serving::execute::KvLanes>> {
         M::kv_lanes(self, ranks)
