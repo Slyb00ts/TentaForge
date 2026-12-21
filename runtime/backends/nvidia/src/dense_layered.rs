@@ -959,6 +959,9 @@ impl DenseEngine {
                 "{PROMPT_PASS_CUT}: a segment from layer {from} that goes on with no pass a cut kept"
             )));
         }
+        if self.prompt_cut.kept.is_some() {
+            self.begin_rank_pass();
+        }
         self.prompt_cut.forget_kept();
         self.prompt_cut.segment = Some((from, to));
         let started = std::time::Instant::now();
@@ -1035,6 +1038,9 @@ impl DenseEngine {
     /// **Gives up the kept pass, if any** (ABI 80): its next call runs from its first layer, and the drafter's slot it held
     /// is free again.
     pub(crate) fn give_up_cut(&mut self) {
+        if self.prompt_cut.kept.is_some() {
+            self.begin_rank_pass();
+        }
         self.prompt_cut.forget_kept();
         if let Some(drafter) = self.layered_drafter_mut() {
             drafter.release_kept();

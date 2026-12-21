@@ -1140,6 +1140,10 @@ type FusedNorms<'a> =
     &'a dyn Fn(&crate::emitter::KernelPrelude) -> R<Vec<crate::emitter::PtxKernel>>;
 
 struct DenseRank {
+    // A pass can mutate the rank before advancing the first exchange epoch.
+    pass_started: bool,
+    #[cfg(test)]
+    fail_before_launch: bool,
     /// Borrowed mutably while a step's launches are queued (they take the engine shared).
     exchange: std::cell::RefCell<Box<dyn crate::engine::Exchange>>,
     /// **The whole attended rows a pair's output projection reads**: their codes, scales and sums, ranges of the gate
@@ -1411,6 +1415,9 @@ impl DenseRank {
         };
         Ok(Self {
             exchange: std::cell::RefCell::new(place.exchange),
+            pass_started: false,
+            #[cfg(test)]
+            fail_before_launch: false,
             gathered,
             rank: place.rank,
             replicated_key_heads: place.replicated_key_heads,
@@ -3348,6 +3355,32 @@ impl DenseEngine {
             .is_some_and(|rank| rank.replicated_key_heads)
     }
 
+    pub(crate) fn reset_pass_started(&mut self) {
+        if let Some(rank) = &mut self.group {
+            rank.pass_started = false;
+        }
+    }
+
+    pub(crate) fn pass_started(&self) -> bool {
+        self.group.as_ref().is_some_and(|rank| rank.pass_started)
+    }
+
+    fn begin_rank_pass(&mut self) {
+        if let Some(rank) = &mut self.group {
+            rank.pass_started = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pass_failure_pending(&self) -> bool {
+        self.group.as_ref().unwrap().fail_before_launch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_pass_before_launch(&mut self) {
+        self.group.as_mut().unwrap().fail_before_launch = true;
+    }
+
     /// A group rank's exchange epoch and stop record; `None` on one card.
     pub(crate) fn exchange_record(&self) -> Option<R<crate::tp::StopRecord>> {
         self.group
@@ -3576,16 +3609,15 @@ impl DenseEngine {
         self.queue_pass(rows, widest, Some(runs), true, RowsRead::Last)
     }
 
-    /// **Queues a pass**: rows of `per_seat` a seat, or (`runs`, a packed prompt pass) the runs' rows, `per_seat` then
-    /// the widest run's.
-    fn queue_pass(
-        &mut self,
+    /// The pure row and logit checks shared with group cut negotiation.
+    /// No waiting append or kept pass may move on a malformed request.
+    pub(crate) fn validate_pass(
+        &self,
         rows: &[StepRow],
         per_seat: usize,
         runs: Option<&[usize]>,
-        prompt: bool,
         read: RowsRead,
-    ) -> R<()> {
+    ) -> R<Vec<u32>> {
         let uniform = [per_seat];
         let lengths: Vec<usize> = match runs {
             Some(runs) => runs.to_vec(),
@@ -3643,17 +3675,35 @@ impl DenseEngine {
             starts.push(chunk[0].position);
             at += length;
         }
-        self.last_per_seat = per_seat;
-        self.read = read;
-        self.mixed_heads.clear();
-        self.pass_groups = match runs {
+        Ok(starts)
+    }
+
+    /// **Queues a pass**: rows of `per_seat` a seat, or (`runs`, a packed prompt pass) the runs' rows, `per_seat` then
+    /// the widest run's.
+    fn queue_pass(
+        &mut self,
+        rows: &[StepRow],
+        per_seat: usize,
+        runs: Option<&[usize]>,
+        prompt: bool,
+        read: RowsRead,
+    ) -> R<()> {
+        let starts = self.validate_pass(rows, per_seat, runs, read)?;
+        let groups = match runs {
             Some(runs) => layered::RunGroup::of_runs(runs)?,
             None => Vec::new(),
         };
+        let (kv_heads, target) = (self.program.kv_heads(), target_of(&self.card)?);
+        // A cut may be surrendered and pending drafter appends popped
+        // before any rank issues an exchange. Equal epochs cannot undo that.
+        self.begin_rank_pass();
+        self.last_per_seat = per_seat;
+        self.read = read;
+        self.mixed_heads.clear();
+        self.pass_groups = groups;
         self.pass_firsts = starts;
         // a streamed pass's plan comes first: the rows' pool tables are written over it; the dense engine has no disk
         // tier below its store, so no row names a deep slot
-        let (kv_heads, target) = (self.program.kv_heads(), target_of(&self.card)?);
         let one_row_attention = self.one_row_attention().is_some();
         // every road that queues a pass comes here (a decode step, its recorded graph, a chained or submitted step, a
         // verify): one that is not a segment of the kept pass gives the cut up where it is a prompt's, of more than one row
@@ -3681,6 +3731,14 @@ impl DenseEngine {
         self.plan_staged_pass(rows, per_seat)?;
         self.write_rows(rows)?;
         self.launch_chain_ids(rows.len())?;
+        #[cfg(test)]
+        if self
+            .group
+            .as_mut()
+            .is_some_and(|rank| std::mem::take(&mut rank.fail_before_launch))
+        {
+            return Err(EngineError("injected dense prelaunch failure".into()));
+        }
         let m = rows.len() as u32;
         if per_seat != 1 || prompt {
             self.launches(m, per_seat, prompt)?;

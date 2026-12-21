@@ -3925,11 +3925,23 @@ mod tests {
                     }
                 }
                 let start = j;
+                // A named struct field or initializer ends at a comma or the
+                // enclosing brace. Scanning on to a semicolon can hide the
+                // rest of an impl, including a real planner call.
+                let name_end = (start..text.len())
+                    .find(|&at| !(text[at].is_alphanumeric() || text[at] == '_'))
+                    .unwrap_or(text.len());
+                let field =
+                    text.get(name_end) == Some(&':') && text.get(name_end + 1) != Some(&':');
                 let mut end = text.len();
                 let mut k = j;
                 while k < text.len() {
                     if is_code(k) {
                         match text[k] {
+                            ',' | '}' if field => {
+                                end = k + usize::from(text[k] == ',');
+                                break;
+                            }
                             ';' => {
                                 end = k + 1;
                                 break;
@@ -4000,6 +4012,14 @@ mod tests {
                 }
             }
         }
+        let (kept, _) = production(
+            "struct Rank { #[cfg(test)] fault: bool, a: u32 } fn run() { let r = Rank { #[cfg(test)] fault: false, a: 1 }; r.begin_pass(); }",
+        );
+        assert_eq!(
+            kept,
+            "struct Rank {  a: u32 } fn run() { let r = Rank {  a: 1 }; r.begin_pass(); }"
+        );
+        assert_eq!(callers(&kept, ".begin_pass(").len(), 1);
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         walk(&root, &mut files);

@@ -325,13 +325,30 @@ impl TensorGroup<DenseEngine> {
         self.ranks.iter().try_for_each(|rank| rank.check_seat(slot))
     }
 
+    /// Keep the ordinary unanimous refusal only while every rank is still
+    /// validating. The worker call has already drained the cards on error.
+    /// Track the entire cut, including any earlier capture-slot negotiation.
+    fn dense_pass<T>(&mut self, call: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.live()?;
+        for rank in &mut self.ranks {
+            rank.reset_pass_started();
+        }
+        let answer = call(self);
+        if let Err(error) = &answer
+            && self.ranks.iter().any(DenseEngine::pass_started)
+        {
+            return Err(EngineError(self.fence.set(&error.0)));
+        }
+        answer
+    }
+
     /// One step of every rank, each on its rank's worker ([`DenseEngine::step`]), returning once every card has finished.
     ///
     /// # Errors
     /// A fenced group, or the first rank's refusal; a step that fails part-way fences the group.
     pub fn step(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
         let rows: Arc<[StepRow]> = rows.into();
-        self.together(move |rank| rank.step(&rows, per_seat))
+        self.dense_pass(|group| group.together(move |rank| rank.step(&rows, per_seat)))
             .map(drop)
     }
 
@@ -347,8 +364,10 @@ impl TensorGroup<DenseEngine> {
         } else {
             tenta_schedule::shared_kv::RowsRead::Last
         };
-        self.together(move |rank| rank.step_reading(&rows, per_seat, read))
-            .map(drop)
+        self.dense_pass(|group| {
+            group.together(move |rank| rank.step_reading(&rows, per_seat, read))
+        })
+        .map(drop)
     }
 
     /// **A prompt chunk on every rank under a cut budget** (ABI 80; `budget` `None` runs a kept pass to its end and any
@@ -366,37 +385,45 @@ impl TensorGroup<DenseEngine> {
         headless: bool,
         budget: Option<std::time::Duration>,
     ) -> R<bool> {
-        self.live()?;
-        let read = if headless {
-            tenta_schedule::shared_kv::RowsRead::None
-        } else {
-            tenta_schedule::shared_kv::RowsRead::Last
-        };
-        let kept: Vec<Option<usize>> = self
-            .ranks
-            .iter()
-            .map(|rank| rank.kept_layer(rows, read))
-            .collect();
-        if kept.windows(2).any(|pair| pair[0] != pair[1]) {
-            self.ranks.iter_mut().for_each(DenseEngine::give_up_cut);
-        }
-        let mut segment = self
-            .ranks
-            .first()
-            .and_then(|rank| rank.cut_segment(rows, per_seat, read, budget));
-        // (a cut that opens captures past every rank's drafter's first prompt slot, or the pass runs whole)
-        if segment.is_some_and(|(from, _)| from == 0)
-            && !self
-                .together(DenseEngine::layered_drafter_holds_a_kept_slot)?
-                .into_iter()
-                .all(|holds| holds)
-        {
-            segment = None;
-        }
-        let rows: Arc<[StepRow]> = rows.into();
-        let ended =
-            self.together(move |rank| rank.step_prompt_layers(&rows, per_seat, read, segment))?;
-        Ok(ended.first().copied().unwrap_or(true))
+        self.dense_pass(|group| {
+            let read = if headless {
+                tenta_schedule::shared_kv::RowsRead::None
+            } else {
+                tenta_schedule::shared_kv::RowsRead::Last
+            };
+            // Validate every rank before giving up a cut or searching for
+            // capture space. The latter can flush another seat's appends.
+            for rank in &group.ranks {
+                if rank.cuts_prompt_passes() {
+                    rank.validate_pass(rows, per_seat, None, read)?;
+                }
+            }
+            let kept: Vec<Option<usize>> = group
+                .ranks
+                .iter()
+                .map(|rank| rank.kept_layer(rows, read))
+                .collect();
+            if kept.windows(2).any(|pair| pair[0] != pair[1]) {
+                group.ranks.iter_mut().for_each(DenseEngine::give_up_cut);
+            }
+            let mut segment = group
+                .ranks
+                .first()
+                .and_then(|rank| rank.cut_segment(rows, per_seat, read, budget));
+            // (a cut that opens captures past every rank's drafter's first prompt slot, or the pass runs whole)
+            if segment.is_some_and(|(from, _)| from == 0)
+                && !group
+                    .together(DenseEngine::layered_drafter_holds_a_kept_slot)?
+                    .into_iter()
+                    .all(|holds| holds)
+            {
+                segment = None;
+            }
+            let rows: Arc<[StepRow]> = rows.into();
+            let ended = group
+                .together(move |rank| rank.step_prompt_layers(&rows, per_seat, read, segment))?;
+            Ok(ended.first().copied().unwrap_or(true))
+        })
     }
 
     /// **Whether every rank keeps a cut pass on `seat`** (ABI 80): its call goes on unprepared; ranks that disagree give
@@ -443,7 +470,8 @@ impl TensorGroup<DenseEngine> {
     /// As [`Self::step`].
     pub fn step_submit(&mut self, rows: &[StepRow]) -> R<CardStepFlight> {
         let rows: Arc<[StepRow]> = rows.into();
-        let flights = self.together(move |rank| rank.step_submit(&rows))?;
+        let flights =
+            self.dense_pass(|group| group.together(move |rank| rank.step_submit(&rows)))?;
         CardStepFlight::joined(flights)
             .ok_or_else(|| EngineError("a tensor group of no rank".into()))
     }
@@ -501,7 +529,9 @@ impl TensorGroup<DenseEngine> {
         slot: usize,
     ) -> R<CardStepFlight> {
         let rows: Arc<[StepRow]> = rows.into();
-        let flights = self.together(move |rank| rank.submit_greedy(&rows, chain.clone(), slot))?;
+        let flights = self.dense_pass(|group| {
+            group.together(move |rank| rank.submit_greedy(&rows, chain.clone(), slot))
+        })?;
         CardStepFlight::joined(flights)
             .ok_or_else(|| EngineError("a tensor group of no rank".into()))
     }
@@ -696,8 +726,10 @@ impl TensorGroup<DenseEngine> {
     /// As [`Self::step`].
     pub fn verify_step(&mut self, runs: &[crate::engine::SpeculativeRun]) -> R<()> {
         let runs: Arc<[crate::engine::SpeculativeRun]> = runs.into();
-        self.together(move |rank| crate::plugin::StepEngine::verify_step(rank, &runs))
-            .map(drop)
+        self.dense_pass(|group| {
+            group.together(move |rank| crate::plugin::StepEngine::verify_step(rank, &runs))
+        })
+        .map(drop)
     }
 
     /// **One draft of up to `want` proposals for `seat` at `position` after `anchor`, the drafter split over the ranks**

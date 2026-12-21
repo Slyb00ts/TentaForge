@@ -2228,7 +2228,7 @@ impl LayeredDrafter {
         self.defer = false;
         self.held = None;
         let slot = self
-            .free_slot_from(stream, 1)?
+            .free_slot_from(stream, 1, || {})?
             .ok_or_else(|| refused("no drafter prompt slot past the first is free"))?;
         self.capture_to = CaptureTo::Slot { slot, waits: true };
         if stops {
@@ -2295,14 +2295,19 @@ impl LayeredDrafter {
     /// **The lowest prompt slot no waiting append reads**, the oldest waiting appends queued on `stream` until one is (the
     /// first slot is always mapped, so one is).
     fn free_slot(&mut self, stream: &Stream) -> R<usize> {
-        self.free_slot_from(stream, 0)?
+        self.free_slot_from(stream, 0, || {})?
             .ok_or_else(|| refused("no drafter prompt slot is free"))
     }
 
     /// **The lowest mapped prompt slot from `lowest` that no waiting append reads and no cut prompt pass holds**
     /// ([`Self::held`]), else the lowest such slot the budget maps now, the oldest waiting appends queued on `stream` until
     /// one is; `None` where none is and nothing waits.
-    fn free_slot_from(&mut self, stream: &Stream, lowest: usize) -> R<Option<usize>> {
+    fn free_slot_from(
+        &mut self,
+        stream: &Stream,
+        lowest: usize,
+        mut start: impl FnMut(),
+    ) -> R<Option<usize>> {
         loop {
             let free: Vec<usize> = (lowest..self.slots.len())
                 .filter(|slot| {
@@ -2313,14 +2318,16 @@ impl LayeredDrafter {
             if let Some(&slot) = free.iter().find(|slot| self.slot_mapped(**slot)) {
                 return Ok(Some(slot));
             }
-            if let Some(&slot) = free.first()
-                && self.map_slot(slot)
-            {
-                return Ok(Some(slot));
+            if let Some(&slot) = free.first() {
+                start();
+                if self.map_slot(slot) {
+                    return Ok(Some(slot));
+                }
             }
             if self.waiting.is_empty() {
                 return Ok(None);
             }
+            start();
             self.queue_oldest(stream)?;
         }
     }
@@ -2371,8 +2378,8 @@ impl LayeredDrafter {
     ///
     /// # Errors
     /// A driver refusal of a waiting append queued.
-    pub(crate) fn holds_a_kept_slot(&mut self, stream: &Stream) -> R<bool> {
-        Ok(self.free_slot_from(stream, 1)?.is_some())
+    pub(crate) fn holds_a_kept_slot(&mut self, stream: &Stream, start: impl FnMut()) -> R<bool> {
+        Ok(self.free_slot_from(stream, 1, start)?.is_some())
     }
 
     /// **Where a narrow pass of `rows` rows and `items` item bytes waits** (`(slot, first f32 row, first item byte)`): after
@@ -3770,10 +3777,17 @@ impl super::DenseEngine {
     /// A driver refusal of a waiting append queued.
     pub(crate) fn layered_drafter_holds_a_kept_slot(&mut self) -> R<bool> {
         let Self {
-            program, stream, ..
+            program,
+            stream,
+            group,
+            ..
         } = self;
         match program.drafter_slot_mut().and_then(Option::as_deref_mut) {
-            Some(drafter) => drafter.holds_a_kept_slot(stream),
+            Some(drafter) => drafter.holds_a_kept_slot(stream, || {
+                if let Some(rank) = group {
+                    rank.pass_started = true;
+                }
+            }),
             None => Ok(true),
         }
     }

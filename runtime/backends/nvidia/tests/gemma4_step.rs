@@ -2026,6 +2026,48 @@ fn pair_run(
     (rows, fed)
 }
 
+/// A malformed fresh cut cannot consume a capture slot or fence the
+/// group. Without a drafter, negotiation is a no-op. A malformed
+/// continuation must also leave the valid kept pass intact.
+#[test]
+#[ignore = "opens two CUDA cards and reads Gemma 4 E2B"]
+fn invalid_pair_cut_leaves_the_pass_retryable() {
+    let cards = pair_cards();
+    let image = Image::of(MODEL);
+    let mut group = pair_of(&image, &cards, ExchangeWire::Bf16, PAIR_SHAPE);
+    assert!(group.cuts_prompt_passes());
+    let valid = rows_of(0, &prompt(41, 32), 0);
+    let mut invalid = valid.clone();
+    invalid[1].token = u32::MAX;
+    let budget = Some(std::time::Duration::ZERO);
+    assert!(
+        group
+            .step_prompt_cut(&invalid, valid.len(), false, budget)
+            .is_err()
+    );
+    assert!(group.fenced().is_none());
+    assert!(
+        !group
+            .step_prompt_cut(&valid, valid.len(), false, budget)
+            .unwrap()
+    );
+    assert!(group.walks_a_cut(0));
+    assert!(
+        group
+            .step_prompt_cut(&invalid, valid.len(), false, budget)
+            .is_err()
+    );
+    assert!(group.walks_a_cut(0));
+    assert!(
+        group
+            .step_prompt_cut(&valid, valid.len(), false, None)
+            .unwrap()
+    );
+    let expected = pair_bits(&group, valid.len() - 1);
+    group.step_prompt(&valid, valid.len(), false).unwrap();
+    assert_eq!(pair_bits(&group, valid.len() - 1), expected);
+}
+
 /// **A pair's rows do not depend on their batch or on where a prompt's passes are cut** (ignored: two cards and the
 /// 31B file): under the BF16 and the `f32` wire, each of [`PAIR_SEATS`] seats' decode sequence (a
 /// prompt of 3 to 10 tokens, then six forced tokens) stepped alone on seat 0, then every batch of [`PAIR_BATCHES`] (2 to

@@ -6943,3 +6943,171 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/muse_image.rs"]
+mod muse_image;
+
+/// A refusal before a pass changes state is retryable. Once every rank has
+/// uploaded rows, identical errors can leave the exchange healthy, but the
+/// capacity probe after PARTIAL must report loss even on an unrelated seat.
+#[test]
+#[ignore = "opens two CUDA cards and reads Meta's Muse Glimmer Q4_K file"]
+fn dense_pass_fault_fences_unaffected_seats() {
+    use super::serving::{PrefillChunkIn, ServedModel};
+    use tenta_device::plugin::{
+        Status,
+        repr::{GreedyPickRepr, SeatAcquireRepr, WorkspacePolicyRepr},
+    };
+    let Some(ordinals) = crate::plugin::test_cards_or_skip(&[0, 1], 2) else {
+        return;
+    };
+    let driver = crate::driver::Driver::load().unwrap();
+    let cards = ordinals
+        .iter()
+        .take(2)
+        .map(|&i| driver.open(i).unwrap())
+        .collect::<Vec<_>>();
+    let image = muse_image::Image::read();
+    let model = crate::tp::layered_group::layered_model(&image.metadata).unwrap();
+    let shape = crate::plugin::muse_glimmer_engine_of(
+        &image.metadata.shape,
+        image.metadata.muse_glimmer.as_ref().unwrap(),
+    )
+    .unwrap();
+    let limits = EngineLimits {
+        seats: 2,
+        max_blocks: 8,
+        pool_blocks: 64,
+        max_rows: 32,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let policy = WorkspacePolicyRepr {
+        struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+        pool_kind: WorkspacePolicyRepr::POOL_POSITIONS,
+        pool_reserved: 0,
+        pool_value: 1024,
+        weights_on_card_kind: 0,
+        weights_on_card_value: 0,
+        kv_in_host: 0,
+        seats: 2,
+        seats_reserved: 0,
+        selected_context: 128,
+        prefill_chunk_tokens: 32,
+    };
+    let chunk = |slot| PrefillChunkIn {
+        slot,
+        decides: true,
+        decode_row: false,
+        first: 0,
+        tokens: vec![13; 32],
+        prompt_end: 32,
+    };
+    for (greedy, asymmetric) in [(false, false), (true, false), (true, true)] {
+        let mut engine = TensorGroup::<crate::dense::DenseEngine>::from_muse_glimmer(
+            &cards,
+            &image.metadata,
+            &(image.weights.as_slice(), image.constants.as_slice()),
+            &model,
+            limits,
+            None,
+        )
+        .unwrap();
+        let row = crate::engine::StepRow {
+            slot: 0,
+            position: 0,
+            token: u32::MAX,
+        };
+        assert!(engine.step_prompt(&[row], 1, true).is_err());
+        assert!(engine.fenced().is_none());
+        // The successful retry below goes through the served model after it
+        // has installed its tables. No device pass uses an uninitialised row.
+        let engine = NvidiaResidentEngine::DenseGroup(Box::new(NvidiaTensorGroup {
+            engine,
+            cards: cards.clone(),
+            host_ranks: vec![0, 1],
+            limits,
+            links: Vec::new(),
+            fence_told: false,
+            kv_e4m3: false,
+        }));
+        let mut served = ServedModel::new(engine, &shape, &limits).unwrap();
+        let first = served.acquire_seat().unwrap().seat;
+        let other = served.acquire_seat().unwrap().seat;
+        assert_ne!(first, other);
+        let mut logits = vec![0.; shape.vocabulary as usize];
+        served
+            .prefill_rows(&[chunk(first)], &mut [&mut logits])
+            .unwrap();
+        // Release drops the request's blocks. Only retirement frees the acquired id.
+        served.release_seat(first).unwrap();
+        assert_eq!(
+            served.acquire_seat().unwrap().exhausted,
+            SeatAcquireRepr::EXHAUSTED_SEAT_IDS
+        );
+        served.seat_capacity(first, &policy).unwrap();
+        served.seat_capacity(other, &policy).unwrap();
+        let NvidiaResidentEngine::DenseGroup(group) = served.engine_mut() else {
+            unreachable!()
+        };
+        let ranks = group.engine.ranks_mut();
+        let epoch = ranks[0].exchange_record().unwrap().unwrap().epoch;
+        for rank in ranks.iter_mut().take(if asymmetric { 1 } else { 2 }) {
+            rank.fail_next_pass_before_launch();
+        }
+        let started = std::time::Instant::now();
+        let failed = if greedy {
+            served.prefill_greedy_rows(
+                &[chunk(first)],
+                &[1],
+                &mut [],
+                &mut [GreedyPickRepr::default()],
+            )
+        } else {
+            served.prefill_rows(&[chunk(first)], &mut [&mut logits])
+        };
+        assert_eq!(failed.unwrap_err().status(), Status::PARTIAL);
+        let NvidiaResidentEngine::DenseGroup(group) = served.engine_mut() else {
+            unreachable!()
+        };
+        assert!(
+            group
+                .engine
+                .ranks_mut()
+                .iter()
+                .all(|rank| !rank.pass_failure_pending()),
+            "each armed rank reached the injection"
+        );
+        let records = group
+            .engine
+            .ranks_mut()
+            .iter()
+            .map(|rank| rank.exchange_record().unwrap().unwrap())
+            .collect::<Vec<_>>();
+        let fenced = group.engine.fenced();
+        let capacity = served
+            .seat_capacity(other, &policy)
+            .map(|_| ())
+            .map_err(|e| e.status());
+        let next = served
+            .prefill_rows(&[chunk(other)], &mut [&mut logits])
+            .map_err(|e| e.status());
+        eprintln!(
+            "greedy={greedy} asymmetric={asymmetric} records={records:?} fenced={fenced:?} capacity={capacity:?} next={next:?} elapsed={:?}",
+            started.elapsed()
+        );
+        if asymmetric {
+            assert!(
+                records.iter().any(|r| r.stopped()),
+                "the waiting peer stopped"
+            );
+        } else {
+            assert!(records.iter().all(|r| !r.stopped() && r.epoch == epoch));
+        }
+        assert!(fenced.is_some());
+        assert_eq!(capacity, Err(Status::DEVICE_LOST));
+        assert!(next.is_err());
+    }
+}
