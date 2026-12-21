@@ -331,7 +331,8 @@ impl GroupSnapshotCopy {
 pub use exchange::ExchangeWire;
 pub use exchange::StopRecord;
 pub(crate) use exchange::{
-    FUSED_ROWS, OVERLAP_FROM_ROWS, OVERLAP_SPANS, STOP_RECORD_BYTES, admit_ranks,
+    FUSED_ROWS, OVERLAP_FROM_ROWS, OVERLAP_SPANS, PUSH_TWO_SHOT_FROM, STOP_RECORD_BYTES,
+    admit_ranks, owned_rows,
 };
 
 /// **`apply` on every item, or on none**: where an item's `apply` fails, `undo` is called on each item before it (with

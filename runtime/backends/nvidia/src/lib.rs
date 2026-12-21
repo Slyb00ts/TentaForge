@@ -129,6 +129,10 @@ pub mod plugin;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod tp;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[path = "../tests/support/muse_image.rs"]
+mod muse_image;
+
 #[cfg(test)]
 mod tests {
     use super::BACKEND_AVAILABLE;

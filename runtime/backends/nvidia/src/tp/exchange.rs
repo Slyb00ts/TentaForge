@@ -2020,6 +2020,10 @@ impl Exchange for FlagExchange {
         self.launch(partial, elements, two_shot, stream)
     }
 
+    fn row_space(&self) -> Option<(u32, u32)> {
+        self.rows.as_ref().map(|_| (self.capacity, self.stride))
+    }
+
     fn owned_rows(&self, rows: u32) -> Option<(u32, u32)> {
         let from = self.scatter_from?;
         (self.rows.is_some() && rows >= from.max(self.ranks as u32))

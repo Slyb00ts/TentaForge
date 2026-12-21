@@ -917,6 +917,10 @@ impl Drop for LayeredDrafter {
 }
 
 impl LayeredDrafter {
+    pub(crate) fn captures_layer(&self, ordinal: usize) -> bool {
+        draft_contexts::tap_index(&self.shape, ordinal).is_some()
+    }
+
     /// **Cuts rank `rank`'s share of the drafter of a group of `ranks` on `card`** (one card: rank 0 of 1, the whole
     /// drafter) for a target of `seats` seats, passes of `rows` rows and a window of `window` positions, from the whole
     /// drafter's image laid out for `shape` (the share's matrices and vectors copied out of it here, `DrafterShare`).

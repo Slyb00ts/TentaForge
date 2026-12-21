@@ -903,6 +903,12 @@ fn slice_buffer_sizes(share: &MuseGlimmerShare, rows: usize) -> Vec<u64> {
 
 /// **Muse Glimmer's own part of a dense engine** ([`DenseProgram::MuseGlimmer`]).
 pub(super) struct MuseGlimmerPart {
+    #[cfg(test)]
+    witness: Option<std::cell::RefCell<MuseWitness>>,
+    #[cfg(test)]
+    fail_before_codes: std::cell::Cell<bool>,
+    token_prompts: bool,
+    rows: Option<Arc<MuseRows>>,
     kernels: MuseGlimmerKernels,
     /// The rank's share of the model (one card: the whole).
     share: MuseGlimmerShare,
@@ -933,6 +939,159 @@ pub(super) struct MuseGlimmerPart {
     /// pass captures its taps ([`DenseEngine::muse_glimmer_capture`]), and its draft reads the program's raw word rows
     /// ([`Self::draft_word_rows`]) and its head ([`Self::draft_head`]).
     pub(super) drafter: Option<Box<super::LayeredDrafter>>,
+}
+
+/// One physical prompt schedule shared by all ranks. Each sandwich scatters
+/// updates to these owners, then gathers codes and both metadata arrays.
+/// Restore the full residual at the listed layers, including the last one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MuseRows {
+    ranges: Vec<Range<u32>>,
+    restore: Vec<bool>,
+    width: u32,
+    rows: u32,
+}
+
+impl MuseRows {
+    const UNIT: u32 = 4;
+    fn units(&self) -> u32 {
+        self.rows / Self::UNIT
+    }
+
+    // A scale is four bytes. Four consecutive tokens align every field to
+    // sixteen bytes. Cut these units (including uneven cuts) in every kernel.
+    fn ranges(rows: u32, width: u32, ranks: usize, space: (u32, u32)) -> Option<Vec<Range<u32>>> {
+        let elements = rows.checked_mul(width)?;
+        let units = rows / Self::UNIT;
+        if !rows.is_multiple_of(Self::UNIT)
+            || !width.is_multiple_of(RUN.0)
+            || elements < crate::tp::PUSH_TWO_SHOT_FROM
+            || elements > space.0.min(space.1)
+            || elements.checked_mul(4).is_none()
+            || ranks < 2
+            || ranks > units as usize
+        {
+            return None;
+        }
+        let ranges = (0..ranks)
+            .map(|rank| {
+                let (lo, hi) = crate::tp::owned_rows(rank, ranks, units).ok()?;
+                Some(Self::UNIT * lo..Self::UNIT * hi)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut ordered = ranges.clone();
+        ordered.sort_unstable_by_key(|r| r.start);
+        let mut next = 0;
+        for r in ordered {
+            if r.start != next || r.is_empty() || r.end > rows {
+                return None;
+            }
+            next = r.end;
+        }
+        (next == rows).then_some(ranges)
+    }
+}
+
+#[cfg(test)]
+pub(crate) type MuseWitness = Vec<(usize, bool, Vec<u8>)>;
+
+#[cfg(test)]
+impl DenseEngine {
+    /// One-shot refusal after the scatter, just before publishing codes.
+    pub(crate) fn replace_codes_fault(&self, armed: bool) -> bool {
+        let DenseProgram::MuseGlimmer(muse) = &self.program else {
+            panic!("expected a Muse rank")
+        };
+        muse.fail_before_codes.replace(armed)
+    }
+
+    /// Enable readback for the next chunk and return the previous chunk.
+    pub(crate) fn take_muse_witness(&mut self) -> MuseWitness {
+        let DenseProgram::MuseGlimmer(muse) = &mut self.program else {
+            panic!("expected a Muse rank")
+        };
+        assert!(muse.rows.is_none(), "a row schedule survived its prompt");
+        muse.witness
+            .replace(Default::default())
+            .unwrap_or_default()
+            .into_inner()
+    }
+}
+
+impl DenseEngine {
+    /// The sealed activation plan controls eligibility.
+    pub(crate) fn set_muse_token_prompts(&mut self, enabled: bool) {
+        if let DenseProgram::MuseGlimmer(muse) = &mut self.program {
+            muse.token_prompts = enabled;
+        }
+    }
+
+    /// Check the actual allocations before any rank enters the exchange.
+    pub(crate) fn muse_rows(
+        &self,
+        rank: usize,
+        ranks: usize,
+        rows: usize,
+        per: usize,
+    ) -> Option<MuseRows> {
+        let DenseProgram::MuseGlimmer(muse) = &self.program else {
+            return None;
+        };
+        let group = self.group.as_ref()?;
+        let share = &muse.share;
+        let width = muse.shape.hidden;
+        if !muse.token_prompts
+            || muse.slices.is_none()
+            || per <= 1
+            || !rows.is_multiple_of(per)
+            || rank != share.rank
+            || group.rank != rank
+            || ranks != share.ranks
+            || rows > self.limits.max_rows
+        {
+            return None;
+        }
+        let rows = u32::try_from(rows).ok()?;
+        let exchange = group.exchange.borrow();
+        if exchange.ranks() != ranks || exchange.owned_rows(rows).is_none() {
+            return None;
+        }
+        let ranges = MuseRows::ranges(rows, width, ranks, exchange.row_space()?)?;
+        let b = &muse.buffers;
+        let words = (rows * width) as usize;
+        if b.update.len() < words * 4
+            || b.x.len() < words * 4
+            || b.codes.len() < words
+            || b.sums.len() < words / RUN.0 as usize * 4
+            || b.scales.len() < rows as usize * 4
+        {
+            return None;
+        }
+        // Full FP32 restoration bounds all three receives. Every array uses the
+        // existing exchange parity and level areas, already charged at seal.
+        let restore = (0..muse.layers.len())
+            .map(|layer| {
+                layer + 1 == muse.layers.len()
+                    || muse
+                        .drafter
+                        .as_deref()
+                        .is_some_and(|d| d.captures_layer(layer))
+            })
+            .collect();
+        Some(MuseRows {
+            ranges,
+            restore,
+            width,
+            rows,
+        })
+    }
+
+    /// Install or retire a single meeting's schedule.
+    pub(crate) fn set_muse_rows(&mut self, plan: Option<Arc<MuseRows>>) {
+        if let DenseProgram::MuseGlimmer(muse) = &mut self.program {
+            muse.rows = plan;
+        }
+    }
 }
 
 impl MuseGlimmerPart {
@@ -1618,6 +1777,12 @@ impl DenseEngine {
             vocabulary,
         };
         let part = MuseGlimmerPart {
+            #[cfg(test)]
+            witness: None,
+            #[cfg(test)]
+            fail_before_codes: std::cell::Cell::new(false),
+            token_prompts: false,
+            rows: None,
             kernels,
             share,
             layers,
@@ -1679,6 +1844,40 @@ impl DenseEngine {
 mod tests {
     use super::*;
     use tenta_execution_artifact::muse_glimmer_30b_block;
+
+    #[test]
+    fn residual_groups_follow_the_tree_in_whole_aligned_units() {
+        let width = 6656;
+        let space = (1024 * width, 1024 * width);
+        let ranges = |rows| MuseRows::ranges(rows, width, 4, space);
+        for rows in [0, 1, 16, 24, 31, 33, 1025, 1028] {
+            assert!(ranges(rows).is_none());
+        }
+        assert_eq!(ranges(32).unwrap(), [0..8, 16..24, 8..16, 24..32]);
+        assert_eq!(ranges(36).unwrap(), [0..8, 16..24, 8..16, 24..36]);
+        assert_eq!(ranges(44).unwrap(), [0..8, 20..32, 8..20, 32..44]);
+        assert_eq!(ranges(128).unwrap(), [0..32, 64..96, 32..64, 96..128]);
+        for ranks in [2, 4, 8] {
+            for rows in (32..=1024).step_by(4) {
+                let cuts = MuseRows::ranges(rows, width, ranks, space).unwrap();
+                for (rank, cut) in cuts.iter().enumerate() {
+                    let bits = ranks.trailing_zeros();
+                    let i = rank.reverse_bits() >> (usize::BITS - bits);
+                    let edge = |j| 4 * ((rows as usize / 4 * j) / ranks) as u32;
+                    assert_eq!(*cut, edge(i)..edge(i + 1));
+                    for pitch in [width, width / 256 * 4, 4, width * 4] {
+                        assert_eq!(cut.start * pitch % 16, 0);
+                        assert_eq!(cut.end * pitch % 16, 0);
+                    }
+                }
+            }
+        }
+        assert!(MuseRows::ranges(128, width, 3, space).is_none());
+        assert!(MuseRows::ranges(128, width - 1, 4, space).is_none());
+        for limited in [(32 * width - 1, 32 * width), (32 * width, 32 * width - 1)] {
+            assert!(MuseRows::ranges(32, width, 4, limited).is_none());
+        }
+    }
 
     /// **The 30B's shares**: one card is the whole (32 query heads over 2, an 8,704-row q|k|v|gate plane with k at 4,096,
     /// v at 4,352 and the gate at 4,608, 19,968 feed-forward columns); a pair splits the two key heads; four ranks are the

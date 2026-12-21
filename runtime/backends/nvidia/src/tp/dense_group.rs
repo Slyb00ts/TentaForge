@@ -352,6 +352,50 @@ impl TensorGroup<DenseEngine> {
             .map(drop)
     }
 
+    /// Preflight the entire collective schedule on the host. A rank without
+    /// the row capability keeps the whole group on its replicated schedule.
+    /// No worker waits at a new host barrier: the existing bounded exchange
+    /// reports a stopped peer and the normal group drain precedes fencing.
+    pub(super) fn prompt_together<T: Send + 'static>(
+        &mut self,
+        rows: usize,
+        per: usize,
+        call: impl Fn(&mut DenseEngine) -> R<T> + Send + Sync + 'static,
+    ) -> R<Vec<T>> {
+        self.dense_pass(|group| group.dispatch_prompt(rows, per, call))
+    }
+
+    // A cut already has a pass boundary around its slot negotiation.
+    fn dispatch_prompt<T: Send + 'static>(
+        &mut self,
+        rows: usize,
+        per: usize,
+        call: impl Fn(&mut DenseEngine) -> R<T> + Send + Sync + 'static,
+    ) -> R<Vec<T>> {
+        let ranks = self.ranks.len();
+        let mut plans = self
+            .ranks
+            .iter()
+            .enumerate()
+            .map(|(i, rank)| rank.muse_rows(i, ranks, rows, per));
+        let plan = plans
+            .next()
+            .flatten()
+            .filter(|first| plans.all(|plan| plan.as_ref() == Some(first)));
+        let Some(plan) = plan else {
+            return self.together(call);
+        };
+        let plan = Arc::new(plan);
+        for rank in &mut self.ranks {
+            rank.set_muse_rows(Some(Arc::clone(&plan)));
+        }
+        let result = self.together(call);
+        for rank in &mut self.ranks {
+            rank.set_muse_rows(None);
+        }
+        result
+    }
+
     /// A prompt chunk on every rank ([`DenseEngine::step_prompt`]); `headless` reads no row (a chunk before a prompt's
     /// last), so the ranks stop after the last layer's keys and values.
     ///
@@ -364,8 +408,8 @@ impl TensorGroup<DenseEngine> {
         } else {
             tenta_schedule::shared_kv::RowsRead::Last
         };
-        self.dense_pass(|group| {
-            group.together(move |rank| rank.step_reading(&rows, per_seat, read))
+        self.prompt_together(rows.len(), per_seat, move |rank| {
+            rank.step_reading(&rows, per_seat, read)
         })
         .map(drop)
     }
@@ -420,8 +464,9 @@ impl TensorGroup<DenseEngine> {
                 segment = None;
             }
             let rows: Arc<[StepRow]> = rows.into();
-            let ended = group
-                .together(move |rank| rank.step_prompt_layers(&rows, per_seat, read, segment))?;
+            let ended = group.dispatch_prompt(rows.len(), per_seat, move |rank| {
+                rank.step_prompt_layers(&rows, per_seat, read, segment)
+            })?;
             Ok(ended.first().copied().unwrap_or(true))
         })
     }

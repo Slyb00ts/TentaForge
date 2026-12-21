@@ -282,6 +282,13 @@ impl NvidiaTensorGroup<crate::stream::NvidiaStreamEngine> {
 }
 
 impl NvidiaTensorGroup<DenseEngine> {
+    pub(crate) fn set_muse_prompt_precision(&mut self, choice: super::precision::ActivationChoice) {
+        let enabled = choice == super::precision::ActivationChoice::MuseGlimmerToken;
+        for engine in self.engine.ranks_mut() {
+            engine.set_muse_token_prompts(enabled);
+        }
+    }
+
     /// **The model's suppressed tokens on every rank** (ABI 85): each rank computes the whole head.
     pub(crate) fn set_suppressed(
         &mut self,
@@ -6530,6 +6537,59 @@ mod tests {
         );
     }
 
+    /// Admission must stop a required exact role before a sliced model can
+    /// be loaded. A valid INT8 request reaches all four priced grid ranks.
+    #[test]
+    fn muse_grid_admission_respects_exact_activation_roles() {
+        use crate::plugin::precision::{self, ActivationChoice, PLAN_F32, PLAN_INT8};
+        use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+        let metadata = crate::tp::muse_glimmer_group::metadata_30b();
+        let manifest = crate::tp::layered_group::layered_manifest(&metadata).unwrap();
+        let wire = crate::plugin::model_load::shape_repr(&metadata.shape);
+        let fp16 = KvBlockBytesRepr::ENCODING_FP16;
+        let query = TensorPlacementQueryRepr::new(4, (fp16, fp16), 4, 4096, 256);
+        let admit = |plan: &[Role]| {
+            muse_glimmer_tensor_placement(
+                &wire,
+                &manifest,
+                &query,
+                (None, plan),
+                (None, Some((8, 6)), false),
+            )
+        };
+        let request = |which, encoding| Role::request(which, Role::REQUIRED, encoding, [0; 4]);
+        let pair = [
+            request(role::PROMPT_ACTIVATION, PLAN_INT8),
+            request(role::DECODE_ACTIVATION, PLAN_INT8),
+        ];
+        for index in 0..2 {
+            for exact in [Role::NATIVE, PLAN_F32] {
+                let mut plan = pair;
+                plan[index] = request(pair[index].role, exact);
+                assert_eq!(
+                    admit(&plan).unwrap_err(),
+                    crate::dense::muse_glimmer::MUSE_GLIMMER_EXACT_REFUSED
+                );
+            }
+        }
+        let ranks = admit(&pair).unwrap();
+        tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &ranks).unwrap();
+        assert_eq!(ranks.len(), 4);
+        assert!(
+            ranks
+                .iter()
+                .all(|r| r.layout == TensorPlacementRepr::LAYOUT_GRID && r.slices == 2)
+        );
+        let (_, effective) =
+            precision::resolve(&pair, true, ActivationChoice::MuseGlimmerToken).unwrap();
+        assert_eq!(effective.len(), 2);
+        assert!(
+            effective
+                .iter()
+                .all(|r| r.honoured() && r.encoding == PLAN_INT8)
+        );
+    }
+
     /// **A Muse Glimmer group's placement is what its ranks hold, and the host admits it** (the 30B, ADR-0049 amendment
     /// of 2026-12-19): on two cards each rank caches one of the two key heads (a key-head split), its block half the
     /// model's, its weights its cut's on the card and under the whole model's, its exchange a partial row's areas; on four
@@ -6944,10 +7004,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-#[path = "../../tests/support/muse_image.rs"]
-mod muse_image;
-
 /// A refusal before a pass changes state is retryable. Once every rank has
 /// uploaded rows, identical errors can leave the exchange healthy, but the
 /// capacity probe after PARTIAL must report loss even on an unrelated seat.
@@ -6968,7 +7024,7 @@ fn dense_pass_fault_fences_unaffected_seats() {
         .take(2)
         .map(|&i| driver.open(i).unwrap())
         .collect::<Vec<_>>();
-    let image = muse_image::Image::read();
+    let image = crate::muse_image::Image::read();
     let model = crate::tp::layered_group::layered_model(&image.metadata).unwrap();
     let shape = crate::plugin::muse_glimmer_engine_of(
         &image.metadata.shape,
@@ -7109,5 +7165,114 @@ fn dense_pass_fault_fences_unaffected_seats() {
         assert!(fenced.is_some());
         assert_eq!(capacity, Err(Status::DEVICE_LOST));
         assert!(next.is_err());
+    }
+}
+
+/// A real attached drafter must see identical FP32 rows on every rank,
+/// including a headless chunk, uneven ownership, and an unaligned tail.
+#[cfg(test)]
+#[test]
+#[ignore = "opens four CUDA cards and reads Muse Glimmer and DFlash2 Q4_K"]
+fn muse_prompt_taps_match_on_every_rank() {
+    use super::precision::ActivationChoice;
+    use tenta_serving::dflash::{CATALOGUE, drafter_by_id, load_pinned, pinned_projections};
+    let Some(ordinals) = crate::plugin::test_cards_or_skip(&[0, 1, 2, 3], 4) else {
+        return;
+    };
+    let driver = crate::driver::Driver::load().unwrap();
+    let cards = ordinals
+        .iter()
+        .take(4)
+        .map(|&i| driver.open(i).unwrap())
+        .collect::<Vec<_>>();
+    let image = crate::muse_image::Image::read();
+    let model = crate::tp::layered_group::layered_model(&image.metadata).unwrap();
+
+    let lanes = tenta_pool_runtime::KvRows::of(&image.metadata.shape)
+        .unwrap()
+        .lanes()
+        .lanes()
+        .len();
+    let limits = EngineLimits {
+        seats: 2,
+        max_blocks: 8,
+        pool_blocks: 16 * lanes,
+        max_rows: 128,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let mut engine = TensorGroup::<DenseEngine>::from_muse_glimmer(
+        &cards,
+        &image.metadata,
+        &(image.weights.as_slice(), image.constants.as_slice()),
+        &model,
+        limits,
+        None,
+    )
+    .unwrap();
+    let id = "meta-muse-glimmer-1.5-30b-dflash2-int4-q4k";
+    let entry = drafter_by_id(CATALOGUE, id).unwrap();
+    let directory = tenta_test_models::path(&format!("drafters/{id}"));
+    let draft = load_pinned(entry, std::path::Path::new(directory), 4).unwrap();
+    engine
+        .attach_layered_drafter(&draft.shape, pinned_projections(entry), &draft.bytes)
+        .unwrap();
+    for region in 0..2 * lanes {
+        let blocks = (0..8).map(|i| (region * 8 + i) as u32).collect::<Vec<_>>();
+        engine.set_table_row(region, &blocks).unwrap();
+    }
+    let mut group = NvidiaTensorGroup {
+        engine,
+        cards,
+        host_ranks: vec![0, 1, 2, 3],
+        limits,
+        links: Vec::new(),
+        fence_told: false,
+        kv_e4m3: false,
+    };
+    for rank in group.engine.ranks_mut() {
+        assert!(rank.take_muse_witness().is_empty());
+    }
+    let mut first = 0;
+    for (width, headless) in [(36, true), (44, false), (33, false)] {
+        let mut run = |slot, choice| {
+            group.set_muse_prompt_precision(choice);
+            let rows = (first..first + width)
+                .map(|position| crate::engine::StepRow {
+                    slot,
+                    position,
+                    token: 13 + position * 151,
+                })
+                .collect::<Vec<_>>();
+            group
+                .engine
+                .step_prompt_cut(&rows, width as usize, headless, None)
+                .unwrap();
+            group
+                .engine
+                .ranks_mut()
+                .iter_mut()
+                .map(DenseEngine::take_muse_witness)
+                .collect::<Vec<_>>()
+        };
+        let reference = run(0, ActivationChoice::Fixed);
+        let candidate = run(1, ActivationChoice::MuseGlimmerToken);
+        assert_eq!(candidate.len(), 4);
+        for (rank, (a, b)) in reference.iter().zip(&candidate).enumerate() {
+            assert_eq!(a.len(), 6);
+            assert_eq!(b.len(), 6);
+            for ((x, y), layer) in a.iter().zip(b).zip([1, 13, 25, 37, 49, 51]) {
+                assert_eq!((x.0, y.0), (layer, layer));
+                assert!(!x.1);
+                assert_eq!(y.1, width % 4 == 0);
+                assert_eq!(x.2.len(), width as usize * 6656 * 4);
+                assert!(
+                    x.2 == y.2,
+                    "rank {rank}, layer {layer}, first {first}, width {width}"
+                );
+            }
+        }
+        first += width;
     }
 }

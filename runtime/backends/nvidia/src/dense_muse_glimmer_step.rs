@@ -77,6 +77,7 @@ impl DenseEngine {
         muse: &MuseGlimmerPart,
         m: u32,
         per_seat: usize,
+        prompt: bool,
     ) -> R<()> {
         let (k, b, io, stream) = (&muse.kernels, &muse.buffers, &self.buffers, &self.stream);
         let share = &muse.share;
@@ -95,6 +96,24 @@ impl DenseEngine {
                 "a pass of {m} rows is not whole seats of {per_seat}"
             )));
         }
+        // A verify can have exactly a prompt's dimensions. Only an explicit
+        // prompt can use the schedule agreed before the group dispatched.
+        let owner = if prompt
+            && per > 1
+            && let Some(plan) = &muse.rows
+        {
+            if plan.rows != m || plan.width != hidden {
+                return Err("Muse row plan disagrees with the dispatched pass".into());
+            }
+            let range = &plan.ranges[share.rank];
+            let rank = self
+                .group
+                .as_ref()
+                .ok_or("a Muse row owner outside its group")?;
+            Some((rank, plan, range))
+        } else {
+            None
+        };
         let layers = muse.layers.len();
         let lanes = muse.lanes.step_lanes(&io.table, &b.origins);
         let runs = (per_seat == 1).then_some(&io.runs);
@@ -365,7 +384,18 @@ impl DenseEngine {
                         stream,
                     )?;
                 }
-                MuseLaunch::GroupSum => self.muse_glimmer_group_sum(&b.update, hidden * m)?,
+                MuseLaunch::GroupSum => {
+                    if let Some((rank, plan, _)) = owner {
+                        rank.exchange.borrow_mut().reduce_scatter(
+                            &b.update,
+                            plan.units(),
+                            hidden * MuseRows::UNIT,
+                            Some(stream),
+                        )?;
+                    } else {
+                        self.muse_glimmer_group_sum(&b.update, hidden * m)?;
+                    }
+                }
                 MuseLaunch::Sandwich => {
                     let after_attention = sandwiches.is_multiple_of(2);
                     let (post_gain, gain) = if after_attention {
@@ -378,10 +408,70 @@ impl DenseEngine {
                                 .map_or(&muse.output_norm, |next| &next.attention_norm),
                         )
                     };
-                    norm(&k.sandwich, m, (&b.x, &b.update), (post_gain, gain))?;
+                    if let Some((rank, plan, range)) = owner {
+                        let (lo, hi) = (range.start, range.end);
+                        let offset = u64::from(lo) * u64::from(hidden);
+                        let args = [
+                            Arg::U64(b.x.address() + offset * 4),
+                            Arg::U64(b.update.address() + offset * 4),
+                            Arg::Ptr(post_gain),
+                            Arg::Ptr(gain),
+                            Arg::U64(b.codes.address() + offset),
+                            Arg::U64(b.sums.address() + offset / u64::from(RUN.0) * 4),
+                            Arg::U64(b.scales.address() + u64::from(lo) * 4),
+                            Arg::U32(hidden),
+                            f(eps),
+                            f(post_eps),
+                        ];
+                        launch(&k.sandwich, fused(hidden, hi - lo)?, &args, stream)?;
+                        #[cfg(test)]
+                        if muse.fail_before_codes.replace(false) {
+                            return Err("injected failure before gathering Muse codes".into());
+                        }
+                        let mut exchange = rank.exchange.borrow_mut();
+                        exchange.gather(
+                            &[(&b.codes, hidden * MuseRows::UNIT)],
+                            plan.units(),
+                            Some(stream),
+                        )?;
+                        exchange.gather(
+                            &[(&b.sums, hidden / RUN.0 * 16), (&b.scales, 16)],
+                            plan.units(),
+                            Some(stream),
+                        )?;
+                    } else {
+                        norm(&k.sandwich, m, (&b.x, &b.update), (post_gain, gain))?;
+                    }
                     sandwiches += 1;
                 }
-                MuseLaunch::Capture { layer } => self.muse_glimmer_capture(muse, layer, m)?,
+                MuseLaunch::Capture { layer } => {
+                    if let Some((rank, plan, _)) = owner
+                        && plan.restore[layer]
+                    {
+                        rank.exchange.borrow_mut().gather(
+                            &[(&b.x, hidden * 16)],
+                            plan.units(),
+                            Some(stream),
+                        )?;
+                    }
+                    #[cfg(test)]
+                    if let Some(witness) = &muse.witness
+                        && (layer + 1 == layers
+                            || muse
+                                .drafter
+                                .as_deref()
+                                .is_some_and(|d| d.captures_layer(layer)))
+                    {
+                        let mut raw = vec![0; hidden as usize * m as usize * 4];
+                        stream.synchronize().map_err(fail)?;
+                        b.x.view(0, raw.len())
+                            .map_err(fail)?
+                            .read(&mut raw)
+                            .map_err(fail)?;
+                        witness.borrow_mut().push((layer, owner.is_some(), raw));
+                    }
+                    self.muse_glimmer_capture(muse, layer, m)?;
+                }
                 MuseLaunch::HeadRows => match self.read {
                     RowsRead::None => return Ok(()),
                     RowsRead::Every => {}

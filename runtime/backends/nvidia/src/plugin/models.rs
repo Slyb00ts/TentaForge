@@ -2031,6 +2031,11 @@ impl Models {
         let suppressed = std::mem::take(&mut sealed.suppressed);
         drop(sealed);
         let mut engine = engine;
+        // The same admitted activation choice that token_int8_echo reports.
+        // Required exact selections were refused by muse_glimmer_plan_refusal.
+        if let crate::plugin::span::NvidiaResidentEngine::DenseGroup(group) = &mut engine {
+            group.set_muse_prompt_precision(planned_activations);
+        }
         // **the model's suppressed tokens** (ABI 85): every engine that answers rows of the model's vocabulary masks them
         // out of each row its head answers, before any pick reads one
         {

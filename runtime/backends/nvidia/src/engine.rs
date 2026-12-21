@@ -1553,6 +1553,8 @@ pub(crate) trait Exchange: Send {
     /// ([`Exchange::reduce_scatter`], the owner's residual add, norm and quantiser, [`Exchange::gather`]); `None` when
     /// it all-reduces.
     fn owned_rows(&self, rows: u32) -> Option<(u32, u32)>;
+    /// Capacity and per-level receive stride, both in f32 elements, for a row push.
+    fn row_space(&self) -> Option<(u32, u32)>;
     /// Queues the reduce-scatter of `rows` rows of `width` f32 of `partial`: this rank's own rows
     /// ([`Exchange::owned_rows`]) end holding the group's sum, by the rank tree, of every rank's rows; the other rows
     /// hold no defined value.

@@ -4058,7 +4058,7 @@ impl DenseEngine {
             DenseProgram::Llama(llama) => llama,
             DenseProgram::Gemma4(gemma) => return self.gemma4_launches(gemma, m, per_seat),
             DenseProgram::MuseGlimmer(muse) => {
-                return self.muse_glimmer_launches(muse, m, per_seat);
+                return self.muse_glimmer_launches(muse, m, per_seat, prompt);
             }
         };
         let DenseShape {
