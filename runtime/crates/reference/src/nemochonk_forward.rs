@@ -1,6 +1,6 @@
 // =============================================================================
 // File: nemochonk_forward.rs
-// Description: Short-context, single-sequence CPU control for the pinned IQ2 and split targets and MTP block.
+// Description: Short-context, single-sequence CPU control for the pinned Nano targets and MTP block.
 // Example: cargo test --release -p tenta-reference full_target -- --ignored
 // =============================================================================
 
@@ -312,7 +312,7 @@ impl Layer<'_> {
         }
         project("down", &up)
     }
-    fn experts(&self, x: &[f64], shortcut: &[f64]) -> Row {
+    fn experts(&self, x: &[f64], shortcut: &[f64], route: Option<&[usize; 10]>) -> Row {
         let gate = self
             .mat("ffn_gate_inp", shortcut)
             .into_iter()
@@ -322,6 +322,9 @@ impl Layer<'_> {
         let mut order = (0..512).collect::<Vec<_>>();
         order.sort_by(|&a, &b| (gate[b] + bias[b]).total_cmp(&(gate[a] + bias[a])));
         order.truncate(10);
+        if let Some(ids) = route {
+            order.copy_from_slice(ids);
+        }
         let sum = order
             .iter()
             .map(|&i| gate[i])
@@ -343,6 +346,14 @@ impl Layer<'_> {
         shared
     }
     fn step(&self, streams: Streams, state: &mut State) -> Streams {
+        self.step_with_route(streams, state, None)
+    }
+    fn step_with_route(
+        &self,
+        streams: Streams,
+        state: &mut State,
+        route: Option<&[usize; 10]>,
+    ) -> Streams {
         let input = read(
             &streams,
             &self.vec("hc_attn_read.weight"),
@@ -379,7 +390,7 @@ impl Layer<'_> {
             &self.vec("ffn_norm.weight"),
         );
         let y = match shortcut {
-            Some(s) => self.experts(&x, &s),
+            Some(s) => self.experts(&x, &s, route),
             None => self.ff(&x, "", None),
         };
         write(
@@ -453,14 +464,7 @@ fn full_target() {
         hex(&Sha256::digest(&raw)),
         "5c498cc499c21f34942b6814ae701c63438b0362c9d26025f6684f1651b17d9e"
     );
-    let w = Weights::open(
-        root,
-        "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
-        "weights.tsv",
-        1048,
-        "4f71ebe1bfae2c7942dfb4fb904b376487a9e3be8420d7a2db7c97f86e0a513b",
-        "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
-    );
+    let w = iq2_weights(root);
     let mut states = std::iter::repeat_with(State::default)
         .take(40)
         .collect::<Vec<_>>();
@@ -502,27 +506,7 @@ fn split_target() {
     ] {
         let mut raw = std::fs::read(root.join(format!("{case}.bin"))).unwrap();
         assert_eq!(hex(&Sha256::digest(&raw)), digest);
-        // Preserve the external greedy history before loading any forced replay.
-        let mut external_ids = Vec::new();
-        let mut external_hidden = Vec::new();
-        for (i, row) in raw.as_chunks::<ROW_BYTES>().0.iter().enumerate() {
-            let values = row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|x| f64::from(f32::from_le_bytes(*x)))
-                .collect::<Row>();
-            let (scores, hidden) = values.split_at(262144);
-            assert!(values.iter().all(|v| v.is_finite()));
-            if i != 0 {
-                external_ids.push(argmax(scores));
-            }
-            external_hidden.push(hidden.to_vec());
-        }
-        let numpy = std::fs::read(root.join(format!("{case}-mtp.bin"))).unwrap();
-        assert_eq!(numpy.len(), 3 * ROW_BYTES * 2);
-        let (shared, shared_prefix) =
-            check_target_draft(&mtp, prompt, &external_ids, &external_hidden, Some(&numpy));
+        let (shared, shared_prefix) = external_draft(root, &mtp, case, prompt, &raw);
         if prompt == 35909 {
             // The first mismatch is pinned below. Only compare the next row
             // against a fresh external replay of the actual Rust history.
@@ -541,6 +525,36 @@ fn split_target() {
         assert_eq!(shared, draft);
         assert_eq!(shared_prefix, expected_prefix);
     }
+}
+
+fn external_draft(
+    root: &Path,
+    mtp: &Weights,
+    case: &str,
+    prompt: usize,
+    raw: &[u8],
+) -> (Vec<usize>, usize) {
+    assert_eq!(raw.len(), 5 * ROW_BYTES);
+    // Preserve the external greedy history before loading any forced replay.
+    let mut external_ids = Vec::new();
+    let mut external_hidden = Vec::new();
+    for (i, row) in raw.as_chunks::<ROW_BYTES>().0.iter().enumerate() {
+        let values = row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|x| f64::from(f32::from_le_bytes(*x)))
+            .collect::<Row>();
+        let (scores, hidden) = values.split_at(262144);
+        assert!(values.iter().all(|v| v.is_finite()));
+        if i != 0 {
+            external_ids.push(argmax(scores));
+        }
+        external_hidden.push(hidden.to_vec());
+    }
+    let numpy = std::fs::read(root.join(format!("{case}-mtp.bin"))).unwrap();
+    assert_eq!(numpy.len(), 3 * ROW_BYTES * 2);
+    check_target_draft(mtp, prompt, &external_ids, &external_hidden, Some(&numpy))
 }
 
 const ROW_BYTES: usize = (262144 + 3072) * 4;
@@ -621,7 +635,7 @@ fn mtp_step(w: &Weights, state: &mut State, token: usize, mut h: Row) -> Row {
     let mut shared = residual.clone();
     rms(&mut shared, &l.vec("ffn_norm.weight"));
     rms(&mut x, &l.vec("ffn_pre_exp_norm.weight"));
-    h = l.experts(&shared, &x);
+    h = l.experts(&shared, &x, None);
     for (a, b) in h.iter_mut().zip(residual) {
         *a += b;
     }
@@ -805,10 +819,10 @@ fn add_rows(x: &mut [Row], y: Vec<Row>) {
 #[test]
 #[ignore = "reads the full ggml-org image projector and NumPy tower trajectory"]
 fn aligned_rgb() {
-    aligned_projection();
+    aligned_projection(false);
 }
 
-fn aligned_projection() -> Row {
+fn aligned_projection(black: bool) -> Row {
     let root = Path::new(tenta_test_models::path("whole"));
     let w = Weights::open(
         root,
@@ -818,7 +832,7 @@ fn aligned_projection() -> Row {
         "dd3f7f57dca242c41c475602e298008736497615255855f84822dded4c851c21",
         "8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345",
     );
-    let data = std::fs::read(root.join("vision.bin")).unwrap();
+    let data = std::fs::read(root.join(if black { "black.bin" } else { "vision.bin" })).unwrap();
     assert_eq!(data.len(), 8 * (30 * 8 * 2048 + 3 * 3072));
     let mut expected = data
         .as_chunks::<8>()
@@ -834,7 +848,9 @@ fn aligned_projection() -> Row {
                 for x in 0..14 {
                     let index = ((p / 2 * 14 + y) * 28 + p % 2 * 14 + x) * 3 + c;
                     row.push(
-                        ((index * 37 % 251) as f64 / 255. - f64::from(mean[c])) / f64::from(std[c]),
+                        ((if black { 0 } else { index * 37 % 251 }) as f64 / 255.
+                            - f64::from(mean[c]))
+                            / f64::from(std[c]),
                     );
                 }
             }
@@ -939,10 +955,17 @@ fn image_conditioned_target() {
         hex(&Sha256::digest(&raw)),
         "10baec5cabcbf9e3b4d649cff1895c99a22586ce9c5f53b25cd9018e75d89959"
     );
-    let projection = aligned_projection();
+    let projection = aligned_projection(false);
     let w = split_weights(root);
+    let (actual, expected) = image_logits(&w, &projection, &raw);
+    assert_eq!(compare(35909, &actual, &expected), (1266, 1266));
+}
+
+fn image_logits(w: &Weights, projection: &[f64], raw: &[u8]) -> (Row, Row) {
+    assert_eq!(raw.len(), 2 * 262144 * 4);
+    assert_eq!(projection.len(), 3 * 3072);
     let mut states = std::array::from_fn::<_, 40, _>(|_| State::default());
-    let (bos, _) = target_step(&w, &mut states, 1);
+    let (bos, _) = target_step(w, &mut states, 1);
     let row = |i: usize| {
         raw.as_chunks::<4>()
             .0
@@ -955,10 +978,10 @@ fn image_conditioned_target() {
     compare(1, &bos, &row(0));
     for input in projection.as_chunks::<3072>().0 {
         let emb = input.map(|v| f64::from(v as f32));
-        target_embedding(&w, &mut states, &emb);
+        target_embedding(w, &mut states, &emb);
     }
-    let (actual, _) = target_step(&w, &mut states, 35909);
-    assert_eq!(compare(35909, &actual, &row(1)), (1266, 1266));
+    let (actual, _) = target_step(w, &mut states, 35909);
+    (actual, row(1))
 }
 
 // Compare each block both in the Rust trajectory and with its input replaced
@@ -1033,4 +1056,206 @@ fn split_layer_trace() {
             previous = reference;
         }
     }
+}
+
+#[test]
+#[ignore = "reads both pinned Nano UD-Q4_K_XL members and the external expert trace"]
+fn split_route_intervention() {
+    let root = Path::new(tenta_test_models::path("whole"));
+    let trace = std::fs::read_to_string(root.join("routes.tsv")).unwrap();
+    assert_eq!(
+        hex(&Sha256::digest(trace.as_bytes())),
+        "8b58d23ff8c0d22a572fe9ffc0967d81bdb6f9772cc00c76eb381e8030e3471f"
+    );
+    let mut routes = BTreeMap::new();
+    for line in trace.lines().skip(1) {
+        let mut fields = line.split('\t');
+        let mut index = || fields.next().unwrap().parse::<usize>().unwrap();
+        let key = (index(), index());
+        let ids: [usize; 10] = fields
+            .next()
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(routes.insert(key, ids).is_none());
+    }
+    assert_eq!(routes.len(), 112);
+    let w = split_weights(root);
+    for forced in [false, true] {
+        let mut states = std::array::from_fn::<_, 40, _>(|_| State::default());
+        let mut seen = 0;
+        for (pos, token) in [1, 35909, 21410, 27649].into_iter().enumerate() {
+            let emb = w
+                .rows("token_embd.weight", token, 1)
+                .into_iter()
+                .map(f64::from)
+                .collect::<Row>();
+            let mut streams = std::array::from_fn(|_| emb.clone());
+            for (id, state) in states.iter_mut().enumerate() {
+                let route = routes.get(&(pos, id));
+                assert_eq!(
+                    route.is_some(),
+                    w.table
+                        .contains_key(&format!("blk.{id}.hc_moe_read.weight"))
+                );
+                seen += usize::from(route.is_some());
+                streams = Layer { w: &w, id }.step_with_route(
+                    streams,
+                    state,
+                    if forced { route } else { None },
+                );
+            }
+            if pos == 3 {
+                let h = read(
+                    &streams,
+                    &w.vector("hc_head_read.weight"),
+                    &w.vector("output_norm.weight"),
+                );
+                let scores = w.matrix("output.weight", &h, None);
+                assert!(scores.iter().all(|v| v.is_finite()));
+                let winner = argmax(&scores);
+                let gap = scores[4218] - scores[27983];
+                eprintln!("external_routes={forced} winner={winner} gap={gap}");
+                if !forced {
+                    assert_eq!(winner, 4218);
+                }
+            }
+        }
+        assert_eq!(seen, 112);
+    }
+}
+
+fn single_target_draft(w: &Weights, case: &str, digest: &str) {
+    let root = Path::new(tenta_test_models::path("whole"));
+    let raw = std::fs::read(root.join(format!("{case}.bin"))).unwrap();
+    assert_eq!(hex(&Sha256::digest(&raw)), digest);
+    let mtp = mtp_weights(root);
+    let (shared, shared_prefix) = external_draft(root, &mtp, case, 4559, &raw);
+    let (generated, hidden) = continuation(w, 4559, &raw);
+    let (native, accepted) = check_target_draft(&mtp, 4559, &generated, &hidden, None);
+    eprintln!("native={native:?} shared={shared:?}");
+    assert_eq!((accepted, shared_prefix), (2, 2));
+    assert_eq!(native[..accepted], shared[..shared_prefix]);
+    // The target rejects proposal three on both histories. Pin the disagreement
+    // separately from the agreement check on identical MTP inputs above.
+    if case == "iq2" {
+        assert_eq!(generated, [2487, 4514, 1046, 1681]);
+        assert_eq!(native, [4514, 1046, 1032]);
+        assert_eq!(shared, [4514, 1046, 2]);
+    } else {
+        assert_eq!(generated, [2487, 4514, 1046, 6079]);
+        assert_eq!(native, [4514, 1046, 3103]);
+        assert_eq!(native, shared);
+    }
+}
+
+#[test]
+#[ignore = "reads the complete pinned Nano UD-Q3_K_XL model, MTP and external CPU logits"]
+fn q3_target() {
+    let w = Weights::open(
+        Path::new(tenta_test_models::path("whole")),
+        "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+        "q3.tsv",
+        1048,
+        "e7a83b843d810afd166a5eabe3cff035b6be6d71c9bbe75d859c9e9fdf3dfc52",
+        "47fc2bff47fa9bfa7298aac15229bb436e843fd4d1340b29928a1d7f48687821",
+    );
+    single_target_draft(
+        &w,
+        "q3",
+        "896c81ca0c4e49d8d43538f13f4233ef55b8413a654e0fb9d02512667863e662",
+    );
+}
+
+#[test]
+#[ignore = "reads the complete pinned Nano MXFP4 model, MTP and external CPU logits"]
+fn mxfp4_target() {
+    let w = mxfp4_weights();
+    single_target_draft(
+        &w,
+        "mxfp4",
+        "843b58ecaf1ef5746cf19de7ec53d18fedd242968f8f915bc62a9454f64bc041",
+    );
+}
+
+fn mxfp4_weights() -> Weights {
+    Weights::open(
+        Path::new(tenta_test_models::path("whole")),
+        "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "mxfp4.tsv",
+        1048,
+        "e133339ef3a37855522b2cdf594dfc00840f81d5de8df5f1ecfbf9d2b5689cf5",
+        "ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347",
+    )
+}
+
+#[test]
+#[ignore = "reads the MXFP4 target, Pixtral tower and two external image controls"]
+fn mxfp4_image_contrast() {
+    let root = Path::new(tenta_test_models::path("whole"));
+    let w = mxfp4_weights();
+    let mut arms = Vec::new();
+    for (black, file, digest) in [
+        (
+            false,
+            "mxfp4-image.bin",
+            "2091e264b858a66effa8a711c273d0448c7564e10738eba71dd8d9467b29dc58",
+        ),
+        (
+            true,
+            "mxfp4-black.bin",
+            "28df678d0164209472ce8a00a622534cc9652f38aae84edf1a43107ac6ff701b",
+        ),
+    ] {
+        let raw = std::fs::read(root.join(file)).unwrap();
+        assert_eq!(hex(&Sha256::digest(&raw)), digest);
+        let projection = aligned_projection(black);
+        let (actual, expected) = image_logits(&w, &projection, &raw);
+        assert_eq!(compare(35909, &actual, &expected), (1266, 1266));
+        arms.push((actual, expected));
+    }
+    // Hold length, positions, text and image geometry fixed. Check the change
+    // across the vocabulary even though both images have the same winner.
+    let mut dot = 0.;
+    let mut actual_norm = 0.;
+    let mut expected_norm = 0.;
+    for i in 0..262144 {
+        let a = arms[0].0[i] - arms[1].0[i];
+        let b = arms[0].1[i] - arms[1].1[i];
+        actual_norm += a * a;
+        expected_norm += b * b;
+        dot += a * b;
+    }
+    let cosine = dot / (actual_norm * expected_norm).sqrt();
+    eprintln!(
+        "image delta cosine={cosine:.8} rms={} control={}",
+        (actual_norm / 262144.).sqrt(),
+        (expected_norm / 262144.).sqrt()
+    );
+    assert!(cosine >= 0.90);
+}
+
+fn iq2_weights(root: &Path) -> Weights {
+    Weights::open(
+        root,
+        "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+        "weights.tsv",
+        1048,
+        "4f71ebe1bfae2c7942dfb4fb904b376487a9e3be8420d7a2db7c97f86e0a513b",
+        "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+    )
+}
+
+#[test]
+#[ignore = "reads the complete pinned Nano UD-IQ2_XXS model, MTP and external CPU logits"]
+fn iq2_target() {
+    let w = iq2_weights(Path::new(tenta_test_models::path("whole")));
+    single_target_draft(
+        &w,
+        "iq2",
+        "e8de710474e2eecb62735057b9c28bd3ef83cdbdb4072ed5d1db37408d4e6136",
+    );
 }
