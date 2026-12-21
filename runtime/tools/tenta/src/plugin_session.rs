@@ -1767,6 +1767,15 @@ fn release_the_model(
     released.is_ok()
 }
 
+type LayeredHostDemand = Box<
+    dyn Fn(
+        tenta_serving::placement::PlannedSplit,
+        tenta_serving::placement::WeightsOnCard,
+        &tenta_serving::plugin::PlacementCapabilitiesRepr,
+        bool,
+    ) -> io::Result<tenta_serving::placement::PlannedSplit>,
+>;
+
 /// **One model admitted and its manifest produced, before anything is on the card** (S7).
 ///
 /// The split exists because the memory a model needs has to be known **before** the first model is
@@ -1774,6 +1783,7 @@ fn release_the_model(
 /// a key-and-value position costs. `tenta serve --model a=… --model b=…` admits every model first,
 /// divides the card by the owner's rule, and only then seals any of them.
 pub(crate) struct PreparedModel {
+    host_demand: std::cell::OnceCell<LayeredHostDemand>,
     source: tenta_serving::producer::OriginalModelProductionReady,
     artifact: LoadArtifact,
     vocabulary: u32,
@@ -2226,6 +2236,7 @@ impl PreparedModelConstruction {
             match parts {
                 (Some(source), Some(manifest), Some(hash), Some(snapshot)) => {
                     self.pending_ready = Some(PreparedModel {
+                        host_demand: std::cell::OnceCell::new(),
                         source,
                         artifact: LoadArtifact {
                             manifest,
@@ -4376,6 +4387,11 @@ impl PlanReadings for PluginHost {
 /// and its two weight figures. [`PreparedModel`] answers each with its own method; a test answers them from a model it
 /// describes, since a produced model cannot be made without a real file ([`PlanReadings`]).
 pub(crate) trait PlanModel {
+    /// The production binds its layer geometry once across seat and window trials.
+    fn layered_demand(&self) -> io::Result<&LayeredHostDemand> {
+        Err(io::Error::other("no production for layered host placement"))
+    }
+
     /// [`PreparedModel::manifest`].
     fn manifest(&self) -> (&[u8], ContentHashRepr);
     /// [`PreparedModel::metadata`].
@@ -4398,6 +4414,17 @@ pub(crate) trait PlanModel {
 }
 
 impl PlanModel for PreparedModel {
+    fn layered_demand(&self) -> io::Result<&LayeredHostDemand> {
+        if let Some(demand) = self.host_demand.get() {
+            return Ok(demand);
+        }
+        let produced = self
+            .produced()
+            .ok_or_else(|| io::Error::other("missing layered production"))?;
+        let demand = tenta_serving::placement::layered_host_demand(produced, self.manifest())?;
+        Ok(self.host_demand.get_or_init(|| Box::new(demand)))
+    }
+
     fn manifest(&self) -> (&[u8], ContentHashRepr) {
         Self::manifest(self)
     }
@@ -4426,6 +4453,10 @@ impl PlanModel for PreparedModel {
 
 /// A shared model is read as the model it shares: the plan holds its models behind `Rc`.
 impl<M: PlanModel> PlanModel for std::rc::Rc<M> {
+    fn layered_demand(&self) -> io::Result<&LayeredHostDemand> {
+        M::layered_demand(self)
+    }
+
     fn manifest(&self) -> (&[u8], ContentHashRepr) {
         M::manifest(self)
     }

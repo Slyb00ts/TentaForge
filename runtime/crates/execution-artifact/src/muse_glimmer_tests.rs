@@ -583,3 +583,8 @@ fn a_muse_glimmer_block_is_refused_under_another_profile() {
             .is_err()
     );
 }
+
+#[test]
+fn layer_slots_cover_only_destination_weights_in_whole_copy_quads() {
+    super::super::gemma4::check_layer_slots(fixture(small_decoder()).metadata);
+}

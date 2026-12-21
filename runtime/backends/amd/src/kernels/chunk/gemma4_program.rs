@@ -294,16 +294,28 @@ impl NativePrefillEngine {
                 "{GEMMA4_RANK_OFF_CARD_REFUSED} (the card holds {on_card} of its {arena_bytes} bytes)"
             )));
         }
+        const _: () = assert!(tenta_spill::CARD_SLOTS == 2);
+        const _: () = assert!(crate::memory::PAGE_BYTES == tenta_placement::SPILL_PAGE);
+        let mut slots = 0;
         if on_card < arena_bytes {
-            let gather = tenta_placement::place_gather_part(
+            let slot = if !fp8_prompt && on_card < part.offset {
+                tenta_execution_artifact::layered_slot_bytes(&metadata, crate::memory::PAGE_BYTES)
+                    .map_err(|error| io::Error::other(error.to_string()))?
+            } else {
+                0
+            };
+            let (gather, stage_bytes) = tenta_placement::GatherPart {
+                start: part.offset,
+                row_bytes: part.row_bytes,
+            }
+            .layered_parts(
                 arena_bytes,
                 on_card,
-                tenta_placement::GatherPart {
-                    start: part.offset,
-                    row_bytes: part.row_bytes,
-                },
                 crate::kernels::working::CHUNK_TOKENS as u64,
-            );
+                slot,
+            )
+            .ok_or_else(|| io::Error::other("invalid layered weight placement"))?;
+            slots = stage_bytes;
             if let Some(gather) = gather {
                 drop(weights);
                 weights = place(WeightsOnCard::AtMost(gather.card))?;
@@ -326,24 +338,21 @@ impl NativePrefillEngine {
         // keyed by a plane's arena address)
         let mut stage = None;
         let mut held = held;
-        if held < part.offset.min(arena_bytes) && !fp8_prompt {
-            let bytes = crate::kernels::gemma4::gemma4_stage_bytes(&metadata);
-            let slots = bytes * tenta_spill::CARD_SLOTS as u64;
-            // (the SDMA queue that fills them holds only host memory)
-            let taken = slots;
-            if bytes > 0 && taken < held {
-                drop(weights);
-                weights = place(WeightsOnCard::AtMost(held - taken))?;
-                held = weights.tiers().card_bytes();
-                stage = Some(
-                    crate::memory::MemoryBuffer::allocate(
-                        context,
-                        slots,
-                        crate::memory::MemoryKind::DeviceData,
-                    )?
-                    .held_as(crate::memory::ChargedAs::Weights),
-                );
-            }
+        if slots != 0 {
+            drop(weights);
+            let resident = held
+                .checked_sub(slots)
+                .ok_or_else(|| io::Error::other("stage exceeds the placed weights"))?;
+            weights = place(WeightsOnCard::AtMost(resident))?;
+            held = weights.tiers().card_bytes();
+            stage = Some(
+                crate::memory::MemoryBuffer::allocate(
+                    context,
+                    slots,
+                    crate::memory::MemoryKind::DeviceData,
+                )?
+                .held_as(crate::memory::ChargedAs::Weights),
+            );
         }
         if held < part.offset.min(arena_bytes) {
             eprintln!(

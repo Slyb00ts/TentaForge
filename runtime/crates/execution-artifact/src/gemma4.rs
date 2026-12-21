@@ -1199,6 +1199,65 @@ pub fn gemma4_destination(
     }
 }
 
+/// Destination spans copied as 16-byte quads by the layered text weight loader.
+/// Constants, the vocabulary and the per-layer input table never occupy a layer slot.
+///
+/// # Errors
+/// A source outside the declared layers or arena, or a copy end past a word.
+pub fn layered_copy_spans(
+    metadata: &ResidentMetadata,
+) -> ExecutionArtifactResult<Vec<Option<(u64, u64)>>> {
+    let (layers, arena) = if let Some(block) = &metadata.muse_glimmer {
+        (block.layers.len(), super::muse_glimmer_layout(metadata)?.0)
+    } else if let Some(block) = &metadata.gemma4 {
+        (block.layers.len(), gemma4_layout(metadata)?.0)
+    } else {
+        return Err(refusal("layer copies require Gemma 4 or Muse metadata"));
+    };
+    let mut spans: Vec<Option<(u64, u64)>> = vec![None; layers];
+    for source in &metadata.sources {
+        if source.destination_span != WEIGHTS_SPAN_KIND || source.destination_length == 0 {
+            continue;
+        }
+        let offset = source.destination_offset;
+        let end = offset
+            .checked_add(source.destination_length)
+            .filter(|&end| end <= arena)
+            .ok_or_else(|| refusal("layered weight past its arena"))?;
+        let Some(name) = source.name.strip_prefix("blk.") else {
+            continue;
+        };
+        let index = name
+            .split_once('.')
+            .and_then(|(number, _)| number.parse::<usize>().ok())
+            .ok_or_else(|| refusal("invalid layer number in weight source"))?;
+        let span = spans
+            .get_mut(index)
+            .ok_or_else(|| refusal("weight past the declared layers"))?;
+        let lo = offset - offset % 16;
+        let hi = end
+            .checked_next_multiple_of(16)
+            .ok_or_else(|| refusal("layer copy end overflow"))?;
+        *span = Some(span.map_or((lo, hi), |(first, last)| (first.min(lo), last.max(hi))));
+    }
+    Ok(spans)
+}
+
+/// The widest layer's copied span on whole pages.
+///
+/// # Errors
+/// An invalid layer span or a page rounding overflow.
+pub fn layered_slot_bytes(metadata: &ResidentMetadata, page: u64) -> ExecutionArtifactResult<u64> {
+    layered_copy_spans(metadata)?
+        .into_iter()
+        .flatten()
+        .map(|(lo, hi)| hi - lo)
+        .max()
+        .unwrap_or(0)
+        .checked_next_multiple_of(page)
+        .ok_or_else(|| refusal("invalid layer slot alignment or size"))
+}
+
 /// **Where a source stands in the constructor order**: a layer's query, key and value matrices first and in that
 /// order, so the three lie back to back in the weights span as one plane of their rows (a backend may read them as
 /// one product), then the layer's other tensors in name order; the layers and the model's own tensors in name order.
@@ -1777,6 +1836,50 @@ pub fn gemma4_manifest(
         regions,
     }
     .with_derived_hashes()
+}
+
+#[cfg(test)]
+pub(super) fn check_layer_slots(mut metadata: ResidentMetadata) {
+    use crate::{WEIGHTS_SPAN_KIND, layered_copy_spans, layered_slot_bytes};
+    let spans = layered_copy_spans(&metadata).unwrap();
+    assert!(spans.iter().flatten().count() > 1);
+    let widest = spans
+        .into_iter()
+        .flatten()
+        .map(|(lo, hi)| hi - lo)
+        .max()
+        .unwrap();
+    assert_eq!(
+        layered_slot_bytes(&metadata, 4096).unwrap(),
+        widest.next_multiple_of(4096)
+    );
+    assert!(layered_slot_bytes(&metadata, 0).is_err());
+    let first = metadata
+        .sources
+        .iter()
+        .position(|s| s.destination_span == WEIGHTS_SPAN_KIND && s.name.starts_with("blk.0."))
+        .unwrap();
+    for s in &mut metadata.sources {
+        if s.name.starts_with("blk.0.") && s.destination_span == WEIGHTS_SPAN_KIND {
+            s.destination_offset = 17;
+        }
+    }
+    let end = metadata
+        .sources
+        .iter()
+        .filter(|s| s.destination_span == WEIGHTS_SPAN_KIND && s.name.starts_with("blk.0."))
+        .map(|s| 17 + s.destination_length)
+        .max()
+        .unwrap();
+    assert_eq!(
+        layered_copy_spans(&metadata).unwrap()[0],
+        Some((16, end.next_multiple_of(16)))
+    );
+    metadata.sources[first].destination_offset = u64::MAX;
+    assert!(layered_copy_spans(&metadata).is_err());
+    metadata.sources[first].destination_offset = 17;
+    metadata.sources[first].name = "blk.999999999.unknown".into();
+    assert!(layered_copy_spans(&metadata).is_err());
 }
 
 #[cfg(test)]

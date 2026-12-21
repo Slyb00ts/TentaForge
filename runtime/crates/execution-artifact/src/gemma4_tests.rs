@@ -970,3 +970,8 @@ fn an_nvfp4_feed_forward_round_trips_with_its_companions() {
         "an NVFP4 matrix without its `.scale`"
     );
 }
+
+#[test]
+fn layer_slots_cover_only_destination_weights_in_whole_copy_quads() {
+    super::super::gemma4::check_layer_slots(fixture(small_decoder()).metadata);
+}

@@ -654,7 +654,7 @@ struct PerLayerInput {
 ///
 /// `on_card` is the bytes of the arena from `card` that lie in the card's own memory (the arena's bytes where it is
 /// whole there): past them the split arena's host piece holds the rest in the same address range. `stage` is the card
-/// slot a layer whose planes reach past `on_card` is copied into once a pass ([`gemma4_layer_spans`]), its address and
+/// slot a layer whose planes reach past `on_card` is copied into once a pass ([`tenta_execution_artifact::layered_copy_spans`]), its address and
 /// bytes, or `None` where every layer is on the card or the layers past it are read over the bus in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Gemma4Weights {
@@ -665,63 +665,8 @@ pub(crate) struct Gemma4Weights {
     pub(crate) stage: Option<(u64, u64)>,
 }
 
-/// **Every layer's span of the weights arena** (slice 5's staging, 2026-12-12): the first byte and the end of the sources
-/// named `blk.<layer>.` in the weights span, a layer's planes lying together in the image (`tenta_execution_artifact`'s
-/// constructor order), each widened to whole copy quads; `None` for a layer with no source there. A widened end lies at
-/// most fifteen bytes past the last source, inside the arena, whose span is placed in whole pages (`Seam::of`); the
-/// engine refuses a span past that span at its making.
-pub(crate) fn gemma4_layer_spans(
-    metadata: &ResidentMetadata,
-    layers: usize,
-) -> Vec<Option<(u64, u64)>> {
-    let quad = COPY_QUAD_BYTES as u64;
-    (0..layers)
-        .map(|layer| {
-            let prefix = format!("blk.{layer}.");
-            metadata
-                .sources
-                .iter()
-                .filter(|source| {
-                    source.destination_span == 0
-                        && source.destination_length > 0
-                        && source.name.starts_with(&prefix)
-                })
-                .fold(None, |span: Option<(u64, u64)>, source| {
-                    let (first, end) = (
-                        source.destination_offset,
-                        source.destination_offset + source.destination_length,
-                    );
-                    Some(span.map_or((first, end), |(lo, hi)| (lo.min(first), hi.max(end))))
-                })
-                .map(|(lo, hi)| (lo / quad * quad, hi.div_ceil(quad) * quad))
-        })
-        .collect()
-}
-
-/// **The card slot one staged layer is copied into**: the widest layer span ([`gemma4_layer_spans`]) in whole pages, so
-/// any layer the fit leaves past the card fits it.
-pub(crate) fn gemma4_stage_bytes(metadata: &ResidentMetadata) -> u64 {
-    // (the layers the image names: one past the highest `blk.<layer>.`)
-    let layers = metadata
-        .sources
-        .iter()
-        .filter_map(|source| {
-            source
-                .name
-                .strip_prefix("blk.")
-                .and_then(|rest| rest.split('.').next())
-                .and_then(|layer| layer.parse::<usize>().ok())
-        })
-        .max()
-        .map_or(0, |last| last + 1);
-    gemma4_layer_spans(metadata, layers)
-        .into_iter()
-        .flatten()
-        .map(|(lo, hi)| hi - lo)
-        .max()
-        .unwrap_or(0)
-        .next_multiple_of(crate::memory::PAGE_BYTES)
-}
+// The metadata's destination spans are widened to the copy kernel's quads.
+const _: () = assert!(COPY_QUAD_BYTES == 16);
 
 /// **The rows past which a pass copies its staged layers to the slot** (slice 5's staging, measured on the 8-bit 31B
 /// on one R9700 at `--weights-on-card 22GiB`, 2026-12-12): a pass of up to one product tile's sixteen rows reads each
@@ -4095,10 +4040,15 @@ impl Gemma4Engine {
         // it reads such a layer in place, and is never given a slot)
         let staging = match weights.stage {
             Some((base, bytes)) => {
-                let spans: Vec<Option<(u64, u64)>> = gemma4_layer_spans(metadata, layers.len())
-                    .into_iter()
-                    .map(|span| span.filter(|(_, hi)| *hi > weights.on_card))
-                    .collect();
+                let spans: Vec<Option<(u64, u64)>> =
+                    tenta_execution_artifact::layered_copy_spans(metadata)
+                        .map_err(|error| invalid(error.to_string()))?
+                        .into_iter()
+                        .map(|span| span.filter(|(_, hi)| *hi > weights.on_card))
+                        .collect();
+                if spans.len() != layers.len() {
+                    return Err(invalid("layer count differs from the staging spans"));
+                }
                 if spans.iter().flatten().any(|(lo, hi)| hi - lo > bytes) {
                     return Err(invalid("a Gemma 4 layer wider than its staging slot"));
                 }

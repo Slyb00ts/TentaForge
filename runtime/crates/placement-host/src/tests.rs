@@ -620,6 +620,8 @@ fn a_served_window_has_one_constructor_a_shipped_build_can_reach() {
             "pub host: u64,",
             "pub part_in_host: bool,",
             "pub gather_bytes: u64,",
+            "pub fn layered_parts(",
+            "pub fn layered_host_split(",
             "pub const fn place_gather_part(",
             "pub const fn budgeted_available(started: u64, now: u64, budget: u64) -> u64 {",
             "pub const HOST_RESERVE: u64 = 2 << 30;",
@@ -756,11 +758,11 @@ fn a_served_window_has_one_constructor_a_shipped_build_can_reach() {
     // ServedWindow` — which the same review built, and which handed the shipped binary
     // `ServedWindow::from(&262_144)` with every suite green — is counted too. A trait implemented
     // here is a road this census does not otherwise see, so there is none.
-    // Sixteen: the fourteen headers below and the two `impl FnOnce` arguments of
+    // Seventeen: the fifteen headers below and the two `impl FnOnce` arguments of
     // `smallest_serving_cache` and `disk_tier`, which are closure bounds, not implementations.
     // The ADR-0040 value types answer their fields and construct nothing a host could place; the
     // refusal's two traits make it an error a backend can cross by its type.
-    assert_eq!(word("impl"), 16, "an impl was added to the host half");
+    assert_eq!(word("impl"), 17, "an impl was added to the host half");
     let headers: Vec<&str> = written
         .iter()
         .copied()
@@ -772,6 +774,7 @@ fn a_served_window_has_one_constructor_a_shipped_build_can_reach() {
             "impl KvPoolSize {",
             "impl WindowShape {",
             "impl ServedWindow {",
+            "impl GatherPart {",
             "impl HostTier {",
             "impl WeightsSplit {",
             "impl StreamingAsk {",
@@ -2026,4 +2029,80 @@ fn a_floors_cache_is_at_least_the_lone_prompt() {
     assert_eq!(floor.with_cache_at_least(5).bytes(), floor.bytes());
     assert_eq!(floor.with_cache_at_least(17), floor);
     assert_eq!(floor.with_cache_at_least(100).bytes(), 11 + 13 + 100 + 19);
+}
+
+#[test]
+fn the_layered_host_bound_covers_every_larger_fit_including_the_first_staged_seam() {
+    use super::GatherPart;
+    let page = SPILL_PAGE;
+    let arena = 19 * page + 1;
+    for pages in [1, 2, 4] {
+        let granule = NonZeroU64::new(pages * page).unwrap();
+        for table in [arena, 6 * page, 7 * page, 13 * page] {
+            let part = GatherPart {
+                start: table,
+                row_bytes: u64::from(table != arena) * 32,
+            };
+            for slot in [0, 3 * page] {
+                let actual = |ask: u64| {
+                    if ask >= arena {
+                        return 0;
+                    }
+                    let card = (ask / page * page).min(table);
+                    let taken = if card < table && card > 2 * slot {
+                        2 * slot
+                    } else {
+                        0
+                    };
+                    arena.next_multiple_of(page) - (card - taken)
+                };
+                for ask in (0..20).map(|p| p * page).chain([
+                    6 * page - 1,
+                    6 * page + 1,
+                    7 * page - 1,
+                    arena,
+                ]) {
+                    let split = WeightsSplit::predicted(
+                        WeightsOnCard::AtMost(ask),
+                        KvPoolSize::FitDevice,
+                        arena,
+                        arena,
+                        0,
+                        granule,
+                        0,
+                        0,
+                    );
+                    let exact = part.layered_host_split(split, 256, slot, None).unwrap();
+                    assert_eq!(exact.in_host(), actual(ask));
+                    assert_eq!(split.on_device(), ask.min(arena));
+                    let fit = part
+                        .layered_host_split(split, 256, slot, Some(granule))
+                        .unwrap();
+                    let worst = (0..=20)
+                        .map(|n| n * granule.get())
+                        .filter(|n| *n >= ask)
+                        .chain([ask, arena])
+                        .map(actual)
+                        .max()
+                        .unwrap();
+                    assert_eq!(fit.in_host(), worst);
+                }
+            }
+        }
+    }
+    let table = GatherPart {
+        start: 8 * page,
+        row_bytes: 4096,
+    };
+    assert!(table.layered_parts(arena, page, u64::MAX, page).is_none());
+    assert!(table.layered_parts(arena, page, 256, 1 << 63).is_none());
+    assert!(table.layered_parts(arena, page, 256, 1).is_none());
+    assert!(
+        GatherPart {
+            start: 13,
+            row_bytes: 64
+        }
+        .layered_parts(arena, page, 256, page)
+        .is_none()
+    );
 }

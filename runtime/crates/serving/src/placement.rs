@@ -652,6 +652,82 @@ impl PlannedSplit {
     }
 }
 
+/// Prepare the host-only projection for a layered AMD model once per production.
+/// The producer has decoded the resident metadata under this manifest. Verify the
+/// load's binding before retaining only the table and slot geometry. The projection
+/// is for the host stores and allowances, never a new weight ask for the device.
+///
+/// # Errors
+/// A mismatched production, invalid destination layout, or inconsistent placement.
+pub fn layered_host_demand(
+    produced: &crate::producer::ProducedManifest,
+    manifest: (&[u8], tenta_device::plugin::repr::ContentHashRepr),
+) -> io::Result<
+    impl Fn(PlannedSplit, WeightsOnCard, &PlacementCapabilitiesRepr, bool) -> io::Result<PlannedSplit>
+    + use<>,
+> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid layered host placement");
+    let address = manifest.1.to_hash().map_err(|_| invalid())?;
+    if &address != produced.content_address()
+        || produced.manifest().encode().map_err(|_| invalid())? != manifest.0
+    {
+        return Err(invalid());
+    }
+    let named = produced.metadata_address().ok_or_else(invalid)?;
+    tenta_execution_artifact::metadata_named_by(manifest.0, (produced.metadata(), &named))
+        .map_err(|_| invalid())?;
+    let metadata = produced.resident_metadata();
+    let (arena, start, row_bytes) = match (&metadata.muse_glimmer, &metadata.gemma4) {
+        (Some(_), None) => {
+            let (arena, _) =
+                tenta_execution_artifact::muse_glimmer_layout(metadata).map_err(|_| invalid())?;
+            (arena, arena, 0)
+        }
+        (None, Some(_)) => {
+            let [_, table] =
+                tenta_execution_artifact::gemma4_weight_parts(metadata).map_err(|_| invalid())?;
+            (
+                table.offset.checked_add(table.length).ok_or_else(invalid)?,
+                table.offset,
+                table.row_bytes,
+            )
+        }
+        _ => return Err(invalid()),
+    };
+    let part = tenta_placement_host::GatherPart { start, row_bytes };
+    let page = tenta_placement_host::SPILL_PAGE;
+    let slot =
+        tenta_execution_artifact::layered_slot_bytes(metadata, page).map_err(|_| invalid())?;
+    Ok(
+        move |planned: PlannedSplit,
+              ask: WeightsOnCard,
+              caps: &PlacementCapabilitiesRepr,
+              fp8: bool| {
+            let split = planned.split();
+            if split.arena() != arena || caps.alignment != page || caps.prefill_chunk_positions == 0
+            {
+                return Err(invalid());
+            }
+            let fit = match ask {
+                WeightsOnCard::Fit => {
+                    Some(NonZeroU64::new(caps.allocation_granule).ok_or_else(invalid)?)
+                }
+                WeightsOnCard::AtMost(bytes) if bytes.min(arena) == split.on_device() => None,
+                WeightsOnCard::Whole if split.on_device() == arena => None,
+                _ => return Err(invalid()),
+            };
+            part.layered_host_split(
+                split,
+                caps.prefill_chunk_positions,
+                if fp8 { 0 } else { slot },
+                fit,
+            )
+            .map(PlannedSplit::of)
+            .ok_or_else(invalid)
+        },
+    )
+}
+
 /// **Where the backend's weight fit will put one model's weights, predicted from the reports it
 /// answered before the load** (the NVMe tier's slice N1).
 ///
@@ -1351,6 +1427,102 @@ mod tests {
                 .get(),
             4096
         );
+    }
+
+    #[test]
+    #[ignore = "reads the retained Muse 30B Q4_K and Gemma 4 E2B GGUFs without opening a device"]
+    fn authenticated_layered_host_demands_follow_the_load_geometry() {
+        use super::{KvPoolSize, PlannedSplit, WeightsOnCard, layered_host_demand};
+        use crate::producer::ManifestProducer;
+        use tenta_device::plugin::repr::ContentHashRepr;
+        let schema = ManifestProducer::decoder_binding_schema().unwrap();
+        for (muse, file) in [
+            (
+                true,
+                "meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            ),
+            (false, "bench/gemma-4-E2B_q4_0-it.gguf"),
+        ] {
+            let path = std::path::Path::new(tenta_test_models::path(file));
+            let mut original = crate::model::ModelAdmissionBody::prepare();
+            assert!(crate::model::AdmittedModel::admit(&mut original, path));
+            let model = original.model().unwrap();
+            let produced = if muse {
+                ManifestProducer::produce_muse_glimmer(model, &schema)
+            } else {
+                ManifestProducer::produce(model, &schema)
+            }
+            .unwrap();
+            let wire = produced.manifest().encode().unwrap();
+            let address = ContentHashRepr::of(produced.content_address()).unwrap();
+            assert!(layered_host_demand(&produced, (&wire, ContentHashRepr::ZERO)).is_err());
+            assert!(layered_host_demand(&produced, (&wire[1..], address)).is_err());
+            let project = layered_host_demand(&produced, (&wire, address)).unwrap();
+            let metadata = produced.resident_metadata();
+            let (arena, edge) = if muse {
+                (15_667_531_776, 15_667_531_776)
+            } else {
+                let [_, table] = tenta_execution_artifact::gemma4_weight_parts(metadata).unwrap();
+                assert!(table.length > 0);
+                (table.offset + table.length, table.offset)
+            };
+            let caps = capabilities();
+            let split = |held| {
+                PlannedSplit::of(
+                    super::weights_split_of_reports(
+                        &caps,
+                        &qwen_blocks(),
+                        &qwen_working(),
+                        1,
+                        shape(),
+                        arena,
+                        WeightsOnCard::AtMost(held),
+                        KvPoolSize::FitDevice,
+                        0,
+                    )
+                    .unwrap(),
+                )
+            };
+            let slots = 2 * tenta_execution_artifact::layered_slot_bytes(metadata, 4096).unwrap();
+            if muse {
+                assert_eq!(slots, 544_407_552);
+            }
+            for held in [
+                slots - 1,
+                slots,
+                slots + 4096,
+                edge - 4096,
+                edge,
+                arena - 1,
+                arena,
+            ] {
+                let logical = split(held);
+                let ask = WeightsOnCard::AtMost(held);
+                let kept = if held >= arena {
+                    arena
+                } else {
+                    (held - held % 4096).min(edge)
+                };
+                for fp8 in [true, false] {
+                    let host = project(logical, ask, &caps, fp8).unwrap();
+                    let stage = if !fp8 && kept > slots && kept < edge {
+                        slots
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        host.in_host(),
+                        if kept == arena {
+                            0
+                        } else {
+                            arena.next_multiple_of(4096) - kept + stage
+                        }
+                    );
+                    assert_eq!(logical.in_host(), arena - held);
+                }
+            }
+            assert!(project(split(0), WeightsOnCard::Whole, &caps, false).is_err());
+        }
     }
 
     fn capabilities() -> super::PlacementCapabilitiesRepr {
@@ -2915,8 +3087,8 @@ mod tests {
         let production = this.split_once(&marker).expect("this module's tests").0;
         assert_eq!(
             production.matches("tenta_placement_host").count(),
-            20,
-            "the re-export, the window door's one call, the floor door's three — its answer's \
+            22,
+            "the gather part and page of the layered host projection, the re-export, the window door's one call, the floor door's three — its answer's \
              type and the floor's two constructors — and the smallest serving cache the floor \
              and the weight prediction share, the probe door's two, its answer's type and its one \
              constructor (slice S6), the host tier's door's two, its type and its constructor, \
@@ -2927,6 +3099,21 @@ mod tests {
              ced0971da: the binary holds a split, never makes one) — and nothing else (a counted seat's smallest \
              promise is the re-exported admission padding's, ADR-0067): {production}"
         );
+        for input in [
+            "pub fn layered_host_demand( produced: &crate::producer::ProducedManifest, manifest: (&[u8], tenta_device::plugin::repr::ContentHashRepr), ) -> io::Result< impl Fn(PlannedSplit, WeightsOnCard, &PlacementCapabilitiesRepr, bool) -> io::Result<PlannedSplit> + use<>, >",
+            "&address != produced.content_address()",
+            "produced.manifest().encode().map_err(|_| invalid())? != manifest.0",
+            "tenta_execution_artifact::metadata_named_by(manifest.0, (produced.metadata(), &named))",
+            "let metadata = produced.resident_metadata();",
+            "tenta_execution_artifact::layered_slot_bytes(metadata, page)",
+            "let split = planned.split();",
+            "part.layered_host_split( split, caps.prefill_chunk_positions, if fp8 { 0 } else { slot }, fit, )",
+        ] {
+            assert!(
+                production.contains(input),
+                "layered host demand lost its input: {input}"
+            );
+        }
         // **The probe's type is not re-exported either, and its door reads the reports whole**
         // (slice S6): both free figures are the reports' own, every tier, and the charge is the
         // idle report's granule.
@@ -2998,8 +3185,8 @@ mod tests {
         };
         assert_eq!(
             words(production, "pub"),
-            36,
-            "the spill directory held to the --nvme ceiling (`held_to`, the owner's three tiers of 2026-11-21), one re-export, five doors — the window, the floor, the device probe, the weight \
+            37,
+            "the layered host projection, the spill directory held to the --nvme ceiling (`held_to`, the owner's three tiers of 2026-11-21), one re-export, five doors — the window, the floor, the device probe, the weight \
              prediction and the divided host tier — the host tier's door, and the system's \
              reading: its type, its one reading, the bytes a planned drafter will hold taken off \
              it (TF-P02-095), the reading a binary takes from the operating system where `/proc/meminfo` does not exist (the drafter's room on Windows, TF-P02-104), the host-resident weight bytes the card does not hold, clamped to the manifest's BF16 embedding (ABI 33: its count and its admission of a report), its figure for the default precision's start-up prediction \

@@ -14269,6 +14269,14 @@ fn load_and_serve_replicas(
             split_pool,
             0,
         )?;
+        let split = host_projection(
+            arguments,
+            artifact.as_ref(),
+            &reports,
+            0,
+            PlannedSplit::of(split),
+            weights_on_card,
+        )?;
         // **Pinned and pageable apart** (TF-P02-125): the prefix cache's memory tier is this
         // process's heap, which only the system's reading counts; everything else is pinned host
         // memory the reported host tier counts too.
@@ -14672,6 +14680,10 @@ fn execute_admitted_server(
     let mut kv_stores: Vec<u64> = vec![0; admitted.len()];
     // **each model's pool reach** (ABI 74), zero for none: a several-model server caps each model's account at it
     let mut reaches: Vec<u64> = vec![0; admitted.len()];
+    // A later refusal unwinds the earlier residents and published rows. The
+    // pending drafter conversions live outside those owners, so join them too.
+    let mut pending = PendingLayeredPrefetches(false);
+    let mut layered_holds = vec![None; admitted.len()];
     let (pools, allowances, tiers): (
         Vec<KvPoolSize>,
         Vec<u64>,
@@ -14759,25 +14771,78 @@ fn execute_admitted_server(
         // budget caps its model, and the rest is split equally among the models that declared
         // none. A model whose weights card and host cannot hold is refused here, by name, with
         // nothing loaded.
+        let layered = admitted.iter().any(|(_, _, model)| {
+            shared_layered_target(
+                arguments.backend,
+                one_budget,
+                one_model_weights,
+                &model.shape(),
+            )
+        });
         let memory = memory_ceiling::under_ram(SystemMemory::read()).less(reports.host_held);
+        pending.0 = layered;
+        let fixed = layered.then(|| full_model_charges(arguments.backend, &admitted, &reports));
+        let mut prior = 0u64;
         let splits = admitted
             .iter()
             .zip(&reports.models)
             .zip(&shares)
             .zip(&windows)
-            .map(|((((_, _, artifact), (blocks, working)), share), window)| {
-                weights_split_of_reports(
-                    &reports.capabilities,
-                    blocks,
-                    working,
-                    reports.floor_seats(seats),
-                    *window,
-                    artifact.weight_arena_bytes(),
-                    WeightsOnCard::Fit,
-                    KvPoolSize::FitBudget(*share),
-                    0,
-                )
-            })
+            .enumerate()
+            .map(
+                |(index, ((((.., artifact), (blocks, working)), share), window))| {
+                    let before = prior;
+                    if let Some(charges) = &fixed {
+                        prior = prior
+                            .checked_add(charges[index])
+                            .ok_or_else(|| io::Error::other("shared resident cost overflow"))?;
+                    }
+                    if shared_layered_target(
+                        arguments.backend,
+                        one_budget,
+                        one_model_weights,
+                        &artifact.shape(),
+                    ) {
+                        let split = shared_layered_fit(
+                            &reports,
+                            index,
+                            seats,
+                            *window,
+                            backend::weights_the_split_reads(artifact, working),
+                            before,
+                        )?;
+                        let projected = host_projection(
+                            arguments,
+                            artifact.as_ref(),
+                            &reports,
+                            index,
+                            split,
+                            WeightsOnCard::Fit,
+                        )?;
+                        return Ok(projected.split());
+                    }
+                    let split = weights_split_of_reports(
+                        &reports.capabilities,
+                        blocks,
+                        working,
+                        reports.floor_seats(seats),
+                        *window,
+                        artifact.weight_arena_bytes(),
+                        WeightsOnCard::Fit,
+                        KvPoolSize::FitBudget(*share),
+                        0,
+                    )?;
+                    host_projection(
+                        arguments,
+                        artifact.as_ref(),
+                        &reports,
+                        index,
+                        PlannedSplit::of(split),
+                        WeightsOnCard::Fit,
+                    )
+                    .map(PlannedSplit::split)
+                },
+            )
             .collect::<io::Result<Vec<_>>>()?;
         // **The host stores' defaults cut to what the RAM ceiling leaves each model** (`--ram`):
         // an equal part of the host memory the ceiling leaves once every model's host weights are in.
@@ -15082,6 +15147,27 @@ fn execute_admitted_server(
             // ab12dcd8e, its High: this road cut `P` and noted no room, so a CPU encoder beside another kept the whole tiles
             // its begin granted from the machine's room and the post-load check, which counts them since ABI 64, refused it):
             // its own placed parts and what `P` and the others leave
+            let mut later = 0u64;
+            for (index, ((_, _, artifact), own)) in admitted.iter().zip(&owns).enumerate().rev() {
+                if shared_layered_target(
+                    arguments.backend,
+                    one_budget,
+                    one_model_weights,
+                    &artifact.shape(),
+                ) {
+                    layered_holds[index] = Some(SharedLayeredHold {
+                        host: splits[index]
+                            .in_host()
+                            .checked_add(reports.models[index].1.host_resident_weight_bytes)
+                            .ok_or_else(|| io::Error::other("shared host weight overflow"))?,
+                        own: *own,
+                        later,
+                    });
+                }
+                later = later
+                    .checked_add(*own)
+                    .ok_or_else(|| io::Error::other("shared resident cost overflow"))?;
+            }
             memory_ceiling::note_shared_budget(p);
             for ((declared, ..), room) in admitted.iter().zip(several_models_device_rooms(
                 free.saturating_sub(reports.capabilities.driver_headroom),
@@ -15291,7 +15377,7 @@ fn execute_admitted_server(
     let mut members: Vec<(String, crate::plugin_session::PluginSession, ServedWindow)> =
         Vec::with_capacity(admitted.len());
     let mut residents: Vec<(String, serve::ResidentServing)> = Vec::with_capacity(admitted.len());
-    for (((((declared, mixed, _artifact), pool), kv_in_host), tiers), kv_store) in admitted
+    for (((((declared, mixed, artifact), pool), kv_in_host), tiers), kv_store) in admitted
         .into_iter()
         .zip(pools)
         .zip(allowances)
@@ -15373,6 +15459,27 @@ fn execute_admitted_server(
             plan.seats,
             plan.context,
         )?;
+        // A loaded tower and drafter have left their planning lists. The
+        // reading counts their actual allocations and reserves only pending ones.
+        let mut plan = plan;
+        if let Some(hold) = layered_holds[index] {
+            let KvPoolSize::FitBudget(p) = plan.pool else {
+                return Err(io::Error::other("missing shared pool budget"));
+            };
+            let fresh = reports_of(&[&(declared, mixed, artifact.clone())])?;
+            plan.weights_on_card = hold
+                .admit(
+                    artifact.as_ref(),
+                    &fresh,
+                    seats,
+                    window,
+                    p,
+                    memory_ceiling::pool_held_on(host.loading_card()),
+                )
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("model `{}`: {error}", declared.name))
+                })?;
+        }
         let (session, served) = seal_served(
             arguments,
             &host,
@@ -15395,6 +15502,7 @@ fn execute_admitted_server(
             loaded_resident(session, arguments, served.get(), &declared.name)?,
         ));
     }
+    pending.0 = false;
     plugin_session::drop_unclaimed_drafter_prefetches();
     // **a member's cards are held after its composition** (the review of e7381f19c, its Medium: the member's session was
     // held before its composition took its anchor seat, so the reading after it came too late for the hold)
@@ -15723,8 +15831,24 @@ fn drafters_beside(
     )],
     reports: &plugin_session::PlacementReports,
 ) -> Vec<u64> {
+    let held = full_model_charges(backend, admitted, reports);
+    let all = held
+        .iter()
+        .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+    held.iter().map(|own| all.saturating_sub(*own)).collect()
+}
+
+fn full_model_charges(
+    backend: backend::Backend,
+    admitted: &[(
+        &DeclaredModel,
+        bool,
+        std::rc::Rc<plugin_session::PreparedModel>,
+    )],
+    reports: &plugin_session::PlacementReports,
+) -> Vec<u64> {
     let granule = reports.capabilities.allocation_granule;
-    let held: Vec<u64> = admitted
+    admitted
         .iter()
         .zip(&reports.models)
         .map(|((_, _, artifact), (_, working))| {
@@ -15738,11 +15862,7 @@ fn drafters_beside(
             )
             .saturating_add(charged_working_set(working, granule))
         })
-        .collect();
-    let all = held
-        .iter()
-        .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
-    held.iter().map(|own| all.saturating_sub(*own)).collect()
+        .collect()
 }
 
 /// **Each model's own window** under several models (AMD's decision of 2026-11-17): the card's block (`shape`'s) at the
@@ -16348,6 +16468,174 @@ fn floor_weights(original: u64, placed: u64, charge: u64, host: u64) -> u64 {
     } else {
         original
     }
+}
+
+struct PendingLayeredPrefetches(bool);
+
+impl Drop for PendingLayeredPrefetches {
+    fn drop(&mut self) {
+        if self.0 {
+            plugin_session::drop_unclaimed_drafter_prefetches();
+        }
+    }
+}
+
+/// A shared P is cut after all the resident costs. The AMD weight loader reads
+/// FitDevice, not FitBudget(P). Only the initial reservation subtracts a prefix.
+/// The reading before seal already reflects the earlier models and mapped pools.
+fn shared_layered_fit(
+    reports: &plugin_session::PlacementReports,
+    index: usize,
+    seats: usize,
+    window: backend::ReportedWindow,
+    arena: u64,
+    prior: u64,
+) -> io::Result<PlannedSplit> {
+    let (blocks, working) = reports
+        .models
+        .get(index)
+        .ok_or_else(|| io::Error::other("missing shared placement report"))?;
+    let mut caps = reports.capabilities;
+    caps.device_free = caps.device_free.saturating_sub(prior);
+    weights_split_of_reports(
+        &caps,
+        blocks,
+        working,
+        reports.floor_seats(seats),
+        window,
+        arena,
+        WeightsOnCard::Fit,
+        KvPoolSize::FitDevice,
+        0,
+    )
+    .map(PlannedSplit::of)
+}
+
+#[derive(Clone, Copy)]
+struct SharedLayeredHold {
+    host: u64,
+    own: u64,
+    later: u64,
+}
+
+fn shared_layered_target(
+    backend: backend::Backend,
+    shared: bool,
+    ask: WeightsOnCard,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    shared
+        && backend == backend::Backend::Amd
+        && matches!(ask, WeightsOnCard::Fit)
+        && shape.kv_layout.layout_present != 0
+}
+
+impl SharedLayeredHold {
+    /// The earlier RAM division stands. Do not silently refit against a later
+    /// reading after the runner opens. The loader receives the logical amount,
+    /// before the table recut and the stage, even when the host projection grew.
+    fn admit(
+        self,
+        model: &impl plugin_session::PlanModel,
+        reports: &plugin_session::PlacementReports,
+        seats: usize,
+        window: backend::ReportedWindow,
+        p: u64,
+        backed: u64,
+    ) -> io::Result<WeightsOnCard> {
+        let caps = &reports.capabilities;
+        if caps.tier_count != tenta_serving::plugin::PlacementCapabilitiesRepr::TWO_TIERS
+            || !matches!(reports.windows.as_slice(), [None])
+            || reports.models.len() != 1
+        {
+            return Err(io::Error::other("unexpected shared layered placement"));
+        }
+        let working = &reports.models[0].1;
+        let arena = backend::weights_the_split_reads(model, working);
+        let logical = shared_layered_fit(reports, 0, seats, window, arena, 0)?;
+        let split = logical.split();
+        let held = split.on_device();
+        let ask = if held == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "shared layered fit leaves no device weights",
+            ));
+        } else if held == split.arena() {
+            WeightsOnCard::Whole
+        } else {
+            WeightsOnCard::AtMost(held)
+        };
+        let host = model.layered_demand()?(
+            logical,
+            ask,
+            caps,
+            precision::amd_fp8_prompt(precision::load_plan().unwrap_or_default()),
+        )?
+        .in_host()
+        .checked_add(working.host_resident_weight_bytes)
+        .ok_or_else(|| io::Error::other("shared host weight overflow"))?;
+        let charge = device_arena_charge(
+            backend::Backend::Amd,
+            &model.shape(),
+            caps,
+            split.arena(),
+            held,
+        )
+        .checked_add(charged_working_set(working, caps.allocation_granule))
+        .ok_or_else(|| io::Error::other("shared device weight overflow"))?;
+        // The current reading has already lost the bytes backed from P.
+        // Leave the unmapped part once and every later fixed charge intact.
+        let room = caps
+            .device_free
+            .saturating_sub(caps.driver_headroom)
+            .saturating_sub(self.later)
+            .saturating_sub(p.saturating_sub(backed));
+        if host > self.host || charge > self.own || charge > room {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "shared layered placement needs {host} host bytes and {charge} device bytes, reserved {} and {} with {room} device bytes left",
+                    self.host, self.own
+                ),
+            ));
+        }
+        Ok(ask)
+    }
+}
+
+/// Keep the device's ask and pool on their original split. Only the host sees
+/// the table recut and the layers displaced by the card's two staging slots.
+/// The ABI 33 host-only part is already in reports.host_held and in the RAM
+/// line's separate addition. Disk and unified routes keep their own rules.
+fn host_projection(
+    arguments: &Arguments,
+    model: &impl plugin_session::PlanModel,
+    reports: &plugin_session::PlacementReports,
+    index: usize,
+    split: PlannedSplit,
+    ask: WeightsOnCard,
+) -> io::Result<PlannedSplit> {
+    if arguments.backend != backend::Backend::Amd
+        || split.in_host() == 0
+        || model.shape().kv_layout.layout_present == 0
+        || reports.capabilities.tier_count
+            != tenta_serving::plugin::PlacementCapabilitiesRepr::TWO_TIERS
+        || reports.windows.get(index).is_some_and(Option::is_some)
+    {
+        return Ok(split);
+    }
+    let _selection = precision::hold_selection();
+    let declared = arguments
+        .models
+        .get(index)
+        .ok_or_else(|| io::Error::other("missing layered model declaration"))?;
+    precision::select(&declared.name);
+    model.layered_demand()?(
+        split,
+        ask,
+        &reports.capabilities,
+        precision::amd_fp8_prompt(precision::load_plan().unwrap_or_default()),
+    )
 }
 
 /// The logical split remains the loader's instruction. Only charge device allocations here.
@@ -17260,6 +17548,19 @@ fn one_model_plan(
         // its seal past 7600540c0, the dense engine streaming nothing)
         && offered_a_store_below(arguments.backend, *mixed, artifact.plan_family(), &artifact.shape())
         && host.lists_precision_role(tenta_serving::plugin::precision_role::KV_HOST_STORE)?;
+    let host_split = host_projection(
+        arguments,
+        artifact.as_ref(),
+        &reports,
+        0,
+        PlannedSplit::of(split),
+        match weights_on_card {
+            WeightsOnCard::Fit if ceiling && !own_budget && split.in_host() > 0 => {
+                WeightsOnCard::AtMost(split.on_device())
+            }
+            ask => ask,
+        },
+    )?;
     cut_the_host_stores(
         arguments,
         host,
@@ -17269,7 +17570,7 @@ fn one_model_plan(
             artifact.shape().recurrence_present != 0,
         ),
         &reports,
-        (artifact.weight_arena_bytes(), PlannedSplit::of(split)),
+        (artifact.weight_arena_bytes(), host_split),
         (
             declared_host,
             if asks_a_kv_host_store {
@@ -17330,7 +17631,7 @@ fn one_model_plan(
     };
     // the lines of the decision that stands, printed once the unified arm below has moved what it moves
     let mut tier_lines = Vec::new();
-    let (mut kv_in_host, mut tiers) = decide_the_tiers(PlannedSplit::of(split), &mut tier_lines)?;
+    let (mut kv_in_host, mut tiers) = decide_the_tiers(host_split, &mut tier_lines)?;
     if let KvPoolSize::FitBudget(budget) = pool {
         let flag = if arguments.models[0].budget.is_some() {
             "the budget written after `@`"
@@ -17429,7 +17730,7 @@ fn one_model_plan(
         own_budget,
         one_memory,
         artifact.weight_arena_bytes(),
-        split.in_host(),
+        host_split.in_host(),
     )
     .saturating_add(if one_memory {
         0
@@ -20315,11 +20616,18 @@ fn execute_one_model(
             &reports,
             &arguments.models[0].name,
             host.loading_card(),
-            one_shot_split(
+            host_projection(
+                arguments,
+                artifact.as_ref(),
                 &reports,
-                artifact.weight_arena_bytes(),
-                seats,
-                pool,
+                0,
+                one_shot_split(
+                    &reports,
+                    artifact.weight_arena_bytes(),
+                    seats,
+                    pool,
+                    weights_on_card,
+                )?,
                 weights_on_card,
             )?,
             seats,
@@ -25870,7 +26178,7 @@ mod tests {
         // under this pool and weight ask, the declared figure and host budget, and the store bound.
         assert_eq!(
             decided.trim(),
-            "plan_the_kv_disk_store(arguments, host, &declared.name, *mixed, artifact.as_ref())?; // (its own tiers of an earlier plan are not the others': [`memory_ceiling::ram_tiers_placed`]) memory_ceiling::forget_ram_tiers(&declared.name, host.loading_card()); // and its streaming window of an earlier plan, noted again only where this plan places one (the review of d36b74dab, // its Low: a plan ending on the branch that streams nothing, or a first decision discarded, kept the note) memory_ceiling::note_nvme_window(&declared.name, host.loading_card(), 0); let declared_host = declared_kv_in_host(arguments)?; let weights_on_card = declared_weights_on_card(arguments)?; let resident_seats = if precision::names_pool_accounting() { 1 } else { seats }; let own_budget = cpu_resident_budget( arguments, host, &declared.name, artifact, resident_seats, (need.positions, need.one_shot), )?; // **the first reading prices the host memory the start registers** (the 31B on one 3090, 2026-12-08: read before the // move pool and the parked-seat store were named, its working set lacked the card's page tables of them, 25,165,824 B, // and the window and the word were planned beside a `P` the load's own reading then refused): named as the defaults // stand, and again below once the stores are cut (one workspace: what it registers itself is its own working set's, // so nothing it holds is beside it) name_the_registered_host_memory(arguments, host, 0)?; let reports = { let (manifest, manifest_hash) = artifact.manifest(); host.placement_reports( &[( declared.name.as_str(), artifact.shape(), seats as u64, need.positions as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )? }; let pool = asked_pool; let window = reports.window()?; let (blocks, working) = reports .models .first() .ok_or_else(|| io::Error::other(\"a placement report for no model\"))?; // under one byte budget the host key/value store streams what the card's blocks do not hold (role 19), so no pool is // stretched into host memory (AMD's decision (d) of 2026-11-16) let one_budget = need.one_budget && one_budget_applies(arguments, host, admitted)?; // **the smallest pool keeps one seat's state record beside its cache under one byte budget** (the Mac's abadd7a3d), one // rule for the split's own reserve and the unified arm's floor: a discrete card's split leaves it on the card too let state_record = one_budget_seat_records( one_budget, arguments.speculation, arguments.backend, &artifact.shape(), reports.capabilities.allocation_granule, ); // **and, where a drafter is planned, one drafting seat's ring** (the Mac's design for drafters beside a streamed // hybrid, 2026-11-21: under one budget a seat's ring is a record of `P`, so a recurrent model whose floor held no ring // drafted nothing at its first draft, with no error and no gain), **on every model** (the coordinator's ruling of // 2026-11-21 on the Mac's Bielik 7B with DFlash at 3 GiB: a dense model's ring is a record of `P` too, and with `P` at // the 64-block floor the ring took 32 of them and every request was refused) let seat_records = state_record; let ring = if one_budget && arguments.speculation { host.planned_drafter_seat_ring(&declared.name) } else { 0 }; let state_record = state_record.saturating_add(ring); // **and, on a pool laid out by lanes, the device's extents** (the 31B on one 3090, 2026-12-07: the floor's 128 whole // blocks are the 1,408 lane blocks one request at one chunk is promised, and NVIDIA backs its pool in 256-block extents, // so a window cut to that floor backed 1,280 blocks and answered nothing): counted as the device promises and backs it // ([`lane_floor_beside`]) let lanes_beside = lane_floor_beside( blocks, window, store_lanes(host, artifact.as_ref())?.as_ref(), if one_budget { backend::pool_extent_blocks( arguments.backend, blocks.key_bytes_per_block, reports.capabilities.allocation_granule, ) } else { 1 }, need.lane_reach, ); if lanes_beside > 0 { println!( \"tenta {} smallest_pool_lanes bytes_beside_whole_blocks={lanes_beside} model={}\", plan_word(), declared.name ); } let state_record = state_record.saturating_add(lanes_beside); // **what the smallest pool keeps for one seat, said** (the Mac's 27B beside DSpine at 12 GiB, 2026-11-21: every verify was // refused for its checkpoint's room, and the floor's figures were on no line): the seat's state, verify and ring records println!( \"tenta {} smallest_pool_records one_budget={one_budget} speculation={} recurrence={} seat_records={seat_records} drafter_ring={ring} model={}\", plan_word(), arguments.speculation, artifact.shape().recurrence_present, declared.name ); // **a weight ask below a page is refused by name before anything is split** (the review of 286edbf74: it was // admitted inside the host allowance's own split, which the plan's one split replaced, so `--weights-on-card` below a // page reached the backend) admit_weights_on_card_page(weights_on_card, reports.capabilities.allocation_granule)?; let split = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), weights_on_card, pool, state_record, )?; let ceiling = host.holds_a_ceiling(); let asked_fit = matches!(weights_on_card, WeightsOnCard::Fit); // **What the backend's arena holds beside the weights is placed by the split too** (the Mac's Bielik 7B at // `--vram 3GiB`, 2026-11-21: the split kept on the device exactly what left the smallest serving pool beside // the weights it read, the Apple GPU's arena then held the manifest's constants span and its rounding beside // them, `arena_beside_the_weights`, and the pool fit counted 1 block where the split had left 64; older than // the one-shot ceiling): where the weights do not fit whole, the split keeps that much less of them on the // device, the rest going where the weights past the device go (host memory or the disk tier) // (the arena's own span, the model's alone: the weights the split reads may hold more than the arena, the review of // 2722a5b91, its Medium) let beside = backend::arena_beside_the_weights( arguments.backend, artifact.as_ref(), reports.capabilities.allocation_granule, ); // (only under a ceiling, where the host cuts what the device keeps: every road into this plan holds one, `serve` // always and a one-shot command where its device's memory is the host's; the review of fe5216334, its L-1) let with_the_span = if ceiling && beside > 0 && matches!(weights_on_card, WeightsOnCard::Fit) { weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working).saturating_add(beside), weights_on_card, pool, state_record, )? } else { split }; let placed = ask_beside_the_arena( weights_on_card, (with_the_span.on_device(), with_the_span.in_host()), beside, reports.capabilities.allocation_granule, ) .ok_or_else(|| { need.refused_under_the_ceiling( host, &declared.name, format!( \"the backend's arena holds {beside} bytes beside the weights (the manifest's constants span and its \\ rounding), which takes the whole part of the device the weights could have\" ), ) })?; let (split, weights_on_card) = if placed == weights_on_card { (split, weights_on_card) } else { let again = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), placed, pool, state_record, )?; (again, placed) }; // **A need whose weights may not leave the device is refused here, by name, before anything else of the plan // can refuse** (the coordinator's ruling of 2026-11-20 for a one-shot command on a unified device: there is // nowhere else for them that is not the same memory, and a bench that reads weights from disk measures // something else; the review of 4e69c087d: this stood AFTER the host stores' cut and the host allowance, which // could refuse the same start first in generic words, or resolve a spill directory for weights that are then // refused). Run on the split once the arena's span is placed (the review of fe5216334, its Medium M-A: on the // split of the weights alone, a device instrument in the band between the weights and the weights with the span // passed it and then read weights from disk). if weights_must_stay_and_cannot( asked_fit && ceiling && !own_budget, split.in_host(), need.weights_may_leave, ) { return Err(need.refused_under_the_ceiling( host, &declared.name, format!( \"its weights do not fit the device beside its pool: {} of their {} bytes would have to leave it\", split.in_host(), split.in_host().saturating_add(split.on_device()) ), )); } let one_tier = reports.capabilities.tier_count == tenta_serving::plugin::PlacementCapabilitiesRepr::ONE_TIER; // a unified device with one memory: weights past it can only stream from disk (the review of 6aeeb506e, Low 5) let one_memory = one_tier && host.unified_card(host.loading_card()); // **The blocks the card's own pool holds beside the weights it keeps**, where the ceiling cuts // an undeclared pool (owner decision of 2026-11-12) let placed_charge = device_arena_charge( arguments.backend, &artifact.shape(), &reports.capabilities, split.arena(), split.on_device(), ); let card_pool_blocks = if pool == KvPoolSize::FitDevice && ceiling && !own_budget { Some( tenta_serving::placement::fitted_pool_blocks_of_reports( &reports.capabilities, blocks, working, placed_charge, 0, pool, )? .min(tenta_serving::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64), ) } else { None }; // **A card whose pool holds every slot's reference request but not one whole window reaches // host memory for the rest of that window** (TF-P02-139, \"the engine must fit itself\"): the // blocks past the card's own are host memory under `--ram`, read over the bus only by a request // long enough to reach them (the pool hands its lowest blocks out first), and a request of the // whole window is served instead of refused. No more than that window: a pool the card holds // whole keeps nothing in host memory. let window_share = match card_pool_blocks { // (a need that does not stretch into host memory takes no share: the arm's own guard below) Some(_) if !need.stretches_into_host => 0, Some(fitted) if slots_on_card && !one_tier && declared_host.is_none() && !one_budget => { host_share_for_one_window( fitted, need.positions, window, blocks, pool_arena_slack(blocks, reports.capabilities.allocation_granule), ) } _ => 0, }; let declared_host = if one_budget { Some(0) } else { card_only_when_it_holds(declared_host, slots_on_card).map(|bytes| bytes.max(window_share)) }; // **Whether this plan asks a host key/value store** (role 19): decided once, for the stores' cut, which leaves the // store its part of a `--ram` the defaults do not fit, and for the plan's ask below (replicas are given theirs // once every replica is planned, `load_and_serve_replicas`) let asks_a_kv_host_store = one_budget && !own_budget && !host.unified_card(host.loading_card()) // a model whose seats cannot rewind streams into a host store, and one whose seats rewind where its backend's // engine takes the store ([`offered_a_store_below`]; the 4090, 2026-11-16: a Bielik 7B start on NVIDIA refused // its seal past 7600540c0, the dense engine streaming nothing) && offered_a_store_below(arguments.backend, *mixed, artifact.plan_family(), &artifact.shape()) && host.lists_precision_role(tenta_serving::plugin::precision_role::KV_HOST_STORE)?; cut_the_host_stores( arguments, host, host_store_of( need.keeps_stores, *mixed, artifact.shape().recurrence_present != 0, ), &reports, (artifact.weight_arena_bytes(), PlannedSplit::of(split)), ( declared_host, if asks_a_kv_host_store { kv_host_store_weight(window_store_need( need.positions, blocks, store_lanes(host, artifact)?.as_ref(), )) } else { 0 }, need.replica, ), ( own_budget, need.positions, own_budget && need.one_shot && !ram_written(host), one_memory, ), )?; // the host allowance and the disk tier, decided on a split; asked again on the moved split where the unified arm below // moves weights past a one-memory device (the review of ae445858c, its High: the tier was decided before the move, so // the band the move opened loaded with `AtMost` and no disk tier, and the load was refused at its first chunk) let tier_pool = pool; let decide_the_tiers = |split: PlannedSplit, said: &mut Vec<String>| { if own_budget { return Ok((0, None)); } one_model_host_allowance( &reports, &declared.name, host.loading_card(), split, seats, tier_pool, declared_host, declared_host_budget(arguments, declared)?, prefix_store_host_bound( arguments, host_store_of( need.keeps_stores, *mixed, artifact.shape().recurrence_present != 0, ), )?, prefix_store_split( arguments, host_store_of( need.keeps_stores, *mixed, artifact.shape().recurrence_present != 0, ), )?, need.positions, nvme_disk_of(arguments)?.as_ref(), said, ) }; // the lines of the decision that stands, printed once the unified arm below has moved what it moves let mut tier_lines = Vec::new(); let (mut kv_in_host, mut tiers) = decide_the_tiers(PlannedSplit::of(split), &mut tier_lines)?;",
+            "plan_the_kv_disk_store(arguments, host, &declared.name, *mixed, artifact.as_ref())?; // (its own tiers of an earlier plan are not the others': [`memory_ceiling::ram_tiers_placed`]) memory_ceiling::forget_ram_tiers(&declared.name, host.loading_card()); // and its streaming window of an earlier plan, noted again only where this plan places one (the review of d36b74dab, // its Low: a plan ending on the branch that streams nothing, or a first decision discarded, kept the note) memory_ceiling::note_nvme_window(&declared.name, host.loading_card(), 0); let declared_host = declared_kv_in_host(arguments)?; let weights_on_card = declared_weights_on_card(arguments)?; let resident_seats = if precision::names_pool_accounting() { 1 } else { seats }; let own_budget = cpu_resident_budget( arguments, host, &declared.name, artifact, resident_seats, (need.positions, need.one_shot), )?; // **the first reading prices the host memory the start registers** (the 31B on one 3090, 2026-12-08: read before the // move pool and the parked-seat store were named, its working set lacked the card's page tables of them, 25,165,824 B, // and the window and the word were planned beside a `P` the load's own reading then refused): named as the defaults // stand, and again below once the stores are cut (one workspace: what it registers itself is its own working set's, // so nothing it holds is beside it) name_the_registered_host_memory(arguments, host, 0)?; let reports = { let (manifest, manifest_hash) = artifact.manifest(); host.placement_reports( &[( declared.name.as_str(), artifact.shape(), seats as u64, need.positions as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )? }; let pool = asked_pool; let window = reports.window()?; let (blocks, working) = reports .models .first() .ok_or_else(|| io::Error::other(\"a placement report for no model\"))?; // under one byte budget the host key/value store streams what the card's blocks do not hold (role 19), so no pool is // stretched into host memory (AMD's decision (d) of 2026-11-16) let one_budget = need.one_budget && one_budget_applies(arguments, host, admitted)?; // **the smallest pool keeps one seat's state record beside its cache under one byte budget** (the Mac's abadd7a3d), one // rule for the split's own reserve and the unified arm's floor: a discrete card's split leaves it on the card too let state_record = one_budget_seat_records( one_budget, arguments.speculation, arguments.backend, &artifact.shape(), reports.capabilities.allocation_granule, ); // **and, where a drafter is planned, one drafting seat's ring** (the Mac's design for drafters beside a streamed // hybrid, 2026-11-21: under one budget a seat's ring is a record of `P`, so a recurrent model whose floor held no ring // drafted nothing at its first draft, with no error and no gain), **on every model** (the coordinator's ruling of // 2026-11-21 on the Mac's Bielik 7B with DFlash at 3 GiB: a dense model's ring is a record of `P` too, and with `P` at // the 64-block floor the ring took 32 of them and every request was refused) let seat_records = state_record; let ring = if one_budget && arguments.speculation { host.planned_drafter_seat_ring(&declared.name) } else { 0 }; let state_record = state_record.saturating_add(ring); // **and, on a pool laid out by lanes, the device's extents** (the 31B on one 3090, 2026-12-07: the floor's 128 whole // blocks are the 1,408 lane blocks one request at one chunk is promised, and NVIDIA backs its pool in 256-block extents, // so a window cut to that floor backed 1,280 blocks and answered nothing): counted as the device promises and backs it // ([`lane_floor_beside`]) let lanes_beside = lane_floor_beside( blocks, window, store_lanes(host, artifact.as_ref())?.as_ref(), if one_budget { backend::pool_extent_blocks( arguments.backend, blocks.key_bytes_per_block, reports.capabilities.allocation_granule, ) } else { 1 }, need.lane_reach, ); if lanes_beside > 0 { println!( \"tenta {} smallest_pool_lanes bytes_beside_whole_blocks={lanes_beside} model={}\", plan_word(), declared.name ); } let state_record = state_record.saturating_add(lanes_beside); // **what the smallest pool keeps for one seat, said** (the Mac's 27B beside DSpine at 12 GiB, 2026-11-21: every verify was // refused for its checkpoint's room, and the floor's figures were on no line): the seat's state, verify and ring records println!( \"tenta {} smallest_pool_records one_budget={one_budget} speculation={} recurrence={} seat_records={seat_records} drafter_ring={ring} model={}\", plan_word(), arguments.speculation, artifact.shape().recurrence_present, declared.name ); // **a weight ask below a page is refused by name before anything is split** (the review of 286edbf74: it was // admitted inside the host allowance's own split, which the plan's one split replaced, so `--weights-on-card` below a // page reached the backend) admit_weights_on_card_page(weights_on_card, reports.capabilities.allocation_granule)?; let split = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), weights_on_card, pool, state_record, )?; let ceiling = host.holds_a_ceiling(); let asked_fit = matches!(weights_on_card, WeightsOnCard::Fit); // **What the backend's arena holds beside the weights is placed by the split too** (the Mac's Bielik 7B at // `--vram 3GiB`, 2026-11-21: the split kept on the device exactly what left the smallest serving pool beside // the weights it read, the Apple GPU's arena then held the manifest's constants span and its rounding beside // them, `arena_beside_the_weights`, and the pool fit counted 1 block where the split had left 64; older than // the one-shot ceiling): where the weights do not fit whole, the split keeps that much less of them on the // device, the rest going where the weights past the device go (host memory or the disk tier) // (the arena's own span, the model's alone: the weights the split reads may hold more than the arena, the review of // 2722a5b91, its Medium) let beside = backend::arena_beside_the_weights( arguments.backend, artifact.as_ref(), reports.capabilities.allocation_granule, ); // (only under a ceiling, where the host cuts what the device keeps: every road into this plan holds one, `serve` // always and a one-shot command where its device's memory is the host's; the review of fe5216334, its L-1) let with_the_span = if ceiling && beside > 0 && matches!(weights_on_card, WeightsOnCard::Fit) { weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working).saturating_add(beside), weights_on_card, pool, state_record, )? } else { split }; let placed = ask_beside_the_arena( weights_on_card, (with_the_span.on_device(), with_the_span.in_host()), beside, reports.capabilities.allocation_granule, ) .ok_or_else(|| { need.refused_under_the_ceiling( host, &declared.name, format!( \"the backend's arena holds {beside} bytes beside the weights (the manifest's constants span and its \\ rounding), which takes the whole part of the device the weights could have\" ), ) })?; let (split, weights_on_card) = if placed == weights_on_card { (split, weights_on_card) } else { let again = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), window, crate::backend::weights_the_split_reads(artifact, working), placed, pool, state_record, )?; (again, placed) }; // **A need whose weights may not leave the device is refused here, by name, before anything else of the plan // can refuse** (the coordinator's ruling of 2026-11-20 for a one-shot command on a unified device: there is // nowhere else for them that is not the same memory, and a bench that reads weights from disk measures // something else; the review of 4e69c087d: this stood AFTER the host stores' cut and the host allowance, which // could refuse the same start first in generic words, or resolve a spill directory for weights that are then // refused). Run on the split once the arena's span is placed (the review of fe5216334, its Medium M-A: on the // split of the weights alone, a device instrument in the band between the weights and the weights with the span // passed it and then read weights from disk). if weights_must_stay_and_cannot( asked_fit && ceiling && !own_budget, split.in_host(), need.weights_may_leave, ) { return Err(need.refused_under_the_ceiling( host, &declared.name, format!( \"its weights do not fit the device beside its pool: {} of their {} bytes would have to leave it\", split.in_host(), split.in_host().saturating_add(split.on_device()) ), )); } let one_tier = reports.capabilities.tier_count == tenta_serving::plugin::PlacementCapabilitiesRepr::ONE_TIER; // a unified device with one memory: weights past it can only stream from disk (the review of 6aeeb506e, Low 5) let one_memory = one_tier && host.unified_card(host.loading_card()); // **The blocks the card's own pool holds beside the weights it keeps**, where the ceiling cuts // an undeclared pool (owner decision of 2026-11-12) let placed_charge = device_arena_charge( arguments.backend, &artifact.shape(), &reports.capabilities, split.arena(), split.on_device(), ); let card_pool_blocks = if pool == KvPoolSize::FitDevice && ceiling && !own_budget { Some( tenta_serving::placement::fitted_pool_blocks_of_reports( &reports.capabilities, blocks, working, placed_charge, 0, pool, )? .min(tenta_serving::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64), ) } else { None }; // **A card whose pool holds every slot's reference request but not one whole window reaches // host memory for the rest of that window** (TF-P02-139, \"the engine must fit itself\"): the // blocks past the card's own are host memory under `--ram`, read over the bus only by a request // long enough to reach them (the pool hands its lowest blocks out first), and a request of the // whole window is served instead of refused. No more than that window: a pool the card holds // whole keeps nothing in host memory. let window_share = match card_pool_blocks { // (a need that does not stretch into host memory takes no share: the arm's own guard below) Some(_) if !need.stretches_into_host => 0, Some(fitted) if slots_on_card && !one_tier && declared_host.is_none() && !one_budget => { host_share_for_one_window( fitted, need.positions, window, blocks, pool_arena_slack(blocks, reports.capabilities.allocation_granule), ) } _ => 0, }; let declared_host = if one_budget { Some(0) } else { card_only_when_it_holds(declared_host, slots_on_card).map(|bytes| bytes.max(window_share)) }; // **Whether this plan asks a host key/value store** (role 19): decided once, for the stores' cut, which leaves the // store its part of a `--ram` the defaults do not fit, and for the plan's ask below (replicas are given theirs // once every replica is planned, `load_and_serve_replicas`) let asks_a_kv_host_store = one_budget && !own_budget && !host.unified_card(host.loading_card()) // a model whose seats cannot rewind streams into a host store, and one whose seats rewind where its backend's // engine takes the store ([`offered_a_store_below`]; the 4090, 2026-11-16: a Bielik 7B start on NVIDIA refused // its seal past 7600540c0, the dense engine streaming nothing) && offered_a_store_below(arguments.backend, *mixed, artifact.plan_family(), &artifact.shape()) && host.lists_precision_role(tenta_serving::plugin::precision_role::KV_HOST_STORE)?; let host_split = host_projection( arguments, artifact.as_ref(), &reports, 0, PlannedSplit::of(split), match weights_on_card { WeightsOnCard::Fit if ceiling && !own_budget && split.in_host() > 0 => { WeightsOnCard::AtMost(split.on_device()) } ask => ask, }, )?; cut_the_host_stores( arguments, host, host_store_of( need.keeps_stores, *mixed, artifact.shape().recurrence_present != 0, ), &reports, (artifact.weight_arena_bytes(), host_split), ( declared_host, if asks_a_kv_host_store { kv_host_store_weight(window_store_need( need.positions, blocks, store_lanes(host, artifact)?.as_ref(), )) } else { 0 }, need.replica, ), ( own_budget, need.positions, own_budget && need.one_shot && !ram_written(host), one_memory, ), )?; // the host allowance and the disk tier, decided on a split; asked again on the moved split where the unified arm below // moves weights past a one-memory device (the review of ae445858c, its High: the tier was decided before the move, so // the band the move opened loaded with `AtMost` and no disk tier, and the load was refused at its first chunk) let tier_pool = pool; let decide_the_tiers = |split: PlannedSplit, said: &mut Vec<String>| { if own_budget { return Ok((0, None)); } one_model_host_allowance( &reports, &declared.name, host.loading_card(), split, seats, tier_pool, declared_host, declared_host_budget(arguments, declared)?, prefix_store_host_bound( arguments, host_store_of( need.keeps_stores, *mixed, artifact.shape().recurrence_present != 0, ), )?, prefix_store_split( arguments, host_store_of( need.keeps_stores, *mixed, artifact.shape().recurrence_present != 0, ), )?, need.positions, nvme_disk_of(arguments)?.as_ref(), said, ) }; // the lines of the decision that stands, printed once the unified arm below has moved what it moves let mut tier_lines = Vec::new(); let (mut kv_in_host, mut tiers) = decide_the_tiers(host_split, &mut tier_lines)?;",
             "the one model's host allowance is not decided as written"
         );
         let word = |text: &str, name: &str| {
@@ -25885,11 +26193,33 @@ mod tests {
         // allowances checked after; and the seal takes, per model, what the branches answered.
         for statement in [
             "let shares = if one_budget { vec![free; count] } else { card_shares(free, &demands_for(floors_for(&vec![0; count])?)) };",
-            "let memory = memory_ceiling::under_ram(SystemMemory::read()).less(reports.host_held); let splits = admitted .iter() \
-             .zip(&reports.models) .zip(&shares) .zip(&windows) .map(|((((_, _, artifact), (blocks, working)), \
-             share), window)| { weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), \
-             *window, artifact.weight_arena_bytes(), WeightsOnCard::Fit, \
-             KvPoolSize::FitBudget(*share), 0, ) }) .collect::<io::Result<Vec<_>>>()?;",
+            "let memory = memory_ceiling::under_ram(SystemMemory::read()).less(reports.host_held); pending.0 = layered; let fixed = layered.then(|| full_model_charges(arguments.backend, &admitted, \
+             &reports)); let mut prior = 0u64; let splits = admitted .iter() .zip(&reports.models) .zip(&shares) \
+             .zip(&windows) .enumerate() .map( |(index, ((((.., artifact), (blocks, working)), share), window))| { let before \
+             = prior; if let Some(charges) = &fixed { prior = prior .checked_add(charges[index]) .ok_or_else(|| \
+             io::Error::other(\"shared resident cost overflow\"))?; } if shared_layered_target( arguments.backend, \
+             one_budget, one_model_weights, &artifact.shape(), ) { let split = shared_layered_fit( &reports, index, seats, \
+             *window, backend::weights_the_split_reads(artifact, working), before, )?; let projected = host_projection( \
+             arguments, artifact.as_ref(), &reports, index, split, WeightsOnCard::Fit, )?; return Ok(projected.split()); } \
+             let split = weights_split_of_reports( &reports.capabilities, blocks, working, reports.floor_seats(seats), \
+             *window, artifact.weight_arena_bytes(), WeightsOnCard::Fit, KvPoolSize::FitBudget(*share), 0, )?; \
+             host_projection( arguments, artifact.as_ref(), &reports, index, PlannedSplit::of(split), WeightsOnCard::Fit, ) \
+             .map(PlannedSplit::split) }, ) .collect::<io::Result<Vec<_>>>()?;",
+            "let mut later = 0u64; for (index, ((_, _, artifact), own)) in admitted.iter().zip(&owns).enumerate().rev() { if \
+             shared_layered_target( arguments.backend, one_budget, one_model_weights, &artifact.shape(), ) { \
+             layered_holds[index] = Some(SharedLayeredHold { host: splits[index] .in_host() \
+             .checked_add(reports.models[index].1.host_resident_weight_bytes) .ok_or_else(|| io::Error::other(\"shared host \
+             weight overflow\"))?, own: *own, later, }); } later = later .checked_add(*own) .ok_or_else(|| \
+             io::Error::other(\"shared resident cost overflow\"))?; }",
+            "let drafter = host.load_pinned_drafter( sources, (index, &declared.name, arguments.drafter_forced), plan.seats, \
+             plan.context, )?; // A loaded tower and drafter have left their planning lists. The // reading counts their \
+             actual allocations and reserves only pending ones. let mut plan = plan; if let Some(hold) = layered_holds[index] \
+             { let KvPoolSize::FitBudget(p) = plan.pool else { return Err(io::Error::other(\"missing shared pool budget\")); \
+             }; let fresh = reports_of(&[&(declared, mixed, artifact.clone())])?; plan.weights_on_card = hold .admit( \
+             artifact.as_ref(), &fresh, seats, window, p, memory_ceiling::pool_held_on(host.loading_card()), ) \
+             .map_err(|error| { io::Error::new(error.kind(), format!(\"model `{}`: {error}\", declared.name)) })?; } let \
+             (session, served) = seal_served( arguments, &host, (declared, mixed), source, &plan, drafter, span.as_ref(), \
+             (seats, window), )?;",
             "let host_demands = admitted .iter() .zip(&splits) .map(|((declared, mixed, \
              artifact), split)| { Ok(HostDemand::new( declared.name.clone(), \
              several_models_kv_in_host( one_budget, declared_kv_in_host_of(arguments, &declared.name)?, ), \
@@ -25973,7 +26303,7 @@ mod tests {
                 flat.matches("(vec![pool], vec![kv_in_host], vec![tiers])")
                     .count(),
                 flat.matches(
-                    "for (((((declared, mixed, _artifact), pool), kv_in_host), tiers), kv_store) in \
+                    "for (((((declared, mixed, artifact), pool), kv_in_host), tiers), kv_store) in \
                      admitted .into_iter() .zip(pools) .zip(allowances) .zip(tiers) .zip(kv_stores)"
                 )
                 .count(),
@@ -26025,8 +26355,8 @@ mod tests {
                 .count(),
                 flat.matches("read_reports()?").count()
             ),
-            (3, 1, 3),
-            "one reading per road, the several-model road's reading for its drafters' room, and its reading `P` is cut beside once each model's store and the \
+            (4, 1, 3),
+            "the pre-seal layered check, one reading per road, the several-model road's reading for its drafters' room, and its reading `P` is cut beside once each model's store and the \
              move pool are named (`several_models_priced_reports`, which reads it again where the others' registrations \
              are told), and the one-model road's \
              room read beside no store where an earlier plan of the start named one, its \
@@ -31572,6 +31902,352 @@ mod ",
                 .to_string()
                 .contains("--weights-on-card 1000 is below one 2097152-byte page"),
             "{refused}"
+        );
+    }
+
+    #[test]
+    #[ignore = "reads the retained Muse 30B Q4_K GGUF without opening a device"]
+    fn staged_muse_charges_host_stores_allowance_and_ram_at_the_final_split() {
+        use crate::memory_ceiling::{HostSplit, MemoryAsk, MemoryCeiling, cut_host_stores};
+        use plugin_session::PlanModel;
+        let file = tenta_test_models::path(
+            "meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        );
+        let mut args =
+            parsed_arguments(["serve", "--model", file].into_iter().map(str::to_owned)).unwrap();
+        args.backend = backend::Backend::Amd;
+        let mut sources = plugin_session::OriginalCommandSources::prepare();
+        sources.initialize(&args, &[]).unwrap();
+        let model = sources
+            .original(0, &args.models[0])
+            .unwrap()
+            .prepare_original(args.model())
+            .unwrap();
+        let reports = qwen_reports();
+        let caps = &reports.capabilities;
+        let (blocks, working) = &reports.models[0];
+        let arena = 15_667_531_776;
+        let swap = 8u64 << 30;
+        let scratch = 246_067_200;
+        for (held, displaced) in [
+            (512 << 20, 0),
+            (12 << 30, 544_407_552),
+            (14940 << 20, 544_407_552),
+            (arena, 0),
+        ] {
+            let ask = WeightsOnCard::AtMost(held);
+            let logical = PlannedSplit::of(
+                weights_split_of_reports(
+                    caps,
+                    blocks,
+                    working,
+                    1,
+                    reports.window().unwrap(),
+                    arena,
+                    ask,
+                    KvPoolSize::FitDevice,
+                    0,
+                )
+                .unwrap(),
+            );
+            let host = host_projection(&args, model.as_ref(), &reports, 0, logical, ask).unwrap();
+            assert_eq!(logical.in_host(), arena - held);
+            assert_eq!(host.in_host(), logical.in_host() + displaced);
+            let weights = weights_in_host_of(false, false, arena, host.in_host());
+            let floor = arena - held + displaced + swap + scratch;
+            for limit in [floor - 1, floor, floor + 1] {
+                let ram = MemoryCeiling::ram(Some(MemoryAsk::Bytes(limit)));
+                let fits = limit >= floor;
+                assert_eq!(
+                    cut_host_stores(
+                        limit - scratch - weights,
+                        [("--swap-ram", Some(swap), swap)],
+                        ram
+                    )
+                    .is_ok(),
+                    fits
+                );
+                assert_eq!(
+                    divided_host_allowances_of_report(
+                        caps,
+                        &SystemMemory::for_a_test(Some(48 << 30)),
+                        &[HostDemand::new(
+                            "fixture".to_string(),
+                            Some(0),
+                            Some(limit - scratch),
+                            host.split(),
+                            swap
+                        )]
+                    )
+                    .is_ok(),
+                    fits
+                );
+                assert_eq!(
+                    HostSplit {
+                        available: 48 << 30,
+                        total: 64 << 30,
+                        ceiling: limit,
+                        weights,
+                        swap,
+                        prefix_cache: 0,
+                        snapshots: 0,
+                        drafter: 0,
+                        host_held: scratch,
+                        other: 0,
+                        device: 0
+                    }
+                    .admit(ram)
+                    .is_ok(),
+                    fits
+                );
+            }
+        }
+        // A 64 MiB cache floor for this report. First read enough room to
+        // fit the model alone, then remove the preceding loads at the seal.
+        let mut fresh = qwen_reports();
+        let g = caps.allocation_granule;
+        let work = charged_working_set(working, g);
+        let head = caps.driver_headroom;
+        let floor = 64 << 20;
+        let own = work + arena.next_multiple_of(g);
+        let window = reports.window().unwrap();
+        let reservation = SharedLayeredHold {
+            host: 0,
+            own,
+            later: 0,
+        };
+        let admit = |free, hold: SharedLayeredHold, p, backed| {
+            let mut now = qwen_reports();
+            now.capabilities.device_free = free;
+            hold.admit(model.as_ref(), &now, 1, window, p, backed)
+        };
+        let whole = head + work + arena + floor;
+        assert!(admit(whole - 1, reservation, 1, 0).is_err());
+        assert_eq!(
+            admit(whole, reservation, 1, 0).unwrap(),
+            WeightsOnCard::Whole
+        );
+        assert!(admit(head + work + floor, reservation, 1, 0).is_err());
+        let later = 2 << 30;
+        let p = 512 << 20;
+        let backed = 128 << 20;
+        let room = head + own + later + p - backed;
+        let beside = SharedLayeredHold {
+            later,
+            ..reservation
+        };
+        assert!(admit(room - 1, beside, p, backed).is_err());
+        assert_eq!(
+            admit(room, beside, p, backed).unwrap(),
+            WeightsOnCard::Whole
+        );
+        let slots = 544_407_552u64;
+        let seam = slots.next_multiple_of(g);
+        for held in [seam - g, seam, seam + g, 12 << 30, arena] {
+            let free = head + work + held + floor;
+            let bytes = arena - held
+                + if held > slots && held < arena {
+                    slots
+                } else {
+                    0
+                };
+            let hold = SharedLayeredHold {
+                host: bytes,
+                ..reservation
+            };
+            let ask = admit(free, hold, 1, 0).unwrap();
+            assert_eq!(
+                ask,
+                if held == arena {
+                    WeightsOnCard::Whole
+                } else {
+                    WeightsOnCard::AtMost(held)
+                }
+            );
+            if bytes > 0 {
+                assert!(
+                    admit(
+                        free,
+                        SharedLayeredHold {
+                            host: bytes - 1,
+                            ..hold
+                        },
+                        1,
+                        0
+                    )
+                    .is_err()
+                );
+            }
+            // The grant is encoded before the runner opens. Even a synthetic
+            // drop to zero free does not turn it back into an automatic fit.
+            let policy = plugin_session::WorkspacePlan {
+                seats: 1,
+                context: 4096,
+                pool: KvPoolSize::FitBudget(1),
+                weights_on_card: ask,
+                kv_in_host: 0,
+                tiers: None,
+                prefill_chunk: 256,
+                span: None,
+            }
+            .policy()
+            .unwrap();
+            assert_eq!(
+                (policy.weights_on_card_kind, policy.weights_on_card_value),
+                if held == arena { (1, 0) } else { (2, held) }
+            );
+            fresh.capabilities.device_free = 0;
+            let pinned = weights_split_of_reports(
+                &fresh.capabilities,
+                blocks,
+                working,
+                1,
+                window,
+                arena,
+                ask,
+                KvPoolSize::FitDevice,
+                0,
+            )
+            .unwrap();
+            assert_eq!(pinned.on_device(), held);
+        }
+        let bus = SharedLayeredHold {
+            host: arena - (seam - g),
+            ..reservation
+        };
+        let edge = head + work + floor + seam;
+        assert_eq!(
+            admit(edge - 1, bus, 1, 0).unwrap(),
+            WeightsOnCard::AtMost(seam - g)
+        );
+        for free in [edge, edge + 1] {
+            assert!(admit(free, bus, 1, 0).is_err());
+        }
+        assert_eq!(admit(whole, bus, 1, 0).unwrap(), WeightsOnCard::Whole);
+        assert!(std::ptr::eq(
+            model.layered_demand().unwrap(),
+            model.layered_demand().unwrap()
+        ));
+    }
+
+    #[test]
+    fn shared_fit_counts_earlier_residents_before_the_last_cache_floor() {
+        let mut reports = qwen_reports();
+        let window = reports.window().unwrap();
+        let g = reports.capabilities.allocation_granule;
+        let head = reports.capabilities.driver_headroom;
+        let work = charged_working_set(&reports.models[0].1, g);
+        let mut fit = |free, arena, prior| {
+            reports.capabilities.device_free = free;
+            shared_layered_fit(&reports, 0, 1, window, arena, prior)
+                .unwrap()
+                .split()
+        };
+        for (first, last) in [(4 << 30, 8 << 30), (8 << 30, 4 << 30)] {
+            let prior = first + work;
+            let fixed = head + prior + work + last;
+            // Find the actual cache floor for this report, independently of any prefix.
+            let (mut lo, mut hi) = (0u64, 1u64 << 30);
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if fit(fixed - prior + mid, last, 0).in_host() > 0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            assert!(lo > 0);
+            for p in [1, lo, hi, hi + 1, 2 * hi] {
+                let free = fixed + p;
+                assert_eq!(fit(free, first, 0).in_host(), 0);
+                assert_eq!(fit(free, last, 0).in_host(), 0);
+                let actual = fit(free - prior, last, 0);
+                assert_eq!(actual.in_host() > 0, p < hi);
+                assert_eq!(
+                    fit(free, last, prior),
+                    actual,
+                    "first={first} last={last} positive P={p} floor={hi}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_placements_do_not_require_a_layered_production() {
+        let mut args = parsed_arguments(
+            ["serve", "--model", "a.gguf"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        let mut reports = qwen_reports();
+        let (blocks, working) = &reports.models[0];
+        let ask = WeightsOnCard::AtMost(512 << 20);
+        let mut model = ScriptedModel {
+            shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
+            weights: 2 << 30,
+        };
+        let split = PlannedSplit::of(
+            weights_split_of_reports(
+                &reports.capabilities,
+                blocks,
+                working,
+                1,
+                reports.window().unwrap(),
+                model.weights,
+                ask,
+                KvPoolSize::FitDevice,
+                0,
+            )
+            .unwrap(),
+        );
+        args.backend = backend::Backend::Amd;
+        assert_eq!(
+            host_projection(&args, &model, &reports, 0, split, ask).unwrap(),
+            split
+        );
+        assert!(!shared_layered_target(
+            backend::Backend::Amd,
+            true,
+            WeightsOnCard::Fit,
+            &model.shape
+        ));
+        model.shape.kv_layout.layout_present = 1;
+        assert!(shared_layered_target(
+            backend::Backend::Amd,
+            true,
+            WeightsOnCard::Fit,
+            &model.shape
+        ));
+        assert!(!shared_layered_target(
+            backend::Backend::Amd,
+            false,
+            WeightsOnCard::Fit,
+            &model.shape
+        ));
+        assert!(!shared_layered_target(
+            backend::Backend::Cpu,
+            true,
+            WeightsOnCard::Fit,
+            &model.shape
+        ));
+        assert!(!shared_layered_target(
+            backend::Backend::Amd,
+            true,
+            ask,
+            &model.shape
+        ));
+        args.backend = backend::Backend::Cpu;
+        assert_eq!(
+            host_projection(&args, &model, &reports, 0, split, ask).unwrap(),
+            split
+        );
+        args.backend = backend::Backend::Amd;
+        assert!(host_projection(&args, &model, &reports, 0, split, ask).is_err());
+        reports.capabilities.tier_count = 1;
+        assert_eq!(
+            host_projection(&args, &model, &reports, 0, split, ask).unwrap(),
+            split
         );
     }
 
@@ -38153,7 +38829,7 @@ fn one_budget_applies(",
         // allowance the check did not answer.
         assert!(
             one_model.contains(
-                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; if agreement_uses_server_budget(arguments, &host)? { install_agreement_ram(arguments)?; return execute_admitted_server(arguments, host, sources); } // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's // plan and the first report, as `server_seats` decides it for a server let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0; decide_host_embedding(&arguments.models[0].name, keep); set_host_embedding(arguments.backend, keep); // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(&host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
+                "let host_budget = declared_host_budget(arguments, &arguments.models[0])?; let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?; // **`run`, `bench`, `gate` and `batch-device` plan under `serve`'s ceiling on a device whose memory is the // host's own** (owner decision of 2026-11-19), set before the first reading as `serve`'s is; on a discrete card it // is no ceiling and nothing of these commands changes let one_shot_ceiling = one_shot_ceiling_of(arguments)?; if let Some(ceiling) = one_shot_ceiling { // where the card's architecture could not be read the device's first reading decides, and a line says so if crate::backend::architecture_unread(arguments.backend) { println!( \"tenta {} ceiling_device=architecture-unread decided_by=first-reading\", arguments.command.as_str() ); } host.hold_under(ceiling); } host.admit_model_roads()?; if agreement_uses_server_budget(arguments, &host)? { install_agreement_ram(arguments)?; return execute_admitted_server(arguments, host, sources); } // the card is read for the ceiling's sake before a manifest is hashed or a drafter ensured: a written flag on a // discrete card is refused here by name, as the first thing the card says if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; hold_a_one_shots_ram_ceiling(arguments, &host)?; } // **Under a one-shot command's ceiling the dense engine's cache is the request's own reach**, as the mixed // engine's is (the Mac's run of Bielik at 4b2c4eba2: an 80-position request was planned against the dense // engine's 16,384-position default extent, 2.77 GB, and refused under a 7 GiB ceiling for 120 MB), decided once // the first reading says the ceiling holds (the review of 6cd29f323: asked before any device was read, an NVIDIA // card of an architecture this build does not know took the reach on a discrete card). Off the ceiling the dense // extent is what it always was. let context = if road == AbiRoad::OneShot && !mixed && host.holds_a_ceiling() { budgeted_dense_extent(one_shot_cache_positions(arguments).get(), kv_pool) } else { context }; let source = sources.original(0, &arguments.models[0])?; let artifact = source.prepare_original(arguments.model())?; // **a hybrid's embedding in host memory by default on every road that loads it** (`run`, `bench`, `gate` and // `batch-device` are `serve` without the socket; the review of 022d03e41, its Medium 2): decided before the drafter's // plan and the first report, as `server_seats` decides it for a server let keep = backend::host_resident_offer(arguments.backend, &artifact.shape()) > 0; decide_host_embedding(&arguments.models[0].name, keep); set_host_embedding(arguments.backend, keep); // the snapshot page its own prompt's store is charged at before the load ([`one_shot_snapshot_points`]); `agreement`, // a server without a socket, keeps serve's default and notes none if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), 0, )); } let (manifest, manifest_hash) = artifact.manifest(); if sources.drafter_slot(0).is_some() { place_the_pinned_drafter(arguments, &host)?; } // **A server's seats** (TF-P02-026, [`server_seats`]): `agreement` is a server // without a socket and cuts them as `serve` does; every other road keeps the count above. let (seats, declared_host) = if serving { let (slots, on_card) = server_seats( arguments, &host, &[(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))], sources.drafter_slot(0).is_some() && arguments.speculation && arguments.drafter, )?; (slots, card_only_when_it_holds(declared_host, on_card)) } else { (seats, declared_host) }; // The pinned drafter, planned before the cards are read, so the reports count it // (TF-P02-021); a spanned model's sits on its last card (multi-GPU slice E2). if sources.drafter_slot(0).is_some() { host.plan_pinned_drafter( &arguments.models[0].path, u32::try_from(seats).unwrap_or(u32::MAX), ( arguments.speculation && arguments.drafter, arguments.drafter_forced, ), ( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), ), artifact.weight_arena_bytes(), crate::backend::declared_cache_encodings(arguments.backend)?, budget_of(pool), )?; host.drop_unplanned_drafter_prefetches(); // the page beside the drafter planned: its context section rides in every snapshot (the coordinator's order of // 2026-11-21: a reusing bench beside DFlash 2 held no page, its page 40 MiB past the estimate) if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(&arguments.models[0].name), )); } } // **The cards one model spans, read and divided before the first card's report** (ABI 21 // group 23): the load then begins on the first of them. let span = span_plan(arguments, &host, (&artifact, mixed), seats, context, pool)?; let reports = host.placement_reports( &[( arguments.models[0].name.as_str(), artifact.shape(), seats as u64, context as u64, manifest, manifest_hash, artifact.metadata(), )], crate::backend::declared_cache_encodings(arguments.backend)?, )?; let window = reports.window()?; let own_budget = cpu_resident_budget( arguments, &host, &arguments.models[0].name, &artifact, seats, (context, one_shot_under_a_ceiling(arguments.command)), )?; // **where the ceiling holds (a one-shot command on a device whose memory is the host's own), the plan is // `serve`'s own function over this command's need** ([`PlanNeed::one_shot`], the review of 2c117197d: the ceiling // bounded nothing this road asked the backend for): its pool held to the device's one budget and never shrunk // for a prompt, its weights whole on the device or the start refused by name, and the card checked once loaded let under_the_ceiling = span.is_none() && one_shot_under_a_ceiling(arguments.command) && host.holds_a_ceiling(); let mut said = Vec::new(); let (allowance, allowed_tiers) = if span.is_some() || own_budget || under_the_ceiling { (0, None) } else { one_model_host_allowance( &reports, &arguments.models[0].name, host.loading_card(), host_projection( arguments, artifact.as_ref(), &reports, 0, one_shot_split( &reports, artifact.weight_arena_bytes(), seats, pool, weights_on_card, )?, weights_on_card, )?, seats, pool, declared_host, host_budget, prefix_store_host_bound( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, prefix_store_split( arguments, host_store_of(stores, mixed, artifact.shape().recurrence_present != 0), )?, context, nvme_disk_of(arguments)?.as_ref(), &mut said, )? }; for line in said { println!(\"{line}\"); } // (one binding of the plan's four: the allowance the check answered, or the plan's own under the ceiling) let (pool, weights_on_card, kv_in_host, tiers) = if under_the_ceiling { let admitted = [(&arguments.models[0], mixed, std::rc::Rc::clone(&artifact))]; let name = arguments.models[0].name.as_str(); let need = PlanNeed::one_shot(arguments.command, context, pool); // every plan asked notes the page beside the drafter planned then: a drafter left out or set aside leaves its // context section out of the estimate (the review of ec72e8111, its Low) let mut plan = || { if !serves_requests(arguments.command) { memory_ceiling::note_one_shot_snapshot_page(one_shot_snapshot_page_of( &artifact.shape(), host.planned_drafter_snapshot_section(name), )); } one_model_plan(arguments, &host, &admitted, seats, true, &need) }; let planned = planned_without_an_unwritten_drafter( ( arguments.drafter_forced, host.planned_drafter_on(host.loading_card()) > 0, ), name, || leave_the_drafter_out(&host, name), &mut plan, )?; // an unwritten drafter against streamed weights: the faster order (the owner's ruling of 2026-11-21) let (pool, allowance, tiers, _, weights) = drafter_or_stream( &host, (backend::stream_rates(arguments.backend), |id: &str| { backend::drafter_round(arguments.backend, id) }), name, artifact.weight_arena_bytes(), ( arguments.drafter_forced, host.unified_card(host.loading_card()), ), planned, plan, )?; if matches!(weights, WeightsOnCard::AtMost(_)) || tiers.is_some() { memory_ceiling::note_weights_off_the_device(); } (pool, weights, allowance, tiers) } else { (pool, weights_on_card, allowance, allowed_tiers) }; let plan = plugin_session::WorkspacePlan { seats: u32::try_from(seats) .map_err(|_| io::Error::other(\"more seats than the ABI can name\"))?, context: context as u64, pool, weights_on_card, kv_in_host, tiers, prefill_chunk: reports.prefill_chunk(), span: span.clone(), };"
             ),
             "the one-model root does not read the device's reports and run the one pre-load \
              check on every road, or its plan does not take the allowance it resolved"

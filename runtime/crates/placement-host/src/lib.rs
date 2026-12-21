@@ -506,6 +506,93 @@ pub struct GatherPlacement {
     pub gather_bytes: u64,
 }
 
+impl GatherPart {
+    /// The table recut and the one allocation for the two layer slots. A zero slot
+    /// means no staging (including a prompt that reads the host planes in place).
+    /// The caller still places the original ask, then the table recut, then the resident.
+    /// Returns None for an invalid table or an overflowing slot allocation.
+    #[must_use]
+    pub fn layered_parts(
+        self,
+        arena: u64,
+        placed: u64,
+        rows: u64,
+        slot: u64,
+    ) -> Option<(Option<GatherPlacement>, u64)> {
+        if placed >= arena {
+            return Some((None, 0));
+        }
+        let held = placed - placed % SPILL_PAGE;
+        let gather = if self.row_bytes == 0 && self.start == arena {
+            None
+        } else {
+            Some(place_gather_part(arena, held, self, rows)?)
+        };
+        let card = gather.map_or(held, |part| part.card);
+        let stage = slot.checked_mul(2)?;
+        if !slot.is_multiple_of(SPILL_PAGE) {
+            return None;
+        }
+        Some((
+            gather,
+            if card < self.start && stage < card {
+                stage
+            } else {
+                0
+            },
+        ))
+    }
+
+    /// The split for host accounting only. A fit may find more room than predicted.
+    /// Residence grows until staging first fits, drops there, then grows to the
+    /// table. At the table and at the whole arena it can only rise. Check both minima.
+    #[must_use]
+    pub fn layered_host_split(
+        self,
+        split: WeightsSplit,
+        rows: u64,
+        slot: u64,
+        fit: Option<NonZeroU64>,
+    ) -> Option<WeightsSplit> {
+        let resident = |placed: u64| {
+            if placed >= split.arena {
+                return Some(split.arena);
+            }
+            let (gather, stage) = self.layered_parts(split.arena, placed, rows, slot)?;
+            gather
+                .map_or(placed - placed % SPILL_PAGE, |part| part.card)
+                .checked_sub(stage)
+        };
+        let mut kept = resident(split.on_device)?;
+        if let Some(granule) = fit {
+            if !granule.get().is_multiple_of(SPILL_PAGE) {
+                return None;
+            }
+            if let Some(next) = slot
+                .checked_mul(2)?
+                .checked_add(1)?
+                .checked_next_multiple_of(granule.get())
+                && next > split.on_device
+                && next < split.arena
+            {
+                kept = kept.min(resident(next)?);
+            }
+        }
+        // The last host page backs the tail too. Only this accounting copy
+        // includes its padding. The original split and loader retain the payload.
+        let backed = if kept == split.arena {
+            split.arena
+        } else {
+            split.arena.checked_next_multiple_of(SPILL_PAGE)?
+        };
+        Some(WeightsSplit {
+            arena: backed,
+            on_device: kept,
+            ..split
+        })
+    }
+}
+
 /// **The fit of an arena whose tail is a gather part** (ADR-0016 amendment of 2026-12-02, decision 5): the part is the
 /// first to leave the card, and whole. Where the fit's `on_device` holds the arena, everything is on the card. Where it
 /// does not, the part goes to host memory whole (a gather reads its rows from one place, so a part split between the
