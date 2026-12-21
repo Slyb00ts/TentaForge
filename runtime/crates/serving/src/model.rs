@@ -1661,12 +1661,102 @@ fn write_shape(
     Ok(())
 }
 
-/// Exercise the complete target codec against the retained streams. Returns
-/// only a manifest receipt. No host model, backend or sidecar is admitted.
-pub fn nano_manifest_receipt(
+/// Verified metadata and the canonical load snapshot for one Nano target.
+/// Keep the destination private until all writes and the final seal succeed.
+pub struct NanoPreparedTarget {
+    snapshot: AdmittedModelSnapshot,
+    manifest: tenta_execution_artifact::ExecutionManifest,
+    metadata: Vec<u8>,
+}
+
+impl NanoPreparedTarget {
+    #[must_use]
+    pub fn snapshot(&self) -> &AdmittedModelSnapshot {
+        &self.snapshot
+    }
+
+    #[must_use]
+    pub fn manifest(&self) -> &tenta_execution_artifact::ExecutionManifest {
+        &self.manifest
+    }
+
+    #[must_use]
+    pub fn metadata(&self) -> &[u8] {
+        &self.metadata
+    }
+
+    /// Emit one contiguous, authenticated write per leaf. The section bytes
+    /// above are supplied separately from tensor uploads.
+    pub fn upload(
+        &self,
+        set: &mut tenta_model_formats::NanoGgufSet<'_>,
+        scratch: &mut [u8],
+        cancelled: impl FnMut() -> bool,
+        mut put: impl FnMut(u32, u64, &[u8], &ContentHash) -> Result<(), String>,
+    ) -> ServingResult<()> {
+        use tenta_execution_artifact::{LeafLedger, TREE_CHUNK_BYTES, write_tree_hash};
+        if set.identity() != (self.snapshot.source_length(), self.snapshot.source()) {
+            return Err(model_identity_refusal(
+                "different Nano upload source".to_owned(),
+            ));
+        }
+        let ledgers = [0, 1].map(|span| LeafLedger::of_span(&self.manifest, span));
+        let [weights, constants] = ledgers;
+        let mut ledgers = [
+            weights.map_err(|e| model_identity_refusal(e.to_string()))?,
+            constants.map_err(|e| model_identity_refusal(e.to_string()))?,
+        ];
+        let destinations = self
+            .manifest
+            .tensors
+            .iter()
+            .map(|t| (t.name.as_str(), t))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        set.stream_authenticated(scratch, cancelled, |src, relative, bytes| {
+            let t = destinations
+                .get(src.tensor().name.as_str())
+                .ok_or("missing Nano destination")?;
+            let start = t
+                .offset
+                .checked_add(relative)
+                .ok_or("Nano upload offset overflow")?;
+            let leaf = usize::try_from(relative / TREE_CHUNK_BYTES).map_err(|e| e.to_string())?;
+            let expected = t
+                .chunks
+                .get(leaf)
+                .ok_or("missing Nano destination digest")?;
+            let len = bytes.len() as u64;
+            let hash =
+                write_tree_hash(len, std::slice::from_ref(expected)).map_err(|e| e.to_string())?;
+            let ledger = ledgers
+                .get_mut(t.span as usize)
+                .ok_or("unexpected Nano span")?;
+            let range = ledger.locate(start, len).map_err(|e| format!("{e:?}"))?;
+            ledger
+                .verify(range, bytes, &hash)
+                .map_err(|e| format!("{e:?}"))?;
+            put(t.span, start, bytes, &hash)?;
+            ledger.mark(range);
+            Ok(())
+        })
+        .map_err(model_identity_refusal)?;
+        if ledgers
+            .iter()
+            .any(|ledger| ledger.first_unverified().is_some())
+        {
+            return Err(model_identity_refusal(
+                "incomplete Nano tensor upload".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Prepare a bound Nano target without publishing it to any backend.
+pub fn prepare_nano_target(
     set: &mut tenta_model_formats::NanoGgufSet<'_>,
     pins: &PinnedVersions,
-) -> ServingResult<Vec<u8>> {
+) -> ServingResult<NanoPreparedTarget> {
     use tenta_execution_artifact::{
         BindingSchemaExpectation, ExecutionManifest, NEMOCHONK_BINDING_ID, NanoSourceSpan,
         NemoChonkMetadata, ResidentMetadata, ResidentMetadataContext, nemochonk_manifest,
@@ -1763,7 +1853,22 @@ pub fn nano_manifest_receipt(
             "Nano manifest round trip changed".to_owned(),
         ));
     }
-    Ok(encoded)
+    Ok(NanoPreparedTarget {
+        snapshot: AdmittedModelSnapshot {
+            source: admitted.identity,
+            source_length: length,
+            profile,
+            shape_hash: hash_shape(&shape)?,
+            shape,
+            model_pin: pins.model().clone(),
+            processors_pin: pins.processors().clone(),
+            configuration_pin: pins.configuration().clone(),
+            hash: snapshot,
+            suppressed: tenta_device::plugin::repr::SuppressedTokensRepr::NONE,
+        },
+        manifest,
+        metadata: bytes,
+    })
 }
 
 fn shape_schema_version(shape: &tenta_core_types::ModelShape) -> u32 {

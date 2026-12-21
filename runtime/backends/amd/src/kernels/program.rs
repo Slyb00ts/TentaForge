@@ -1108,11 +1108,13 @@ pub enum Program {
     /// **The routed feed-forward's combine**: a row's eight expert outputs weighted and summed from
     /// `+0` in ascending expert order, then added into its residual.
     MoeCombine,
+    /// One wave per value and local Nano GDP head.
+    NanoDelta,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 338;
+    pub const COUNT: usize = 339;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1458,6 +1460,7 @@ impl Program {
         Self::Q4GemmF16ExpertsGluT1,
         Self::Q6GemmF16Experts,
         Self::MoeCombine,
+        Self::NanoDelta,
     ];
 
     /// Where this program's descriptor sits.
@@ -1624,6 +1627,7 @@ impl Program {
             Self::RotaryPartial => "emit_rotary_partial",
             Self::RotaryImrope => "emit_rotary_imrope",
             Self::ConvCausal => "emit_conv_causal",
+            Self::NanoDelta => "emit_nano_delta",
             Self::DeltaRule => "emit_delta_rule",
             Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
@@ -2016,6 +2020,7 @@ impl Program {
             Self::RotaryPartial => emitter.emit_rotary_partial(),
             Self::RotaryImrope => emitter.emit_rotary_imrope(),
             Self::ConvCausal => emitter.emit_conv_causal(),
+            Self::NanoDelta => emitter.emit_nano_delta(),
             Self::DeltaRule => emitter.emit_delta_rule(),
             Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
@@ -2418,6 +2423,7 @@ impl Program {
             Self::RotaryPartial => Some("rotary_partial_gfx1201_v1.s"),
             Self::RotaryImrope => Some("rotary_imrope_gfx1201_v1.s"),
             Self::ConvCausal => Some("conv_causal_gfx1201_v1.s"),
+            Self::NanoDelta => Some("nano_delta_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
             Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
@@ -2819,6 +2825,7 @@ impl Program {
             Self::RotaryPartial => 256,
             Self::RotaryImrope => 256,
             Self::ConvCausal => 128,
+            Self::NanoDelta => 32,
             Self::DeltaRule => 128,
             Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
@@ -3174,6 +3181,7 @@ impl Program {
             Self::RotaryPartial => 0,
             Self::RotaryImrope => 0,
             Self::ConvCausal => 32,
+            Self::NanoDelta => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,

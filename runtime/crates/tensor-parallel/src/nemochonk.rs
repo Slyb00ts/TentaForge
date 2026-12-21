@@ -13,6 +13,7 @@ use crate::partition::{
 };
 use crate::{TensorParallelError, TensorParallelResult};
 use std::ops::Range;
+use tenta_device::plugin::repr::PrecisionRoleRepr;
 
 const NANO_ROUTED_EXPERTS: usize = 512;
 const TOP: usize = 2048;
@@ -92,6 +93,122 @@ pub fn seat_state(positions: usize, ranks: usize) -> TensorParallelResult<Vec<Na
             }
         })
         .collect())
+}
+
+/// Rounded bytes in separately allocated key, value and index planes for
+/// one rank. Each plane packs all local positions of all its sparse layers.
+/// GDP and allocator overhead outside these planes are priced separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SparsePlanes {
+    pub keys: u64,
+    pub values: u64,
+    pub index: u64,
+}
+
+impl SparsePlanes {
+    fn new(rows: usize, half: bool, granule: u64) -> TensorParallelResult<Self> {
+        let plane = |stride: u64| {
+            (rows as u64)
+                .checked_mul(stride)
+                .and_then(|bytes| bytes.checked_next_multiple_of(granule))
+                .ok_or_else(|| refuse("Nano sparse allocation overflow"))
+        };
+        let keys = plane(if half { 512 } else { 256 })?;
+        Ok(Self {
+            keys,
+            values: keys,
+            index: plane(128)?,
+        })
+    }
+
+    /// Charge all three planes to this card, including a partial final block.
+    pub fn debit(self, free: u64) -> TensorParallelResult<u64> {
+        free.checked_sub(self.keys)
+            .and_then(|n| n.checked_sub(self.values))
+            .and_then(|n| n.checked_sub(self.index))
+            .ok_or_else(|| refuse("Nano sparse planes exceed device capacity"))
+    }
+}
+
+/// Check the explicit cache request and the corresponding sealed answer.
+/// Other roles remain the responsibility of general plan negotiation.
+fn cache_roles(
+    request: &[PrecisionRoleRepr],
+    effective: &[PrecisionRoleRepr],
+    encoding: u32,
+) -> TensorParallelResult<()> {
+    use tenta_device::plugin::{
+        groups::GroupFunction,
+        repr::{admit_effective_plan, admit_precision_plan, precision_role},
+    };
+    admit_precision_plan(request, GroupFunction::SetPrecisionPlan)
+        .map_err(|_| refuse("invalid Nano precision request"))?;
+    admit_effective_plan(effective, GroupFunction::GetPrecisionPlan)
+        .map_err(|_| refuse("invalid Nano effective precision"))?;
+    for role in [precision_role::KV_CACHE_KEY, precision_role::KV_CACHE_VALUE] {
+        let required =
+            PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, [0; 4]);
+        for plan in [request, effective] {
+            let Some(entry) = plan.iter().find(|r| r.role == role) else {
+                return Err(refuse("missing Nano cache precision"));
+            };
+            if entry.requirement != required.requirement
+                || entry.encoding != required.encoding
+                || entry.parameters != required.parameters
+                || entry.reason != PrecisionRoleRepr::REASON_HONOURED
+            {
+                return Err(refuse("Nano cache precision conflicts with the profile"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Price one seat including the caller's reserved speculative positions.
+/// A stripe belongs to exactly one physical rank. Empty stripes allocate
+/// nothing. Each block contains 16 positions even when its tail is unused.
+/// The target and native MTP have independent plans and backing. A DFlash
+/// plan must never be supplied as MTP.
+pub fn sparse_backing(
+    window: usize,
+    spare: usize,
+    granules: &[u64],
+    target: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+    mtp: Option<(&[PrecisionRoleRepr], &[PrecisionRoleRepr])>,
+) -> TensorParallelResult<Vec<(SparsePlanes, SparsePlanes)>> {
+    use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
+    cache_roles(target.0, target.1, PLAN_FP8_E4M3)?;
+    if let Some((request, answer)) = mtp {
+        cache_roles(request, answer, PLAN_FP16)?;
+    }
+    if window == 0 || granules.iter().any(|g| !g.is_power_of_two()) {
+        return Err(refuse("invalid Nano sparse geometry"));
+    }
+    let capacity = window
+        .checked_add(spare)
+        .filter(|n| *n <= WINDOW)
+        .ok_or_else(|| refuse("Nano sparse capacity exceeds the model window"))?;
+    let schedule = tenta_core_types::ModelShape::nemochonk_nano();
+    let layers = schedule
+        .recurrence
+        .ok_or_else(|| refuse("missing Nano recurrence"))?
+        .attention_layers(schedule.layers);
+    seat_state(
+        capacity.next_multiple_of(GRID_BLOCK_POSITIONS),
+        granules.len(),
+    )?
+    .into_iter()
+    .zip(granules)
+    .map(|(part, &granule)| {
+        let main = SparsePlanes::new(part.positions * layers, false, granule)?;
+        let draft = if mtp.is_some() {
+            SparsePlanes::new(part.positions, true, granule)?
+        } else {
+            SparsePlanes::default()
+        };
+        Ok((main, draft))
+    })
+    .collect()
 }
 
 /// Relative byte ranges within one authenticated expert tensor. The caller
@@ -207,6 +324,110 @@ pub fn selected_positions(scores: &[&[f32]], visible: usize) -> TensorParallelRe
 mod tests {
     use super::*;
     use crate::partition::{block_slice, slice_compact_row};
+
+    fn cache_request(code: u32) -> [PrecisionRoleRepr; 2] {
+        use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
+        [KV_CACHE_KEY, KV_CACHE_VALUE]
+            .map(|role| PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, code, [0; 4]))
+    }
+
+    #[test]
+    fn charge_owned_sparse_blocks_once_with_independent_mtp_rounding() {
+        use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
+        let target = cache_request(PLAN_FP8_E4M3);
+        let draft = cache_request(PLAN_FP16);
+        let plan = |n, extra, g: &[u64]| {
+            sparse_backing(n, extra, g, (&target, &target), Some((&draft, &draft)))
+        };
+        let p = plan(16, 1, &[1, 8192, 4096]).unwrap();
+        assert_eq!(
+            p[0].0,
+            SparsePlanes {
+                keys: 32768,
+                values: 32768,
+                index: 16384
+            }
+        );
+        assert_eq!(
+            p[0].1,
+            SparsePlanes {
+                keys: 8192,
+                values: 8192,
+                index: 2048
+            }
+        );
+        assert_eq!(
+            p[1].1,
+            SparsePlanes {
+                keys: 8192,
+                values: 8192,
+                index: 8192
+            }
+        );
+        assert_eq!(p[2], Default::default());
+        assert_eq!(p[0].1.debit(18432).unwrap(), 0);
+        assert!(p[0].1.debit(18431).is_err());
+        for ranks in 1..=6 {
+            for n in [1, 16, 17, 2048, 2049, WINDOW] {
+                let p = plan(n, 0, &vec![1; ranks]).unwrap();
+                let total = |a: SparsePlanes| a.keys + a.values + a.index;
+                let rows = n.next_multiple_of(16) as u64;
+                assert_eq!(
+                    p.iter().map(|(a, _)| total(*a)).sum::<u64>(),
+                    rows * 8 * 640
+                );
+                assert_eq!(p.iter().map(|(_, b)| total(*b)).sum::<u64>(), rows * 1152);
+            }
+        }
+        assert!(plan(0, 1, &[1]).is_err());
+        assert!(plan(WINDOW, 1, &[1]).is_err());
+        assert!(plan(1, usize::MAX, &[1]).is_err());
+        for g in [0, 3] {
+            assert!(plan(16, 0, &[g]).is_err());
+        }
+        assert!(plan(16, 0, &[]).is_err());
+        assert!(
+            plan(16, 0, &[1 << 63]).unwrap()[0]
+                .0
+                .debit(u64::MAX)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn both_cache_roles_must_be_explicit_and_survive_sealing() {
+        use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
+        let target = cache_request(PLAN_FP8_E4M3);
+        let draft = cache_request(PLAN_FP16);
+        let plan = |q: &[PrecisionRoleRepr], a: &[PrecisionRoleRepr]| {
+            sparse_backing(32, 0, &[4096], (q, a), None)
+        };
+        assert_eq!(
+            plan(&target, &target).unwrap()[0].1,
+            SparsePlanes::default()
+        );
+        assert!(
+            sparse_backing(32, 0, &[4096], (&target, &target), Some((&target, &target))).is_err()
+        );
+        assert!(plan(&draft, &draft).is_err());
+        assert!(plan(&target[..1], &target).is_err());
+        assert!(plan(&target, &target[1..]).is_err());
+        for i in 0..2 {
+            for change in 0..6 {
+                let mut bad = target;
+                match change {
+                    0 => bad[i].requirement = PrecisionRoleRepr::PREFERRED,
+                    1 => bad[i].role = bad[1 - i].role,
+                    2 => bad[i].encoding = PLAN_FP16,
+                    3 => bad[i].reason = PrecisionRoleRepr::REASON_NOT_COMPUTED,
+                    4 => bad[i].struct_size = 0,
+                    _ => bad[i].parameters[0] = 1,
+                }
+                assert!(plan(&bad, &target).is_err());
+                assert!(plan(&target, &bad).is_err());
+            }
+        }
+    }
 
     #[test]
     fn gdp_contractions_and_striped_cache_cover_one_whole_seat() {

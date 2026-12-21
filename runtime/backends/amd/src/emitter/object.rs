@@ -193,14 +193,15 @@ use super::{
     mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program, mxfp4_gemm_f16_t48_program,
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
-    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nucleus_sampling_program,
-    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
-    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
-    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
-    phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
-    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
-    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
-    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
+    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program,
+    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
+    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
+    phase_bf16_gemm_f16_t1_program, phase_conv_causal_program, phase_elementwise_program,
+    phase_exchange_flags_program, phase_moe_route_e256_shared_program,
+    phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
+    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
+    phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
+    prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
     q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
@@ -2652,6 +2653,10 @@ pub(super) fn build_conv_causal(emitter: Emitter) -> Result<NativeModule, Emitte
 
 pub(super) fn build_delta_rule_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, delta_rule_f16_spec())
+}
+
+pub(super) fn build_nano_delta(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_delta_spec())
 }
 
 pub(super) fn build_delta_rule(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -6886,6 +6891,22 @@ fn conv_causal_spec() -> ModuleSpec {
     }
 }
 
+/// One wave per GDP row, with v0 through v19 in three granules.
+fn nano_delta_spec() -> ModuleSpec {
+    let mut source_bytes = [0; 24];
+    source_bytes[..16].copy_from_slice(b"gfx1201-nanogdp1");
+    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
+    source_bytes[18..20].copy_from_slice(&40_u16.to_le_bytes());
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-delta-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 40,
+        compute_pgm_rsrc1: 0xe00c_0002,
+        source_bytes,
+        program: nano_delta_program().to_vec(),
+    }
+}
+
 /// The delta rule: the register-resident walk holds a state row of a hundred and twenty-eight
 /// (TF-P02-021, eight clients), so the granule is thirty-one.
 fn delta_rule_spec() -> ModuleSpec {
@@ -8625,6 +8646,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-attention-flash-wide-int4k-fp8v-v1" => {
             Ok(attention_flash_wide_int4_keys_fp8_values_spec())
         }
+        "gfx1201-nano-delta-v1" => Ok(nano_delta_spec()),
         "gfx1201-delta-rule-v1" => Ok(delta_rule_spec()),
         "gfx1201-delta-rule-sigmoid-v1" => Ok(delta_rule_sigmoid_spec()),
         "gfx1201-delta-rule-f16-v1" => Ok(delta_rule_f16_spec()),

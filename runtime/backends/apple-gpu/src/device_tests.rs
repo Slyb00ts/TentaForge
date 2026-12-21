@@ -6920,3 +6920,139 @@ fn q8_step_spread_speed() {
         eprintln!("{line}");
     }
 }
+
+#[test]
+#[ignore = "opens the Metal device"]
+fn nano_three_corrections_preserve_state_across_chunks() {
+    use tenta_reference::nemochonk::delta_step;
+    let Opened { device, .. } = &open!();
+    let kernels = crate::kernels::NanoDelta::compile(device).unwrap();
+    let a = filled(device, &[0; 704 * 4]);
+    let b = filled(device, &[0; 16]);
+    let mut c = device.allocate(64 * 128 * 4).unwrap();
+    let mut d = device.allocate(64 * 4).unwrap();
+    let short = filled(device, &[0; 4]);
+    let mut small = device.allocate(4).unwrap();
+    for (n, h) in [(0, 1), (1, 0), (1, 25), (1048576, 24)] {
+        assert!(
+            kernels
+                .nano_delta_f32(n, h, &a, &b, &mut c, &mut d)
+                .is_err()
+        );
+    }
+    assert!(
+        kernels
+            .nano_delta_f32(1, 1, &short, &b, &mut c, &mut d)
+            .is_err()
+    );
+    assert!(
+        kernels
+            .nano_delta_f32(1, 1, &a, &short, &mut c, &mut d)
+            .is_err()
+    );
+    assert!(
+        kernels
+            .nano_delta_f32(1, 1, &a, &b, &mut small, &mut d)
+            .is_err()
+    );
+    assert!(
+        kernels
+            .nano_delta_f32(1, 1, &a, &b, &mut c, &mut small)
+            .is_err()
+    );
+    for heads in [4usize, 8, 24] {
+        let n = 7;
+        let sample = |i: usize| ((i * 2797 + 251) % 193) as f32 / 1024. - 0.09375;
+        let x = (0..n * heads * 704).map(sample).collect::<Vec<_>>();
+        let r = (0..n * heads * 4)
+            .map(|i| {
+                if i % (4 * heads) < heads {
+                    -0.03 + sample(i) * 0.25
+                } else {
+                    0.5 + sample(i) * 4.
+                }
+            })
+            .collect::<Vec<_>>();
+        let start = (0..heads * 64 * 128)
+            .map(|i| sample(i + 123))
+            .collect::<Vec<_>>();
+        let mut state = vec![[[0.; 128]; 64]; heads];
+        for (v, &s) in state.iter_mut().flatten().flatten().zip(&start) {
+            *v = f64::from(s);
+        }
+        let mut out = Vec::new();
+        for t in 0..n {
+            let at = t * heads * 704;
+            let rate = t * heads * 4;
+            for (h, cell) in state.iter_mut().enumerate() {
+                let key = |a: usize| std::array::from_fn(|i| f64::from(x[at + a * 128 + i]));
+                let keys = std::array::from_fn(|j| key((j + 1) * heads + h));
+                let values = std::array::from_fn(|j| {
+                    std::array::from_fn(|i| {
+                        f64::from(x[at + heads * 512 + (j * heads + h) * 64 + i])
+                    })
+                });
+                let beta = std::array::from_fn(|j| f64::from(r[rate + (j + 1) * heads + h]));
+                out.extend(delta_step(
+                    cell,
+                    &key(h),
+                    &keys,
+                    &values,
+                    f64::from(r[rate + h]),
+                    beta,
+                ));
+            }
+        }
+        let mut previous = None;
+        for cuts in [&[7usize][..], &[1, 4, 2][..]] {
+            let mut s = filled(device, &f32_bytes(&start));
+            let mut results = Vec::new();
+            let mut first = 0;
+            for &count in cuts {
+                let end = first + count;
+                let mixed = filled(
+                    device,
+                    &f32_bytes(&x[first * heads * 704..end * heads * 704]),
+                );
+                let rates = filled(device, &f32_bytes(&r[first * heads * 4..end * heads * 4]));
+                let mut y = device.allocate(count * heads * 64 * 4).unwrap();
+                assert!(
+                    kernels
+                        .nano_delta_f32(
+                            count as u32 + 1,
+                            heads as u32,
+                            &mixed,
+                            &rates,
+                            &mut s,
+                            &mut y
+                        )
+                        .is_err()
+                );
+                device
+                    .run(&[kernels
+                        .nano_delta_f32(count as u32, heads as u32, &mixed, &rates, &mut s, &mut y)
+                        .unwrap()])
+                    .unwrap();
+                results.extend(read_f32s(&y));
+                first = end;
+            }
+            results.extend(read_f32s(&s));
+            assert_eq!(results.len(), out.len() + start.len());
+            let mut peak = 0f64;
+            for (got, reference) in results
+                .iter()
+                .zip(out.iter().chain(state.iter().flatten().flatten()))
+            {
+                let error = (f64::from(*got) - reference).abs();
+                assert!(error < 2e-6, "{error}");
+                peak = peak.max(error);
+            }
+            eprintln!("heads={heads} cuts={cuts:?} max_error={peak}");
+            let words = results.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            if let Some(prior) = previous {
+                assert_eq!(words, prior);
+            }
+            previous = Some(words);
+        }
+    }
+}

@@ -84,7 +84,7 @@ pub fn e4m3_value(byte: u8) -> f32 {
 }
 
 /// `significand >> shift` rounded to nearest even.
-const fn shift_to_even(significand: u64, shift: u32) -> u64 {
+pub(crate) const fn shift_to_even(significand: u64, shift: u32) -> u64 {
     if shift == 0 {
         return significand;
     }

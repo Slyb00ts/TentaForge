@@ -5,7 +5,11 @@
 // =============================================================================
 
 use std::{collections::BTreeMap, fs, path::Path};
-use tenta_tensor_parallel::nemochonk::{remaining_bytes, seat_state, selected_positions};
+use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
+use tenta_device::plugin::repr::{PrecisionRoleRepr, precision_role};
+use tenta_tensor_parallel::nemochonk::{
+    remaining_bytes, seat_state, selected_positions, sparse_backing,
+};
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, block_slice};
 
 fn main() {
@@ -42,6 +46,35 @@ fn main() {
                     state.key_elements + state.value_elements,
                     state.index_elements
                 );
+            }
+        }
+    }
+    let pair = |encoding| {
+        [precision_role::KV_CACHE_KEY, precision_role::KV_CACHE_VALUE].map(|role| {
+            PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, [0; 4])
+        })
+    };
+    let target = pair(PLAN_FP8_E4M3);
+    let mtp = pair(PLAN_FP16);
+    for ranks in 1..=6 {
+        for window in [1024, 8192, 131072, 1048576] {
+            for granule in [4096, 2097152] {
+                let plan = sparse_backing(
+                    window,
+                    0,
+                    &vec![granule; ranks],
+                    (&target, &target),
+                    Some((&mtp, &mtp)),
+                )
+                .unwrap();
+                for (rank, (main, draft)) in plan.into_iter().enumerate() {
+                    let bytes = u64::MAX - draft.debit(main.debit(u64::MAX).unwrap()).unwrap();
+                    assert_eq!(draft.debit(main.debit(bytes).unwrap()).unwrap(), 0);
+                    assert!(draft.debit(main.debit(bytes - 1).unwrap()).is_err());
+                    println!(
+                        "cache ranks={ranks} rank={rank} positions={window} granule={granule} target={main:?} mtp={draft:?} bytes={bytes}"
+                    );
+                }
             }
         }
     }

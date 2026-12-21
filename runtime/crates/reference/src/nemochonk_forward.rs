@@ -287,9 +287,32 @@ impl Layer<'_> {
             // Rollback drops the index and its K/V pair together.
             let mut index = self.index_norm("k", &self.mat("indexer.attn_k", x));
             let (mut k, mut v) = (k, v);
+            let packed_input: [f32; 640] = k
+                .iter()
+                .chain(&v)
+                .chain(&index)
+                .map(|&x| x as f32)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
             state.cache.round(&mut k, false);
             state.cache.round(&mut v, false);
             state.cache.round(&mut index, true);
+            use tenta_numerics::nano_cache::{mtp_row, read_mtp, read_target, target_row};
+            let restored = match state.cache {
+                ProbeCache::Unit => Some(read_target(&target_row(&packed_input).unwrap()).unwrap()),
+                ProbeCache::MtpHalf => Some(read_mtp(&mtp_row(&packed_input).unwrap()).unwrap()),
+                _ => None,
+            };
+            if let Some(restored) = restored {
+                let mut host = k.iter_mut().chain(&mut v).chain(&mut index);
+                for value in restored {
+                    let expected = host.next().unwrap();
+                    assert_eq!(expected.to_bits(), f64::from(value).to_bits());
+                    *expected = f64::from(value);
+                }
+                assert!(host.next().is_none());
+            }
             state.kv.push((k, v, index.try_into().unwrap()));
             let selected = self.sparse_rows(state, x);
             for head in q.as_chunks::<256>().0 {
@@ -1460,5 +1483,25 @@ fn compare_target_cache_rounding() {
         assert_eq!(generated, [2487, 4514, 1046, 6079]);
         assert_eq!(proposals, [4514, 1046, 3103]);
         assert_eq!(accepted, 2);
+        if mode == ProbeCache::Unit {
+            // Discard the speculative history and rebuild all accepted rows
+            // from target hidden inputs, including the corrected next token.
+            assert_eq!(mtp.kv.len(), 5);
+            mtp.kv.truncate(2);
+            let mut fresh = State {
+                cache: ProbeCache::MtpHalf,
+                ..State::default()
+            };
+            mtp_step(&draft, &mut fresh, 1, vec![0.; 3072]);
+            mtp_step(&draft, &mut fresh, 4559, hidden[0].clone());
+            assert_eq!(mtp.kv, fresh.kv);
+            for (i, &id) in generated.iter().enumerate() {
+                let a = mtp_step(&draft, &mut mtp, id, hidden[i + 1].clone());
+                let b = mtp_step(&draft, &mut fresh, id, hidden[i + 1].clone());
+                assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+                assert_eq!(mtp.kv, fresh.kv);
+            }
+            assert_eq!(mtp.kv.len(), 6);
+        }
     }
 }

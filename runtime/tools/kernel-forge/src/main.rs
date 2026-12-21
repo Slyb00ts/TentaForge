@@ -18,7 +18,7 @@ kernel-forge --check <asm-directory> <emitter-directory>
 kernel-forge --emit <kernel> <asm-directory> <emitter-directory> <module>\nkernel-forge --adopt <hand-written.s> <emitter-directory> <module>
 
 Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, rotary-imrope,
-         head-norm-rotary, conv-causal, delta-rule,
+         head-norm-rotary, conv-causal, nano-delta, delta-rule,
          attention-wide, attention-wide-tiled, attention-wide-rows, attention-flash,
          attention-decode-fused, attention-decode-rows, gemm-q4, gemm-q6,
          gemm-q8, gemm-nvfp4, a -t1 variant of each matrix product for a single-token step,
@@ -507,6 +507,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::small::kv_append_batched_int4_fp8_values(),
             "kv_append_batched_int4k_fp8v_gfx1201_v1.s",
         ),
+        "nano-delta" => (kernels::nano_delta::write(), "nano_delta_gfx1201_v1.s"),
         "delta-rule" => (kernels::recurrence::delta_rule(), "delta_rule_gfx1201_v1.s"),
         "delta-rule-sigmoid" => (
             kernels::recurrence::delta_rule_sigmoid(),
@@ -1686,6 +1687,7 @@ const EVERY: &[(&str, &str)] = &[
         "kv-append-batched-int4-fp8v",
         "kv_append_batched_int4_keys_fp8_values",
     ),
+    ("nano-delta", "nano_delta"),
     ("delta-rule", "delta_rule"),
     ("delta-rule-sigmoid", "delta_rule_sigmoid"),
     ("delta-rule-f16", "delta_rule_f16"),

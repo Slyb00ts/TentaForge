@@ -14,6 +14,8 @@ use std::{
 };
 use tenta_core_types::{ContentHash, SchemaId};
 
+const LEAF_BYTES: usize = 1024 * 1024;
+
 type Layout = BTreeMap<String, Vec<u64>>;
 
 fn layer_widths(layer: usize) -> [i32; 3] {
@@ -473,6 +475,7 @@ pub struct NanoGgufSet<'a> {
     length: u64,
     digest: ContentHash,
     members: Vec<(u64, [u8; 32])>,
+    chunks: Option<Vec<Vec<[u8; 32]>>>,
     inputs: Vec<(&'a mut File, u64)>,
     entries: BTreeMap<&'a str, NanoTensorSource<'a>>,
 }
@@ -560,6 +563,7 @@ impl<'a> NanoGgufSet<'a> {
                 .map_err(|e| e.to_string())?,
                 digest,
             ),
+            chunks: None,
             members: descriptors,
             inputs,
             entries,
@@ -608,8 +612,9 @@ impl<'a> NanoGgufSet<'a> {
     /// One-MiB SHA-256 leaves of the exact tensor bytes, in name order.
     /// No leaf escapes if a payload or the retained length changes.
     pub fn verified_leaves(&mut self, scratch: &mut [u8]) -> Result<Vec<Vec<[u8; 32]>>, String> {
+        self.chunks = None;
         let buffer = scratch
-            .get_mut(..1024 * 1024)
+            .get_mut(..LEAF_BYTES)
             .ok_or("Nano requires a one-MiB leaf buffer")?;
         for (input, length) in &self.inputs {
             check_length(input, *length)?;
@@ -646,7 +651,80 @@ impl<'a> NanoGgufSet<'a> {
         for (input, length) in &self.inputs {
             check_length(input, *length)?;
         }
+        self.chunks = Some(result.clone());
         Ok(result)
+    }
+
+    /// Recheck the retained source between manifest creation and upload.
+    /// The callback sees only authenticated leaves. It must keep the upload
+    /// private and discard all earlier writes if the pass fails.
+    pub fn stream_authenticated(
+        &mut self,
+        scratch: &mut [u8],
+        mut cancelled: impl FnMut() -> bool,
+        mut consume: impl FnMut(&NanoTensorSource<'_>, u64, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let chunks = self.chunks.as_ref().ok_or("Nano manifest not prepared")?;
+        if chunks.len() != self.entries.len() {
+            return Err("incomplete Nano tensor tree".into());
+        }
+        let buffer = scratch
+            .get_mut(..LEAF_BYTES)
+            .ok_or("Nano requires a one-MiB leaf buffer")?;
+        for (input, length) in &self.inputs {
+            check_length(input, *length)?;
+        }
+        for (entry, tree) in self.entries.values().zip(chunks) {
+            let (input, _) = self
+                .inputs
+                .get_mut(entry.member)
+                .ok_or("missing Nano member")?;
+            if cancelled() {
+                return Err("Nano upload cancelled".into());
+            }
+            if input
+                .seek(SeekFrom::Start(entry.local))
+                .map_err(|e| e.to_string())?
+                != entry.local
+            {
+                return Err("inexact Nano upload seek".into());
+            }
+            let mut offset = 0;
+            for expected in tree {
+                let left = entry
+                    .tensor
+                    .byte_len
+                    .checked_sub(offset)
+                    .ok_or("invalid Nano leaf offset")?;
+                let take = left.min(LEAF_BYTES as u64) as usize;
+                if take == 0 {
+                    return Err("unexpected Nano leaf".into());
+                }
+                if cancelled() {
+                    return Err("Nano upload cancelled".into());
+                }
+                let data = &mut buffer[..take];
+                input.read_exact(data).map_err(|e| e.to_string())?;
+                if <[u8; 32]>::from(Sha256::digest(&*data)) != *expected {
+                    return Err("Nano upload source changed".into());
+                }
+                if cancelled() {
+                    return Err("Nano upload cancelled".into());
+                }
+                consume(entry, offset, data)?;
+                offset += take as u64;
+            }
+            if offset != entry.tensor.byte_len {
+                return Err("incomplete Nano leaf sequence".into());
+            }
+        }
+        for (input, length) in &self.inputs {
+            check_length(input, *length)?;
+        }
+        if cancelled() {
+            return Err("Nano upload cancelled".into());
+        }
+        Ok(())
     }
 
     /// Recheck every original stream before emitting a receipt. The caller
@@ -708,6 +786,7 @@ fn retained_member_length_must_still_match() {
         members: vec![(len, [0; 32])],
         length: len,
         digest: ContentHash::new(SchemaId::new("gguf-artifact", 1).unwrap(), [0; 32]),
+        chunks: None,
         inputs: vec![(&mut file, len)],
         entries: BTreeMap::new(),
     };
@@ -780,6 +859,7 @@ fn virtual_binding_requires_the_exact_tensor_and_original_digest() {
         members: vec![(6, [1; 32]), (6, [2; 32])],
         length: 12,
         digest: ContentHash::new(SchemaId::new("gguf-set", 1).unwrap(), [7; 32]),
+        chunks: None,
         inputs: Vec::new(),
         entries: BTreeMap::from([("x", entry)]),
     };
@@ -832,4 +912,113 @@ fn virtual_binding_requires_the_exact_tensor_and_original_digest() {
             .verify(&mut Cursor::new(*b"------"), &mut scratch)
             .is_err()
     );
+}
+
+#[test]
+fn upload_rechecks_the_bytes_and_stops_before_a_changed_second_leaf() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("tenta-nano-upload-{}", std::process::id()));
+    let mut writer = File::options()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let data = vec![3; LEAF_BYTES + 4];
+    writer.write_all(b"head").unwrap();
+    writer.write_all(&data).unwrap();
+    let mut input = File::open(&path).unwrap();
+    let len = data.len() as u64;
+    let tensor = TensorDescriptor {
+        name: "x".into(),
+        dimensions: vec![len / 4],
+        quantization: Q::F32,
+        relative_offset: 0,
+        byte_len: len,
+    };
+    let entry = NanoTensorSource {
+        tensor: &tensor,
+        member: 1,
+        local: 4,
+        global: 12,
+        digest: Sha256::digest(&data).into(),
+    };
+    let mut first = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let first_len = first.metadata().unwrap().len();
+    let mut set = NanoGgufSet {
+        members: vec![(first_len, [1; 32]), (len + 4, [2; 32])],
+        length: first_len + len + 4,
+        digest: ContentHash::new(SchemaId::new("gguf-set", 1).unwrap(), [7; 32]),
+        inputs: vec![(&mut first, first_len), (&mut input, len + 4)],
+        entries: BTreeMap::from([(
+            "x",
+            NanoTensorSource {
+                global: first_len + 4,
+                ..entry
+            },
+        )]),
+        chunks: None,
+    };
+    let mut buf = vec![0; LEAF_BYTES];
+    assert!(
+        set.stream_authenticated(&mut buf, || false, |_, _, _| unreachable!())
+            .is_err()
+    );
+    let _ = set.verified_leaves(&mut buf).unwrap();
+    let mut out = vec![];
+    set.stream_authenticated(
+        &mut buf,
+        || false,
+        |source, offset, bytes| {
+            assert_eq!(source.member(), 1);
+            assert_eq!(offset, out.len() as u64);
+            out.extend_from_slice(bytes);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(out, data);
+    assert_eq!(
+        set.stream_authenticated(&mut buf, || false, |_, _, _| Err("device refused".into()))
+            .unwrap_err(),
+        "device refused"
+    );
+    let stop = std::cell::Cell::new(false);
+    assert_eq!(
+        set.stream_authenticated(
+            &mut buf,
+            || stop.get(),
+            |_, offset, _| {
+                assert_eq!(offset, 0);
+                stop.set(true);
+                Ok(())
+            }
+        )
+        .unwrap_err(),
+        "Nano upload cancelled"
+    );
+    writer.seek(SeekFrom::Start(len)).unwrap();
+    writer.write_all(b"xxxx").unwrap();
+    let mut seen = 0;
+    assert_eq!(
+        set.stream_authenticated(
+            &mut buf,
+            || false,
+            |_, _, bytes| {
+                seen += bytes.len();
+                Ok(())
+            }
+        )
+        .unwrap_err(),
+        "Nano upload source changed"
+    );
+    assert_eq!(seen, LEAF_BYTES);
+    assert!(set.verified_leaves(&mut buf).is_err());
+    assert!(
+        set.stream_authenticated(&mut buf, || false, |_, _, _| unreachable!())
+            .is_err()
+    );
+    drop(set);
+    drop(input);
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
 }

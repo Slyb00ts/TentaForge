@@ -23,7 +23,8 @@
 //! it cannot be run on the M5 and only an M4 can say whether it takes the pool.
 
 use crate::device::{
-    KernelInput, KernelOutput, MetalBinding, MetalDevice, MetalDispatch, MetalPipeline, SIMD_WIDTH,
+    KernelInput, KernelOutput, MetalBinding, MetalBuffer, MetalDevice, MetalDispatch,
+    MetalPipeline, SIMD_WIDTH,
 };
 use crate::error::MetalError;
 use crate::shape::{
@@ -8075,5 +8076,60 @@ mod selected_list_tests {
                 }
             }
         }
+    }
+}
+
+/// Construct only for Nano, without changing the common kernel library.
+pub struct NanoDelta {
+    nano_delta_f32: MetalPipeline,
+}
+
+impl NanoDelta {
+    /// Compile the isolated Nano GDP library on this device.
+    pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        let library = device.compile(include_str!("nano_delta.metal"))?;
+        Ok(Self {
+            nano_delta_f32: device.pipeline(&library, "nano_delta_f32")?,
+        })
+    }
+
+    /// Nano's three ordered corrections share a single decayed state per head.
+    /// Input and output bindings begin at whole buffer boundaries.
+    pub fn nano_delta_f32<'a>(
+        &'a self,
+        tokens: u32,
+        heads: u32,
+        mixed: &'a MetalBuffer,
+        rates: &'a MetalBuffer,
+        state: &'a mut MetalBuffer,
+        output: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if !(1..=1048576).contains(&tokens)
+            || !(1..=24).contains(&heads)
+            || u64::from(tokens) * u64::from(heads) * 704 > u64::from(u32::MAX)
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "nano_delta_f32",
+                reason: "invalid Nano pass or projection address".into(),
+            });
+        }
+        let count = tokens as usize * heads as usize;
+        at_least("mixed", mixed.byte_len(), count * 704 * 4)?;
+        at_least("rates", rates.byte_len(), count * 4 * 4)?;
+        at_least("state", state.byte_len(), heads as usize * 64 * 128 * 4)?;
+        at_least("output", output.byte_len(), count * 64 * 4)?;
+        let pipeline = &self.nano_delta_f32;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                MetalBinding::Read(mixed),
+                MetalBinding::Read(rates),
+                MetalBinding::Write(state),
+                MetalBinding::Write(output),
+                MetalBinding::Inline(words(&[tokens, heads])),
+            ],
+            [heads as usize * 64, 1, 1],
+            [fixed_threads(pipeline, SIMD_WIDTH)?, 1, 1],
+        ))
     }
 }

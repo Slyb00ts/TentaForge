@@ -333,6 +333,7 @@ mod mxfp4_w4a8_r32_t16;
 mod mxfp4_w4a8_r64_t16;
 mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
+mod nano_delta;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
 mod nvfp4_gemm_f16_t1;
@@ -812,6 +813,7 @@ pub enum Instruction {
     KvAppendFp8R1024Program,
     KvAppendFp8R512Program,
     KvAppendFp8R256Program,
+    NanoDeltaProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
@@ -9293,6 +9295,10 @@ impl Emitter {
                 output.extend_from_slice(&conv_causal::program());
                 return Ok(());
             }
+            Instruction::NanoDeltaProgram => {
+                output.extend_from_slice(&nano_delta::program());
+                return Ok(());
+            }
             Instruction::DeltaRuleProgram => {
                 output.extend_from_slice(&delta_rule::program());
                 return Ok(());
@@ -11522,6 +11528,10 @@ impl Emitter {
         object::build_delta_rule_f16(self)
     }
 
+    pub fn emit_nano_delta(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_delta(self)
+    }
+
     pub fn emit_delta_rule(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_rule(self)
     }
@@ -13386,6 +13396,10 @@ fn rotary_imrope_program() -> [Instruction; 1] {
 
 fn conv_causal_program() -> [Instruction; 1] {
     [Instruction::ConvCausalProgram]
+}
+
+fn nano_delta_program() -> [Instruction; 1] {
+    [Instruction::NanoDeltaProgram]
 }
 
 fn delta_rule_program() -> [Instruction; 1] {

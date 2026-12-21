@@ -62,6 +62,7 @@ pub mod moe;
 pub mod muse_glimmer;
 pub mod mx_quantize;
 pub mod mxfp4_w4a8;
+pub mod nano_delta;
 pub mod norm_row;
 pub mod phases;
 pub mod post_norm;

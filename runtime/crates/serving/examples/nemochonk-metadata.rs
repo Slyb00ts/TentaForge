@@ -51,8 +51,27 @@ fn main() -> Result<(), String> {
         pin("nano-test-configuration")?,
         1048576,
     );
-    let bytes =
-        tenta_serving::model::nano_manifest_receipt(&mut set, &pins).map_err(|e| e.to_string())?;
+    let target =
+        tenta_serving::model::prepare_nano_target(&mut set, &pins).map_err(|e| e.to_string())?;
+    let bytes = target.manifest().encode().map_err(|e| e.to_string())?;
+    let mut transferred = [0u64; 2];
+    let mut leaves = 0;
+    target
+        .upload(
+            &mut set,
+            &mut vec![0; tenta_execution_artifact::TREE_CHUNK_BYTES as usize],
+            || false,
+            |span, _, chunk, _| {
+                transferred[span as usize] += chunk.len() as u64;
+                leaves += 1;
+                Ok(())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    eprintln!(
+        "leaves={leaves} spans={transferred:?} metadata={}",
+        target.metadata().len()
+    );
     println!(
         "members={} bytes={} tensors={} manifest_bytes={} manifest_sha256={}",
         set.members().len(),

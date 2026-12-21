@@ -33,6 +33,7 @@
 //! is `no_std` and reaches any caller, an assembly emitter included.
 
 mod functions;
+pub mod nano_cache;
 pub mod nvfp4;
 pub use functions::*;
 
