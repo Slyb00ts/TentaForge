@@ -263,6 +263,14 @@ impl StepEngine for DenseEngine {
         Self::pool_mapped_blocks(self)
     }
 
+    /// Placement reports include actual drafter backing alongside the
+    /// target's blocks. Leave the block frontier and room decisions alone.
+    fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
+        (self.pool_mapped_blocks() as u64)
+            .saturating_mul(block_bytes)
+            .saturating_add(self.layered_drafter_pool_mapped())
+    }
+
     fn spill_blocks(&mut self, _moves: &[(u32, u32)]) -> Result<(), EngineError> {
         Err(EngineError(
             "a direct spill is a tensor group's road; the dense engine moves its blocks only through the shared room road"

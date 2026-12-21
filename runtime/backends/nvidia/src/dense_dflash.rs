@@ -3520,6 +3520,21 @@ impl LayeredDrafter {
     }
 }
 
+/// A whole pool without an account is a fixed holding. An account change
+/// must not credit the new pool with any previous account's maps.
+fn on_pool(
+    pool: &Arc<tenta_cache::device_ledger::Account>,
+    owner: Option<&Arc<tenta_cache::device_ledger::Account>>,
+    mapped: usize,
+    fixed: usize,
+) -> u64 {
+    if owner.is_some_and(|owner| Arc::ptr_eq(pool, owner)) {
+        mapped.saturating_sub(fixed) as u64
+    } else {
+        0
+    }
+}
+
 /// **The layered programs that draft** (Gemma 4's and Muse Glimmer's): each holds its drafter beside its layers.
 impl super::DenseProgram {
     /// The program's drafter slot, `None` for a program that drafts with none (the Llama program).
@@ -3690,6 +3705,24 @@ impl super::DenseEngine {
             }
             graphs.clear();
             *slot = Some(built);
+        })
+    }
+
+    /// The context and ring arenas and deferred slots backed by this
+    /// target's pool now. Slot zero is charged at drafter construction.
+    /// Read the buffers again after every trim, replacement or detach.
+    pub(crate) fn layered_drafter_pool_mapped(&self) -> u64 {
+        let (Some(pool), Some(d)) = (&self.ledger, self.layered_drafter()) else {
+            return 0;
+        };
+        let slots = on_pool(
+            pool,
+            d.slot_region.account(),
+            d.slot_region.mapped_bytes(),
+            d.slot_stride,
+        );
+        d.arenas.iter().fold(slots, |bytes, arena| {
+            bytes.saturating_add(on_pool(pool, arena.account(), arena.mapped_bytes(), 0))
         })
     }
 
@@ -4375,6 +4408,20 @@ mod tests {
         drop(live);
         check("final", 0);
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn only_backed_drafter_maps_on_the_active_pool_count() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let pool = Arc::new(ledger.account(4096, 16).unwrap());
+        let next = Arc::new(ledger.account(4096, 16).unwrap());
+        let held = |mapped, fixed| on_pool(&pool, Some(&pool), mapped, fixed);
+        assert_eq!(on_pool(&pool, None, 512, 0), 0);
+        assert_eq!(on_pool(&next, Some(&pool), 512, 0), 0);
+        assert_eq!(held(0, 0) + held(64, 64), 0);
+        assert_eq!(held(512, 0) + held(192, 64), 640);
+        assert_eq!(held(256, 0) + held(128, 64), 320);
+        assert_eq!(held(0, 0) + held(0, 64), 0);
     }
 
     /// **A drafter is replaced whole or not at all** (the review of 4c2748e3a, its H1, [`replace_whole`]): a refused build

@@ -4137,6 +4137,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
+            Self::Dense(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
             // the stream engine's arenas of two block sizes, each at its own
             Self::Stream(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
             Self::StreamSpan(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
