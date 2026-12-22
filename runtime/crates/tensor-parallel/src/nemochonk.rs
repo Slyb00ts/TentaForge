@@ -553,7 +553,7 @@ pub fn merge_selected(
     order: NanoPartialOrder,
     partials: &[&[f32]],
 ) -> TensorParallelResult<Vec<f32>> {
-    use crate::partition::{SliceRecord, combine_slice_records, fold_slice_records};
+    use crate::partition::{SliceRecord, combine_slice_records, fold_borrowed};
     use std::f32::consts::LOG2_E;
     const HEADS: usize = 16;
     const WIDTH: usize = 256;
@@ -591,30 +591,34 @@ pub fn merge_selected(
             if count == 0 {
                 continue;
             }
-            let mut records = Vec::with_capacity(count);
-            for tile in 0..count {
-                let index = match order {
-                    NanoPartialOrder::TileHeads => tile * HEADS + head,
-                    _ => head * count + tile,
-                };
-                let record = data
-                    .as_chunks::<WORDS>()
-                    .0
-                    .get(index)
+            // The shape check above proves each nonempty rank holds exactly
+            // count records per head, regardless of the producer's stride.
+            let (start, stride) = match order {
+                NanoPartialOrder::TileHeads => (head, HEADS),
+                _ => (head * count, 1),
+            };
+            let mut records = data
+                .as_chunks::<WORDS>()
+                .0
+                .iter()
+                .skip(start)
+                .step_by(stride)
+                .take(count)
+                .map(|record| {
+                    let (values, _) = record.split_at(WIDTH);
+                    (values, record[WIDTH], record[WIDTH + 1])
+                });
+            let slice = if count == 1 {
+                let (values, maximum, total) = records
+                    .next()
                     .ok_or_else(|| refuse("missing Nano attention record"))?;
-                let Some((values, &[maximum, total])) = record.split_first_chunk::<WIDTH>() else {
-                    return Err(refuse("invalid Nano attention record"));
-                };
-                records.push(SliceRecord {
+                SliceRecord {
                     accumulator: values.to_vec(),
                     maximum,
                     total,
-                });
-            }
-            let slice = if count == 1 {
-                records.remove(0)
+                }
             } else {
-                fold_slice_records(&records, LOG2_E)?
+                fold_borrowed(records, LOG2_E)?
             };
             if !slice.total.is_finite() || !slice.accumulator.iter().all(|v| v.is_finite()) {
                 return Err(refuse("overflow in Nano attention tiles"));
@@ -1038,6 +1042,58 @@ mod tests {
     }
 
     #[test]
+    fn both_tile_orders_keep_unequal_peaks_and_signed_words_in_physical_order() {
+        use crate::partition::{SliceRecord, combine_slice_records, fold_slice_records};
+        use std::f32::consts::LOG2_E;
+
+        let positions = (0..145).collect::<Vec<_>>();
+        let lists = selected_rows(&positions, positions.len(), 2).unwrap();
+        let mut tiles = [Vec::new(), Vec::new()];
+        let mut heads = [Vec::new(), Vec::new()];
+        let mut expected = Vec::new();
+        for head in 0..16 {
+            let mut ranks = Vec::new();
+            for (rank, list) in lists.iter().enumerate() {
+                let mut records = Vec::new();
+                for tile in 0..list.len().div_ceil(32) {
+                    let step = (rank * 73 + tile * 29 + head * 13) as f32;
+                    let record = SliceRecord {
+                        accumulator: (0..256).map(|i| (step - i as f32) / 17.0).collect(),
+                        maximum: step / 31.0,
+                        total: 1.0,
+                    };
+                    heads[rank].extend_from_slice(&record.accumulator);
+                    heads[rank].extend([record.maximum, record.total]);
+                    records.push(record);
+                }
+                ranks.push(fold_slice_records(&records, LOG2_E).unwrap());
+            }
+            expected.extend(combine_slice_records(&ranks, LOG2_E).unwrap());
+        }
+        for (src, dst) in heads.iter().zip(&mut tiles) {
+            let stride = src.len() / 16;
+            for tile in (0..stride).step_by(258) {
+                for head in src.chunks_exact(stride) {
+                    dst.extend_from_slice(&head[tile..tile + 258]);
+                }
+            }
+        }
+        for (order, data) in [
+            (NanoPartialOrder::HeadTiles, heads),
+            (NanoPartialOrder::TileHeads, tiles),
+        ] {
+            let got =
+                merge_selected(&positions, positions.len(), order, &[&data[0], &data[1]]).unwrap();
+            assert_eq!(got.len(), expected.len());
+            assert!(
+                got.iter()
+                    .zip(&expected)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+        }
+    }
+
+    #[test]
     fn tile_orders_preserve_head_identity_mass_and_empty_ranks() {
         for visible in [1, 16, 17, 32, 63, 64, 65, 129, 2048, 2049] {
             let positions = (visible - visible.min(TOP)..visible).collect::<Vec<_>>();
@@ -1114,6 +1170,14 @@ mod tests {
             .repeat(16);
         let b = record(32., 0., 32.).repeat(16);
         let merge = |a: &[f32], b: &[f32]| merge_selected(&positions, 65, order, &[a, b]);
+        // A finite tile can overflow within one rank or only at the final merge.
+        let huge = record(f32::MAX, 0., 1.);
+        let zero = record(-0., 0., 1.);
+        assert!(merge(&huge.repeat(32), &zero.repeat(16)).is_err());
+        let local = [huge.clone(), zero.clone()].concat().repeat(16);
+        assert!(merge(&local, &huge.repeat(16)).is_err());
+        let zeros = merge(&zero.repeat(32), &zero.repeat(16)).unwrap();
+        assert!(zeros.iter().all(|word| word.to_bits() == 0));
         let row = merge(&a, &b).unwrap();
         assert_eq!(row, vec![36. * 33f32.recip(); 4096]);
         let half = -std::f32::consts::LN_2;

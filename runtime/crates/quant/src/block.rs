@@ -2853,49 +2853,39 @@ pub fn decode_block<'a>(
             else {
                 return Err(profile(BlockProfileDefect::ReferenceAssociation));
             };
-            let scale_offset = *scale_offset;
-            let mut codes = [0_u16; 256];
-            let mut scale = 0_u16;
-            let mut addend = 0_u16;
-            let addend_offset = body
-                .reconstruction()
-                .second_field()
-                .map(|(offset, _)| offset);
+            // The profile bounds the block to 512 bytes and validates every
+            // field and bit location. Capture the input span once. Walk the
+            // maps once each, including codes that straddle disjoint planes.
+            let mut captured = [0_u8; 512];
+            let invalid = || profile(BlockProfileDefect::ReferenceAssociation);
+            let captured = captured.get_mut(..bytes.len()).ok_or_else(invalid)?;
+            captured.copy_from_slice(bytes);
+            let half = |offset: u64| {
+                let start = usize::try_from(offset).map_err(|_| invalid())?;
+                let pair = *captured
+                    .get(start..)
+                    .and_then(|b| b.first_chunk::<2>())
+                    .ok_or_else(invalid)?;
+                Ok::<_, NumericError>(match input.order {
+                    ScalarByteOrder::Little => u16::from_le_bytes(pair),
+                    ScalarByteOrder::Big => u16::from_be_bytes(pair),
+                })
+            };
+            let scale = half(*scale_offset)?;
+            let addend = match body.reconstruction().second_field() {
+                Some((offset, _)) => half(offset)?,
+                None => 0,
+            };
             let (multipliers, minima) = body.reconstruction().parameter_maps();
+            let mut codes = [0_u16; 256];
             let mut raw_multipliers = [0_u16; 32];
             let mut raw_minima = [0_u16; 32];
-            for (byte_index, byte) in bytes.iter().copied().enumerate() {
-                let byte_index = byte_index as u64;
-                if byte_index >= scale_offset && byte_index - scale_offset < 2 {
-                    let relative = byte_index - scale_offset;
-                    let shift = match input.order {
-                        ScalarByteOrder::Little => relative * 8,
-                        ScalarByteOrder::Big => (1 - relative) * 8,
-                    };
-                    scale |= u16::from(byte) << shift;
-                }
-                if let Some(offset) = addend_offset
-                    && byte_index >= offset && byte_index - offset < 2 {
-                        let relative = byte_index - offset;
-                        let shift = match input.order {
-                            ScalarByteOrder::Little => relative * 8,
-                            ScalarByteOrder::Big => (1 - relative) * 8,
-                        };
-                        addend |= u16::from(byte) << shift;
-                    }
-                if let Some(map) = multipliers {
-                    capture_parameters(byte_index, byte, map, &mut raw_multipliers);
-                }
-                if let Some(map) = minima {
-                    capture_parameters(byte_index, byte, map, &mut raw_minima);
-                }
-                for (code, row) in codes.iter_mut().zip(bit_positions) {
-                    for (code_bit, position) in row.iter().copied().enumerate() {
-                        if u64::from(position / 8) == byte_index {
-                            *code |= u16::from((byte >> (position % 8)) & 1) << code_bit;
-                        }
-                    }
-                }
+            mapped_words(captured, bit_positions, &mut codes)?;
+            if let Some(map) = multipliers {
+                mapped_words(captured, map.bit_positions(), &mut raw_multipliers)?;
+            }
+            if let Some(map) = minima {
+                mapped_words(captured, map.bit_positions(), &mut raw_minima)?;
             }
             let mut row_multipliers = [0_i32; 256];
             let mut row_minima = [0_i32; 256];
@@ -3030,19 +3020,12 @@ pub fn decode_separated_block<'a>(
         budget,
     )
 }
-fn capture_parameters(
-    byte_index: u64,
-    byte: u8,
-    map: &BlockIntegerParameters,
-    raw: &mut [u16; 32],
-) {
-    for (destination, row) in raw.iter_mut().zip(map.bit_positions()) {
-        for (bit, position) in row.iter().copied().enumerate() {
-            if u64::from(position / 8) == byte_index {
-                *destination |= u16::from((byte >> (position % 8)) & 1) << bit;
-            }
-        }
+fn mapped_words(bytes: &[u8], positions: &[Vec<u32>], raw: &mut [u16]) -> NumericResult<()> {
+    for (destination, row) in raw.iter_mut().zip(positions) {
+        *destination = grid_field(bytes, row)
+            .map_err(|_| profile(BlockProfileDefect::ReferenceAssociation))?;
     }
+    Ok(())
 }
 fn decoded_integer(raw: u16, bits: u8, transform: IntegerCodeTransform) -> i32 {
     match transform {
@@ -3246,6 +3229,63 @@ mod tests {
             input_bytes,
             output_elements,
         })
+    }
+    #[test]
+    fn affine_fields_follow_the_registered_big_endian_order_at_a_nonzero_offset() {
+        let mut registry = NumericRegistry::with_standard_formats().expect("standard registry");
+        let storage = reference(&registry, "gguf-q4-1");
+        let original = registry.resolve_block_storage(&storage).expect("affine");
+        let mut draft = original.draft.as_ref().clone();
+        draft.wire_order = ScalarByteOrder::Big;
+        let id = RegisteredSemanticId::new(
+            SemanticNamespace::new("test").expect("namespace"),
+            SemanticName::new("big-endian-affine").expect("name"),
+            SemanticVersion::new(1),
+            block_schema_hash(&draft.reconstruction).expect("schema"),
+        );
+        let body = BlockStorageSemantics::validate(draft, &registry, BlockProfileLimits::default())
+            .expect("valid affine block");
+        let entry = RegisteredSemantic::new(id, SemanticBody::BlockStorage(body));
+        let big = RegisteredSemanticRef::of(&entry).expect("big-endian reference");
+        registry.register(entry).expect("register big-endian block");
+        let mut bytes = [0x33_u8; 22];
+        bytes[1..5].copy_from_slice(&[0x40, 0, 0x3c, 0]);
+        let mut output = [0_u32; 32];
+        let decoded = decode_block(
+            &registry,
+            &big,
+            BlockInput {
+                bytes: &bytes,
+                offset: 1,
+                order: ScalarByteOrder::Big,
+            },
+            &mut output,
+            &mut budget(1, 20, 32),
+        )
+        .expect("big-endian scale and addend");
+        assert_eq!(decoded.bits(), &[7.0_f32.to_bits(); 32]);
+    }
+    #[test]
+    fn mapped_planes_follow_bit_order_across_byte_and_block_boundaries() {
+        let bytes = std::array::from_fn::<_, 512, _>(|i| (i as u8).wrapping_mul(137));
+        for bits in 1..=8 {
+            let positions: Vec<Vec<u32>> = (0..256)
+                .map(|lane| (0..bits).map(|bit| 4095 - 2 * lane - 511 * bit).collect())
+                .collect();
+            let mut expected = [0_u16; 256];
+            for (index, byte) in bytes.iter().enumerate() {
+                for (word, row) in expected.iter_mut().zip(&positions) {
+                    for (shift, &position) in row.iter().enumerate() {
+                        if position as usize / 8 == index {
+                            *word |= u16::from((byte >> (position % 8)) & 1) << shift;
+                        }
+                    }
+                }
+            }
+            let mut actual = [0_u16; 256];
+            mapped_words(&bytes, &positions, &mut actual).expect("all locations in bounds");
+            assert_eq!(actual, expected);
+        }
     }
     fn draft(registry: &NumericRegistry) -> BlockStorageDraft {
         registry

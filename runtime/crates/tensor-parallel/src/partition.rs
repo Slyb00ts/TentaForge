@@ -1164,30 +1164,40 @@ pub(crate) fn fold_slice_records(
     records: &[SliceRecord],
     factor: f32,
 ) -> TensorParallelResult<SliceRecord> {
-    let width = records
-        .first()
-        .ok_or(TensorParallelError::Empty {
-            what: "a row's slice records",
-        })?
-        .accumulator
-        .len();
-    if records
-        .iter()
-        .any(|record| record.accumulator.len() != width)
-    {
-        return Err(TensorParallelError::MismatchedPartials);
+    fold_borrowed(
+        records
+            .iter()
+            .map(|r| (r.accumulator.as_slice(), r.maximum, r.total)),
+        factor,
+    )
+}
+
+/// Fold in physical order directly over the producer's records. The iterator
+/// revisits the same words for the weighted pass after finding the peak.
+pub(crate) fn fold_borrowed<'a>(
+    records: impl Iterator<Item = (&'a [f32], f32, f32)> + Clone,
+    factor: f32,
+) -> TensorParallelResult<SliceRecord> {
+    let mut peaks = records.clone();
+    let (first, peak, _) = peaks.next().ok_or(TensorParallelError::Empty {
+        what: "a row's slice records",
+    })?;
+    let width = first.len();
+    let mut largest = f32::NEG_INFINITY.max(peak);
+    for (row, maximum, _) in peaks {
+        if row.len() != width {
+            return Err(TensorParallelError::MismatchedPartials);
+        }
+        largest = largest.max(maximum);
     }
-    let largest = records
-        .iter()
-        .fold(f32::NEG_INFINITY, |most, record| most.max(record.maximum))
-        .max(-f32::MAX);
+    largest = largest.max(-f32::MAX);
     let mut total = 0.0_f32;
     let mut accumulator = vec![0.0_f32; width];
-    for record in records {
-        let weight = ((record.maximum - largest) * factor).exp2();
-        total = weight.mul_add(record.total, total);
-        for (sum, element) in accumulator.iter_mut().zip(&record.accumulator) {
-            *sum = weight.mul_add(*element, *sum);
+    for (row, maximum, mass) in records {
+        let weight = ((maximum - largest) * factor).exp2();
+        total = weight.mul_add(mass, total);
+        for (sum, &element) in accumulator.iter_mut().zip(row) {
+            *sum = weight.mul_add(element, *sum);
         }
     }
     Ok(SliceRecord {
