@@ -26,6 +26,20 @@ pub struct NanoRankLayout {
 }
 
 impl NanoRankLayout {
+    #[cfg(test)]
+    pub(super) fn upload_fixture() -> Self {
+        let mut layout = Self {
+            tensors: BTreeMap::new(),
+            cuts: BTreeMap::new(),
+            totals: vec![0; 2],
+        };
+        for (span, start, length, rank) in [(0, 0, 3, 0), (0, 3, 5, 1), (1, 0, 3, 0), (1, 64, 6, 0)]
+        {
+            layout.add(span, start, length, rank).unwrap();
+        }
+        layout
+    }
+
     /// Each limit covers just this target arena, after reserving other work.
     pub fn new(manifest: &ExecutionManifest, limits: &[u64]) -> TensorParallelResult<Self> {
         if !(1..=MAX_TENSOR_RANKS).contains(&limits.len())

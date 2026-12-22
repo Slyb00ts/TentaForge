@@ -16,7 +16,9 @@ use std::ops::Range;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 
 mod rank_layout;
+mod upload;
 pub use rank_layout::NanoRankLayout;
+pub use upload::NanoUpload;
 
 const NANO_ROUTED_EXPERTS: usize = 512;
 const TOP: usize = 2048;

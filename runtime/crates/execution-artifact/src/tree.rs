@@ -297,13 +297,54 @@ impl LeafLedger {
         bytes: &[u8],
         chunk_hash: &ContentHash,
     ) -> Result<(), LeafRefusal> {
+        self.verify_payload(range, bytes, chunk_hash, false)
+    }
+
+    /// Check an ABI constants write against its flat chunk hash and the
+    /// tensor leaves. The range must come from this ledger's locate call.
+    ///
+    /// # Errors
+    /// Refuses duplicate writes, malformed ranges and either hash mismatch.
+    pub fn verify_flat(
+        &self,
+        range: LeafRange,
+        bytes: &[u8],
+        hash: &ContentHash,
+    ) -> Result<(), LeafRefusal> {
+        self.verify_payload(range, bytes, hash, true)
+    }
+
+    fn verify_payload(
+        &self,
+        range: LeafRange,
+        bytes: &[u8],
+        chunk_hash: &ContentHash,
+        flat: bool,
+    ) -> Result<(), LeafRefusal> {
         let tensor = self
             .tensors
             .get(range.tensor)
             .ok_or(LeafRefusal::OutsideSpan)?;
+        let last = range
+            .first_leaf
+            .checked_add(range.leaves)
+            .ok_or(LeafRefusal::OutsideSpan)?;
+        if range.leaves == 0
+            || range.tensor_offset / TREE_CHUNK_BYTES != range.first_leaf as u64
+            || !range.tensor_offset.is_multiple_of(TREE_CHUNK_BYTES)
+            || tensor
+                .length
+                .checked_sub(range.tensor_offset)
+                .map(|remaining| {
+                    remaining.min((range.leaves as u64).saturating_mul(TREE_CHUNK_BYTES))
+                })
+                != Some(bytes.len() as u64)
+        {
+            return Err(LeafRefusal::OutsideSpan);
+        }
         let marks = tensor
             .verified
-            .get(range.first_leaf..range.first_leaf + range.leaves)
+            .get(range.first_leaf..last)
             .ok_or(LeafRefusal::OutsideSpan)?;
         if marks.iter().any(|done| *done) {
             return Err(LeafRefusal::AlreadyWritten);
@@ -312,14 +353,18 @@ impl LeafLedger {
         if leaves.len() != range.leaves {
             return Err(LeafRefusal::OutsideSpan);
         }
-        let node =
-            write_tree_hash(bytes.len() as u64, &leaves).map_err(|_| LeafRefusal::ChunkHash)?;
+        let node = if flat {
+            crate::chunk_hash(bytes)
+        } else {
+            write_tree_hash(bytes.len() as u64, &leaves)
+        }
+        .map_err(|_| LeafRefusal::ChunkHash)?;
         if node != *chunk_hash {
             return Err(LeafRefusal::ChunkHash);
         }
         let expected = tensor
             .leaves
-            .get(range.first_leaf..range.first_leaf + range.leaves)
+            .get(range.first_leaf..last)
             .ok_or(LeafRefusal::OutsideSpan)?;
         if expected != leaves.as_slice() {
             return Err(LeafRefusal::LeafMismatch);
@@ -378,6 +423,44 @@ mod tests {
         )
         .expect("ledger");
         (ledger, a, b)
+    }
+
+    #[test]
+    fn constants_check_both_the_flat_transport_and_all_destination_leaves() {
+        let (mut ledger, a, _) = ledger_case();
+        let range = ledger.locate(0, a.len() as u64).unwrap();
+        let hash = crate::chunk_hash(&a).unwrap();
+        assert_eq!(
+            ledger.verify_flat(range, &a, &node_of(&a)),
+            Err(LeafRefusal::ChunkHash)
+        );
+        let mut bad = a.clone();
+        bad[TREE_CHUNK_BYTES as usize] ^= 1;
+        assert_eq!(
+            ledger.verify_flat(range, &bad, &crate::chunk_hash(&bad).unwrap()),
+            Err(LeafRefusal::LeafMismatch)
+        );
+        assert_eq!(
+            ledger.verify_flat(
+                LeafRange {
+                    first_leaf: usize::MAX,
+                    ..range
+                },
+                &a,
+                &hash
+            ),
+            Err(LeafRefusal::OutsideSpan)
+        );
+        assert_eq!(
+            ledger.verify_flat(range, &a[1..], &hash),
+            Err(LeafRefusal::OutsideSpan)
+        );
+        assert!(ledger.verify_flat(range, &a, &hash).is_ok());
+        ledger.mark(range);
+        assert_eq!(
+            ledger.verify_flat(range, &a, &hash),
+            Err(LeafRefusal::AlreadyWritten)
+        );
     }
 
     fn node_of(bytes: &[u8]) -> ContentHash {

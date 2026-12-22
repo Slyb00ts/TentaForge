@@ -186,6 +186,46 @@ pub fn target_hidden<'a, E>(
     )
     .ok_or_else(invalid)
 }
+/// Restore the routed shortcut after the selected down projections. Each
+/// input is in global gate order. Normalize once after weighting, then
+/// project back to the residual width and add the shared branch.
+pub fn routed_output<E>(
+    weights: &[f32; PICKS],
+    ordered: &[&[f32]; PICKS],
+    gain: &[f32],
+    shared: &[f32],
+    project: impl FnOnce(&[f32; LATENT]) -> Result<Vec<f32>, E>,
+    invalid: impl Fn() -> E,
+) -> Result<[f32; STREAM_WIDTH], E> {
+    let mut result: [f32; STREAM_WIDTH] = shared.try_into().map_err(|_| invalid())?;
+    if gain.len() != LATENT || !result.iter().all(|v| v.is_finite()) {
+        return Err(invalid());
+    }
+    let mut latent = combine_latent(weights, ordered).ok_or_else(&invalid)?;
+    let energy = latent.iter().map(|x| x * x).sum::<f32>();
+    if !energy.is_finite() {
+        return Err(invalid());
+    }
+    let scale = (energy / LATENT as f32 + 1e-5).sqrt().recip();
+    for (x, g) in latent.iter_mut().zip(gain) {
+        *x = *x * scale * g;
+        if !x.is_finite() {
+            return Err(invalid());
+        }
+    }
+    let expanded = project(&latent)?;
+    if expanded.len() != STREAM_WIDTH {
+        return Err(invalid());
+    }
+    for (dst, y) in result.iter_mut().zip(expanded) {
+        *dst += y;
+        if !dst.is_finite() {
+            return Err(invalid());
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +397,74 @@ mod path_tests {
                 assert_eq!(err, "attention");
             }
         }
+    }
+    #[test]
+    fn normalize_the_complete_weighted_row_before_expansion() {
+        let a = [2.; LATENT];
+        let b = [-1.; LATENT];
+        let mut rows = [a.as_slice(); PICKS];
+        rows[1] = &b;
+        let mut weights = [0.; PICKS];
+        weights[0] = 0.5;
+        weights[1] = 0.25;
+        let mut gain = [1.; LATENT];
+        gain[1] = -2.;
+        let result = routed_output(
+            &weights,
+            &rows,
+            &gain,
+            &[5.; STREAM_WIDTH],
+            |x| {
+                let expected = 0.75 * (0.5625f32 + 1e-5).sqrt().recip();
+                assert_eq!(x[0], expected);
+                assert_eq!(x[1], -2. * expected);
+                Ok(vec![x[1]; STREAM_WIDTH])
+            },
+            || "invalid",
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            [5. - 1.5 * (0.5625f32 + 1e-5).sqrt().recip(); STREAM_WIDTH]
+        );
+        for invalid in [f32::NAN, f32::INFINITY] {
+            gain[0] = invalid;
+            assert_eq!(
+                routed_output(
+                    &weights,
+                    &rows,
+                    &gain,
+                    &[0.; STREAM_WIDTH],
+                    |_| panic!(),
+                    || "bad"
+                ),
+                Err("bad")
+            );
+        }
+        gain[0] = 1.;
+        for v in [vec![0.; STREAM_WIDTH - 1], vec![f32::NAN; STREAM_WIDTH]] {
+            assert_eq!(
+                routed_output(
+                    &weights,
+                    &rows,
+                    &gain,
+                    &[0.; STREAM_WIDTH],
+                    |_| Ok(v),
+                    || "bad"
+                ),
+                Err("bad")
+            );
+        }
+        assert_eq!(
+            routed_output(
+                &weights,
+                &rows,
+                &gain,
+                &[0.; STREAM_WIDTH],
+                |_| Err("device"),
+                || "bad"
+            ),
+            Err("device")
+        );
     }
 }

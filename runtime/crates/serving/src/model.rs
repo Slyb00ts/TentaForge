@@ -4365,9 +4365,7 @@ fn nano_target_admission() {
             ] {
                 assert!(prepare_nano_target(&mut retained, &wrong).is_err());
             }
-            use crate::producer::{
-                COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, ManifestProducer,
-            };
+            use crate::producer::ManifestProducer;
             let schema = ManifestProducer::decoder_binding_schema().unwrap();
             let produced = ManifestProducer::produce(model, &schema).unwrap();
             assert_eq!(produced.manifest().schedule_class, 7);
@@ -4382,7 +4380,7 @@ fn nano_target_admission() {
             let mut writes = 0;
             let stopped = produced.upload(model, |part| {
                 assert!(writes < 2, "writes continued after interruption");
-                if part.component == COMPONENT_WEIGHTS {
+                if part.component == crate::producer::COMPONENT_WEIGHTS {
                     writes += 1;
                     if writes == 2 {
                         return Err(model_identity_refusal(
@@ -4399,19 +4397,7 @@ fn nano_target_admission() {
                     .contains("interrupted weight transfer")
             );
             assert_eq!(writes, 2);
-            let mut counts = [0u64; 3];
-            let report = produced
-                .upload(model, |part| {
-                    let slot = match part.component {
-                        COMPONENT_METADATA => 0,
-                        COMPONENT_WEIGHTS => 1,
-                        COMPONENT_CONSTANTS => 2,
-                        _ => panic!("unexpected upload component"),
-                    };
-                    counts[slot] += part.bytes.len() as u64;
-                    Ok::<_, ServingRefusal>(())
-                })
-                .unwrap();
+            let (counts, report) = receive_nano_target(model, &produced);
             assert_eq!(counts[0], produced.metadata().len() as u64);
             assert_eq!(report.weight_bytes, counts[1]);
             assert!(counts.iter().all(|n| *n > 0));
@@ -4441,9 +4427,7 @@ fn nano_target_admission() {
 #[test]
 #[ignore = "reads the two ordered Nano Q4 members and verifies every transfer"]
 fn nano_ordered_pair() {
-    use crate::producer::{
-        COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, ManifestProducer,
-    };
+    use crate::producer::ManifestProducer;
     let path = Path::new(tenta_test_models::path("nano-pair"));
     let class = ModelClass::read(path).unwrap();
     assert_eq!(class.kind, ResidentProfileKind::NemoChonkNano);
@@ -4503,21 +4487,7 @@ fn nano_ordered_pair() {
     assert!(model.read_into(first - 1, &mut [0; 2]).is_err());
     let produced = body.produced().unwrap();
     assert_eq!(produced.manifest().schedule_class, 7);
-    let mut bytes = 0u64;
-    let mut constants = 0u64;
-    let mut metadata = 0u64;
-    let report = produced
-        .upload(model, |part| {
-            let n = part.bytes.len() as u64;
-            match part.component {
-                COMPONENT_WEIGHTS => bytes += n,
-                COMPONENT_CONSTANTS => constants += n,
-                COMPONENT_METADATA => metadata += n,
-                _ => panic!("unexpected upload component"),
-            }
-            Ok::<_, ServingRefusal>(())
-        })
-        .unwrap();
+    let ([metadata, bytes, constants], report) = receive_nano_target(model, produced);
     assert_eq!(bytes, report.weight_bytes);
     assert_eq!(metadata, produced.metadata().len() as u64);
     assert_eq!((bytes, constants), (53_361_773_088, 1_794_076));
@@ -4529,4 +4499,167 @@ fn nano_ordered_pair() {
         "pair boundary={boundary} first_end={last} second_start={first} weights={bytes} constants={constants} metadata={metadata} writes={}",
         report.chunks
     );
+}
+
+#[cfg(test)]
+fn receive_nano_target(
+    model: &AdmittedModel,
+    produced: &crate::producer::ProducedManifest,
+) -> ([u64; 3], crate::producer::UploadReport) {
+    use crate::producer::{COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS};
+    // Receive the real producer's component offsets and hashes through
+    // the rank loader. Track destination extents without device memory.
+    use tenta_execution_artifact::{
+        AdmittedSourceDescriptor, BindingSchemaExpectation, NEMOCHONK_PROFILE_NAME,
+        ResidentMetadataContext, resident_profiles,
+    };
+    use tenta_tensor_parallel::nemochonk::NanoUpload;
+    let manifest = produced.manifest();
+    let source = AdmittedSourceDescriptor {
+        identity: model.source_artifact_hash().unwrap(),
+        length: model.source_artifact_length(),
+    };
+    use tenta_execution_artifact::NEMOCHONK_BINDING_ID;
+    let shape = tenta_core_types::ModelShape::nemochonk_nano();
+    let pins = model.pinned_versions(shape.context).unwrap();
+    let profile = resident_profile(ResidentProfileKind::NemoChonkNano).unwrap();
+    let snapshot = hash_snapshot(
+        &source.identity,
+        source.length,
+        &profile,
+        &shape,
+        &hash_shape(&shape).unwrap(),
+        &pins,
+    )
+    .unwrap();
+    let sealed = tenta_plan::BindingSchema::seal(
+        tenta_plan::BindingSchemaId::new(NEMOCHONK_BINDING_ID).unwrap(),
+        tenta_plan::BindingSchemaVersion::new(1),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    let binding = BindingSchemaExpectation {
+        id: NEMOCHONK_BINDING_ID.to_owned(),
+        version: 1,
+        hash: sealed.canonical_hash().clone(),
+    };
+    let wrong_binding = BindingSchemaExpectation {
+        version: 2,
+        ..binding.clone()
+    };
+    let make_context = |snapshot, binding| ResidentMetadataContext {
+        profile: resident_profiles()
+            .unwrap()
+            .iter()
+            .find(|p| p.name == NEMOCHONK_PROFILE_NAME)
+            .unwrap(),
+        manifest: Some(manifest),
+        admitted_source: &source,
+        expected_model_snapshot: snapshot,
+        expected_binding_schema: binding,
+    };
+    let metadata = produced.metadata();
+    let address = produced.content_address();
+    let limits = [64u64 << 30; 4];
+    let context = make_context(&snapshot, &binding);
+    for (context, pin, image, budget) in [
+        (
+            make_context(&source.identity, &binding),
+            address,
+            metadata,
+            limits,
+        ),
+        (
+            make_context(&snapshot, &wrong_binding),
+            address,
+            metadata,
+            limits,
+        ),
+        (
+            make_context(&snapshot, &binding),
+            &source.identity,
+            metadata,
+            limits,
+        ),
+        (
+            make_context(&snapshot, &binding),
+            address,
+            &metadata[1..],
+            limits,
+        ),
+        (make_context(&snapshot, &binding), address, metadata, [0; 4]),
+    ] {
+        assert!(
+            NanoUpload::open(
+                &context,
+                pin,
+                image,
+                &budget,
+                |_: &mut (), _, _, _| panic!("write before admission"),
+                |_| panic!("allocation before admission"),
+            )
+            .is_err()
+        );
+    }
+    #[derive(Default)]
+    struct Coverage {
+        capacity: u64,
+        ranges: Vec<(u64, u64)>,
+    }
+    let mut receiver = NanoUpload::open(
+        &context,
+        address,
+        metadata,
+        &limits,
+        |ranks: &mut Vec<Coverage>, rank, offset, part| {
+            let dest = &mut ranks[rank];
+            let end = offset.checked_add(part.len() as u64).unwrap();
+            assert!(offset < end && end <= dest.capacity);
+            dest.ranges.push((offset, end));
+            Ok(())
+        },
+        |layout| {
+            Ok(layout
+                .arena_bytes()
+                .iter()
+                .map(|&capacity| Coverage {
+                    capacity,
+                    ..Default::default()
+                })
+                .collect())
+        },
+    )
+    .unwrap();
+    let mut counts = [0u64; 3];
+    let report = produced
+        .upload(model, |part| {
+            let slot = match part.component {
+                COMPONENT_METADATA => 0,
+                COMPONENT_WEIGHTS => 1,
+                COMPONENT_CONSTANTS => 2,
+                _ => panic!("unexpected upload component"),
+            };
+            receiver
+                .put(part.component, part.offset, part.bytes, &part.hash)
+                .unwrap();
+            counts[slot] += part.bytes.len() as u64;
+            Ok::<_, ServingRefusal>(())
+        })
+        .unwrap();
+    let (_, ranks) = receiver.finish().unwrap();
+    assert_eq!(ranks.len(), limits.len());
+    let mut total = 0u64;
+    for mut rank in ranks {
+        assert!(!rank.ranges.is_empty());
+        rank.ranges.sort_unstable();
+        let mut previous = 0;
+        for (start, end) in rank.ranges {
+            assert!(start >= previous);
+            total += end - start;
+            previous = end;
+        }
+    }
+    assert_eq!(total, counts.iter().sum::<u64>());
+    (counts, report)
 }

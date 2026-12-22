@@ -351,6 +351,57 @@ pub fn pack_experts(
     output_bytes: usize,
     packet: &mut [u8],
 ) -> Option<LaunchConfig> {
+    let header = selected.len().checked_mul(16)?;
+    let (descriptors, payload) = packet.split_at_mut_checked(header)?;
+    if payload.len() != std::mem::size_of_val(activations) {
+        return None;
+    }
+    let launch = expert_descriptors(
+        ggml,
+        width,
+        bank_bytes,
+        selected,
+        payload.len(),
+        output_bytes,
+        descriptors,
+    )?;
+    for (dst, x) in payload.as_chunks_mut::<4>().0.iter_mut().zip(activations) {
+        dst.copy_from_slice(&x.to_le_bytes());
+    }
+    Some(launch)
+}
+
+/// Write just the down projection descriptors. The preceding up projection
+/// fills the adjacent activation region on the same stream. The device view
+/// must span both the descriptors and that exact region, in selection order.
+pub fn down_descriptors(
+    ggml: u32,
+    bank_bytes: u64,
+    selected: &[usize],
+    activation_bytes: usize,
+    output_bytes: usize,
+    descriptors: &mut [u8],
+) -> Option<LaunchConfig> {
+    expert_descriptors(
+        ggml,
+        4096,
+        bank_bytes,
+        selected,
+        activation_bytes,
+        output_bytes,
+        descriptors,
+    )
+}
+
+fn expert_descriptors(
+    ggml: u32,
+    width: u32,
+    bank_bytes: u64,
+    selected: &[usize],
+    payload_bytes: usize,
+    output_bytes: usize,
+    descriptors: &mut [u8],
+) -> Option<LaunchConfig> {
     let count = selected.len();
     if !(1..=10).contains(&count) {
         return None;
@@ -366,8 +417,8 @@ pub fn pack_experts(
     let header = count * 16;
     if !(1..=512).contains(&experts)
         || !bank_bytes.is_multiple_of(bytes)
-        || activations.len() != vectors * width as usize
-        || packet.len() != header + std::mem::size_of_val(activations)
+        || payload_bytes != vectors * width as usize * 4
+        || descriptors.len() != header
         || output_bytes != count * rows as usize * 4
         || selected
             .iter()
@@ -378,7 +429,6 @@ pub fn pack_experts(
     }
     let mut launch = product_grid(ggml, width, rows, bytes)?;
     launch.grid[1] = count as u32;
-    let (descriptors, payload) = packet.split_at_mut(header);
     for (slot, (desc, &id)) in descriptors
         .as_chunks_mut::<16>()
         .0
@@ -394,9 +444,6 @@ pub fn pack_experts(
         desc[..8].copy_from_slice(&(bytes * id as u64).to_le_bytes());
         desc[8..12].copy_from_slice(&((header + input) as u32).to_le_bytes());
         desc[12..].copy_from_slice(&(slot as u32 * rows * 4).to_le_bytes());
-    }
-    for (dst, x) in payload.as_chunks_mut::<4>().0.iter_mut().zip(activations) {
-        dst.copy_from_slice(&x.to_le_bytes());
     }
     Some(launch)
 }
@@ -649,6 +696,99 @@ mod tests {
                 let mut packet = vec![0; 160 + n * 4];
                 let grid =
                     pack_experts(code, width, 128 * matrix, &ids, &xs, out, &mut packet).unwrap();
+                if width == 4096 {
+                    for count in 1..=ids.len() {
+                        let mut desc = vec![0xaa; 16 * count];
+                        let act = count * 4096 * 4;
+                        let size = count * 768 * 4;
+                        for delta in [0, 2] {
+                            let mut wrong = vec![0xaa; 16 * count - 1 + delta];
+                            assert!(
+                                down_descriptors(
+                                    code,
+                                    128 * matrix,
+                                    &ids[..count],
+                                    act,
+                                    size,
+                                    &mut wrong
+                                )
+                                .is_none()
+                            );
+                            assert!(wrong.iter().all(|&x| x == 0xaa));
+                        }
+                        let mut wrong = ids[..count].to_vec();
+                        wrong[0] = 128;
+                        assert!(
+                            down_descriptors(code, 128 * matrix, &wrong, act, size, &mut desc)
+                                .is_none()
+                        );
+                        if count > 1 {
+                            wrong[0] = wrong[1];
+                            assert!(
+                                down_descriptors(code, 128 * matrix, &wrong, act, size, &mut desc)
+                                    .is_none()
+                            );
+                        }
+                        assert!(desc.iter().all(|&x| x == 0xaa));
+                        for (a, o) in [
+                            (act - 1, size),
+                            (act, size - 1),
+                            (act + 1, size),
+                            (act, size + 1),
+                        ] {
+                            assert!(
+                                down_descriptors(
+                                    code,
+                                    128 * matrix,
+                                    &ids[..count],
+                                    a,
+                                    o,
+                                    &mut desc
+                                )
+                                .is_none()
+                            );
+                            assert!(desc.iter().all(|&x| x == 0xaa));
+                        }
+                        let mut reference = vec![0; act + desc.len()];
+                        let expected = pack_experts(
+                            code,
+                            width,
+                            128 * matrix,
+                            &ids[..count],
+                            &xs[..4096 * count],
+                            size,
+                            &mut reference,
+                        )
+                        .unwrap();
+                        let actual = down_descriptors(
+                            code,
+                            128 * matrix,
+                            &ids[..count],
+                            act,
+                            size,
+                            &mut desc,
+                        )
+                        .unwrap();
+                        assert_eq!(actual.grid, expected.grid);
+                        assert_eq!(actual.block, expected.block);
+                        for (slot, &expert) in ids[..count].iter().enumerate() {
+                            let start = slot * 16;
+                            assert_eq!(
+                                &desc[start..start + 8],
+                                &(expert as u64 * matrix).to_le_bytes()
+                            );
+                            assert_eq!(
+                                &desc[start + 8..start + 12],
+                                &((count * 16 + slot * 4096 * 4) as u32).to_le_bytes()
+                            );
+                            assert_eq!(
+                                &desc[start + 12..start + 16],
+                                &((slot * 768 * 4) as u32).to_le_bytes()
+                            );
+                        }
+                        assert_eq!(desc, reference[..count * 16]);
+                    }
+                }
                 assert_eq!(grid.grid, [rows, 10, 1]);
                 for (i, id) in ids.into_iter().enumerate() {
                     let at = i * 16;

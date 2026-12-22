@@ -1,0 +1,249 @@
+// =============================================================================
+// File: upload.rs
+// Description: Authenticate Nano component writes before rank-local placement.
+// Example: let (layout, arenas) = upload.finish()?;
+// =============================================================================
+use super::{NanoRankLayout, refuse};
+use crate::TensorParallelResult;
+use tenta_core_types::ContentHash;
+use tenta_execution_artifact::{
+    COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, LeafLedger, MAX_CHUNK_BYTES,
+    ResidentMetadata, ResidentMetadataContext, chunk_hash,
+};
+
+/// One private set of destinations. The allocating closure must bind its
+/// reservation to the selected ranks. Any write failure invalidates the load.
+pub struct NanoUpload<'a, A, W> {
+    layout: NanoRankLayout,
+    arenas: A,
+    writer: W,
+    pending: [LeafLedger; 2],
+    metadata: &'a [u8],
+    section: (u32, u64),
+    cursor: usize,
+    poisoned: bool,
+}
+
+impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUpload<'a, A, W> {
+    /// Validate the independent load pin, metadata and topology before
+    /// requesting any device allocations. Keep the destinations private.
+    pub fn open(
+        context: &ResidentMetadataContext<'_>,
+        address: &ContentHash,
+        metadata: &'a [u8],
+        limits: &[u64],
+        writer: W,
+        allocate: impl FnOnce(&NanoRankLayout) -> Result<A, String>,
+    ) -> TensorParallelResult<Self> {
+        let manifest = context
+            .manifest
+            .ok_or_else(|| refuse("missing Nano manifest"))?;
+        if &manifest
+            .content_address()
+            .map_err(|e| refuse(&e.to_string()))?
+            != address
+        {
+            return Err(refuse("wrong Nano content address"));
+        }
+        ResidentMetadata::decode(metadata, context).map_err(|e| refuse(&e.to_string()))?;
+        let layout = NanoRankLayout::new(manifest, limits)?;
+        let [section] = manifest.sections.as_slice() else {
+            return Err(refuse("invalid Nano section count"));
+        };
+        let [weights, constants] =
+            [0, 1].map(|s| LeafLedger::of_span(manifest, s).map_err(|e| refuse(&e.to_string())));
+        let pending = [weights?, constants?];
+        let arenas = allocate(&layout).map_err(|e| refuse(&e))?;
+        Ok(Self {
+            layout,
+            arenas,
+            writer,
+            pending,
+            metadata,
+            section: (section.span, section.offset),
+            cursor: 0,
+            poisoned: false,
+        })
+    }
+
+    /// Check the ABI write and its exact manifest range before the first
+    /// destination callback. Metadata is consecutive in component order.
+    /// No failed or partially written load may be resumed or sealed.
+    pub fn put(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: &ContentHash,
+    ) -> TensorParallelResult<()> {
+        if std::mem::replace(&mut self.poisoned, true) {
+            return Err(refuse("poisoned Nano upload"));
+        }
+        if bytes.is_empty() || bytes.len() > MAX_CHUNK_BYTES {
+            return Err(refuse("invalid Nano chunk length"));
+        }
+        let (span, start, verified) = match component {
+            COMPONENT_METADATA => {
+                let end = self
+                    .cursor
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| refuse("Nano metadata overflow"))?;
+                if offset != self.cursor as u64
+                    || self.metadata.get(self.cursor..end) != Some(bytes)
+                    || &chunk_hash(bytes).map_err(|e| refuse(&e.to_string()))? != hash
+                {
+                    return Err(refuse("wrong Nano metadata chunk"));
+                }
+                let start = self
+                    .section
+                    .1
+                    .checked_add(offset)
+                    .ok_or_else(|| refuse("Nano metadata offset overflow"))?;
+                self.cursor = end;
+                (self.section.0, start, None)
+            }
+            COMPONENT_CONSTANTS | COMPONENT_WEIGHTS => {
+                let span = usize::from(component == COMPONENT_CONSTANTS);
+                let ledger = self
+                    .pending
+                    .get_mut(span)
+                    .ok_or_else(|| refuse("invalid Nano span"))?;
+                let range = ledger
+                    .locate(offset, bytes.len() as u64)
+                    .map_err(|e| refuse(&format!("Nano range {e:?}")))?;
+                if component == COMPONENT_CONSTANTS {
+                    ledger.verify_flat(range, bytes, hash)
+                } else {
+                    ledger.verify(range, bytes, hash)
+                }
+                .map_err(|e| refuse(&format!("Nano payload {e:?}")))?;
+                (span as u32, offset, Some((ledger, range)))
+            }
+            _ => return Err(refuse("unknown Nano component")),
+        };
+        self.layout
+            .write_verified(span, start, bytes, |rank, at, part| {
+                (self.writer)(&mut self.arenas, rank, at, part)
+            })
+            .map_err(|e| refuse(&e))?;
+        if let Some((ledger, range)) = verified {
+            ledger.mark(range);
+        }
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Transfer the exact layout with its destinations after full coverage.
+    pub fn finish(self) -> TensorParallelResult<(NanoRankLayout, A)> {
+        if self.poisoned
+            || self.cursor != self.metadata.len()
+            || !self.pending.iter().all(LeafLedger::is_complete)
+        {
+            return Err(refuse("incomplete Nano upload"));
+        }
+        Ok((self.layout, self.arenas))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenta_execution_artifact::{chunk_leaves, write_tree_hash};
+    type Copies = Vec<(usize, u64, Vec<u8>)>;
+    type Write = fn(&mut Copies, usize, u64, &[u8]) -> Result<(), String>;
+    const WEIGHTS: &[u8] = b"abcdefgh";
+    const CONSTANTS: &[u8] = b"xyz";
+    const HEADER: &[u8] = b"header";
+    fn record(out: &mut Copies, rank: usize, start: u64, bytes: &[u8]) -> Result<(), String> {
+        out.push((rank, start, bytes.to_owned()));
+        Ok(())
+    }
+    fn upload(writer: Write) -> NanoUpload<'static, Copies, Write> {
+        NanoUpload {
+            layout: NanoRankLayout::upload_fixture(),
+            arenas: Vec::new(),
+            writer,
+            pending: [WEIGHTS, CONSTANTS].map(|b| {
+                LeafLedger::from_tensors(b.len() as u64, &[(0, b.len() as u64, chunk_leaves(b))])
+                    .unwrap()
+            }),
+            metadata: HEADER,
+            section: (1, 64),
+            cursor: 0,
+            poisoned: false,
+        }
+    }
+    fn weights() -> ContentHash {
+        write_tree_hash(8, &chunk_leaves(WEIGHTS)).unwrap()
+    }
+    #[test]
+    fn sealed_rank_copies_follow_receipts_and_section_offsets() {
+        let mut u = upload(record);
+        for (offset, block) in [(0, &HEADER[..2]), (2, &HEADER[2..])] {
+            u.put(
+                COMPONENT_METADATA,
+                offset,
+                block,
+                &chunk_hash(block).unwrap(),
+            )
+            .unwrap();
+        }
+        u.put(
+            COMPONENT_CONSTANTS,
+            0,
+            CONSTANTS,
+            &chunk_hash(CONSTANTS).unwrap(),
+        )
+        .unwrap();
+        u.put(COMPONENT_WEIGHTS, 0, WEIGHTS, &weights()).unwrap();
+        let (layout, copies) = u.finish().unwrap();
+        assert_eq!(layout.arena_bytes(), [518, 5]);
+        assert_eq!(
+            copies,
+            [
+                (0, 512, b"he".to_vec()),
+                (0, 514, b"ader".to_vec()),
+                (0, 256, CONSTANTS.to_vec()),
+                (0, 0, b"abc".to_vec()),
+                (1, 0, b"defgh".to_vec())
+            ]
+        );
+    }
+    #[test]
+    fn wrong_components_ranges_and_hashes_poison_before_copy() {
+        for (component, offset, data, hash) in [
+            (99, 0, WEIGHTS, weights()),
+            (COMPONENT_METADATA, 1, HEADER, chunk_hash(HEADER).unwrap()),
+            (COMPONENT_CONSTANTS, 0, b"abc", chunk_hash(b"abc").unwrap()),
+            (COMPONENT_WEIGHTS, 0, WEIGHTS, chunk_hash(WEIGHTS).unwrap()),
+            (COMPONENT_WEIGHTS, 0, b"", weights()),
+            (COMPONENT_WEIGHTS, u64::MAX, WEIGHTS, weights()),
+        ] {
+            let mut u = upload(record);
+            assert!(u.put(component, offset, data, &hash).is_err());
+            assert!(u.put(COMPONENT_WEIGHTS, 0, WEIGHTS, &weights()).is_err());
+            assert!(u.arenas.is_empty());
+            assert!(u.finish().is_err());
+        }
+    }
+    #[test]
+    fn failed_second_rank_and_duplicate_cannot_be_sealed() {
+        let mut u = upload(|out, r, o, b| {
+            if r == 1 {
+                Err("injected".into())
+            } else {
+                record(out, r, o, b)
+            }
+        });
+        assert!(u.put(COMPONENT_WEIGHTS, 0, WEIGHTS, &weights()).is_err());
+        assert_eq!(u.arenas.len(), 1);
+        assert!(!u.pending.first().unwrap().is_complete());
+        assert!(u.finish().is_err());
+        let mut u = upload(record);
+        u.put(COMPONENT_WEIGHTS, 0, WEIGHTS, &weights()).unwrap();
+        assert!(u.put(COMPONENT_WEIGHTS, 0, WEIGHTS, &weights()).is_err());
+        assert_eq!(u.arenas.len(), 2);
+        assert!(u.finish().is_err());
+        assert!(upload(record).finish().is_err());
+    }
+}
