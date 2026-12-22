@@ -8,6 +8,8 @@ use super::*;
 use crate::emitter::kernels::nano_product::{nano_product, nano_up, product_grid};
 use std::collections::{BTreeMap, HashMap};
 
+mod experts;
+
 /// Every encoding of a coordinator matrix in the published files.
 const TYPES: [u32; 7] = [0, 8, 12, 13, 14, 23, 30];
 
@@ -112,7 +114,7 @@ impl Memory {
 
 type Lanes = [u64; 32];
 
-/// One result from raw bits. Only the instruction forms of the two kernels exist here.
+/// One result from raw bits. Only the instruction forms of the Nano products exist here.
 fn compute(op: &str, a: &[u64]) -> u64 {
     let float = |i: usize| f32::from_bits(a[i] as u32);
     let bits = |value: f32| u64::from(value.to_bits());
@@ -124,6 +126,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "mul.lo.u32" => low(0) * low(1),
         "mad.lo.u32" | "mad.wide.u32" => (low(0) * low(1)).wrapping_add(a[2]),
         "min.u32" => low(0).min(low(1)),
+        "max.u32" => low(0).max(low(1)),
         "and.b32" => a[0] & a[1],
         "or.b32" => a[0] | a[1],
         "xor.b32" => a[0] ^ a[1],
@@ -133,8 +136,10 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "prmt.b32" => {
             let source: [u8; 8] = (low(0) | (low(1) << 32)).to_le_bytes();
             let bytes: [u8; 4] = std::array::from_fn(|i| {
+                // A selector above seven repeats the top bit of the byte it names.
                 let pick = (a[2] >> (4 * i)) as usize & 15;
-                source[pick]
+                let byte = source[pick & 7];
+                if pick < 8 { byte } else { 255 * (byte >> 7) }
             });
             u64::from(u32::from_le_bytes(bytes))
         }
@@ -148,6 +153,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "div.rn.f32" => bits(float(0) / float(1)),
         "fma.rn.f32" => bits(float(0).mul_add(float(1), float(2))),
         "neg.f32" => a[0] ^ 0x8000_0000,
+        "neg.s32" => a[0].wrapping_neg(),
         "max.f32" => bits(float(0).max(float(1))),
         // Both kernels share this stand-in for the card's approximation.
         "ex2.approx.f32" => bits(float(0).exp2()),
@@ -212,7 +218,7 @@ fn warp(lines: &[&str], args: &HashMap<&str, u64>, place: [u64; 4], memory: &mut
             code = rest;
         }
         let (op, rest) = code.split_once(' ').unwrap_or((code, ""));
-        if matches!(op, "ret" | "bra") {
+        if matches!(op, "ret" | "bra" | "bra.uni") {
             assert!(on.iter().all(|&lane| lane == on[0]), "a warp split: {line}");
             if on[0] == 0 {
                 continue;
@@ -569,14 +575,14 @@ mod card {
     use std::sync::Arc;
     use std::time::Instant;
 
-    struct Bench {
-        card: Arc<Card>,
+    pub(super) struct Bench {
+        pub(super) card: Arc<Card>,
         modules: ModuleMap,
-        target: Target,
+        pub(super) target: Target,
     }
 
     impl Bench {
-        fn open() -> Self {
+        pub(super) fn open() -> Self {
             let card = Driver::load().unwrap().open(0).unwrap();
             let target = crate::engine::target_of(&card).unwrap();
             Self {
@@ -587,20 +593,24 @@ mod card {
         }
 
         /// `data` behind `skew` bytes of its own allocation.
-        fn buffer(&self, data: &[u8], skew: usize) -> DeviceBuffer {
+        pub(super) fn buffer(&self, data: &[u8], skew: usize) -> DeviceBuffer {
             let buffer = self.card.alloc(data.len() + skew).unwrap();
             buffer.view(skew, data.len()).unwrap().write(data).unwrap();
             buffer
         }
 
         fn load(&self, kernel: &PtxKernel) -> Arc<LoadedKernel> {
-            let loaded = self
-                .modules
-                .load(&self.card, &kernel.descriptor, &kernel.image);
-            loaded.unwrap()
+            self.try_load(kernel).unwrap()
         }
 
-        fn table(&self, ggml: u32) -> DeviceBuffer {
+        /// The refusal of a build that spills is an answer to the timing tests.
+        pub(super) fn try_load(&self, kernel: &PtxKernel) -> Result<Arc<LoadedKernel>, String> {
+            self.modules
+                .load(&self.card, &kernel.descriptor, &kernel.image)
+                .map_err(|refusal| format!("{refusal:?}"))
+        }
+
+        pub(super) fn table(&self, ggml: u32) -> DeviceBuffer {
             let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
             let table = tenta_quant::packed_lanes::compile(&registry, ggml);
             self.buffer(&table.unwrap_or_else(|| vec![0; 4]), 0)

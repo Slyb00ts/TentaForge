@@ -40,6 +40,10 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use tenta_ngram::IQ4_NL_VALUES;
 
+// Only the expert banks of a loaded target launch these.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) mod experts;
+
 /// Columns of one loop turn, a GGUF super-block or eight 32-value blocks.
 const TURN: u32 = 256;
 /// Widest row a program is written for. It keeps every constant offset small.

@@ -11,7 +11,7 @@ use crate::nano_state::NanoState;
 use std::cell::RefCell;
 use std::sync::Arc;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
-use tenta_execution_artifact::ExecutionManifest;
+use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
 use tenta_tensor_parallel::nemochonk::NanoGdpLayout;
 
 fn invalid() -> EngineError {
@@ -306,47 +306,22 @@ impl NanoSession {
         token: usize,
         logits: bool,
     ) -> Result<([f32; MODEL.hidden], Option<Vec<f32>>), EngineError> {
-        let row = self.ops.embedding(token)?;
-        let vectors = self.ops.gains.clone();
-        let ops = RefCell::new(&mut self.ops);
-        let hidden = tenta_schedule::nemochonk::target_hidden(
-            &row,
-            |layer, key| {
-                vectors
-                    .get(layer.unwrap_or(MODEL.layers))
-                    .and_then(|v| v.get(key))
-                    .map(Vec::as_slice)
-                    .ok_or_else(invalid)
-            },
-            |id, sparse, x| {
-                let mut op = ops.try_borrow_mut().map_err(error)?;
+        self.ops.open(token)?;
+        for id in 0..MODEL.layers {
+            let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
+            self.ops.advance((id, false), |ops| {
                 if sparse {
-                    self.cache.attend(&mut op, id, self.position, x)
+                    self.cache.attend(ops, id, self.position)
                 } else {
-                    op.recurrent(id, &mut self.gdp, x)
+                    ops.queue_recurrent(id, &self.gdp, None)
                 }
-            },
-            |id, x, route| {
-                Ok(ops
-                    .try_borrow_mut()
-                    .map_err(error)?
-                    .feed_forward(id, x, route)?
-                    .to_vec())
-            },
-            invalid,
-        )?;
-        let scores = if logits {
-            Some(
-                ops.into_inner()
-                    .products
-                    .project(MODEL.layers, Projection::Logits, &hidden)?
-                    .pop()
-                    .filter(|v| v.len() == MODEL.vocabulary)
-                    .ok_or_else(invalid)?,
-            )
-        } else {
-            None
-        };
+            })?;
+            if branch != 0 {
+                self.ops
+                    .advance((id, true), |ops| ops.queue_feed_forward(id))?;
+            }
+        }
+        let (hidden, scores) = self.ops.close(logits)?;
         Ok((hidden, scores))
     }
 }

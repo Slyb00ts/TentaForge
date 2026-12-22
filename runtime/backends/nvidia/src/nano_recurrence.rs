@@ -4,9 +4,10 @@
 // Example: let output = lane.recurrent(layer, &mut seat, &row)?;
 // =============================================================================
 
-use super::super::{NanoArenas, error, products::BLOCK_ROWS};
-use super::{Gains, MODEL, NanoOperators, debit};
-use crate::driver::{Arg, DeviceBuffer, LoadedKernel, ModuleMap};
+use super::super::products::{BLOCK_ROWS, ROW_AT};
+use super::super::{NanoArenas, error};
+use super::{Gains, MODEL, NanoOperators, Update, debit, residual, row_fits};
+use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::block::{
     nano_convolution_rows, nano_convolution_rows_grid, nano_gate_rows, nano_gate_rows_grid,
     nano_rates_rows, nano_rates_rows_grid,
@@ -32,7 +33,10 @@ const LAYER_GAINS: usize = SCALES + RESULT;
 const TOKEN: usize = MIXED + RATES + RESULT;
 
 /// One token's intermediates followed by the constants of every GDP layer.
-pub(super) const WORK: usize = TOKEN + GDP_LAYERS * LAYER_GAINS;
+const GDP: usize = TOKEN + GDP_LAYERS * LAYER_GAINS;
+/// The residual streams share the granule that the GDP work pays for.
+pub(super) const WORK: usize = GDP + residual::WORK;
+const _: () = assert!(GDP.is_multiple_of(16) && WORK as u64 <= CLASS_GRANULE);
 
 #[derive(Clone, Copy)]
 struct Layer {
@@ -102,7 +106,7 @@ impl Recurrence {
                 constants.extend(gain.iter().flat_map(|v| v.to_le_bytes()));
             }
         }
-        if TOKEN + constants.len() != WORK {
+        if TOKEN + constants.len() != GDP {
             return Err("unexpected Nano GDP layer count".into());
         }
         debit(left, WORK)?;
@@ -134,6 +138,11 @@ impl Recurrence {
             work,
         })
     }
+
+    /// The room behind the GDP work. It must not outlive this value.
+    pub(super) fn residual_room(&self) -> Result<DeviceBuffer, EngineError> {
+        Ok(self.work.alias(GDP, residual::WORK)?)
+    }
 }
 
 impl NanoOperators {
@@ -147,23 +156,38 @@ impl NanoOperators {
         if self.failed {
             return Err("failed Nano operators".into());
         }
-        let result = self.update(id, seat, x);
-        if self.failed {
-            seat.invalidate();
-            self.recurrence.work.card().synchronize()?;
+        let result = self
+            .queue_recurrent(id, seat, Some(x))
+            .and_then(|update| self.products.fetch(update.at));
+        match result {
+            Ok(row) => {
+                self.failed = false;
+                Ok(row.to_vec())
+            }
+            Err(e) => {
+                if self.failed {
+                    seat.invalidate();
+                    self.recurrence.work.card().synchronize()?;
+                }
+                Err(e)
+            }
         }
-        result
     }
 
-    /// One upload, a chain of launches on the default stream and one wait.
-    fn update(&mut self, id: usize, seat: &NanoState, x: &[f32]) -> Result<Vec<f32>, EngineError> {
+    /// Queue one GDP layer on the default stream and leave its update unread.
+    /// The input is the row at the scratch start, or `x` once uploaded there.
+    /// An error after the first submission leaves the operators failed. The
+    /// caller must invalidate the seat then.
+    pub(super) fn queue_recurrent(
+        &mut self,
+        id: usize,
+        seat: &NanoState,
+        x: Option<&[f32]>,
+    ) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano recurrence");
         let r = &self.recurrence;
         let layer = r.layers.get(id).copied().flatten().ok_or_else(invalid)?;
-        if !seat.belongs_to(r.work.card())
-            || x.len() != MODEL.hidden
-            || !x.iter().all(|v| v.is_finite())
-        {
+        if !seat.belongs_to(r.work.card()) || x.is_some_and(|x| !row_fits(x)) {
             return Err(invalid());
         }
         let [matrix, history] = seat.layer(id)?;
@@ -177,7 +201,10 @@ impl NanoOperators {
         let scales = r.work.view(layer.gains, SCALES)?;
         let norm = r.work.view(layer.gains + SCALES, RESULT)?;
         self.failed = true;
-        let row = self.products.stage_gdp(id, x)?;
+        if let Some(x) = x {
+            self.products.load(ROW_AT, x)?;
+        }
+        let row = self.products.stage_gdp(id)?;
         let rate_grid =
             nano_rates_grid([row.rates.len(), scales.len(), rates.len()]).ok_or_else(invalid)?;
         let conv_grid = nano_convolution_grid([row.qkv.len(), w.len(), history.len(), mixed.len()])
@@ -229,9 +256,8 @@ impl NanoOperators {
                 None,
             )
             .map_err(error)?;
-        let out = self.products.finish_gdp(id)?;
-        self.failed = false;
-        Ok(out)
+        let at = self.products.finish_gdp(id)?;
+        Ok(Update { at, extra: None })
     }
 }
 

@@ -1,11 +1,11 @@
 // =============================================================================
 // File: nano_context.rs
 // Description: Selected FP8 rows and chronological attention on a Nano CUDA grid.
-// Example: let output = context.attend(&mut operators, layer, position, &row)?;
+// Example: let update = context.attend(&mut operators, layer, position)?;
 // =============================================================================
 
 use super::super::{Projection, error};
-use super::{MODEL, NanoOperators, debit};
+use super::{MODEL, NanoOperators, Update, debit};
 
 use crate::engine::EngineError;
 pub(super) use crate::nano_sparse::prediction::scratch;
@@ -91,82 +91,65 @@ impl SparseContext {
             work,
         })
     }
-    pub(super) fn index_inputs(
+
+    /// The four index queries of one row. The coordinator's scratch start is
+    /// overwritten with their input.
+    fn index_query(
         &self,
         ops: &mut NanoOperators,
         id: usize,
-        n: usize,
         x: &[f32],
-    ) -> Result<([f32; 512], [f32; 4]), EngineError> {
-        if n <= PICKS {
-            return Ok(([0.; 512], [0.; 4]));
-        }
+    ) -> Result<[f32; 512], EngineError> {
         let input = normalize(
             x,
             ops.vector(Some(id), "indexer.q_norm.weight")?,
             ops.vector(Some(id), "indexer.q_norm.bias")?,
         )?;
-        let q = ops
-            .products
+        ops.products
             .project(id, Projection::IndexQuery, &input)?
             .pop()
-            .ok_or_else(invalid)?;
-        let w = ops
-            .products
-            .project(id, Projection::IndexWeights, x)?
-            .pop()
-            .ok_or_else(invalid)?;
-        if q.len() != 512 || w.len() != 4 {
-            return Err(invalid());
-        }
-
-        Ok((
-            q.try_into().map_err(|_| invalid())?,
-            w.try_into().map_err(|_| invalid())?,
-        ))
+            .and_then(|q| q.try_into().ok())
+            .ok_or_else(invalid)
     }
+
+    /// Attend from the row at the scratch start and leave the update on the
+    /// coordinator. The cache row is stored before any rank reads it.
     pub(super) fn attend(
         &self,
         ops: &mut NanoOperators,
         id: usize,
         pos: usize,
-        x: &[f32],
-    ) -> Result<Vec<f32>, EngineError> {
+    ) -> Result<Update, EngineError> {
         let count = self.ranks.len();
         let (owner, _) = target_sparse_row(id, pos, self.capacity, count).map_err(error)?;
-        let [q, k, v, index]: [Vec<f32>; 4] = ops
-            .products
-            .project(id, Projection::Attention, x)?
-            .try_into()
-            .map_err(|_| invalid())?;
-        if [q.len(), k.len(), v.len(), index.len()] != [4096, 256, 256, 128] {
-            return Err(invalid());
-        }
+        let n = pos + 1;
+        let row = ops.products.sparse(id, n > PICKS)?;
         let index = normalize(
-            &index,
+            &row.index,
             ops.vector(Some(id), "indexer.k_norm.weight")?,
             ops.vector(Some(id), "indexer.k_norm.bias")?,
         )?;
-        let row = target_row(&[k, v, index].concat().try_into().map_err(|_| invalid())?)
-            .ok_or_else(invalid)?;
-        self.ranks[owner].store(id, pos, &row)?;
-        let n = pos + 1;
+        let cached = [row.key, row.value, index].concat();
+        let cached = target_row(&cached.try_into().map_err(|_| invalid())?).ok_or_else(invalid)?;
+        self.ranks[owner].store(id, pos, &cached)?;
 
-        let (index, weights) = self.index_inputs(ops, id, n, x)?;
+        let (index, weights) = if let Some((input, weights)) = &row.select {
+            (self.index_query(ops, id, input)?, *weights)
+        } else {
+            ([0.; 512], [0.; 4])
+        };
         let output = self.work.execute(
             n,
             |i| self.ranks[i].visible(id, n),
-            q.as_slice().try_into().map_err(|_| invalid())?,
+            row.query.as_slice().try_into().map_err(|_| invalid())?,
             &index,
             &weights,
         )?;
-        ops.products
-            .project(id, Projection::Output, &output)?
-            .pop()
-            .ok_or_else(invalid)
+        let at = ops.products.output(id, &output)?;
+        Ok(Update { at, extra: None })
     }
 
-    /// `index_inputs` for the block at `first`. A row whose prefix needs no selection keeps zeros.
+    /// The index queries and weights of the block at `first`. A row whose prefix needs no selection keeps zeros.
     pub(super) fn index_rows(
         &self,
         ops: &mut NanoOperators,
