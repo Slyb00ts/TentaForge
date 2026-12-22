@@ -186,6 +186,33 @@ impl<M> Bound<M> {
         Some(slots)
     }
 
+    /// Map every job of a block in gate order. Reserve each distinct expert
+    /// exactly once, including hits used again by a later row.
+    pub(crate) fn plan_block(
+        &mut self,
+        layer: usize,
+        experts: impl ExactSizeIterator<Item = usize>,
+    ) -> Option<Vec<usize>> {
+        let mut positions = [usize::MAX; EXPERTS];
+        let mut unique = Vec::with_capacity(experts.len().min(EXPERTS));
+        let mut jobs = Vec::with_capacity(experts.len());
+        for expert in experts {
+            let at = positions.get_mut(expert)?;
+            if *at == usize::MAX {
+                *at = unique.len();
+                unique.push(expert);
+            }
+            jobs.push(*at);
+        }
+        let slots = self.plan(layer, &unique)?;
+        for job in &mut jobs {
+            *job = slots[*job];
+        }
+        // Fill once, but advance recency at every actual use in row order.
+        self.pending.as_mut()?.1.slots.clone_from(&jobs);
+        Some(jobs)
+    }
+
     /// The experts that the pending pass misses.
     pub(crate) fn fills(&self) -> Option<&[SlotFill]> {
         self.pending.as_ref().map(|(_, plan)| plan.fills.as_slice())
@@ -457,6 +484,36 @@ mod tests {
     }
 
     /// The binding that every cached target uses, over any slot memory.
+    #[test]
+    fn block_slots_follow_job_order_and_keep_repeated_experts() {
+        let pool = Unbound::new((), MIN_SLOTS);
+        let mut bound = pool.bind([1]).unwrap();
+        let first = bound.plan_block(1, 0..MIN_SLOTS).unwrap();
+        bound.commit();
+        assert!(bound.plan_block(1, 0..MIN_SLOTS + 1).is_none());
+        assert!(bound.plan_block(1, [EXPERTS].into_iter()).is_none());
+        assert!(bound.fills().is_none());
+        let again = bound
+            .plan_block(1, [MIN_SLOTS, 0, MIN_SLOTS, 0, 2].into_iter())
+            .unwrap();
+        assert_eq!(again[0], again[2]);
+        assert_eq!(again[1], first[0]);
+        assert_eq!(again[3], first[0]);
+        assert_eq!(again[4], first[2]);
+        assert_eq!(bound.fills().unwrap().len(), 1);
+        assert!(![first[0], first[2]].contains(&again[0]));
+    }
+
+    #[test]
+    fn later_reuse_protects_the_first_expert_from_eviction() {
+        let mut bound = Unbound::new((), MIN_SLOTS).bind([1]).unwrap();
+        let mut jobs = (0..MIN_SLOTS).collect::<Vec<_>>();
+        jobs.push(0);
+        let placed = bound.plan_block(1, jobs.into_iter()).unwrap();
+        bound.commit();
+        assert_eq!(bound.plan(1, &[MIN_SLOTS]).unwrap(), [placed[1]]);
+    }
+
     #[test]
     fn slot_memory_has_one_directory_set_for_its_whole_life() {
         let target = Unbound::new(vec![0u8; MIN_SLOTS], MIN_SLOTS);

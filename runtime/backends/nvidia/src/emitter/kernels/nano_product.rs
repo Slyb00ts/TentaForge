@@ -881,6 +881,59 @@ fn product_program(
     k.finish()
 }
 
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+/// Address every job of a prompt block for one grouped launch. A job names a
+/// matrix of the bank and an input row, and both may repeat. One contiguous
+/// matrix over T rows is the jobs (0, 0..T). An expert bank takes all picks of
+/// the block, its up jobs reading latent rows and its down jobs the activation
+/// their own position wrote. Job `i` writes output row `i`.
+///
+/// Each job runs the warps of a one-row launch, so its bits do not depend on
+/// the other jobs. `shape` is (columns, rows) of one matrix. The input rows
+/// follow the descriptors directly in the same view. A launch holds at most
+/// 65535 jobs, the bound of the second grid dimension.
+pub(crate) fn block_descriptors(
+    ggml: u32,
+    shape: (u32, u32),
+    bank_bytes: u64,
+    jobs: &[(usize, usize)],
+    input_bytes: usize,
+    output_bytes: usize,
+    descriptors: &mut [u8],
+) -> Option<LaunchConfig> {
+    let (width, rows) = shape;
+    let group = if (12..=23).contains(&ggml) { 256 } else { 32 };
+    let stride = (width / group).checked_mul(step(ggml)?)?;
+    let bytes = u64::from(stride) * u64::from(rows);
+    let mut launch = product_grid(ggml, width, rows, bytes)?;
+    let input = width as usize * 4;
+    let output = rows as usize * 4;
+    let header = jobs.len().checked_mul(16)?;
+    let end = u32::try_from(header.checked_add(input_bytes)?).ok()?;
+    if !(1..=65535).contains(&jobs.len())
+        || !bank_bytes.is_multiple_of(bytes)
+        || !input_bytes.is_multiple_of(input)
+        || jobs.len().checked_mul(output) != Some(output_bytes)
+        || u32::try_from(output_bytes).is_err()
+        || descriptors.len() != header
+        || jobs
+            .iter()
+            .any(|&(matrix, row)| matrix as u64 >= bank_bytes / bytes || row >= input_bytes / input)
+    {
+        return None;
+    }
+    launch.grid[1] = jobs.len() as u32;
+    let slots = descriptors.as_chunks_mut::<16>().0.iter_mut();
+    for (i, (slot, &(matrix, row))) in slots.zip(jobs).enumerate() {
+        let source = header + row * input;
+        debug_assert!(source + input <= end as usize);
+        slot[..8].copy_from_slice(&(bytes * matrix as u64).to_le_bytes());
+        slot[8..12].copy_from_slice(&(source as u32).to_le_bytes());
+        slot[12..].copy_from_slice(&((i * output) as u32).to_le_bytes());
+    }
+    Some(launch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1305,5 +1358,34 @@ mod tests {
             assert!(product_grid(code, 288, 1, stride).is_none());
             assert!(product_grid(code, 256, 1, stride - 1).is_none());
         }
+    }
+
+    #[test]
+    fn block_jobs_can_repeat_sources_but_never_destinations() {
+        let mut bytes = [0; 48];
+        let jobs = [(1, 0), (0, 1), (1, 0)];
+        let launch = block_descriptors(12, (256, 2), 576, &jobs, 2048, 24, &mut bytes).unwrap();
+        assert_eq!(launch.grid, [2, 3, 1]);
+        for (row, (matrix, input, output)) in bytes.as_chunks::<16>().0.iter().zip([
+            (288_u64, 48_u32, 0_u32),
+            (0, 1072, 8),
+            (288, 48, 16),
+        ]) {
+            assert_eq!(row[..8], matrix.to_le_bytes());
+            assert_eq!(row[8..12], input.to_le_bytes());
+            assert_eq!(row[12..], output.to_le_bytes());
+        }
+        let before = bytes;
+        for bad in [(2, 0), (0, 2)] {
+            let mut broken = jobs;
+            broken[2] = bad;
+            assert!(block_descriptors(12, (256, 2), 576, &broken, 2048, 24, &mut bytes).is_none());
+        }
+        for (bank, input, output) in [(575, 2048, 24), (576, 2047, 24), (576, 2048, 23)] {
+            assert!(
+                block_descriptors(12, (256, 2), bank, &jobs, input, output, &mut bytes).is_none()
+            );
+        }
+        assert_eq!(before, bytes);
     }
 }

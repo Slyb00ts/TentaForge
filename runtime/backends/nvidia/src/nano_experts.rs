@@ -4,7 +4,7 @@
 // Example: let rows = experts.run(layer, &selection, &latent)?;
 // =============================================================================
 
-use super::NanoArenas;
+use super::{NanoArenas, products::BLOCK_ROWS};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{down_descriptors, experts, nano_up, pack_experts};
 use crate::engine::{EngineError, target_of};
@@ -18,9 +18,10 @@ use tenta_tensor_parallel::{nemochonk::expert_dispatch, partition::floor_partiti
 
 const EXPERT_WIDTH: usize = 768;
 const INNER: usize = 4096;
+
 const HEADER: usize = 16;
-const MAX_INPUT: usize = 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER;
-const MAX_RESULT: usize = ROUTES * 4 * EXPERT_WIDTH;
+const MAX_INPUT: usize = BLOCK_ROWS * (2 * HEADER * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER);
+const MAX_RESULT: usize = BLOCK_ROWS * ROUTES * 4 * EXPERT_WIDTH;
 pub(super) const WORK: usize = MAX_INPUT + MAX_RESULT;
 
 /// `offset` and `bytes` name what a launch indexes: a rank's whole share of
@@ -262,7 +263,7 @@ impl NanoExperts {
 
     /// Enqueue every expert pair, then wait for independent coordinator
     /// work. Outstanding peer reads must drain even if that work fails.
-    /// The coordinator's pair comes last. Its packet copy may wait for the work
+    /// The coordinator's pair comes last. Its packet copy waits for the work
     /// already queued there, and the peers start meanwhile.
     pub(super) fn beside<T>(
         &mut self,
@@ -358,6 +359,162 @@ impl NanoExperts {
             }
             let independent = shared()?;
             let mut rows = [[0f32; EXPERT_WIDTH]; ROUTES];
+            for (rank, _, _, _, _, out, _, _) in packets {
+                let mut bytes = vec![0; out];
+                self.ranks[rank]
+                    .work
+                    .view(MAX_INPUT, out)?
+                    .read(&mut bytes)?;
+                for (job, row) in jobs[rank]
+                    .iter()
+                    .zip(bytes.as_chunks::<{ 4 * EXPERT_WIDTH }>().0)
+                {
+                    for (dst, word) in rows[job.destination].iter_mut().zip(row.as_chunks::<4>().0)
+                    {
+                        *dst = f32::from_le_bytes(*word);
+                    }
+                }
+            }
+            if !rows.iter().flatten().all(|v| v.is_finite()) {
+                return Err(EngineError("nonfinite Nano expert result".into()));
+            }
+            Ok((rows, independent))
+        })();
+        if result.is_err() {
+            self.drain();
+        } else {
+            if let Some(cache) = &mut self.cache {
+                cache.slots.commit();
+            }
+            self.failed = false;
+        }
+        result
+    }
+
+    pub(super) fn beside_block<T>(
+        &mut self,
+        layer: usize,
+        routes: &[[usize; ROUTES]],
+        latent: &[f32],
+        shared: impl FnOnce() -> Result<T, EngineError>,
+    ) -> Result<(Vec<[f32; EXPERT_WIDTH]>, T), EngineError> {
+        if self.failed
+            || !(1..=BLOCK_ROWS).contains(&routes.len())
+            || latent.len() != routes.len() * EXPERT_WIDTH
+            || !latent.iter().all(|v| v.is_finite())
+        {
+            return Err("invalid Nano expert pass".into());
+        }
+        let mut jobs = expert_dispatch(routes, self.ranks.len()).map_err(super::error)?;
+        if let Some(cache) = &mut self.cache {
+            let [local] = jobs.as_mut_slice() else {
+                return Err("invalid cached rank count".into());
+            };
+            let ids = cache
+                .slots
+                .plan_block(layer, local.iter().map(|job| job.local_expert))
+                .ok_or("cannot hold the routed block")?;
+            self.failed = true;
+            for (job, slot) in local.iter_mut().zip(ids) {
+                job.local_expert = slot;
+            }
+        }
+        let mut packets = Vec::new();
+        for (rank, list) in jobs.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let [up, down] = self.ranks[rank]
+                .layers
+                .get(&layer)
+                .ok_or("no Nano expert bank for layer")?;
+            let n = list.len();
+            use crate::emitter::kernels::nano_product::block_descriptors;
+            let header = HEADER * n;
+            let payload = 4 * latent.len();
+            let split = header + payload;
+            let mut bytes = vec![0; split + header];
+            let activation = 4 * n * INNER;
+            let out = 4 * n * EXPERT_WIDTH;
+            if bytes.len() + activation > MAX_INPUT || out > MAX_RESULT {
+                return Err("expert packet overflow".into());
+            }
+            let uj = list
+                .iter()
+                .map(|j| (j.local_expert, j.destination / ROUTES))
+                .collect::<Vec<_>>();
+            let dj = list
+                .iter()
+                .enumerate()
+                .map(|(i, j)| (j.local_expert, i))
+                .collect::<Vec<_>>();
+            let u = block_descriptors(
+                up.code,
+                (EXPERT_WIDTH as u32, INNER as u32),
+                up.bytes as u64,
+                &uj,
+                payload,
+                activation,
+                &mut bytes[..header],
+            )
+            .ok_or("invalid block up")?;
+            for (dst, x) in bytes[header..split]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(latent)
+            {
+                dst.copy_from_slice(&x.to_le_bytes());
+            }
+            let d = block_descriptors(
+                down.code,
+                (INNER as u32, EXPERT_WIDTH as u32),
+                down.bytes as u64,
+                &dj,
+                activation,
+                out,
+                &mut bytes[split..],
+            )
+            .ok_or("invalid block down")?;
+            packets.push((rank, bytes, split, header, activation, out, u, d));
+        }
+        self.failed = true;
+        let result = (|| {
+            for (rank, bytes, split, header, activation, out, u, d) in packets.iter().rev() {
+                let local = &self.ranks[*rank];
+                let [up, down] = &local.layers[&layer];
+                local.work.view(0, bytes.len())?.write(bytes)?;
+                if let (Some(cache), Some(store)) = (&mut self.cache, &self.arenas.experts) {
+                    cache.fill(&store.banks, [up, down])?;
+                }
+                let indexed = match &self.cache {
+                    Some(cache) => cache.slots.memory(),
+                    None => &self.arenas.buffers[*rank],
+                };
+                let launch =
+                    |bank: &Bank, grid: &LaunchConfig, x, y, n, m| -> Result<(), EngineError> {
+                        let weights = indexed.view(bank.offset, bank.bytes)?;
+                        let input = local.work.view(x, n)?;
+                        let output = local.work.view(y, m)?;
+                        let width = if x == 0 { EXPERT_WIDTH } else { INNER };
+                        let mut args = vec![
+                            Arg::View(&weights),
+                            Arg::View(&input),
+                            Arg::View(&output),
+                            Arg::U32(width as u32),
+                        ];
+                        if let Some(table) = &bank.table {
+                            args.push(Arg::Ptr(table));
+                        }
+                        bank.function
+                            .launch(grid, &args, None)
+                            .map_err(super::error)
+                    };
+                launch(up, u, 0, bytes.len(), *split, *activation)?;
+                launch(down, d, *split, MAX_INPUT, header + activation, *out)?;
+            }
+            let independent = shared()?;
+            let mut rows = vec![[f32::NAN; EXPERT_WIDTH]; ROUTES * routes.len()];
             for (rank, _, _, _, _, out, _, _) in packets {
                 let mut bytes = vec![0; out];
                 self.ranks[rank]

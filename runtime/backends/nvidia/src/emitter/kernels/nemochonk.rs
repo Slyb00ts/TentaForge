@@ -9,6 +9,8 @@ use super::graph_program::{emit_tenta_exp, emit_tenta_softplus};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+pub mod block;
+
 /// One warp owns one complete state row. Each lane holds four contiguous keys.
 pub fn nano_delta_grid(heads: u32) -> Option<LaunchConfig> {
     (1..=24).contains(&heads).then_some(LaunchConfig {

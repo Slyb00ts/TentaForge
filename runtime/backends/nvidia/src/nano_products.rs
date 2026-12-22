@@ -21,6 +21,10 @@ const WIDEST: usize = tenta_core_types::ModelShape::nemochonk_nano().feed_forwar
 const ROW_BYTES: usize = 4 * WIDTH;
 const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
+#[path = "nano_block.rs"]
+mod block;
+pub(super) use block::{MOST as BLOCK_ROWS, WORK as BLOCK_WORK};
+
 struct Product {
     function: Arc<LoadedKernel>,
     grid: LaunchConfig,
@@ -29,6 +33,9 @@ struct Product {
     start: usize,
     bytes: usize,
     columns: u32,
+    code: u32,
+    /// The prompt-block programs. The logits have none.
+    block: Option<block::Programs>,
 }
 
 /// Scratch bytes of one routed row after its two uploads: the scores and the
@@ -169,6 +176,7 @@ pub struct NanoFeedForward {
     projections: BTreeMap<(usize, Projection), Vec<Product>>,
     blocks: BTreeMap<usize, (Product, Product)>,
     scratch: DeviceBuffer,
+    block: block::Block,
     arenas: Arc<NanoArenas>,
     staged: Option<(usize, Projection)>,
     failed: bool,
@@ -204,12 +212,14 @@ impl NanoFeedForward {
             NumericRegistry::with_standard_formats().map_err(|e| EngineError(e.to_string()))?;
         let mut left = allowance
             .checked_sub((WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE))
+            .and_then(|left| left.checked_sub((BLOCK_WORK as u64).next_multiple_of(CLASS_GRANULE)))
             .ok_or("insufficient Nano scratch room")?;
         let modules = ModuleMap::new();
 
         let target = target_of(card)?;
         let arena_bytes = arenas.buffers[0].len();
         let mut tables = BTreeMap::new();
+        let mut programs = BTreeMap::new();
         let mut blocks = BTreeMap::new();
         let mut projections = BTreeMap::new();
         let mut largest = WORK_BYTES;
@@ -265,6 +275,17 @@ impl NanoFeedForward {
             } else {
                 None
             };
+            let shape = [code, cols as u32, rows as u32];
+            let block = if name == "output.weight" {
+                None
+            } else {
+                // A program's text depends on the row count only below eight rows.
+                let class = (code, cols, rows.min(8), up);
+                if let std::collections::btree_map::Entry::Vacant(slot) = programs.entry(class) {
+                    slot.insert(block::programs(card, target, &modules, shape, bytes, up)?);
+                }
+                programs.get(&class).cloned()
+            };
             Ok(Product {
                 function,
                 grid,
@@ -273,6 +294,8 @@ impl NanoFeedForward {
                 start: host_size(start)?,
                 bytes: host_size(bytes)?,
                 columns: cols as u32,
+                code,
+                block,
             })
         };
 
@@ -357,11 +380,13 @@ impl NanoFeedForward {
             .checked_sub(extra)
             .ok_or("insufficient Nano projection room")?;
         let scratch = card.alloc(largest)?;
+        let block = block::Block::new(card)?;
         Ok((
             Self {
                 projections,
                 blocks,
                 scratch,
+                block,
                 arenas,
                 staged: None,
                 failed: false,

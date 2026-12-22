@@ -4,7 +4,7 @@
 // Example: let (hidden, logits) = session.step(token, true)?;
 // =============================================================================
 
-use super::super::{NanoArenas, error};
+use super::super::{NanoArenas, error, products::BLOCK_ROWS};
 use super::{MODEL, NanoOperators, Projection, context::SparseContext};
 use crate::engine::EngineError;
 use crate::nano_state::NanoState;
@@ -111,6 +111,7 @@ impl NanoSession {
         // The vocabulary projection has the widest combined input and
         // output of all groups in this profile.
         debit(first, 4 * (MODEL.hidden + MODEL.vocabulary))?;
+        debit(first, super::super::products::BLOCK_WORK)?;
         for code in coordinator {
             debit(first, table(code)?)?;
         }
@@ -347,5 +348,116 @@ impl NanoSession {
             None
         };
         Ok((hidden, scores))
+    }
+}
+impl NanoSession {
+    fn accepts_pass(&self, count: usize) -> bool {
+        !self.failed && self.saved.is_none() && count > 0 && count <= self.capacity - self.position
+    }
+
+    /// Consume consecutive prompt tokens. Only the final cut produces scores
+    /// when requested. A failed submission fences the seat.
+    ///
+    /// # Errors
+    /// Reject invalid positions, token IDs and active verification before submission.
+    /// Propagate execution and state errors from every layer.
+    pub fn prompt_block(
+        &mut self,
+        tokens: &[u32],
+        last: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if !self.accepts_pass(tokens.len())
+            || self.committed_boundary.is_some()
+            || !self.pending.is_empty()
+            || tokens.iter().any(|&t| t as usize >= MODEL.vocabulary)
+        {
+            return Err(invalid());
+        }
+        let start = self.position;
+        let end = start + tokens.len();
+        // Every row may select a disjoint set. Reserve every selection until
+        // both products complete, even on a minimally funded cached seat.
+        let width = self
+            .ops
+            .weights
+            .experts
+            .as_ref()
+            .map_or(BLOCK_ROWS, |store| {
+                BLOCK_ROWS.min(store.placement.slots / crate::nano_cache::MIN_SLOTS)
+            });
+        let cuts = tenta_schedule::nemochonk::prompt_cuts(start..end, width).ok_or_else(invalid)?;
+        let mut logits = None;
+        for cut in cuts.flat_map(super::context::split_selection) {
+            match self.prompt_slice(
+                &tokens[cut.start - start..cut.end - start],
+                last && cut.end == end,
+            ) {
+                Ok(row) => {
+                    self.position = cut.end;
+                    logits = row;
+                }
+                Err(e) => {
+                    self.fence();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(logits)
+    }
+
+    fn prompt_slice(
+        &mut self,
+        tokens: &[u32],
+        last: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        const H: usize = MODEL.hidden;
+        if let [token] = *tokens {
+            return Ok(self.evaluate(token as usize, last)?.1);
+        }
+        let embeddings = self.ops.embedding_rows(tokens)?;
+        let vectors = self.ops.gains.clone();
+        let ops = RefCell::new(&mut self.ops);
+        let hidden = tenta_schedule::nemochonk::target_rows(
+            &embeddings,
+            tokens.len() - usize::from(last)..tokens.len(),
+            |layer, key| {
+                vectors
+                    .get(layer.unwrap_or(MODEL.layers))
+                    .and_then(|v| v.get(key))
+                    .map(Vec::as_slice)
+                    .ok_or_else(invalid)
+            },
+            |id, sparse, x, wanted| {
+                let mut op = ops.try_borrow_mut().map_err(error)?;
+                if wanted != (0..tokens.len()) || x.len() != tokens.len() * H {
+                    return Err(invalid());
+                }
+                if sparse {
+                    self.cache.attend_rows(&mut op, id, self.position, x)
+                } else {
+                    op.recurrent_rows(id, &mut self.gdp, x)
+                }
+            },
+            |id, x, route| {
+                if x.len() != tokens.len() * H {
+                    return Err(invalid());
+                }
+                ops.try_borrow_mut()
+                    .map_err(error)?
+                    .feed_forward_rows(id, x, route)
+            },
+            invalid,
+        )?;
+        if !last {
+            return Ok(None);
+        }
+        let mut scores =
+            ops.into_inner()
+                .products
+                .project(MODEL.layers, Projection::Logits, &hidden)?;
+        if scores.len() != 1 || scores[0].len() != MODEL.vocabulary {
+            return Err(invalid());
+        }
+        Ok(scores.pop())
     }
 }

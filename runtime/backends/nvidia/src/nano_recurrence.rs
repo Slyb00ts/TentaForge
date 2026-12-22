@@ -4,9 +4,13 @@
 // Example: let output = lane.recurrent(layer, &mut seat, &row)?;
 // =============================================================================
 
-use super::super::{NanoArenas, error};
+use super::super::{NanoArenas, error, products::BLOCK_ROWS};
 use super::{Gains, MODEL, NanoOperators, debit};
 use crate::driver::{Arg, DeviceBuffer, LoadedKernel, ModuleMap};
+use crate::emitter::kernels::nemochonk::block::{
+    nano_convolution_rows, nano_convolution_rows_grid, nano_gate_rows, nano_gate_rows_grid,
+    nano_rates_rows, nano_rates_rows_grid,
+};
 use crate::emitter::kernels::nemochonk::{
     nano_convolution, nano_convolution_grid, nano_delta_f32, nano_delta_grid, nano_gate,
     nano_gate_grid, nano_rates, nano_rates_grid,
@@ -42,6 +46,9 @@ pub(super) struct Recurrence {
     rates: Arc<LoadedKernel>,
     delta: Arc<LoadedKernel>,
     gate: Arc<LoadedKernel>,
+    conv_rows: Arc<LoadedKernel>,
+    rates_rows: Arc<LoadedKernel>,
+    gate_rows: Arc<LoadedKernel>,
     work: DeviceBuffer,
 }
 
@@ -110,6 +117,9 @@ impl Recurrence {
         let rates = load(nano_rates(target))?;
         let delta = load(nano_delta_f32(target, GDP_HEADS as u32))?;
         let gate = load(nano_gate(target))?;
+        let conv_rows = load(nano_convolution_rows(target))?;
+        let rates_rows = load(nano_rates_rows(target))?;
+        let gate_rows = load(nano_gate_rows(target))?;
         let work = card.alloc(WORK)?;
         work.view(TOKEN, constants.len())?.write(&constants)?;
         Ok(Self {
@@ -118,6 +128,9 @@ impl Recurrence {
             rates,
             delta,
             gate,
+            conv_rows,
+            rates_rows,
+            gate_rows,
             work,
         })
     }
@@ -217,6 +230,124 @@ impl NanoOperators {
             )
             .map_err(error)?;
         let out = self.products.finish_gdp(id)?;
+        self.failed = false;
+        Ok(out)
+    }
+}
+
+impl NanoOperators {
+    /// `recurrent` for the consecutive rows of a prompt block, `[tokens, hidden]` in and out. The answers
+    /// and the seat's planes have the bits of one call a row. Never retry a failed submitted pass.
+    pub(super) fn recurrent_rows(
+        &mut self,
+        id: usize,
+        seat: &mut NanoState,
+        x: &[f32],
+    ) -> Result<Vec<f32>, EngineError> {
+        if self.failed {
+            return Err("failed Nano operators".into());
+        }
+        let result = self.update_rows(id, seat, x);
+        if self.failed {
+            seat.invalidate();
+            self.recurrence.work.card().synchronize()?;
+        }
+        result
+    }
+
+    /// One upload, a chain of launches on the default stream and one wait for all rows.
+    fn update_rows(
+        &mut self,
+        id: usize,
+        seat: &NanoState,
+        x: &[f32],
+    ) -> Result<Vec<f32>, EngineError> {
+        let invalid = || EngineError::from("invalid Nano recurrence block");
+        let r = &self.recurrence;
+        let layer = r.layers.get(id).copied().flatten().ok_or_else(invalid)?;
+        let tokens = x.len() / MODEL.hidden;
+        if !seat.belongs_to(r.work.card())
+            || x.len() != tokens * MODEL.hidden
+            || !(2..=BLOCK_ROWS).contains(&tokens)
+            || !x.iter().all(|v| v.is_finite())
+        {
+            return Err(invalid());
+        }
+        let count = Arg::U32(tokens as u32);
+        let [matrix, history] = seat.layer(id)?;
+        if matrix.len() != GDP_HEADS * 64 * 128 * 4 {
+            return Err(invalid());
+        }
+        let w = self.weights.buffers[0].view(layer.filter, MIXED * 4)?;
+        let scales = r.work.view(layer.gains, SCALES)?;
+        let norm = r.work.view(layer.gains + SCALES, RESULT)?;
+        self.failed = true;
+        let b = self.products.stage_gdp_rows(id, x)?;
+        let rate_grid =
+            nano_rates_rows_grid(tokens, [b.projected.len(), scales.len(), b.rates.len()])
+                .ok_or_else(invalid)?;
+        let conv_grid = nano_convolution_rows_grid(
+            tokens,
+            [b.qkv.len(), w.len(), history.len(), b.mixed.len()],
+        )
+        .ok_or_else(invalid)?;
+        let delta_grid = nano_delta_grid(GDP_HEADS as u32).ok_or_else(invalid)?;
+        let gate_grid = nano_gate_rows_grid(
+            tokens,
+            [b.result.len(), b.gate.len(), norm.len(), b.gated.len()],
+        )
+        .ok_or_else(invalid)?;
+        r.rates_rows
+            .launch(
+                &rate_grid,
+                &[
+                    Arg::View(&b.projected),
+                    Arg::View(&scales),
+                    Arg::View(&b.rates),
+                    count,
+                ],
+                None,
+            )
+            .map_err(error)?;
+        r.conv_rows
+            .launch(
+                &conv_grid,
+                &[
+                    Arg::View(&b.qkv),
+                    Arg::View(&w),
+                    Arg::View(&history),
+                    Arg::View(&b.mixed),
+                    count,
+                ],
+                None,
+            )
+            .map_err(error)?;
+        r.delta
+            .launch(
+                &delta_grid,
+                &[
+                    Arg::View(&b.mixed),
+                    Arg::View(&b.rates),
+                    Arg::View(&matrix),
+                    Arg::View(&b.result),
+                    count,
+                ],
+                None,
+            )
+            .map_err(error)?;
+        r.gate_rows
+            .launch(
+                &gate_grid,
+                &[
+                    Arg::View(&b.result),
+                    Arg::View(&b.gate),
+                    Arg::View(&norm),
+                    Arg::View(&b.gated),
+                ],
+                None,
+            )
+            .map_err(error)?;
+        let out = self.products.finish_gdp_rows(id, tokens)?;
         self.failed = false;
         Ok(out)
     }
