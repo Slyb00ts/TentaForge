@@ -509,6 +509,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ),
         "nano-delta" => (kernels::nano_delta::write(), "nano_delta_gfx1201_v1.s"),
         "nano-index" => (kernels::nano_index::write(), "nano_index_gfx1201_v1.s"),
+        "nano-partial" => (kernels::nano_partial::write(), "nano_partial_gfx1201_v1.s"),
         "nano-product" => (kernels::nano_product::write(), "nano_product_gfx1201_v1.s"),
         "delta-rule" => (kernels::recurrence::delta_rule(), "delta_rule_gfx1201_v1.s"),
         "delta-rule-sigmoid" => (
@@ -1691,6 +1692,7 @@ const EVERY: &[(&str, &str)] = &[
     ),
     ("nano-delta", "nano_delta"),
     ("nano-index", "nano_index"),
+    ("nano-partial", "nano_partial"),
     ("nano-product", "nano_product"),
     ("delta-rule", "delta_rule"),
     ("delta-rule-sigmoid", "delta_rule_sigmoid"),

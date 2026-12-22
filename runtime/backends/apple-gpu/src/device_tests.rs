@@ -7338,3 +7338,145 @@ fn nano_index_checks_each_score_and_excludes_the_tail() {
         }
     }
 }
+
+#[test]
+#[ignore = "opens the Metal device"]
+fn nano_attention_matches_selected_rows_in_both_formats() {
+    use tenta_numerics::nano_cache::{mtp_row, read_mtp, read_target, target_row};
+    let Opened { device: d, .. } = &open!();
+    let pipe = crate::kernels::NanoIndex::compile(d).unwrap();
+    let upload = |data: &[u8]| {
+        let mut b = d.allocate(data.len()).unwrap();
+        b.write(data).unwrap();
+        b
+    };
+    let bytes = |xs: &[u32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let mut seed = 99u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((seed >> 8) as f32 / 8388608.0 - 1.) * 2.
+    };
+    let q: Vec<_> = (0..4096).map(|_| next()).collect();
+    let query = upload(&q.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+    for half in [false, true] {
+        let mut keys = vec![];
+        let mut values = vec![];
+        let mut wide = vec![];
+        let cap = 4111u32;
+        for _ in 0..cap {
+            let row = std::array::from_fn(|_| next());
+            if half {
+                let stored = mtp_row(&row).unwrap();
+                wide.push(read_mtp(&stored).unwrap());
+                keys.extend_from_slice(&stored[..512]);
+                values.extend_from_slice(&stored[512..1024]);
+            } else {
+                let stored = target_row(&row).unwrap();
+                wide.push(read_target(&stored).unwrap());
+                keys.extend_from_slice(&stored[..256]);
+                values.extend_from_slice(&stored[256..512]);
+            }
+        }
+        let k = upload(&keys);
+        let v = upload(&values);
+        for n in [1, 15, 16, 17, 31, 32, 33, 255, 256, 257, 2047, 2048] {
+            let mut selected = (0..n).map(|i| i * 2 + i % 2).collect::<Vec<u32>>();
+            *selected.last_mut().unwrap() = cap - 1;
+            let ids = upload(&bytes(&selected));
+            let mut logits = d.allocate(16 * n as usize * 4).unwrap();
+            let mut output = d.allocate(16 * 258 * 4).unwrap();
+            output.as_bytes_mut().fill(255);
+            if n == 1 {
+                for outside in [cap, u32::MAX] {
+                    let bad = upload(&bytes(&[outside]));
+                    logits.as_bytes_mut().fill(0);
+                    output.as_bytes_mut().fill(0);
+                    d.run(&[pipe
+                        .logits([1, cap], half, &k, &query, &bad, &mut logits)
+                        .unwrap()])
+                        .unwrap();
+                    assert!(read_f32s(&logits).iter().all(|v| !v.is_finite()));
+                    // Valid scores isolate the value pass's own row check.
+                    logits.as_bytes_mut().fill(0);
+                    d.run(&[pipe
+                        .partial([1, cap], half, &v, &logits, &bad, &mut output)
+                        .unwrap()])
+                        .unwrap();
+                    assert!(
+                        read_f32s(&output)
+                            .as_chunks::<258>()
+                            .0
+                            .iter()
+                            .all(|row| row[257].is_nan())
+                    );
+                }
+                for invalid in [
+                    [0, cap],
+                    [1, 0],
+                    [1, cap + 1],
+                    [2049, cap],
+                    [2, 1],
+                    [1, (1 << 20) + 1],
+                ] {
+                    assert!(
+                        pipe.logits(invalid, half, &k, &query, &ids, &mut logits)
+                            .is_err()
+                    );
+                    assert!(
+                        pipe.partial(invalid, half, &v, &logits, &ids, &mut output)
+                            .is_err()
+                    );
+                }
+            }
+            d.run(&[pipe
+                .logits([n, cap], half, &k, &query, &ids, &mut logits)
+                .unwrap()])
+                .unwrap();
+            d.run(&[pipe
+                .partial([n, cap], half, &v, &logits, &ids, &mut output)
+                .unwrap()])
+                .unwrap();
+            let mut max_error = 0f64;
+            for (head, raw) in q
+                .as_chunks::<256>()
+                .0
+                .iter()
+                .zip(output.as_bytes().as_chunks::<{ 258 * 4 }>().0.iter())
+            {
+                let ys = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b) as f64)
+                    .collect::<Vec<_>>();
+                assert!(ys.iter().all(|v| v.is_finite()) && ys[257] >= 1.);
+                let scores = selected
+                    .iter()
+                    .map(|&i| {
+                        head.iter()
+                            .zip(&wide[i as usize])
+                            .map(|(&x, &y)| x as f64 * y as f64)
+                            .sum::<f64>()
+                            / 16.
+                    })
+                    .collect::<Vec<_>>();
+                let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut sums = [0f64; 256];
+                let mut total = 0.;
+                for (&i, z) in selected.iter().zip(scores) {
+                    let p = (z - peak).exp();
+                    total += p;
+                    for (dst, &x) in sums.iter_mut().zip(&wide[i as usize][256..512]) {
+                        *dst += p * x as f64;
+                    }
+                }
+                assert!((ys[256] - peak).abs() < 1e-5 && (ys[257] / total - 1.).abs() < 1e-5);
+                for (j, &x) in sums.iter().enumerate() {
+                    max_error = max_error.max((x / total - ys[j] / ys[257]).abs());
+                }
+            }
+            eprintln!("half={half} selected={n} max_error={max_error}");
+            assert!(max_error < 1e-5);
+        }
+    }
+}

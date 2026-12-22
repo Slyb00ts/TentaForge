@@ -8136,14 +8136,22 @@ impl NanoDelta {
 
 /// Score one normalized query against a compact local prefix of Nano index keys.
 pub struct NanoIndex {
+    logits: MetalPipeline,
+    partial: MetalPipeline,
     pipeline: MetalPipeline,
 }
 
 impl NanoIndex {
     pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
-        let library = device.compile(include_str!("nano_index.metal"))?;
+        let library = device.compile(concat!(
+            include_str!("nano_index.metal"),
+            "\n",
+            include_str!("nano_attention.metal")
+        ))?;
         Ok(Self {
             pipeline: device.pipeline(&library, "nano_index_f32")?,
+            logits: device.pipeline(&library, "nano_logits")?,
+            partial: device.pipeline(&library, "nano_partial")?,
         })
     }
 
@@ -8178,6 +8186,86 @@ impl NanoIndex {
             ],
             [count, 1, 1],
             [fixed_threads(&self.pipeline, SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+}
+
+/// Paired score and value passes over selected local target or prediction rows.
+/// Empty ranks do not dispatch. Keep the same rows and dimensions for both
+/// passes and reject nonfinite summaries or nonpositive masses before merging.
+impl NanoIndex {
+    fn args(
+        [count, capacity]: [u32; 2],
+        half: bool,
+        plane: &MetalBuffer,
+        rows: &MetalBuffer,
+        scores: &MetalBuffer,
+    ) -> Result<Vec<u8>, MetalError> {
+        if !(1..=1 << 20).contains(&capacity) || !(1..=capacity.min(2048)).contains(&count) {
+            return Err(MetalError::InvalidShape {
+                kernel: "nano_partial",
+                reason: "invalid Nano local selection or plane capacity".into(),
+            });
+        }
+        at_least(
+            "plane",
+            plane.byte_len(),
+            capacity as usize * if half { 512 } else { 256 },
+        )?;
+        at_least("rows", rows.byte_len(), count as usize * 4)?;
+        at_least("scores", scores.byte_len(), count as usize * 16 * 4)?;
+        Ok(words(&[count, capacity, u32::from(half), 0]))
+    }
+
+    /// The shape is [selected count, plane capacity]. Half selects MTP storage.
+    pub fn logits<'a>(
+        &'a self,
+        shape: [u32; 2],
+        half: bool,
+        keys: &'a MetalBuffer,
+        queries: &'a MetalBuffer,
+        rows: &'a MetalBuffer,
+        scores: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let args = Self::args(shape, half, keys, rows, scores)?;
+        at_least("queries", queries.byte_len(), 16 * 256 * 4)?;
+        Ok(MetalDispatch::checked(
+            &self.logits,
+            vec![
+                MetalBinding::Read(keys),
+                MetalBinding::Read(queries),
+                MetalBinding::Read(rows),
+                MetalBinding::Write(scores),
+                MetalBinding::Inline(args),
+            ],
+            [shape[0] as usize, 16, 1],
+            [fixed_threads(&self.logits, SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// Return 256 weighted sums followed by a peak and mass for each of 16 heads.
+    pub fn partial<'a>(
+        &'a self,
+        shape: [u32; 2],
+        half: bool,
+        values: &'a MetalBuffer,
+        scores: &'a MetalBuffer,
+        rows: &'a MetalBuffer,
+        out: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let args = Self::args(shape, half, values, rows, scores)?;
+        at_least("out", out.byte_len(), 16 * 258 * 4)?;
+        Ok(MetalDispatch::checked(
+            &self.partial,
+            vec![
+                MetalBinding::Read(values),
+                MetalBinding::Read(scores),
+                MetalBinding::Read(rows),
+                MetalBinding::Write(out),
+                MetalBinding::Inline(args),
+            ],
+            [16, 1, 1],
+            [fixed_threads(&self.partial, 256)?, 1, 1],
         ))
     }
 }
