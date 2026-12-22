@@ -63,7 +63,9 @@ pub fn write() -> String {
         ));
     }
     out.line("s_mov_b32 exec_lo, 1");
-    activation(&mut out);
+    out.line("s_cmp_eq_u32 s24, 0");
+    out.line("s_cbranch_scc1 .Lstore");
+    activation(&mut out, 3, 4);
     out.label(".Lstore");
     out.line("global_store_dword v1, v3, s[8:9]");
     out.line("s_wait_storecnt 0x0");
@@ -94,11 +96,11 @@ fn advance(out: &mut Source, weights: usize, inputs: usize) {
     out.line("s_addc_u32 s7, s7, 0");
 }
 
-fn load(out: &mut Source, kind: &str, to: usize, lane: usize, base: &str, at: usize) {
-    let to = if kind == "dwordx4" {
-        format!("v[{to}:{}]", to + 3)
-    } else {
-        format!("v{to}")
+pub(super) fn load(out: &mut Source, kind: &str, to: usize, lane: usize, base: &str, at: usize) {
+    let to = match kind {
+        "dwordx4" => format!("v[{to}:{}]", to + 3),
+        "dwordx2" => format!("v[{to}:{}]", to + 1),
+        _ => format!("v{to}"),
     };
     let offset = if at == 0 {
         String::new()
@@ -255,7 +257,14 @@ v_and_or_b32 v8, v7, s29, v8",
 
 // One FP16 half times an FP32 factor, plus an FP32 term, rounded once to FP32.
 // A term of -0.0 leaves the product as it is, with the sign of a zero.
-fn widen(out: &mut Source, to: usize, pair: usize, half: usize, factor: usize, term: usize) {
+pub(super) fn widen(
+    out: &mut Source,
+    to: usize,
+    pair: usize,
+    half: usize,
+    factor: usize,
+    term: usize,
+) {
     out.line(&format!(
         "v_fma_mix_f32 v{to}, v{pair}, v{factor}, v{term} op_sel:[{half},0,0] op_sel_hi:[1,0,0]"
     ));
@@ -438,33 +447,36 @@ v_and_or_b32 v42, v9, 0x0f0f0f0f, v8",
     );
 }
 
-// The feed-forward activation of one row sum, in lane 0. The series serves
-// tanh below 0.25 and the exponential the rest. A NaN stays a NaN.
-fn activation(out: &mut Source) {
+// The feed-forward activation of the row sums in v{sum}, a sum in each active lane. The series
+// serves tanh below 0.25 and the exponential the rest. A NaN stays a NaN. v{free} to v{free + 7}
+// are overwritten.
+pub(super) fn activation(out: &mut Source, sum: usize, free: usize) {
+    let [zero, x, square, series, power, above, below, ratio] =
+        std::array::from_fn(|i| format!("v{}", free + i));
     ops(
         out,
-        "s_cmp_eq_u32 s24, 0
-s_cbranch_scc1 .Lstore
-v_mov_b32 v4, 0
-v_maximum_f32 v3, v3, v4
-v_mul_f32 v5, 0x3d800000, v3
-v_mul_f32 v8, 0xc038aa3b, v5
-v_exp_f32 v8, v8
-v_mul_f32 v6, v5, v5
-v_mov_b32 v7, 0x3cb327a4
-v_fma_f32 v7, v7, v6, 0xbd5d0dd1
-v_sub_f32 v9, 1.0, v8
-v_add_f32 v10, 1.0, v8
-v_rcp_f32 v10, v10
-v_fma_f32 v7, v7, v6, 0x3e088889
-v_fma_f32 v7, v7, v6, 0xbeaaaaab
-v_fma_f32 v7, v7, v6, 1.0
-v_mul_f32 v7, v7, v5
-v_mul_f32 v11, v9, v10
-v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
-v_cndmask_b32 v3, v11, v7, vcc_lo
-v_mul_f32 v3, 0x41800000, v3
-v_mul_f32 v3, v3, v3",
+        &format!(
+            "v_mov_b32 {zero}, 0
+v_maximum_f32 v{sum}, v{sum}, {zero}
+v_mul_f32 {x}, 0x3d800000, v{sum}
+v_mul_f32 {power}, 0xc038aa3b, {x}
+v_exp_f32 {power}, {power}
+v_mul_f32 {square}, {x}, {x}
+v_mov_b32 {series}, 0x3cb327a4
+v_fma_f32 {series}, {series}, {square}, 0xbd5d0dd1
+v_sub_f32 {above}, 1.0, {power}
+v_add_f32 {below}, 1.0, {power}
+v_rcp_f32 {below}, {below}
+v_fma_f32 {series}, {series}, {square}, 0x3e088889
+v_fma_f32 {series}, {series}, {square}, 0xbeaaaaab
+v_fma_f32 {series}, {series}, {square}, 1.0
+v_mul_f32 {series}, {series}, {x}
+v_mul_f32 {ratio}, {above}, {below}
+v_cmp_gt_f32 vcc_lo, 0x3e800000, {x}
+v_cndmask_b32 v{sum}, {ratio}, {series}, vcc_lo
+v_mul_f32 v{sum}, 0x41800000, v{sum}
+v_mul_f32 v{sum}, v{sum}, v{sum}"
+        ),
     );
 }
 
@@ -623,7 +635,7 @@ s_cbranch_scc1 .Lkblock",
     );
 }
 
-fn ops(out: &mut Source, body: &str) {
+pub(super) fn ops(out: &mut Source, body: &str) {
     for op in body.lines() {
         out.line(op);
     }

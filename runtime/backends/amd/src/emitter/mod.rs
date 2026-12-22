@@ -337,6 +337,7 @@ mod nano_delta;
 mod nano_index;
 mod nano_partial;
 mod nano_product;
+mod nano_product_tiles;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
 mod nvfp4_gemm_f16_t1;
@@ -820,6 +821,7 @@ pub enum Instruction {
     NanoPartialProgram,
     NanoIndexProgram,
     NanoProductProgram,
+    NanoProductTilesProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
@@ -9317,6 +9319,10 @@ impl Emitter {
                 output.extend_from_slice(&nano_product::program());
                 return Ok(());
             }
+            Instruction::NanoProductTilesProgram => {
+                output.extend_from_slice(&nano_product_tiles::program());
+                return Ok(());
+            }
             Instruction::DeltaRuleProgram => {
                 output.extend_from_slice(&delta_rule::program());
                 return Ok(());
@@ -11558,6 +11564,9 @@ impl Emitter {
     pub fn emit_nano_product(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_product(self)
     }
+    pub fn emit_nano_product_tiles(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_product_tiles(self)
+    }
 
     pub fn emit_delta_rule(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_rule(self)
@@ -13436,6 +13445,9 @@ fn nano_index_program() -> [Instruction; 1] {
 }
 fn nano_product_program() -> [Instruction; 1] {
     [Instruction::NanoProductProgram]
+}
+fn nano_product_tiles_program() -> [Instruction; 1] {
+    [Instruction::NanoProductTilesProgram]
 }
 
 fn delta_rule_program() -> [Instruction; 1] {

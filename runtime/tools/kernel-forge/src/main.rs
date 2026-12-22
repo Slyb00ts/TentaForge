@@ -18,7 +18,7 @@ kernel-forge --check <asm-directory> <emitter-directory>
 kernel-forge --emit <kernel> <asm-directory> <emitter-directory> <module>\nkernel-forge --adopt <hand-written.s> <emitter-directory> <module>
 
 Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, rotary-imrope,
-         head-norm-rotary, conv-causal, nano-delta, nano-product, delta-rule,
+         head-norm-rotary, conv-causal, nano-delta, nano-product, nano-product-tiles, delta-rule,
          attention-wide, attention-wide-tiled, attention-wide-rows, attention-flash,
          attention-decode-fused, attention-decode-rows, gemm-q4, gemm-q6,
          gemm-q8, gemm-nvfp4, a -t1 variant of each matrix product for a single-token step,
@@ -511,6 +511,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "nano-index" => (kernels::nano_index::write(), "nano_index_gfx1201_v1.s"),
         "nano-partial" => (kernels::nano_partial::write(), "nano_partial_gfx1201_v1.s"),
         "nano-product" => (kernels::nano_product::write(), "nano_product_gfx1201_v1.s"),
+        "nano-product-tiles" => (
+            kernels::nano_product_tiles::write(),
+            "nano_product_tiles_gfx1201_v1.s",
+        ),
         "delta-rule" => (kernels::recurrence::delta_rule(), "delta_rule_gfx1201_v1.s"),
         "delta-rule-sigmoid" => (
             kernels::recurrence::delta_rule_sigmoid(),
@@ -1694,6 +1698,7 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-index", "nano_index"),
     ("nano-partial", "nano_partial"),
     ("nano-product", "nano_product"),
+    ("nano-product-tiles", "nano_product_tiles"),
     ("delta-rule", "delta_rule"),
     ("delta-rule-sigmoid", "delta_rule_sigmoid"),
     ("delta-rule-f16", "delta_rule_f16"),

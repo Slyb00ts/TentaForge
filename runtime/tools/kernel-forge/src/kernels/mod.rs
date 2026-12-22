@@ -66,6 +66,7 @@ pub mod nano_delta;
 pub mod nano_index;
 pub mod nano_partial;
 pub mod nano_product;
+pub mod nano_product_tiles;
 pub mod norm_row;
 pub mod phases;
 pub mod post_norm;

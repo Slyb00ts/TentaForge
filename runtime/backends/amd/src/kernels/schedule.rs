@@ -6731,6 +6731,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoPartial
         | Program::NanoIndex
         | Program::NanoProduct
+        | Program::NanoProductTiles
         | Program::DeltaRule
         | Program::DeltaRuleSigmoid
         | Program::DeltaRuleF16

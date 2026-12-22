@@ -32,11 +32,13 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 274] = [
+pub const COMPARED_ELSEWHERE: [&str; 275] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // examples/nano-product.rs exercises the four Nano matrix formats.
     "NanoProduct",
+    // TF-P02-142 amd172: compared with NanoProduct word by word, on made-up blocks and on the model.
+    "NanoProductTiles",
     // The separate Nano attention probe checks both cache formats and invalid positions.
     "NanoPartial",
     // TF-P02-142 sparse/amd.rs compares each visible score and a poisoned tail.

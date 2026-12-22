@@ -191,7 +191,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 193 * 65_536; // Includes Nano sparse attention, 342 slots.
+pub const CODE_BYTES: u64 = 193 * 65_536; // Includes the Nano programs, 343 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1159,11 +1159,14 @@ pub enum Program {
     NanoProduct,
     NanoPartial,
     NanoIndex,
+    /// `NanoProduct` for four matrix rows and eight token rows a wave, over a table of tiles. A
+    /// result has the bits `NanoProduct` gives for its row alone.
+    NanoProductTiles,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 342;
+    pub const COUNT: usize = 343;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1513,6 +1516,7 @@ impl Program {
         Self::NanoProduct,
         Self::NanoPartial,
         Self::NanoIndex,
+        Self::NanoProductTiles,
     ];
 
     /// Where this program's descriptor sits.
@@ -1683,6 +1687,7 @@ impl Program {
             Self::NanoProduct => "emit_nano_product",
             Self::NanoPartial => "emit_nano_partial",
             Self::NanoIndex => "emit_nano_index",
+            Self::NanoProductTiles => "emit_nano_product_tiles",
             Self::DeltaRule => "emit_delta_rule",
             Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
@@ -2079,6 +2084,7 @@ impl Program {
             Self::NanoProduct => emitter.emit_nano_product(),
             Self::NanoPartial => emitter.emit_nano_partial(),
             Self::NanoIndex => emitter.emit_nano_index(),
+            Self::NanoProductTiles => emitter.emit_nano_product_tiles(),
             Self::DeltaRule => emitter.emit_delta_rule(),
             Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
@@ -2485,6 +2491,7 @@ impl Program {
             Self::NanoProduct => Some("nano_product_gfx1201_v1.s"),
             Self::NanoPartial => Some("nano_partial_gfx1201_v1.s"),
             Self::NanoIndex => Some("nano_index_gfx1201_v1.s"),
+            Self::NanoProductTiles => Some("nano_product_tiles_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
             Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
@@ -2890,6 +2897,7 @@ impl Program {
             Self::NanoProduct => 32,
             Self::NanoPartial => 32,
             Self::NanoIndex => 32,
+            Self::NanoProductTiles => 32,
             Self::DeltaRule => 128,
             Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
@@ -3249,6 +3257,7 @@ impl Program {
             Self::NanoProduct => 0,
             Self::NanoPartial => 0,
             Self::NanoIndex => 0,
+            Self::NanoProductTiles => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,
