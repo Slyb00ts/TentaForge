@@ -7,8 +7,12 @@
 use crate::routed::ranks_above;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS as EXPERTS};
 
+mod crew;
 mod rows;
-pub use rows::{prompt_cuts, route_rows, routed_rows, target_rows};
+pub use crew::{Alone, Crew, hand_out};
+pub use rows::{
+    RowOperators, RowSpace, advance_rows, prompt_cuts, route_rows, routed_rows, target_rows,
+};
 
 const PICKS: usize = 10;
 const LATENT: usize = 768;
@@ -292,7 +296,8 @@ pub fn mtp_hidden<'a, E>(
 }
 
 /// Weight one row's picks in gate order, then normalize the complete sum once.
-fn normalized_latent(
+#[must_use]
+pub fn normalized_latent(
     weights: &[f32; PICKS],
     ordered: &[&[f32]; PICKS],
     gain: &[f32],

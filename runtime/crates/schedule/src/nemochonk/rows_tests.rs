@@ -339,70 +339,93 @@ fn step(table: &Table, seat: &mut Seat) -> Vec<f32> {
 
 /// One block of the layer-major schedule. Returns the requested rows.
 fn block(
+    space: Option<&mut RowSpace>,
     table: &Table,
     seat: &mut Seat,
     rows: usize,
     readout: Range<usize>,
     fault: Fault,
 ) -> Vec<f32> {
-    let hidden = target_rows(
-        &embed(seat.position..seat.position + rows),
-        readout,
-        |id, key| {
-            let row = table.get(&(id.unwrap_or(LAYERS), key));
-            row.map(Vec::as_slice).ok_or("vector")
-        },
-        |id, sparse, x, wanted| Ok(seat.attend(id, sparse, x, wanted, fault)),
-        |id, x, shortcut| {
-            let shared = dense(id, x);
-            let Some(route) = shortcut else {
-                return Ok(shared);
+    let input = embed(seat.position..seat.position + rows);
+    let vector = |id: Option<usize>, key: &'static str| {
+        let row = table.get(&(id.unwrap_or(LAYERS), key));
+        row.map(Vec::as_slice).ok_or("vector")
+    };
+    let attention = |id, sparse, x: &[f32], wanted| Ok(seat.attend(id, sparse, x, wanted, fault));
+    let feed_forward = |id, x: &[f32], shortcut: Option<&[f32]>| {
+        let shared = dense(id, x);
+        let Some(route) = shortcut else {
+            return Ok(shared);
+        };
+        let scores = product(10 * id + 5, EXPERTS, STREAM_WIDTH, route);
+        let latents = product(10 * id + 6, LATENT, STREAM_WIDTH, route);
+        let bias = &table[&(id, "exp_probs_b.bias")];
+        let (mut weights, mut plan) = route_rows(&scores, bias, 3).ok_or("route")?;
+        let mut outputs = Vec::new();
+        for work in &plan.work {
+            let positions = work.first as usize..(work.first + work.count) as usize;
+            let inputs = plan.order[positions]
+                .iter()
+                .flat_map(|&slot| &latents[slot as usize / PICKS * LATENT..][..LATENT])
+                .copied()
+                .collect::<Vec<_>>();
+            outputs.extend(expert(id, work.expert as usize, &inputs));
+        }
+        if fault == Fault::ExpertOrder {
+            for (slots, weights) in plan
+                .slot_of
+                .as_chunks_mut::<PICKS>()
+                .0
+                .iter_mut()
+                .zip(&mut weights)
+            {
+                let mut pairs = slots.iter().copied().zip(*weights).collect::<Vec<_>>();
+                pairs.sort_by_key(|pair| pair.0);
+                for (i, (slot, weight)) in pairs.into_iter().enumerate() {
+                    (slots[i], weights[i]) = (slot, weight);
+                }
+            }
+            // Isolate summation order while keeping the permutation valid.
+            for (slot, &position) in plan.slot_of.iter().enumerate() {
+                plan.order[position as usize] = slot as u32;
+            }
+        }
+        routed_rows(
+            &weights,
+            &plan,
+            &outputs,
+            &table[&(id, "ffn_routed_norm.weight")],
+            shared,
+            |x| Ok(product(10 * id + 7, STREAM_WIDTH, LATENT, x)),
+            || "routed",
+        )
+    };
+    let hidden = match space {
+        Some(space) => {
+            let mut operators = Owned {
+                attention,
+                feed_forward,
+                answer: Vec::new(),
             };
-            let scores = product(10 * id + 5, EXPERTS, STREAM_WIDTH, route);
-            let latents = product(10 * id + 6, LATENT, STREAM_WIDTH, route);
-            let bias = &table[&(id, "exp_probs_b.bias")];
-            let (mut weights, mut plan) = route_rows(&scores, bias, 3).ok_or("route")?;
-            let mut outputs = Vec::new();
-            for work in &plan.work {
-                let positions = work.first as usize..(work.first + work.count) as usize;
-                let inputs = plan.order[positions]
-                    .iter()
-                    .flat_map(|&slot| &latents[slot as usize / PICKS * LATENT..][..LATENT])
-                    .copied()
-                    .collect::<Vec<_>>();
-                outputs.extend(expert(id, work.expert as usize, &inputs));
-            }
-            if fault == Fault::ExpertOrder {
-                for (slots, weights) in plan
-                    .slot_of
-                    .as_chunks_mut::<PICKS>()
-                    .0
-                    .iter_mut()
-                    .zip(&mut weights)
-                {
-                    let mut pairs = slots.iter().copied().zip(*weights).collect::<Vec<_>>();
-                    pairs.sort_by_key(|pair| pair.0);
-                    for (i, (slot, weight)) in pairs.into_iter().enumerate() {
-                        (slots[i], weights[i]) = (slot, weight);
-                    }
-                }
-                // Isolate summation order while keeping the permutation valid.
-                for (slot, &position) in plan.slot_of.iter().enumerate() {
-                    plan.order[position as usize] = slot as u32;
-                }
-            }
-            routed_rows(
-                &weights,
-                &plan,
-                &outputs,
-                &table[&(id, "ffn_routed_norm.weight")],
-                shared,
-                |x| Ok(product(10 * id + 7, STREAM_WIDTH, LATENT, x)),
-                || "routed",
+            advance_rows(
+                &Scattered,
+                space,
+                &input,
+                readout,
+                vector,
+                &mut operators,
+                || "invalid",
             )
-        },
-        || "invalid",
-    )
+        }
+        None => target_rows(
+            &input,
+            readout,
+            vector,
+            attention,
+            feed_forward,
+            || "invalid",
+        ),
+    }
     .unwrap();
     seat.position += rows;
     hidden
@@ -442,7 +465,14 @@ impl Oracle {
 
     /// Write the prompt from `seated` one-row steps on, then decode. `true`
     /// when every readout, both states and the decoded rows keep their bits.
-    fn agrees(&self, seated: usize, most: usize, headless: bool, fault: Fault) -> bool {
+    fn agrees(
+        &self,
+        mut space: Option<RowSpace>,
+        seated: usize,
+        most: usize,
+        headless: bool,
+        fault: Fault,
+    ) -> bool {
         let mut seat = Seat::new();
         for _ in 0..seated {
             step(&self.table, &mut seat);
@@ -456,7 +486,14 @@ impl Oracle {
                 (true, false) => 0..0,
                 (true, true) => rows - 1..rows,
             };
-            let hidden = block(&self.table, &mut seat, rows, readout.clone(), fault);
+            let hidden = block(
+                space.as_mut(),
+                &self.table,
+                &mut seat,
+                rows,
+                readout.clone(),
+                fault,
+            );
             assert_eq!(hidden.len(), readout.len() * STREAM_WIDTH);
             for (row, at) in hidden.as_chunks::<STREAM_WIDTH>().0.iter().zip(readout) {
                 same &= bits(row) == self.hidden[cut.start + at];
@@ -474,6 +511,10 @@ impl Oracle {
 fn every_cut_keeps_the_bits_of_one_row_steps_and_every_defect_shows() {
     use Fault::{ExpertOrder, Future, Headless, History, None, Reversed, Threshold};
     let oracle = Oracle::new();
+    // A headless two-part block crosses the selection threshold. Reuse its
+    // storage for the short tail, compare both state planes and continue decoding.
+    assert!(oracle.agrees(Some(RowSpace::default()), 0, ABREAST + 1, true, None));
+    assert!(oracle.agrees(Some(RowSpace::default()), 0, PROMPT, false, None));
     let cases = [
         // One-row blocks, cuts across the lags and across the top-k threshold.
         (0, 1, false, None),
@@ -495,7 +536,8 @@ fn every_cut_keeps_the_bits_of_one_row_steps_and_every_defect_shows() {
     std::thread::scope(|scope| {
         let runs = cases.map(|(seated, most, headless, fault)| {
             let oracle = &oracle;
-            let run = scope.spawn(move || oracle.agrees(seated, most, headless, fault));
+            let run =
+                scope.spawn(move || oracle.agrees(Option::None, seated, most, headless, fault));
             (run, (seated, most, headless, fault))
         });
         for (run, case) in runs {
@@ -698,4 +740,163 @@ fn a_block_reduction_refuses_wrong_shapes_before_it_expands() {
     assert_eq!(call(&outputs, &gain, shared, Some(1)), Err("invalid"));
     let bad = vec![f32::NAN; 2 * STREAM_WIDTH];
     assert_eq!(call(&outputs, &gain, bad, whole), Err("invalid"));
+}
+
+/// Starts a thread for every task, the last task first.
+struct Scattered;
+
+impl Crew for Scattered {
+    fn each(&self, tasks: usize, work: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|scope| {
+            for task in (0..tasks).rev() {
+                scope.spawn(move || work(task));
+            }
+        });
+    }
+}
+
+/// Takes every task but the first.
+struct Late;
+
+impl Crew for Late {
+    fn each(&self, tasks: usize, work: &(dyn Fn(usize) + Sync)) {
+        (1..tasks).for_each(work);
+    }
+}
+
+/// Operators without a state, each row on its own.
+fn plain_attention(layer: usize, x: &[f32]) -> Vec<f32> {
+    let shift = 0.01 * layer as f32;
+    x.iter().map(|v| 0.7 * v + shift).collect()
+}
+
+fn plain_forward(y: &[f32], shortcut: Option<&[f32]>) -> Vec<f32> {
+    match shortcut {
+        Some(shortcut) => y.iter().zip(shortcut).map(|(a, b)| a - 0.4 * b).collect(),
+        None => y.iter().map(|v| 1.25 * v).collect(),
+    }
+}
+
+/// The plain operators over a block. `spoiled` names a word of one layer's attention that is no number.
+struct Plain {
+    spoiled: Option<(usize, usize)>,
+    answer: Vec<f32>,
+}
+
+impl RowOperators<&'static str> for Plain {
+    fn attention(&mut self, layer: usize, _: bool, x: &[f32]) -> Result<&[f32], &'static str> {
+        self.answer = plain_attention(layer, x);
+        if let Some((_, word)) = self.spoiled.filter(|&(at, _)| at == layer) {
+            self.answer[word] = f32::NAN;
+        }
+        Ok(&self.answer)
+    }
+    fn feed_forward(
+        &mut self,
+        _: usize,
+        y: &[f32],
+        shortcut: Option<&[f32]>,
+    ) -> Result<&[f32], &'static str> {
+        self.answer = plain_forward(y, shortcut);
+        Ok(&self.answer)
+    }
+}
+
+/// One space serves blocks of any size in turn. Every row keeps the bits of its one-row step, on one thread and
+/// on many, and one word that is no number refuses the block wherever its row lies.
+#[test]
+fn a_crew_and_a_used_space_keep_the_bits_of_one_row_steps() {
+    let table = gains();
+    let vector = |id: Option<usize>, key: &'static str| {
+        let row = table.get(&(id.unwrap_or(LAYERS), key));
+        row.map(Vec::as_slice).ok_or("vector")
+    };
+    let most = 2 * ABREAST + 1;
+    let embeddings = embed(0..most);
+    let known = embeddings
+        .as_chunks::<STREAM_WIDTH>()
+        .0
+        .iter()
+        .map(|row| {
+            let hidden = target_hidden(
+                row,
+                vector,
+                |id, _, x| Ok(plain_attention(id, x)),
+                |_, y, shortcut| Ok(plain_forward(y, shortcut)),
+                || "invalid",
+            );
+            bits(&hidden.unwrap())
+        })
+        .collect::<Vec<_>>();
+    let mut space = RowSpace::default();
+    for rows in [most, 1, ABREAST - 1, ABREAST, ABREAST + 1, most] {
+        let mut run = |scattered: bool, readout: Range<usize>, spoiled| {
+            let block = &embeddings[..rows * STREAM_WIDTH];
+            let answer = Vec::new();
+            let mut plain = Plain { spoiled, answer };
+            let (space, plain, invalid) = (&mut space, &mut plain, || "invalid");
+            if scattered {
+                advance_rows(&Scattered, space, block, readout, vector, plain, invalid)
+            } else {
+                advance_rows(&Alone, space, block, readout, vector, plain, invalid)
+            }
+        };
+        for scattered in [false, true] {
+            let hidden = run(scattered, 0..rows, None).unwrap();
+            assert_eq!(bits(&hidden), known[..rows].concat(), "{rows} rows");
+            let last = run(scattered, rows - 1..rows, None).unwrap();
+            assert_eq!(bits(&last), known[rows - 1], "the last of {rows} rows");
+            for (layer, word) in [(0, 0), (LAYERS - 1, rows * STREAM_WIDTH - 1)] {
+                let refused = run(scattered, 0..0, Some((layer, word)));
+                assert_eq!(refused, Err("invalid"), "{rows} rows, layer {layer}");
+            }
+        }
+    }
+    let mut plain = Plain {
+        spoiled: None,
+        answer: Vec::new(),
+    };
+    let block = &embeddings[..STREAM_WIDTH];
+    let skipped = advance_rows(
+        &Late,
+        &mut space,
+        block,
+        0..1,
+        vector,
+        &mut plain,
+        || "invalid",
+    );
+    assert_eq!(skipped, Err("invalid"));
+}
+
+#[test]
+fn every_part_is_handed_out_once_or_refused() {
+    for parts in [0, 1, 2, 9] {
+        let mut words = vec![0; 3 * parts];
+        let fill = |part: usize, words: &mut [usize]| {
+            words.iter_mut().for_each(|word| *word += part + 1);
+            Some(())
+        };
+        assert!(hand_out(&Alone, words.chunks_mut(3), fill).is_some());
+        assert!(hand_out(&Scattered, words.chunks_mut(3), fill).is_some());
+        assert!(words.iter().enumerate().all(|(i, &w)| w == 2 * (i / 3 + 1)));
+        let refused = hand_out(&Scattered, 0..parts, |_, part| {
+            (part + 1 != parts).then_some(())
+        });
+        assert_eq!(refused.is_none(), parts > 0);
+        let skipped = hand_out(&Late, 0..parts, |_, _| Some(()));
+        assert_eq!(skipped.is_none(), parts > 0);
+    }
+}
+
+#[test]
+fn row_space_stays_inside_the_largest_block() {
+    let mut space = super::RowSpace::default();
+    for count in [255, 256, 1, 256] {
+        let width = super::STREAM_WIDTH;
+        space.prepare(count * width).unwrap();
+        assert!(space.streams.capacity() <= 3 * 256 * width);
+        assert!(space.read.capacity() <= 256 * width);
+        assert!(space.shortcut.capacity() <= 256 * width);
+    }
 }
