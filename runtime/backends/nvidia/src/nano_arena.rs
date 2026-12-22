@@ -171,6 +171,66 @@ impl NanoArenas {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "reads the retained Nano Q3 target"]
+    fn manifest_reservation_checks_every_rank_and_host_before_upload() {
+        use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
+        use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
+        let path = std::path::Path::new(tenta_test_models::path(
+            "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+        ));
+        let schema = ManifestProducer::decoder_binding_schema().unwrap();
+        let mut original = OriginalModelProduction::prepare(
+            tenta_serving::moe_artifact::RoutedEngine::Declared,
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::NVIDIA_REALIZATION_ID,
+                WeightBridges::NONE,
+            ),
+        );
+        assert!(ManifestProducer::admit_and_produce(
+            &mut original,
+            path,
+            &schema
+        ));
+        let manifest = original.produced().unwrap().manifest();
+        let modes = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
+            PrecisionRoleRepr::request(
+                role,
+                PrecisionRoleRepr::REQUIRED,
+                tenta_core_types::encoding_code::PLAN_FP8_E4M3,
+                [0; 4],
+            )
+        });
+        let mut plan = NanoSeatPlan {
+            requested: modes.to_vec(),
+            effective: modes.to_vec(),
+            capacity: 128,
+            verification: true,
+        };
+        for ranks in [1, 2, 4] {
+            let (limits, host) = plan
+                .required_bytes(manifest, &vec![u64::MAX; ranks], u64::MAX)
+                .unwrap();
+            assert_eq!(limits.len(), ranks);
+            assert_eq!(
+                plan.required_bytes(manifest, &limits, host).unwrap(),
+                (limits.clone(), host)
+            );
+            assert!(plan.required_bytes(manifest, &limits, host - 1).is_err());
+            for rank in 0..ranks {
+                let mut short = limits.clone();
+                short[rank] -= 1;
+                assert!(plan.required_bytes(manifest, &short, host).is_err());
+            }
+            plan.verification = false;
+            let (plain, plain_host) = plan.required_bytes(manifest, &limits, host).unwrap();
+            assert!(plain[0] < limits[0]);
+            assert_eq!(plain[1..], limits[1..]);
+            assert_eq!(plain_host, host);
+            plan.verification = true;
+        }
+    }
+
+    #[test]
     fn charge_each_rank_before_allocating_any_arena() {
         let g = CLASS_GRANULE;
         let sizes = [g + 1, 2 * g, 1];
@@ -206,6 +266,44 @@ pub struct NanoSeatPlan {
     pub verification: bool,
     pub requested: Vec<PrecisionRoleRepr>,
     pub effective: Vec<PrecisionRoleRepr>,
+}
+
+impl NanoSeatPlan {
+    /// Estimate per-rank device bytes and host vector bytes for this target and seat.
+    /// Refuse if any allowance is too small. The estimate excludes modules, driver
+    /// overhead and transfer buffers. It allocates no device memory and does not
+    /// authenticate the artifact. Upload repeats the checks with verified metadata.
+    pub fn required_bytes(
+        &self,
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+        host: u64,
+    ) -> Result<(Vec<u64>, u64), EngineError> {
+        let layout = NanoRankLayout::new(manifest, limits).map_err(error)?;
+        let after_weights = debit(layout.arena_bytes(), limits)?;
+        let (after, free) = NanoSession::workspace(
+            manifest,
+            &after_weights,
+            host,
+            self.capacity,
+            self.verification,
+            (&self.requested, &self.effective),
+        )?;
+        let charges = limits
+            .iter()
+            .zip(after)
+            .map(|(&limit, left)| {
+                limit
+                    .checked_sub(left)
+                    .ok_or("Nano reservation exceeds limit")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((
+            charges,
+            host.checked_sub(free)
+                .ok_or("Nano host reservation exceeds limit")?,
+        ))
+    }
 }
 
 /// One authenticated transfer and its immutable reservation. No borrowed
