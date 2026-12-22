@@ -107,6 +107,7 @@ fn main() {
     }
     minimum_mxfp4_scale(&mut runner);
     indexed(&mut runner);
+    every_length(&mut runner);
 }
 
 // E8M0 byte zero is 2^-127, a subnormal FP32 operand. Scale a magnitude
@@ -220,17 +221,7 @@ fn indexed(runner: &mut DispatchRunner) {
             runner.submit(&[product]).unwrap();
             check_up(&got, &output.read_f32(0, 4).unwrap());
             for (row, values) in decoded.as_chunks::<512>().0.iter().enumerate() {
-                // Match the wave's FMA chain, then combine the two halves at each XOR distance.
-                let mut lanes = [0f32; 32];
-                for (i, (&a, &b)) in values.iter().zip(&x).enumerate() {
-                    lanes[i % 32] = a.mul_add(b, lanes[i % 32]);
-                }
-                for distance in [16, 8, 4, 2, 1] {
-                    for i in 0..distance {
-                        lanes[i] += lanes[i + distance];
-                    }
-                }
-                let expected = lanes[0];
+                let expected = wave_sum(values, &x);
                 if col == 513 {
                     let sequential = values.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>();
                     order_sensitive |= sequential != expected;
@@ -244,6 +235,114 @@ fn indexed(runner: &mut DispatchRunner) {
         order_sensitive,
         "fixture must distinguish the reduction order"
     );
+}
+
+// The wave's FMA chain in each lane, then the two halves at each XOR distance.
+fn wave_sum(values: &[f32], input: &[f32]) -> f32 {
+    let mut lanes = [0f32; 32];
+    for (i, (&a, &b)) in values.iter().zip(input).enumerate() {
+        lanes[i % 32] = a.mul_add(b, lanes[i % 32]);
+    }
+    for distance in [16, 8, 4, 2, 1] {
+        for i in 0..distance {
+            lanes[i] += lanes[i + distance];
+        }
+    }
+    lanes[0]
+}
+
+// Rows of 1 to 25 blocks of 32 values and of 1 to 5 blocks of 256 values, so that
+// every loop of the kernel ends at each of its places. The sums are inexact, so a
+// changed order shows in the bits.
+fn every_length(runner: &mut DispatchRunner) {
+    const ROWS: usize = 3;
+    let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+    let mut seed = 142_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 16
+    };
+    for (code, stride, width, most) in [
+        (0, 128, 32, 25),
+        (8, 34, 32, 25),
+        (30, 64, 32, 25),
+        (39, 17, 32, 25),
+        (12, 144, 256, 5),
+        (13, 176, 256, 5),
+        (14, 210, 256, 5),
+    ] {
+        let lookup = tenta_quant::packed_lanes::compile(&registry, code).unwrap_or(vec![0; 16]);
+        let mut map = runner.allocate_device(lookup.len() as u64).unwrap();
+        map.write(0, &lookup).unwrap();
+        for blocks in 1..=most {
+            let mut data = vec![0_u8; stride * blocks * ROWS];
+            for block in data.chunks_exact_mut(stride) {
+                match code {
+                    0 | 30 => {
+                        let bytes = stride / width;
+                        for value in block.chunks_exact_mut(bytes) {
+                            let f = (next() as f32 - 32767.5) / 50000.0;
+                            value.copy_from_slice(&f.to_le_bytes()[4 - bytes..]);
+                        }
+                    }
+                    _ => {
+                        for b in &mut *block {
+                            *b = next() as u8;
+                        }
+                        // FP16 scales from 0.25 to 0.5, E8M0 scales from 2^-7 to 1.
+                        let half = (0x3400 | (next() & 0x3ff) as u16).to_le_bytes();
+                        match code {
+                            39 => block[0] = 120 + (next() & 7) as u8,
+                            14 => block[208..].copy_from_slice(&half),
+                            _ => block[..2].copy_from_slice(&half),
+                        }
+                        if code == 12 || code == 13 {
+                            block[2..4].copy_from_slice(&half);
+                        }
+                    }
+                }
+            }
+            let x = (0..blocks * width)
+                .map(|_| (next() as f32 - 32767.5) / 9000.0)
+                .collect::<Vec<_>>();
+            let mut weights = runner.allocate_device(data.len() as u64).unwrap();
+            let mut input = runner.allocate_device(4 * x.len() as u64).unwrap();
+            let output = runner.allocate_device(4 * ROWS as u64).unwrap();
+            weights.write(0, &data).unwrap();
+            input
+                .write(
+                    0,
+                    &x.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+                )
+                .unwrap();
+            runner
+                .submit(&[Dispatch {
+                    program: Program::NanoProduct,
+                    barrier: true,
+                    workgroups: ROWS as u32,
+                    arguments: vec![
+                        (0, weights.va()),
+                        (8, input.va()),
+                        (16, output.va()),
+                        (24, blocks as u64 | (u64::from(code) << 32)),
+                        (32, map.va()),
+                    ],
+                }])
+                .unwrap();
+            let got = output.read_f32(0, ROWS).unwrap();
+            for (row, stored) in data.chunks_exact(stride * blocks).enumerate() {
+                let mut values = vec![0.; x.len()];
+                tenta_reference::nemochonk::decode_weight_row(&registry, code, stored, &mut values)
+                    .unwrap();
+                assert_eq!(
+                    got[row].to_bits(),
+                    wave_sum(&values, &x).to_bits(),
+                    "type={code} blocks={blocks} row={row}"
+                );
+            }
+        }
+        println!("code={code} rows={ROWS} lengths=1..={most} exact");
+    }
 }
 
 // Use the plain device result to isolate error in the up projection epilogue.

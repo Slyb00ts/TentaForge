@@ -6953,7 +6953,8 @@ fn nano_product_spec() -> ModuleSpec {
         kernel_abi_version: 1,
         kernarg_bytes: 40,
         // Preserve FP32 denormals on input and output for E8M0 scale byte zero.
-        compute_pgm_rsrc1: 0xe00f_0002,
+        // Six granules hold v0 to v46.
+        compute_pgm_rsrc1: 0xe00f_0005,
         source_bytes,
         program: nano_product_program().to_vec(),
     }
