@@ -44,6 +44,15 @@ struct Product {
 pub(super) const ROW_AT: usize = 0;
 pub(super) const SHORTCUT_AT: usize = 96 * 1024;
 
+/// Where the expert input of a pass of `tokens` rows lies in its scratch.
+pub(super) const fn shortcut_at(tokens: usize) -> usize {
+    if tokens == 1 {
+        SHORTCUT_AT
+    } else {
+        block::kept_at(tokens)
+    }
+}
+
 /// Scratch bytes of one routed row: the scores and the latent row, the shared
 /// activation, and the shared output. The reduced latent row takes the place
 /// of the consumed input and its expansion follows it.
@@ -460,9 +469,15 @@ impl NanoFeedForward {
         Ok(outputs)
     }
 
-    /// The full row at one scratch offset.
-    pub(super) fn row(&self, at: usize) -> Result<DeviceView<'_>, EngineError> {
-        Ok(self.scratch.view(at, ROW_BYTES)?)
+    /// The full rows of a pass at one offset of its scratch. A decode row and
+    /// a prompt block have separate ones.
+    pub(super) fn rows(&self, at: usize, tokens: usize) -> Result<DeviceView<'_>, EngineError> {
+        let scratch = if tokens == 1 {
+            &self.scratch
+        } else {
+            &self.block.scratch
+        };
+        Ok(scratch.view(at, tokens * ROW_BYTES)?)
     }
 
     /// Upload one full row to a scratch offset.

@@ -5,11 +5,10 @@
 // =============================================================================
 
 use super::super::{NanoArenas, error, products::PromptShape};
-use super::{MODEL, NanoOperators, Projection, context::SparseContext};
+use super::{MODEL, NanoOperators, context::SparseContext};
 use crate::engine::EngineError;
 use crate::nano_sparse::prediction::host_scratch;
 use crate::nano_state::NanoState;
-use std::cell::RefCell;
 use std::sync::Arc;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
@@ -391,59 +390,32 @@ impl NanoSession {
         Ok(logits)
     }
 
+    /// `evaluate` for the consecutive rows of one cut, layer by layer. A row
+    /// alone has no block programs and takes the decode road.
     fn prompt_slice(
         &mut self,
         tokens: &[u32],
         last: bool,
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        const H: usize = MODEL.hidden;
         if let [token] = *tokens {
             return Ok(self.evaluate(token as usize, last)?.1);
         }
-        let embeddings = self.ops.embedding_rows(tokens)?;
-        let vectors = self.ops.gains.clone();
-        let ops = RefCell::new(&mut self.ops);
-        let hidden = tenta_schedule::nemochonk::target_rows(
-            &embeddings,
-            tokens.len() - usize::from(last)..tokens.len(),
-            |layer, key| {
-                vectors
-                    .get(layer.unwrap_or(MODEL.layers))
-                    .and_then(|v| v.get(key))
-                    .map(Vec::as_slice)
-                    .ok_or_else(invalid)
-            },
-            |id, sparse, x, wanted| {
-                let mut op = ops.try_borrow_mut().map_err(error)?;
-                if wanted != (0..tokens.len()) || x.len() != tokens.len() * H {
-                    return Err(invalid());
-                }
+        let rows = tokens.len();
+        self.ops.open_rows(tokens)?;
+        for id in 0..MODEL.layers {
+            let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
+            self.ops.advance((id, false), |ops| {
                 if sparse {
-                    self.cache.attend_rows(&mut op, id, self.position, x)
+                    self.cache.attend_rows(ops, id, self.position, rows)
                 } else {
-                    op.recurrent_rows(id, &mut self.gdp, x)
+                    ops.queue_recurrent_rows(id, &self.gdp, rows)
                 }
-            },
-            |id, x, route| {
-                if x.len() != tokens.len() * H {
-                    return Err(invalid());
-                }
-                ops.try_borrow_mut()
-                    .map_err(error)?
-                    .feed_forward_rows(id, x, route)
-            },
-            invalid,
-        )?;
-        if !last {
-            return Ok(None);
+            })?;
+            if branch != 0 {
+                self.ops
+                    .advance((id, true), |ops| ops.queue_feed_forward_rows(id, rows))?;
+            }
         }
-        let mut scores =
-            ops.into_inner()
-                .products
-                .project(MODEL.layers, Projection::Logits, &hidden)?;
-        if scores.len() != 1 || scores[0].len() != MODEL.vocabulary {
-            return Err(invalid());
-        }
-        Ok(scores.pop())
+        self.ops.close_rows(last)
     }
 }

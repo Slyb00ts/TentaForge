@@ -156,19 +156,20 @@ impl SparseContext {
         Ok(Update { at, extra: None })
     }
 
-    /// The index queries and weights of the block at `first`. A row whose prefix needs no selection keeps zeros.
-    pub(super) fn index_rows(
+    /// The index queries and weights of the `tokens` rows at `first`, from the rows themselves and their index
+    /// weights where the index selects. A row whose prefix needs no selection keeps zeros. The start of the block
+    /// scratch is overwritten with the queries' input.
+    fn index_rows(
         &self,
         ops: &mut NanoOperators,
         id: usize,
-        first: usize,
-        x: &[f32],
+        [first, tokens]: [usize; 2],
+        select: Option<[Vec<f32>; 2]>,
     ) -> Result<Vec<IndexInput>, EngineError> {
-        let mut rows = vec![([0.; 512], [0.; 4]); x.len() / MODEL.hidden];
-        let end = first.checked_add(rows.len()).ok_or_else(invalid)?;
-        if end <= PICKS {
+        let mut rows = vec![([0.; 512], [0.; 4]); tokens];
+        let Some([x, w]) = select else {
             return Ok(rows);
-        }
+        };
         let mut input = Vec::with_capacity(x.len());
         for row in x.as_chunks::<{ MODEL.hidden }>().0 {
             input.extend(normalize(
@@ -177,14 +178,11 @@ impl SparseContext {
                 ops.vector(Some(id), "indexer.q_norm.bias")?,
             )?);
         }
-        let mut one = |role, input: &[f32]| {
-            ops.products
-                .project_rows(id, role, input)?
-                .pop()
-                .ok_or_else(invalid)
-        };
-        let q = one(Projection::IndexQuery, &input)?;
-        let w = one(Projection::IndexWeights, x)?;
+        let q = ops
+            .products
+            .project_rows(id, Projection::IndexQuery, &input)?
+            .pop()
+            .ok_or_else(invalid)?;
         let (q, w) = (q.as_chunks::<512>().0, w.as_chunks::<4>().0);
         if [q.len(), w.len()] != [rows.len(); 2] {
             return Err(invalid());
@@ -197,26 +195,24 @@ impl SparseContext {
         Ok(rows)
     }
 
-    /// `attend` for the block at `first`. The projections run once for all rows. Every row is stored before the
-    /// first read, and each then reads only its own prefix, so it sees what a one-row call would. A failure in
-    /// between leaves rows behind that no position names, and the caller fences the seat.
+    /// `attend` for the block of `tokens` rows at `first`, from the rows at the start of the block scratch. The
+    /// projections run once for all rows. Every row is stored before the first read, and each then reads only its
+    /// own prefix, so it sees what a one-row call would. A failure in between leaves rows behind that no position
+    /// names, and the caller fences the seat.
     pub(super) fn attend_rows(
         &self,
         ops: &mut NanoOperators,
         id: usize,
         first: usize,
-        x: &[f32],
-    ) -> Result<Vec<f32>, EngineError> {
-        let tokens = x.len() / MODEL.hidden;
-        let [q, k, v, index]: [Vec<f32>; 4] = ops
-            .products
-            .project_rows(id, Projection::Attention, x)?
-            .try_into()
-            .map_err(|_| invalid())?;
+        tokens: usize,
+    ) -> Result<Update, EngineError> {
+        let end = first.checked_add(tokens).ok_or_else(invalid)?;
+        let block = ops.products.sparse_rows(id, tokens, end > PICKS)?;
+        let [q, k, v, index]: [Vec<f32>; 4] = block.planes.try_into().map_err(|_| invalid())?;
         if [q.len(), k.len(), v.len(), index.len()] != [4096, 256, 256, 128].map(|n| n * tokens) {
             return Err(invalid());
         }
-        let picks = self.index_rows(ops, id, first, x)?;
+        let picks = self.index_rows(ops, id, [first, tokens], block.select)?;
         let gain = ops.vector(Some(id), "indexer.k_norm.weight")?;
         let bias = ops.vector(Some(id), "indexer.k_norm.bias")?;
         let keys = k.as_chunks::<256>().0.iter();
@@ -244,10 +240,8 @@ impl SparseContext {
         let outputs = self
             .work
             .execute(&queries, |rank, n| self.ranks[rank].visible(id, n))?;
-        ops.products
-            .project_rows(id, Projection::Output, &outputs)?
-            .pop()
-            .ok_or_else(invalid)
+        let at = ops.products.output_rows(id, &outputs)?;
+        Ok(Update { at, extra: None })
     }
 }
 

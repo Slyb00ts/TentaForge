@@ -1,12 +1,12 @@
 // =============================================================================
 // File: nano_residual.rs
-// Description: The three residual streams of one Nano row, kept on the coordinator.
+// Description: The three residual streams of a Nano row or prompt block, kept on the coordinator.
 // Example: ops.open(token)?; ops.advance((0, false), |ops| ops.recur(0, &seat))?;
 // =============================================================================
 
 use super::super::error;
-use super::super::products::{ROW_AT, SHORTCUT_AT};
-use super::{Gains, MODEL, NanoOperators, Update, WIDTH};
+use super::super::products::{ROW_AT, shortcut_at};
+use super::{Gains, MODEL, NanoOperators, Projection, Update, WIDTH};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH as LATENT, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES, nano_latent,
@@ -25,7 +25,8 @@ const ROUTED: usize = 28;
 const STREAMS: usize = 3 * ROW;
 const CONSTANTS: usize = STREAMS + NANO_PACKET_BYTES;
 
-/// The streams, the packet of one routed reduction and the constants.
+/// The streams and the reduction packet of one row, then the constants. A
+/// prompt block keeps its own streams and packet in the block scratch.
 pub(super) const WORK: usize =
     CONSTANTS + TURNS * NANO_WRITE_BYTES + READS * NANO_READ_BYTES + ROUTED * 4 * LATENT;
 
@@ -182,19 +183,30 @@ impl Residual {
         })
     }
 
-    /// Queue one turn. The updates may lie where the rows go.
+    /// The streams of one decode row.
+    fn streams(&self) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.work.view(0, STREAMS)?)
+    }
+
+    /// Where the packet of one decode row's reduction goes.
+    pub(super) fn packet(&self) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.work.view(STREAMS, NANO_PACKET_BYTES)?)
+    }
+
+    /// Queue one turn of every row that the views hold. A row's updates may lie
+    /// where its own first row goes.
     fn queue(
         &self,
         index: usize,
+        streams: &DeviceView<'_>,
         [update, extra]: [&DeviceView<'_>; 2],
         [row, kept]: [&DeviceView<'_>; 2],
         terms: u32,
     ) -> Result<(), EngineError> {
         let step = self.steps.get(index).ok_or_else(invalid)?;
-        let streams = self.work.view(0, STREAMS)?;
         let write = self.work.view(step.write, NANO_WRITE_BYTES)?;
         let read = self.work.view(step.read, step.reads * NANO_READ_BYTES)?;
-        let views = [&streams, update, extra, &write, &read, row, kept];
+        let views = [streams, update, extra, &write, &read, row, kept];
         let reads = step.reads as u32;
         let grid = nano_residual_grid(views.map(|v| v.len()), terms, reads).ok_or_else(invalid)?;
         let mut args = views.map(Arg::View).to_vec();
@@ -202,19 +214,18 @@ impl Residual {
         self.turn.launch(&grid, &args, None).map_err(error)
     }
 
-    /// Queue the weighted, normalized sum of ten expert rows. The peers' rows
-    /// come with the packet and the coordinator's are already on the card.
+    /// Queue the weighted, normalized sum of ten expert rows for every latent
+    /// row of `out`. The peers' rows come with the packet, which goes to
+    /// `target`, and the coordinator's are already on the card.
     pub(super) fn reduce(
         &self,
         id: usize,
         packet: &[u8],
-        local: &DeviceView<'_>,
-        out: &DeviceView<'_>,
+        [target, local, out]: [&DeviceView<'_>; 3],
     ) -> Result<(), EngineError> {
         let gain = self.gains.get(id).copied().flatten().ok_or_else(invalid)?;
         let gain = self.work.view(gain, 4 * LATENT)?;
-        let target = self.work.view(STREAMS, NANO_PACKET_BYTES)?;
-        let views = [&target, local, &gain, out];
+        let views = [target, local, &gain, out];
         let grid = nano_latent_grid(views.map(|v| v.len())).ok_or_else(invalid)?;
         target.write(packet)?;
         self.latent
@@ -223,43 +234,72 @@ impl Residual {
     }
 }
 
-/// One target row whose streams stay on the coordinator. Everything between
-/// open and close is queued on default streams, and the operators wait only
-/// where the host decides something. A nonfinite value stays in the streams
-/// and is refused at the next host read, at the latest in close. An error
-/// leaves the operators failed. The caller must invalidate the seat then.
+/// A target row or a prompt block whose streams stay on the coordinator.
+/// Everything between open and close is queued on default streams, and the
+/// operators wait only where the host decides something. A nonfinite value
+/// stays in its row's streams and is refused at the next host read, at the
+/// latest in close. An error leaves the operators failed. The caller must
+/// invalidate the seat then.
 impl NanoOperators {
     /// Start one row from its token and queue the first operator inputs.
     pub(super) fn open(&mut self, token: usize) -> Result<(), EngineError> {
         self.look_up(token)?;
         let source = self.lookup.output.view(0, ROW)?;
-        let row = self.products.row(ROW_AT)?;
-        let kept = self.products.row(SHORTCUT_AT)?;
-        self.residual.queue(0, [&source; 2], [&row, &kept], 0)?;
-        self.turn = Some(0);
+        self.queue_turn(0, 1, [&source; 2], 0)?;
+        self.turn = Some((0, 1));
         Ok(())
     }
 
+    /// `open` for the consecutive tokens of a prompt block.
+    pub(super) fn open_rows(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        self.look_up_rows(tokens)?;
+        let source = self.products.rows(ROW_AT, tokens.len())?;
+        self.queue_turn(0, tokens.len(), [&source; 2], 0)?;
+        self.turn = Some((0, tokens.len()));
+        Ok(())
+    }
+
+    /// Queue one turn of a pass of `tokens` rows. The next operator inputs go to
+    /// the scratch of a pass of that size.
+    fn queue_turn(
+        &self,
+        index: usize,
+        tokens: usize,
+        updates: [&DeviceView<'_>; 2],
+        terms: u32,
+    ) -> Result<(), EngineError> {
+        let row = self.products.rows(ROW_AT, tokens)?;
+        let kept = self.products.rows(shortcut_at(tokens), tokens)?;
+        let streams = if tokens == 1 {
+            self.residual.streams()?
+        } else {
+            self.products.streams(tokens)?
+        };
+        self.residual
+            .queue(index, &streams, updates, [&row, &kept], terms)
+    }
+
     /// Run the operator that the streams wait for, write its update and read
-    /// the next inputs. Any other operator is refused before it runs.
+    /// the next inputs. Any other operator is refused before it runs. It must
+    /// leave as many rows as the pass was opened with.
     pub(super) fn advance(
         &mut self,
         source: ResidualSource,
         operator: impl FnOnce(&mut Self) -> Result<Update, EngineError>,
     ) -> Result<(), EngineError> {
-        let next = self.turn.take().ok_or_else(invalid)? + 1;
+        let (last, tokens) = self.turn.take().ok_or_else(invalid)?;
+        let next = last + 1;
         if self.residual.steps.get(next).and_then(|s| s.source) != Some(source) {
             return Err(invalid());
         }
         let update = operator(self)?;
-        let first = self.products.row(update.at)?;
-        let second = self.products.row(update.extra.unwrap_or(update.at))?;
-        let row = self.products.row(ROW_AT)?;
-        let kept = self.products.row(SHORTCUT_AT)?;
+        let first = self.products.rows(update.at, tokens)?;
+        let second = self
+            .products
+            .rows(update.extra.unwrap_or(update.at), tokens)?;
         let terms = 1 + u32::from(update.extra.is_some());
-        self.residual
-            .queue(next, [&first, &second], [&row, &kept], terms)?;
-        self.turn = Some(next);
+        self.queue_turn(next, tokens, [&first, &second], terms)?;
+        self.turn = Some((next, tokens));
         Ok(())
     }
 
@@ -269,7 +309,7 @@ impl NanoOperators {
         &mut self,
         logits: bool,
     ) -> Result<([f32; WIDTH], Option<Vec<f32>>), EngineError> {
-        if self.turn.take() != Some(TURNS - 1) {
+        if self.turn.take() != Some((TURNS - 1, 1)) {
             return Err(invalid());
         }
         let scores = if logits {
@@ -280,6 +320,29 @@ impl NanoOperators {
         let hidden = self.products.fetch(ROW_AT)?;
         self.failed = false;
         Ok((hidden, scores))
+    }
+
+    /// Wait for a prompt block. Every hidden row is checked, because each one
+    /// carries only its own earlier nonfinite values. The last one is scored.
+    pub(super) fn close_rows(&mut self, logits: bool) -> Result<Option<Vec<f32>>, EngineError> {
+        let tokens = match self.turn.take() {
+            Some((turn, tokens)) if turn == TURNS - 1 => tokens,
+            _ => return Err(invalid()),
+        };
+        let hidden = self.products.fetch_rows(tokens)?;
+        let scores = if logits {
+            let last = hidden.last_chunk::<WIDTH>().ok_or_else(invalid)?;
+            let scores = self
+                .products
+                .project(MODEL.layers, Projection::Logits, last)?
+                .pop()
+                .filter(|scores| scores.len() == MODEL.vocabulary);
+            Some(scores.ok_or_else(invalid)?)
+        } else {
+            None
+        };
+        self.failed = false;
+        Ok(scores)
     }
 }
 
@@ -304,6 +367,18 @@ mod tests {
             "ffn_routed_norm.weight" => LATENT,
             _ => WIDTH,
         }
+    }
+
+    /// The constants and the operators in the order of the device pass.
+    fn planned() -> Vec<Event> {
+        let mut planned = Vec::new();
+        for turn in turns().unwrap() {
+            planned.extend(turn.source.map(Event::Operator));
+            for (layer, keys) in turn.write.into_iter().chain(turn.reads) {
+                planned.extend(keys.map(|key| Event::Vector(layer, key)));
+            }
+        }
+        planned
     }
 
     /// The device pass takes the constants and the operators in exactly the
@@ -332,14 +407,36 @@ mod tests {
             || "refused",
         )
         .unwrap();
-        let mut planned = Vec::new();
-        for turn in turns().unwrap() {
-            planned.extend(turn.source.map(Event::Operator));
-            for (layer, keys) in turn.write.into_iter().chain(turn.reads) {
-                planned.extend(keys.map(|key| Event::Vector(layer, key)));
-            }
-        }
-        assert_eq!(planned, events.into_inner());
+        assert_eq!(planned(), events.into_inner());
+    }
+
+    /// A prompt block takes the same turns, and its operators see every row.
+    #[test]
+    fn turns_follow_the_schedule_of_a_prompt_block() {
+        let events = RefCell::new(Vec::new());
+        let rows = vec![0.25_f32; 2 * WIDTH];
+        let updates = || Ok::<_, &str>(vec![0.5; 2 * WIDTH]);
+        schedule::target_rows(
+            &rows,
+            1..2,
+            |layer, key| {
+                events.borrow_mut().push(Event::Vector(layer, key));
+                Ok(&rows[..count(key)])
+            },
+            |id, _, x, wanted| {
+                assert_eq!([x.len(), wanted.len()], [2 * WIDTH, 2]);
+                events.borrow_mut().push(Event::Operator((id, false)));
+                updates()
+            },
+            |id, x, _| {
+                assert_eq!(x.len(), 2 * WIDTH);
+                events.borrow_mut().push(Event::Operator((id, true)));
+                updates()
+            },
+            || "refused",
+        )
+        .unwrap();
+        assert_eq!(planned(), events.into_inner());
     }
 
     #[test]
@@ -412,8 +509,119 @@ mod tests {
         gains
     }
 
-    /// Every turn of one row and every routed reduction, bit for bit against
-    /// the host functions, with updates where the operators leave them.
+    /// Every turn and every routed reduction of `tokens` rows, bit for bit
+    /// against the host functions of each row alone, with updates where the
+    /// operators leave them.
+    fn check_pass(residual: &Residual, gains: &Gains, noise: &mut Noise, tokens: usize) {
+        let card = residual.work.card();
+        let room = card.alloc(tokens * (96 * 1024 + ROW)).unwrap();
+        let rows = |at: usize| room.view(tokens * at, tokens * ROW).unwrap();
+        let [row, kept] = [0, 96 * 1024].map(rows);
+        let own = card.alloc(tokens * STREAMS).unwrap();
+        let [streams, target] = if tokens == 1 {
+            [residual.streams().unwrap(), residual.packet().unwrap()]
+        } else {
+            // A block's packet lies clear of its rows, as in the block scratch.
+            let packet = room.view(tokens * 61_440, tokens * NANO_PACKET_BYTES);
+            [own.view(0, own.len()).unwrap(), packet.unwrap()]
+        };
+        let get =
+            |layer: Option<usize>, key: &str| gains[layer.unwrap_or(MODEL.layers)][key].as_slice();
+        let mut old = vec![[[0.; WIDTH]; 3]; tokens];
+        // The dense, GDP, sparse and routed places of one row and of a block.
+        let places = if tokens == 1 {
+            [[61_440; 2], [6_144; 2], [16_384; 2], [46_080, 3_072]]
+        } else {
+            [[61_440; 2], [0; 2], [16_384; 2], [33_792, 49_152]]
+        };
+        for (index, turn) in turns().unwrap().iter().enumerate() {
+            let place = places[index % 4];
+            let updates = place.map(|at| {
+                let update = noise.row(tokens * WIDTH, 3.);
+                rows(at).write(&bytes(&update)).unwrap();
+                update
+            });
+            let [first, second] = place.map(rows);
+            let paired = place[0] != place[1];
+            // One place holds what was written there last.
+            let mut update = updates[usize::from(!paired)].clone();
+            let terms = turn.write.map_or(0, |_| 1 + u32::from(paired));
+            if terms == 2 {
+                for (a, b) in update.iter_mut().zip(&updates[1]) {
+                    *a += b;
+                }
+            }
+            for (old, update) in old.iter_mut().zip(update.as_chunks::<WIDTH>().0) {
+                *old = if let Some((layer, [mix, gain])) = turn.write {
+                    let from = old.each_ref().map(|s| s.as_slice());
+                    schedule::write_streams(from, get(layer, mix), get(layer, gain), update)
+                        .unwrap()
+                } else {
+                    [*update; 3]
+                };
+            }
+            residual
+                .queue(index, &streams, [&first, &second], [&row, &kept], terms)
+                .unwrap();
+            let now = old.as_flattened().as_flattened();
+            assert!(same(&read(&streams), now), "streams {index} of {tokens}");
+            for (&(layer, [coefficients, gain]), view) in turn.reads.iter().zip([&row, &kept]) {
+                let expected: Vec<f32> = old
+                    .iter()
+                    .flat_map(|streams| {
+                        let now = streams.each_ref().map(|s| s.as_slice());
+                        schedule::read_streams(now, get(layer, coefficients), get(layer, gain))
+                            .unwrap()
+                    })
+                    .collect();
+                assert!(same(&read(view), &expected), "{index} {gain} of {tokens}");
+            }
+        }
+
+        let local = card.alloc(tokens * 10 * 4 * LATENT).unwrap();
+        let local = local.view(0, local.len()).unwrap();
+        let out = room.view(0, tokens * 4 * LATENT).unwrap();
+        for id in (0..MODEL.layers).filter(|&id| nemochonk_branches(id).unwrap().1 == 2) {
+            let [mut heads, mut own, mut peers] = [const { Vec::new() }; 3];
+            let mut expected = Vec::new();
+            for token in 0..tokens {
+                let rows: [Vec<f32>; 10] = std::array::from_fn(|_| noise.row(LATENT, 2.));
+                let mut weights: [f32; 10] = noise.row(10, 0.4).try_into().unwrap();
+                weights = weights.map(f32::abs);
+                weights[(id + token) % 10] = 0.;
+                heads.extend(bytes(&weights));
+                // The layer and the row pick which rows are the coordinator's own.
+                for (gate, row) in rows.iter().enumerate() {
+                    let (side, base) = if ((id * 37 + token * 101 + 11) >> gate) & 1 == 0 {
+                        (&mut own, NANO_LOCAL_ROW)
+                    } else {
+                        (&mut peers, 0)
+                    };
+                    heads.extend((base + (side.len() / (4 * LATENT)) as u32).to_le_bytes());
+                    side.extend(bytes(row));
+                }
+                schedule::routed_output(
+                    &weights,
+                    &rows.each_ref().map(|r| r.as_slice()),
+                    get(Some(id), "ffn_routed_norm.weight"),
+                    &[0.; WIDTH],
+                    |x| {
+                        expected.extend_from_slice(x);
+                        Ok(vec![0.; WIDTH])
+                    },
+                    || "refused",
+                )
+                .unwrap();
+            }
+            local.write(&own).unwrap();
+            let packet = [heads, peers].concat();
+            residual
+                .reduce(id, &packet, [&target, &local, &out])
+                .unwrap();
+            assert!(same(&read(&out), &expected), "latent {id} of {tokens}");
+        }
+    }
+
     #[test]
     #[ignore = "opens card 0"]
     fn turns_and_reductions_are_the_schedules_bits() {
@@ -421,95 +629,8 @@ mod tests {
         let mut noise = Noise(142);
         let gains = vectors(&mut noise);
         let residual = Residual::bind(card.alloc(WORK).unwrap(), &gains).unwrap();
-        let scratch = card.alloc(SHORTCUT_AT + ROW).unwrap();
-        let row = scratch.view(ROW_AT, ROW).unwrap();
-        let kept = scratch.view(SHORTCUT_AT, ROW).unwrap();
-        let get =
-            |layer: Option<usize>, key: &str| gains[layer.unwrap_or(MODEL.layers)][key].as_slice();
-        let mut streams = [[0.; WIDTH]; 3];
-        // The dense, GDP, sparse and routed places.
-        let places = [[61_440; 2], [6_144; 2], [16_384; 2], [46_080, 3_072]];
-        for (index, turn) in turns().unwrap().iter().enumerate() {
-            let place = places[index % 4];
-            let updates = place.map(|at| {
-                let update = noise.row(WIDTH, 3.);
-                scratch
-                    .view(at, ROW)
-                    .unwrap()
-                    .write(&bytes(&update))
-                    .unwrap();
-                update
-            });
-            let [first, second] = place.map(|at| scratch.view(at, ROW).unwrap());
-            let paired = place[0] != place[1];
-            // One place holds what was written there last.
-            let mut update = updates[usize::from(!paired)].clone();
-            let old = streams.each_ref().map(|s| s.as_slice());
-            let terms = if let Some((layer, [mix, gain])) = turn.write {
-                if paired {
-                    for (a, b) in update.iter_mut().zip(&updates[1]) {
-                        *a += b;
-                    }
-                }
-                streams = schedule::write_streams(old, get(layer, mix), get(layer, gain), &update)
-                    .unwrap();
-                1 + u32::from(paired)
-            } else {
-                streams = [update.as_slice().try_into().unwrap(); 3];
-                0
-            };
-            residual
-                .queue(index, [&first, &second], [&row, &kept], terms)
-                .unwrap();
-            let found = read(&residual.work.view(0, STREAMS).unwrap());
-            assert!(same(&found, streams.as_flattened()), "streams {index}");
-            let now = streams.each_ref().map(|s| s.as_slice());
-            for (&(layer, [coefficients, gain]), view) in turn.reads.iter().zip([&row, &kept]) {
-                let expected =
-                    schedule::read_streams(now, get(layer, coefficients), get(layer, gain))
-                        .unwrap();
-                assert!(same(&read(view), &expected), "row {index} {gain}");
-            }
-        }
-
-        let local = card.alloc(10 * 4 * LATENT).unwrap();
-        let local = local.view(0, local.len()).unwrap();
-        for id in (0..MODEL.layers).filter(|&id| nemochonk_branches(id).unwrap().1 == 2) {
-            let rows: [Vec<f32>; 10] = std::array::from_fn(|_| noise.row(LATENT, 2.));
-            let mut weights: [f32; 10] = noise.row(10, 0.4).try_into().unwrap();
-            weights = weights.map(f32::abs);
-            weights[id % 10] = 0.;
-            // The layer number picks which rows are the coordinator's own.
-            let mut own = Vec::new();
-            let mut peers = Vec::new();
-            let mut slots = Vec::new();
-            for (gate, row) in rows.iter().enumerate() {
-                let (side, base) = if ((id * 37 + 11) >> gate) & 1 == 0 {
-                    (&mut own, NANO_LOCAL_ROW)
-                } else {
-                    (&mut peers, 0)
-                };
-                slots.extend((base + (side.len() / (4 * LATENT)) as u32).to_le_bytes());
-                side.extend(bytes(row));
-            }
-            local.write(&own).unwrap();
-            let packet = [bytes(&weights), slots, peers].concat();
-            let out = scratch.view(ROW_AT, 4 * LATENT).unwrap();
-            residual.reduce(id, &packet, &local, &out).unwrap();
-            let mut expected = [0.; LATENT];
-            schedule::routed_output(
-                &weights,
-                &rows.each_ref().map(|r| r.as_slice()),
-                get(Some(id), "ffn_routed_norm.weight"),
-                &[0.; WIDTH],
-                |x| {
-                    expected = *x;
-                    Ok(vec![0.; WIDTH])
-                },
-                || "refused",
-            )
-            .unwrap();
-            assert!(same(&read(&out), &expected), "latent {id}");
+        for tokens in [1, 2, 7, 64] {
+            check_pass(&residual, &gains, &mut noise, tokens);
         }
     }
 
@@ -522,18 +643,24 @@ mod tests {
         let mut noise = Noise(7);
         let gains = vectors(&mut noise);
         let residual = Residual::bind(card.alloc(WORK).unwrap(), &gains).unwrap();
-        let scratch = card.alloc(SHORTCUT_AT + ROW).unwrap();
+        let streams = residual.streams().unwrap();
+        let scratch = card.alloc(shortcut_at(1) + ROW).unwrap();
         let row = scratch.view(ROW_AT, ROW).unwrap();
-        let kept = scratch.view(SHORTCUT_AT, ROW).unwrap();
+        let kept = scratch.view(shortcut_at(1), ROW).unwrap();
+        let turn = |index: usize, terms: u32| {
+            residual
+                .queue(index, &streams, [&row; 2], [&row, &kept], terms)
+                .unwrap();
+        };
         for bad in [1e30, f32::MAX, f32::INFINITY, f32::NAN] {
             for at in [0, 511, 512, WIDTH - 1] {
                 let mut update = noise.row(WIDTH, 1.);
                 update[at] = bad;
                 row.write(&bytes(&update)).unwrap();
-                residual.queue(0, [&row; 2], [&row, &kept], 0).unwrap();
+                turn(0, 0);
                 for index in 1..TURNS {
                     row.write(&bytes(&noise.row(WIDTH, 1.))).unwrap();
-                    residual.queue(index, [&row; 2], [&row, &kept], 1).unwrap();
+                    turn(index, 1);
                 }
                 assert!(!read(&row).iter().all(|v| v.is_finite()), "{bad} {at}");
             }

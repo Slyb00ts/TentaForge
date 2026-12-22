@@ -1,23 +1,27 @@
 // =============================================================================
 // File: nano_block.rs
 // Description: Coordinator Nano products over the consecutive rows of a prompt block.
-// Example: let updates = products.run_rows(layer, &rows)?;
+// Example: let at = products.dense_rows(layer, tokens)?;
 // =============================================================================
 
-//! A block upload is `[tokens, columns]` and each matrix answers one `[tokens, rows]` plane, so a matrix
-//! crosses the card once for up to eight rows. Every row has the bits of its own one-row call. A block holds
-//! two rows up to those of the target's [`PromptShape`]. One row stays with the one-row calls and their scratch.
+//! A matrix reads `[tokens, columns]` and answers one `[tokens, rows]` plane, so it crosses the card once for
+//! up to eight rows. Every row has the bits of its own one-row call. A block holds two rows up to those of the
+//! target's [`PromptShape`]. One row stays with the one-row calls and their scratch.
 //!
-//! The scratch here is one allocation of [`work`] bytes, apart from the one-row scratch. Each call places its
-//! inputs and planes from the actual row count and resolves every view before the first launch.
+//! The scratch here is one allocation of [`work`] bytes, apart from the one-row scratch. The residual streams
+//! of the block stay at its end, and the rows that they leave for the next operator at its start. An operator
+//! reads its rows there and answers where its update lies, unread. That place is the start itself or clear of
+//! the rows, because the next rows go there while the update is read. Each call places its planes from the
+//! actual row count and resolves every view before the first launch.
 
 use super::{
-    GDP_ROWS, NanoFeedForward, Product, Projection, ROUTER_ROWS, ROW_BYTES, SHARED_ROWS, WIDEST,
-    WIDTH, row_bytes,
+    GDP_ROWS, INDEX_WEIGHTS, LATENT_ROW, NanoFeedForward, Product, Projection, ROUTER_ROWS, ROW_AT,
+    ROW_BYTES, SHARED_ROWS, SPARSE_ROWS, WEIGHTS_AT, WIDEST, WIDTH, row_bytes, shaped,
 };
-use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::driver::{Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_prefill::{prefill_grid, prefill_product, prefill_views};
 use crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
+use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_BYTES;
 use crate::engine::EngineError;
 use crate::kernel::{LaunchConfig, Target};
 use crate::nano_sparse::prediction::SPARSE_QUERY_LANES;
@@ -48,27 +52,47 @@ const TOKENS: [u32; 3] = [8, 4, 2];
 /// One matrix's program for each entry of [`TOKENS`].
 pub(super) type Programs = [Arc<LoadedKernel>; TOKENS.len()];
 
-/// FP32 bytes of one GDP token after its planes: the mixed row, the rates, the result and the gated row.
+/// FP32 bytes of one GDP token: the mixed row, the rates, and the result or its gate.
 const MIXED: usize = 4 * 16896;
 const RATES: usize = 4 * 96;
 const RESULT: usize = 4 * 1536;
-const GDP_PLANES: usize = MIXED + RATES + RESULT;
-const GDP_TOKEN: usize = ROW_BYTES + GDP_PLANES + MIXED + RATES + 2 * RESULT + ROW_BYTES;
-
-/// Scratch bytes of the widest use, a GDP block of `rows`.
-pub(in crate::nano_arena) const fn work(rows: usize) -> usize {
-    rows * GDP_TOKEN
-}
-
-const ROUTED_TOKEN: usize =
-    3 * ROW_BYTES + 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize + 4 * SHARED_ROWS as usize;
-const _: () = assert!(2 * ROW_BYTES + 4 * WIDEST <= GDP_TOKEN);
-const _: () = assert!(ROUTED_TOKEN <= GDP_TOKEN);
 const _: () = assert!(
     4 * (GDP_ROWS[0] + GDP_ROWS[1] + GDP_ROWS[2]) as usize == MIXED
         && 4 * (GDP_ROWS[3] + GDP_ROWS[4]) as usize == RATES
         && 4 * GDP_ROWS[5] as usize == RESULT
 );
+
+// Scratch offsets of one token. A block multiplies each of them by its row count. The mixed rows take the place
+// of the consumed input, the result and the gated rows that of the consumed projections, and the update that of
+// the consumed mixed rows.
+const QKV_AT: usize = MIXED;
+const GATED_AT: usize = QKV_AT + RESULT;
+const RATES_AT: usize = QKV_AT + MIXED + RATES + RESULT;
+/// The router's rows of a routed layer, which wait here for the attention operator, and then the streams.
+const KEPT_AT: usize = RATES_AT + RATES;
+const STREAMS_AT: usize = KEPT_AT + ROW_BYTES;
+const TOKEN: usize = STREAMS_AT + 3 * ROW_BYTES;
+
+/// Scratch bytes of a block of `rows`.
+pub(in crate::nano_arena) const fn work(rows: usize) -> usize {
+    rows * TOKEN
+}
+
+/// The scratch is charged as six granules for a whole target and as two for a cached one.
+const _: () = assert!(
+    (work(PromptShape::WHOLE.rows) as u64).div_ceil(CLASS_GRANULE) == 6
+        && (work(PromptShape::CACHED.rows) as u64).div_ceil(CLASS_GRANULE) == 2
+);
+
+/// Scratch offset of the router's rows of a block.
+pub(super) const fn kept_at(tokens: usize) -> usize {
+    tokens * KEPT_AT
+}
+
+// Behind the rows of one token: both dense planes, and the merged sparse row with its projection.
+const _: () = assert!(2 * ROW_BYTES + 4 * WIDEST <= KEPT_AT);
+const _: () = assert!(WEIGHTS_AT + 4 * INDEX_WEIGHTS as usize <= KEPT_AT);
+const _: () = assert!(4 * SPARSE_ROWS[0] as usize + ROW_BYTES <= KEPT_AT);
 
 /// Load the block programs of one matrix class. A program keeps its row count out of the text, so
 /// matrices that differ only there share it.
@@ -106,7 +130,7 @@ pub(super) fn programs(
 
 /// The block scratch and the staged call, if one is queued and unread.
 pub(super) struct Block {
-    scratch: DeviceBuffer,
+    pub(super) scratch: DeviceBuffer,
     /// Most rows of one block, which the scratch was allocated for.
     rows: usize,
     staged: Option<(usize, Projection, usize)>,
@@ -123,7 +147,7 @@ impl Block {
 }
 
 /// Device views of one staged GDP block, whose projections are planes and whose other rows are contiguous.
-/// The caller queues mixed, rates, result and gated in that order.
+/// The caller queues the rates, the mixed rows, the result and the gated rows in that order.
 pub(in crate::nano_arena) struct GdpBlock<'a> {
     pub(in crate::nano_arena) qkv: DeviceView<'a>,
     pub(in crate::nano_arena) projected: DeviceView<'a>,
@@ -134,18 +158,22 @@ pub(in crate::nano_arena) struct GdpBlock<'a> {
     pub(in crate::nano_arena) gated: DeviceView<'a>,
 }
 
-/// Scratch offsets of a GDP block's gated rows and output rows.
-fn gdp_output(tokens: usize) -> [usize; 2] {
-    let gated = tokens * (ROW_BYTES + GDP_PLANES + MIXED + RATES + RESULT);
-    [gated, gated + tokens * RESULT]
+/// One sparse input block on the host, as `SparseRow` is one row.
+pub(in crate::nano_arena) struct SparseBlock {
+    /// The query, key, value and index planes.
+    pub(in crate::nano_arena) planes: Vec<Vec<f32>>,
+    /// The rows themselves and the plane of their index weights, where the index selects positions.
+    pub(in crate::nano_arena) select: Option<[Vec<f32>; 2]>,
 }
 
-/// Scratch offsets of a routed block: its rows after the shortcuts, the router planes, the shared
-/// activation and the shared output.
-fn routed_places(tokens: usize) -> [usize; 4] {
+/// Scratch offsets of a routed block behind its rows: the router planes, the shared activation and output, the
+/// reduced latent rows, their expansion and the packet of the reduction.
+fn routed_places(tokens: usize) -> [usize; 6] {
     let router = 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
+    let latent = 4 * LATENT_ROW as usize;
+    let shared = 4 * SHARED_ROWS as usize;
     let mut end = 0;
-    [ROW_BYTES, ROW_BYTES, router, 4 * SHARED_ROWS as usize].map(|bytes| {
+    [ROW_BYTES, router, shared, ROW_BYTES, latent, ROW_BYTES].map(|bytes| {
         end += tokens * bytes;
         end
     })
@@ -277,12 +305,13 @@ fn block_tokens(matrices: &[Product], rows: &[f32], most: usize) -> Option<usize
 }
 
 impl NanoFeedForward {
-    /// Most rows of one block on this target.
-    pub(in crate::nano_arena) fn most_rows(&self) -> usize {
-        self.block.rows
+    /// Whether a block of `tokens` rows may be queued.
+    pub(in crate::nano_arena) fn admits(&self, tokens: usize) -> bool {
+        !self.failed && (2..=self.block.rows).contains(&tokens)
     }
 
-    /// `project` for a block. Each matrix answers one `[tokens, rows]` vector, in the declared order.
+    /// `project` for a block of host rows, whose upload overwrites the scratch start. Each matrix answers one
+    /// `[tokens, rows]` vector, in the declared order.
     pub(in crate::nano_arena) fn project_rows(
         &mut self,
         layer: usize,
@@ -314,73 +343,54 @@ impl NanoFeedForward {
         Ok(outputs)
     }
 
-    /// `run` for a block, `[tokens, hidden]` in and out.
-    pub(in crate::nano_arena) fn run_rows(
+    /// `dense` for a block. Every operator of a block starts from the rows at the scratch start.
+    pub(in crate::nano_arena) fn dense_rows(
         &mut self,
         layer: usize,
-        rows: &[f32],
-    ) -> Result<Vec<f32>, EngineError> {
+        tokens: usize,
+    ) -> Result<usize, EngineError> {
         let (up, down) = self
             .blocks
             .get(&layer)
-            .ok_or("no Nano projection for layer")?;
-        let (up, down) = (from_ref(up), from_ref(down));
-        let tokens = block_tokens(up, rows, self.block.rows)
-            .filter(|_| !self.failed)
-            .ok_or("invalid Nano feed-forward input")?;
+            .filter(|(up, _)| self.admits(tokens) && up.rows as usize <= WIDEST)
+            .ok_or("invalid Nano feed-forward block")?;
         let arena = &self.arenas.buffers[0];
         let scratch = &self.block.scratch;
         let mid = tokens * ROW_BYTES;
-        let last = mid + 4 * up[0].rows as usize * tokens;
-        let up = Planes::resolve(up, arena, scratch, 0, mid, tokens)?;
-        let down = Planes::resolve(down, arena, scratch, mid, last, tokens)?;
+        let last = mid + 4 * up.rows as usize * tokens;
+        let up = Planes::resolve(from_ref(up), arena, scratch, ROW_AT, mid, tokens)?;
+        let down = Planes::resolve(from_ref(down), arena, scratch, mid, last, tokens)?;
         self.failed = true;
-        up.input.write(&row_bytes(rows))?;
         up.submit()?;
         down.submit()?;
-        let result = down.read_one()?;
         self.failed = false;
-        Ok(result)
+        Ok(last)
     }
 
     /// `route` for a block: the router's score and latent planes, with the shared branch queued behind
-    /// them. Only `shared_rows` for the same layer and row count may follow.
+    /// them. Only `expand_rows` for the same layer and row count may follow.
     pub(in crate::nano_arena) fn route_rows(
         &mut self,
         layer: usize,
-        shortcuts: &[f32],
-        rows: &[f32],
+        tokens: usize,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
         let router = self
             .projections
             .get(&(layer, Projection::Router))
+            .filter(|m| shaped(m, WIDTH, &ROUTER_ROWS))
             .ok_or("missing Nano product group")?;
         let (up, down) = self
             .blocks
             .get(&layer)
-            .ok_or("no Nano projection for layer")?;
-        let (up, down) = (from_ref(up), from_ref(down));
-        let tokens = block_tokens(router, shortcuts, self.block.rows)
-            .filter(|&tokens| {
-                !self.failed
-                    && block_tokens(up, rows, self.block.rows) == Some(tokens)
-                    && rows.len() == tokens * WIDTH
-                    && shortcuts.len() == rows.len()
-                    && router.iter().map(|m| m.rows).eq(ROUTER_ROWS)
-                    && up[0].rows == SHARED_ROWS
-            })
-            .ok_or("invalid Nano product input")?;
+            .filter(|(up, _)| self.admits(tokens) && up.rows == SHARED_ROWS)
+            .ok_or("invalid Nano routed block")?;
         let arena = &self.arenas.buffers[0];
         let scratch = &self.block.scratch;
-        let [input, scores, mid, last] = routed_places(tokens);
-        let router = Planes::resolve(router, arena, scratch, 0, scores, tokens)?;
-        let up = Planes::resolve(up, arena, scratch, input, mid, tokens)?;
-        let down = Planes::resolve(down, arena, scratch, mid, last, tokens)?;
-        let inputs = scratch.view(0, scores)?;
-        let mut source = row_bytes(shortcuts);
-        source.extend(row_bytes(rows));
+        let [scores, mid, last, ..] = routed_places(tokens);
+        let router = Planes::resolve(router, arena, scratch, kept_at(tokens), scores, tokens)?;
+        let up = Planes::resolve(from_ref(up), arena, scratch, ROW_AT, mid, tokens)?;
+        let down = Planes::resolve(from_ref(down), arena, scratch, mid, last, tokens)?;
         self.failed = true;
-        inputs.write(&source)?;
         router.submit()?;
         let outputs = router.read()?;
         up.submit()?;
@@ -389,26 +399,39 @@ impl NanoFeedForward {
         Ok(outputs)
     }
 
-    /// Wait for the shared branch that `route_rows` queued.
-    pub(in crate::nano_arena) fn shared_rows(
+    /// Where the packet of a routed block's reduction goes, and then its reduced latent rows.
+    pub(in crate::nano_arena) fn reduction(
+        &self,
+        tokens: usize,
+    ) -> Result<[DeviceView<'_>; 2], EngineError> {
+        let [.., latent, _, packet] = routed_places(tokens);
+        let scratch = &self.block.scratch;
+        Ok([
+            scratch.view(packet, tokens * NANO_PACKET_BYTES)?,
+            scratch.view(latent, tokens * 4 * LATENT_ROW as usize)?,
+        ])
+    }
+
+    /// `expand` for a block, after the caller queued the reduced latent rows.
+    pub(in crate::nano_arena) fn expand_rows(
         &mut self,
         layer: usize,
         tokens: usize,
-    ) -> Result<Vec<f32>, EngineError> {
+    ) -> Result<[usize; 2], EngineError> {
         if self.block.staged.take() != Some((layer, Projection::Router, tokens)) {
             return Err("unstaged Nano shared block".into());
         }
-        let (_, down) = self
-            .blocks
-            .get(&layer)
-            .ok_or("no Nano projection for layer")?;
-        let [_, _, mid, last] = routed_places(tokens);
+        let matrices = self
+            .projections
+            .get(&(layer, Projection::Expand))
+            .filter(|m| shaped(m, LATENT_ROW as usize, &[WIDTH as u32]))
+            .ok_or("missing Nano product group")?;
         let arena = &self.arenas.buffers[0];
         let scratch = &self.block.scratch;
-        let result =
-            Planes::resolve(from_ref(down), arena, scratch, mid, last, tokens)?.read_one()?;
+        let [_, _, shared, latent, expanded, _] = routed_places(tokens);
+        Planes::resolve(matrices, arena, scratch, latent, expanded, tokens)?.submit()?;
         self.failed = false;
-        Ok(result)
+        Ok([shared, expanded])
     }
 
     /// `stage_gdp` for a block. Only `finish_gdp_rows` for the same layer and row count may follow, after
@@ -416,66 +439,114 @@ impl NanoFeedForward {
     pub(in crate::nano_arena) fn stage_gdp_rows(
         &mut self,
         layer: usize,
-        rows: &[f32],
+        tokens: usize,
     ) -> Result<GdpBlock<'_>, EngineError> {
         let matrices = self
             .projections
             .get(&(layer, Projection::Attention))
-            .ok_or("missing Nano product group")?;
-        let tokens = block_tokens(matrices, rows, self.block.rows)
-            .filter(|&tokens| {
-                !self.failed
-                    && rows.len() == tokens * WIDTH
-                    && matrices.iter().map(|m| m.rows).eq(GDP_ROWS)
-            })
-            .ok_or("invalid Nano product input")?;
+            .filter(|m| self.admits(tokens) && shaped(m, WIDTH, &GDP_ROWS))
+            .ok_or("invalid Nano GDP block")?;
         let arena = &self.arenas.buffers[0];
         let scratch = &self.block.scratch;
-        let mut end = tokens * ROW_BYTES;
-        let planes = Planes::resolve(matrices, arena, scratch, 0, end, tokens)?;
-        let mut next = |bytes: usize| {
-            let start = end;
-            end += tokens * bytes;
-            scratch.view(start, tokens * bytes)
-        };
+        let planes = Planes::resolve(matrices, arena, scratch, ROW_AT, tokens * QKV_AT, tokens)?;
+        let rows = |at: usize, bytes: usize| scratch.view(tokens * at, tokens * bytes);
         let views = GdpBlock {
-            qkv: next(MIXED)?,
-            projected: next(RATES)?,
-            gate: next(RESULT)?,
-            mixed: next(MIXED)?,
-            rates: next(RATES)?,
-            result: next(RESULT)?,
-            gated: next(RESULT)?,
+            qkv: rows(QKV_AT, MIXED)?,
+            projected: rows(QKV_AT + MIXED, RATES)?,
+            gate: rows(QKV_AT + MIXED + RATES, RESULT)?,
+            mixed: rows(ROW_AT, MIXED)?,
+            rates: rows(RATES_AT, RATES)?,
+            result: rows(QKV_AT, RESULT)?,
+            gated: rows(GATED_AT, RESULT)?,
         };
         self.failed = true;
-        planes.input.write(&row_bytes(rows))?;
         planes.submit()?;
         self.block.staged = Some((layer, Projection::Attention, tokens));
         Ok(views)
     }
 
-    /// Project the gated rows of a staged GDP block, the block's only wait. A nonfinite value anywhere in
-    /// the staged chain reaches these rows and is refused here.
+    /// `finish_gdp` for a block. The update takes the place of the rows.
     pub(in crate::nano_arena) fn finish_gdp_rows(
         &mut self,
         layer: usize,
         tokens: usize,
-    ) -> Result<Vec<f32>, EngineError> {
+    ) -> Result<usize, EngineError> {
         if self.block.staged.take() != Some((layer, Projection::Attention, tokens)) {
             return Err("unstaged Nano GDP block".into());
         }
         let matrices = self
             .projections
             .get(&(layer, Projection::Output))
-            .filter(|m| m.len() == 1 && m[0].columns == GDP_ROWS[5])
+            .filter(|m| shaped(m, GDP_ROWS[5] as usize, &[WIDTH as u32]))
             .ok_or("missing Nano product group")?;
         let arena = &self.arenas.buffers[0];
-        let [gated, out] = gdp_output(tokens);
-        let planes = Planes::resolve(matrices, arena, &self.block.scratch, gated, out, tokens)?;
-        planes.submit()?;
-        let rows = planes.read_one()?;
+        let scratch = &self.block.scratch;
+        let gated = tokens * GATED_AT;
+        Planes::resolve(matrices, arena, scratch, gated, ROW_AT, tokens)?.submit()?;
         self.failed = false;
-        Ok(rows)
+        Ok(ROW_AT)
+    }
+
+    /// `sparse` for a block.
+    pub(in crate::nano_arena) fn sparse_rows(
+        &mut self,
+        layer: usize,
+        tokens: usize,
+        select: bool,
+    ) -> Result<SparseBlock, EngineError> {
+        let rows = self
+            .projections
+            .get(&(layer, Projection::Attention))
+            .filter(|m| self.admits(tokens) && shaped(m, WIDTH, &SPARSE_ROWS))
+            .ok_or("invalid Nano sparse block")?;
+        let weights = self
+            .projections
+            .get(&(layer, Projection::IndexWeights))
+            .filter(|m| shaped(m, WIDTH, &[INDEX_WEIGHTS]))
+            .ok_or("missing Nano product group")?;
+        let arena = &self.arenas.buffers[0];
+        let scratch = &self.block.scratch;
+        let [planes, last] = [ROW_BYTES, WEIGHTS_AT].map(|at| tokens * at);
+        let rows = Planes::resolve(rows, arena, scratch, ROW_AT, planes, tokens)?;
+        let weights = Planes::resolve(weights, arena, scratch, ROW_AT, last, tokens)?;
+        self.failed = true;
+        rows.submit()?;
+        if select {
+            weights.submit()?;
+        }
+        let planes = rows.read()?;
+        let weights = select.then(|| weights.read_one()).transpose()?;
+        self.failed = false;
+        let select = match weights {
+            Some(weights) => Some([self.fetch_rows(tokens)?, weights]),
+            None => None,
+        };
+        Ok(SparseBlock { planes, select })
+    }
+
+    /// `output` for a block of merged sparse rows.
+    pub(in crate::nano_arena) fn output_rows(
+        &mut self,
+        layer: usize,
+        rows: &[f32],
+    ) -> Result<usize, EngineError> {
+        let matrices = self
+            .projections
+            .get(&(layer, Projection::Output))
+            .filter(|m| shaped(m, SPARSE_ROWS[0] as usize, &[WIDTH as u32]))
+            .ok_or("missing Nano product group")?;
+        let tokens = block_tokens(matrices, rows, self.block.rows)
+            .filter(|_| !self.failed)
+            .ok_or("invalid Nano product input")?;
+        let source = row_bytes(rows);
+        let arena = &self.arenas.buffers[0];
+        let scratch = &self.block.scratch;
+        let planes = Planes::resolve(matrices, arena, scratch, 0, source.len(), tokens)?;
+        self.failed = true;
+        planes.input.write(&source)?;
+        planes.submit()?;
+        self.failed = false;
+        Ok(source.len())
     }
 
     /// Row `row` of the block scratch, where token lookups gather a block's embeddings.
@@ -486,18 +557,40 @@ impl NanoFeedForward {
         if self.failed || row >= self.block.rows {
             return Err("invalid Nano block row".into());
         }
-        Ok(self.block.scratch.view(row * ROW_BYTES, ROW_BYTES)?)
+        Ok(self
+            .block
+            .scratch
+            .view(ROW_AT + row * ROW_BYTES, ROW_BYTES)?)
     }
 
-    /// Wait for the first `rows` rows of the block scratch.
-    pub(in crate::nano_arena) fn block_rows(&self, rows: usize) -> Result<Vec<f32>, EngineError> {
-        if self.failed || !(1..=self.block.rows).contains(&rows) {
+    /// The residual streams of a block, `[tokens, 3, hidden]`.
+    pub(in crate::nano_arena) fn streams(
+        &self,
+        tokens: usize,
+    ) -> Result<DeviceView<'_>, EngineError> {
+        let streams = tokens * STREAMS_AT..tokens * TOKEN;
+        Ok(self.block.scratch.view(streams.start, streams.len())?)
+    }
+
+    /// Wait for the rows at the scratch start and refuse a nonfinite value.
+    pub(in crate::nano_arena) fn fetch_rows(
+        &mut self,
+        tokens: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        if !self.admits(tokens) {
             return Err("invalid Nano block rows".into());
         }
-        let mut bytes = vec![0; rows * ROW_BYTES];
-        self.block.scratch.view(0, bytes.len())?.read(&mut bytes)?;
+        self.failed = true;
+        let mut bytes = vec![0; tokens * ROW_BYTES];
+        let scratch = &self.block.scratch;
+        scratch.view(ROW_AT, bytes.len())?.read(&mut bytes)?;
         let words = bytes.as_chunks::<4>().0;
-        Ok(words.iter().map(|b| f32::from_le_bytes(*b)).collect())
+        let rows: Vec<_> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        if !rows.iter().all(|v| v.is_finite()) {
+            return Err("nonfinite Nano projection".into());
+        }
+        self.failed = false;
+        Ok(rows)
     }
 }
 
@@ -510,20 +603,35 @@ mod tests {
         let shapes = [PromptShape::CACHED, PromptShape::WHOLE];
         assert_eq!(
             shapes.map(|shape| work(shape.rows)),
-            [2_863_104, 11_452_416]
+            [3_059_712, 12_238_848]
+        );
+        assert_eq!(
+            [GATED_AT, RATES_AT, KEPT_AT, STREAMS_AT, TOKEN],
+            [73_728, 141_696, 142_080, 154_368, 191_232]
         );
         for tokens in 2..=PromptShape::WHOLE.rows {
-            let [input, scores, mid, last] = routed_places(tokens);
             assert_eq!(
-                [input, scores],
-                [tokens * ROW_BYTES, 2 * tokens * ROW_BYTES]
+                routed_places(tokens),
+                [12_288, 17_408, 33_792, 46_080, 49_152, 61_440].map(|at| tokens * at)
             );
-            assert_eq!(mid - scores, tokens * 5120);
-            assert_eq!(last - mid, tokens * 16384);
-            assert!(last + tokens * ROW_BYTES <= work(tokens));
-            let [gated, out] = gdp_output(tokens);
-            assert_eq!(out - gated, tokens * RESULT);
-            assert_eq!(out + tokens * ROW_BYTES, work(tokens));
+            let [.., packet] = routed_places(tokens);
+            assert!(packet + tokens * NANO_PACKET_BYTES <= kept_at(tokens));
+            assert!(packet.is_multiple_of(16));
+        }
+    }
+
+    /// The next rows of a token go to the scratch start and to the kept place while the updates of the others
+    /// may be unread. An update therefore lies row for row on the start or clear of both.
+    #[test]
+    fn no_update_reaches_another_row() {
+        for tokens in 2..=PromptShape::WHOLE.rows {
+            let [_, _, shared, _, expanded, _] = routed_places(tokens);
+            let dense = tokens * (ROW_BYTES + 4 * WIDEST);
+            let sparse = tokens * 4 * SPARSE_ROWS[0] as usize;
+            for at in [shared, expanded, dense, sparse] {
+                assert!(at >= tokens * ROW_BYTES);
+                assert!(at + tokens * ROW_BYTES <= kept_at(tokens));
+            }
         }
     }
 }

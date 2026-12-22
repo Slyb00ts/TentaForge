@@ -112,8 +112,9 @@ impl Lookup {
     }
 }
 
-/// Where one operator left its update in the coordinator's scratch. A routed
-/// branch leaves two rows whose sum is the update.
+/// Where one operator left its update in the scratch of its pass, a decode
+/// row's or a prompt block's. A routed branch leaves two places whose sum is
+/// the update.
 struct Update {
     at: usize,
     extra: Option<usize>,
@@ -125,17 +126,18 @@ fn row_fits(row: &[f32]) -> bool {
 
 /// All operators refer to one authenticated target. Host allowance covers
 /// decoded vector payloads separately from per-device work and lookup tables.
-/// A target row in progress keeps `failed` set and names its last turn. Only
-/// its own next call goes on, and a drop in between waits for the card.
+/// A target row or prompt block in progress keeps `failed` set and names its
+/// last turn and its rows. Only its own next call goes on, and a drop in
+/// between waits for the card.
 pub struct NanoOperators {
     weights: Arc<NanoArenas>,
-    gains: Arc<Gains>,
+    gains: Gains,
     lookup: Lookup,
     residual: Residual,
     recurrence: Recurrence,
     products: NanoFeedForward,
     experts: NanoExperts,
-    turn: Option<usize>,
+    turn: Option<(usize, usize)>,
     failed: bool,
 }
 
@@ -224,7 +226,7 @@ impl NanoOperators {
         Ok((
             Self {
                 weights,
-                gains: Arc::new(gains),
+                gains,
                 lookup,
                 recurrence,
                 residual,
@@ -340,12 +342,11 @@ impl NanoOperators {
         let (order, weights) = schedule::expert_route(&scores, bias).ok_or_else(invalid)?;
         let latent = latent.as_slice().try_into().map_err(|_| invalid())?;
         let packet = self.experts.gather(id, &order, latent, &weights)?;
-        self.residual.reduce(
-            id,
-            &packet,
-            &self.experts.local()?,
-            &self.products.latent()?,
-        )?;
+        let target = self.residual.packet()?;
+        let local = self.experts.local(1)?;
+        let latent = self.products.latent()?;
+        self.residual
+            .reduce(id, &packet, [&target, &local, &latent])?;
         let [at, expanded] = self.products.expand(id)?;
         Ok(Update {
             at,
@@ -368,10 +369,14 @@ mod session;
 pub use session::NanoSession;
 
 impl NanoOperators {
-    /// `embedding` for the rows of a prompt block, gathered on the card and read once.
-    pub(super) fn embedding_rows(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+    /// `look_up` for the consecutive tokens of a prompt block. Their rows go to the start of the block
+    /// scratch.
+    fn look_up_rows(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
         let l = &self.lookup;
-        if self.failed || tokens.iter().any(|&t| t as usize >= l.rows) {
+        if self.failed
+            || !self.products.admits(tokens.len())
+            || tokens.iter().any(|&t| t as usize >= l.rows)
+        {
             return Err("invalid Nano lookup".into());
         }
         let mut places = Vec::with_capacity(tokens.len());
@@ -391,52 +396,26 @@ impl NanoOperators {
             }
             l.function.launch(&l.grid, &args, None).map_err(error)?;
         }
-        let out = self.products.block_rows(tokens.len())?;
-        if !out.iter().all(|v| v.is_finite()) {
-            return Err("nonfinite Nano embedding".into());
-        }
-        self.failed = false;
-        Ok(out)
+        Ok(())
     }
 
-    /// `feed_forward` for the rows of a prompt block, `[tokens, hidden]` in and out. The coordinator runs
-    /// the shared branch while the experts are packed and run.
-    pub(super) fn feed_forward_rows(
-        &mut self,
-        id: usize,
-        x: &[f32],
-        shortcut: Option<&[f32]>,
-    ) -> Result<Vec<f32>, EngineError> {
+    /// `queue_feed_forward` for a prompt block. The coordinator runs the shared branch while the host picks
+    /// the experts of every row and packs them by matrix.
+    fn queue_feed_forward_rows(&mut self, id: usize, tokens: usize) -> Result<Update, EngineError> {
         use tenta_schedule::nemochonk as schedule;
-        use tenta_schedule::routed::RoutedOrder;
         let invalid = || EngineError::from("invalid Nano branch block");
-        let (_, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
-        let tokens = x.len() / WIDTH;
-        if self.failed
-            || x.len() != tokens * WIDTH
-            || !(2..=self.products.most_rows()).contains(&tokens)
-            || !x.iter().all(|v| v.is_finite())
-        {
-            return Err(invalid());
-        }
-        let shortcut = match (branch, shortcut) {
-            (1, None) => {
-                self.failed = true;
-                let output = self.products.run_rows(id, x)?;
-                self.failed = false;
-                return Ok(output);
+        match nemochonk_branches(id).ok_or_else(invalid)?.1 {
+            1 => {
+                let at = self.products.dense_rows(id, tokens)?;
+                return Ok(Update { at, extra: None });
             }
-            (2, Some(rows)) if rows.len() == x.len() && rows.iter().all(|v| v.is_finite()) => rows,
+            2 => {}
             _ => return Err(invalid()),
-        };
+        }
         let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
-        let gain = self.gains[id]
-            .get("ffn_routed_norm.weight")
-            .ok_or_else(invalid)?;
-        self.failed = true;
         let [scores, latent]: [Vec<f32>; 2] = self
             .products
-            .route_rows(id, shortcut, x)?
+            .route_rows(id, tokens)?
             .try_into()
             .map_err(|_| invalid())?;
         let (routes, weights): (Vec<_>, Vec<_>) = scores
@@ -446,33 +425,15 @@ impl NanoOperators {
             .ok_or_else(invalid)?
             .into_iter()
             .unzip();
-        let (values, shared) = self.experts.beside_block(id, &routes, &latent, || {
-            self.products.shared_rows(id, tokens)
-        })?;
-        // The experts already answer in gate order, so every slot is its own position.
-        let slots = u32::try_from(values.len()).map_err(error)?;
-        let slots: Vec<_> = (0..slots).collect();
-        let plan = RoutedOrder {
-            order: slots.clone(),
-            slot_of: slots,
-            offsets: Vec::new(),
-            work: Vec::new(),
-        };
-        let out = schedule::routed_rows(
-            &weights,
-            &plan,
-            values.as_flattened(),
-            gain,
-            shared,
-            |rows| {
-                self.products
-                    .project_rows(id, Projection::Expand, rows)?
-                    .pop()
-                    .ok_or_else(invalid)
-            },
-            invalid,
-        )?;
-        self.failed = false;
-        Ok(out)
+        let packet = self.experts.gather_block(id, &routes, &latent, &weights)?;
+        let [target, latents] = self.products.reduction(tokens)?;
+        let local = self.experts.local(tokens)?;
+        self.residual
+            .reduce(id, &packet, [&target, &local, &latents])?;
+        let [at, expanded] = self.products.expand_rows(id, tokens)?;
+        Ok(Update {
+            at,
+            extra: Some(expanded),
+        })
     }
 }

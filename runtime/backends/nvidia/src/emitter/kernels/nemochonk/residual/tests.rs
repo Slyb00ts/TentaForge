@@ -13,35 +13,51 @@ const WIDTH: usize = HIDDEN as usize;
 const ROW: usize = 4 * WIDTH;
 const LATENT_ROW: usize = 4 * LATENT as usize;
 
+fn residual_views(tokens: usize, reads: u32) -> [usize; 7] {
+    let rows = tokens * ROW;
+    [3 * rows, rows, rows, 48, reads as usize * 12304, rows, rows]
+}
+
+fn latent_views(tokens: usize) -> [usize; 4] {
+    [30800 * tokens, 30720 * tokens, 3072, 3072 * tokens]
+}
+
 #[test]
 fn residual_and_latent_views_are_exact() {
-    for reads in [1, 2] {
-        let views = [3 * ROW, ROW, ROW, 48, reads as usize * 12304, ROW, ROW];
-        for terms in 0..=2 {
-            let shape = nano_residual_grid(views, terms, reads).unwrap();
-            assert_eq!([shape.grid, shape.block], [[1, 1, 1], [512, 1, 1]]);
-            for (i, &size) in views.iter().enumerate() {
-                for wrong in [0, size - 1, size + 1, usize::MAX] {
-                    let mut bad = views;
-                    bad[i] = wrong;
-                    assert!(nano_residual_grid(bad, terms, reads).is_none());
+    for tokens in [1, 2, 63, MOST_TOKENS] {
+        let grid = [tokens as u32, 1, 1];
+        for reads in [1, 2] {
+            let views = residual_views(tokens, reads);
+            for terms in 0..=2 {
+                let shape = nano_residual_grid(views, terms, reads).unwrap();
+                assert_eq!([shape.grid, shape.block], [grid, [512, 1, 1]]);
+                for (i, &size) in views.iter().enumerate() {
+                    for wrong in [0, size - 1, size + 1, size + ROW, usize::MAX] {
+                        let mut bad = views;
+                        bad[i] = wrong;
+                        assert!(nano_residual_grid(bad, terms, reads).is_none());
+                    }
                 }
             }
+            assert!(nano_residual_grid(views, 3, reads).is_none());
+            for wrong in [0, 3 - reads, 3, u32::MAX] {
+                assert!(nano_residual_grid(views, 1, wrong).is_none());
+            }
         }
-        assert!(nano_residual_grid(views, 3, reads).is_none());
-        for wrong in [0, 3 - reads, 3, u32::MAX] {
-            assert!(nano_residual_grid(views, 1, wrong).is_none());
+        let views = latent_views(tokens);
+        let shape = nano_latent_grid(views).unwrap();
+        assert_eq!([shape.grid, shape.block], [grid, [256, 1, 1]]);
+        for (i, &size) in views.iter().enumerate() {
+            for wrong in [0, size - 1, size + 1, size + LATENT_ROW, usize::MAX] {
+                let mut bad = views;
+                bad[i] = wrong;
+                assert!(nano_latent_grid(bad).is_none());
+            }
         }
     }
-    let views = [30800, 30720, 3072, 3072];
-    let shape = nano_latent_grid(views).unwrap();
-    assert_eq!([shape.grid, shape.block], [[1, 1, 1], [256, 1, 1]]);
-    for (i, &size) in views.iter().enumerate() {
-        for wrong in [0, size - 1, size + 1, usize::MAX] {
-            let mut bad = views;
-            bad[i] = wrong;
-            assert!(nano_latent_grid(bad).is_none());
-        }
+    for tokens in [0, MOST_TOKENS + 1] {
+        assert!(nano_residual_grid(residual_views(tokens, 1), 1, 1).is_none());
+        assert!(nano_latent_grid(latent_views(tokens)).is_none());
     }
 }
 
@@ -207,8 +223,9 @@ impl<'a> Lane<'a> {
     }
 }
 
-/// Interpret one block. Between two barriers the lanes run one after another, in either order, so a program that
-/// needs an order inside a phase answers differently for the two.
+/// Interpret every workgroup. Between two barriers the lanes run one after another, in either order, so a program
+/// that needs an order inside a phase answers differently for the two. The workgroups run whole and in the same
+/// order as the lanes, each with shared memory of its own.
 fn interpret(
     kernel: &PtxKernel,
     launch: &LaunchConfig,
@@ -218,7 +235,9 @@ fn interpret(
 ) {
     let packet = kernel.descriptor.layout().1;
     launch.check(&kernel.descriptor, packet).unwrap();
-    assert_eq!(launch.grid, [1; 3]);
+    let [groups, 1, 1] = launch.grid.map(u64::from) else {
+        panic!("workgroups on another axis than the tokens");
+    };
     let text = kernel.image.text();
     let (_, body) = text.split_once("\n{\n").unwrap();
     let lines: Vec<&str> = body
@@ -230,24 +249,30 @@ fn interpret(
     let names = kernel.descriptor.args.iter().map(|arg| arg.name.as_str());
     assert_eq!(names.len(), args.len());
     let args: HashMap<&str, u64> = names.zip(args.iter().copied()).collect();
-    let mut lanes: Vec<Lane<'_>> = (0..u64::from(launch.block[0]))
-        .map(|lane| Lane {
-            held: HashMap::from([("%tid.x", lane), ("smem", memory.0[0].0)]),
-            at: 0,
-        })
-        .collect();
-    if backwards {
-        lanes.reverse();
-    }
-    loop {
-        let waiting = lanes
-            .iter_mut()
-            .filter_map(|lane| lane.run(&lines, &args, memory).then_some(()))
-            .count();
-        if waiting == 0 {
-            return;
+    for step in 0..groups {
+        let group = if backwards { groups - 1 - step } else { step };
+        let (smem, shared) = &mut memory.0[0];
+        shared.fill(0xaa);
+        let special = [("%ctaid.x", group), ("%nctaid.x", groups), ("smem", *smem)];
+        let mut lanes: Vec<Lane<'_>> = (0..u64::from(launch.block[0]))
+            .map(|lane| Lane {
+                held: special.into_iter().chain([("%tid.x", lane)]).collect(),
+                at: 0,
+            })
+            .collect();
+        if backwards {
+            lanes.reverse();
         }
-        assert_eq!(waiting, lanes.len(), "a barrier some lanes never reach");
+        loop {
+            let waiting = lanes
+                .iter_mut()
+                .filter_map(|lane| lane.run(&lines, &args, memory).then_some(()))
+                .count();
+            if waiting == 0 {
+                break;
+            }
+            assert_eq!(waiting, lanes.len(), "a barrier some lanes never reach");
+        }
     }
 }
 
@@ -280,10 +305,12 @@ fn assert_same(actual: &[f32], expected: &[f32], case: &str) {
 }
 
 /// One residual turn over one scratch buffer, as the operators leave it: the updates lie at `places`, the first
-/// row goes to the scratch start and the second behind every update.
+/// rows go to the scratch start and the second ones behind every update. A block multiplies the places of one row by
+/// its token count. The streams give that count.
 struct Turn {
     memory: Memory,
     args: [u64; 9],
+    tokens: usize,
 }
 
 const KEPT: usize = 96 * 1024;
@@ -291,15 +318,17 @@ const KEPT: usize = 96 * 1024;
 impl Turn {
     fn new(streams: &[f32], constants: [&[f32]; 2], places: [usize; 2], shape: [u32; 2]) -> Self {
         let [write, read] = constants;
+        let tokens = streams.len() / (3 * WIDTH);
         let mut memory = Memory::new(2 * ROW);
         let streams = memory.add(bytes(streams));
-        let scratch = memory.add(vec![0xaa; KEPT + ROW]);
+        let scratch = memory.add(vec![0xaa; tokens * (KEPT + ROW)]);
         let write = memory.add(bytes(write));
         let read = memory.add(bytes(read));
-        let [update, extra] = places.map(|at| scratch + at as u64);
+        let [update, extra] = places.map(|at| scratch + (tokens * at) as u64);
         let [terms, reads] = shape.map(u64::from);
         Self {
             memory,
+            tokens,
             args: [
                 streams,
                 update,
@@ -307,7 +336,7 @@ impl Turn {
                 write,
                 read,
                 scratch,
-                scratch + KEPT as u64,
+                scratch + (tokens * KEPT) as u64,
                 terms,
                 reads,
             ],
@@ -315,17 +344,9 @@ impl Turn {
     }
 
     fn run(&mut self, target: Target, backwards: bool) {
-        let reads = self.args[8] as usize;
-        let views = [
-            3 * ROW,
-            ROW,
-            ROW,
-            NANO_WRITE_BYTES,
-            reads * NANO_READ_BYTES,
-            ROW,
-            ROW,
-        ];
-        let grid = nano_residual_grid(views, self.args[7] as u32, reads as u32).unwrap();
+        let [terms, reads] = [self.args[7], self.args[8]].map(|n| n as u32);
+        let views = residual_views(self.tokens, reads);
+        let grid = nano_residual_grid(views, terms, reads).unwrap();
         let kernel = nano_residual(target).unwrap();
         interpret(&kernel, &grid, &self.args, &mut self.memory, backwards);
     }
@@ -338,61 +359,71 @@ fn read_records(reads: &[(Vec<f32>, Vec<f32>)]) -> Vec<f32> {
 }
 
 /// Every count of terms and reads, over the places where the dense, GDP, sparse and routed operators leave their
-/// updates (GDP and routed updates overlap the first row), over ordinary and subnormal values.
+/// updates (the GDP and routed updates of one row overlap the first row), over ordinary and subnormal values. Each
+/// row of a block has the bits that the schedule gives it alone.
 #[test]
 fn a_residual_turn_has_the_schedules_bits() {
     let mut noise = Noise(176);
-    for (case, (terms, reads, places, range)) in [
-        (0, 1, [0; 2], 3.),
-        (0, 2, [20_480; 2], 3.),
-        (1, 1, [61_440; 2], 3.),
-        (1, 2, [6_144; 2], 3.),
-        (1, 2, [16_384; 2], 1e-39),
-        (2, 1, [46_080, 3_072], 1e-39),
-        (2, 2, [46_080, 3_072], 1e12),
+    for (case, (tokens, terms, reads, places, range)) in [
+        (1, 0, 1, [0; 2], 3.),
+        (1, 0, 2, [20_480; 2], 3.),
+        (1, 1, 1, [61_440; 2], 3.),
+        (1, 1, 2, [6_144; 2], 3.),
+        (1, 1, 2, [16_384; 2], 1e-39),
+        (1, 2, 1, [46_080, 3_072], 1e-39),
+        (1, 2, 2, [46_080, 3_072], 1e12),
+        (3, 0, 2, [0; 2], 3.),
+        (2, 1, 1, [61_440; 2], 1e-39),
+        (3, 1, 2, [0; 2], 3.),
+        (2, 1, 2, [16_384; 2], 1e12),
+        (5, 2, 1, [33_792, 49_152], 3.),
+        (2, 2, 2, [33_792, 49_152], 1e-39),
     ]
     .into_iter()
     .enumerate()
     {
-        let old: Vec<Vec<f32>> = (0..3).map(|_| noise.row(WIDTH, range)).collect();
+        let old = noise.row(tokens * 3 * WIDTH, range);
         let mix = noise.row(9, 0.75);
         let gain = noise.row(3, 0.75);
         let records: Vec<_> = (0..reads)
             .map(|_| (noise.row(3, 0.75), noise.row(WIDTH, 0.75)))
             .collect();
-        let updates = places.map(|_| noise.row(WIDTH, range));
+        let updates = places.map(|_| noise.row(tokens * WIDTH, range));
         // One place holds what was written there last.
         let mut update = updates[usize::from(places[0] == places[1])].clone();
-        let expected = if terms == 0 {
-            [update.as_slice().try_into().unwrap(); 3]
-        } else {
-            if terms == 2 {
-                for (a, b) in update.iter_mut().zip(&updates[1]) {
-                    *a += b;
-                }
+        if terms == 2 {
+            for (a, b) in update.iter_mut().zip(&updates[1]) {
+                *a += b;
             }
-            let old = std::array::from_fn(|s| old[s].as_slice());
-            schedule::write_streams(old, &mix, &gain, &update).unwrap()
-        };
-        let now = expected.each_ref().map(|row| row.as_slice());
-        let rows: Vec<_> = records
-            .iter()
-            .map(|(c, gain)| schedule::read_streams(now, c, gain).unwrap())
-            .collect();
+        }
+        let mut expected = Vec::new();
+        let mut rows = vec![Vec::new(); records.len()];
+        for (old, update) in old.chunks(3 * WIDTH).zip(update.chunks(WIDTH)) {
+            let streams = if terms == 0 {
+                [update.try_into().unwrap(); 3]
+            } else {
+                let old = std::array::from_fn(|s| &old[s * WIDTH..][..WIDTH]);
+                schedule::write_streams(old, &mix, &gain, update).unwrap()
+            };
+            let now = streams.each_ref().map(|row| row.as_slice());
+            for (rows, (c, gain)) in rows.iter_mut().zip(&records) {
+                rows.extend(schedule::read_streams(now, c, gain).unwrap());
+            }
+            expected.extend_from_slice(streams.as_flattened());
+        }
         let constants = [[mix, gain].concat(), read_records(&records)];
         for backwards in [false, true] {
             let constants = constants.each_ref().map(Vec::as_slice);
-            let mut turn = Turn::new(&old.concat(), constants, places, [terms, reads]);
-            for (at, update) in places.iter().zip(&updates) {
-                let scratch = turn.args[5];
-                turn.memory.write(scratch + *at as u64, update);
+            let mut turn = Turn::new(&old, constants, places, [terms, reads]);
+            for (at, update) in [turn.args[1], turn.args[2]].into_iter().zip(&updates) {
+                turn.memory.write(at, update);
             }
             turn.run(TARGETS[case % 3], backwards);
             let [streams, _, _, _, _, first, second, ..] = turn.args;
-            let found = turn.memory.row(streams, 3 * WIDTH);
-            assert_same(&found, expected.as_flattened(), &format!("streams {case}"));
+            let found = turn.memory.row(streams, expected.len());
+            assert_same(&found, &expected, &format!("streams {case}"));
             for (at, row) in [first, second].into_iter().zip(&rows) {
-                let found = turn.memory.row(at, WIDTH);
+                let found = turn.memory.row(at, row.len());
                 assert_same(&found, row, &format!("row {case}"));
             }
             if reads == 1 {
@@ -452,6 +483,35 @@ fn a_refused_row_stays_refused() {
     }
 }
 
+/// A refused row of a block marks its own streams and leaves its neighbours the schedule's bits.
+#[test]
+fn a_refused_row_leaves_the_rest_of_its_block() {
+    let records = [(vec![0.5, 0.25, 0.125], vec![1.; WIDTH])];
+    let constants = read_records(&records);
+    let mut updates = Noise(9).row(3 * WIDTH, 1.);
+    updates[WIDTH + 700] = f32::NAN;
+    let mut turn = Turn::new(&[0.; 9 * WIDTH], [&[0.5; 12], &constants], [0; 2], [0, 1]);
+    let [streams, scratch] = [turn.args[0], turn.args[5]];
+    turn.memory.write(scratch, &updates);
+    turn.run(Target::Sm121a, false);
+    for (token, update) in updates.chunks(WIDTH).enumerate() {
+        let found = turn.memory.row(scratch + (token * ROW) as u64, WIDTH);
+        let left = turn
+            .memory
+            .row(streams + (token * 3 * ROW) as u64, 3 * WIDTH);
+        match schedule::read_streams([update; 3], &records[0].0, &records[0].1) {
+            Some(row) => {
+                assert_same(&found, &row, &format!("row {token}"));
+                assert_same(&left, &update.repeat(3), &format!("streams {token}"));
+            }
+            None => {
+                assert_eq!(token, 1);
+                assert!(left[0].is_nan() && found.iter().all(|v| !v.is_finite()));
+            }
+        }
+    }
+}
+
 /// The energy is finite and only one gain overflows. Each lane checks six values of each row and marks its own
 /// word of the streams. A later turn of ordinary values spreads the mark over the whole next row.
 #[test]
@@ -486,32 +546,47 @@ fn a_gain_that_overflows_is_refused_in_every_column() {
     }
 }
 
-/// Expert rows in gate order, split between the packet and the coordinator's own rows by the bits of `own`.
-fn latent(rows: &[Vec<f32>; 10], weights: &[f32; 10], gain: &[f32], own: u32) -> Vec<f32> {
-    let [mut local, mut peers, mut slots] = [const { Vec::new() }; 3];
-    for (gate, row) in rows.iter().enumerate() {
-        let (side, base) = if (own >> gate) & 1 == 1 {
-            (&mut local, NANO_LOCAL_ROW)
-        } else {
-            (&mut peers, 0)
-        };
-        slots.extend((base + (side.len() / LATENT_ROW) as u32).to_le_bytes());
-        side.extend(bytes(row));
+/// Ten expert rows in gate order.
+type Picks = [Vec<f32>; 10];
+
+/// The reduced rows of a block. The bits of `own` split the expert rows between the packet and the coordinator's own
+/// rows. Both sides hold the last gates first and mix the tokens, as rows sorted by their expert do.
+fn latent(rows: &[Picks], weights: &[[f32; 10]], gain: &[f32], own: u32) -> Vec<f32> {
+    let tokens = rows.len();
+    let [mut local, mut peers] = [const { Vec::new() }; 2];
+    let mut slots = vec![[0_u32; 10]; tokens];
+    for gate in (0..10).rev() {
+        for (token, (rows, slots)) in rows.iter().zip(&mut slots).enumerate() {
+            let (side, base) = if (own >> ((gate + token) % 10)) & 1 == 1 {
+                (&mut local, NANO_LOCAL_ROW)
+            } else {
+                (&mut peers, 0)
+            };
+            slots[gate] = base + (side.len() / LATENT_ROW) as u32;
+            side.extend(bytes(&rows[gate]));
+        }
     }
+    let head = |(weights, slots): (&[f32; 10], &[u32; 10])| {
+        [
+            bytes(weights),
+            slots.iter().flat_map(|s| s.to_le_bytes()).collect(),
+        ]
+        .concat()
+    };
+    let mut packet: Vec<u8> = weights.iter().zip(&slots).flat_map(head).collect();
+    packet.extend(peers);
     // Rows that no index names hold NaNs.
-    let mut packet = [bytes(weights), slots, peers].concat();
-    packet.resize(NANO_PACKET_BYTES, 0xff);
-    local.resize(10 * LATENT_ROW, 0xff);
-    let views = [packet.len(), local.len(), 4 * gain.len(), LATENT_ROW];
-    let grid = nano_latent_grid(views).unwrap();
+    packet.resize(tokens * NANO_PACKET_BYTES, 0xff);
+    local.resize(tokens * 10 * LATENT_ROW, 0xff);
+    let grid = nano_latent_grid(latent_views(tokens)).unwrap();
     let mut answers = [false, true].map(|backwards| {
         let mut memory = Memory::new(LATENT_ROW);
         let args = [&packet, &local, &bytes(gain)].map(|data| memory.add(data.clone()));
-        let out = memory.add(vec![0xaa; LATENT_ROW]);
+        let out = memory.add(vec![0xaa; tokens * LATENT_ROW]);
         let args = [args[0], args[1], args[2], out];
         let kernel = nano_latent(Target::Sm121a).unwrap();
         interpret(&kernel, &grid, &args, &mut memory, backwards);
-        memory.row(out, LATENT as usize)
+        memory.row(out, tokens * LATENT as usize)
     });
     if answers[0].iter().all(|v| v.is_finite()) {
         assert_same(&answers[0], &answers[1], "lane order");
@@ -519,7 +594,7 @@ fn latent(rows: &[Vec<f32>; 10], weights: &[f32; 10], gain: &[f32], own: u32) ->
     std::mem::take(&mut answers[0])
 }
 
-fn reduced(rows: &[Vec<f32>; 10], weights: &[f32; 10], gain: &[f32]) -> Option<Vec<f32>> {
+fn reduced(rows: &Picks, weights: &[f32; 10], gain: &[f32]) -> Option<Vec<f32>> {
     let mut answer = None;
     let ordered = rows.each_ref().map(Vec::as_slice);
     let run = schedule::routed_output(
@@ -536,19 +611,34 @@ fn reduced(rows: &[Vec<f32>; 10], weights: &[f32; 10], gain: &[f32]) -> Option<V
     run.ok().and(answer)
 }
 
-/// Every split between a coordinator that owns no row and one that owns all ten.
+/// Every split between a coordinator that owns no row and one that owns all of them, for one row and for blocks.
 #[test]
 fn a_reduction_has_the_schedules_bits_for_any_owner() {
     let mut noise = Noise(28);
-    for (own, range) in [(0, 2.), (0x3ff, 2.), (0x155, 1e-39), (0x0f3, 1e10)] {
-        let rows: [Vec<f32>; 10] = std::array::from_fn(|_| noise.row(LATENT as usize, range));
-        let mut weights: [f32; 10] = noise.row(10, 0.4).try_into().unwrap();
-        weights = weights.map(f32::abs);
-        weights[own as usize % 10] = 0.;
+    for (tokens, own, range) in [
+        (1, 0, 2.),
+        (1, 0x3ff, 2.),
+        (1, 0x155, 1e-39),
+        (1, 0x0f3, 1e10),
+        (4, 0, 2.),
+        (3, 0x3ff, 2.),
+        (5, 0x0f3, 1e-39),
+    ] {
         let gain = noise.row(LATENT as usize, 2.);
-        let expected = reduced(&rows, &weights, &gain).unwrap();
+        let mut rows: Vec<Picks> = Vec::new();
+        let mut weights: Vec<[f32; 10]> = Vec::new();
+        let mut expected = Vec::new();
+        for token in 0..tokens {
+            let picks = std::array::from_fn(|_| noise.row(LATENT as usize, range));
+            let mut gates: [f32; 10] = noise.row(10, 0.4).try_into().unwrap();
+            gates = gates.map(f32::abs);
+            gates[(own as usize + token) % 10] = 0.;
+            expected.extend(reduced(&picks, &gates, &gain).unwrap());
+            rows.push(picks);
+            weights.push(gates);
+        }
         let found = latent(&rows, &weights, &gain, own);
-        assert_same(&found, &expected, &format!("owner {own:x}"));
+        assert_same(&found, &expected, &format!("{tokens} rows, owner {own:x}"));
     }
 }
 
@@ -557,12 +647,24 @@ fn a_reduction_has_the_schedules_bits_for_any_owner() {
 fn a_refused_reduction_leaves_no_finite_value() {
     let gain = vec![0.5; LATENT as usize];
     for (gate, at, value) in [(0, 0, f32::NAN), (4, 255, f32::INFINITY), (9, 767, 1e30)] {
-        let mut rows: [Vec<f32>; 10] = std::array::from_fn(|_| vec![0.5; LATENT as usize]);
-        rows[gate][at] = value;
-        assert!(reduced(&rows, &[0.1; 10], &gain).is_none());
+        let good: Picks = std::array::from_fn(|_| vec![0.5; LATENT as usize]);
+        let mut bad = good.clone();
+        bad[gate][at] = value;
+        assert!(reduced(&bad, &[0.1; 10], &gain).is_none());
+        let expected = reduced(&good, &[0.1; 10], &gain).unwrap();
         for own in [0, 0x3ff] {
-            let found = latent(&rows, &[0.1; 10], &gain, own);
+            let found = latent(std::slice::from_ref(&bad), &[[0.1; 10]], &gain, own);
             assert!(found.iter().all(|v| !v.is_finite()), "{value} {gate} {at}");
+            // A block refuses that row alone.
+            let block = [good.clone(), bad.clone(), good.clone()];
+            let found = latent(&block, &[[0.1; 10]; 3], &gain, own);
+            for (token, found) in found.chunks(LATENT as usize).enumerate() {
+                if token == 1 {
+                    assert!(found.iter().all(|v| !v.is_finite()), "{value} {gate} {at}");
+                } else {
+                    assert_same(found, &expected, &format!("{value} beside {token}"));
+                }
+            }
         }
     }
 }

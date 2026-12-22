@@ -32,8 +32,8 @@ const HEADER: usize = 16;
 /// Bytes of one row's packets and activations. A tile's descriptor is the
 /// longest, and a launch has at most one for each pick.
 const ROW_INPUT: usize = 2 * TILE * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER;
-/// The expert rows of one decode row. A block's room is wider, and the
-/// reduction takes exactly one row's.
+/// The expert rows of one row. A rank's room holds those of a whole block, and
+/// the reduction takes exactly those of its pass.
 const ROW_RESULT: usize = ROUTES * 4 * EXPERT_WIDTH;
 const _: () = assert!(ROW_RESULT == NANO_PACKET_BYTES - NANO_PACKET_HEAD);
 /// Bytes on each rank for a block of `rows`: the inputs, then the results.
@@ -174,6 +174,12 @@ pub struct NanoExperts {
     /// Most rows of one block, which every rank's work was allocated for.
     rows: usize,
     failed: bool,
+}
+
+/// Whether the host may have picked these weights. The reduction checks none.
+fn gates(weights: &[[f32; ROUTES]]) -> bool {
+    let mut weights = weights.iter().flatten();
+    weights.all(|w| w.is_finite() && *w >= 0.)
 }
 
 fn price(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
@@ -351,11 +357,8 @@ impl NanoExperts {
         self.settle(result)
     }
 
-    /// Enqueue every expert pair and lay out the packet that nano_latent
-    /// reduces: the gate weights, the place of every gate slot's row and the
-    /// peers' rows. The coordinator's own rows stay in its work buffer, where
-    /// the reduction on the same stream reads them. A nonfinite value there
-    /// stays nonfinite through the reduction.
+    /// Enqueue every expert pair of one row and lay out the packet of its
+    /// reduction.
     pub(super) fn gather(
         &mut self,
         layer: usize,
@@ -363,32 +366,67 @@ impl NanoExperts {
         latent: &[f32; EXPERT_WIDTH],
         weights: &[f32; ROUTES],
     ) -> Result<Vec<u8>, EngineError> {
-        if !weights.iter().all(|w| w.is_finite() && *w >= 0.) {
+        let weights = std::slice::from_ref(weights);
+        if !gates(weights) {
             return Err("invalid Nano gate weights".into());
         }
         let jobs = self.submit(layer, route, latent)?;
-        let result = (|| -> Result<_, EngineError> {
-            let mut slots = [0u32; ROUTES];
-            let mut rows = Vec::new();
-            for (rank, list) in jobs.iter().enumerate() {
-                let first = if rank == 0 {
-                    NANO_LOCAL_ROW
-                } else {
-                    (rows.len() / (4 * EXPERT_WIDTH)) as u32
-                };
-                for (place, job) in (first..).zip(list) {
-                    slots[job.destination] = place;
-                }
-                if rank != 0 {
-                    rows.extend(self.read(rank, list.len())?);
-                }
-            }
-            let mut packet: Vec<u8> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
-            packet.extend(slots.iter().flat_map(|s| s.to_le_bytes()));
-            packet.extend(rows);
-            Ok(packet)
-        })();
+        let result = self.packet(&jobs, weights);
         self.settle(result)
+    }
+
+    /// `gather` for the rows of a prompt block. The latent rows are in token
+    /// order.
+    pub(super) fn gather_block(
+        &mut self,
+        layer: usize,
+        routes: &[[usize; ROUTES]],
+        latent: &[f32],
+        weights: &[[f32; ROUTES]],
+    ) -> Result<Vec<u8>, EngineError> {
+        if weights.len() != routes.len() || !gates(weights) {
+            return Err("invalid Nano gate weights".into());
+        }
+        let jobs = self.submit_block(layer, routes, latent)?;
+        let result = self.packet(&jobs, weights);
+        self.settle(result)
+    }
+
+    /// The packet that nano_latent reduces for the queued jobs of a pass: the
+    /// gate weights of each row and the place of every gate slot's expert row,
+    /// then the peers' expert rows, which this waits for. The coordinator's own
+    /// stay in its work buffer, where the reduction on the same stream reads
+    /// them. A nonfinite value there stays nonfinite through the reduction.
+    fn packet(
+        &self,
+        jobs: &[Vec<ExpertJob>],
+        weights: &[[f32; ROUTES]],
+    ) -> Result<Vec<u8>, EngineError> {
+        let mut places = vec![[0u32; ROUTES]; weights.len()];
+        let slots = places.as_flattened_mut();
+        let mut rows = Vec::new();
+        for (rank, list) in jobs.iter().enumerate() {
+            let first = if rank == 0 {
+                NANO_LOCAL_ROW
+            } else {
+                (rows.len() / (4 * EXPERT_WIDTH)) as u32
+            };
+            for (place, job) in (first..).zip(list) {
+                *slots
+                    .get_mut(job.destination)
+                    .ok_or("misplaced Nano expert row")? = place;
+            }
+            if rank != 0 {
+                rows.extend(self.read(rank, list.len())?);
+            }
+        }
+        let mut packet = Vec::with_capacity(weights.len() * NANO_PACKET_HEAD + rows.len());
+        for (weights, places) in weights.iter().zip(&places) {
+            packet.extend(weights.iter().flat_map(|w| w.to_le_bytes()));
+            packet.extend(places.iter().flat_map(|p| p.to_le_bytes()));
+        }
+        packet.extend(rows);
+        Ok(packet)
     }
 
     /// Where a rank's results start in its work, behind the widest inputs.
@@ -396,9 +434,11 @@ impl NanoExperts {
         self.rows * ROW_INPUT
     }
 
-    /// The coordinator's rows of the last queued one-row pass, in its job order.
-    pub(super) fn local(&self) -> Result<DeviceView<'_>, EngineError> {
-        Ok(self.ranks[0].work.view(self.results(), ROW_RESULT)?)
+    /// The coordinator's expert rows of the last queued pass of `tokens` rows, in
+    /// its job order.
+    pub(super) fn local(&self, tokens: usize) -> Result<DeviceView<'_>, EngineError> {
+        let results = self.results();
+        Ok(self.ranks[0].work.view(results, tokens * ROW_RESULT)?)
     }
 
     /// Enqueue every expert pair. The coordinator's pair comes last. Its
@@ -523,7 +563,8 @@ impl NanoExperts {
     /// Reopen the lane after a pass, or wait for every rank after an error. A
     /// gathered pass may still run on the coordinator. Its fills are queued
     /// before every later read of their slots, and its directory is planned
-    /// again only for a later row, which starts after this one was read whole.
+    /// again only for a later row or block, which starts after this one was read
+    /// whole.
     fn settle<T>(&mut self, result: Result<T, EngineError>) -> Result<T, EngineError> {
         if result.is_err() {
             self.drain();
@@ -536,15 +577,14 @@ impl NanoExperts {
         result
     }
 
-    /// `beside` for the rows of a prompt block. The latent rows are in token order. The answer has the
-    /// routes of token 0 in gate order, then those of token 1.
-    pub(super) fn beside_block<T>(
+    /// `submit` for the rows of a prompt block. The latent rows are in token order, and the answer has each
+    /// rank's jobs in the order of the lines they write.
+    fn submit_block(
         &mut self,
         layer: usize,
         routes: &[[usize; ROUTES]],
         latent: &[f32],
-        shared: impl FnOnce() -> Result<T, EngineError>,
-    ) -> Result<(Vec<[f32; EXPERT_WIDTH]>, T), EngineError> {
+    ) -> Result<Vec<Vec<ExpertJob>>, EngineError> {
         if self.failed
             || !(1..=self.rows).contains(&routes.len())
             || latent.len() != routes.len() * EXPERT_WIDTH
@@ -618,7 +658,7 @@ impl NanoExperts {
             packets.push((rank, bytes, split, activation, out, u, d));
         }
         self.failed = true;
-        let result = (|| {
+        let result = (|| -> Result<(), EngineError> {
             for (rank, bytes, split, activation, out, u, d) in packets.iter().rev() {
                 let local = &self.ranks[*rank];
                 let [up, down] = &local.layers[&layer];
@@ -662,35 +702,12 @@ impl NanoExperts {
                 let input = [*split, filled - *split + *activation];
                 launch(down, d, input, [results, *out])?;
             }
-            let independent = shared()?;
-            let mut rows = vec![[f32::NAN; EXPERT_WIDTH]; ROUTES * routes.len()];
-            for (rank, _, _, _, out, _, _) in packets {
-                let mut bytes = vec![0; out];
-                self.ranks[rank].work.view(results, out)?.read(&mut bytes)?;
-                for (job, row) in jobs[rank]
-                    .iter()
-                    .zip(bytes.as_chunks::<{ 4 * EXPERT_WIDTH }>().0)
-                {
-                    for (dst, word) in rows[job.destination].iter_mut().zip(row.as_chunks::<4>().0)
-                    {
-                        *dst = f32::from_le_bytes(*word);
-                    }
-                }
-            }
-            if !rows.iter().flatten().all(|v| v.is_finite()) {
-                return Err(EngineError("nonfinite Nano expert result".into()));
-            }
-            Ok((rows, independent))
+            Ok(())
         })();
         if result.is_err() {
             self.drain();
-        } else {
-            if let Some(cache) = &mut self.cache {
-                cache.slots.commit();
-            }
-            self.failed = false;
         }
-        result
+        result.map(|()| jobs)
     }
 
     fn drain(&self) {

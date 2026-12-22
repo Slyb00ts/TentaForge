@@ -262,41 +262,18 @@ impl NanoOperators {
 }
 
 impl NanoOperators {
-    /// `recurrent` for the consecutive rows of a prompt block, `[tokens, hidden]` in and out. The answers
-    /// and the seat's planes have the bits of one call a row. Never retry a failed submitted pass.
-    pub(super) fn recurrent_rows(
-        &mut self,
-        id: usize,
-        seat: &mut NanoState,
-        x: &[f32],
-    ) -> Result<Vec<f32>, EngineError> {
-        if self.failed {
-            return Err("failed Nano operators".into());
-        }
-        let result = self.update_rows(id, seat, x);
-        if self.failed {
-            seat.invalidate();
-            self.recurrence.work.card().synchronize()?;
-        }
-        result
-    }
-
-    /// One upload, a chain of launches on the default stream and one wait for all rows.
-    fn update_rows(
+    /// `queue_recurrent` for the consecutive rows of a prompt block, whose input lies at the start of the
+    /// block scratch. The updates and the seat's planes have the bits of one call a row.
+    pub(super) fn queue_recurrent_rows(
         &mut self,
         id: usize,
         seat: &NanoState,
-        x: &[f32],
-    ) -> Result<Vec<f32>, EngineError> {
+        tokens: usize,
+    ) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano recurrence block");
         let r = &self.recurrence;
         let layer = r.layers.get(id).copied().flatten().ok_or_else(invalid)?;
-        let tokens = x.len() / MODEL.hidden;
-        if !seat.belongs_to(r.work.card())
-            || x.len() != tokens * MODEL.hidden
-            || !(2..=self.products.most_rows()).contains(&tokens)
-            || !x.iter().all(|v| v.is_finite())
-        {
+        if !seat.belongs_to(r.work.card()) {
             return Err(invalid());
         }
         let count = Arg::U32(tokens as u32);
@@ -308,7 +285,7 @@ impl NanoOperators {
         let scales = r.work.view(layer.gains, SCALES)?;
         let norm = r.work.view(layer.gains + SCALES, RESULT)?;
         self.failed = true;
-        let b = self.products.stage_gdp_rows(id, x)?;
+        let b = self.products.stage_gdp_rows(id, tokens)?;
         let rate_grid =
             nano_rates_rows_grid(tokens, [b.projected.len(), scales.len(), b.rates.len()])
                 .ok_or_else(invalid)?;
@@ -373,8 +350,7 @@ impl NanoOperators {
                 None,
             )
             .map_err(error)?;
-        let out = self.products.finish_gdp_rows(id, tokens)?;
-        self.failed = false;
-        Ok(out)
+        let at = self.products.finish_gdp_rows(id, tokens)?;
+        Ok(Update { at, extra: None })
     }
 }
