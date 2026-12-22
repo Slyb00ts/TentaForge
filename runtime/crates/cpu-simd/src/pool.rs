@@ -185,6 +185,7 @@ static LOAD_SIGNAL: OnceLock<String> = OnceLock::new();
 /// Keeps `written` in `cell` for [`WorkerPool::global`], refused when the pool already exists or
 /// the flag was written twice.
 fn keep_for_global(cell: &OnceLock<String>, flag: &str, written: &str) -> Result<(), String> {
+    let _startup = lock(&STARTUP);
     if GLOBAL.get().is_some() {
         return Err(format!(
             "{flag} is set before the CPU pool starts; the pool already runs"
@@ -534,6 +535,9 @@ impl std::fmt::Debug for WorkerPool {
 
 /// The process-wide pool behind [`WorkerPool::global`].
 static GLOBAL: OnceLock<WorkerPool> = OnceLock::new();
+/// Settings and cold starts share a critical section. An accepted setting
+/// must precede the snapshot used to construct the pool.
+static STARTUP: Mutex<()> = Mutex::new(());
 
 impl WorkerPool {
     /// Whether [`WorkerPool::global`] has already created the process-wide pool.
@@ -542,10 +546,80 @@ impl WorkerPool {
         GLOBAL.get().is_some()
     }
 
+    /// The current process pool charge or the price of starting every
+    /// configured worker on the current topology. No worker starts here.
+    /// Use [`Self::global_under`] to enforce the quote at acquisition.
+    #[must_use]
+    pub fn global_reservation_bytes() -> usize {
+        GLOBAL
+            .get()
+            .map_or_else(|| Self::planned_global().1, Self::held_bytes)
+    }
+
+    /// Initialize or borrow the shared pool only within the supplied budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns the required charge when the current topology, settings or a
+    /// pool initialized by another caller requires more than the reservation.
+    pub fn global_under(limit: usize) -> Result<&'static Self, usize> {
+        let checked = |pool: &'static Self| {
+            let bytes = pool.held_bytes();
+            if bytes > limit { Err(bytes) } else { Ok(pool) }
+        };
+        if let Some(pool) = GLOBAL.get() {
+            return checked(pool);
+        }
+        let _startup = lock(&STARTUP);
+        if let Some(pool) = GLOBAL.get() {
+            return checked(pool);
+        }
+        let (config, bytes) = Self::planned_global();
+        if bytes > limit {
+            return Err(bytes);
+        }
+        checked(GLOBAL.get_or_init(|| Self::new(config)))
+    }
+
+    fn planned_global() -> (PoolConfig, usize) {
+        let (mut config, _) = PoolConfig::from_written(
+            PARTICIPANTS_CAP.get().map(String::as_str),
+            LOAD_SIGNAL.get().map(String::as_str),
+        );
+        let topology = CpuTopology::detect();
+        let workers = Self::worker_count(&config, topology.physical_cores());
+        let bytes = Self::worker_bytes(workers, workers, config.stack_bytes);
+        config.topology = Some(topology);
+        (config, bytes)
+    }
+
+    fn worker_count(config: &PoolConfig, physical_cores: usize) -> usize {
+        let max_participants = config.max_participants.clamp(1, MAX_PARTICIPANTS);
+        // Capped by default sizing: only the helpers one lease can be granted, packed into the
+        // largest domains (a lease takes its helpers from one domain).
+        let packed = config.workers.is_none() && max_participants < MAX_PARTICIPANTS;
+        if packed {
+            (max_participants - 1).min(physical_cores)
+        } else {
+            config.workers.unwrap_or(physical_cores)
+        }
+        .min(MAX_WORKERS)
+    }
+
+    fn worker_bytes(threads: usize, slots: usize, stack: usize) -> usize {
+        threads * stack.max(64 * 1024)
+            + slots * std::mem::size_of::<WorkerSlot>()
+            + std::mem::size_of::<Shared>()
+    }
+
     /// The process-wide pool, created on first use and never dropped: [`PoolConfig::default`] with
     /// the operator's [`cap_participants`] and [`load_signal`] applied ([`PoolConfig::from_written`];
     /// both were refused when written, so no warning is expected here).
     pub fn global() -> &'static WorkerPool {
+        if let Some(pool) = GLOBAL.get() {
+            return pool;
+        }
+        let _startup = lock(&STARTUP);
         GLOBAL.get_or_init(|| {
             let (config, warnings) = PoolConfig::from_written(
                 PARTICIPANTS_CAP.get().map(String::as_str),
@@ -577,15 +651,8 @@ impl WorkerPool {
         let topology = config.topology.clone().unwrap_or_else(CpuTopology::detect);
         let physical_cores = topology.physical_cores();
         let max_participants = config.max_participants.clamp(1, MAX_PARTICIPANTS);
-        // Capped by default sizing: only the helpers one lease can be granted, packed into the
-        // largest domains (a lease takes its helpers from one domain).
         let packed = config.workers.is_none() && max_participants < MAX_PARTICIPANTS;
-        let workers = if packed {
-            (max_participants - 1).min(physical_cores)
-        } else {
-            config.workers.unwrap_or(physical_cores)
-        }
-        .min(MAX_WORKERS);
+        let workers = Self::worker_count(&config, physical_cores);
 
         // Distribute the workers over the domains in proportion to their cores, largest first,
         // so each domain gets as many workers as it has cores when sized by the default.
@@ -721,9 +788,7 @@ impl WorkerPool {
         if let Some(sampler) = &shared.sampler {
             lock(sampler).sample(&shared, shared.now_ns());
         }
-        let held_bytes = threads.len() * stack_bytes
-            + std::mem::size_of_val(&*shared.slots)
-            + std::mem::size_of::<Shared>();
+        let held_bytes = Self::worker_bytes(threads.len(), shared.slots.len(), stack_bytes);
         WorkerPool {
             shared,
             threads,
