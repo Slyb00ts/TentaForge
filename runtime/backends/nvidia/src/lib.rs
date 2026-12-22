@@ -105,6 +105,15 @@ mod stream;
 pub mod engine;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod nano_state;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod nano_sparse;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod nano_arena;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod row_staging;
 
 // the drafters' one road for a Q8_0 product at every row count

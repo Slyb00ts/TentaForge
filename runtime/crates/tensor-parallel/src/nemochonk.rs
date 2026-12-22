@@ -100,6 +100,88 @@ pub fn seat_state(positions: usize, ranks: usize) -> TensorParallelResult<Vec<Na
         .collect())
 }
 
+/// A single FP32 GDP image on one rank. Matrix and convolution history
+/// are separate contiguous allocations. A checkpoint needs its own image.
+/// An expert-only split can use a single GDP rank independently of the
+/// number of devices storing experts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NanoGdpLayout {
+    layers: usize,
+    matrix_stride: usize,
+    history_stride: usize,
+}
+
+impl NanoGdpLayout {
+    /// Return the layouts in physical rank order, using the target head cuts.
+    pub fn for_ranks(ranks: usize) -> TensorParallelResult<Vec<Self>> {
+        let shape = tenta_core_types::ModelShape::nemochonk_nano();
+        let layers = shape.layers - shape.attention_layers();
+        // Position count affects only sparse state.
+        seat_state(1, ranks)?
+            .into_iter()
+            .map(|rank| {
+                let stride = |elements: usize| {
+                    elements
+                        .checked_mul(size_of::<f32>())
+                        .filter(|n| *n != 0 && n.is_multiple_of(layers))
+                        .map(|n| n / layers)
+                        .ok_or_else(|| refuse("invalid Nano GDP allocation size"))
+                };
+                Ok(Self {
+                    layers,
+                    matrix_stride: stride(rank.matrix_elements)?,
+                    history_stride: stride(rank.history_elements)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Matrix and history allocation lengths in bytes before driver rounding.
+    #[must_use]
+    pub fn lengths(&self) -> [usize; 2] {
+        [
+            self.layers * self.matrix_stride,
+            self.layers * self.history_stride,
+        ]
+    }
+
+    /// Byte ranges in the two allocations for an original (uncompacted) layer.
+    pub fn ranges(&self, layer: usize) -> TensorParallelResult<[Range<usize>; 2]> {
+        let shape = tenta_core_types::ModelShape::nemochonk_nano();
+        let schedule = shape
+            .recurrence
+            .ok_or_else(|| refuse("missing Nano recurrence"))?;
+        if layer >= shape.layers || schedule.attends(layer) {
+            return Err(refuse("no GDP state for this Nano layer"));
+        }
+        let index = layer - schedule.attention_layers(layer);
+        Ok([self.matrix_stride, self.history_stride]
+            .map(|stride| index * stride..(index + 1) * stride))
+    }
+
+    /// Debit live seats and separately backed checkpoint images. No scratch,
+    /// cache, transfer staging or module space is included in this debit.
+    pub fn debit(
+        &self,
+        free: u64,
+        granule: u64,
+        seats: u64,
+        checkpoints_per_seat: u64,
+    ) -> TensorParallelResult<u64> {
+        if seats == 0 || !granule.is_power_of_two() {
+            return Err(refuse("invalid Nano GDP placement"));
+        }
+        self.lengths().into_iter().try_fold(free, |left, bytes| {
+            (bytes as u64)
+                .checked_next_multiple_of(granule)
+                .and_then(|n| n.checked_mul(seats))
+                .and_then(|n| n.checked_mul(checkpoints_per_seat.checked_add(1)?))
+                .and_then(|n| left.checked_sub(n))
+                .ok_or_else(|| refuse("Nano GDP images exceed device capacity"))
+        })
+    }
+}
+
 /// Rounded bytes in separately allocated key, value and index planes for
 /// one rank. Each plane packs all local positions of all its sparse layers.
 /// GDP and allocator overhead outside these planes are priced separately.
@@ -552,6 +634,55 @@ pub fn merge_selected(
 mod tests {
     use super::*;
     use crate::partition::{block_slice, slice_compact_row};
+
+    #[test]
+    fn gdp_images_skip_attention_and_charge_each_backing_independently() {
+        for ranks in 1..=6 {
+            let layouts = NanoGdpLayout::for_ranks(ranks).unwrap();
+            assert_eq!(layouts.len(), ranks);
+            let mut heads = 0;
+            for layout in layouts {
+                let [matrix, history] = layout.lengths();
+                let local = matrix / (32 * 64 * 128 * 4);
+                heads += local;
+                let mut next = [0; 2];
+                for layer in 0..40 {
+                    if matches!(layer, 3 | 7 | 12 | 17 | 22 | 27 | 32 | 36) {
+                        assert!(layout.ranges(layer).is_err());
+                        continue;
+                    }
+                    let [m, h] = layout.ranges(layer).unwrap();
+                    assert_eq!([m.start, h.start], next);
+                    assert_eq!(m.len(), local * 64 * 128 * 4);
+                    assert_eq!(h.len(), local * 704 * 3 * 4);
+                    next = [m.end, h.end];
+                }
+                assert_eq!(next, [matrix, history]);
+                for layer in [40, usize::MAX] {
+                    assert!(layout.ranges(layer).is_err());
+                }
+                for g in [1, 16384, 2097152] {
+                    let cost = 6 * (matrix.div_ceil(g) + history.div_ceil(g)) * g;
+                    assert_eq!(layout.debit(cost as u64, g as u64, 3, 1).unwrap(), 0);
+                    assert!(layout.debit(cost as u64 - 1, g as u64, 3, 1).is_err());
+                }
+                for (g, n, copies) in [
+                    (0, 1, 0),
+                    (3, 1, 0),
+                    (1, 0, 1),
+                    (1, 1, u64::MAX),
+                    (1, u64::MAX, 0),
+                    (1 << 63, 1, 0),
+                ] {
+                    assert!(layout.debit(u64::MAX, g, n, copies).is_err());
+                }
+            }
+            assert_eq!(heads, 24);
+        }
+        for ranks in [0, 7, usize::MAX] {
+            assert!(NanoGdpLayout::for_ranks(ranks).is_err());
+        }
+    }
 
     fn cache_request(code: u32) -> [PrecisionRoleRepr; 2] {
         use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
