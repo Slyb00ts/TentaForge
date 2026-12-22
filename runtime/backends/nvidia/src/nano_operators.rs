@@ -4,7 +4,7 @@
 // Example: let embedding = operators.embedding(token)?;
 // =============================================================================
 
-use super::products::{BLOCK_ROWS, ROW_AT, SHORTCUT_AT};
+use super::products::{ROW_AT, SHORTCUT_AT};
 use super::{NanoArenas, NanoExperts, NanoFeedForward, Projection, error};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{
@@ -414,7 +414,7 @@ impl NanoOperators {
         let tokens = x.len() / WIDTH;
         if self.failed
             || x.len() != tokens * WIDTH
-            || !(2..=BLOCK_ROWS).contains(&tokens)
+            || !(2..=self.products.most_rows()).contains(&tokens)
             || !x.iter().all(|v| v.is_finite())
         {
             return Err(invalid());

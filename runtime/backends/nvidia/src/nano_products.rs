@@ -23,7 +23,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
-pub(super) use block::{MOST as BLOCK_ROWS, WORK as BLOCK_WORK};
+pub(super) use block::{PromptShape, work as block_work};
 
 struct Product {
     function: Arc<LoadedKernel>,
@@ -245,9 +245,12 @@ impl NanoFeedForward {
         let layout = &arenas.layout;
         let registry =
             NumericRegistry::with_standard_formats().map_err(|e| EngineError(e.to_string()))?;
+        let prompt = arenas.prompt();
         let mut left = allowance
             .checked_sub((WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE))
-            .and_then(|left| left.checked_sub((BLOCK_WORK as u64).next_multiple_of(CLASS_GRANULE)))
+            .and_then(|left| {
+                left.checked_sub((block_work(prompt.rows) as u64).next_multiple_of(CLASS_GRANULE))
+            })
             .ok_or("insufficient Nano scratch room")?;
         let modules = ModuleMap::new();
 
@@ -415,7 +418,7 @@ impl NanoFeedForward {
             .checked_sub(extra)
             .ok_or("insufficient Nano projection room")?;
         let scratch = card.alloc(largest)?;
-        let block = block::Block::new(card)?;
+        let block = block::Block::new(card, prompt.rows)?;
         Ok((
             Self {
                 projections,

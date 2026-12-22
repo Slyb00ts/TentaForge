@@ -4,7 +4,7 @@
 // Example: let rows = experts.run(layer, &selection, &latent)?;
 // =============================================================================
 
-use super::{NanoArenas, products::BLOCK_ROWS};
+use super::{NanoArenas, products::PromptShape};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_prefill::experts::{
     Matrices, TILE, expert_tiles, shares_tiles, side_by_side, tile_descriptors, tile_header,
@@ -29,17 +29,20 @@ use tenta_tensor_parallel::partition::floor_partition;
 const INNER: usize = 4096;
 
 const HEADER: usize = 16;
-/// A tile's descriptor is the longest, and a launch has at most one for each pick.
-const MAX_INPUT: usize = BLOCK_ROWS * (2 * TILE * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER);
+/// Bytes of one row's packets and activations. A tile's descriptor is the
+/// longest, and a launch has at most one for each pick.
+const ROW_INPUT: usize = 2 * TILE * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER;
 /// The expert rows of one decode row. A block's room is wider, and the
 /// reduction takes exactly one row's.
 const ROW_RESULT: usize = ROUTES * 4 * EXPERT_WIDTH;
 const _: () = assert!(ROW_RESULT == NANO_PACKET_BYTES - NANO_PACKET_HEAD);
-const MAX_RESULT: usize = BLOCK_ROWS * ROW_RESULT;
-pub(super) const WORK: usize = MAX_INPUT + MAX_RESULT;
+/// Bytes on each rank for a block of `rows`: the inputs, then the results.
+pub(super) const fn work(rows: usize) -> usize {
+    rows * (ROW_INPUT + ROW_RESULT)
+}
 const _: () = assert!(TILE >= HEADER);
-/// The packets of every card are charged as two granules.
-const _: () = assert!((WORK as u64).div_ceil(CLASS_GRANULE) == 2);
+/// The packets of a cached target are charged as two granules.
+const _: () = assert!((work(PromptShape::CACHED.rows) as u64).div_ceil(CLASS_GRANULE) == 2);
 
 /// `offset` and `bytes` name what a launch indexes: a rank's whole share of
 /// the bank, or its slots when `source` names the host copy behind them.
@@ -168,6 +171,8 @@ pub struct NanoExperts {
     cache: Option<Cache>,
     arenas: Arc<NanoArenas>,
     ranks: Vec<Rank>,
+    /// Most rows of one block, which every rank's work was allocated for.
+    rows: usize,
     failed: bool,
 }
 
@@ -199,10 +204,11 @@ impl NanoExperts {
         let registry = NumericRegistry::with_standard_formats().map_err(super::error)?;
         let modules = ModuleMap::new();
         let cuts = floor_partition(512, left.len()).map_err(super::error)?;
+        let most = arenas.prompt().rows;
         for (rank, cut) in cuts.iter().enumerate() {
             let card = arenas.buffers[rank].card();
             let target = target_of(card)?;
-            price(&mut left[rank], WORK)?;
+            price(&mut left[rank], work(most))?;
             let mut layers = BTreeMap::new();
             let mut tables = BTreeMap::new();
             for layer in 0..tenta_core_types::ModelShape::nemochonk_nano().layers {
@@ -304,7 +310,7 @@ impl NanoExperts {
             }
             ranks.push(Rank {
                 layers,
-                work: card.alloc(WORK)?,
+                work: card.alloc(work(most))?,
             });
         }
         Ok((
@@ -312,6 +318,7 @@ impl NanoExperts {
                 cache,
                 arenas,
                 ranks,
+                rows: most,
                 failed: false,
             },
             left,
@@ -381,9 +388,14 @@ impl NanoExperts {
         self.settle(result)
     }
 
+    /// Where a rank's results start in its work, behind the widest inputs.
+    fn results(&self) -> usize {
+        self.rows * ROW_INPUT
+    }
+
     /// The coordinator's rows of the last queued one-row pass, in its job order.
     pub(super) fn local(&self) -> Result<DeviceView<'_>, EngineError> {
-        Ok(self.ranks[0].work.view(MAX_INPUT, ROW_RESULT)?)
+        Ok(self.ranks[0].work.view(self.results(), ROW_RESULT)?)
     }
 
     /// Enqueue every expert pair. The coordinator's pair comes last. Its
@@ -445,6 +457,7 @@ impl NanoExperts {
             .ok_or("invalid Nano expert down packet")?;
             packets.push((rank, bytes, split, header, activation, out, u, d));
         }
+        let results = self.results();
         self.failed = true;
         let result = (|| -> Result<(), EngineError> {
             for (rank, bytes, split, header, activation, out, u, d) in packets.iter().rev() {
@@ -478,7 +491,7 @@ impl NanoExperts {
                             .map_err(super::error)
                     };
                 launch(up, u, 0, bytes.len(), *split, *activation)?;
-                launch(down, d, *split, MAX_INPUT, header + activation, *out)?;
+                launch(down, d, *split, results, header + activation, *out)?;
             }
             Ok(())
         })();
@@ -494,7 +507,7 @@ impl NanoExperts {
         if count > 0 {
             self.ranks[rank]
                 .work
-                .view(MAX_INPUT, bytes.len())?
+                .view(self.results(), bytes.len())?
                 .read(&mut bytes)?;
         }
         let words = bytes.as_chunks::<4>().0;
@@ -530,12 +543,13 @@ impl NanoExperts {
         shared: impl FnOnce() -> Result<T, EngineError>,
     ) -> Result<(Vec<[f32; EXPERT_WIDTH]>, T), EngineError> {
         if self.failed
-            || !(1..=BLOCK_ROWS).contains(&routes.len())
+            || !(1..=self.rows).contains(&routes.len())
             || latent.len() != routes.len() * EXPERT_WIDTH
             || !latent.iter().all(|v| v.is_finite())
         {
             return Err("invalid Nano expert pass".into());
         }
+        let results = self.results();
         let mut jobs = expert_dispatch(routes, self.ranks.len()).map_err(super::error)?;
         if let Some(cache) = &mut self.cache {
             let [local] = jobs.as_mut_slice() else {
@@ -581,7 +595,7 @@ impl NanoExperts {
             let mut bytes = vec![0; split + down.header(&lines)];
             let activation = 4 * n * INNER;
             let out = 4 * n * EXPERT_WIDTH;
-            if bytes.len() + activation > MAX_INPUT || out > MAX_RESULT {
+            if bytes.len() + activation > results || out > self.rows * ROW_RESULT {
                 return Err("expert packet overflow".into());
             }
             let u = up
@@ -643,16 +657,13 @@ impl NanoExperts {
                 let filled = bytes.len();
                 launch(up, u, [0, *split], [filled, *activation])?;
                 let input = [*split, filled - *split + *activation];
-                launch(down, d, input, [MAX_INPUT, *out])?;
+                launch(down, d, input, [results, *out])?;
             }
             let independent = shared()?;
             let mut rows = vec![[f32::NAN; EXPERT_WIDTH]; ROUTES * routes.len()];
             for (rank, _, _, _, out, _, _) in packets {
                 let mut bytes = vec![0; out];
-                self.ranks[rank]
-                    .work
-                    .view(MAX_INPUT, out)?
-                    .read(&mut bytes)?;
+                self.ranks[rank].work.view(results, out)?.read(&mut bytes)?;
                 for (job, row) in jobs[rank]
                     .iter()
                     .zip(bytes.as_chunks::<{ 4 * EXPERT_WIDTH }>().0)

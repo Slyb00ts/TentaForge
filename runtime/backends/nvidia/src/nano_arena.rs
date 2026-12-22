@@ -194,6 +194,14 @@ impl NanoArenas {
         &self.layout
     }
 
+    /// The prompt blocks of this form. Its seat is priced and bound for them.
+    fn prompt(&self) -> PromptShape {
+        match self.experts {
+            None => PromptShape::WHOLE,
+            Some(_) => PromptShape::CACHED,
+        }
+    }
+
     /// Copy an authenticated interval without granting write access to weights.
     pub fn read(&self, span: u32, offset: u64, output: &mut [u8]) -> Result<usize, EngineError> {
         let (rank, local, available) = self.layout.locate(span, offset).map_err(error)?;
@@ -311,7 +319,7 @@ mod tests {
         };
         let price = |slots, card: &CardInfo, limit, host| seen(1, slots, card, limit, host);
         let (device, host) = price(182, &card, u64::MAX, u64::MAX).unwrap();
-        assert_eq!((device, host), (20_761_804_800, 45_489_375_228));
+        assert_eq!((device, host), (20_761_804_800, 45_491_186_684));
         assert_eq!(price(182, &card, device, host).unwrap(), (device, host));
         assert!(price(182, &card, device - 1, host).is_err());
         assert!(price(182, &card, device, host - 1).is_err());
@@ -380,6 +388,7 @@ mod tests {
 
 #[path = "nano_products.rs"]
 mod products;
+use products::PromptShape;
 pub use products::{NanoFeedForward, Projection};
 
 #[path = "nano_experts.rs"]
@@ -413,7 +422,7 @@ pub struct NanoSeatPlan {
 }
 
 impl NanoSeatPlan {
-    /// Estimate per-rank device bytes and host vector bytes for this target and seat.
+    /// Estimate per-rank device bytes and host vector and sparse workspace bytes for this target and seat.
     /// Refuse if any allowance is too small. The estimate excludes modules, driver
     /// overhead and transfer buffers. It allocates no device memory and does not
     /// authenticate the artifact. Upload repeats the checks with verified metadata.
@@ -432,6 +441,7 @@ impl NanoSeatPlan {
             self.capacity,
             self.verification,
             (&self.requested, &self.effective),
+            PromptShape::WHOLE,
         )?;
         let charges = limits
             .iter()
@@ -549,6 +559,7 @@ impl NanoCachedPlan {
             self.seat.capacity,
             self.seat.verification,
             (&self.seat.requested, &self.seat.effective),
+            PromptShape::CACHED,
         )?;
         let charge = remaining
             .0
@@ -620,6 +631,7 @@ impl NanoTargetUpload {
                     plan.capacity,
                     plan.verification,
                     (&plan.requested, &plan.effective),
+                    PromptShape::WHOLE,
                 )?;
                 let mut buffers = Vec::with_capacity(cards.len());
                 for (card, &length) in cards.iter().zip(sizes) {

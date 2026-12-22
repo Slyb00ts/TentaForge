@@ -6,10 +6,39 @@
 
 use crate::driver::{CLASS_GRANULE, Card, DeviceBuffer, DeviceView};
 use crate::engine::EngineError;
+use std::slice::from_ref;
 use std::sync::Arc;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_tensor_parallel::nemochonk::{seat_state, sparse_backing, target_sparse_row};
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, slice_positions};
+
+/// The rows of a block that one rank owns, and the place of the first of them in the rank's planes. Compaction
+/// keeps the order of a rank's positions and leaves no gap, so they follow each other there.
+fn own_run(
+    [rank, ranks]: [usize; 2],
+    capacity: usize,
+    layer: usize,
+    first: usize,
+    count: usize,
+) -> Result<(usize, Vec<usize>), EngineError> {
+    let mut start = 0;
+    let mut own = Vec::new();
+    for row in 0..count {
+        let (owner, local) = target_sparse_row(layer, first.saturating_add(row), capacity, ranks)
+            .map_err(|e| EngineError(e.to_string()))?;
+        if owner != rank {
+            continue;
+        }
+        if own.is_empty() {
+            start = local;
+        }
+        if local != start + own.len() {
+            return Err(EngineError("scattered Nano sparse rows".into()));
+        }
+        own.push(row);
+    }
+    Ok((start, own))
+}
 
 /// One rank of a single seat. The caller owns the visible prefix and must
 /// invalidate the group on a failed transfer before publishing any row.
@@ -69,18 +98,38 @@ impl NanoSparse {
     }
 
     pub fn store(&self, layer: usize, position: usize, row: &[u8; 640]) -> Result<(), EngineError> {
-        if row.iter().any(|byte| byte & 0x7f == 0x7f) {
-            return Err(EngineError("nonfinite Nano FP8 cache row".into()));
-        }
-        let (owner, local) = target_sparse_row(layer, position, self.capacity, self.ranks)
+        let (owner, _) = target_sparse_row(layer, position, self.capacity, self.ranks)
             .map_err(|e| EngineError(e.to_string()))?;
         if owner != self.rank {
             return Err(EngineError("wrong Nano sparse write owner".into()));
         }
+        self.store_rows(layer, position, from_ref(row))
+    }
+
+    /// Store those of the consecutive rows from `first` on that this rank owns, with one write a plane. Every
+    /// row is checked before the first write, whoever owns it.
+    pub(crate) fn store_rows(
+        &self,
+        layer: usize,
+        first: usize,
+        rows: &[[u8; 640]],
+    ) -> Result<(), EngineError> {
+        if rows.as_flattened().iter().any(|byte| byte & 0x7f == 0x7f) {
+            return Err(EngineError("nonfinite Nano FP8 cache row".into()));
+        }
+        let place = [self.rank, self.ranks];
+        let (start, own) = own_run(place, self.capacity, layer, first, rows.len())?;
+        if own.is_empty() {
+            return Ok(());
+        }
         let [k, v, index] = self.buffers()?;
-        k.view(local * 256, 256)?.write(&row[..256])?;
-        v.view(local * 256, 256)?.write(&row[256..512])?;
-        index.view(local * 128, 128)?.write(&row[512..])?;
+        for (plane, from, width) in [(k, 0, 256), (v, 256, 256), (index, 512, 128)] {
+            let mut bytes = Vec::with_capacity(own.len() * width);
+            for &row in &own {
+                bytes.extend_from_slice(&rows[row][from..from + width]);
+            }
+            plane.view(start * width, bytes.len())?.write(&bytes)?;
+        }
         Ok(())
     }
 
@@ -262,6 +311,72 @@ impl NanoMtpCache {
 mod tests {
     use super::*;
     use crate::driver::Driver;
+
+    /// Every row of a block lies in exactly one run, at the place where a one-row store puts it.
+    #[test]
+    fn a_blocks_rows_are_one_run_on_each_rank() {
+        for ranks in 1..=6 {
+            for (first, count) in [(0, 64), (39, 1), (5, 59), (2040, 8), (2048, 64), (4031, 64)] {
+                let mut seen = vec![0; count];
+                for rank in 0..ranks {
+                    let (start, own) = own_run([rank, ranks], 4096, 36, first, count).unwrap();
+                    for (place, row) in (start..).zip(own) {
+                        let one = target_sparse_row(36, first + row, 4096, ranks).unwrap();
+                        assert_eq!(one, (rank, place));
+                        seen[row] += 1;
+                    }
+                }
+                assert!(seen.iter().all(|&n| n == 1), "{ranks} {first}");
+            }
+            assert!(own_run([0, ranks], 4096, 36, 4090, 7).is_err());
+            assert!(own_run([0, ranks], 4096, 35, 0, 1).is_err());
+            assert!(own_run([0, ranks], 4096, 36, usize::MAX, 2).is_err());
+        }
+    }
+
+    /// A block's rows against one-row stores over four ranks of one card, read back byte for byte.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_block_store_leaves_the_bytes_of_one_row_stores() {
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let plan = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
+            PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
+        });
+        let rows: Vec<[u8; 640]> = (0..150)
+            .map(|row| std::array::from_fn(|i| ((row * 31 + i * 7) % 120) as u8))
+            .collect();
+        for ranks in [1, 4] {
+            for rank in 0..ranks {
+                let make = || {
+                    let free = 3 * CLASS_GRANULE;
+                    NanoSparse::allocate(&card, rank, ranks, 150, (&plan, &plan), free)
+                        .unwrap()
+                        .0
+                };
+                let [one, block] = [make(), make()];
+                for (position, row) in rows.iter().enumerate() {
+                    if target_sparse_row(7, position, 150, ranks).unwrap().0 == rank {
+                        one.store(7, position, row).unwrap();
+                    }
+                }
+                for (at, part) in [(0, 39), (39, 25), (64, 64), (128, 22)] {
+                    block.store_rows(7, at, &rows[at..at + part]).unwrap();
+                }
+                let read = |seat: &NanoSparse| {
+                    seat.visible(7, 150).unwrap().unwrap().map(|view| {
+                        let mut bytes = vec![0; view.len()];
+                        view.read(&mut bytes).unwrap();
+                        bytes
+                    })
+                };
+                assert_eq!(read(&one), read(&block), "rank {rank} of {ranks}");
+                let mut bad = rows[..40].to_vec();
+                bad[39][639] = 0xff;
+                assert!(block.store_rows(7, 0, &bad).is_err());
+                assert_eq!(read(&one), read(&block), "refused rows have no effect");
+            }
+        }
+    }
     use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
     use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
 

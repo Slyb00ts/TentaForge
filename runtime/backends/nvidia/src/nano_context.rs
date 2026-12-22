@@ -9,7 +9,11 @@ use super::{MODEL, NanoOperators, Update, debit};
 
 use crate::engine::EngineError;
 pub(super) use crate::nano_sparse::prediction::scratch;
-use crate::nano_sparse::{NanoSparse, prediction::SparseWork};
+use crate::nano_sparse::{
+    NanoSparse,
+    prediction::{SparseQuery, SparseWork},
+};
+use std::slice::from_ref;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_numerics::nano_cache::target_row;
 use tenta_tensor_parallel::nemochonk::target_sparse_row;
@@ -67,13 +71,14 @@ impl SparseContext {
         if free.len() != count {
             return Err(invalid());
         }
+        let lanes = ops.weights.prompt().lanes;
         for (i, (arena, left)) in ops.weights.buffers.iter().zip(free).enumerate() {
             let card = arena.card();
 
             let (cache, remainder) =
                 NanoSparse::allocate(card, i, count, capacity, precision, *left)?;
             *left = remainder;
-            let bytes = scratch(capacity, i, count);
+            let bytes = scratch(capacity, i, count, lanes);
             debit(left, bytes)?;
 
             ranks.push(cache);
@@ -84,7 +89,7 @@ impl SparseContext {
             .iter()
             .map(|b| b.card().clone())
             .collect::<Vec<_>>();
-        let work = SparseWork::bind(&cards, capacity)?;
+        let work = SparseWork::bind(&cards, capacity, lanes)?;
         Ok(Self {
             capacity,
             ranks,
@@ -138,13 +143,15 @@ impl SparseContext {
         } else {
             ([0.; 512], [0.; 4])
         };
-        let output = self.work.execute(
-            n,
-            |i| self.ranks[i].visible(id, n),
-            row.query.as_slice().try_into().map_err(|_| invalid())?,
-            &index,
-            &weights,
-        )?;
+        let query = SparseQuery {
+            visible: n,
+            query: row.query.as_slice().try_into().map_err(|_| invalid())?,
+            index: &index,
+            weights: &weights,
+        };
+        let output = self
+            .work
+            .execute(from_ref(&query), |rank, n| self.ranks[rank].visible(id, n))?;
         let at = ops.products.output(id, &output)?;
         Ok(Update { at, extra: None })
     }
@@ -190,8 +197,9 @@ impl SparseContext {
         Ok(rows)
     }
 
-    /// `attend` for the block at `first`. The projections run once for all rows. The rows then store their
-    /// keys and read their own prefix one after the other, as one-row calls would.
+    /// `attend` for the block at `first`. The projections run once for all rows. Every row is stored before the
+    /// first read, and each then reads only its own prefix, so it sees what a one-row call would. A failure in
+    /// between leaves rows behind that no position names, and the caller fences the seat.
     pub(super) fn attend_rows(
         &self,
         ops: &mut NanoOperators,
@@ -199,7 +207,6 @@ impl SparseContext {
         first: usize,
         x: &[f32],
     ) -> Result<Vec<f32>, EngineError> {
-        let count = self.ranks.len();
         let tokens = x.len() / MODEL.hidden;
         let [q, k, v, index]: [Vec<f32>; 4] = ops
             .products
@@ -210,45 +217,33 @@ impl SparseContext {
             return Err(invalid());
         }
         let picks = self.index_rows(ops, id, first, x)?;
-        let keys = k
-            .as_chunks::<256>()
-            .0
-            .iter()
-            .zip(v.as_chunks::<256>().0.iter())
-            .zip(index.as_chunks::<128>().0.iter());
-        let mut outputs = Vec::with_capacity(q.len());
-        for (i, ((q, ((k, v), index)), (query, weights))) in q
-            .as_chunks::<4096>()
-            .0
-            .iter()
-            .zip(keys)
-            .zip(&picks)
-            .enumerate()
-        {
-            let pos = first + i;
-            let (owner, _) = target_sparse_row(id, pos, self.capacity, count).map_err(error)?;
-            let index = normalize(
-                index,
-                ops.vector(Some(id), "indexer.k_norm.weight")?,
-                ops.vector(Some(id), "indexer.k_norm.bias")?,
-            )?;
-            let row = target_row(
-                &[k.as_slice(), v.as_slice(), &index]
-                    .concat()
-                    .try_into()
-                    .map_err(|_| invalid())?,
-            )
-            .ok_or_else(invalid)?;
-            self.ranks[owner].store(id, pos, &row)?;
-            let n = pos + 1;
-            outputs.extend(self.work.execute(
-                n,
-                |i| self.ranks[i].visible(id, n),
-                q,
-                query,
-                weights,
-            )?);
+        let gain = ops.vector(Some(id), "indexer.k_norm.weight")?;
+        let bias = ops.vector(Some(id), "indexer.k_norm.bias")?;
+        let keys = k.as_chunks::<256>().0.iter();
+        let keys = keys.zip(v.as_chunks::<256>().0);
+        let mut cached = Vec::with_capacity(tokens);
+        for ((k, v), index) in keys.zip(index.as_chunks::<128>().0) {
+            let index = normalize(index, gain, bias)?;
+            let row = [k.as_slice(), v.as_slice(), &index].concat();
+            let row = target_row(&row.try_into().map_err(|_| invalid())?);
+            cached.push(row.ok_or_else(invalid)?);
         }
+        for rank in &self.ranks {
+            rank.store_rows(id, first, &cached)?;
+        }
+        let queries: Vec<_> = (first + 1..)
+            .zip(q.as_chunks::<4096>().0)
+            .zip(&picks)
+            .map(|((visible, query), (index, weights))| SparseQuery {
+                visible,
+                query,
+                index,
+                weights,
+            })
+            .collect();
+        let outputs = self
+            .work
+            .execute(&queries, |rank, n| self.ranks[rank].visible(id, n))?;
         ops.products
             .project_rows(id, Projection::Output, &outputs)?
             .pop()
@@ -266,7 +261,7 @@ mod tests {
             .flat_map(split_selection)
             .collect::<Vec<_>>();
         assert_eq!(chunks, [2045..2046, 2046..2048, 2048..2049, 2049..2052]);
-        for width in 1..=16 {
+        for width in 1..=64 {
             let cuts = tenta_schedule::nemochonk::prompt_cuts(2021..2084, width)
                 .unwrap()
                 .flat_map(split_selection)

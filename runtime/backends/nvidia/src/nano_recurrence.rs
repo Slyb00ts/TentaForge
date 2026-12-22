@@ -4,7 +4,7 @@
 // Example: let output = lane.recurrent(layer, &mut seat, &row)?;
 // =============================================================================
 
-use super::super::products::{BLOCK_ROWS, ROW_AT};
+use super::super::products::ROW_AT;
 use super::super::{NanoArenas, error};
 use super::{Gains, MODEL, NanoOperators, Update, debit, residual, row_fits};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
@@ -294,7 +294,7 @@ impl NanoOperators {
         let tokens = x.len() / MODEL.hidden;
         if !seat.belongs_to(r.work.card())
             || x.len() != tokens * MODEL.hidden
-            || !(2..=BLOCK_ROWS).contains(&tokens)
+            || !(2..=self.products.most_rows()).contains(&tokens)
             || !x.iter().all(|v| v.is_finite())
         {
             return Err(invalid());

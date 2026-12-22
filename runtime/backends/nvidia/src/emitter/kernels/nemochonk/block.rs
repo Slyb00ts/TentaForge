@@ -16,7 +16,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Most consecutive tokens of one block.
-pub const MOST_TOKENS: usize = 16;
+pub const MOST_TOKENS: usize = 64;
 
 /// Output columns of the query, key and value planes of one token.
 const PLANES: [u32; 3] = [3072, 9216, 4608];

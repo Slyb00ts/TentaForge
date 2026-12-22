@@ -4,9 +4,10 @@
 // Example: let (hidden, logits) = session.step(token, true)?;
 // =============================================================================
 
-use super::super::{NanoArenas, error, products::BLOCK_ROWS};
+use super::super::{NanoArenas, error, products::PromptShape};
 use super::{MODEL, NanoOperators, Projection, context::SparseContext};
 use crate::engine::EngineError;
+use crate::nano_sparse::prediction::host_scratch;
 use crate::nano_state::NanoState;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -35,15 +36,16 @@ pub struct NanoSession {
 
 impl NanoSession {
     /// Remaining payload allowances after one serialized seat. Call only
-    /// with the authenticated target manifest. Arena, code, transient host
+    /// with the authenticated target manifest. Arena, code, non-sparse transient host
     /// copies and allocator metadata are priced separately by the caller.
-    pub(crate) fn workspace(
+    pub(in crate::nano_arena) fn workspace(
         m: &ExecutionManifest,
         device: &[u64],
         mut host: u64,
         capacity: usize,
         verification: bool,
         precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+        prompt: PromptShape,
     ) -> Result<(Vec<u64>, u64), EngineError> {
         use super::{context, debit, gain, recurrence};
         use crate::driver::CLASS_GRANULE;
@@ -54,6 +56,9 @@ impl NanoSession {
         if !(1..=MODEL.context).contains(&capacity) || !(1..=512).contains(&ranks) {
             return Err(invalid());
         }
+        host = host
+            .checked_sub(host_scratch(capacity, ranks, prompt.lanes, prompt.rows))
+            .ok_or("Nano sparse host budget exhausted")?;
         let planes = sparse_backing(capacity, 0, &vec![CLASS_GRANULE; ranks], precision, None)
             .map_err(error)?;
         let mut left = device.to_vec();
@@ -96,8 +101,8 @@ impl NanoSession {
             .collect::<Result<Vec<_>, _>>()?;
         for (i, free) in left.iter_mut().enumerate() {
             *free = planes[i].0.debit(*free).map_err(error)?;
-            debit(free, context::scratch(capacity, i, ranks))?;
-            debit(free, super::super::routed::WORK)?;
+            debit(free, context::scratch(capacity, i, ranks, prompt.lanes))?;
+            debit(free, super::super::routed::work(prompt.rows))?;
             for &bytes in &expert_maps {
                 debit(free, bytes)?;
             }
@@ -111,7 +116,7 @@ impl NanoSession {
         // The vocabulary projection has the widest combined input and
         // output of all groups in this profile.
         debit(first, 4 * (MODEL.hidden + MODEL.vocabulary))?;
-        debit(first, super::super::products::BLOCK_WORK)?;
+        debit(first, super::super::products::block_work(prompt.rows))?;
         for code in coordinator {
             debit(first, table(code)?)?;
         }
@@ -138,8 +143,17 @@ impl NanoSession {
         {
             return Err(invalid());
         }
-        let expected = Self::workspace(m, device, host, capacity, verification, precision)?;
+        let prompt = weights.prompt();
+        let expected = Self::workspace(m, device, host, capacity, verification, precision, prompt)?;
         let (ops, mut left, host) = NanoOperators::bind(weights, m, device, host)?;
+        let host = host
+            .checked_sub(host_scratch(
+                capacity,
+                device.len(),
+                prompt.lanes,
+                prompt.rows,
+            ))
+            .ok_or("Nano sparse host budget exhausted")?;
         let cache = SparseContext::bind(&ops, capacity, precision, &mut left)?;
         let layout = NanoGdpLayout::for_ranks(1)
             .map_err(error)?
@@ -352,14 +366,11 @@ impl NanoSession {
         let end = start + tokens.len();
         // Every row may select a disjoint set. Reserve every selection until
         // both products complete, even on a minimally funded cached seat.
-        let width = self
-            .ops
-            .weights
-            .experts
-            .as_ref()
-            .map_or(BLOCK_ROWS, |store| {
-                BLOCK_ROWS.min(store.placement.slots / crate::nano_cache::MIN_SLOTS)
-            });
+        let weights = &self.ops.weights;
+        let rows = weights.prompt().rows;
+        let width = weights.experts.as_ref().map_or(rows, |store| {
+            rows.min(store.placement.slots / crate::nano_cache::MIN_SLOTS)
+        });
         let cuts = tenta_schedule::nemochonk::prompt_cuts(start..end, width).ok_or_else(invalid)?;
         let mut logits = None;
         for cut in cuts.flat_map(super::context::split_selection) {
