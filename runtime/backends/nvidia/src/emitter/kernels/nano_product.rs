@@ -233,11 +233,18 @@ fn q5_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
 
 // Q6_K stores four low-byte groups and two high-byte groups per lane.
 // Accumulate in the same eight 32-column steps as the table program.
-fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
+// Each of the eight groups has a signed scale per half warp. Both
+// consumers use the same bit positions, sign extension and FP32 products.
+fn q6_values(
+    k: &mut KernelBuilder,
+    w: Reg,
+    lane: Reg,
+    mut emit: impl FnMut(&mut KernelBuilder, usize, Reg),
+) {
     let at = k.reg(RegClass::B64);
     let half = k.reg(RegClass::B16);
     let [base, code, high, scale] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [d, a, b, m] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let [d, b, m] = std::array::from_fn(|_| k.reg(RegClass::F32));
     k.line(format!("ld.global.b16 {half}, [{w}+208];"));
     k.line(format!("cvt.f32.f16 {d}, {half};"));
     k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
@@ -250,7 +257,7 @@ fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
     k.line(format!("mad.wide.u32 {at}, {base}, 1, {w};"));
     for step in 0..8 {
         k.line(format!("ld.global.s8 {scale}, [{at}+{}];", 192 + 2 * step));
-        k.line(format!("ld.global.f32 {a}, [{x}+{}];", 128 * step));
+
         k.line(format!(
             "bfe.u32 {code}, {}, {}, 4;",
             low[step / 4 * 2 + step % 2],
@@ -267,9 +274,53 @@ fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
         k.line(format!("cvt.rn.f32.s32 {b}, {code};"));
         k.line(format!("mul.rn.f32 {b}, {b}, {m};"));
         k.line(format!("mul.rn.f32 {b}, {b}, {d};"));
-        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+        emit(k, 128 * step, b);
     }
+}
+
+fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
+    let a = k.reg(RegClass::F32);
+    q6_values(k, w, lane, |k, offset, b| {
+        k.line(format!("ld.global.f32 {a}, [{x}+{offset}];"));
+        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+    });
     k.line(format!("add.u64 {x}, {x}, 1024;"));
+}
+
+/// Exact byte views for one selected Q6_K token row and its FP32 destination, in binding order.
+/// Check disjointness and alignment before supplying the views.
+pub fn nano_embedding_q6_grid(bytes: [usize; 2]) -> Option<LaunchConfig> {
+    (bytes == [2520, 12288]).then_some(LaunchConfig {
+        grid: [12, 1, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Decode exactly one 3072-wide Nano Q6_K embedding into a disjoint FP32 row.
+/// Bind the selected 2520-byte row at two-byte alignment and 12288 output bytes.
+/// Use twelve single-warp blocks, one per GGUF block.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_embedding_q6(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut builder = KernelBuilder::new(target, "nano_fetch_six")?;
+    let k = &mut builder;
+    k.exact_block([32, 1, 1])?;
+    k.param("src", ArgKind::Ptr)?;
+    k.param("out", ArgKind::Ptr)?;
+    let w = k.ld_param("src")?;
+    let y = k.ld_param("out")?;
+    let lane = k.reg(RegClass::B32);
+    let tile = k.reg(RegClass::B32);
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {tile}, %ctaid.x;"));
+    k.line(format!("mad.wide.u32 {w}, {tile}, 210, {w};"));
+    k.line(format!("mad.lo.u32 {tile}, {tile}, 256, {lane};"));
+    k.line(format!("mad.wide.u32 {y}, {tile}, 4, {y};"));
+    q6_values(k, w, lane, |k, offset, b| {
+        k.line(format!("st.global.f32 [{y}+{offset}], {b};"));
+    });
+    builder.finish()
 }
 
 /// Bind weight rows, input, output and width in that order.
@@ -488,6 +539,34 @@ fn product_program(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_views_for_nano_embedding_q6_grid() {
+        let sizes = [2520, 12288];
+        let shape = nano_embedding_q6_grid(sizes).unwrap();
+        assert_eq!(shape.grid, [12, 1, 1]);
+        assert_eq!(shape.block, [32, 1, 1]);
+        for (i, size) in sizes.iter().enumerate() {
+            for bad in [0, *size - 1, *size + 1, usize::MAX] {
+                let mut views = sizes;
+                views[i] = bad;
+                assert!(nano_embedding_q6_grid(views).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn embedding_visits_all_twelve_q6_blocks_with_one_warp_each() {
+        for target in [Target::Sm86, Target::Sm121a] {
+            let code = nano_embedding_q6(target).unwrap();
+            let text = code.image.text();
+            assert_eq!(text.matches("st.global.f32").count(), 8);
+            assert_eq!(text.matches("ld.global.s8").count(), 8);
+            assert!(!text.contains("ld.global.f32"));
+            assert!(text.contains(", 210,"));
+            assert!(text.contains(", 256,"));
+        }
+    }
+
     #[test]
     fn one_packet_shares_latent_inputs_and_separates_down_inputs() {
         for width in [768_u32, 4096] {

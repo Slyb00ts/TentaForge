@@ -345,9 +345,110 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     k.finish()
 }
 
+/// Exact byte views for one GDP projection, filters, layer history and result, in binding order.
+/// Check disjointness and alignment before supplying the views.
+pub fn nano_convolution_grid(bytes: [usize; 4]) -> Option<LaunchConfig> {
+    (bytes == [67584, 270336, 202752, 67584]).then_some(LaunchConfig {
+        grid: [132, 1, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Prepare one complete 24-head GDP token before the three delta steps.
+/// Launch 132 single-warp blocks. Bind disjoint FP32 projection [16896],
+/// weights [16896,4] oldest first, mutable history [3,16896] newest first,
+/// and mixed output [16896]. Zero history on seat reset and order writes
+/// for the same layer and seat. Normalize only the 96 query and key rows.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_convolution(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_conv")?;
+    k.exact_block([32, 1, 1])?;
+    for name in ["rows", "weights", "history", "mixed"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    let x = k.ld_param("rows")?;
+    let w = k.ld_param("weights")?;
+    let h = k.ld_param("history")?;
+    let y = k.ld_param("mixed")?;
+    let [lane, group, index, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [scale, total, weight, v, other] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let values: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let prev: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let norm = k.reg(RegClass::Pred);
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {group}, %ctaid.x;"));
+    k.line(format!("setp.lt.u32 {norm}, {group}, 96;"));
+    k.line(format!("mad.lo.u32 {index}, {group}, 128, {lane};"));
+    for (p, n) in [(x, 4), (w, 16), (h, 4), (y, 4)] {
+        k.line(format!("mad.wide.u32 {p}, {index}, {n}, {p};"));
+    }
+    k.line(format!("mov.f32 {total}, 0f00000000;"));
+    for (step, dst) in values.iter().enumerate() {
+        let offset = step * 128;
+        k.line(format!("ld.global.f32 {v}, [{x}+{offset}];"));
+        for (i, p) in prev.iter().enumerate() {
+            k.line(format!(
+                "ld.global.f32 {p}, [{h}+{}];",
+                offset + i * 16896 * 4
+            ));
+        }
+        k.line(format!("mov.f32 {dst}, 0f00000000;"));
+        for (i, p) in [v, prev[0], prev[1], prev[2]].iter().enumerate() {
+            k.line(format!(
+                "ld.global.f32 {weight}, [{w}+{}];",
+                step * 512 + 12 - i * 4
+            ));
+            k.line(format!("fma.rn.f32 {dst}, {p}, {weight}, {dst};"));
+            if i < 3 {
+                k.line(format!(
+                    "st.global.f32 [{h}+{}], {p};",
+                    offset + i * 16896 * 4
+                ));
+            }
+        }
+        k.line(format!("neg.f32 {other}, {dst};"));
+        let e = emit_exp(&mut k, other);
+        k.line(format!("add.rn.f32 {e}, {e}, 0f3f800000;"));
+        k.line(format!("div.rn.f32 {dst}, {dst}, {e};"));
+        k.line(format!("fma.rn.f32 {total}, {dst}, {dst}, {total};"));
+    }
+    for distance in [16, 8, 4, 2, 1] {
+        k.line(format!("mov.b32 {tmp}, {total};"));
+        k.line(format!(
+            "shfl.sync.bfly.b32 {tmp}, {tmp}, {distance}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("mov.b32 {other}, {tmp};"));
+        k.line(format!("add.rn.f32 {total}, {total}, {other};"));
+    }
+    k.line(format!("add.rn.f32 {total}, {total}, 0f358637bd;"));
+    k.line(format!("sqrt.rn.f32 {scale}, {total};"));
+    for (i, p) in values.iter().enumerate() {
+        k.line(format!("@{norm} div.rn.f32 {p}, {p}, {scale};"));
+        k.line(format!("st.global.f32 [{y}+{}], {p};", i * 128));
+    }
+    k.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_views_for_nano_convolution_grid() {
+        let sizes = [67584, 270336, 202752, 67584];
+        let shape = nano_convolution_grid(sizes).unwrap();
+        assert_eq!(shape.grid, [132, 1, 1]);
+        assert_eq!(shape.block, [32, 1, 1]);
+        for (i, size) in sizes.iter().enumerate() {
+            for bad in [0, *size - 1, *size + 1, usize::MAX] {
+                let mut views = sizes;
+                views[i] = bad;
+                assert!(nano_convolution_grid(views).is_none());
+            }
+        }
+    }
+
     #[test]
     fn selected_rows_use_one_warp_per_head_and_tile() {
         for n in [1, 31, 32, 33, 2047, 2048] {
@@ -397,6 +498,19 @@ mod tests {
             assert_eq!(text.matches("shfl.sync.bfly").count(), 20);
             assert_eq!(text.matches("testp.finite.f32").count(), 4);
             assert_eq!(text.matches("st.global.f32").count(), 1);
+        }
+    }
+
+    #[test]
+    fn convolution_advances_three_planes_and_normalizes_only_queries_and_keys() {
+        for target in [Target::Sm86, Target::Sm121a] {
+            let code = nano_convolution(target).unwrap();
+            let text = code.image.text();
+            assert_eq!(text.matches("st.global.f32").count(), 16);
+            assert_eq!(text.matches("ld.global.f32").count(), 32);
+            assert_eq!(text.matches("shfl.sync.bfly").count(), 5);
+            assert!(text.contains(", 96;"));
+            assert!(text.contains("+135168]"));
         }
     }
 
