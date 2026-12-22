@@ -1,0 +1,281 @@
+// =============================================================================
+// File: nano_experts.rs
+// Description: Execute Nano expert pairs on their rank and restore gate order.
+// Example: let rows = experts.run(layer, &selection, &latent)?;
+// =============================================================================
+
+use super::NanoArenas;
+use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
+use crate::emitter::kernels::nano_product::{down_descriptors, experts, nano_up, pack_experts};
+use crate::engine::{EngineError, target_of};
+use crate::kernel::LaunchConfig;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
+use tenta_quant::NumericRegistry;
+use tenta_tensor_parallel::{nemochonk::expert_dispatch, partition::floor_partition};
+
+const EXPERT_WIDTH: usize = 768;
+const INNER: usize = 4096;
+const ROUTES: usize = 10;
+const HEADER: usize = 16;
+const MAX_INPUT: usize = 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER;
+const MAX_RESULT: usize = ROUTES * 4 * EXPERT_WIDTH;
+const WORK: usize = MAX_INPUT + MAX_RESULT;
+
+struct Bank {
+    code: u32,
+    offset: usize,
+    bytes: usize,
+    function: Arc<LoadedKernel>,
+    table: Option<Arc<DeviceBuffer>>,
+}
+struct Rank {
+    layers: BTreeMap<usize, [Bank; 2]>,
+    work: DeviceBuffer,
+}
+
+/// One synchronous row. Outputs retain gate order and have not yet been
+/// weighted. Module residency is outside the supplied per-card allowances.
+pub struct NanoExperts {
+    arenas: Arc<NanoArenas>,
+    ranks: Vec<Rank>,
+    failed: bool,
+}
+
+fn price(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
+    *left = bytes
+        .try_into()
+        .ok()
+        .and_then(|n: u64| n.checked_next_multiple_of(CLASS_GRANULE))
+        .and_then(|cost| left.checked_sub(cost))
+        .ok_or("Nano expert budget exhausted")?;
+    Ok(())
+}
+
+impl NanoExperts {
+    pub fn bind(
+        arenas: Arc<NanoArenas>,
+        manifest: &ExecutionManifest,
+        allowances: &[u64],
+    ) -> Result<(Self, Vec<u64>), EngineError> {
+        if manifest.content_address().map_err(super::error)? != arenas.address
+            || allowances.len() != arenas.buffers.len()
+        {
+            return Err("unbound Nano experts".into());
+        }
+        let mut left = allowances.to_vec();
+        let mut ranks = Vec::new();
+        let registry = NumericRegistry::with_standard_formats().map_err(super::error)?;
+        let modules = ModuleMap::new();
+        let cuts = floor_partition(512, left.len()).map_err(super::error)?;
+        for (rank, cut) in cuts.iter().enumerate() {
+            let card = arenas.buffers[rank].card();
+            let target = target_of(card)?;
+            price(&mut left[rank], WORK)?;
+            let mut layers = BTreeMap::new();
+            let mut tables = BTreeMap::new();
+            for layer in 0..tenta_core_types::ModelShape::nemochonk_nano().layers {
+                if nemochonk_branches(layer).ok_or("missing Nano layer")?.1 != 2 {
+                    continue;
+                }
+                let mut bank = |up: bool| -> Result<Bank, EngineError> {
+                    let (direction, rows, cols) = if up {
+                        ("up", INNER, EXPERT_WIDTH)
+                    } else {
+                        ("down", EXPERT_WIDTH, INNER)
+                    };
+                    let name = format!("blk.{layer}.ffn_{direction}_exps.weight");
+                    let t = manifest
+                        .tensors
+                        .iter()
+                        .find(|t| t.name == name)
+                        .ok_or("missing Nano expert tensor")?;
+                    let shape = arenas
+                        .layout
+                        .geometry(t.span, t.offset)
+                        .map_err(super::error)?;
+                    if shape.columns != cols as u64 || shape.rows != (512 * rows) as u64 {
+                        return Err("wrong Nano expert shape".into());
+                    }
+                    let (owner, start, length) = arenas
+                        .layout
+                        .locate_rows(
+                            t.span,
+                            t.offset,
+                            (cut.start * rows) as u64,
+                            (cut.len() * rows) as u64,
+                        )
+                        .map_err(super::error)?;
+                    if owner != rank {
+                        return Err("wrong expert owner".into());
+                    }
+                    let code = shape.ggml_type;
+                    let image = if up {
+                        nano_up(target, code, true)
+                    } else {
+                        experts(target, code)
+                    }
+                    .map_err(|e| EngineError(format!("{e:?}")))?;
+                    let function = modules
+                        .load(card, &image.descriptor, &image.image)
+                        .map_err(super::error)?;
+                    let table = if (12..=23).contains(&code) {
+                        if let std::collections::btree_map::Entry::Vacant(slot) = tables.entry(code)
+                        {
+                            let data = tenta_quant::packed_lanes::compile(&registry, code)
+                                .ok_or("missing Nano expert table")?;
+                            price(&mut left[rank], data.len())?;
+                            let buf = card.alloc(data.len())?;
+                            buf.write(&data)?;
+                            slot.insert(Arc::new(buf));
+                        }
+                        Some(Arc::clone(&tables[&code]))
+                    } else {
+                        None
+                    };
+                    Ok(Bank {
+                        code,
+                        offset: usize::try_from(start).map_err(super::error)?,
+                        bytes: usize::try_from(length).map_err(super::error)?,
+                        function,
+                        table,
+                    })
+                };
+                layers.insert(layer, [bank(true)?, bank(false)?]);
+            }
+            ranks.push(Rank {
+                layers,
+                work: card.alloc(WORK)?,
+            });
+        }
+        Ok((
+            Self {
+                arenas,
+                ranks,
+                failed: false,
+            },
+            left,
+        ))
+    }
+
+    pub fn run(
+        &mut self,
+        layer: usize,
+        route: &[usize; ROUTES],
+        latent: &[f32; EXPERT_WIDTH],
+    ) -> Result<[[f32; EXPERT_WIDTH]; ROUTES], EngineError> {
+        if self.failed || !latent.iter().all(|v| v.is_finite()) {
+            return Err("invalid Nano expert pass".into());
+        }
+        let jobs =
+            expert_dispatch(std::slice::from_ref(route), self.ranks.len()).map_err(super::error)?;
+        let mut packets = Vec::new();
+        for (rank, list) in jobs.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let [up, down] = self.ranks[rank]
+                .layers
+                .get(&layer)
+                .ok_or("no Nano expert bank for layer")?;
+            let n = list.len();
+            let ids = list.iter().map(|j| j.local_expert).collect::<Vec<_>>();
+            let header = HEADER * n;
+            let split = header + 4 * EXPERT_WIDTH;
+            let mut bytes = vec![0; split + header];
+            let activation = 4 * n * INNER;
+            let out = 4 * n * EXPERT_WIDTH;
+            let u = pack_experts(
+                up.code,
+                EXPERT_WIDTH as u32,
+                up.bytes as u64,
+                &ids,
+                latent,
+                activation,
+                &mut bytes[..split],
+            )
+            .ok_or("invalid Nano expert up packet")?;
+            let d = down_descriptors(
+                down.code,
+                down.bytes as u64,
+                &ids,
+                activation,
+                out,
+                &mut bytes[split..],
+            )
+            .ok_or("invalid Nano expert down packet")?;
+            packets.push((rank, bytes, split, header, activation, out, u, d));
+        }
+        self.failed = true;
+        let result = (|| {
+            for (rank, bytes, split, header, activation, out, u, d) in &packets {
+                let local = &self.ranks[*rank];
+                let [up, down] = &local.layers[&layer];
+                local.work.view(0, bytes.len())?.write(bytes)?;
+                let launch =
+                    |bank: &Bank, grid: &LaunchConfig, x, y, n, m| -> Result<(), EngineError> {
+                        let weights = self.arenas.buffers[*rank].view(bank.offset, bank.bytes)?;
+                        let input = local.work.view(x, n)?;
+                        let output = local.work.view(y, m)?;
+                        let width = if x == 0 { EXPERT_WIDTH } else { INNER };
+                        let mut args = vec![
+                            Arg::View(&weights),
+                            Arg::View(&input),
+                            Arg::View(&output),
+                            Arg::U32(width as u32),
+                        ];
+                        if let Some(table) = &bank.table {
+                            args.push(Arg::Ptr(table));
+                        }
+                        bank.function
+                            .launch(grid, &args, None)
+                            .map_err(super::error)
+                    };
+                launch(up, u, 0, bytes.len(), *split, *activation)?;
+                launch(down, d, *split, MAX_INPUT, header + activation, *out)?;
+            }
+            let mut rows = [[0f32; EXPERT_WIDTH]; ROUTES];
+            for (rank, _, _, _, _, out, _, _) in packets {
+                let mut bytes = vec![0; out];
+                self.ranks[rank]
+                    .work
+                    .view(MAX_INPUT, out)?
+                    .read(&mut bytes)?;
+                for (job, row) in jobs[rank]
+                    .iter()
+                    .zip(bytes.as_chunks::<{ 4 * EXPERT_WIDTH }>().0)
+                {
+                    for (dst, word) in rows[job.destination].iter_mut().zip(row.as_chunks::<4>().0)
+                    {
+                        *dst = f32::from_le_bytes(*word);
+                    }
+                }
+            }
+            if !rows.iter().flatten().all(|v| v.is_finite()) {
+                return Err(EngineError("nonfinite Nano expert result".into()));
+            }
+            Ok(rows)
+        })();
+        if result.is_err() {
+            self.drain();
+        } else {
+            self.failed = false;
+        }
+        result
+    }
+
+    fn drain(&self) {
+        for rank in &self.ranks {
+            let _ = rank.work.card().synchronize();
+        }
+    }
+}
+
+impl Drop for NanoExperts {
+    fn drop(&mut self) {
+        if self.failed {
+            self.drain();
+        }
+    }
+}

@@ -187,4 +187,12 @@ mod tests {
 
 #[path = "nano_products.rs"]
 mod products;
-pub use products::NanoFeedForward;
+pub use products::{NanoFeedForward, Projection};
+
+#[path = "nano_experts.rs"]
+mod routed;
+pub use routed::NanoExperts;
+
+#[path = "nano_operators.rs"]
+mod operators;
+pub use operators::{NanoOperators, NanoSession};

@@ -57,6 +57,14 @@ pub struct NanoState {
 }
 
 impl NanoState {
+    pub(crate) fn invalidate(&mut self) {
+        self.phase = Phase::Failed;
+    }
+
+    pub(crate) fn belongs_to(&self, card: &Arc<Card>) -> bool {
+        Arc::ptr_eq(self.live.matrix.card(), card)
+    }
+
     /// Reserve the checkpoint with the live image. The allowance is for GDP
     /// alone and uses the allocator's granule. Return the unused allowance.
     pub fn allocate(
