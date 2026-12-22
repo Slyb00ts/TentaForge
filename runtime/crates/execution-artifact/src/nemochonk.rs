@@ -62,6 +62,9 @@ fn layer(i: usize) -> (u32, u32) {
 
 impl NemoChonkMetadata {
     pub fn identity(&self) -> ExecutionArtifactResult<AdmittedSourceDescriptor> {
+        if matches!(self.members.as_slice(), [first, second] if first == second) {
+            return Err(refusal("duplicate Nano member"));
+        }
         let mut digest = Sha256::new();
         digest.update(b"tentaforge-gguf-set/1");
         digest.update((self.members.len() as u32).to_be_bytes());
@@ -563,6 +566,21 @@ pub fn nemochonk_branches(id: usize) -> Option<(bool, u32)> {
 mod tests {
     use super::*;
     use crate::{BindingSchemaExpectation, ResidentProfileKind};
+
+    #[test]
+    fn nano_set_refuses_a_repeated_member_before_placement() {
+        let first = (17, [1; 32]);
+        let second = (17, [2; 32]);
+        let identity = |members| NemoChonkMetadata { members }.identity();
+        assert!(identity(vec![first, first]).is_err());
+        assert_eq!(identity(vec![first]).unwrap().length, 17);
+        let pair = identity(vec![first, second]).unwrap();
+        assert_eq!(pair.length, 34);
+        assert_ne!(
+            pair.identity,
+            identity(vec![second, first]).unwrap().identity
+        );
+    }
 
     fn hash(name: &str, version: u32, digest: [u8; 32]) -> ContentHash {
         ContentHash::new(SchemaId::new(name, version).unwrap(), digest)

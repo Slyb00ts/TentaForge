@@ -475,6 +475,9 @@ fn identity(members: &[(u64, [u8; 32])]) -> Result<(u64, [u8; 32]), String> {
     if !matches!(members.len(), 1 | 2) {
         return Err("unexpected number of members".into());
     }
+    if matches!(members, [first, second] if first == second) {
+        return Err("duplicate Nano member".into());
+    }
     let mut sha = Sha256::new();
     sha.update(b"tentaforge-gguf-set/1");
     sha.update((members.len() as u32).to_be_bytes());
@@ -909,6 +912,7 @@ fn ordered_identity_binds_both_handles() {
     let a = (17, [1; 32]);
     let b = (23, [2; 32]);
     assert_eq!(identity(&[a]).unwrap(), a);
+    assert!(identity(&[a, a]).is_err());
     let pair = identity(&[a, b]).unwrap();
     assert_ne!(pair, identity(&[b, a]).unwrap());
     assert_ne!(pair, identity(&[a, (23, [3; 32])]).unwrap());
