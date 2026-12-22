@@ -81,21 +81,23 @@ fn main() {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
-            runner
-                .submit(&[Dispatch {
-                    program: Program::NanoProduct,
-                    barrier: true,
-                    workgroups: 5,
-                    arguments: vec![
-                        (0, w.va()),
-                        (8, x.va()),
-                        (16, y.va()),
-                        (24, 96 | (code << 32)),
-                        (32, 0),
-                    ],
-                }])
-                .unwrap();
+            let mut product = Dispatch {
+                program: Program::NanoProduct,
+                barrier: true,
+                workgroups: 5,
+                arguments: vec![
+                    (0, w.va()),
+                    (8, x.va()),
+                    (16, y.va()),
+                    (24, 96 | (code << 32)),
+                    (32, 0),
+                ],
+            };
+            runner.submit(std::slice::from_ref(&product)).unwrap();
             let got = y.read_f32(0, 5).unwrap();
+            product.arguments[3].1 |= 1_u64 << 63;
+            runner.submit(&[product]).unwrap();
+            check_up(&got, &y.read_f32(0, 5).unwrap());
             for (r, row) in rows.iter().enumerate() {
                 let expected = row.iter().zip(&input).map(|(a, b)| a * b).sum::<f32>();
                 assert_eq!(got[r], expected, "code={code} row={r} input={i}");
@@ -200,21 +202,23 @@ fn indexed(runner: &mut DispatchRunner) {
                     &x.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
                 )
                 .unwrap();
-            runner
-                .submit(&[Dispatch {
-                    program: Program::NanoProduct,
-                    barrier: true,
-                    workgroups: 4,
-                    arguments: vec![
-                        (0, matrix.va()),
-                        (8, input.va()),
-                        (16, output.va()),
-                        (24, 2 | (u64::from(code) << 32)),
-                        (32, map.va()),
-                    ],
-                }])
-                .unwrap();
+            let mut product = Dispatch {
+                program: Program::NanoProduct,
+                barrier: true,
+                workgroups: 4,
+                arguments: vec![
+                    (0, matrix.va()),
+                    (8, input.va()),
+                    (16, output.va()),
+                    (24, 2 | (u64::from(code) << 32)),
+                    (32, map.va()),
+                ],
+            };
+            runner.submit(std::slice::from_ref(&product)).unwrap();
             let got = output.read_f32(0, 4).unwrap();
+            product.arguments[3].1 |= 1_u64 << 63;
+            runner.submit(&[product]).unwrap();
+            check_up(&got, &output.read_f32(0, 4).unwrap());
             for (row, values) in decoded.as_chunks::<512>().0.iter().enumerate() {
                 // Match the wave's FMA chain, then combine the two halves at each XOR distance.
                 let mut lanes = [0f32; 32];
@@ -240,4 +244,17 @@ fn indexed(runner: &mut DispatchRunner) {
         order_sensitive,
         "fixture must distinguish the reduction order"
     );
+}
+
+// Use the plain device result to isolate error in the up projection epilogue.
+fn check_up(sums: &[f32], activated: &[f32]) {
+    assert_eq!(sums.len(), activated.len());
+    for (&sum, &actual) in sums.iter().zip(activated) {
+        let expected = (16.0 * (f64::from(sum).max(0.0) / 16.0).tanh()).powi(2);
+        let error = (f64::from(actual) - expected).abs();
+        assert!(
+            error <= 2e-6 * expected.max(1.0),
+            "sum={sum} expected={expected} actual={actual}"
+        );
+    }
 }

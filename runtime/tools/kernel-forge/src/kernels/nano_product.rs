@@ -11,6 +11,7 @@ pub fn write() -> String {
         "Nano matrix vector product over unmodified F32, BF16, Q8_0, MXFP4, K and IQ blocks.",
     );
     out.comment("weights, input, output, block count, GGUF type, indexed lane table");
+    out.comment("type bit 31 stores (16 * tanh(max(sum, 0) / 16))^2 instead of the row sum");
     for op in [
         "s_load_dwordx8 s[4:11], s[0:1], 0x0",
         "s_mov_b32 s12, ttmp9",
@@ -26,6 +27,8 @@ pub fn write() -> String {
         "s_waitcnt lgkmcnt(0)",
         "s_cmp_eq_u32 s10, 0",
         "s_cbranch_scc1 .Ldone",
+        "s_lshr_b32 s24, s11, 31",
+        "s_and_b32 s11, s11, 0x7fffffff",
     ] {
         out.line(op);
     }
@@ -109,11 +112,43 @@ pub fn write() -> String {
         ));
     }
     out.line("s_mov_b32 exec_lo, 1");
+    activation(&mut out);
+    out.label(".Lstore");
     out.line("global_store_dword v1, v3, s[8:9]");
     out.line("s_wait_storecnt 0x0");
     out.label(".Ldone");
     out.line("s_endpgm");
     out.finish()
+}
+
+// The feed-forward activation of one row sum, in lane 0. The series serves
+// tanh below 0.25 and the exponential the rest. A NaN stays a NaN.
+fn activation(out: &mut Source) {
+    ops(
+        out,
+        "s_cmp_eq_u32 s24, 0
+s_cbranch_scc1 .Lstore
+v_mov_b32 v4, 0
+v_maximum_f32 v3, v3, v4
+v_mul_f32 v5, 0x3d800000, v3
+v_mul_f32 v8, 0xc038aa3b, v5
+v_exp_f32 v8, v8
+v_mul_f32 v6, v5, v5
+v_mov_b32 v7, 0x3cb327a4
+v_fma_f32 v7, v7, v6, 0xbd5d0dd1
+v_sub_f32 v9, 1.0, v8
+v_add_f32 v10, 1.0, v8
+v_rcp_f32 v10, v10
+v_fma_f32 v7, v7, v6, 0x3e088889
+v_fma_f32 v7, v7, v6, 0xbeaaaaab
+v_fma_f32 v7, v7, v6, 1.0
+v_mul_f32 v7, v7, v5
+v_mul_f32 v11, v9, v10
+v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+v_cndmask_b32 v3, v11, v7, vcc_lo
+v_mul_f32 v3, 0x41800000, v3
+v_mul_f32 v3, v3, v3",
+    );
 }
 
 // Unpack one signed or unsigned parameter from two bit runs. Each run

@@ -169,8 +169,10 @@ impl NanoExperts {
             .map(|(rows, ())| rows)
     }
 
-    /// Enqueue every expert pair before running independent coordinator
+    /// Enqueue every expert pair, then wait for independent coordinator
     /// work. Outstanding peer reads must drain even if that work fails.
+    /// The coordinator's pair comes last. Its packet copy may wait for the work
+    /// already queued there, and the peers start meanwhile.
     pub(super) fn beside<T>(
         &mut self,
         layer: usize,
@@ -222,7 +224,7 @@ impl NanoExperts {
         }
         self.failed = true;
         let result = (|| {
-            for (rank, bytes, split, header, activation, out, u, d) in &packets {
+            for (rank, bytes, split, header, activation, out, u, d) in packets.iter().rev() {
                 let local = &self.ranks[*rank];
                 let [up, down] = &local.layers[&layer];
                 local.work.view(0, bytes.len())?.write(bytes)?;

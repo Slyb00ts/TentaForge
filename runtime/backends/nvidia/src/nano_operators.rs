@@ -199,7 +199,7 @@ impl NanoOperators {
         }
         let gains = vectors(&weights, m, &mut host)?;
         let (experts, mut left) = NanoExperts::bind(weights.clone(), m, device)?;
-        let recurrence = Recurrence::bind(&weights, m, &mut left[0])?;
+        let recurrence = Recurrence::bind(&weights, m, &gains, &mut left[0])?;
         let lookup = Lookup::bind(&weights, m, &mut left[0])?;
         let (products, remainder) = NanoFeedForward::bind(weights.clone(), m, left[0])?;
         left[0] = remainder;
@@ -286,20 +286,14 @@ impl NanoOperators {
         self.failed = true;
         let [scores, latent]: [Vec<f32>; 2] = self
             .products
-            .project(id, Projection::Router, shortcut)?
+            .route(id, shortcut, row)?
             .try_into()
             .map_err(|_| invalid())?;
         let (order, weights) = schedule::expert_route(&scores, bias).ok_or_else(invalid)?;
         let latent = latent.as_slice().try_into().map_err(|_| invalid())?;
-        let (selected, shared) = if self.weights.buffers.len() > 1 {
-            self.experts
-                .beside(id, &order, latent, || self.products.run(id, row))?
-        } else {
-            (
-                self.experts.run(id, &order, latent)?,
-                self.products.run(id, row)?,
-            )
-        };
+        let (selected, shared) = self
+            .experts
+            .beside(id, &order, latent, || self.products.shared(id))?;
         let out = schedule::routed_output(
             &weights,
             &selected.each_ref().map(|r| r.as_slice()),

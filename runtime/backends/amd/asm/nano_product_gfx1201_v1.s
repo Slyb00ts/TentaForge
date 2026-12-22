@@ -6,6 +6,7 @@
 
         .text
         // weights, input, output, block count, GGUF type, indexed lane table
+        // type bit 31 stores (16 * tanh(max(sum, 0) / 16))^2 instead of the row sum
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_mov_b32 s12, ttmp9
         s_lshl_b32 s13, s12, 2
@@ -20,6 +21,8 @@
         s_wait_kmcnt 0x0
         s_cmp_eq_u32 s10, 0
         s_cbranch_scc1 .Ldone
+        s_lshr_b32 s24, s11, 31
+        s_and_b32 s11, s11, 0x7fffffff
         s_cmp_eq_u32 s11, 0
         s_cbranch_scc0 .Lnext0
         s_mul_i32 s14, s10, 128
@@ -383,6 +386,29 @@
         v_add_f32_dpp v3, v3, v3 row_xmask:2 row_mask:0xf bank_mask:0xf
         v_add_f32_dpp v3, v3, v3 row_xmask:1 row_mask:0xf bank_mask:0xf
         s_mov_b32 exec_lo, 1
+        s_cmp_eq_u32 s24, 0
+        s_cbranch_scc1 .Lstore
+        v_mov_b32 v4, 0
+        v_maximum_f32 v3, v3, v4
+        v_mul_f32 v5, 0x3d800000, v3
+        v_mul_f32 v8, 0xc038aa3b, v5
+        v_exp_f32 v8, v8
+        v_mul_f32 v6, v5, v5
+        v_mov_b32 v7, 0x3cb327a4
+        v_fma_f32 v7, v7, v6, 0xbd5d0dd1
+        v_sub_f32 v9, 1.0, v8
+        v_add_f32 v10, 1.0, v8
+        v_rcp_f32 v10, v10
+        v_fma_f32 v7, v7, v6, 0x3e088889
+        v_fma_f32 v7, v7, v6, 0xbeaaaaab
+        v_fma_f32 v7, v7, v6, 1.0
+        v_mul_f32 v7, v7, v5
+        v_mul_f32 v11, v9, v10
+        v_cmp_gt_f32 vcc_lo, 0x3e800000, v5
+        v_cndmask_b32 v3, v11, v7, vcc_lo
+        v_mul_f32 v3, 0x41800000, v3
+        v_mul_f32 v3, v3, v3
+.Lstore:
         global_store_dword v1, v3, s[8:9]
         s_wait_storecnt 0x0
 .Ldone:

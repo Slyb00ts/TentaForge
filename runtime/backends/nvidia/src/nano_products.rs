@@ -6,11 +6,12 @@
 
 use super::NanoArenas;
 use crate::driver::CLASS_GRANULE;
-use crate::driver::{Arg, DeviceBuffer, LoadedKernel, ModuleMap};
+use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::coordinator_product;
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use std::collections::BTreeMap;
+use std::slice::from_ref;
 use std::sync::Arc;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
 use tenta_quant::NumericRegistry;
@@ -30,6 +31,124 @@ struct Product {
     columns: u32,
 }
 
+/// Scratch bytes of one routed row after its two uploads: the scores and the
+/// latent row, the shared activation, and the shared output.
+const ROUTER_ROWS: [u32; 2] = [512, 768];
+const SHARED_ROWS: u32 = 4096;
+const ROUTER_AT: usize = 2 * ROW_BYTES;
+const SHARED_MID: usize = ROUTER_AT + 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
+const SHARED_OUT: usize = SHARED_MID + 4 * SHARED_ROWS as usize;
+const _: () = assert!(SHARED_OUT + ROW_BYTES <= WORK_BYTES);
+
+/// Output rows of one GDP input group in manifest projection order: Q, the
+/// key and value planes, three betas and one alpha per head, and the gate.
+const GDP_ROWS: [u32; 6] = [3072, 9216, 4608, 72, 24, 1536];
+
+/// Device views of one staged GDP row. The gated row takes the place of the
+/// consumed input, where the output projection reads it.
+pub(super) struct GdpRow<'a> {
+    pub(super) qkv: DeviceView<'a>,
+    pub(super) rates: DeviceView<'a>,
+    pub(super) gate: DeviceView<'a>,
+    pub(super) gated: DeviceView<'a>,
+}
+
+/// Matrices that read one scratch row and write consecutive outputs.
+struct Group<'a> {
+    jobs: Vec<(&'a Product, DeviceView<'a>, DeviceView<'a>)>,
+    input: DeviceView<'a>,
+    output: DeviceView<'a>,
+    scratch: &'a DeviceBuffer,
+}
+
+impl<'a> Group<'a> {
+    /// Resolve every view before the first launch. Offsets are scratch bytes.
+    fn resolve(
+        matrices: &'a [Product],
+        arena: &'a DeviceBuffer,
+        scratch: &'a DeviceBuffer,
+        input: usize,
+        start: usize,
+    ) -> Result<Self, EngineError> {
+        let columns = matrices.first().ok_or("missing Nano products")?.columns;
+        let mut end = start;
+        let mut jobs = Vec::with_capacity(matrices.len());
+        for matrix in matrices {
+            let weights = arena.view(matrix.start, matrix.bytes)?;
+            let len = 4 * matrix.rows as usize;
+            jobs.push((matrix, weights, scratch.view(end, len)?));
+            end += len;
+        }
+        Ok(Self {
+            jobs,
+            input: scratch.view(input, 4 * columns as usize)?,
+            output: scratch.view(start, end - start)?,
+            scratch,
+        })
+    }
+
+    /// Queue every matrix on the default stream. A refused launch waits for
+    /// the work already queued.
+    fn submit(&self) -> Result<(), EngineError> {
+        for (matrix, weights, output) in &self.jobs {
+            let mut args = vec![
+                Arg::View(weights),
+                Arg::View(&self.input),
+                Arg::View(output),
+                Arg::U32(matrix.columns),
+            ];
+            if let Some(map) = &matrix.table {
+                args.push(Arg::Ptr(map));
+            }
+            if let Err(e) = matrix.function.launch(&matrix.grid, &args, None) {
+                self.scratch.card().synchronize()?;
+                return Err(EngineError(e.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the concatenated outputs, split them by matrix and refuse a
+    /// nonfinite value.
+    fn read(&self) -> Result<Vec<Vec<f32>>, EngineError> {
+        let mut bytes = vec![0u8; self.output.len()];
+        self.output.read(&mut bytes)?;
+        let mut words = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b));
+        let mut outputs = Vec::with_capacity(self.jobs.len());
+        for (matrix, _, _) in &self.jobs {
+            let values: Vec<_> = words.by_ref().take(matrix.rows as usize).collect();
+            if !values.iter().all(|v| v.is_finite()) {
+                return Err("nonfinite Nano projection".into());
+            }
+            outputs.push(values);
+        }
+        Ok(outputs)
+    }
+}
+
+fn fits(matrices: &[Product], row: &[f32]) -> bool {
+    matrices
+        .first()
+        .is_some_and(|m| m.columns as usize == row.len())
+        && row.iter().all(|v| v.is_finite())
+}
+
+fn row_bytes(row: &[f32]) -> Vec<u8> {
+    row.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn full_row(outputs: Vec<Vec<f32>>) -> Result<[f32; WIDTH], EngineError> {
+    outputs
+        .into_iter()
+        .next()
+        .and_then(|row| row.try_into().ok())
+        .ok_or_else(|| "invalid Nano product row".into())
+}
+
 /// Coordinator products grouped by shared activation. Logits use the
 /// index immediately after the final block.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,12 +163,14 @@ pub enum Projection {
 }
 
 /// A single serialized lane. The allocator charges scratch and each distinct
-/// indexed lane table once. The lane retains the sealed arenas.
+/// indexed lane table once. The lane retains the sealed arenas. A staged
+/// group is queued and unread, and only its own second call may follow.
 pub struct NanoFeedForward {
     projections: BTreeMap<(usize, Projection), Vec<Product>>,
     blocks: BTreeMap<usize, (Product, Product)>,
     scratch: DeviceBuffer,
     arenas: Arc<NanoArenas>,
+    staged: Option<(usize, Projection)>,
     failed: bool,
 }
 
@@ -244,6 +365,7 @@ impl NanoFeedForward {
                 blocks,
                 scratch,
                 arenas,
+                staged: None,
                 failed: false,
             },
             left,
@@ -259,88 +381,142 @@ impl NanoFeedForward {
         role: Projection,
         row: &[f32],
     ) -> Result<Vec<Vec<f32>>, EngineError> {
-        self.project_tail(layer, role, row, 0)
-    }
-
-    pub(super) fn project_tail(
-        &mut self,
-        layer: usize,
-        role: Projection,
-        row: &[f32],
-        skip: usize,
-    ) -> Result<Vec<Vec<f32>>, EngineError> {
-        let group = self
+        let matrices = self
             .projections
             .get(&(layer, role))
             .ok_or("missing Nano product group")?;
-        if self.failed
-            || row.len() != group[0].columns as usize
-            || !row.iter().all(|v| v.is_finite())
-        {
+        if self.failed || !fits(matrices, row) {
             return Err("invalid Nano product input".into());
         }
-        let source: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let input = self.scratch.view(0, source.len())?;
-        let mut end = source.len();
-        let mut launches = Vec::with_capacity(group.len());
-        for matrix in group {
-            let weights = self.arenas.buffers[0].view(matrix.start, matrix.bytes)?;
-            let len = 4 * matrix.rows as usize;
-            let output = self.scratch.view(end, len)?;
-            end += len;
-            launches.push((matrix, weights, output));
-        }
-        if skip >= group.len() {
-            return Err("invalid Nano product prefix".into());
-        }
-        let start = source.len()
-            + group[..skip]
-                .iter()
-                .map(|m| 4 * m.rows as usize)
-                .sum::<usize>();
-        let mut bytes = vec![0u8; end - start];
-        let combined = self.scratch.view(start, bytes.len())?;
+        let source = row_bytes(row);
+        let arena = &self.arenas.buffers[0];
+        let group = Group::resolve(matrices, arena, &self.scratch, 0, source.len())?;
         self.failed = true;
-        input.write(&source)?;
-        for (m, weights, out) in &launches {
-            let args = [
-                Arg::View(weights),
-                Arg::View(&input),
-                Arg::View(out),
-                Arg::U32(m.columns),
-            ];
-            let result = if let Some(map) = &m.table {
-                let [a, b, c, d] = args;
-                m.function
-                    .launch(&m.grid, &[a, b, c, d, Arg::Ptr(map)], None)
-            } else {
-                m.function.launch(&m.grid, &args, None)
-            };
-            if let Err(e) = result {
-                self.scratch.card().synchronize()?;
-                return Err(EngineError(e.to_string()));
-            }
-        }
-        combined.read(&mut bytes)?;
-        let mut words = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b));
-        let mut outputs = Vec::with_capacity(group.len());
-        for m in &group[skip..] {
-            let values: Vec<_> = words.by_ref().take(m.rows as usize).collect();
-            if !values.iter().all(|v| v.is_finite()) {
-                return Err("nonfinite Nano projection".into());
-            }
-            outputs.push(values);
-        }
+        group.input.write(&source)?;
+        group.submit()?;
+        let outputs = group.read()?;
         self.failed = false;
         Ok(outputs)
     }
 
-    pub(super) fn projected_qkv(&self) -> Result<crate::driver::DeviceView<'_>, EngineError> {
-        self.scratch.view(ROW_BYTES, 16896 * 4).map_err(Into::into)
+    /// Queue one GDP input group and leave every output on the device. Only
+    /// finish_gdp for the same layer may follow, after the caller queued the
+    /// gated row on the default stream. Every other product refuses until
+    /// that call succeeds, and a drop before it waits for the card.
+    pub(super) fn stage_gdp(
+        &mut self,
+        layer: usize,
+        row: &[f32],
+    ) -> Result<GdpRow<'_>, EngineError> {
+        let matrices = self
+            .projections
+            .get(&(layer, Projection::Attention))
+            .ok_or("missing Nano product group")?;
+        if self.failed
+            || !fits(matrices, row)
+            || row.len() != WIDTH
+            || !matrices.iter().map(|m| m.rows).eq(GDP_ROWS)
+        {
+            return Err("invalid Nano product input".into());
+        }
+        let arena = &self.arenas.buffers[0];
+        let group = Group::resolve(matrices, arena, &self.scratch, 0, ROW_BYTES)?;
+        let [q, k, v, beta, alpha, gate] = GDP_ROWS.map(|n| 4 * n as usize);
+        let rates = ROW_BYTES + q + k + v;
+        let views = GdpRow {
+            qkv: self.scratch.view(ROW_BYTES, q + k + v)?,
+            rates: self.scratch.view(rates, beta + alpha)?,
+            gate: self.scratch.view(rates + beta + alpha, gate)?,
+            gated: self.scratch.view(0, gate)?,
+        };
+        self.failed = true;
+        group.input.write(&row_bytes(row))?;
+        group.submit()?;
+        self.staged = Some((layer, Projection::Attention));
+        Ok(views)
+    }
+
+    /// Project the gated row of a staged GDP layer. This is the layer's only
+    /// wait. A nonfinite value anywhere in the staged chain reaches these
+    /// rows and is refused here.
+    pub(super) fn finish_gdp(&mut self, layer: usize) -> Result<Vec<f32>, EngineError> {
+        if self.staged.take() != Some((layer, Projection::Attention)) {
+            return Err("unstaged Nano GDP row".into());
+        }
+        let matrices = self
+            .projections
+            .get(&(layer, Projection::Output))
+            .filter(|m| m.len() == 1 && m[0].columns == GDP_ROWS[5])
+            .ok_or("missing Nano product group")?;
+        let gated = 4 * GDP_ROWS[5] as usize;
+        let arena = &self.arenas.buffers[0];
+        let group = Group::resolve(matrices, arena, &self.scratch, 0, gated)?;
+        group.submit()?;
+        let row = group.read()?.pop().ok_or("missing Nano products")?;
+        self.failed = false;
+        Ok(row)
+    }
+
+    /// Score one routed row and start its shared branch before the host
+    /// routes, so the coordinator computes while the experts are packed.
+    /// Both rows cross in one copy. The scores are read and checked before
+    /// the shared branch is queued. Only shared for the same layer may
+    /// follow. Every other product refuses until that call succeeds.
+    pub(super) fn route(
+        &mut self,
+        layer: usize,
+        shortcut: &[f32],
+        row: &[f32],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let router = self
+            .projections
+            .get(&(layer, Projection::Router))
+            .ok_or("missing Nano product group")?;
+        let (up, down) = self
+            .blocks
+            .get(&layer)
+            .ok_or("no Nano projection for layer")?;
+        let (up, down) = (from_ref(up), from_ref(down));
+        if self.failed
+            || !fits(router, shortcut)
+            || !fits(up, row)
+            || [shortcut.len(), row.len()] != [WIDTH; 2]
+            || !router.iter().map(|m| m.rows).eq(ROUTER_ROWS)
+            || up[0].rows != SHARED_ROWS
+        {
+            return Err("invalid Nano product input".into());
+        }
+        let arena = &self.arenas.buffers[0];
+        let scores = Group::resolve(router, arena, &self.scratch, 0, ROUTER_AT)?;
+        let up = Group::resolve(up, arena, &self.scratch, ROW_BYTES, SHARED_MID)?;
+        let down = Group::resolve(down, arena, &self.scratch, SHARED_MID, SHARED_OUT)?;
+        let rows = self.scratch.view(0, ROUTER_AT)?;
+        let mut source = row_bytes(shortcut);
+        source.extend(row_bytes(row));
+        self.failed = true;
+        rows.write(&source)?;
+        scores.submit()?;
+        let outputs = scores.read()?;
+        up.submit()?;
+        down.submit()?;
+        self.staged = Some((layer, Projection::Router));
+        Ok(outputs)
+    }
+
+    /// Wait for the shared branch that route started.
+    pub(super) fn shared(&mut self, layer: usize) -> Result<[f32; WIDTH], EngineError> {
+        if self.staged.take() != Some((layer, Projection::Router)) {
+            return Err("unstaged Nano shared branch".into());
+        }
+        let (_, down) = self
+            .blocks
+            .get(&layer)
+            .ok_or("no Nano projection for layer")?;
+        let arena = &self.arenas.buffers[0];
+        let down = Group::resolve(from_ref(down), arena, &self.scratch, SHARED_MID, SHARED_OUT)?;
+        let result = full_row(down.read()?)?;
+        self.failed = false;
+        Ok(result)
     }
 
     /// Synchronous row boundary. Both launches share the default stream.
@@ -350,57 +526,20 @@ impl NanoFeedForward {
             .blocks
             .get(&layer)
             .ok_or("no Nano projection for layer")?;
+        let (up, down) = (from_ref(up), from_ref(down));
         let arena = &self.arenas.buffers[0];
-        if self.failed
-            || !Arc::ptr_eq(arena.card(), self.scratch.card())
-            || row.len() != WIDTH
-            || !row.iter().all(|v| v.is_finite())
-        {
+        if self.failed || !Arc::ptr_eq(arena.card(), self.scratch.card()) || !fits(up, row) {
             return Err("invalid Nano feed-forward input".into());
         }
-        let input = self.scratch.view(0, ROW_BYTES)?;
-        let mid = self.scratch.view(ROW_BYTES, 4 * down.columns as usize)?;
-        let out = self.scratch.view(WORK_BYTES - ROW_BYTES, ROW_BYTES)?;
-        let mut bytes = [0u8; ROW_BYTES];
-        for (word, x) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(row) {
-            *word = x.to_le_bytes();
-        }
-        let up_weights = arena.view(up.start, up.bytes)?;
-        let down_weights = arena.view(down.start, down.bytes)?;
+        let last = WORK_BYTES - ROW_BYTES;
+        let up = Group::resolve(up, arena, &self.scratch, 0, ROW_BYTES)?;
+        let down = Group::resolve(down, arena, &self.scratch, ROW_BYTES, last)?;
         self.failed = true;
-        input.write(&bytes)?;
-        for (matrix, weights, x, y) in [
-            (up, up_weights, &input, &mid),
-            (down, down_weights, &mid, &out),
-        ] {
-            let args = [
-                Arg::View(&weights),
-                Arg::View(x),
-                Arg::View(y),
-                Arg::U32(matrix.columns),
-            ];
-            let result = if let Some(map) = &matrix.table {
-                let [a, b, c, d] = args;
-                matrix
-                    .function
-                    .launch(&matrix.grid, &[a, b, c, d, Arg::Ptr(map)], None)
-            } else {
-                matrix.function.launch(&matrix.grid, &args, None)
-            };
-            if let Err(error) = result {
-                self.scratch.card().synchronize()?;
-                return Err(EngineError(error.to_string()));
-            }
-        }
+        up.input.write(&row_bytes(row))?;
+        up.submit()?;
+        down.submit()?;
         // Synchronous device-to-host copy on the same default stream.
-        out.read(&mut bytes)?;
-        let mut result = [0.; WIDTH];
-        for (v, word) in result.iter_mut().zip(bytes.as_chunks::<4>().0) {
-            *v = f32::from_le_bytes(*word);
-        }
-        if !result.iter().all(|v| v.is_finite()) {
-            return Err("nonfinite Nano projection".into());
-        }
+        let result = full_row(down.read()?)?;
         self.failed = false;
         Ok(result)
     }

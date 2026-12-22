@@ -1,10 +1,11 @@
 // =============================================================================
 // File: nemochonk.rs
-// Description: Nano GDP decay and three sequential delta corrections for one seat.
+// Description: Nano GDP rates, decay, delta corrections and output gate for one seat.
 // Example: nano_delta_f32(Target::Sm86, 24)?
 // =============================================================================
 
 use super::elementwise::emit_exp;
+use super::graph_program::{emit_tenta_exp, emit_tenta_softplus};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
@@ -431,6 +432,203 @@ pub fn nano_convolution(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
+/// Exact byte views for one GDP rate row: the projected betas and alphas
+/// [96], the layer's alpha bias and decay gain [48], and the rates [96].
+pub fn nano_rates_grid(bytes: [usize; 3]) -> Option<LaunchConfig> {
+    (bytes == [384, 192, 384]).then_some(LaunchConfig {
+        grid: [3, 1, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Turn one projected row into the rates that nano_delta_f32 reads. The
+/// source holds three betas per head and then one alpha per head. The
+/// gains hold the 24 alpha biases and then the 24 decay gains. The output
+/// starts with the log decay. Every value is computed in binary64 with the
+/// tenta-numerics definitions and rounded once, as nano_rates_reference
+/// does. A nonfinite source or rate becomes NaN. The decay clamp and the
+/// sigmoid would otherwise hide an infinity from the final row check.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_rates(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_rates")?;
+    k.exact_block([32, 1, 1])?;
+    for name in ["projected", "gains", "rates"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    let src = k.ld_param("projected")?;
+    let gains = k.ld_param("gains")?;
+    let out = k.ld_param("rates")?;
+    let [lane, slot, at] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [raw, value] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let [x, y, z] = std::array::from_fn(|_| k.reg(RegClass::F64));
+    let [decay, good, finite] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {slot}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {slot}, {slot}, 32, {lane};"));
+    k.line(format!("setp.lt.u32 {decay}, {slot}, 24;"));
+    k.line(format!("add.u32 {at}, {slot}, 72;"));
+    k.line(format!("@!{decay} sub.u32 {at}, {slot}, 24;"));
+    k.line(format!("mad.wide.u32 {src}, {at}, 4, {src};"));
+    k.line(format!("mad.wide.u32 {out}, {slot}, 4, {out};"));
+    k.line(format!("ld.global.f32 {raw}, [{src}];"));
+    k.line(format!("testp.finite.f32 {good}, {raw};"));
+    k.line(format!("cvt.f64.f32 {x}, {raw};"));
+    k.line(format!("@{decay} bra decay_row;"));
+    emit_sigmoid(&mut k, x, y, "B")?;
+    k.line("bra round_row;");
+    k.label("decay_row")?;
+    k.line(format!("mad.wide.u32 {gains}, {slot}, 4, {gains};"));
+    k.line(format!("ld.global.f32 {raw}, [{gains}];"));
+    k.line(format!("cvt.f64.f32 {z}, {raw};"));
+    k.line(format!("add.rn.f64 {x}, {x}, {z};"));
+    emit_tenta_softplus(&mut k, x, y)?;
+    k.line(format!("ld.global.f32 {raw}, [{gains}+96];"));
+    k.line(format!("cvt.f64.f32 {z}, {raw};"));
+    k.line(format!("mul.rn.f64 {y}, {z}, {y};"));
+    k.label("round_row")?;
+    k.line(format!("cvt.rn.f32.f64 {value}, {y};"));
+    k.line(format!("testp.finite.f32 {finite}, {value};"));
+    k.line(format!("and.pred {good}, {good}, {finite};"));
+    k.line(format!("@!{good} mov.f32 {value}, 0f7fc00000;"));
+    k.line(format!("st.global.f32 [{out}], {value};"));
+    k.line("ret;");
+    k.finish()
+}
+
+// 1 / (1 + exp(-x)) in binary64. The tag keeps the labels unique.
+fn emit_sigmoid(k: &mut KernelBuilder, x: Reg, y: Reg, tag: &str) -> Result<(), EmitError> {
+    let [minus, e] = std::array::from_fn(|_| k.reg(RegClass::F64));
+    k.line(format!("neg.f64 {minus}, {x};"));
+    emit_tenta_exp(k, minus, e, tag)?;
+    k.line(format!("add.rn.f64 {e}, {e}, 0d3FF0000000000000;"));
+    k.line(format!("div.rn.f64 {y}, 0d3FF0000000000000, {e};"));
+    Ok(())
+}
+
+/// The host rule of [`nano_rates`], bit for bit except for the payload of a NaN.
+#[must_use]
+pub fn nano_rates_reference(projected: &[f32; 96], gains: &[f32; 48]) -> [f32; 96] {
+    std::array::from_fn(|i| {
+        let (raw, wide) = if let Some(beta) = i.checked_sub(24) {
+            let raw = projected[beta];
+            (raw, sigmoid(f64::from(raw)))
+        } else {
+            let raw = projected[72 + i];
+            let z = f64::from(raw) + f64::from(gains[i]);
+            let soft = tenta_numerics::tenta_softplus(z);
+            (raw, f64::from(gains[24 + i]) * soft)
+        };
+        let value = wide as f32;
+        if raw.is_finite() && value.is_finite() {
+            value
+        } else {
+            f32::NAN
+        }
+    })
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1. / (tenta_numerics::tenta_exp(-x) + 1.)
+}
+
+/// Exact byte views for one GDP result, its gate, the norm gain and the
+/// gated row, each [24,64] FP32, in binding order.
+pub fn nano_gate_grid(bytes: [usize; 4]) -> Option<LaunchConfig> {
+    (bytes == [6144; 4]).then_some(LaunchConfig {
+        grid: [24, 1, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Gate one GDP result by x * sigmoid(x), normalize each head to unit mean
+/// square with an epsilon of 1e-5 and apply the gain. One warp owns one head and each lane two of
+/// its values. All arithmetic is binary64 and every output is rounded once,
+/// in the order of nano_gate_reference. A nonfinite source leaves at least
+/// one NaN or infinity in the head, so the next projection cannot hide it.
+/// The output must not overlap the other views.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_gate(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_gate")?;
+    k.exact_block([32, 1, 1])?;
+    for name in ["result", "gate", "gain", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    let src = k.ld_param("result")?;
+    let gate = k.ld_param("gate")?;
+    let gain = k.ld_param("gain")?;
+    let out = k.ld_param("out")?;
+    let [lane, slot, low, high] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let raw = k.reg(RegClass::F32);
+    let [g, s, total, other] = std::array::from_fn(|_| k.reg(RegClass::F64));
+    let cells: [Reg; 2] = std::array::from_fn(|_| k.reg(RegClass::F64));
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {slot}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {slot}, {slot}, 64, {lane};"));
+    for p in [src, gate, gain, out] {
+        k.line(format!("mad.wide.u32 {p}, {slot}, 4, {p};"));
+    }
+    for (i, a) in cells.iter().enumerate() {
+        k.line(format!("ld.global.f32 {raw}, [{gate}+{}];", 128 * i));
+        k.line(format!("cvt.f64.f32 {g}, {raw};"));
+        emit_sigmoid(&mut k, g, s, ["L", "H"][i])?;
+        k.line(format!("ld.global.f32 {raw}, [{src}+{}];", 128 * i));
+        k.line(format!("cvt.f64.f32 {a}, {raw};"));
+        k.line(format!("mul.rn.f64 {a}, {a}, {g};"));
+        k.line(format!("mul.rn.f64 {a}, {a}, {s};"));
+    }
+    k.line(format!("mul.rn.f64 {total}, {}, {};", cells[0], cells[0]));
+    k.line(format!("mul.rn.f64 {other}, {}, {};", cells[1], cells[1]));
+    k.line(format!("add.rn.f64 {total}, {total}, {other};"));
+    for d in [16, 8, 4, 2, 1] {
+        k.line(format!("mov.b64 {{{low}, {high}}}, {total};"));
+        for part in [low, high] {
+            k.line(format!(
+                "shfl.sync.bfly.b32 {part}, {part}, {d}, 0x1f, 0xffffffff;"
+            ));
+        }
+        k.line(format!("mov.b64 {other}, {{{low}, {high}}};"));
+        k.line(format!("add.rn.f64 {total}, {total}, {other};"));
+    }
+    k.line(format!("mul.rn.f64 {total}, {total}, 0d3F90000000000000;"));
+    k.line(format!(
+        "add.rn.f64 {total}, {total}, 0d{:016X};",
+        1e-5_f64.to_bits()
+    ));
+    k.line(format!("sqrt.rn.f64 {total}, {total};"));
+    for (i, a) in cells.iter().enumerate() {
+        k.line(format!("ld.global.f32 {raw}, [{gain}+{}];", 128 * i));
+        k.line(format!("cvt.f64.f32 {g}, {raw};"));
+        k.line(format!("div.rn.f64 {a}, {a}, {total};"));
+        k.line(format!("mul.rn.f64 {a}, {a}, {g};"));
+        k.line(format!("cvt.rn.f32.f64 {raw}, {a};"));
+        k.line(format!("st.global.f32 [{out}+{}], {raw};", 128 * i));
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// The host rule of [`nano_gate`] for one head, bit for bit except for the
+/// payload of a NaN. The mean square adds two values a lane and then lanes
+/// 16, 8, 4, 2 and 1 apart.
+#[must_use]
+pub fn nano_gate_reference(result: &[f32; 64], gate: &[f32; 64], gain: &[f32; 64]) -> [f32; 64] {
+    let cells: [f64; 64] = std::array::from_fn(|i| {
+        let g = f64::from(gate[i]);
+        f64::from(result[i]) * g * sigmoid(g)
+    });
+    let mut lanes: [f64; 32] =
+        std::array::from_fn(|i| cells[i] * cells[i] + cells[32 + i] * cells[32 + i]);
+    for d in [16, 8, 4, 2, 1] {
+        lanes = std::array::from_fn(|i| lanes[i] + lanes[i ^ d]);
+    }
+    let scale = (lanes[0] / 64. + 1e-5).sqrt();
+    std::array::from_fn(|i| (cells[i] / scale * f64::from(gain[i])) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +726,119 @@ mod tests {
                 assert!(nano_delta_f32(target, bad).is_err());
             }
         }
+    }
+
+    #[test]
+    fn gdp_rate_and_gate_views_are_exact() {
+        let rates = [384, 192, 384];
+        let gate = [6144; 4];
+        assert_eq!(nano_rates_grid(rates).unwrap().grid, [3, 1, 1]);
+        assert_eq!(nano_gate_grid(gate).unwrap().grid, [24, 1, 1]);
+        for wrong in [0, 383, 385, 6143, 6145, usize::MAX] {
+            for i in 0..3 {
+                let mut views = rates;
+                views[i] = wrong;
+                assert!(nano_rates_grid(views).is_none());
+            }
+            for i in 0..4 {
+                let mut views = gate;
+                views[i] = wrong;
+                assert!(nano_gate_grid(views).is_none());
+            }
+        }
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            let module = nano_rates(target).unwrap();
+            let text = module.image.text();
+            assert_eq!(text.matches("testp.finite.f32").count(), 2);
+            assert_eq!(text.matches("st.global.f32").count(), 1);
+            assert_eq!(module.descriptor.bounds.exact_block, Some([32, 1, 1]));
+            let module = nano_gate(target).unwrap();
+            let text = module.image.text();
+            assert_eq!(text.matches("shfl.sync.bfly").count(), 10);
+            assert_eq!(text.matches("st.global.f32").count(), 2);
+            assert_eq!(module.descriptor.bounds.exact_block, Some([32, 1, 1]));
+        }
+    }
+
+    // Small repeatable values with both signs in a bounded range.
+    fn noise(seed: &mut u32, range: f32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((*seed >> 8) as f32 / (1 << 23) as f32 - 1.) * range
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        a.is_finite()
+            && a.is_sign_negative() == b.is_sign_negative()
+            && a.to_bits().abs_diff(b.to_bits()) <= 1
+    }
+
+    #[test]
+    fn gdp_references_match_the_direct_binary64_forms() {
+        let mut seed = 142;
+        let exact = |x: f64| 1. / (1. + (-x).exp());
+        for range in [0.5, 6., 40., 700.] {
+            for _ in 0..64 {
+                let source = std::array::from_fn(|_| noise(&mut seed, range));
+                let gains = std::array::from_fn(|i| {
+                    let v = noise(&mut seed, 4.);
+                    if i < 24 { v } else { -v.abs() }
+                });
+                let rates = nano_rates_reference(&source, &gains);
+                for (i, &v) in rates.iter().enumerate() {
+                    let expected = if i < 24 {
+                        let z = f64::from(source[72 + i]) + f64::from(gains[i]);
+                        f64::from(gains[24 + i]) * (z.max(0.) + (-z.abs()).exp().ln_1p())
+                    } else {
+                        exact(f64::from(source[i - 24]))
+                    };
+                    assert!(close(v, expected as f32), "rate {i} {v} {expected}");
+                }
+                let result = std::array::from_fn(|_| noise(&mut seed, range));
+                let gate = std::array::from_fn(|_| noise(&mut seed, 6.));
+                let gain = std::array::from_fn(|_| noise(&mut seed, 2.));
+                let row = nano_gate_reference(&result, &gate, &gain);
+                let a: [f64; 64] = std::array::from_fn(|i| {
+                    let g = f64::from(gate[i]);
+                    f64::from(result[i]) * g * exact(g)
+                });
+                let scale = (a.iter().map(|z| z * z).sum::<f64>() / 64. + 1e-5).sqrt();
+                for i in 0..64 {
+                    let expected = (a[i] / scale * f64::from(gain[i])) as f32;
+                    assert!(close(row[i], expected), "gate {i} {} {expected}", row[i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nonfinite_gdp_source_is_never_hidden() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in 0..96 {
+                let mut source = [0.25; 96];
+                source[at] = bad;
+                let rates = nano_rates_reference(&source, &[-0.5; 48]);
+                let expected = if at < 72 { at + 24 } else { at - 72 };
+                for (i, v) in rates.iter().enumerate() {
+                    assert_eq!(v.is_nan(), i == expected);
+                }
+            }
+            for at in 0..64 {
+                let mut row = [0.25; 64];
+                row[at] = bad;
+                let good = [0.5; 64];
+                for y in [
+                    nano_gate_reference(&row, &good, &good),
+                    nano_gate_reference(&good, &row, &good),
+                    nano_gate_reference(&good, &good, &row),
+                ] {
+                    assert!(!y.iter().all(|v| v.is_finite()));
+                }
+            }
+        }
+        let mut gains = [f32::MAX; 48];
+        gains[24..].fill(f32::MIN);
+        let rates = nano_rates_reference(&[f32::MAX; 96], &gains);
+        assert!(rates[..24].iter().all(|v| v.is_nan()));
+        assert_eq!(rates[24..], [1.; 72]);
     }
 }

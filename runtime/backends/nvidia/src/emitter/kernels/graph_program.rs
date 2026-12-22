@@ -6356,7 +6356,12 @@ const EXP_COEFFICIENTS: [&str; 14] = [
 /// Emits `tenta-exp` v1 (`tenta_numerics::tenta_exp`): `e = exp(x)` in binary64, every operation a separate IEEE operation
 /// (`mul.rn.f64`, `add.rn.f64`, `sub.rn.f64`), the powers of two built from their bits, the same bits as the host's.
 /// `x` and `e` are `f64` registers; `label` makes the branch labels unique.
-fn emit_tenta_exp(k: &mut KernelBuilder, x: Reg, e: Reg, label: &str) -> Result<(), EmitError> {
+pub(super) fn emit_tenta_exp(
+    k: &mut KernelBuilder,
+    x: Reg,
+    e: Reg,
+    label: &str,
+) -> Result<(), EmitError> {
     let (y, kf, t, r, p) = (f64r(k), f64r(k), f64r(k), f64r(k), f64r(k));
     let (pw, pw2) = (f64r(k), f64r(k));
     let (ki, bits, kk) = (
@@ -7723,97 +7728,96 @@ pub fn cos_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError
     trig_f32(target, "graph_cos_f32", true, widths)
 }
 
+/// Emits `tenta-softplus` v1 (`tenta_numerics::tenta_softplus`) in binary64, the host's bits: `y = ln(1 + exp(x))`.
+/// `x` and `y` are `f64` registers. A kernel holds it once, its labels are fixed.
+pub(super) fn emit_tenta_softplus(k: &mut KernelBuilder, x: Reg, y: Reg) -> Result<(), EmitError> {
+    let (e, p, u, m, s, qq, lnm, ef, t) = (
+        f64r(k),
+        f64r(k),
+        f64r(k),
+        f64r(k),
+        f64r(k),
+        f64r(k),
+        f64r(k),
+        f64r(k),
+        f64r(k),
+    );
+    let (bits, exponent, tmp) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
+    let (nan, linear, tiny, series, high) = (pred(k), pred(k), pred(k), pred(k), pred(k));
+    k.line(format!("mov.f64 {y}, {x};"));
+    k.line(format!("testp.notanumber.f64 {nan}, {x};"));
+    k.line(format!("@{nan} bra SPDONE;"));
+    k.line(format!(
+        "setp.ge.f64 {linear}, {x}, {};",
+        d64(tenta_numerics::SOFTPLUS_LINEAR)
+    ));
+    k.line(format!("@{linear} bra SPDONE;"));
+    emit_tenta_exp(k, x, e, "S")?;
+    k.line(format!("mov.f64 {y}, {e};"));
+    k.line(format!(
+        "setp.le.f64 {tiny}, {x}, {};",
+        d64(tenta_numerics::SOFTPLUS_TINY)
+    ));
+    k.line(format!("@{tiny} bra SPDONE;"));
+    k.line(format!(
+        "setp.lt.f64 {series}, {e}, {};",
+        d64(tenta_numerics::LN1P_SERIES_BOUND)
+    ));
+    k.line(format!("@!{series} bra SPLN;"));
+    emit_horner(k, p, e, &tenta_numerics::TENTA_LN1P_COEFFICIENTS);
+    k.line(format!("mul.rn.f64 {y}, {e}, {p};"));
+    k.line("bra SPDONE;");
+    k.label("SPLN")?;
+    // u = 1 + y; u = m * 2^exponent with m in [sqrt(2)/2, sqrt(2))
+    k.line(format!("add.rn.f64 {u}, {e}, 0d3FF0000000000000;"));
+    k.line(format!("mov.b64 {bits}, {u};"));
+    k.line(format!("shr.u64 {exponent}, {bits}, 52;"));
+    k.line(format!("and.b64 {exponent}, {exponent}, 0x7FF;"));
+    k.line(format!("sub.s64 {exponent}, {exponent}, 1023;"));
+    k.line(format!("and.b64 {tmp}, {bits}, 0x000FFFFFFFFFFFFF;"));
+    k.line(format!("or.b64 {tmp}, {tmp}, 0x3FF0000000000000;"));
+    k.line(format!("mov.b64 {m}, {tmp};"));
+    k.line(format!(
+        "setp.gt.f64 {high}, {m}, {};",
+        d64(tenta_numerics::SQRT_2)
+    ));
+    k.line(format!("@{high} mul.rn.f64 {m}, {m}, 0d3FE0000000000000;"));
+    k.line(format!("@{high} add.s64 {exponent}, {exponent}, 1;"));
+    // s = (m - 1) / (m + 1); ln m = (2 s) * P(s * s)
+    k.line(format!("sub.rn.f64 {t}, {m}, 0d3FF0000000000000;"));
+    k.line(format!("add.rn.f64 {u}, {m}, 0d3FF0000000000000;"));
+    k.line(format!("div.rn.f64 {s}, {t}, {u};"));
+    k.line(format!("mul.rn.f64 {qq}, {s}, {s};"));
+    emit_horner(k, p, qq, &tenta_numerics::TENTA_LN_COEFFICIENTS);
+    k.line(format!("mul.rn.f64 {t}, 0d4000000000000000, {s};"));
+    k.line(format!("mul.rn.f64 {lnm}, {t}, {p};"));
+    // e * LN2_HI + (e * LN2_LO + ln m)
+    k.line(format!("cvt.rn.f64.s64 {ef}, {exponent};"));
+    k.line(format!(
+        "mul.rn.f64 {t}, {ef}, {};",
+        d64(tenta_numerics::LN2_HI_PART)
+    ));
+    k.line(format!(
+        "mul.rn.f64 {u}, {ef}, {};",
+        d64(tenta_numerics::LN2_LO_PART)
+    ));
+    k.line(format!("add.rn.f64 {u}, {u}, {lnm};"));
+    k.line(format!("add.rn.f64 {y}, {t}, {u};"));
+    k.label("SPDONE")?;
+    Ok(())
+}
+
 /// Builds `graph_softplus_f32` (version 6): `tenta-softplus` v1.
 /// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
 /// A builder error, or more widths than activation operands.
 pub fn softplus_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
-    unary_f64(
-        target,
-        "graph_softplus_f32",
-        |k, x, y| {
-            let (e, p, u, m, s, qq, lnm, ef, t) = (
-                f64r(k),
-                f64r(k),
-                f64r(k),
-                f64r(k),
-                f64r(k),
-                f64r(k),
-                f64r(k),
-                f64r(k),
-                f64r(k),
-            );
-            let (bits, exponent, tmp) = (
-                k.reg(RegClass::B64),
-                k.reg(RegClass::B64),
-                k.reg(RegClass::B64),
-            );
-            let (nan, linear, tiny, series, high) = (pred(k), pred(k), pred(k), pred(k), pred(k));
-            k.line(format!("mov.f64 {y}, {x};"));
-            k.line(format!("testp.notanumber.f64 {nan}, {x};"));
-            k.line(format!("@{nan} bra SPDONE;"));
-            k.line(format!(
-                "setp.ge.f64 {linear}, {x}, {};",
-                d64(tenta_numerics::SOFTPLUS_LINEAR)
-            ));
-            k.line(format!("@{linear} bra SPDONE;"));
-            emit_tenta_exp(k, x, e, "S")?;
-            k.line(format!("mov.f64 {y}, {e};"));
-            k.line(format!(
-                "setp.le.f64 {tiny}, {x}, {};",
-                d64(tenta_numerics::SOFTPLUS_TINY)
-            ));
-            k.line(format!("@{tiny} bra SPDONE;"));
-            k.line(format!(
-                "setp.lt.f64 {series}, {e}, {};",
-                d64(tenta_numerics::LN1P_SERIES_BOUND)
-            ));
-            k.line(format!("@!{series} bra SPLN;"));
-            emit_horner(k, p, e, &tenta_numerics::TENTA_LN1P_COEFFICIENTS);
-            k.line(format!("mul.rn.f64 {y}, {e}, {p};"));
-            k.line("bra SPDONE;");
-            k.label("SPLN")?;
-            // u = 1 + y; u = m * 2^exponent with m in [sqrt(2)/2, sqrt(2))
-            k.line(format!("add.rn.f64 {u}, {e}, 0d3FF0000000000000;"));
-            k.line(format!("mov.b64 {bits}, {u};"));
-            k.line(format!("shr.u64 {exponent}, {bits}, 52;"));
-            k.line(format!("and.b64 {exponent}, {exponent}, 0x7FF;"));
-            k.line(format!("sub.s64 {exponent}, {exponent}, 1023;"));
-            k.line(format!("and.b64 {tmp}, {bits}, 0x000FFFFFFFFFFFFF;"));
-            k.line(format!("or.b64 {tmp}, {tmp}, 0x3FF0000000000000;"));
-            k.line(format!("mov.b64 {m}, {tmp};"));
-            k.line(format!(
-                "setp.gt.f64 {high}, {m}, {};",
-                d64(tenta_numerics::SQRT_2)
-            ));
-            k.line(format!("@{high} mul.rn.f64 {m}, {m}, 0d3FE0000000000000;"));
-            k.line(format!("@{high} add.s64 {exponent}, {exponent}, 1;"));
-            // s = (m - 1) / (m + 1); ln m = (2 s) * P(s * s)
-            k.line(format!("sub.rn.f64 {t}, {m}, 0d3FF0000000000000;"));
-            k.line(format!("add.rn.f64 {u}, {m}, 0d3FF0000000000000;"));
-            k.line(format!("div.rn.f64 {s}, {t}, {u};"));
-            k.line(format!("mul.rn.f64 {qq}, {s}, {s};"));
-            emit_horner(k, p, qq, &tenta_numerics::TENTA_LN_COEFFICIENTS);
-            k.line(format!("mul.rn.f64 {t}, 0d4000000000000000, {s};"));
-            k.line(format!("mul.rn.f64 {lnm}, {t}, {p};"));
-            // e * LN2_HI + (e * LN2_LO + ln m)
-            k.line(format!("cvt.rn.f64.s64 {ef}, {exponent};"));
-            k.line(format!(
-                "mul.rn.f64 {t}, {ef}, {};",
-                d64(tenta_numerics::LN2_HI_PART)
-            ));
-            k.line(format!(
-                "mul.rn.f64 {u}, {ef}, {};",
-                d64(tenta_numerics::LN2_LO_PART)
-            ));
-            k.line(format!("add.rn.f64 {u}, {u}, {lnm};"));
-            k.line(format!("add.rn.f64 {y}, {t}, {u};"));
-            k.label("SPDONE")?;
-            Ok(())
-        },
-        widths,
-    )
+    unary_f64(target, "graph_softplus_f32", emit_tenta_softplus, widths)
 }
 
 /// Builds `graph_reciprocal_f32` (version 6): `div.rn.f32 1, x`.
