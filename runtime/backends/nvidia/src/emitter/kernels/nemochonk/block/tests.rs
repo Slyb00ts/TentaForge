@@ -14,9 +14,10 @@ fn refused_unless_exact<const N: usize>(
     tokens: usize,
     bytes: [usize; N],
     blocks: [u32; 3],
+    warps: u32,
 ) {
     let shape = grid(tokens, bytes).unwrap();
-    assert_eq!([shape.grid, shape.block], [blocks, [32, 1, 1]]);
+    assert_eq!([shape.grid, shape.block], [blocks, [32, warps, 1]]);
     for i in 0..N {
         for wrong in [0, bytes[i] - 1, bytes[i] + 1, usize::MAX] {
             let mut views = bytes;
@@ -38,11 +39,20 @@ fn a_launch_needs_the_exact_block() {
             nano_convolution_rows_grid,
             t,
             [planes, 270336, 202752, planes],
-            [132, 1, 1],
+            [132, n.div_ceil(8), 1],
+            1,
         );
-        refused_unless_exact(nano_rates_rows_grid, t, [384 * t, 192, 384 * t], [3, n, 1]);
+        let rates = 384 * t;
+        refused_unless_exact(nano_rates_rows_grid, t, [rates, 192, rates], [3, n, 1], 1);
         let row = 6144 * t;
-        refused_unless_exact(nano_gate_rows_grid, t, [row, row, 6144, row], [24, n, 1]);
+        refused_unless_exact(
+            nano_delta_rows_grid,
+            t,
+            [planes, rates, 786432, row],
+            [48, 1, 1],
+            8,
+        );
+        refused_unless_exact(nano_gate_rows_grid, t, [row, row, 6144, row], [24, n, 1], 1);
     }
 }
 
@@ -73,28 +83,91 @@ fn arithmetic(kernel: &PtxKernel) -> Vec<String> {
 #[test]
 fn a_token_has_the_one_token_programs_arithmetic() {
     for target in TARGETS {
-        for (one, rows) in [
-            (nano_convolution(target), nano_convolution_rows(target)),
-            (nano_rates(target), nano_rates_rows(target)),
-            (nano_gate(target), nano_gate_rows(target)),
+        // The convolution spells out each token of its tile.
+        for (one, rows, tokens) in [
+            (nano_convolution(target), nano_convolution_rows(target), 8),
+            (nano_rates(target), nano_rates_rows(target), 1),
+            (nano_gate(target), nano_gate_rows(target), 1),
         ] {
             let [one, rows] = [one, rows].map(Result::unwrap);
             let expected = arithmetic(&one);
             assert!(expected.len() > 20);
-            assert_eq!(expected, arithmetic(&rows));
+            let found = arithmetic(&rows);
+            assert_eq!(found.len(), tokens * expected.len());
+            for token in found.chunks(expected.len()) {
+                assert_eq!(token, expected);
+            }
             assert_eq!(rows.descriptor.bounds.exact_block, Some([32, 1, 1]));
         }
     }
 }
 
+fn count<const N: usize>(part: &str, ops: [&str; N]) -> [usize; N] {
+    ops.map(|op| part.matches(op).count())
+}
+
 #[test]
-fn the_convolution_reads_filters_and_history_once_a_block() {
+fn the_convolution_reads_a_whole_tile_before_its_first_sum() {
     let kernel = nano_convolution_rows(Target::Sm121a).unwrap();
     let text = kernel.image.text();
-    let (before, rest) = text.split_once("token:").unwrap();
-    let (each, after) = rest.split_once("bra token;").unwrap();
-    let count = |part: &str| ["ld.global", "st.global"].map(|op| part.matches(op).count());
-    assert_eq!([before, each, after].map(count), [[28, 0], [4, 4], [0, 12]]);
+    let (tile, rest) = text.split_once("loaded:").unwrap();
+    let (mixed, history) = rest.split_once("mixed_rows:").unwrap();
+    let ops = ["ld.global", "st.global", "fma.rn"];
+    // The taps, the three rows before the tile and its own eight.
+    assert_eq!(count(tile, ops), [16 + 12 + 32, 0, 0]);
+    assert_eq!(count(mixed, ops)[..2], [0, 32]);
+    // A short block moves a plane into the next, so no store may come before a read.
+    assert_eq!(count(history, ops), [12, 12, 0]);
+    assert!(history.rfind("ld.global").unwrap() < history.find("st.global").unwrap());
+}
+
+#[test]
+fn the_delta_rule_asks_for_the_next_tile_before_it_works_on_this_one() {
+    for target in TARGETS {
+        let kernel = nano_delta_rows(target).unwrap();
+        let bounds = &kernel.descriptor.bounds;
+        assert_eq!(bounds.exact_block, Some([32, 8, 1]));
+        assert_eq!(bounds.static_shared_bytes, 8 * 2448);
+        let text = kernel.image.text();
+        let (start, rest) = text.split_once("tile:").unwrap();
+        let (between, rest) = rest.split_once("token:").unwrap();
+        let (token, end) = rest.split_once("bra token;").unwrap();
+        let ops = ["ld.global", "st.shared", "bar.sync", "ld.shared", "shfl."];
+        // Four state loads, and four key, three value and one rate load a tile.
+        assert_eq!(count(start, ops), [4 + 8, 0, 0, 0, 0]);
+        assert_eq!(count(between, ops), [8, 8, 1, 0, 0]);
+        assert!(between.find("bar.sync").unwrap() < between.find("ld.global").unwrap());
+        assert_eq!(count(token, ops), [0, 0, 0, 4 + 3 + 16, 4 * 3]);
+        assert_eq!(count(end, ops), [0, 0, 1, 0, 0]);
+    }
+}
+
+/// Lanes 16 and 8 apart in `nano_delta_f32` are partial sums of one lane in `nano_delta_rows`.
+#[test]
+fn eight_lanes_meet_as_thirty_two_do() {
+    let mut seed = 142_u32;
+    let mut plain = 0;
+    for _ in 0..4096 {
+        let parts: [f32; 32] = std::array::from_fn(|i| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let wide = if i % 3 == 0 { 4096. } else { 1. };
+            ((seed >> 8) as f32 / (1 << 23) as f32 - 1.) * wide
+        });
+        let mut lanes = parts;
+        for d in [16, 8, 4, 2, 1] {
+            lanes = std::array::from_fn(|i| lanes[i] + lanes[i ^ d]);
+        }
+        let mut few: [f32; 8] =
+            std::array::from_fn(|i| (parts[i] + parts[i + 16]) + (parts[i + 8] + parts[i + 24]));
+        for d in [4, 2, 1] {
+            few = std::array::from_fn(|i| few[i] + few[i ^ d]);
+        }
+        let expected = lanes[0].to_bits();
+        assert!(lanes.iter().chain(&few).all(|v| v.to_bits() == expected));
+        plain += usize::from(parts.iter().sum::<f32>().to_bits() == expected);
+    }
+    // The order shows in most of these sums.
+    assert!(plain < 2048);
 }
 
 /// Hardware run. Every other GPU process of the card must be stopped first.
@@ -183,8 +256,9 @@ mod card {
         let delta = bench.load(nano_delta_f32(target, 24));
         let conv_rows = bench.load(nano_convolution_rows(target));
         let rates_rows = bench.load(nano_rates_rows(target));
+        let delta_rows = bench.load(nano_delta_rows(target));
         let gate_rows = bench.load(nano_gate_rows(target));
-        for t in [1, 2, 3, 5, 8, 15, 16, 33, 64] {
+        for t in [1, 2, 3, 5, 8, 9, 10, 11, 15, 16, 17, 33, 63, 64] {
             let count = Arg::U32(t as u32);
             let qkv = bench.noise(16896 * t, 6.);
             let projected = bench.noise(96 * t, 4.);
@@ -194,6 +268,8 @@ mod card {
             for v in &mut scales[24..] {
                 *v = -v.abs();
             }
+            // One head's log decay falls on both sides of the -87 where its exponential is halved.
+            scales[24] = -40.;
             let start = bench.noise(24 * 64 * 128, 0.5);
             let gates = bench.noise(1536 * t, 4.);
             let norm = bench.noise(1536, 2.);
@@ -294,9 +370,10 @@ mod card {
                     None,
                 )
                 .unwrap();
-            delta
+            delta_rows
                 .launch(
-                    &nano_delta_grid(24).unwrap(),
+                    &nano_delta_rows_grid(t, [mixed.len(), rate.len(), state.len(), result.len()])
+                        .unwrap(),
                     &[
                         Arg::Ptr(mixed),
                         Arg::Ptr(rate),

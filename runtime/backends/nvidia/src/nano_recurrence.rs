@@ -9,8 +9,8 @@ use super::super::{NanoArenas, error};
 use super::{Gains, MODEL, NanoOperators, Update, debit, residual, row_fits};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::block::{
-    nano_convolution_rows, nano_convolution_rows_grid, nano_gate_rows, nano_gate_rows_grid,
-    nano_rates_rows, nano_rates_rows_grid,
+    nano_convolution_rows, nano_convolution_rows_grid, nano_delta_rows, nano_delta_rows_grid,
+    nano_gate_rows, nano_gate_rows_grid, nano_rates_rows, nano_rates_rows_grid,
 };
 use crate::emitter::kernels::nemochonk::{
     nano_convolution, nano_convolution_grid, nano_delta_f32, nano_delta_grid, nano_gate,
@@ -52,6 +52,7 @@ pub(super) struct Recurrence {
     gate: Arc<LoadedKernel>,
     conv_rows: Arc<LoadedKernel>,
     rates_rows: Arc<LoadedKernel>,
+    delta_rows: Arc<LoadedKernel>,
     gate_rows: Arc<LoadedKernel>,
     work: DeviceBuffer,
 }
@@ -123,6 +124,7 @@ impl Recurrence {
         let gate = load(nano_gate(target))?;
         let conv_rows = load(nano_convolution_rows(target))?;
         let rates_rows = load(nano_rates_rows(target))?;
+        let delta_rows = load(nano_delta_rows(target))?;
         let gate_rows = load(nano_gate_rows(target))?;
         let work = card.alloc(WORK)?;
         work.view(TOKEN, constants.len())?.write(&constants)?;
@@ -134,6 +136,7 @@ impl Recurrence {
             gate,
             conv_rows,
             rates_rows,
+            delta_rows,
             gate_rows,
             work,
         })
@@ -278,9 +281,6 @@ impl NanoOperators {
         }
         let count = Arg::U32(tokens as u32);
         let [matrix, history] = seat.layer(id)?;
-        if matrix.len() != GDP_HEADS * 64 * 128 * 4 {
-            return Err(invalid());
-        }
         let w = self.weights.buffers[0].view(layer.filter, MIXED * 4)?;
         let scales = r.work.view(layer.gains, SCALES)?;
         let norm = r.work.view(layer.gains + SCALES, RESULT)?;
@@ -294,7 +294,16 @@ impl NanoOperators {
             [b.qkv.len(), w.len(), history.len(), b.mixed.len()],
         )
         .ok_or_else(invalid)?;
-        let delta_grid = nano_delta_grid(GDP_HEADS as u32).ok_or_else(invalid)?;
+        let delta_grid = nano_delta_rows_grid(
+            tokens,
+            [b.mixed.len(), b.rates.len(), matrix.len(), b.result.len()],
+        )
+        .filter(|_| {
+            // Its loads and stores of four values need them there.
+            let views = [&b.mixed, &matrix];
+            views.iter().all(|v| v.address().is_multiple_of(16))
+        })
+        .ok_or_else(invalid)?;
         let gate_grid = nano_gate_rows_grid(
             tokens,
             [b.result.len(), b.gate.len(), norm.len(), b.gated.len()],
@@ -325,7 +334,7 @@ impl NanoOperators {
                 None,
             )
             .map_err(error)?;
-        r.delta
+        r.delta_rows
             .launch(
                 &delta_grid,
                 &[

@@ -74,23 +74,27 @@ const GDP_END: usize = ROW_BYTES
 
 /// Output rows of one sparse input group in manifest projection order: the
 /// query, the key, the value and the index row. The weights of the four index
-/// queries follow them.
+/// queries follow them, and then the merged row and its projection.
+///
+/// The query waits on the device until the attention has read it. Between the
+/// start and it lies the room of the index queries, which are projected
+/// meanwhile.
 const SPARSE_ROWS: [u32; 4] = [4096, 256, 256, 128];
 const INDEX_WEIGHTS: u32 = 4;
-const WEIGHTS_AT: usize =
-    ROW_BYTES + 4 * (SPARSE_ROWS[0] + SPARSE_ROWS[1] + SPARSE_ROWS[2] + SPARSE_ROWS[3]) as usize;
-const WEIGHTS_END: usize = WEIGHTS_AT + 4 * INDEX_WEIGHTS as usize;
+const INDEX_QUERIES: u32 = 512;
+const QUERY_BYTES: usize = 4 * SPARSE_ROWS[0] as usize;
+const QUERY_AT: usize = ROW_BYTES + 4 * INDEX_QUERIES as usize;
+const KEY_AT: usize = QUERY_AT + QUERY_BYTES;
+const WEIGHTS_AT: usize = KEY_AT + 4 * (SPARSE_ROWS[1] + SPARSE_ROWS[2] + SPARSE_ROWS[3]) as usize;
+const MERGED_AT: usize = WEIGHTS_AT + 4 * INDEX_WEIGHTS as usize;
+const SPARSE_AT: usize = MERGED_AT + QUERY_BYTES;
 const _: () = assert!(
-    SHORTCUT_AT >= WORK_BYTES
-        && SHORTCUT_AT >= GDP_END
-        && SHORTCUT_AT >= WEIGHTS_END
-        && SHORTCUT_AT >= 4 * SPARSE_ROWS[0] as usize + ROW_BYTES
+    SHORTCUT_AT >= WORK_BYTES && SHORTCUT_AT >= GDP_END && SHORTCUT_AT >= SPARSE_AT + ROW_BYTES
 );
 
-/// One sparse input group on the host. The input row and its index weights
-/// come along only where the index selects positions.
+/// One sparse input group on the host, without the query. The input row and its
+/// index weights come along only where the index selects positions.
 pub(super) struct SparseRow {
-    pub(super) query: Vec<f32>,
     pub(super) key: Vec<f32>,
     pub(super) value: Vec<f32>,
     pub(super) index: Vec<f32>,
@@ -556,8 +560,8 @@ impl NanoFeedForward {
     }
 
     /// Project the row at the scratch start for one sparse layer and wait for
-    /// the result in one copy. A selecting index also needs the row itself
-    /// and its index weights.
+    /// all but the query in one copy. A selecting index also needs the row
+    /// itself and its index weights.
     pub(super) fn sparse(&mut self, layer: usize, select: bool) -> Result<SparseRow, EngineError> {
         let rows = self
             .projections
@@ -573,12 +577,12 @@ impl NanoFeedForward {
             return Err("invalid Nano product input".into());
         }
         let arena = &self.arenas.buffers[0];
-        let rows = Group::resolve(rows, arena, &self.scratch, ROW_AT, ROW_BYTES)?;
+        let rows = Group::resolve(rows, arena, &self.scratch, ROW_AT, QUERY_AT)?;
         let weights = Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?;
         let span = if select {
-            ROW_AT..WEIGHTS_END
+            ROW_AT..MERGED_AT
         } else {
-            ROW_BYTES..WEIGHTS_AT
+            KEY_AT..WEIGHTS_AT
         };
         let mut bytes = vec![0u8; span.len()];
         self.failed = true;
@@ -589,52 +593,65 @@ impl NanoFeedForward {
         self.scratch
             .view(span.start, span.len())?
             .read(&mut bytes)?;
-        let words = bytes.as_chunks::<4>().0;
-        let mut values = words.iter().map(|b| f32::from_le_bytes(*b));
-        if !values.clone().all(|v| v.is_finite()) {
-            return Err("nonfinite Nano projection".into());
-        }
-        let mut take = |n: usize| values.by_ref().take(n).collect::<Vec<f32>>();
-        let input = select.then(|| take(WIDTH));
-        let [query, key, value, index] = SPARSE_ROWS.map(|n| take(n as usize));
-        let select = match input {
-            Some(input) => {
-                let weights: [f32; INDEX_WEIGHTS as usize] = take(INDEX_WEIGHTS as usize)
+        // The copy passes over the query and the room before it, which hold no value for the host.
+        let take = |at: usize, n: u32| -> Result<Vec<f32>, EngineError> {
+            let row = bytes[at - span.start..][..4 * n as usize]
+                .as_chunks::<4>()
+                .0;
+            let row: Vec<_> = row.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            if !row.iter().all(|v| v.is_finite()) {
+                return Err("nonfinite Nano projection".into());
+            }
+            Ok(row)
+        };
+        let [_, key, value, index] = SPARSE_ROWS;
+        let value_at = KEY_AT + 4 * key as usize;
+        let row = SparseRow {
+            key: take(KEY_AT, key)?,
+            value: take(value_at, value)?,
+            index: take(value_at + 4 * value as usize, index)?,
+            select: if select {
+                let weights: [f32; INDEX_WEIGHTS as usize] = take(WEIGHTS_AT, INDEX_WEIGHTS)?
                     .try_into()
                     .map_err(|_| "invalid Nano index weights")?;
-                Some((input, weights))
-            }
-            None => None,
+                Some((take(ROW_AT, WIDTH as u32)?, weights))
+            } else {
+                None
+            },
         };
         self.failed = false;
-        Ok(SparseRow {
-            query,
-            key,
-            value,
-            index,
-            select,
-        })
+        Ok(row)
     }
 
-    /// Upload one merged sparse row, queue its output projection and return
-    /// the scratch offset of the update.
-    pub(super) fn output(&mut self, layer: usize, row: &[f32]) -> Result<usize, EngineError> {
+    /// The query rows of the last sparse call of a pass, unread and unchecked,
+    /// and the place of their merged rows, `[tokens, 4096]` each.
+    pub(super) fn sparse_places(&self, tokens: usize) -> Result<[DeviceView<'_>; 2], EngineError> {
+        let scratch = if tokens == 1 {
+            &self.scratch
+        } else {
+            &self.block.scratch
+        };
+        let place = |at: usize| scratch.view(tokens * at, tokens * QUERY_BYTES);
+        Ok([place(QUERY_AT)?, place(MERGED_AT)?])
+    }
+
+    /// Queue the output projection of the merged sparse row and return the
+    /// scratch offset of the update.
+    pub(super) fn output(&mut self, layer: usize) -> Result<usize, EngineError> {
         let matrices = self
             .projections
             .get(&(layer, Projection::Output))
             .filter(|m| shaped(m, SPARSE_ROWS[0] as usize, &[WIDTH as u32]))
             .ok_or("missing Nano product group")?;
-        if self.failed || !fits(matrices, row) {
+        if self.failed {
             return Err("invalid Nano product input".into());
         }
-        let source = row_bytes(row);
         let arena = &self.arenas.buffers[0];
-        let group = Group::resolve(matrices, arena, &self.scratch, 0, source.len())?;
+        let group = Group::resolve(matrices, arena, &self.scratch, MERGED_AT, SPARSE_AT)?;
         self.failed = true;
-        group.input.write(&source)?;
         group.submit()?;
         self.failed = false;
-        Ok(source.len())
+        Ok(SPARSE_AT)
     }
 
     /// Score the shortcut row and start the shared branch of the row at the

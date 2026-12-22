@@ -117,6 +117,20 @@ impl SparseContext {
             .ok_or_else(invalid)
     }
 
+    /// Answer the query rows that the last sparse call left on the coordinator
+    /// and leave the merged rows there, unread.
+    fn merge(
+        &self,
+        ops: &NanoOperators,
+        id: usize,
+        rows: &[SparseQuery<'_>],
+    ) -> Result<(), EngineError> {
+        let [queries, merged] = ops.products.sparse_places(rows.len())?;
+        self.work.execute(rows, [&queries, &merged], |rank, n| {
+            self.ranks[rank].visible(id, n)
+        })
+    }
+
     /// Attend from the row at the scratch start and leave the update on the
     /// coordinator. The cache row is stored before any rank reads it.
     pub(super) fn attend(
@@ -145,14 +159,11 @@ impl SparseContext {
         };
         let query = SparseQuery {
             visible: n,
-            query: row.query.as_slice().try_into().map_err(|_| invalid())?,
             index: &index,
             weights: &weights,
         };
-        let output = self
-            .work
-            .execute(from_ref(&query), |rank, n| self.ranks[rank].visible(id, n))?;
-        let at = ops.products.output(id, &output)?;
+        self.merge(ops, id, from_ref(&query))?;
+        let at = ops.products.output(id)?;
         Ok(Update { at, extra: None })
     }
 
@@ -208,8 +219,8 @@ impl SparseContext {
     ) -> Result<Update, EngineError> {
         let end = first.checked_add(tokens).ok_or_else(invalid)?;
         let block = ops.products.sparse_rows(id, tokens, end > PICKS)?;
-        let [q, k, v, index]: [Vec<f32>; 4] = block.planes.try_into().map_err(|_| invalid())?;
-        if [q.len(), k.len(), v.len(), index.len()] != [4096, 256, 256, 128].map(|n| n * tokens) {
+        let [k, v, index]: [Vec<f32>; 3] = block.planes.try_into().map_err(|_| invalid())?;
+        if [k.len(), v.len(), index.len()] != [256, 256, 128].map(|n| n * tokens) {
             return Err(invalid());
         }
         let picks = self.index_rows(ops, id, [first, tokens], block.select)?;
@@ -228,19 +239,15 @@ impl SparseContext {
             rank.store_rows(id, first, &cached)?;
         }
         let queries: Vec<_> = (first + 1..)
-            .zip(q.as_chunks::<4096>().0)
             .zip(&picks)
-            .map(|((visible, query), (index, weights))| SparseQuery {
+            .map(|(visible, (index, weights))| SparseQuery {
                 visible,
-                query,
                 index,
                 weights,
             })
             .collect();
-        let outputs = self
-            .work
-            .execute(&queries, |rank, n| self.ranks[rank].visible(id, n))?;
-        let at = ops.products.output_rows(id, &outputs)?;
+        self.merge(ops, id, &queries)?;
+        let at = ops.products.output_rows(id, tokens)?;
         Ok(Update { at, extra: None })
     }
 }

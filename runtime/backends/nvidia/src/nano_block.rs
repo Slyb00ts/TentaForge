@@ -15,8 +15,9 @@
 //! actual row count and resolves every view before the first launch.
 
 use super::{
-    GDP_ROWS, INDEX_WEIGHTS, LATENT_ROW, NanoFeedForward, Product, Projection, ROUTER_ROWS, ROW_AT,
-    ROW_BYTES, SHARED_ROWS, SPARSE_ROWS, WEIGHTS_AT, WIDEST, WIDTH, row_bytes, shaped,
+    GDP_ROWS, INDEX_WEIGHTS, KEY_AT, LATENT_ROW, MERGED_AT, NanoFeedForward, Product, Projection,
+    QUERY_AT, ROUTER_ROWS, ROW_AT, ROW_BYTES, SHARED_ROWS, SPARSE_AT, SPARSE_ROWS, WEIGHTS_AT,
+    WIDEST, WIDTH, row_bytes, shaped,
 };
 use crate::driver::{Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_prefill::{prefill_grid, prefill_product, prefill_views};
@@ -89,10 +90,9 @@ pub(super) const fn kept_at(tokens: usize) -> usize {
     tokens * KEPT_AT
 }
 
-// Behind the rows of one token: both dense planes, and the merged sparse row with its projection.
+// Behind the rows of one token: both dense planes, and the sparse planes up to the update.
 const _: () = assert!(2 * ROW_BYTES + 4 * WIDEST <= KEPT_AT);
-const _: () = assert!(WEIGHTS_AT + 4 * INDEX_WEIGHTS as usize <= KEPT_AT);
-const _: () = assert!(4 * SPARSE_ROWS[0] as usize + ROW_BYTES <= KEPT_AT);
+const _: () = assert!(SPARSE_AT + ROW_BYTES <= KEPT_AT);
 
 /// Load the block programs of one matrix class. A program keeps its row count out of the text, so
 /// matrices that differ only there share it.
@@ -160,7 +160,7 @@ pub(in crate::nano_arena) struct GdpBlock<'a> {
 
 /// One sparse input block on the host, as `SparseRow` is one row.
 pub(in crate::nano_arena) struct SparseBlock {
-    /// The query, key, value and index planes.
+    /// The key, value and index planes. The query plane stays on the device.
     pub(in crate::nano_arena) planes: Vec<Vec<f32>>,
     /// The rows themselves and the plane of their index weights, where the index selects positions.
     pub(in crate::nano_arena) select: Option<[Vec<f32>; 2]>,
@@ -506,10 +506,15 @@ impl NanoFeedForward {
             .ok_or("missing Nano product group")?;
         let arena = &self.arenas.buffers[0];
         let scratch = &self.block.scratch;
-        let [planes, last] = [ROW_BYTES, WEIGHTS_AT].map(|at| tokens * at);
-        let rows = Planes::resolve(rows, arena, scratch, ROW_AT, planes, tokens)?;
-        let weights = Planes::resolve(weights, arena, scratch, ROW_AT, last, tokens)?;
+        let (queries, rows) = rows.split_at(1);
+        let planes = |matrices, at: usize| {
+            Planes::resolve(matrices, arena, scratch, ROW_AT, tokens * at, tokens)
+        };
+        let queries = planes(queries, QUERY_AT)?;
+        let rows = planes(rows, KEY_AT)?;
+        let weights = planes(&weights[..], WEIGHTS_AT)?;
         self.failed = true;
+        queries.submit()?;
         rows.submit()?;
         if select {
             weights.submit()?;
@@ -528,25 +533,21 @@ impl NanoFeedForward {
     pub(in crate::nano_arena) fn output_rows(
         &mut self,
         layer: usize,
-        rows: &[f32],
+        tokens: usize,
     ) -> Result<usize, EngineError> {
         let matrices = self
             .projections
             .get(&(layer, Projection::Output))
-            .filter(|m| shaped(m, SPARSE_ROWS[0] as usize, &[WIDTH as u32]))
-            .ok_or("missing Nano product group")?;
-        let tokens = block_tokens(matrices, rows, self.block.rows)
-            .filter(|_| !self.failed)
-            .ok_or("invalid Nano product input")?;
-        let source = row_bytes(rows);
+            .filter(|m| self.admits(tokens) && shaped(m, SPARSE_ROWS[0] as usize, &[WIDTH as u32]))
+            .ok_or("invalid Nano sparse block")?;
         let arena = &self.arenas.buffers[0];
         let scratch = &self.block.scratch;
-        let planes = Planes::resolve(matrices, arena, scratch, 0, source.len(), tokens)?;
+        let [merged, update] = [MERGED_AT, SPARSE_AT].map(|at| tokens * at);
+        let planes = Planes::resolve(matrices, arena, scratch, merged, update, tokens)?;
         self.failed = true;
-        planes.input.write(&source)?;
         planes.submit()?;
         self.failed = false;
-        Ok(source.len())
+        Ok(update)
     }
 
     /// Row `row` of the block scratch, where token lookups gather a block's embeddings.
@@ -627,7 +628,7 @@ mod tests {
         for tokens in 2..=PromptShape::WHOLE.rows {
             let [_, _, shared, _, expanded, _] = routed_places(tokens);
             let dense = tokens * (ROW_BYTES + 4 * WIDEST);
-            let sparse = tokens * 4 * SPARSE_ROWS[0] as usize;
+            let sparse = tokens * SPARSE_AT;
             for at in [shared, expanded, dense, sparse] {
                 assert!(at >= tokens * ROW_BYTES);
                 assert!(at + tokens * ROW_BYTES <= kept_at(tokens));

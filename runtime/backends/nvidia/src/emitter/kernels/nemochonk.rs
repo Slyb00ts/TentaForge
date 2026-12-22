@@ -204,61 +204,102 @@ pub fn nano_index_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
-/// Nonempty compact selection. Each independent warp returns 256 weighted
-/// sums, the peak and the mass for at most 32 positions in one query head.
-/// Pass byte lengths in key, value, query, row and output order. Bind
-/// disjoint output storage and use the same precision when loading the kernel.
-pub fn nano_partial_grid(
-    selected: u32,
-    capacity: u32,
-    half: bool,
-    buffers: [usize; 5],
-) -> Option<LaunchConfig> {
-    if !(1..=1 << 20).contains(&capacity) || !(1..=capacity.min(2048)).contains(&selected) {
+/// Words of one partial record: the weighted sums of 32 positions in one query head.
+const RECORD: usize = 256;
+/// Bytes of one row's sixteen query heads, before the attention and after it.
+const HEADS_BYTES: usize = 16 * 256 * 4;
+
+/// The most tiles of a row, and the records of all rows, of one group of prompt rows. Each lane names its row's
+/// selected positions, the local prefix it may read, the first word of its list and its first record. The records
+/// of a lane follow those of the lane before, `[16 heads, tiles]`. A row that reads nothing here selects none.
+fn nano_group(lanes: &[[u32; 4]], first: u32) -> Option<[usize; 2]> {
+    // CUDA grid Y and Z have 16-bit limits. PTX indexes words within a 4096-word row before widening.
+    if lanes.len() > u16::MAX as usize || (first as usize).checked_add(lanes.len())? > 1 << 20 {
         return None;
     }
-    let tiles = selected.div_ceil(32);
-    let plane = capacity as usize * if half { 512 } else { 256 };
+    let [mut most, mut records] = [0; 2];
+    for &[selected, visible, list, record] in lanes {
+        list.checked_add(selected.saturating_sub(1))?;
+        if visible > 1 << 20 || selected > visible.min(2048) || record as usize != records {
+            return None;
+        }
+        let tiles = selected.div_ceil(32) as usize;
+        most = most.max(tiles);
+        records += 16 * tiles;
+    }
+    (most > 0).then_some([most, records])
+}
+
+/// One launch for a group of rows, whose query rows start at row `first`. Pass byte lengths in key, value, query,
+/// list, lane, record and mark order. Bind disjoint output storage and use the same precision when loading the
+/// kernel.
+pub fn nano_partial_grid(
+    lanes: &[[u32; 4]],
+    first: u32,
+    half: bool,
+    buffers: [usize; 7],
+) -> Option<LaunchConfig> {
+    let [tiles, records] = nano_group(lanes, first)?;
+    let widest = lanes.iter().map(|lane| lane[1]).max()? as usize;
+    let listed = lanes
+        .iter()
+        .map(|lane| u64::from(lane[2]) + u64::from(lane[0]));
+    let plane = widest * if half { 512 } else { 256 };
     let needs = [
         plane,
         plane,
-        16 * 256 * 4,
-        selected as usize * 4,
-        tiles as usize * 16 * 258 * 4,
+        (first as usize + lanes.len()).checked_mul(HEADS_BYTES)?,
+        usize::try_from(listed.max()? * 4).ok()?,
+        lanes.len() * 16,
+        records.checked_mul(RECORD * 4)?,
+        records * 8,
     ];
     buffers
         .into_iter()
         .zip(needs)
         .all(|(available, required)| available >= required)
         .then_some(LaunchConfig {
-            grid: [tiles, 16, 1],
+            grid: [tiles as u32, 16, u32::try_from(lanes.len()).ok()?],
             block: [32, 1, 1],
             dynamic_shared_bytes: 0,
         })
 }
 
-/// Read FP8 target planes or native MTP half planes, both in [capacity,256].
-/// Input rows name compact rank positions in chronological order. Query is
-/// [16,256]. The last two words of each partial precede no implicit padding.
-/// The caller must reject any nonfinite partial or nonpositive mass.
+// The value of a sign-extended E4M3 code that is no NaN, as `emit_e4m3_decode_fast` reads it: the magnitude lies
+// under an FP32 exponent field 120 too small, and the product by 2^120 is exact.
+fn cached_value(k: &mut KernelBuilder, value: Reg, code: Reg) {
+    k.line(format!("shl.b32 {code}, {code}, 20;"));
+    k.line(format!("and.b32 {code}, {code}, 0x87f00000;"));
+    k.line(format!("mov.b32 {value}, {code};"));
+    k.line(format!("mul.rn.f32 {value}, {value}, 0f7b800000;"));
+}
+
+/// Read FP8 target planes or native MTP half planes, both in [capacity,256]. No cache row holds a NaN code.
+/// Lists name compact rank positions in chronological order. Queries are [rows,16,256] and lanes as in
+/// [`nano_partial_grid`]. Each independent warp leaves the 256 weighted sums of at most 32 positions of one row
+/// and head in its record, and their peak and mass in its mark. The caller must reject a nonfinite peak and a
+/// mass outside one to the tile's positions.
+/// # Errors
+/// Invalid PTX program.
 pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "nano_partial")?;
     k.exact_block([32, 1, 1])?;
-    for name in ["keys", "values", "queries", "rows", "out"] {
+    for name in [
+        "keys", "values", "queries", "lists", "lanes", "records", "marks",
+    ] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["selected", "capacity"] {
-        k.param(name, ArgKind::U32)?;
-    }
+    k.param("first", ArgKind::U32)?;
     let keys = k.ld_param("keys")?;
     let values = k.ld_param("values")?;
     let queries = k.ld_param("queries")?;
-    let rows = k.ld_param("rows")?;
-    let out = k.ld_param("out")?;
-    let n = k.ld_param("selected")?;
-    let cap = k.ld_param("capacity")?;
-    let [lane, tile, head, off, idx, pos, count, tmp] =
-        std::array::from_fn(|_| k.reg(RegClass::B32));
+    let rows = k.ld_param("lists")?;
+    let lanes = k.ld_param("lanes")?;
+    let out = k.ld_param("records")?;
+    let marks = k.ld_param("marks")?;
+    let query = k.ld_param("first")?;
+    let [lane, tile, head, off, pos, count, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [selected, cap, list, record] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [key, value] = std::array::from_fn(|_| k.reg(RegClass::B64));
     let [bad, again, first] = std::array::from_fn(|_| k.reg(RegClass::Pred));
     let [peak, mass, score, other, next, delta, decoded] =
@@ -268,11 +309,29 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u32 {tile}, %ctaid.x;"));
     k.line(format!("mov.u32 {head}, %ctaid.y;"));
-    k.line(format!("mov.u32 {tmp}, %nctaid.x;"));
-    k.line(format!("mad.lo.u32 {off}, {head}, {tmp}, {tile};"));
-    k.line(format!("mad.wide.u32 {out}, {off}, 1032, {out};"));
+    k.line(format!("mov.u32 {tmp}, %ctaid.z;"));
+    k.line(format!("add.u32 {query}, {query}, {tmp};"));
+    k.line(format!("mad.wide.u32 {lanes}, {tmp}, 16, {lanes};"));
+    k.line(format!(
+        "ld.global.v4.b32 {{{selected}, {cap}, {list}, {record}}}, [{lanes}];"
+    ));
+    // The grid is as wide as the longest row of the group.
+    k.line(format!("shl.b32 {off}, {tile}, 5;"));
+    k.line(format!("setp.ge.u32 {bad}, {off}, {selected};"));
+    k.line(format!("@{bad} ret;"));
+    k.line(format!("sub.u32 {count}, {selected}, {off};"));
+    k.line(format!("min.u32 {count}, {count}, 32;"));
+    k.line(format!("add.u32 {off}, {off}, {list};"));
+    k.line(format!("mad.wide.u32 {rows}, {off}, 4, {rows};"));
+    k.line(format!("add.u32 {tmp}, {selected}, 31;"));
+    k.line(format!("shr.u32 {tmp}, {tmp}, 5;"));
+    k.line(format!("mad.lo.u32 {tmp}, {head}, {tmp}, {tile};"));
+    k.line(format!("add.u32 {record}, {record}, {tmp};"));
+    k.line(format!("mad.wide.u32 {marks}, {record}, 8, {marks};"));
+    k.line(format!("mad.wide.u32 {out}, {record}, 1024, {out};"));
     k.line(format!("mad.wide.u32 {out}, {lane}, 4, {out};"));
-    k.line(format!("mad.lo.u32 {off}, {head}, 256, {lane};"));
+    k.line(format!("mad.lo.u32 {off}, {query}, 16, {head};"));
+    k.line(format!("mad.lo.u32 {off}, {off}, 256, {lane};"));
     k.line(format!("mad.wide.u32 {queries}, {off}, 4, {queries};"));
     for i in 0..8 {
         k.line(format!("ld.global.f32 {}, [{queries}+{}];", q[i], 128 * i));
@@ -280,33 +339,40 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     }
     k.line(format!("mov.f32 {peak}, 0fff7fffff;"));
     k.line(format!("mov.f32 {mass}, 0f00000000;"));
-    k.line(format!("shl.b32 {idx}, {tile}, 5;"));
-    k.line(format!("mad.wide.u32 {rows}, {idx}, 4, {rows};"));
-    k.line(format!("sub.u32 {count}, {n}, {idx};"));
-    k.line(format!("min.u32 {count}, {count}, 32;"));
-    k.line("next_row:");
     k.line(format!("ld.global.u32 {pos}, [{rows}];"));
+    k.line("next_row:");
     k.line(format!("setp.ge.u32 {bad}, {pos}, {cap};"));
     k.line(format!("@{bad} bra invalid;"));
     k.line(format!("mad.lo.u32 {off}, {pos}, 256, {lane};"));
-    let width = if half { 2 } else { 1 };
-    for (ptr, base) in [(key, keys), (value, values)] {
+    let (width, class, kind) = if half {
+        (2, RegClass::B16, "u16")
+    } else {
+        (1, RegClass::B32, "s8")
+    };
+    // One wait covers both planes of a position and the place of the next one.
+    let codes = [(key, keys), (value, values)].map(|(ptr, base)| {
         k.line(format!("mad.wide.u32 {ptr}, {off}, {width}, {base};"));
-    }
-    let load = |k: &mut KernelBuilder, ptr: Reg, i: usize| {
-        let at = i * 32 * width;
+        let codes: [Reg; 8] = std::array::from_fn(|_| k.reg(class));
+        for (i, code) in codes.iter().enumerate() {
+            let at = i * 32 * width;
+            k.line(format!("ld.global.{kind} {code}, [{ptr}+{at}];"));
+        }
+        codes
+    });
+    k.line(format!("sub.u32 {count}, {count}, 1;"));
+    k.line(format!("setp.ne.u32 {again}, {count}, 0;"));
+    k.line(format!("add.u64 {rows}, {rows}, 4;"));
+    k.line(format!("@{again} ld.global.u32 {pos}, [{rows}];"));
+    let decode = |k: &mut KernelBuilder, code: Reg| {
         if half {
-            let h = k.reg(RegClass::B16);
-            k.line(format!("ld.global.u16 {h}, [{ptr}+{at}];"));
-            k.line(format!("cvt.f32.f16 {decoded}, {h};"));
+            k.line(format!("cvt.f32.f16 {decoded}, {code};"));
         } else {
-            k.line(format!("ld.global.u8 {tmp}, [{ptr}+{at}];"));
-            super::kv_e4m3::emit_e4m3_decode(k, decoded, tmp);
+            cached_value(k, decoded, code);
         }
     };
     k.line(format!("mov.f32 {score}, 0f00000000;"));
-    for (i, x) in q.iter().enumerate() {
-        load(&mut k, key, i);
+    for (x, code) in q.iter().zip(codes[0]) {
+        decode(&mut k, code);
         k.line(format!("fma.rn.f32 {score}, {x}, {decoded}, {score};"));
     }
     for d in [16, 8, 4, 2, 1] {
@@ -327,14 +393,11 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     let add = emit_exp(&mut k, delta);
     k.line(format!("fma.rn.f32 {mass}, {old}, {mass}, {add};"));
     k.line(format!("mov.f32 {peak}, {next};"));
-    for (i, dst) in sums.iter().enumerate() {
-        load(&mut k, value, i);
+    for (dst, code) in sums.iter().zip(codes[1]) {
+        decode(&mut k, code);
         k.line(format!("mul.rn.f32 {dst}, {old}, {dst};"));
         k.line(format!("fma.rn.f32 {dst}, {add}, {decoded}, {dst};"));
     }
-    k.line(format!("add.u64 {rows}, {rows}, 4;"));
-    k.line(format!("sub.u32 {count}, {count}, 1;"));
-    k.line(format!("setp.ne.u32 {again}, {count}, 0;"));
     k.line(format!("@{again} bra next_row;"));
     k.line("bra store_tile;");
     k.line("invalid:");
@@ -344,8 +407,105 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
         k.line(format!("st.global.f32 [{out}+{}], {dst};", i * 128));
     }
     k.line(format!("setp.eq.u32 {first}, {lane}, 0;"));
-    k.line(format!("@{first} st.global.f32 [{out}+1024], {peak};"));
-    k.line(format!("@{first} st.global.f32 [{out}+1028], {mass};"));
+    k.line(format!("@{first} st.global.f32 [{marks}], {peak};"));
+    k.line(format!("@{first} st.global.f32 [{marks}+4], {mass};"));
+    k.finish()
+}
+
+/// One launch that folds the records of a group into its rows, from row `first` of the output on. Pass byte
+/// lengths in record, lane, head, weight and output order. Bind an output apart from the four sources.
+pub fn nano_fold_grid(lanes: &[[u32; 4]], first: u32, buffers: [usize; 5]) -> Option<LaunchConfig> {
+    let [_, records] = nano_group(lanes, first)?;
+    let needs = [
+        records.checked_mul(RECORD * 4)?,
+        lanes.len() * 16,
+        lanes.len() * 256,
+        records * 4,
+        (first as usize + lanes.len()).checked_mul(HEADS_BYTES)?,
+    ];
+    buffers
+        .into_iter()
+        .zip(needs)
+        .all(|(available, required)| available >= required)
+        .then_some(LaunchConfig {
+            grid: [16, u32::try_from(lanes.len()).ok()?, 1],
+            block: [32, 1, 1],
+            dynamic_shared_bytes: 0,
+        })
+}
+
+/// Fold the records of [`nano_partial`] in tile order. Lanes are the same, weights one FP32 a record, and heads
+/// [rows,16,4]: the sums' start, their last addend, the scale of a finished sum and an unused word. The host
+/// takes them from the marks, so no exponential or quotient has a second definition here. A row without records
+/// is left as it is.
+/// # Errors
+/// Invalid PTX program.
+pub fn nano_fold(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_fold")?;
+    k.exact_block([32, 1, 1])?;
+    for name in ["records", "lanes", "heads", "weights", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("first", ArgKind::U32)?;
+    let records = k.ld_param("records")?;
+    let lanes = k.ld_param("lanes")?;
+    let heads = k.ld_param("heads")?;
+    let weights = k.ld_param("weights")?;
+    let out = k.ld_param("out")?;
+    let base = k.ld_param("first")?;
+    let [lane, head, row, off, tiles, cap, list, record] =
+        std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [start, end, scale, unused, weight] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let values: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let sums: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let test = k.reg(RegClass::Pred);
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {head}, %ctaid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    k.line(format!("mad.wide.u32 {lanes}, {row}, 16, {lanes};"));
+    k.line(format!(
+        "ld.global.v4.b32 {{{tiles}, {cap}, {list}, {record}}}, [{lanes}];"
+    ));
+    k.line(format!("add.u32 {tiles}, {tiles}, 31;"));
+    k.line(format!("shr.u32 {tiles}, {tiles}, 5;"));
+    k.line(format!("setp.eq.u32 {test}, {tiles}, 0;"));
+    k.line(format!("@{test} ret;"));
+    k.line(format!("mad.lo.u32 {record}, {head}, {tiles}, {record};"));
+    k.line(format!("mad.wide.u32 {weights}, {record}, 4, {weights};"));
+    k.line(format!(
+        "mad.wide.u32 {records}, {record}, 1024, {records};"
+    ));
+    k.line(format!("mad.wide.u32 {records}, {lane}, 4, {records};"));
+    k.line(format!("mad.lo.u32 {off}, {row}, 16, {head};"));
+    k.line(format!("mad.wide.u32 {heads}, {off}, 16, {heads};"));
+    k.line(format!(
+        "ld.global.v4.f32 {{{start}, {end}, {scale}, {unused}}}, [{heads}];"
+    ));
+    k.line(format!("add.u32 {row}, {row}, {base};"));
+    k.line(format!("mad.lo.u32 {off}, {row}, 16, {head};"));
+    k.line(format!("mad.lo.u32 {off}, {off}, 256, {lane};"));
+    k.line(format!("mad.wide.u32 {out}, {off}, 4, {out};"));
+    for sum in sums {
+        k.line(format!("mov.f32 {sum}, {start};"));
+    }
+    k.line("next_tile:");
+    k.line(format!("ld.global.f32 {weight}, [{weights}];"));
+    for (i, value) in values.iter().enumerate() {
+        k.line(format!("ld.global.f32 {value}, [{records}+{}];", i * 128));
+    }
+    for (sum, value) in sums.iter().zip(values) {
+        k.line(format!("fma.rn.f32 {sum}, {weight}, {value}, {sum};"));
+    }
+    k.line(format!("add.u64 {records}, {records}, 1024;"));
+    k.line(format!("add.u64 {weights}, {weights}, 4;"));
+    k.line(format!("sub.u32 {tiles}, {tiles}, 1;"));
+    k.line(format!("setp.ne.u32 {test}, {tiles}, 0;"));
+    k.line(format!("@{test} bra next_tile;"));
+    for (i, sum) in sums.iter().enumerate() {
+        k.line(format!("add.rn.f32 {sum}, {sum}, {end};"));
+        k.line(format!("mul.rn.f32 {sum}, {scale}, {sum};"));
+        k.line(format!("st.global.f32 [{out}+{}], {sum};", i * 128));
+    }
     k.finish()
 }
 
@@ -650,36 +810,136 @@ mod tests {
         }
     }
 
+    /// Lanes of rows that read their whole prefix of these lengths from one shared list.
+    fn prefixes(lengths: &[u32]) -> Vec<[u32; 4]> {
+        let mut record = 0;
+        lengths
+            .iter()
+            .map(|&n| {
+                let lane = [n, n, 0, record];
+                record += 16 * n.div_ceil(32);
+                lane
+            })
+            .collect()
+    }
+
     #[test]
-    fn selected_rows_use_one_warp_per_head_and_tile() {
+    fn a_group_uses_one_warp_per_row_head_and_tile() {
+        let room = [usize::MAX; 7];
         for n in [1, 31, 32, 33, 2047, 2048] {
-            let g = nano_partial_grid(n, 2048, false, [usize::MAX; 5]).unwrap();
+            let lanes = [[n, 1 << 20, 0, 0]];
+            let g = nano_partial_grid(&lanes, 0, false, room).unwrap();
             assert_eq!(g.grid, [n.div_ceil(32), 16, 1]);
             assert_eq!(g.block, [32, 1, 1]);
         }
-        for n in [0, 2049, u32::MAX] {
-            assert!(nano_partial_grid(n, 2048, false, [usize::MAX; 5]).is_none());
+        let lanes = prefixes(&[31, 0, 32, 33, 96]);
+        assert!(lanes.iter().map(|lane| lane[3]).eq([0, 16, 16, 32, 64]));
+        let g = nano_partial_grid(&lanes, 7, false, room).unwrap();
+        assert_eq!(g.grid, [3, 16, 5]);
+        let g = nano_fold_grid(&lanes, 7, [usize::MAX; 5]).unwrap();
+        assert_eq!((g.grid, g.block), ([16, 5, 1], [32, 1, 1]));
+        for (start, fits) in [
+            ((1 << 20) - 5, usize::BITS > 32),
+            ((1 << 20) - 4, false),
+            (u32::MAX, false),
+        ] {
+            assert_eq!(
+                nano_partial_grid(&lanes, start, false, room).is_some(),
+                fits
+            );
+            assert_eq!(
+                nano_fold_grid(&lanes, start, [usize::MAX; 5]).is_some(),
+                fits
+            );
         }
+        for bad in [
+            vec![[2, 2, u32::MAX, 0]],
+            vec![[1, 1, 0, 0]; 65536],
+            vec![],
+            vec![[0, 0, 0, 0]],
+            vec![[0, 64, 0, 0]],
+            vec![[2, 1, 0, 0]],
+            vec![[2049, 4096, 0, 0]],
+            vec![[1, (1 << 20) + 1, 0, 0]],
+            vec![[1, 1, 0, 1]],
+            vec![[33, 33, 0, 0], [1, 1, 0, 16]],
+            vec![[33, 33, 0, 0], [1, 1, 0, 48]],
+        ] {
+            assert!(nano_partial_grid(&bad, 0, false, room).is_none(), "{bad:?}");
+            assert!(nano_fold_grid(&bad, 0, [usize::MAX; 5]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_group_ends_inside_every_view() {
+        // The second row reads 33 of its 40 positions through a list of its own.
+        let lanes = [[5, 5, 0, 0], [33, 40, 5, 16]];
+        let records = 48;
         for half in [false, true] {
-            let plane = if half { 512 } else { 256 };
-            let sizes = [plane, plane, 16384, 4, 16 * 258 * 4];
-            assert!(nano_partial_grid(1, 1, half, sizes).is_some());
-            for i in 0..5 {
+            let plane = if half { 40 * 512 } else { 40 * 256 };
+            let sizes = [
+                plane,
+                plane,
+                5 * 16384,
+                38 * 4,
+                32,
+                records * 1024,
+                records * 8,
+            ];
+            assert!(nano_partial_grid(&lanes, 3, half, sizes).is_some());
+            assert!(nano_partial_grid(&lanes, 4, half, sizes).is_none());
+            for i in 0..sizes.len() {
                 let mut short = sizes;
                 short[i] -= 1;
-                assert!(nano_partial_grid(1, 1, half, short).is_none());
-            }
-            for (n, cap) in [(1, 0), (2, 1), (2049, 4096), (1, (1 << 20) + 1)] {
-                assert!(nano_partial_grid(n, cap, half, [usize::MAX; 5]).is_none());
+                assert!(nano_partial_grid(&lanes, 3, half, short).is_none());
             }
         }
+        let sizes = [records * 1024, 32, 512, records * 4, 5 * 16384];
+        assert!(nano_fold_grid(&lanes, 3, sizes).is_some());
+        for i in 0..sizes.len() {
+            let mut short = sizes;
+            short[i] -= 1;
+            assert!(nano_fold_grid(&lanes, 3, short).is_none());
+        }
+    }
+
+    #[test]
+    fn a_position_waits_once_and_a_fold_has_no_exponential() {
         for target in [Target::Sm86, Target::Sm121a] {
-            for half in [false, true] {
+            for (half, kind) in [(false, "ld.global.s8"), (true, "ld.global.u16")] {
                 let module = nano_partial(target, half).unwrap();
                 let text = module.image.text();
                 assert_eq!(text.matches("shfl.sync.bfly").count(), 5);
-                assert!(text.contains("nano_partial"));
+                assert_eq!(text.matches("st.global.f32").count(), 10);
+                // Both planes and the next position are asked for before the first sum uses one.
+                let (_, turn) = text.split_once("next_row:").unwrap();
+                let (asked, used) = turn.split_once("fma.rn.f32").unwrap();
+                assert_eq!(asked.matches(kind).count(), 16);
+                assert_eq!(asked.matches("ld.global.u32").count(), 1);
+                assert!(!used.contains("ld.global"));
             }
+            let module = nano_fold(target).unwrap();
+            let text = module.image.text();
+            assert_eq!(text.matches("fma.rn.f32").count(), 8);
+            assert_eq!(text.matches("st.global.f32").count(), 8);
+            assert!(!text.contains("ex2") && !text.contains("rcp") && !text.contains("div"));
+        }
+    }
+
+    /// The value [`cached_value`] computes, for every code an encoder writes.
+    #[test]
+    fn a_sign_extended_code_has_its_cached_value() {
+        for code in (0..=u8::MAX).filter(|code| code & 0x7f != 0x7f) {
+            let bits = (i32::from(code.cast_signed()) << 20).cast_unsigned() & 0x87f0_0000;
+            let value = f32::from_bits(bits) * f32::from_bits(0x7b80_0000);
+            let (e, m) = (i32::from(code >> 3 & 15), f32::from(code & 7));
+            let size = if e == 0 {
+                m * 2f32.powi(-9)
+            } else {
+                (1. + m / 8.) * 2f32.powi(e - 7)
+            };
+            let expected = if code & 0x80 == 0 { size } else { -size };
+            assert_eq!(value.to_bits(), expected.to_bits(), "{code:#04x}");
         }
     }
 

@@ -319,7 +319,7 @@ mod tests {
         };
         let price = |slots, card: &CardInfo, limit, host| seen(1, slots, card, limit, host);
         let (device, host) = price(182, &card, u64::MAX, u64::MAX).unwrap();
-        assert_eq!((device, host), (20_761_804_800, 45_491_186_684));
+        assert_eq!((device, host), (20_761_804_800, 45_491_186_812));
         assert_eq!(price(182, &card, device, host).unwrap(), (device, host));
         assert!(price(182, &card, device - 1, host).is_err());
         assert!(price(182, &card, device, host - 1).is_err());
