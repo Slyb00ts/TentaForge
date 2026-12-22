@@ -2197,7 +2197,7 @@ impl PreparedModelConstruction {
                     }
                 }
             } else {
-                match model.snapshot() {
+                match decoder_snapshot(model) {
                     Ok(snapshot) => self.snapshot = Some(snapshot),
                     Err(refusal) => {
                         self.snapshot_refusal = Some(refusal);
@@ -9348,8 +9348,7 @@ impl PluginSession {
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the qwen4exp model's load snapshot", &refusal));
         }
-        let snapshot = model
-            .snapshot()
+        let snapshot = decoder_snapshot(&model)
             .map_err(|refusal| refused("the admitted model's snapshot", &refusal))?;
         Ok(snapshot_repr(&snapshot)?.shape)
     }
@@ -10198,6 +10197,16 @@ impl Drop for Retirement {
         if let Some(backend) = self.backend.take() {
             say("this session's backend", execution.destroy(&backend));
         }
+    }
+}
+
+// Both source preparation and post-load composition must select the same
+// transcript. A split Nano target keeps its ordered source identity here.
+fn decoder_snapshot(model: &AdmittedModel) -> tenta_serving::ServingResult<AdmittedModelSnapshot> {
+    if model.recognised().family == tenta_serving::ModelFamily::NemoChonkNano {
+        model.nano_target_snapshot()
+    } else {
+        model.snapshot()
     }
 }
 
@@ -13470,6 +13479,72 @@ mod tests {
             "`--vram-budget`, `--weights-on-card`, `--kv-in-host` and the backend's own prompt pass \
              reach the backend as written"
         );
+    }
+
+    #[test]
+    #[ignore = "reads the four retained Nano targets"]
+    fn nano_target_snapshots_bind_the_retained_files_and_irregular_schedule() {
+        for name in ["UD-IQ2_XXS", "MXFP4", "UD-Q3_K_XL", "nano-pair"] {
+            let pair = name == "nano-pair";
+            let file = if pair {
+                name.to_owned()
+            } else {
+                format!("whole/NemoChonk-Nano-95B-A7B-Preview-{name}.gguf")
+            };
+            let mut body = super::PreparedModelConstruction::prepare(
+                tenta_serving::moe_artifact::RoutedEngine::Declared,
+                tenta_serving::products::ProductTable::of_backend(
+                    tenta_serving::graph::NVIDIA_REALIZATION_ID,
+                    tenta_serving::producer::WeightBridges::NONE,
+                ),
+            );
+            let path = std::path::Path::new(tenta_test_models::path(&file));
+            let original = body.declared_context_original(path).unwrap();
+            assert!(body.produce_original(path), "{:?}", body.first_cause);
+            let ready = body.ready().unwrap();
+            let model = ready.model_handle().unwrap();
+            assert_eq!(original, model.declared_shape().unwrap().context);
+            assert_eq!(
+                ready.production_pass(),
+                Some(&super::ProducerPass::Sequential(
+                    super::SequentialCause::NemoChonkNano
+                ))
+            );
+            assert!(model.snapshot().is_err());
+            let snapshot = super::decoder_snapshot(model).unwrap();
+            let wire = super::snapshot_repr(&snapshot).unwrap();
+            assert_eq!(wire, ready.artifact.snapshot);
+            assert_eq!(
+                ready.produced().unwrap().manifest().model_snapshot_hash,
+                *snapshot.hash()
+            );
+            wire.admit().unwrap();
+            assert_eq!(
+                wire.source_artifact_hash.to_hash().unwrap(),
+                model.source_artifact_hash().unwrap()
+            );
+            assert_eq!(wire.source_artifact_length, model.source_artifact_length());
+            assert_eq!(wire.snapshot_hash.to_hash().unwrap(), *snapshot.hash());
+            assert_eq!(wire.shape_hash.to_hash().unwrap(), *snapshot.shape_hash());
+            assert_eq!(
+                snapshot.source().domain().name(),
+                if pair { "gguf-set" } else { "gguf-artifact" }
+            );
+            let shape = snapshot.shape();
+            assert_eq!(
+                wire.shape.gdp,
+                shape.recurrence.unwrap().gdp.unwrap().words()
+            );
+            assert_eq!(
+                wire.shape.moe,
+                tenta_serving::plugin::MoeShapeRepr::of(shape.moe.as_ref())
+            );
+            assert_eq!(wire.shape.recurrence_full_attention_interval, 0);
+            eprintln!(
+                "Nano target {name} has {} source bytes",
+                wire.source_artifact_length
+            );
+        }
     }
 
     /// **A routed-experts model's shape is read off its load snapshot** (`moe_artifact::routed_load_snapshot`), never

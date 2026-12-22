@@ -2995,6 +2995,44 @@ mod tests {
     }
 
     #[test]
+    fn nano_snapshot_requires_the_dedicated_shape_and_identity_domains() {
+        let control = admitted_snapshot();
+        control.admit().unwrap();
+        let mut nano = control;
+        nano.shape = ModelShapeRepr::nemochonk_nano();
+        nano.shape_hash = canonical_hash("model-shape", 2, 4);
+        nano.snapshot_hash = canonical_hash("model-snapshot", 2, 8);
+        nano.source_artifact_hash = canonical_hash("gguf-artifact", 1, 3);
+        assert!(nano.admit().is_err());
+        nano.profile = ProfileRefRepr::new(
+            "nemochonk-nano",
+            1,
+            control.profile.body_hash,
+            control.profile.schema_ref,
+        )
+        .unwrap();
+        nano.admit().unwrap();
+        assert!(nano.shape.admit().is_err());
+        nano.source_artifact_hash = canonical_hash("gguf-set", 1, 3);
+        nano.admit().unwrap();
+        for field in 0..9 {
+            let mut bad = nano;
+            match field {
+                0 => bad.profile.version += 1,
+                1 => bad.shape = control.shape,
+                2 => bad.shape.gdp[0] ^= 1,
+                3 => bad.source_artifact_hash = control.source_artifact_hash,
+                4 => bad.source_artifact_hash = canonical_hash("gguf-set", 2, 3),
+                5 => bad.shape_hash = canonical_hash("model-shape", 1, 4),
+                6 => bad.snapshot_hash = canonical_hash("model-snapshot", 1, 8),
+                7 => bad.shape_hash = nano.snapshot_hash,
+                _ => bad.snapshot_hash = nano.shape_hash,
+            }
+            assert!(bad.admit().is_err(), "field {field}");
+        }
+    }
+
+    #[test]
     fn snapshot_rejects_noncanonical_padding_in_each_direct_hash() {
         let snapshot = admitted_snapshot();
         assert!(snapshot.admit().is_ok());

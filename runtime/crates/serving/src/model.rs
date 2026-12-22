@@ -1021,6 +1021,43 @@ impl AdmittedModel {
                     .to_owned(),
             });
         }
+        self.canonical_snapshot()
+    }
+
+    /// Build the unattached Nano target snapshot from the same retained
+    /// source set as the manifest. The ordinary snapshot stays unavailable.
+    /// No sidecar identity can be inferred from this target.
+    ///
+    /// # Errors
+    /// A different profile, invalid directory, suppression or pin mismatch.
+    pub fn nano_target_snapshot(&self) -> ServingResult<AdmittedModelSnapshot> {
+        if self.recognised().family != tenta_core_types::ModelFamily::NemoChonkNano
+            || !self.recognised().suppressed.is_empty()
+        {
+            return Err(model_identity_refusal(
+                "expected an unsuppressed Nano target".to_owned(),
+            ));
+        }
+        let set = self
+            .source()
+            .nano_target()
+            .map_err(model_identity_refusal)?;
+        let snapshot = self.canonical_snapshot()?;
+        let (length, identity) = set.identity();
+        if snapshot.shape != tenta_core_types::ModelShape::nemochonk_nano()
+            || snapshot.source_length != length
+            || snapshot.source() != identity
+            || snapshot.profile() != &resident_profile(ResidentProfileKind::NemoChonkNano)?
+        {
+            return Err(model_identity_refusal(
+                "inconsistent Nano snapshot".to_owned(),
+            ));
+        }
+        check_nano_pins(&set, &self.pinned_versions(snapshot.shape.context)?)?;
+        Ok(snapshot)
+    }
+
+    fn canonical_snapshot(&self) -> ServingResult<AdmittedModelSnapshot> {
         let shape = self.declared_shape()?;
         validate_snapshot_shape(&shape)?;
         let pins = self.pinned_versions(shape.context)?;
@@ -1843,6 +1880,24 @@ impl NanoPreparedTarget {
     }
 }
 
+fn check_nano_pins(
+    set: &tenta_model_formats::NanoGgufSet<'_>,
+    pins: &PinnedVersions,
+) -> ServingResult<()> {
+    let (_, source) = set.identity();
+    if pins.context_window() != tenta_core_types::ModelShape::nemochonk_nano().context
+        || pins.model() != &version_of(MODEL_VERSION_DOMAIN, *source.digest())?
+        || pins.processors() != &version_of(TOKENIZER_VERSION_DOMAIN, *source.digest())?
+        || pins.configuration() != &version_of(CONFIGURATION_VERSION_DOMAIN, *source.digest())?
+        || set.tensors().len() != 1048
+    {
+        return Err(model_identity_refusal(
+            "inconsistent Nano target or context".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Prepare a bound Nano target without publishing it to any backend.
 pub fn prepare_nano_target(
     set: &mut tenta_model_formats::NanoGgufSet<'_>,
@@ -1856,16 +1911,7 @@ pub fn prepare_nano_target(
     let shape = tenta_core_types::ModelShape::nemochonk_nano();
     validate_snapshot_shape(&shape)?;
     let (length, source) = set.identity();
-    if pins.context_window() != shape.context
-        || pins.model() != &version_of(MODEL_VERSION_DOMAIN, *source.digest())?
-        || pins.processors() != &version_of(TOKENIZER_VERSION_DOMAIN, *source.digest())?
-        || pins.configuration() != &version_of(CONFIGURATION_VERSION_DOMAIN, *source.digest())?
-        || set.tensors().len() != 1048
-    {
-        return Err(model_identity_refusal(
-            "inconsistent Nano target or context".to_owned(),
-        ));
-    }
+    check_nano_pins(set, pins)?;
     let profile = resident_profile(ResidentProfileKind::NemoChonkNano)?;
     let snapshot = hash_snapshot(source, length, &profile, &shape, &hash_shape(&shape)?, pins)?;
     let block = NemoChonkMetadata {
@@ -4532,6 +4578,13 @@ fn receive_nano_target(
         &pins,
     )
     .unwrap();
+    let load = model.nano_target_snapshot().unwrap();
+    assert_eq!(load.hash(), &snapshot);
+    assert_eq!(load.hash(), &manifest.model_snapshot_hash);
+    assert_eq!(load.source(), &source.identity);
+    assert_eq!(load.source_length(), source.length);
+    assert_eq!(load.shape_hash().domain().version(), 2);
+    assert_eq!(load.hash().domain().version(), 2);
     let sealed = tenta_plan::BindingSchema::seal(
         tenta_plan::BindingSchemaId::new(NEMOCHONK_BINDING_ID).unwrap(),
         tenta_plan::BindingSchemaVersion::new(1),
@@ -4607,30 +4660,7 @@ fn receive_nano_target(
         capacity: u64,
         ranges: Vec<(u64, u64)>,
     }
-    let mut receiver = NanoUpload::open(
-        &context,
-        address,
-        metadata,
-        &limits,
-        |ranks: &mut Vec<Coverage>, rank, offset, part| {
-            let dest = &mut ranks[rank];
-            let end = offset.checked_add(part.len() as u64).unwrap();
-            assert!(offset < end && end <= dest.capacity);
-            dest.ranges.push((offset, end));
-            Ok(())
-        },
-        |layout| {
-            Ok(layout
-                .arena_bytes()
-                .iter()
-                .map(|&capacity| Coverage {
-                    capacity,
-                    ..Default::default()
-                })
-                .collect())
-        },
-    )
-    .unwrap();
+    let mut receiver = None;
     let mut counts = [0u64; 3];
     let report = produced
         .upload(model, |part| {
@@ -4640,14 +4670,51 @@ fn receive_nano_target(
                 COMPONENT_CONSTANTS => 2,
                 _ => panic!("unexpected upload component"),
             };
-            receiver
-                .put(part.component, part.offset, part.bytes, &part.hash)
+            if part.component == COMPONENT_METADATA {
+                // The pinned producer emits one complete metadata write. Its
+                // borrow ends here, before any constants or weight callbacks.
+                assert!(receiver.is_none());
+                assert_eq!(part.bytes, metadata);
+                let mut header = NanoUpload::open(
+                    &context,
+                    address,
+                    part.bytes,
+                    &limits,
+                    |ranks: &mut Vec<Coverage>, rank, offset, part| {
+                        let dest = &mut ranks[rank];
+                        let end = offset.checked_add(part.len() as u64).unwrap();
+                        assert!(offset < end && end <= dest.capacity);
+                        dest.ranges.push((offset, end));
+                        Ok(())
+                    },
+                    |layout| {
+                        Ok(layout
+                            .arena_bytes()
+                            .iter()
+                            .map(|&capacity| Coverage {
+                                capacity,
+                                ..Default::default()
+                            })
+                            .collect())
+                    },
+                )
                 .unwrap();
+                header
+                    .put(part.component, part.offset, part.bytes, &part.hash)
+                    .unwrap();
+                receiver = Some(header.into_payload().unwrap());
+            } else {
+                receiver
+                    .as_mut()
+                    .unwrap()
+                    .put(part.component, part.offset, part.bytes, &part.hash)
+                    .unwrap();
+            }
             counts[slot] += part.bytes.len() as u64;
             Ok::<_, ServingRefusal>(())
         })
         .unwrap();
-    let (_, ranks) = receiver.finish().unwrap();
+    let (_, ranks) = receiver.unwrap().finish().unwrap();
     assert_eq!(ranks.len(), limits.len());
     let mut total = 0u64;
     for mut rank in ranks {

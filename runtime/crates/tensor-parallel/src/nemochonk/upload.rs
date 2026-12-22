@@ -66,6 +66,25 @@ impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUploa
         })
     }
 
+    /// End the metadata phase before returning from a plugin write callback.
+    /// The remaining writes need only the layout and the two leaf ledgers.
+    /// The writer and arena keep their own lifetimes. No chunk pointer escapes.
+    pub fn into_payload(self) -> TensorParallelResult<NanoUpload<'static, A, W>> {
+        if self.poisoned || self.metadata.is_empty() || self.cursor != self.metadata.len() {
+            return Err(refuse("invalid Nano metadata transition"));
+        }
+        Ok(NanoUpload {
+            layout: self.layout,
+            arenas: self.arenas,
+            writer: self.writer,
+            pending: self.pending,
+            metadata: &[],
+            section: self.section,
+            cursor: 0,
+            poisoned: false,
+        })
+    }
+
     /// Check the ABI write and its exact manifest range before the first
     /// destination callback. Metadata is consecutive in component order.
     /// No failed or partially written load may be resumed or sealed.
@@ -176,6 +195,71 @@ mod tests {
     fn weights() -> ContentHash {
         write_tree_hash(8, &chunk_leaves(WEIGHTS)).unwrap()
     }
+    #[test]
+    fn only_a_complete_metadata_write_releases_the_callback_borrow() {
+        let header = HEADER.to_vec();
+        let start = || {
+            let mut u = upload(record);
+            u.metadata = &header;
+            u
+        };
+        let mut partial = start();
+        partial
+            .put(
+                COMPONENT_METADATA,
+                0,
+                &header[..2],
+                &chunk_hash(&header[..2]).unwrap(),
+            )
+            .unwrap();
+        assert!(partial.into_payload().is_err());
+        let complete = || {
+            let mut u = start();
+            u.put(
+                COMPONENT_METADATA,
+                0,
+                &header,
+                &chunk_hash(&header).unwrap(),
+            )
+            .unwrap();
+            u
+        };
+        let mut failed = complete();
+        assert!(
+            failed
+                .put(COMPONENT_WEIGHTS, 1, WEIGHTS, &weights())
+                .is_err()
+        );
+        assert!(failed.into_payload().is_err());
+        assert!(complete().into_payload().unwrap().into_payload().is_err());
+        let mut repeated = complete().into_payload().unwrap();
+        assert!(
+            repeated
+                .put(
+                    COMPONENT_METADATA,
+                    0,
+                    &header,
+                    &chunk_hash(&header).unwrap()
+                )
+                .is_err()
+        );
+        assert_eq!(repeated.arenas.len(), 1);
+        assert!(repeated.finish().is_err());
+        let mut u = complete().into_payload().unwrap();
+        drop(header);
+        u.put(
+            COMPONENT_CONSTANTS,
+            0,
+            CONSTANTS,
+            &chunk_hash(CONSTANTS).unwrap(),
+        )
+        .unwrap();
+        u.put(COMPONENT_WEIGHTS, 0, WEIGHTS, &weights()).unwrap();
+        let (_, writes) = u.finish().unwrap();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[0], (0, 512, HEADER.to_vec()));
+    }
+
     #[test]
     fn sealed_rank_copies_follow_receipts_and_section_offsets() {
         let mut u = upload(record);

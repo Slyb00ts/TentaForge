@@ -2067,7 +2067,7 @@ extern "C" fn begin_model_load(
             Ok(v) => v,
             Err(_) => return Status::INVALID,
         };
-        if snapshot.admit().is_err() || policy.admit().is_err() {
+        if snapshot.admit().is_err() || snapshot.shape.admit().is_err() || policy.admit().is_err() {
             return Status::INVALID;
         }
         let bytes = match ffi::read_artifact_bytes(GroupFunction::BeginModelLoad, &artifact) {
@@ -2374,7 +2374,10 @@ extern "C" fn seal_model(
         if session.workspace != workspace {
             return Status::INVALID;
         }
-        if session.snapshot.admit().is_err() || session.policy.admit().is_err() {
+        if session.snapshot.admit().is_err()
+            || session.snapshot.shape.admit().is_err()
+            || session.policy.admit().is_err()
+        {
             return Status::INVALID;
         }
         if state.models.len() >= MAX_MODELS {

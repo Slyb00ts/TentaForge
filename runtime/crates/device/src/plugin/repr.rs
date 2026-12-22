@@ -1122,19 +1122,37 @@ impl ModelSnapshotRepr {
             self.struct_size,
         )
         .map_err(|_| malformed())?;
+        let source = self
+            .source_artifact_hash
+            .to_hash()
+            .map_err(|_| malformed())?;
+        let shape = self.shape_hash.to_hash().map_err(|_| malformed())?;
+        let snapshot = self.snapshot_hash.to_hash().map_err(|_| malformed())?;
         if self.source_artifact_length == 0
             || self.profile.admit().is_err()
-            || self.shape.admit().is_err()
-            || self.source_artifact_hash.to_hash().is_err()
-            || self.shape_hash.to_hash().is_err()
             || self.pinned_model_hash.to_hash().is_err()
             || self.pinned_processors_hash.to_hash().is_err()
             || self.pinned_configuration_hash.to_hash().is_err()
-            || self.snapshot_hash.to_hash().is_err()
         {
             return Err(malformed());
         }
-        Ok(())
+        // This checks the wire envelope only. The receiver still authenticates
+        // the profile and reconstructs the member identities from metadata.
+        if self.profile.name().map_err(|_| malformed())? == "nemochonk-nano" {
+            if self.profile.version != 1
+                || !matches!(source.domain().name(), "gguf-artifact" | "gguf-set")
+                || source.domain().version() != 1
+                || shape.domain().name() != "model-shape"
+                || shape.domain().version() != 2
+                || snapshot.domain().name() != "model-snapshot"
+                || snapshot.domain().version() != 2
+            {
+                return Err(malformed());
+            }
+            self.shape.admit_nemochonk(GroupFunction::BeginModelLoad)
+        } else {
+            self.shape.admit().map_err(|_| malformed())
+        }
     }
 }
 

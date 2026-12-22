@@ -287,6 +287,76 @@ fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
     k.line(format!("add.u64 {x}, {x}, 1024;"));
 }
 
+fn q8_value(k: &mut KernelBuilder, w: Reg, lane: Reg, b: Reg) {
+    let t = k.reg(RegClass::B32);
+    let at = k.reg(RegClass::B64);
+    let half = k.reg(RegClass::B16);
+    let scale = k.reg(RegClass::F32);
+    k.line(format!("ld.global.b16 {half}, [{w}];"));
+    k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
+    k.line(format!("ld.global.s8 {t}, [{at}+2];"));
+    k.line(format!("cvt.f32.f16 {scale}, {half};"));
+    k.line(format!("cvt.rn.f32.s32 {b}, {t};"));
+    k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
+}
+
+/// One exact-width Q8_0 or Q4_K row. Q4_K also binds its packed lane table.
+pub fn nano_packed_embedding_grid(ggml: u32, bytes: [usize; 3]) -> Option<LaunchConfig> {
+    let blocks = match (ggml, bytes) {
+        (8, [3264, 12288, 0]) => 96,
+        (12, [1728, 12288, 4224]) => 12,
+        _ => return None,
+    };
+    Some(LaunchConfig {
+        grid: [blocks, 1, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Decode one selected Q8_0 or Q4_K row with the same arithmetic as the product.
+/// Bind disjoint source and destination, then the Q4_K map when applicable.
+/// # Errors
+/// Invalid type, PTX or target.
+pub fn nano_packed_embedding(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
+    let (stride, width) = match ggml {
+        8 => (34, 32),
+        12 => (144, 256),
+        _ => return Err(EmitError::BadOperand("invalid Nano embedding type")),
+    };
+    let mut k = KernelBuilder::new(target, &format!("nano_fetch_{ggml}"))?;
+    k.exact_block([32, 1, 1])?;
+    k.param("src", ArgKind::Ptr)?;
+    k.param("out", ArgKind::Ptr)?;
+    if ggml == 12 {
+        k.param("table", ArgKind::Ptr)?;
+    }
+    let w = k.ld_param("src")?;
+    let y = k.ld_param("out")?;
+    let lane = k.reg(RegClass::B32);
+    let tile = k.reg(RegClass::B32);
+    let v = k.reg(RegClass::F32);
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {tile}, %ctaid.x;"));
+    k.line(format!("mad.wide.u32 {w}, {tile}, {stride}, {w};"));
+    k.line(format!("mad.lo.u32 {tile}, {tile}, {width}, {lane};"));
+    k.line(format!("mad.wide.u32 {y}, {tile}, 4, {y};"));
+    if ggml == 8 {
+        q8_value(&mut k, w, lane, v);
+        k.line(format!("st.global.f32 [{y}], {v};"));
+    } else {
+        let table = k.ld_param("table")?;
+        let plan = k.reg(RegClass::B64);
+        k.line(format!("mad.wide.u32 {plan}, {lane}, 16, {table};"));
+        for i in 0..8 {
+            indexed(&mut k, ggml, w, table, plan, v);
+            k.line(format!("st.global.f32 [{y}+{}], {v};", i * 128));
+            k.line(format!("add.u64 {plan}, {plan}, 512;"));
+        }
+    }
+    k.finish()
+}
+
 /// Exact byte views for one selected Q6_K token row and its FP32 destination, in binding order.
 /// Check disjointness and alignment before supplying the views.
 pub fn nano_embedding_q6_grid(bytes: [usize; 2]) -> Option<LaunchConfig> {
@@ -552,16 +622,7 @@ fn product_program(
                 k.line(format!("shl.b32 {t}, {t}, 16;"));
                 k.line(format!("mov.b32 {b}, {t};"));
             }
-            8 => {
-                let half = k.reg(RegClass::B16);
-                let scale = k.reg(RegClass::F32);
-                k.line(format!("ld.global.b16 {half}, [{w}];"));
-                k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
-                k.line(format!("ld.global.s8 {t}, [{at}+2];"));
-                k.line(format!("cvt.f32.f16 {scale}, {half};"));
-                k.line(format!("cvt.rn.f32.s32 {b}, {t};"));
-                k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
-            }
+            8 => q8_value(&mut k, w, lane, b),
             39 => mx(&mut k, w, lane, b),
             _ => indexed(
                 &mut k,
@@ -626,6 +687,37 @@ fn product_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_embedding_requires_a_whole_row_and_its_own_table() {
+        for (code, sizes, blocks, stores) in [
+            (8, [3264_usize, 12288, 0], 96, 1),
+            (12, [1728, 12288, 4224], 12, 8),
+        ] {
+            let config = nano_packed_embedding_grid(code, sizes).unwrap();
+            assert_eq!(config.grid, [blocks, 1, 1]);
+            assert_eq!(config.block, [32, 1, 1]);
+            assert_eq!(config.dynamic_shared_bytes, 0);
+            for (i, &size) in sizes.iter().enumerate() {
+                for invalid in [size.wrapping_sub(1), size + 1, usize::MAX] {
+                    let mut views = sizes;
+                    views[i] = invalid;
+                    assert!(nano_packed_embedding_grid(code, views).is_none());
+                }
+            }
+            for target in [Target::Sm86, Target::Sm121a] {
+                let kernel = nano_packed_embedding(target, code).unwrap();
+                let text = kernel.image.text();
+                assert_eq!(text.matches("st.global.f32").count(), stores);
+                assert!(!text.contains("ld.global.f32"));
+                assert_eq!(text.matches("ld.global.s8").count(), usize::from(code == 8));
+            }
+        }
+        for code in [0, 13, 14, 39, u32::MAX] {
+            assert!(nano_packed_embedding_grid(code, [3264, 12288, 0]).is_none());
+            assert!(nano_packed_embedding(Target::Sm86, code).is_err());
+        }
+    }
+
     #[test]
     fn only_up_projections_activate_after_the_last_warp_add() {
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {

@@ -2358,6 +2358,80 @@ fn abi9_malformed_profile_hashes_are_refused_before_capability_callback() {
 }
 
 #[test]
+fn nano_fixture_rejects_the_wire_snapshot_before_entering_loading() {
+    let _lock = fixture::behaviour_lock();
+    fixture::configure(Behaviour::conforming());
+    let world = ConformanceWorld::fixed();
+    let mut adapter = fresh_adapter(1);
+    let backend = adapter.create(world.create_info(1)).expect("created");
+    let device = adapter
+        .open_device(backend, world.physical_device, world.security)
+        .expect("opened");
+    let context = ModelLoadContextRepr {
+        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+        security: world.security,
+        device_incarnation: device.generation(),
+        source_operation: crate::plugin::repr::SourceOperationContext {
+            struct_size: std::mem::size_of::<crate::plugin::repr::SourceOperationContext>() as u64,
+            revision: 1,
+            reserved: 0,
+            endpoint_id: 1,
+            parent_incarnation: 1,
+            row_id: 1,
+            row_incarnation: 1,
+            transport_incarnation: 1,
+            operation_nonce: 1,
+        },
+    };
+    let mut snapshot = fixture::canonical_fixture_snapshot();
+    let typed = |name, version| {
+        ContentHashRepr::of(&tenta_core_types::ContentHash::new(
+            tenta_core_types::SchemaId::new(name, version).unwrap(),
+            [1; 32],
+        ))
+        .unwrap()
+    };
+    snapshot.profile = ProfileRefRepr::new(
+        "nemochonk-nano",
+        1,
+        snapshot.profile.body_hash,
+        snapshot.profile.schema_ref,
+    )
+    .unwrap();
+    snapshot.shape = super::repr::ModelShapeRepr::nemochonk_nano();
+    snapshot.source_artifact_hash = typed("gguf-set", 1);
+    snapshot.shape_hash = typed("model-shape", 2);
+    snapshot.snapshot_hash = typed("model-snapshot", 2);
+    snapshot.admit().unwrap();
+    let manifest = fixture::canonical_fixture_manifest();
+    let before = fixture::model_resource_snapshot();
+    let mut begin = |snapshot: &ModelSnapshotRepr| {
+        let mut reply = None;
+        adapter.begin_model_load(
+            device,
+            &context,
+            &manifest,
+            fixture::canonical_fixture_hash(&manifest),
+            snapshot,
+            &fixture::canonical_fixture_policy(),
+            &mut reply,
+        )
+    };
+    assert!(matches!(
+        begin(&snapshot),
+        Err(PluginRefusal::PluginRefused {
+            function: GroupFunction::BeginModelLoad,
+            status: Status::INVALID,
+        })
+    ));
+    assert_eq!(fixture::model_resource_snapshot(), before);
+    let pair = begin(&fixture::canonical_fixture_snapshot()).unwrap();
+    adapter
+        .abort_model_load(pair.load, pair.workspace, &context)
+        .unwrap();
+}
+
+#[test]
 fn abi9_model_operations_report_their_own_malformed_context_function() {
     let mut raw_begin_reply_3 = None;
     let _lock = fixture::behaviour_lock();
