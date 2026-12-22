@@ -8317,6 +8317,32 @@ impl NanoProduct {
     pub fn product<'a>(
         &'a self,
         code: u32,
+        shape: [u32; 2],
+        offset: usize,
+        weights: &'a MetalBuffer,
+        input: &'a MetalBuffer,
+        output: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.project::<false>(code, shape, offset, weights, input, output)
+    }
+
+    /// Apply Nano's squared, positive soft cap after the complete up projection.
+    /// The output can feed the down projection in the same serial Metal batch.
+    pub fn up<'a>(
+        &'a self,
+        code: u32,
+        shape: [u32; 2],
+        offset: usize,
+        weights: &'a MetalBuffer,
+        input: &'a MetalBuffer,
+        output: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.project::<true>(code, shape, offset, weights, input, output)
+    }
+
+    fn project<'a, const UP: bool>(
+        &'a self,
+        code: u32,
         [width, rows]: [u32; 2],
         offset: usize,
         weights: &'a MetalBuffer,
@@ -8363,7 +8389,7 @@ impl NanoProduct {
             MetalBinding::Read(weights),
             MetalBinding::Read(input),
             MetalBinding::Write(output),
-            MetalBinding::Inline(words(&[code, blocks, stride, base])),
+            MetalBinding::Inline(words(&[code | (u32::from(UP) << 31), blocks, stride, base])),
         ];
         let pipeline = if group == 256 {
             bindings.push(MetalBinding::Read(self.tables.get(&code).ok_or_else(bad)?));

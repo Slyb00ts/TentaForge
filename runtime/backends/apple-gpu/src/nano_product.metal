@@ -6,13 +6,24 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Only the checked up projection sets the top bit. Activate once, after
+// the complete warp reduction, without a temporary host-visible vector.
+constant uint nano_up_bit = 0x80000000u;
+
+inline float nano_finish(float sum, uint mode) {
+    if ((mode & nano_up_bit) == 0) return sum;
+    if (sum <= 0.0f) return 0.0f;
+    const float a = 16.0f * precise::tanh(sum * (1.0f / 16.0f));
+    return a * a;
+}
+
 kernel void nano_product(device const uchar *raw [[buffer(0)]],
                          device const float *x [[buffer(1)]],
                          device float *y [[buffer(2)]],
                          constant uint4 &shape [[buffer(3)]],
                          uint row [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
-    const uint code = shape.x;
+    const uint code = shape.x & ~nano_up_bit;
     const uint blocks = shape.y;
     const uint stride = shape.z;
     device const uchar *p = raw + shape.w + row * blocks * stride;
@@ -37,7 +48,7 @@ kernel void nano_product(device const uchar *raw [[buffer(0)]],
     for (uint step = 16; step != 0; step >>= 1) {
         sum += simd_shuffle_xor(sum, ushort(step));
     }
-    if (lane == 0) y[row] = sum;
+    if (lane == 0) y[row] = nano_finish(sum, shape.x);
 }
 
 // The field map is derived from the registry by packed_lanes::compile.
@@ -89,12 +100,12 @@ kernel void nano_indexed_product(device const uchar *raw [[buffer(0)]],
     float sum = 0.0f;
     for (uint b = 0; b < shape.y; b++, p += shape.z) {
         for (uint i = lane; i < 256; i += 32) {
-            const float w = nano_mapped_weight(p, shape.x, book, map[i]);
+            const float w = nano_mapped_weight(p, shape.x & ~nano_up_bit, book, map[i]);
             sum = fma(w, x[256 * b + i], sum);
         }
     }
     for (uint step = 16; step != 0; step >>= 1) {
         sum += simd_shuffle_xor(sum, ushort(step));
     }
-    if (lane == 0) y[row] = sum;
+    if (lane == 0) y[row] = nano_finish(sum, shape.x);
 }

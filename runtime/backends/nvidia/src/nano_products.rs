@@ -7,7 +7,7 @@
 use super::NanoArenas;
 use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, LoadedKernel, ModuleMap};
-use crate::emitter::kernels::nano_product::{nano_product, nano_up, product_grid};
+use crate::emitter::kernels::nano_product::coordinator_product;
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use std::collections::BTreeMap;
@@ -23,6 +23,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 struct Product {
     function: Arc<LoadedKernel>,
     grid: LaunchConfig,
+    rows: u32,
     table: Option<Arc<DeviceBuffer>>,
     start: usize,
     bytes: usize,
@@ -122,14 +123,9 @@ impl NanoFeedForward {
                 return Err("invalid Nano projection placement".into());
             }
             let code = g.ggml_type;
-            let grid = product_grid(code, cols as u32, rows as u32, bytes)
-                .ok_or("invalid Nano projection grid")?;
-            let kernel = if up {
-                nano_up(target, code, false)
-            } else {
-                nano_product(target, code)
-            }
-            .map_err(|e| EngineError(format!("{e:?}")))?;
+            let (kernel, grid) =
+                coordinator_product(target, code, cols as u32, rows as u32, bytes, up)
+                    .map_err(|e| EngineError(format!("{e:?}")))?;
             let function = modules
                 .load(card, &kernel.descriptor, &kernel.image)
                 .map_err(|e| EngineError(e.to_string()))?;
@@ -153,6 +149,7 @@ impl NanoFeedForward {
             Ok(Product {
                 function,
                 grid,
+                rows: rows as u32,
                 table,
                 start: host_size(start)?,
                 bytes: host_size(bytes)?,
@@ -173,7 +170,7 @@ impl NanoFeedForward {
                     };
                     let m = product(key, false)?;
                     count = count
-                        .checked_add(m.grid.grid[0] as usize)
+                        .checked_add(m.rows as usize)
                         .ok_or("Nano output overflow")?;
                     matrices.push(m);
                 }
@@ -228,7 +225,7 @@ impl NanoFeedForward {
             };
             let up = product(format!("blk.{id}.ffn_up{suffix}.weight"), true)?;
             let down = product(format!("blk.{id}.ffn_down{suffix}.weight"), false)?;
-            if [up.columns, up.grid.grid[0], down.columns, down.grid.grid[0]]
+            if [up.columns, up.rows, down.columns, down.rows]
                 != [WIDTH as u32, mid, mid, WIDTH as u32]
             {
                 return Err("invalid Nano product shapes".into());
@@ -288,7 +285,7 @@ impl NanoFeedForward {
         let mut launches = Vec::with_capacity(group.len());
         for matrix in group {
             let weights = self.arenas.buffers[0].view(matrix.start, matrix.bytes)?;
-            let len = 4 * matrix.grid.grid[0] as usize;
+            let len = 4 * matrix.rows as usize;
             let output = self.scratch.view(end, len)?;
             end += len;
             launches.push((matrix, weights, output));
@@ -299,7 +296,7 @@ impl NanoFeedForward {
         let start = source.len()
             + group[..skip]
                 .iter()
-                .map(|m| 4 * m.grid.grid[0] as usize)
+                .map(|m| 4 * m.rows as usize)
                 .sum::<usize>();
         let mut bytes = vec![0u8; end - start];
         let combined = self.scratch.view(start, bytes.len())?;
@@ -332,7 +329,7 @@ impl NanoFeedForward {
             .map(|b| f32::from_le_bytes(*b));
         let mut outputs = Vec::with_capacity(group.len());
         for m in &group[skip..] {
-            let values: Vec<_> = words.by_ref().take(m.grid.grid[0] as usize).collect();
+            let values: Vec<_> = words.by_ref().take(m.rows as usize).collect();
             if !values.iter().all(|v| v.is_finite()) {
                 return Err("nonfinite Nano projection".into());
             }

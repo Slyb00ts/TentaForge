@@ -7057,6 +7057,22 @@ fn nano_three_corrections_preserve_state_across_chunks() {
     }
 }
 
+fn check_nano_up(actual: &[f32], raw: &[f32]) {
+    assert_eq!(actual.len(), raw.len());
+    for (&value, &x) in actual.iter().zip(raw) {
+        let expected = (16.0 * (x.max(0.0) / 16.0).tanh()).powi(2);
+        assert!(value.is_finite() && (0.0..=256.0).contains(&value));
+        if x <= 0.0 {
+            assert_eq!(value.to_bits(), 0);
+        } else {
+            assert!(
+                (value - expected).abs() <= 2e-6 * expected.max(1.0),
+                "{value} vs {expected} for {x}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "opens the Metal device"]
 fn nano_products_read_only_the_requested_matrix() {
@@ -7120,6 +7136,12 @@ fn nano_products_read_only_the_requested_matrix() {
                 .map(|row| row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>())
                 .collect::<Vec<_>>();
             assert_eq!(read_f32s(&output), wanted, "code={code} col={col}");
+            device
+                .run(&[kernel
+                    .up(code, [64, 2], 4, &weights, &input, &mut output)
+                    .unwrap()])
+                .unwrap();
+            check_nano_up(&read_f32s(&output), &wanted);
         }
         let x = filled(device, &[0; 256]);
         for (c, dims, offset) in [
@@ -7128,6 +7150,7 @@ fn nano_products_read_only_the_requested_matrix() {
             (code, [33, 1], 4),
             (code, [32, 0], 4),
             (42, [32, 1], 4),
+            (code | (1 << 31), [64, 2], 4),
             (code, [32, 1], usize::MAX),
             (code, [64, u32::MAX], 4),
         ] {
@@ -7206,6 +7229,14 @@ fn nano_indexed_products_preserve_block_scales_and_literal_books() {
                     .unwrap()])
                 .unwrap();
             let got = read_f32s(&output);
+            if col >= 512 {
+                device
+                    .run(&[kernel
+                        .up(code, [512, 4], 0, &matrix, &input, &mut output)
+                        .unwrap()])
+                    .unwrap();
+                check_nano_up(&read_f32s(&output), &got);
+            }
             for (row, values) in decoded.as_chunks::<512>().0.iter().enumerate() {
                 // Match the wave's FMA chain, then combine the two halves at each XOR distance.
                 let mut lanes = [0f32; 32];

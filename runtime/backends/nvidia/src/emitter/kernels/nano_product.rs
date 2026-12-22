@@ -402,7 +402,7 @@ pub fn nano_embedding_q6(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, false, false)
+    product_program(target, ggml, false, false, 1)
 }
 
 /// Pack the up or down projections of one token in local gate order.
@@ -524,7 +524,7 @@ fn expert_descriptors(
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, true, false)
+    product_program(target, ggml, true, false, 1)
 }
 
 /// Emit the bounded squared ReLU directly into the next projection's input.
@@ -534,7 +534,29 @@ pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn nano_up(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, grouped, true)
+    product_program(target, ggml, grouped, true, 1)
+}
+
+/// Keep the row mapping and its exact block size together. On SM86 a
+/// four-warp block amortizes scheduling across independent projections
+/// of the same input. A partial tile cannot use this unguarded mapping.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) fn coordinator_product(
+    target: Target,
+    ggml: u32,
+    width: u32,
+    rows: u32,
+    bytes: u64,
+    activate: bool,
+) -> Result<(PtxKernel, LaunchConfig), EmitError> {
+    let mut grid = product_grid(ggml, width, rows, bytes)
+        .ok_or(EmitError::BadOperand("invalid Nano projection grid"))?;
+    if matches!(target, Target::Sm86) && rows.is_multiple_of(4) {
+        grid.grid[0] /= 4;
+        grid.block[1] = 4;
+    }
+    let kernel = product_program(target, ggml, false, activate, grid.block[1])?;
+    Ok((kernel, grid))
 }
 
 fn product_program(
@@ -542,6 +564,7 @@ fn product_program(
     ggml: u32,
     grouped: bool,
     activate: bool,
+    warps: u32,
 ) -> Result<PtxKernel, EmitError> {
     let bytes = step(ggml).ok_or(EmitError::BadOperand("Nano matrix encoding"))?;
     let name = match (grouped, activate) {
@@ -550,8 +573,9 @@ fn product_program(
         (false, true) => "nano_up",
         (true, true) => "nano_experts_up",
     };
-    let mut k = KernelBuilder::new(target, &format!("{name}_{ggml}"))?;
-    k.exact_block([32, 1, 1])?;
+    let tile = if warps == 1 { "" } else { "_wide" };
+    let mut k = KernelBuilder::new(target, &format!("{name}{tile}_{ggml}"))?;
+    k.exact_block([32, warps, 1])?;
     for name in ["weights", "input", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -569,6 +593,10 @@ fn product_program(
     let p = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    if warps > 1 {
+        k.line(format!("mov.u32 {t}, %tid.y;"));
+        k.line(format!("mad.lo.u32 {row}, {row}, {warps}, {t};"));
+    }
     if grouped {
         let slot = k.reg(RegClass::B32);
         let desc = k.reg(RegClass::B64);
@@ -716,6 +744,34 @@ mod tests {
             assert!(nano_packed_embedding_grid(code, [3264, 12288, 0]).is_none());
             assert!(nano_packed_embedding(Target::Sm86, code).is_err());
         }
+    }
+
+    #[test]
+    fn coordinator_tiles_preserve_rows_and_leave_expert_packets_alone() {
+        for (target, rows, warps) in [
+            (Target::Sm86, 1, 1),
+            (Target::Sm86, 4, 4),
+            (Target::Sm86, 4095, 1),
+            (Target::Sm86, 4096, 4),
+            (Target::Sm121a, 4096, 1),
+        ] {
+            for (code, stride) in [(8, 272u64), (14, 210), (39, 136)] {
+                for up in [false, true] {
+                    let bytes = u64::from(rows) * stride;
+                    let (program, grid) =
+                        coordinator_product(target, code, 256, rows, bytes, up).unwrap();
+                    assert_eq!(grid.block, [32, warps, 1]);
+                    assert_eq!(grid.grid, [rows / warps, 1, 1]);
+                    let text = program.image.text();
+                    assert_eq!(text.contains("%tid.y"), warps == 4);
+                    assert_eq!(text.contains("0f3d800000"), up);
+                    assert!(coordinator_product(target, code, 256, rows, bytes - 1, up).is_err());
+                }
+            }
+        }
+        let packet = nano_up(Target::Sm86, 8, true).unwrap();
+        assert!(!packet.image.text().contains("%tid.y"));
+        assert!(packet.image.text().contains("%ctaid.y"));
     }
 
     #[test]
