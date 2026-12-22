@@ -58,6 +58,134 @@ pub fn combine_latent(weights: &[f32; PICKS], ordered: &[&[f32]; PICKS]) -> Opti
     latent.iter().all(|v| v.is_finite()).then_some(latent)
 }
 
+const STREAM_WIDTH: usize = 3072;
+
+/// Read all three original streams before any residual write. For routed
+/// blocks save the expert shortcut this way before the attention update.
+/// Call again on the updated streams for the shared feed-forward branch.
+#[must_use]
+pub fn read_streams(
+    streams: [&[f32]; 3],
+    coefficients: &[f32],
+    gain: &[f32],
+) -> Option<[f32; STREAM_WIDTH]> {
+    let [a, b, c] = streams;
+    let &[x, y, z] = coefficients else {
+        return None;
+    };
+    if gain.len() != STREAM_WIDTH || streams.iter().any(|row| row.len() != STREAM_WIDTH) {
+        return None;
+    }
+    let mut result = [0.; STREAM_WIDTH];
+    for (out, ((u, v), w)) in result.iter_mut().zip(a.iter().zip(b).zip(c)) {
+        *out = x * u + y * v + z * w;
+    }
+    let energy = result.iter().map(|value| value * value).sum::<f32>();
+    if !energy.is_finite() {
+        return None;
+    }
+    let scale = (energy / STREAM_WIDTH as f32 + 1e-5).sqrt().recip();
+    for (out, g) in result.iter_mut().zip(gain) {
+        *out = *out * scale * g;
+    }
+    result.iter().all(|v| v.is_finite()).then_some(result)
+}
+
+/// Compute three new residuals from a single snapshot. GGUF stores the three
+/// source coefficients for one destination contiguously. No destination
+/// observes a partially updated stream.
+#[must_use]
+pub fn write_streams(
+    streams: [&[f32]; 3],
+    mix: &[f32],
+    gain: &[f32],
+    update: &[f32],
+) -> Option<[[f32; STREAM_WIDTH]; 3]> {
+    let [a, b, c] = streams;
+    if streams.iter().any(|row| row.len() != STREAM_WIDTH)
+        || update.len() != STREAM_WIDTH
+        || mix.len() != 9
+        || gain.len() != 3
+    {
+        return None;
+    }
+    let mut result = [[0.; STREAM_WIDTH]; 3];
+    for ((row, &[x, y, z]), g) in result.iter_mut().zip(mix.as_chunks::<3>().0).zip(gain) {
+        for (out, (((u, v), w), delta)) in row.iter_mut().zip(a.iter().zip(b).zip(c).zip(update)) {
+            *out = x * u + y * v + z * w + g * delta;
+        }
+    }
+    result
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(result)
+}
+
+/// Advance one independent token through the metadata-14 target. The caller
+/// supplies immutable per-layer vectors and the resident operators. A failed
+/// operator may already have updated the recurrent or KV state. The caller
+/// must invalidate that step before admitting another token on its seat.
+pub fn target_hidden<'a, E>(
+    embedding: &[f32],
+    vector: impl Fn(Option<usize>, &'static str) -> Result<&'a [f32], E>,
+    mut attention: impl FnMut(usize, bool, &[f32]) -> Result<Vec<f32>, E>,
+    mut feed_forward: impl FnMut(usize, &[f32], Option<&[f32]>) -> Result<Vec<f32>, E>,
+    invalid: impl Fn() -> E,
+) -> Result<[f32; STREAM_WIDTH], E> {
+    let source: &[f32; STREAM_WIDTH] = embedding.try_into().map_err(|_| invalid())?;
+    let mut streams = [*source; 3];
+    for id in 0..40 {
+        let (sparse, ff) = tenta_execution_artifact::nemochonk_branches(id).ok_or_else(&invalid)?;
+        let get = |key| vector(Some(id), key);
+        let incoming = streams.each_ref().map(|row| row.as_slice());
+        let x = read_streams(
+            incoming,
+            get("hc_attn_read.weight")?,
+            get("attn_norm.weight")?,
+        )
+        .ok_or_else(&invalid)?;
+        let shortcut = if ff == 2 {
+            Some(
+                read_streams(
+                    incoming,
+                    get("hc_moe_read.weight")?,
+                    get("ffn_pre_exp_norm.weight")?,
+                )
+                .ok_or_else(&invalid)?,
+            )
+        } else {
+            None
+        };
+        let update = attention(id, sparse, &x)?;
+        streams = write_streams(
+            incoming,
+            get("hc_attn_mix.weight")?,
+            get("hc_attn_write.weight")?,
+            &update,
+        )
+        .ok_or_else(&invalid)?;
+        if ff != 0 {
+            let current = streams.each_ref().map(|row| row.as_slice());
+            let y = read_streams(current, get("hc_ffn_read.weight")?, get("ffn_norm.weight")?)
+                .ok_or_else(&invalid)?;
+            let update = feed_forward(id, &y, shortcut.as_ref().map(|r| r.as_slice()))?;
+            streams = write_streams(
+                current,
+                get("hc_ffn_mix.weight")?,
+                get("hc_ffn_write.weight")?,
+                &update,
+            )
+            .ok_or_else(&invalid)?;
+        }
+    }
+    read_streams(
+        streams.each_ref().map(|row| row.as_slice()),
+        vector(None, "hc_head_read.weight")?,
+        vector(None, "output_norm.weight")?,
+    )
+    .ok_or_else(invalid)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +231,131 @@ mod tests {
         view[8] = &[f32::NAN; 768];
         assert!(combine_latent(&[0.; 10], &view).is_none());
         assert!(combine_latent(&[2.; 10], &[&[f32::MAX; 768]; 10]).is_none());
+    }
+}
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    #[test]
+    fn asymmetric_mix_reads_original_sources_and_adds_one_update_per_destination() {
+        let src = [[1.; STREAM_WIDTH], [2.; STREAM_WIDTH], [4.; STREAM_WIDTH]];
+        let rows = src.each_ref().map(|r| r.as_slice());
+        let next = write_streams(
+            rows,
+            &[0., 1., 0., 0., 0., 1., 2., 3., 5.],
+            &[1., -2., 0.],
+            &[3.; STREAM_WIDTH],
+        )
+        .unwrap();
+        assert_eq!(
+            next,
+            [[5.; STREAM_WIDTH], [-2.; STREAM_WIDTH], [28.; STREAM_WIDTH]]
+        );
+        let mut gain = [1.; STREAM_WIDTH];
+        gain[1] = -2.;
+        let shortcut = read_streams(rows, &[1., 1., -1.], &gain).unwrap();
+        let shared =
+            read_streams(next.each_ref().map(|r| r.as_slice()), &[1., 0., 0.], &gain).unwrap();
+        assert!((shortcut[0] + 1. / 1.00001f32.sqrt()).abs() < 1e-7);
+        assert_eq!(shortcut[1], -2. * shortcut[0]);
+        assert!((shared[0] - 5. / 25.00001f32.sqrt()).abs() < 1e-6);
+        assert_eq!(
+            read_streams(rows, &[2., -1., 0.], &gain).unwrap(),
+            [0.; STREAM_WIDTH]
+        );
+    }
+    #[test]
+    fn reject_incomplete_or_nonfinite_streams() {
+        let row = [1.; STREAM_WIDTH];
+        let bad = [&row[..], &row[..], &row[..STREAM_WIDTH - 1]];
+        let good = [&row[..]; 3];
+        assert!(read_streams(bad, &[1.; 3], &row).is_none());
+        assert!(read_streams(good, &[1.; 2], &row).is_none());
+        assert!(read_streams(good, &[f32::MAX; 3], &row).is_none());
+        assert!(write_streams(bad, &[1.; 9], &[1.; 3], &row).is_none());
+        assert!(write_streams(good, &[1.; 8], &[1.; 3], &row).is_none());
+        assert!(write_streams(good, &[1.; 9], &[1.; 3], &row[..4]).is_none());
+        assert!(write_streams(good, &[1.; 9], &[f32::NAN; 3], &row).is_none());
+    }
+}
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    fn vector(_: Option<usize>, key: &str) -> Result<&'static [f32], &'static str> {
+        match key {
+            "hc_attn_read.weight"
+            | "hc_ffn_read.weight"
+            | "hc_moe_read.weight"
+            | "hc_head_read.weight" => Ok(&[1., 0., 0.]),
+            "hc_attn_mix.weight" | "hc_ffn_mix.weight" => Ok(&[0.; 9]),
+            "hc_attn_write.weight" | "hc_ffn_write.weight" => Ok(&[1., 0., 0.]),
+            "ffn_norm.weight"
+            | "ffn_pre_exp_norm.weight"
+            | "attn_norm.weight"
+            | "output_norm.weight" => Ok(&[1.; STREAM_WIDTH]),
+            _ => Err("unexpected vector"),
+        }
+    }
+    #[test]
+    fn branch_order_and_shortcut_are_both_observable() {
+        let mut sparse = Vec::new();
+        let mut dense = Vec::new();
+        let mut routed = Vec::new();
+        let out = target_hidden(
+            &[1.; STREAM_WIDTH],
+            vector,
+            |id, is_sparse, x| {
+                if is_sparse {
+                    sparse.push(id);
+                }
+                assert_eq!(x[0].is_sign_positive(), id % 2 == 0);
+                Ok(vec![if id % 2 == 0 { -1. } else { 1. }; STREAM_WIDTH])
+            },
+            |id, y, shortcut| {
+                if let Some(x) = shortcut {
+                    routed.push(id);
+                    assert_eq!(x[0], -y[0]);
+                } else {
+                    dense.push(id);
+                }
+                Ok(vec![y[0].signum(); STREAM_WIDTH])
+            },
+            || "invalid",
+        )
+        .unwrap();
+        assert_eq!(sparse, [3, 7, 12, 17, 22, 27, 32, 36]);
+        assert_eq!(dense, [0, 1, 38, 39]);
+        assert_eq!(routed.len(), 28);
+        assert_eq!(
+            (0..40)
+                .filter(|i| !dense.contains(i) && !routed.contains(i))
+                .collect::<Vec<_>>(),
+            [2, 6, 11, 16, 21, 26, 31, 35]
+        );
+        assert_eq!(out, [1. / 1.00001f32.sqrt(); STREAM_WIDTH]);
+    }
+    #[test]
+    fn bad_embedding_does_no_work_and_an_operator_error_stops_the_step() {
+        for n in [1, STREAM_WIDTH] {
+            let mut visits = Vec::new();
+            let err = target_hidden(
+                &vec![1.; n],
+                vector,
+                |id, _, _| {
+                    visits.push(id);
+                    Err("attention")
+                },
+                |_, _, _| panic!("unreachable"),
+                || "invalid",
+            )
+            .unwrap_err();
+            if n == 1 {
+                assert!(visits.is_empty());
+                assert_eq!(err, "invalid");
+            } else {
+                assert_eq!(visits, [0]);
+                assert_eq!(err, "attention");
+            }
+        }
     }
 }

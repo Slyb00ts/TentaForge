@@ -548,6 +548,17 @@ pub fn nemochonk_manifest(
     )
 }
 
+/// Metadata-14 branch words as (sparse attention, feed-forward kind).
+/// The feed-forward tag is 0 for absent, 1 for dense, and 2 for routed.
+#[must_use]
+pub fn nemochonk_branches(id: usize) -> Option<(bool, u32)> {
+    if id >= 40 {
+        return None;
+    }
+    let (a, b) = layer(id);
+    Some((a == 1, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

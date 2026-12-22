@@ -332,7 +332,7 @@ pub fn nano_embedding_q6(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, false)
+    product_program(target, ggml, false, false)
 }
 
 /// Pack the up or down projections of one token in local gate order.
@@ -407,15 +407,31 @@ pub fn pack_experts(
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, true)
+    product_program(target, ggml, true, false)
 }
 
-fn product_program(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel, EmitError> {
+/// Emit the bounded squared ReLU directly into the next projection's input.
+/// The contiguous form uses product_grid. The grouped form uses the 768-wide
+/// up packet from pack_experts. Both accept the same arguments as their
+/// respective unactivated product. Never apply this to a down projection.
+/// # Errors
+/// Unsupported physical format or invalid PTX.
+pub fn nano_up(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel, EmitError> {
+    product_program(target, ggml, grouped, true)
+}
+
+fn product_program(
+    target: Target,
+    ggml: u32,
+    grouped: bool,
+    activate: bool,
+) -> Result<PtxKernel, EmitError> {
     let bytes = step(ggml).ok_or(EmitError::BadOperand("Nano matrix encoding"))?;
-    let name = if grouped {
-        "nano_experts"
-    } else {
-        "nano_product"
+    let name = match (grouped, activate) {
+        (false, false) => "nano_product",
+        (true, false) => "nano_experts",
+        (false, true) => "nano_up",
+        (true, true) => "nano_experts_up",
     };
     let mut k = KernelBuilder::new(target, &format!("{name}_{ggml}"))?;
     k.exact_block([32, 1, 1])?;
@@ -530,6 +546,30 @@ fn product_program(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel
         k.line(format!("mov.b32 {a}, {t};"));
         k.line(format!("add.rn.f32 {sum}, {sum}, {a};"));
     }
+    if activate {
+        // With a positive cap, max(0, 16*tanh(x/16)) is unchanged by
+        // clipping negative finite inputs before tanh.
+        k.line(format!("max.f32 {sum}, {sum}, 0f00000000;"));
+        k.line(format!("mul.rn.f32 {sum}, {sum}, 0f3d800000;"));
+        // Below 1/4 the degree-nine odd Taylor polynomial avoids
+        // cancellation in (1 - exp(-2x)) / (1 + exp(-2x)).
+        let z = k.reg(RegClass::F32);
+        k.line(format!("setp.lt.f32 {p}, {sum}, 0f3e800000;"));
+        k.line(format!("mul.rn.f32 {z}, {sum}, {sum};"));
+        k.line(format!("fma.rn.f32 {a}, {z}, 0f3cb327a4, 0fbd5d0dd1;"));
+        k.line(format!("fma.rn.f32 {a}, {a}, {z}, 0f3e088889;"));
+        k.line(format!("fma.rn.f32 {a}, {a}, {z}, 0fbeaaaaab;"));
+        k.line(format!("fma.rn.f32 {a}, {a}, {z}, 0f3f800000;"));
+        k.line(format!("mul.rn.f32 {a}, {a}, {sum};"));
+        k.line(format!("mul.rn.f32 {b}, {sum}, 0fc038aa3b;"));
+        k.line(format!("ex2.approx.f32 {b}, {b};"));
+        k.line(format!("sub.rn.f32 {z}, 0f3f800000, {b};"));
+        k.line(format!("add.rn.f32 {b}, 0f3f800000, {b};"));
+        k.line(format!("div.rn.f32 {b}, {z}, {b};"));
+        k.line(format!("selp.f32 {sum}, {a}, {b}, {p};"));
+        k.line(format!("mul.rn.f32 {sum}, {sum}, 0f41800000;"));
+        k.line(format!("mul.rn.f32 {sum}, {sum}, {sum};"));
+    }
     k.line(format!("setp.eq.u32 {p}, {lane}, 0;"));
     k.line(format!("@{p} st.global.f32 [{y}], {sum};"));
     k.line("ret;");
@@ -539,6 +579,32 @@ fn product_program(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_up_projections_activate_after_the_last_warp_add() {
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for code in [0, 8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 30, 39] {
+                for grouped in [false, true] {
+                    let plain = if grouped {
+                        experts(target, code)
+                    } else {
+                        nano_product(target, code)
+                    }
+                    .unwrap();
+                    assert!(!plain.image.text().contains("0f3d800000"));
+                    let up = nano_up(target, code, grouped).unwrap();
+                    let text = up.image.text();
+                    let (before, after) = text.split_once("0f3d800000").unwrap();
+                    assert!(before.contains("add.rn.f32"));
+                    assert!(
+                        after.find("0f41800000").unwrap() < after.find("st.global.f32").unwrap()
+                    );
+                    assert!(after.contains("div.rn.f32"));
+                    assert_eq!(text.matches("st.global.f32").count(), 1);
+                }
+            }
+        }
+        assert!(nano_up(Target::Sm86, 999, true).is_err());
+    }
     #[test]
     fn exact_views_for_nano_embedding_q6_grid() {
         let sizes = [2520, 12288];
