@@ -448,6 +448,104 @@ pub fn selected_rows(
     Ok(lists)
 }
 
+/// Order of the 258-word records returned by each attention producer.
+/// Records contain 256 unnormalized values, a natural maximum and a mass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NanoPartialOrder {
+    /// Each head's consecutive 32-position tiles (CUDA).
+    HeadTiles,
+    /// All sixteen heads per 32-position tile (AMD).
+    TileHeads,
+    /// One record per head for the complete selection (Metal).
+    WholeHeads,
+}
+
+/// Fold local tiles first, then physical ranks in order. Never normalize a
+/// partial before the last merge. Empty ranks supply no bytes. The caller
+/// keeps the same rank order as the compact row lists passed to the kernels.
+pub fn merge_selected(
+    positions: &[usize],
+    visible: usize,
+    order: NanoPartialOrder,
+    partials: &[&[f32]],
+) -> TensorParallelResult<Vec<f32>> {
+    use crate::partition::{SliceRecord, combine_slice_records, fold_slice_records};
+    use std::f32::consts::LOG2_E;
+    const HEADS: usize = 16;
+    const WIDTH: usize = 256;
+    const WORDS: usize = WIDTH + 2;
+    let lists = selected_rows(positions, visible, partials.len())?;
+    let tile_rows = match order {
+        NanoPartialOrder::WholeHeads => TOP,
+        _ => 32,
+    };
+    for (list, data) in lists.iter().zip(partials) {
+        let tiles = list.len().div_ceil(tile_rows);
+        if data.len() != tiles * HEADS * WORDS {
+            return Err(refuse("invalid Nano attention partial size"));
+        }
+        // A nonempty tile includes a maximum with weight one, and no
+        // weight can exceed one. The final tile may have just one row.
+        for (i, record) in data.as_chunks::<WORDS>().0.iter().enumerate() {
+            let tile = match order {
+                NanoPartialOrder::TileHeads => i / HEADS,
+                _ => i % tiles,
+            };
+            let rows = (list.len() - tile * tile_rows).min(tile_rows);
+            if !(1.0..=rows as f32).contains(&record[WIDTH + 1])
+                || !record.iter().all(|v| v.is_finite())
+            {
+                return Err(refuse("invalid Nano attention partials"));
+            }
+        }
+    }
+    let mut result = Vec::with_capacity(WIDTH * HEADS);
+    for head in 0..HEADS {
+        let mut slices = Vec::with_capacity(partials.len());
+        for (list, data) in lists.iter().zip(partials) {
+            let count = list.len().div_ceil(tile_rows);
+            if count == 0 {
+                continue;
+            }
+            let mut records = Vec::with_capacity(count);
+            for tile in 0..count {
+                let index = match order {
+                    NanoPartialOrder::TileHeads => tile * HEADS + head,
+                    _ => head * count + tile,
+                };
+                let record = data
+                    .as_chunks::<WORDS>()
+                    .0
+                    .get(index)
+                    .ok_or_else(|| refuse("missing Nano attention record"))?;
+                let Some((values, &[maximum, total])) = record.split_first_chunk::<WIDTH>() else {
+                    return Err(refuse("invalid Nano attention record"));
+                };
+                records.push(SliceRecord {
+                    accumulator: values.to_vec(),
+                    maximum,
+                    total,
+                });
+            }
+            let slice = if count == 1 {
+                records.remove(0)
+            } else {
+                fold_slice_records(&records, LOG2_E)?
+            };
+            if !slice.total.is_finite() || !slice.accumulator.iter().all(|v| v.is_finite()) {
+                return Err(refuse("overflow in Nano attention tiles"));
+            }
+            slices.push(slice);
+        }
+        let row = combine_slice_records(&slices, LOG2_E)?;
+        if !row.iter().all(|v| v.is_finite()) {
+            return Err(refuse("overflow in Nano attention merge"));
+        }
+        result.extend(row);
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +902,147 @@ mod tests {
         assert!(selected_positions(&[&[f32::NAN]], 1).is_err());
         assert!(selected_positions(&[], 0).is_err());
         assert!(selected_positions(&[&[]], WINDOW + 1).is_err());
+    }
+
+    #[test]
+    fn tile_orders_preserve_head_identity_mass_and_empty_ranks() {
+        for visible in [1, 16, 17, 32, 63, 64, 65, 129, 2048, 2049] {
+            let positions = (visible - visible.min(TOP)..visible).collect::<Vec<_>>();
+            for ranks in 1..=6 {
+                let lists = selected_rows(&positions, visible, ranks).unwrap();
+                // Every selected position has score zero and contributes its
+                // physical rank plus one. The final average weights all rows.
+                let base = lists
+                    .iter()
+                    .enumerate()
+                    .map(|(r, l)| (r + 1) * l.len())
+                    .sum::<usize>();
+                let expected = (0..16)
+                    .flat_map(|h| {
+                        std::iter::repeat_n(
+                            (base + h * positions.len()) as f32 * (positions.len() as f32).recip(),
+                            256,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                for order in [
+                    NanoPartialOrder::WholeHeads,
+                    NanoPartialOrder::HeadTiles,
+                    NanoPartialOrder::TileHeads,
+                ] {
+                    let records = lists
+                        .iter()
+                        .enumerate()
+                        .map(|(r, list)| {
+                            let size = if order == NanoPartialOrder::WholeHeads {
+                                TOP
+                            } else {
+                                32
+                            };
+                            let count = list.len().div_ceil(size);
+                            let mut data = Vec::new();
+                            for i in 0..16 * count {
+                                let (head, tile) = if order == NanoPartialOrder::TileHeads {
+                                    (i % 16, i / 16)
+                                } else {
+                                    (i / count, i % count)
+                                };
+                                let rows = (list.len() - tile * size).min(size);
+                                data.extend(std::iter::repeat_n(
+                                    ((r + 1 + head) * rows) as f32,
+                                    256,
+                                ));
+                                data.extend([0., rows as f32]);
+                            }
+                            data
+                        })
+                        .collect::<Vec<_>>();
+                    let inputs = records.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                    assert_eq!(
+                        merge_selected(&positions, visible, order, &inputs).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unequal_peaks_are_reweighted_once_and_invalid_tiles_refused() {
+        let positions = (0..65).collect::<Vec<_>>();
+        let order = NanoPartialOrder::HeadTiles;
+        let record = |x: f32, m: f32, t: f32| {
+            let mut data = vec![x; 256];
+            data.extend([m, t]);
+            data
+        };
+        let a = [record(32., -1000., 32.), record(4., 0., 1.)]
+            .concat()
+            .repeat(16);
+        let b = record(32., 0., 32.).repeat(16);
+        let merge = |a: &[f32], b: &[f32]| merge_selected(&positions, 65, order, &[a, b]);
+        let row = merge(&a, &b).unwrap();
+        assert_eq!(row, vec![36. * 33f32.recip(); 4096]);
+        let half = -std::f32::consts::LN_2;
+        let x = [record(32., 2. * half, 32.), record(4., half, 1.)]
+            .concat()
+            .repeat(16);
+        let y = record(64., 0., 32.).repeat(16);
+        // Relative weights are 1/4, 1/2 and 1 across two tiles and two ranks.
+        let expected = 74.0 * 40.5f32.recip();
+        assert_eq!(merge(&x, &y).unwrap(), vec![expected; 4096]);
+        for invalid in [0.999, 2.] {
+            let bad = record(1., 0., invalid).repeat(16);
+            for order in [
+                NanoPartialOrder::WholeHeads,
+                NanoPartialOrder::TileHeads,
+                NanoPartialOrder::HeadTiles,
+            ] {
+                assert!(merge_selected(&[0], 1, order, &[&bad]).is_err());
+            }
+        }
+        let mut tail = a.clone();
+        tail[258 + 257] = 2.;
+        assert!(merge(&tail, &b).is_err());
+        let mut transposed = [
+            record(32., 0., 32.).repeat(16),
+            record(1., 0., 1.).repeat(16),
+        ]
+        .concat();
+        assert!(
+            merge_selected(
+                &positions,
+                65,
+                NanoPartialOrder::TileHeads,
+                &[&transposed, &b]
+            )
+            .is_ok()
+        );
+        transposed[16 * 258 + 257] = 2.;
+        assert!(
+            merge_selected(
+                &positions,
+                65,
+                NanoPartialOrder::TileHeads,
+                &[&transposed, &b]
+            )
+            .is_err()
+        );
+        assert!(merge(&a[1..], &b).is_err());
+        assert!(merge(&a, &[]).is_err());
+        assert!(merge(&b, &a).is_err());
+        assert!(merge_selected(&[0], 1, order, &[&b, &b]).is_err());
+        for (i, bad) in [
+            (0, f32::NAN),
+            (256, f32::NEG_INFINITY),
+            (257, 0.),
+            (257, -1.),
+            (257, f32::INFINITY),
+            (257, f32::MAX),
+        ] {
+            let mut corrupt = b.clone();
+            corrupt[i] = bad;
+            assert!(merge(&a, &corrupt).is_err());
+        }
     }
 }

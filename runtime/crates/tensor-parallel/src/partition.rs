@@ -1148,6 +1148,22 @@ pub fn combine_slice_records(
     records: &[SliceRecord],
     factor: f32,
 ) -> TensorParallelResult<Vec<f32>> {
+    let SliceRecord {
+        accumulator, total, ..
+    } = fold_slice_records(records, factor)?;
+    let reciprocal = total.recip();
+    Ok(accumulator
+        .into_iter()
+        .map(|sum| reciprocal * sum)
+        .collect())
+}
+
+/// Merge in physical slice order without normalizing. A tiled attention
+/// producer must retain the mass and peak when forwarding a rank's record.
+pub(crate) fn fold_slice_records(
+    records: &[SliceRecord],
+    factor: f32,
+) -> TensorParallelResult<SliceRecord> {
     let width = records
         .first()
         .ok_or(TensorParallelError::Empty {
@@ -1174,11 +1190,11 @@ pub fn combine_slice_records(
             *sum = weight.mul_add(*element, *sum);
         }
     }
-    let reciprocal = total.recip();
-    Ok(accumulator
-        .into_iter()
-        .map(|sum| reciprocal * sum)
-        .collect())
+    Ok(SliceRecord {
+        accumulator,
+        maximum: largest,
+        total,
+    })
 }
 
 /// **The query heads one unit of the attention output projection's contraction holds**: the fewest

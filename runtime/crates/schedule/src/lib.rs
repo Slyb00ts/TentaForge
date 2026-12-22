@@ -36,6 +36,7 @@ pub mod image_rows;
 pub mod imrope;
 pub mod manifest;
 pub mod mixed;
+pub mod nemochonk;
 pub mod pass;
 pub mod pipeline;
 pub mod plane;

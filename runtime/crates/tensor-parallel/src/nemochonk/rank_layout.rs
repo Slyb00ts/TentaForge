@@ -7,7 +7,7 @@ use super::{expert_ranges, refuse};
 use crate::TensorParallelResult;
 use crate::partition::MAX_TENSOR_RANKS;
 use std::collections::BTreeMap;
-use tenta_execution_artifact::{ExecutionManifest, NEMOCHONK_PROFILE_NAME};
+use tenta_execution_artifact::{ExecutionManifest, NEMOCHONK_PROFILE_NAME, NanoRowGeometry};
 
 #[derive(Debug)]
 struct Cut {
@@ -20,6 +20,7 @@ struct Cut {
 /// The caller authenticates each logical leaf before splitting it for writes.
 #[derive(Debug)]
 pub struct NanoRankLayout {
+    tensors: BTreeMap<(u32, u64), NanoRowGeometry>,
     cuts: BTreeMap<(u32, u64), Cut>,
     totals: Vec<u64>,
 }
@@ -39,23 +40,29 @@ impl NanoRankLayout {
         };
         manifest.encode().map_err(|e| refuse(&e.to_string()))?;
         let mut layout = Self {
+            tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
             totals: vec![0; limits.len()],
         };
         let mut banks = 0;
         for tensor in &manifest.tensors {
+            let geometry = tensor
+                .nano_row_geometry()
+                .map_err(|e| refuse(&e.to_string()))?;
+            if layout
+                .tensors
+                .insert((tensor.span, tensor.offset), geometry)
+                .is_some()
+            {
+                return Err(refuse("duplicate Nano tensor address"));
+            }
             if tensor.name.ends_with("_exps.weight") {
                 let rows = match tensor.dimensions.as_slice() {
                     [4096, 768, 512] | [4096, 768, 512, 1] => 768,
                     [768, 4096, 512] | [768, 4096, 512, 1] => 4096,
                     _ => return Err(refuse("invalid Nano expert bank")),
                 };
-                let ranges = expert_ranges(
-                    rows,
-                    tensor.length / 512 / rows,
-                    tensor.length,
-                    limits.len(),
-                )?;
+                let ranges = expert_ranges(rows, geometry.stride, tensor.length, limits.len())?;
                 for (rank, part) in ranges.into_iter().enumerate() {
                     let start = tensor
                         .offset
@@ -151,6 +158,36 @@ impl NanoRankLayout {
         Ok(())
     }
 
+    /// Bind an exact tensor start, never a metadata address or an interior byte.
+    pub fn geometry(&self, span: u32, start: u64) -> TensorParallelResult<NanoRowGeometry> {
+        self.tensors
+            .get(&(span, start))
+            .copied()
+            .ok_or_else(|| refuse("unknown Nano tensor address"))
+    }
+
+    /// Return the rank, local byte offset and byte count of complete rows for
+    /// one device launch. An expert range spanning owners must be split first.
+    pub fn locate_rows(
+        &self,
+        span: u32,
+        start: u64,
+        first: u64,
+        count: u64,
+    ) -> TensorParallelResult<(usize, u64, u64)> {
+        let geometry = self.geometry(span, start)?;
+        if count == 0 || first >= geometry.rows || count > geometry.rows - first {
+            return Err(refuse("invalid Nano row range"));
+        }
+        // Construction validated rows * stride and the end of each tensor.
+        let (rank, local, remaining) = self.locate(span, start + first * geometry.stride)?;
+        let bytes = count * geometry.stride;
+        if bytes > remaining {
+            return Err(refuse("Nano rows cross a rank boundary"));
+        }
+        Ok((rank, local, bytes))
+    }
+
     /// Rank, local offset and contiguous bytes left in this interval.
     pub fn locate(&self, span: u32, offset: u64) -> TensorParallelResult<(usize, u64, u64)> {
         let (&(_, start), cut) = self
@@ -168,8 +205,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_requests_stay_inside_one_tensor_and_one_owner() {
+        let mut layout = NanoRankLayout {
+            tensors: BTreeMap::new(),
+            cuts: BTreeMap::new(),
+            totals: vec![0; 2],
+        };
+        let row = NanoRowGeometry {
+            ggml_type: 14,
+            columns: 256,
+            rows: 5,
+            stride: 210,
+        };
+        layout.tensors.insert((1, 256), row);
+        layout.add(1, 256, 420, 0).unwrap();
+        layout.add(1, 676, 630, 1).unwrap();
+        layout.add(1, 1306, 32, 1).unwrap();
+        assert_eq!(layout.geometry(1, 256).unwrap(), row);
+        assert_eq!(layout.locate_rows(1, 256, 0, 2).unwrap(), (0, 0, 420));
+        assert_eq!(layout.locate_rows(1, 256, 2, 3).unwrap(), (1, 0, 630));
+        assert_eq!(layout.locate_rows(1, 256, 4, 1).unwrap(), (1, 420, 210));
+        for (first, count) in [(0, 0), (1, 2), (4, 2), (5, 1), (u64::MAX, 1), (1, u64::MAX)] {
+            assert!(layout.locate_rows(1, 256, first, count).is_err());
+        }
+        for (span, start) in [(0, 256), (1, 257), (1, 676), (1, 1306)] {
+            assert!(layout.locate_rows(span, start, 0, 1).is_err());
+        }
+    }
+
+    #[test]
     fn exact_edges_padding_and_foreign_spans_are_distinct() {
         let mut layout = NanoRankLayout {
+            tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
             totals: vec![0; 2],
         };
@@ -200,6 +267,7 @@ mod tests {
     #[test]
     fn verified_ranges_check_gaps_before_writing_and_stop_at_the_first_sink_error() {
         let mut layout = NanoRankLayout {
+            tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
             totals: vec![0; 3],
         };
@@ -238,6 +306,7 @@ mod tests {
     #[test]
     fn an_alignment_or_length_overflow_cannot_advance_a_rank() {
         let mut layout = NanoRankLayout {
+            tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
             totals: vec![u64::MAX, u64::MAX - 255],
         };

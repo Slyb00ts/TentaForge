@@ -63,16 +63,70 @@ fn main() -> Result<(), String> {
     bank.dimensions[2] = 511;
     assert!(tenta_tensor_parallel::nemochonk::NanoRankLayout::new(&invalid, &[u64::MAX]).is_err());
     assert!(target.rank_upload(&[]).is_err());
+    let source = set
+        .tensors()
+        .map(|s| (s.tensor().name.as_str(), s.tensor()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut formats = std::collections::BTreeSet::new();
+    for t in &target.manifest().tensors {
+        let raw = source[t.name.as_str()];
+        let g = t.nano_row_geometry().map_err(|e| e.to_string())?;
+        assert_eq!(g.ggml_type, raw.quantization.ggml_type());
+        assert_eq!(g.columns, raw.dimensions[0]);
+        assert_eq!(g.rows, raw.dimensions[1..].iter().product::<u64>());
+        assert_eq!(g.rows * g.stride, raw.byte_len);
+        formats.insert(g.ggml_type);
+    }
+    let mut checked = 0;
     for ranks in 1..=6 {
         let (sizes, _) = placements(target.manifest(), ranks);
         let plan = target.rank_upload(&sizes).map_err(|e| e.to_string())?;
         assert_eq!(plan.layout().arena_bytes(), sizes);
+        let mut cursors = vec![0u64; ranks];
+        for t in &target.manifest().tensors {
+            let raw = source[t.name.as_str()];
+            let units = if raw.dimensions.get(2) == Some(&512) {
+                512
+            } else {
+                1
+            };
+            let rows = raw.dimensions[1..].iter().product::<u64>() / units;
+            let bytes = raw.byte_len / units;
+            for unit in 0..units {
+                // Invert the floor cuts independently for each expert.
+                let rank = if units == 1 {
+                    0
+                } else {
+                    ((unit + 1) * ranks as u64 - 1) / units
+                } as usize;
+                if unit == 0 || unit == units * rank as u64 / ranks as u64 {
+                    cursors[rank] = cursors[rank].next_multiple_of(256);
+                }
+                let bound = plan
+                    .layout()
+                    .locate_rows(t.span, t.offset, unit * rows, rows)
+                    .unwrap();
+                assert_eq!(bound, (rank, cursors[rank], bytes));
+                cursors[rank] += bytes;
+                checked += 1;
+            }
+            if ranks > 1 && units > 1 {
+                assert!(
+                    plan.layout()
+                        .locate_rows(t.span, t.offset, 0, rows * units)
+                        .is_err()
+                );
+            }
+        }
+        cursors[0] = cursors[0].next_multiple_of(256) + target.manifest().sections[0].length;
+        assert_eq!(cursors, sizes);
         for rank in 0..ranks {
             let mut short = sizes.clone();
             short[rank] -= 1;
             assert!(target.rank_upload(&short).is_err());
         }
     }
+    eprintln!("checked row bindings={checked} formats={formats:?}");
     let (limits, mut expected) = placements(target.manifest(), 3);
     let plan = target.rank_upload(&limits).map_err(|e| e.to_string())?;
     let mut scratch = vec![0; tenta_execution_artifact::TREE_CHUNK_BYTES as usize];

@@ -21,8 +21,10 @@ pub const NEMOCHONK_BINDING_DIGEST: [u8; 32] = [
     57, 39, 157, 67, 23, 13, 191, 213, 207, 38, 73, 116, 245, 164, 106, 216, 47, 14, 191, 66, 19,
     207, 240, 251, 67, 195, 196, 203, 69, 117, 77, 158,
 ];
+pub const NEMOCHONK_EXPERT_SCALE: f32 = 3.16;
+pub const NEMOCHONK_EXPERTS: usize = 512;
 const HEADER: [u32; 15] = [
-    512,
+    NEMOCHONK_EXPERTS as u32,
     10,
     4096,
     1,
@@ -31,7 +33,7 @@ const HEADER: [u32; 15] = [
     768,
     2,
     1,
-    3.16f32.to_bits(),
+    NEMOCHONK_EXPERT_SCALE.to_bits(),
     1e-6f32.to_bits(),
     4,
     128,
@@ -249,6 +251,63 @@ pub fn nemochonk_resident_metadata(
     build(snapshot, block, spans).map(|(metadata, _)| metadata)
 }
 
+/// Packed geometry of one Nano tensor, with all outer dimensions flattened.
+/// This describes storage only. Admission still requires the complete profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NanoRowGeometry {
+    pub ggml_type: u32,
+    pub columns: u64,
+    pub rows: u64,
+    pub stride: u64,
+}
+
+fn nano_format(encoding: u32) -> ExecutionArtifactResult<(u32, u32, u32, u32)> {
+    NEMOCHONK_FORMATS
+        .iter()
+        .copied()
+        .find(|r| r.1 == encoding)
+        .ok_or_else(|| refusal("invalid Nano source code"))
+}
+
+impl NanoRowGeometry {
+    fn checked(
+        dimensions: &[u64],
+        length: u64,
+        format: (u32, u32, u32, u32),
+    ) -> ExecutionArtifactResult<Self> {
+        let (ggml_type, _, elements, bytes) = format;
+        let elements = u64::from(elements);
+        let invalid = || refusal("invalid Nano tensor encoding or row size");
+        let (&columns, outer) = dimensions.split_first().ok_or_else(invalid)?;
+        if outer.len() > 3 || length == 0 || !columns.is_multiple_of(elements) {
+            return Err(invalid());
+        }
+        let rows = outer
+            .iter()
+            .try_fold(1u64, |n, &d| n.checked_mul(d))
+            .ok_or_else(invalid)?;
+        let stride = (columns / elements)
+            .checked_mul(u64::from(bytes))
+            .ok_or_else(invalid)?;
+        if rows.checked_mul(stride) != Some(length) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            ggml_type,
+            columns,
+            rows,
+            stride,
+        })
+    }
+}
+
+impl crate::ManifestTensorDescriptor {
+    /// Recover the original GGML storage code and byte pitch from the Nano registry.
+    pub fn nano_row_geometry(&self) -> ExecutionArtifactResult<NanoRowGeometry> {
+        NanoRowGeometry::checked(&self.dimensions, self.length, nano_format(self.encoding)?)
+    }
+}
+
 fn build(
     snapshot: ContentHash,
     block: NemoChonkMetadata,
@@ -281,17 +340,15 @@ fn build(
             return Err(refusal("invalid Nano tensor directory"));
         }
         let columns = *dims.first().ok_or_else(|| refusal("empty Nano tensor"))?;
-        let rows = dims.iter().skip(1).product::<u64>();
-        let &(_, encoding, e, b) = NEMOCHONK_FORMATS
+        let &format = NEMOCHONK_FORMATS
             .iter()
             .find(|r| r.0 == span.ggml_type)
             .ok_or_else(|| refusal("unknown Nano storage"))?;
-        if !permitted(&name, dims.len(), columns, span.ggml_type)
-            || !columns.is_multiple_of(u64::from(e))
-            || span.length != columns / u64::from(e) * rows * u64::from(b)
-        {
+        let encoding = format.1;
+        if !permitted(&name, dims.len(), columns, span.ggml_type) {
             return Err(refusal("invalid Nano tensor encoding or row size"));
         }
+        let geometry = NanoRowGeometry::checked(&span.dimensions, span.length, format)?;
         let end = span
             .offset
             .checked_add(span.length)
@@ -321,13 +378,13 @@ fn build(
             destination_span: kind,
             destination_offset: offset,
             destination_length: span.length,
-            destination_rows: rows as u32,
+            destination_rows: geometry.rows as u32,
             destination_columns: columns as u32,
             destination_groups: 0,
             destination_encoding: encoding,
             destination_group_shift: 0,
             destination_row_padding: 0,
-            destination_block_bytes: b,
+            destination_block_bytes: format.3,
             destination_alignment: alignment,
         });
     }
@@ -441,11 +498,7 @@ pub(super) fn validate(
                 dimensions: s.source_dimensions.clone(),
                 offset: s.source_byte_offset,
                 length: s.source_byte_length,
-                ggml_type: NEMOCHONK_FORMATS
-                    .iter()
-                    .find(|r| r.1 == s.source_encoding)
-                    .ok_or_else(|| refusal("invalid Nano source code"))?
-                    .0,
+                ggml_type: nano_format(s.source_encoding)?.0,
                 sha256: *s.source_content_hash.digest(),
             })
         })
@@ -538,6 +591,42 @@ mod tests {
             spans,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn nano_rows_preserve_each_storage_code_and_reject_invalid_extents() {
+        for format @ (ggml_type, encoding, elements, bytes) in NEMOCHONK_FORMATS {
+            let columns = u64::from(elements) * 2;
+            let stride = u64::from(bytes) * 2;
+            assert_eq!(nano_format(encoding).unwrap(), format);
+            assert_eq!(
+                NanoRowGeometry::checked(&[columns, 3, 7, 1], stride * 21, format).unwrap(),
+                NanoRowGeometry {
+                    ggml_type,
+                    columns,
+                    rows: 21,
+                    stride
+                }
+            );
+            assert!(NanoRowGeometry::checked(&[columns], stride - 1, format).is_err());
+            if elements > 1 {
+                assert!(NanoRowGeometry::checked(&[columns + 1], stride, format).is_err());
+            }
+        }
+        assert!(nano_format(u32::MAX).is_err());
+        let f = nano_format(0).unwrap();
+        for dims in [
+            &[][..],
+            &[0],
+            &[1, 0],
+            &[1, 1, 1, 1, 1],
+            &[u64::MAX],
+            &[1, u64::MAX, 2],
+            &[1, u64::MAX],
+        ] {
+            assert!(NanoRowGeometry::checked(dims, 4, f).is_err());
+        }
+        assert!(NanoRowGeometry::checked(&[1, 0], 0, f).is_err());
     }
 
     #[test]
