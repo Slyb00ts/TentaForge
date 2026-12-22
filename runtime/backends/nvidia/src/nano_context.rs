@@ -66,6 +66,12 @@ fn normalize(x: &[f32], gain: &[f32], bias: &[f32]) -> Result<Vec<f32>, EngineEr
         .collect())
 }
 
+pub(super) fn scratch(capacity: usize, rank: usize, count: usize) -> usize {
+    let visible = tenta_tensor_parallel::partition::slice_positions(capacity, rank, count);
+    let tiles = visible.min(PICKS).div_ceil(32);
+    BASE + 4 * visible.max(tiles * 16 * 258)
+}
+
 impl SparseContext {
     pub(super) fn bind(
         ops: &NanoOperators,
@@ -85,9 +91,7 @@ impl SparseContext {
             let (cache, remainder) =
                 NanoSparse::allocate(card, i, count, capacity, precision, *left)?;
             *left = remainder;
-            let visible = tenta_tensor_parallel::partition::slice_positions(capacity, i, count);
-            let tiles = visible.min(PICKS).div_ceil(32);
-            let bytes = BASE + 4 * visible.max(tiles * 16 * 258);
+            let bytes = scratch(capacity, i, count);
             debit(left, bytes)?;
             let index = nano_index_f32(target).map_err(|e| EngineError(format!("{e:?}")))?;
             let partial = nano_partial(target, false).map_err(|e| EngineError(format!("{e:?}")))?;

@@ -29,9 +29,100 @@ pub struct NanoSession {
     verification: bool,
     saved: Option<usize>,
     failed: bool,
+    pending: Vec<u32>,
+    committed_boundary: Option<usize>,
 }
 
 impl NanoSession {
+    /// Remaining payload allowances after one serialized seat. Call only
+    /// with the authenticated target manifest. Arena, code, transient host
+    /// copies and allocator metadata are priced separately by the caller.
+    pub(crate) fn workspace(
+        m: &ExecutionManifest,
+        device: &[u64],
+        mut host: u64,
+        capacity: usize,
+        verification: bool,
+        precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+    ) -> Result<(Vec<u64>, u64), EngineError> {
+        use super::{context, debit, gain, recurrence};
+        use crate::driver::CLASS_GRANULE;
+        use std::collections::BTreeSet;
+        use tenta_tensor_parallel::nemochonk::sparse_backing;
+
+        let ranks = device.len();
+        if !(1..=MODEL.context).contains(&capacity) || !(1..=512).contains(&ranks) {
+            return Err(invalid());
+        }
+        let planes = sparse_backing(capacity, 0, &vec![CLASS_GRANULE; ranks], precision, None)
+            .map_err(error)?;
+        let mut left = device.to_vec();
+        let mut routed = BTreeSet::new();
+        let mut coordinator = BTreeSet::new();
+        let mut lookup = None;
+        for t in &m.tensors {
+            let g = t.nano_row_geometry().map_err(error)?;
+            let code = g.ggml_type;
+            if gain(g.rows, &t.name) {
+                let bytes = g
+                    .rows
+                    .checked_mul(g.columns)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(invalid)?;
+                host = host
+                    .checked_sub(bytes)
+                    .ok_or("Nano vector budget exhausted")?;
+            } else if t.name == "token_embd.weight" {
+                lookup = Some(code);
+            } else if (12..=23).contains(&code) {
+                if t.name.ends_with("_exps.weight") {
+                    routed.insert(code);
+                } else {
+                    coordinator.insert(code);
+                }
+            }
+        }
+        // Three independent map caches. A format shared between caches
+        // still needs one allocation in each.
+        let registry = tenta_quant::NumericRegistry::with_standard_formats().map_err(error)?;
+        let table = |code| {
+            tenta_quant::packed_lanes::compile(&registry, code)
+                .map(|v| v.len())
+                .ok_or_else(invalid)
+        };
+        let expert_maps = routed
+            .into_iter()
+            .map(table)
+            .collect::<Result<Vec<_>, _>>()?;
+        for (i, free) in left.iter_mut().enumerate() {
+            *free = planes[i].0.debit(*free).map_err(error)?;
+            debit(free, context::scratch(capacity, i, ranks))?;
+            debit(free, super::super::routed::WORK)?;
+            for &bytes in &expert_maps {
+                debit(free, bytes)?;
+            }
+        }
+        let first = &mut left[0];
+        debit(first, recurrence::WORK)?;
+        debit(first, 4 * MODEL.hidden)?;
+        if lookup.ok_or_else(invalid)? == 12 {
+            debit(first, table(12)?)?;
+        }
+        // The vocabulary projection has the widest combined input and
+        // output of all groups in this profile.
+        debit(first, 4 * (MODEL.hidden + MODEL.vocabulary))?;
+        for code in coordinator {
+            debit(first, table(code)?)?;
+        }
+        *first = NanoGdpLayout::for_ranks(1)
+            .map_err(error)?
+            .pop()
+            .ok_or_else(invalid)?
+            .debit(*first, CLASS_GRANULE, 1, u64::from(verification))
+            .map_err(error)?;
+        Ok((left, host))
+    }
+
     pub fn bind(
         weights: Arc<NanoArenas>,
         m: &ExecutionManifest,
@@ -41,9 +132,12 @@ impl NanoSession {
         verification: bool,
         precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
     ) -> Result<(Self, Vec<u64>, u64), EngineError> {
-        if !(1..=MODEL.context).contains(&capacity) {
+        if weights.buffers.len() != device.len()
+            || m.content_address().map_err(error)? != weights.address
+        {
             return Err(invalid());
         }
+        let expected = Self::workspace(m, device, host, capacity, verification, precision)?;
         let (ops, mut left, host) = NanoOperators::bind(weights, m, device, host)?;
         let cache = SparseContext::bind(&ops, capacity, precision, &mut left)?;
         let layout = NanoGdpLayout::for_ranks(1)
@@ -53,6 +147,9 @@ impl NanoSession {
         let (gdp, remaining) =
             NanoState::allocate(ops.weights.buffers[0].card(), layout, verification, left[0])?;
         left[0] = remaining;
+        if expected.0 != left || expected.1 != host {
+            return Err("Nano workspace does not match the bound allocations".into());
+        }
         Ok((
             Self {
                 ops,
@@ -63,6 +160,8 @@ impl NanoSession {
                 verification,
                 saved: None,
                 failed: false,
+                pending: Vec::new(),
+                committed_boundary: None,
             },
             left,
             host,
@@ -78,7 +177,7 @@ impl NanoSession {
     }
 
     pub fn position(&self) -> usize {
-        self.position
+        self.committed_boundary.unwrap_or(self.position)
     }
 
     pub fn save(&mut self) -> Result<(), EngineError> {
@@ -94,7 +193,7 @@ impl NanoSession {
     }
 
     pub fn finish_verification(&mut self, accepted_all: bool) -> Result<(), EngineError> {
-        if self.failed {
+        if self.failed || !self.pending.is_empty() {
             return Err(invalid());
         }
         let pos = self.saved.ok_or_else(invalid)?;
@@ -111,6 +210,60 @@ impl NanoSession {
             self.position = pos;
         }
         self.saved = None;
+        Ok(())
+    }
+
+    /// One target verification run. The caller retains the rows for the
+    /// proposal comparison. Only a singleton advances without a commit.
+    pub fn verify_run(
+        &mut self,
+        first: usize,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        if self.failed
+            || self.saved.is_some()
+            || !self.verification
+            || first != self.position
+            || !(1..=crate::engine::VERIFY_MAX_TOKENS).contains(&tokens.len())
+            || tokens.len() > self.capacity - first
+            || tokens.iter().any(|&t| t as usize >= MODEL.vocabulary)
+        {
+            return Err(invalid());
+        }
+        let mut rows = Vec::with_capacity(tokens.len());
+        if tokens.len() > 1 {
+            self.save()?;
+            self.committed_boundary = Some(first);
+        }
+        for &token in tokens {
+            let (_, row) = self.step(token as usize, true)?;
+            let Some(row) = row else {
+                self.fence();
+                return Err(invalid());
+            };
+            rows.push(row);
+        }
+        if tokens.len() > 1 {
+            self.pending.extend_from_slice(tokens);
+        }
+        Ok(rows)
+    }
+
+    /// Keep a prefix, including the anchor when retained. A partial commit
+    /// restores GDP and KV visibility together, then recomputes only the
+    /// accepted rows. Input IDs come exclusively from the verified run.
+    pub fn commit_run(&mut self, keep: usize) -> Result<(), EngineError> {
+        if self.failed || self.pending.is_empty() || keep > self.pending.len() {
+            return Err(invalid());
+        }
+        let tokens = std::mem::take(&mut self.pending);
+        self.finish_verification(keep == tokens.len())?;
+        if keep < tokens.len() {
+            for &id in &tokens[..keep] {
+                self.step(id as usize, false)?;
+            }
+        }
+        self.committed_boundary = None;
         Ok(())
     }
 
@@ -131,7 +284,11 @@ impl NanoSession {
         token: usize,
         logits: bool,
     ) -> Result<([f32; MODEL.hidden], Option<Vec<f32>>), EngineError> {
-        if self.failed || self.position >= self.capacity || token >= MODEL.vocabulary {
+        if self.failed
+            || !self.pending.is_empty()
+            || self.position >= self.capacity
+            || token >= MODEL.vocabulary
+        {
             return Err(invalid());
         }
         let result = self.evaluate(token, logits);

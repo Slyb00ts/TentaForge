@@ -20,6 +20,8 @@ const MIXED: usize = GDP_HEADS * 704 * 4;
 const RATES: usize = GDP_HEADS * 4 * 4;
 const RESULT: usize = GDP_HEADS * 64 * 4;
 
+pub(super) const WORK: usize = MIXED + RATES + RESULT;
+
 pub(super) struct Recurrence {
     offsets: [Option<usize>; MODEL.layers],
     conv: Arc<LoadedKernel>,
@@ -61,7 +63,7 @@ impl Recurrence {
             }
             *slot = Some(usize::try_from(start).map_err(error)?);
         }
-        let bytes = MIXED + RATES + RESULT;
+        let bytes = WORK;
         debit(left, bytes)?;
         let modules = ModuleMap::new();
         let c = nano_convolution(target).map_err(|e| EngineError(format!("{e:?}")))?;

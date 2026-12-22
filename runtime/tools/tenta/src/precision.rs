@@ -1995,6 +1995,18 @@ pub(crate) fn resolve(
     if let Some(kv_cache) = options.kv_cache {
         resolved.kv_cache = (kv_cache, Chooser::Option);
     }
+    // ADR-0050 requires a matching explicit request for Nano. A preferred
+    // release cache cannot pin the target's stored key and value codes.
+    if models
+        .iter()
+        .any(|m| m.kind == tenta_serving::ResidentProfileKind::NemoChonkNano)
+        && resolved.kv_cache != (KvCache::Fp8, Chooser::Option)
+    {
+        return Err(
+            "NemoChonk Nano requires an explicit FP8 E4M3 cache request. Use --kv-cache fp8"
+                .to_owned(),
+        );
+    }
     if let Some(state) = options.state {
         resolved.state = state;
     }
@@ -4129,6 +4141,42 @@ mod tests {
         }
         let measured = MXFP4.default_precision().expect("declared");
         assert_eq!(declared_of(measured), auto);
+    }
+
+    #[test]
+    fn nano_target_requires_an_explicit_cache_on_both_roles() {
+        let nano = ModelClass {
+            family: tenta_serving::ModelFamily::NemoChonkNano,
+            kind: tenta_serving::ResidentProfileKind::NemoChonkNano,
+            ..MXFP4
+        };
+        for cache_only in [false, true] {
+            for args in [
+                &[][..],
+                &[("--precision", "auto")],
+                &[("--precision", "exact")],
+                &[("--kv-cache", "f16")],
+                &[("--precision", "fp8"), ("--kv-cache", "f16")],
+            ] {
+                let err = resolve(&options(args).unwrap(), &[nano], true, cache_only).unwrap_err();
+                assert!(err.contains("--kv-cache fp8"), "{err}");
+            }
+            for args in [
+                &[("--precision", "fp8")],
+                &[("--kv-cache", "fp8")][..],
+                &[("--precision", "exact"), ("--kv-cache", "fp8")],
+            ] {
+                let got = resolve(&options(args).unwrap(), &[nano], true, cache_only).unwrap();
+                let plan = plan_of(&got, 512, false, false);
+                for which in [role::KV_CACHE_KEY, role::KV_CACHE_VALUE] {
+                    let entry = plan.iter().find(|r| r.role == which).unwrap();
+                    assert_eq!(entry.requirement, Role::REQUIRED);
+                    assert_eq!(entry.encoding, FP8_E4M3);
+                }
+            }
+        }
+        let other = resolve(&Options::default(), &[MXFP4], true, true).unwrap();
+        assert_eq!(other, Resolved::EXACT);
     }
 
     /// **On a backend whose FP8 is the cache alone** (NVIDIA) `--precision fp8` is the FP8 cache with exact products, the

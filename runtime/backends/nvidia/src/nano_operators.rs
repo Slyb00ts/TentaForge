@@ -39,7 +39,7 @@ fn debit(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
         .ok()
         .and_then(|b| b.checked_next_multiple_of(CLASS_GRANULE))
         .and_then(|b| left.checked_sub(b))
-        .ok_or("Nano lookup budget exhausted")?;
+        .ok_or("Nano workspace budget exhausted")?;
     Ok(())
 }
 
@@ -122,6 +122,10 @@ pub struct NanoOperators {
     failed: bool,
 }
 
+fn gain(rows: u64, name: &str) -> bool {
+    rows == 1 || name.ends_with(".hc_attn_mix.weight") || name.ends_with(".hc_ffn_mix.weight")
+}
+
 fn vectors(
     weights: &NanoArenas,
     m: &ExecutionManifest,
@@ -130,10 +134,7 @@ fn vectors(
     let mut gains = vec![BTreeMap::new(); MODEL.layers + 1];
     for t in &m.tensors {
         let g = t.nano_row_geometry().map_err(error)?;
-        if g.rows != 1
-            && !t.name.ends_with(".hc_attn_mix.weight")
-            && !t.name.ends_with(".hc_ffn_mix.weight")
-        {
+        if !gain(g.rows, &t.name) {
             continue;
         }
         let (layer, key) = if let Some(rest) = t.name.strip_prefix("blk.") {

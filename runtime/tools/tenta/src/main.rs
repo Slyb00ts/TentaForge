@@ -271,8 +271,10 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      or verify pass reads its input rounded to E4M3 under one scale a token, max|x|/448 (the
                      W4A8 decode numerics vLLM's Quark MXFP4 road runs; prompt passes keep `--prompt-precision`).
                      Nothing written is the exact path; `--precision` never names it. Answers differently
-  --kv-cache <c>     `f16` or `fp8` (E4M3 keys and values, the keys under a scale a position and head; about
-                     half the cache's memory a position, and answers differently). Unwritten, a release that declares
+  --kv-cache <c>     `f16` or `fp8` (E4M3 keys and values). The scale depends on the model. FP8 can change
+                     answers and uses about half the storage per KV pair. NemoChonk Nano requires an explicit
+                     FP8 request for the target, with scale one for keys, values and index. Use `--kv-cache fp8`.
+                     Unwritten, a release that declares
                      its FP8 cache takes it where a row of `RELEASE_CACHE_ROWS` lists the model on one card (nvidia:
                      Gemma 4 on the GB10, ADR-0050 amendment of 2026-12-16); `f16` opts out. Each part option beats `--precision`. Written bare it is
                      every model's; `--kv-cache <model>=<c>` is the cache of one model by its `--model` name

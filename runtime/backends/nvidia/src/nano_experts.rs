@@ -21,7 +21,7 @@ const ROUTES: usize = 10;
 const HEADER: usize = 16;
 const MAX_INPUT: usize = 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER;
 const MAX_RESULT: usize = ROUTES * 4 * EXPERT_WIDTH;
-const WORK: usize = MAX_INPUT + MAX_RESULT;
+pub(super) const WORK: usize = MAX_INPUT + MAX_RESULT;
 
 struct Bank {
     code: u32,
