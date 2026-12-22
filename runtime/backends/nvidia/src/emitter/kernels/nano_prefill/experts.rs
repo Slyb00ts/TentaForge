@@ -27,6 +27,13 @@
 //! are one word, or in the IQ2 types and IQ1_S one grid index. A warp holds eight groups. The grid's x walks
 //! the rows and its y the tiles.
 //!
+//! **Reading ahead.** An MXFP4 lane holds one group of 32 columns in registers. It asks for the next group as
+//! soon as a register is free, so the work in between covers part of the wait. One turn earlier it touches
+//! the cache lines of that turn, a few words a lane for the whole warp. The last turn of a row asks for
+//! nothing. The touched words reach the output line only through an `and` with the descriptor's zero, which
+//! keeps the compiler from dropping them. Every number of tokens has a loop of its own, so a short tile never
+//! sums a repeated token.
+//!
 //! **Table.** It starts at a multiple of 4 bytes, and of 8 for the types with eight levels a grid index, which
 //! one load takes. A device allocation of its own starts at a multiple of 256.
 //!
@@ -45,6 +52,10 @@ const GROUPS: u32 = 8;
 const TOKENS_PER_PAIR: u32 = 2;
 /// Groups of 32 columns whose fields a lane reads before it adds, so that they wait on memory once.
 const AHEAD: u32 = 4;
+/// Bytes that one load brings to the first cache.
+const SECTOR: u32 = 32;
+/// Bytes of an MXFP4 block, its scale and then 32 codes.
+const BLOCK: u32 = 17;
 /// Descriptor bytes before the activation offsets.
 const HEAD: usize = 16;
 /// Launch limit of the grid's second extent.
@@ -299,7 +310,7 @@ struct Row {
     offset: u32,
     words: Vec<Reg>,
     halves: Vec<Reg>,
-    /// One scale a group, or one factor for all of them.
+    /// One factor for all of them.
     factors: Vec<Reg>,
 }
 
@@ -309,18 +320,6 @@ fn read(k: &mut KernelBuilder, ggml: u32, at: Place, first: u32, row: &mut Row) 
     row.words.clear();
     row.halves.clear();
     row.factors.clear();
-    if ggml == 39 {
-        // Block `b` starts `b` bytes into a word, so its codes lie across two words. The last block's do not.
-        for word in [0, 1, 4, 5, 8, 9, 13] {
-            let codes = load(k, "u32", RegClass::B32, at.codes, offset + 4 * word);
-            row.words.push(codes);
-        }
-        for block in 0..AHEAD {
-            let scale = load(k, "u8", RegClass::B32, at.row, offset + 17 * block);
-            row.factors.push(scale);
-        }
-        return;
-    }
     let factor = load(k, "b16", RegClass::B16, at.row, offset);
     row.halves.push(factor);
     let (kind, step) = match ggml {
@@ -328,9 +327,13 @@ fn read(k: &mut KernelBuilder, ggml: u32, at: Place, first: u32, row: &mut Row) 
         19 | 22 => ("u8", 4),
         _ => ("u16", 8),
     };
-    for g in first..first + AHEAD {
-        let index = load(k, kind, RegClass::B32, at.codes, offset + 2 + step * g);
-        row.words.push(index);
+    // IQ2_XS already holds the signs and index in one halfword. Read
+    // it at use so four live indices per row do not spill on SM86.
+    if ggml != 17 {
+        for g in first..first + AHEAD {
+            let index = load(k, kind, RegClass::B32, at.codes, offset + 2 + step * g);
+            row.words.push(index);
+        }
     }
     if eight_levels(ggml) {
         eight_level_fields(k, ggml, at, first, row);
@@ -393,15 +396,6 @@ fn eight_level_fields(k: &mut KernelBuilder, ggml: u32, at: Place, first: u32, r
 
 // Turn what a row read into its factors and whole words, after every row's loads.
 fn settle(k: &mut KernelBuilder, ggml: u32, at: Place, row: &mut Row) {
-    if ggml == 39 {
-        for &scale in &row.factors {
-            // The power of two of an E8M0 exponent. Zero is the subnormal 2^-127. The largest exponent makes
-            // an infinity here and a NaN of its product with zero below.
-            k.line(format!("shl.b32 {scale}, {scale}, 23;"));
-            k.line(format!("max.u32 {scale}, {scale}, 0x00400000;"));
-        }
-        return;
-    }
     let factor = k.reg(RegClass::F32);
     k.line(format!("cvt.f32.f16 {factor}, {};", row.halves[0]));
     if ggml == 18 {
@@ -426,29 +420,26 @@ fn settle(k: &mut KernelBuilder, ggml: u32, at: Place, row: &mut Row) {
     }
 }
 
-// The codes of the lane's eight columns in group `g` of those read ahead. MXFP4 has one word: the low nibble
-// of byte `i` is the lane's column `i` and the high one its column `4 + i`. The IQ types have two words of
-// four grid levels and, but for IQ1_S, a byte of eight signs.
-fn codes(k: &mut KernelBuilder, ggml: u32, at: Place, g: usize, row: &Row) -> Vec<Reg> {
-    if ggml == 39 {
-        if g == 3 {
-            return vec![row.words[6]];
-        }
-        let word = k.reg(RegClass::B32);
-        let select = 0x4321 + 0x1111 * g;
-        k.line(format!(
-            "prmt.b32 {word}, {}, {}, 0x{select:04x};",
-            row.words[2 * g],
-            row.words[2 * g + 1]
-        ));
-        return vec![word];
-    }
+// The codes of the lane's eight columns in group `g` of those read ahead: two words of four grid levels and,
+// but for IQ1_S, a byte of eight signs.
+fn codes(k: &mut KernelBuilder, ggml: u32, at: Place, group: u32, row: &Row) -> Vec<Reg> {
+    let g = (group % AHEAD) as usize;
     let book = at.book.unwrap_or(at.row);
     let to = k.reg(RegClass::B64);
     let part = k.reg(RegClass::B32);
     let mut found = Vec::new();
     if eight_levels(ggml) {
-        let own = row.words[g];
+        let own = if ggml == 17 {
+            load(
+                k,
+                "u16",
+                RegClass::B32,
+                at.codes,
+                row.offset + 2 + 8 * group,
+            )
+        } else {
+            row.words[g]
+        };
         let index = if ggml == 16 {
             own
         } else {
@@ -540,7 +531,8 @@ fn picks(sign: u32) -> [u32; 2] {
     source(TOPS.map(|top| (place((top | sign) >> 8) << 4) | place(top & 255)))
 }
 
-// The FP32 weights of one MXFP4 word under its scale's bits.
+// The FP32 weights of one MXFP4 word under its scale's bits. The low nibble of byte `i` is the lane's column `i`
+// and the high one its column `4 + i`.
 fn minifloats(k: &mut KernelBuilder, word: Reg, bits: Reg) -> Vec<Reg> {
     let scale = k.reg(RegClass::F32);
     k.line(format!("mov.b32 {scale}, {bits};"));
@@ -618,13 +610,10 @@ fn eighths(k: &mut KernelBuilder, words: [Reg; 2], shared: Reg, scale: Reg) -> V
 
 // The FP32 weights of the lane's eight columns in group `g`.
 fn weights(k: &mut KernelBuilder, ggml: u32, g: usize, row: &Row, codes: &[Reg]) -> Vec<Reg> {
-    if ggml == 39 {
-        return minifloats(k, codes[0], row.factors[g]);
-    }
     let level = k.reg(RegClass::B32);
     match ggml {
         21 => k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[8], 4 * g)),
-        17 => k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[4], 8 * g)),
+        17 => k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[0], 8 * g)),
         22 => k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[9], 8 * g)),
         19 => k.line(format!("bfe.u32 {level}, {}, 12, 3;", row.words[4 + g])),
         _ => k.line(format!("shr.u32 {level}, {}, 28;", row.words[4 + g])),
@@ -700,8 +689,8 @@ fn place(k: &mut KernelBuilder, cut: ExpertTileShape) -> [Reg; 2] {
     [share, row]
 }
 
-// The tile's matrix offset, its token count and its first output line, and where its descriptor is.
-fn head(k: &mut KernelBuilder, cut: ExpertTileShape, input: Reg) -> ([Reg; 3], Reg) {
+// The tile's matrix offset, its token count, its first output line and a zero, and where its descriptor is.
+fn head(k: &mut KernelBuilder, cut: ExpertTileShape, input: Reg) -> ([Reg; 4], Reg) {
     let at = k.reg(RegClass::B64);
     let [matrix, tokens, line, zero] = std::array::from_fn(|_| k.reg(RegClass::B32));
     k.line(format!("mov.u32 {zero}, %ctaid.y;"));
@@ -712,7 +701,315 @@ fn head(k: &mut KernelBuilder, cut: ExpertTileShape, input: Reg) -> ([Reg; 3], R
     k.line(format!(
         "ld.global.v4.b32 {{{matrix}, {tokens}, {line}, {zero}}}, [{at}];"
     ));
-    ([matrix, tokens, line], at)
+    ([matrix, tokens, line, zero], at)
+}
+
+/// What the loop over a matrix's columns works on.
+struct Turns {
+    cut: ExpertTileShape,
+    own: Encoding,
+    /// Turns of a row and its bytes.
+    count: u32,
+    stride: u32,
+    at: Place,
+    /// The tile's token count, and each token's activations from the lane's first column on.
+    tokens: Reg,
+    xs: Vec<Reg>,
+    /// Lines are in token order, then row order, and each has the sums of the lane's eight columns.
+    lines: Vec<Vec<Reg>>,
+    left: Reg,
+    more: Reg,
+}
+
+// The lane's eight activations of a token in the group at `offset`.
+fn inputs(k: &mut KernelBuilder, guard: &str, x: Reg, offset: u32, split: u32, to: &[Reg]) {
+    for (four, some) in to.chunks(4).enumerate() {
+        k.line(format!(
+            "{guard}ld.global.v4.f32 {{{}, {}, {}, {}}}, [{x}+{}];",
+            some[0],
+            some[1],
+            some[2],
+            some[3],
+            offset + 4 * split * four as u32
+        ));
+    }
+}
+
+/// The MXFP4 block that a lane holds of a row: the words of its codes and its scale.
+struct Block {
+    offset: u32,
+    words: [Reg; 2],
+    scale: Reg,
+}
+
+impl Block {
+    // Where the codes of block `b` begin. They lie across two words, but for the last block's of a turn.
+    fn codes(b: u32) -> u32 {
+        BLOCK * b + 1
+    }
+
+    // Read block `b` of the row, counted from the lane's pointers on.
+    fn read(&self, k: &mut KernelBuilder, guard: &str, at: Place, b: u32) {
+        let codes = Self::codes(b);
+        let count = if codes.is_multiple_of(4) { 1 } else { 2 };
+        for (word, step) in self.words.iter().zip([0, 4]).take(count) {
+            let from = self.offset + codes / 4 * 4 + step;
+            k.line(format!(
+                "{guard}ld.global.u32 {word}, [{}+{from}];",
+                at.codes
+            ));
+        }
+        let from = self.offset + BLOCK * b;
+        k.line(format!(
+            "{guard}ld.global.u8 {}, [{}+{from}];",
+            self.scale, at.row
+        ));
+    }
+
+    // The FP32 weights of the lane's eight columns, once block `b` is in the registers.
+    fn weights(&self, k: &mut KernelBuilder, b: u32) -> Vec<Reg> {
+        let [mut word, high] = self.words;
+        let skew = Self::codes(b) % 4;
+        if skew != 0 {
+            let low = word;
+            let select = 0x3210 + 0x1111 * skew;
+            word = k.reg(RegClass::B32);
+            k.line(format!("prmt.b32 {word}, {low}, {high}, 0x{select:04x};"));
+        }
+        // The power of two of an E8M0 exponent. Zero is the subnormal 2^-127. The largest exponent makes an
+        // infinity here and a NaN of its product with zero below.
+        let bits = k.reg(RegClass::B32);
+        k.line(format!("shl.b32 {bits}, {}, 23;", self.scale));
+        k.line(format!("max.u32 {bits}, {bits}, 0x00400000;"));
+        minifloats(k, word, bits)
+    }
+}
+
+// Where the lane touches the cache lines of a turn: its share of each row's 68 bytes, and of the activations of
+// every token. The 68 bytes start at a word, so three words 32 bytes apart lie in all their sectors.
+fn lines_near(
+    k: &mut KernelBuilder,
+    cut: ExpertTileShape,
+    share: Reg,
+    tile: Reg,
+    [row, input]: [Reg; 2],
+) -> [Reg; 2] {
+    let [weights, activations] = std::array::from_fn(|_| k.reg(RegClass::B64));
+    let [lane, offset] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("min.u32 {offset}, {share}, 2;"));
+    k.line(format!(
+        "mad.wide.u32 {weights}, {offset}, {SECTOR}, {row};"
+    ));
+    let lanes = 32 / cut.tokens;
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("shr.u32 {offset}, {lane}, {};", lanes.ilog2()));
+    k.line(format!("mad.wide.u32 {activations}, {offset}, 4, {tile};"));
+    k.line(format!("ld.global.u32 {offset}, [{activations}+{HEAD}];"));
+    k.line(format!("and.b32 {lane}, {lane}, {};", lanes - 1));
+    k.line(format!(
+        "mad.lo.u32 {offset}, {lane}, {}, {offset};",
+        SECTOR * near_words(cut)
+    ));
+    k.line(format!("mad.wide.u32 {activations}, {offset}, 1, {input};"));
+    [weights, activations]
+}
+
+// Sectors of the activations that a lane touches a turn: 512 bytes a token over the 32 lanes of the warp.
+fn near_words(cut: ExpertTileShape) -> u32 {
+    cut.tokens * 512 / SECTOR / 32
+}
+
+// Touch the lane's share of a turn's cache lines, a register each: its rows' first, then the activations'.
+fn touch(
+    k: &mut KernelBuilder,
+    guard: &str,
+    turns: &Turns,
+    [weights, activations]: [Reg; 2],
+    turn: u32,
+    to: &[Reg],
+) {
+    let (rows, words) = to.split_at(turns.cut.rows as usize);
+    for (reg, i) in rows.iter().zip(0..) {
+        let from = i * turns.stride + turn * turns.own.bytes;
+        k.line(format!("{guard}ld.global.u32 {reg}, [{weights}+{from}];"));
+    }
+    for (reg, i) in words.iter().zip(0..) {
+        let from = i * SECTOR + 4 * turn * turns.own.columns;
+        k.line(format!(
+            "{guard}ld.global.u32 {reg}, [{activations}+{from}];"
+        ));
+    }
+}
+
+// Sum an MXFP4 tile, in a loop of its own for every number of tokens. A row's block and a token's activations are
+// read again right after their last use, which leaves the most work before the next one. The answer is the union
+// of the touched words.
+fn minifloat_turns(k: &mut KernelBuilder, turns: &Turns, near: [Reg; 2]) -> Result<Reg, EmitError> {
+    let Turns {
+        cut,
+        own,
+        at,
+        left,
+        more,
+        ..
+    } = *turns;
+    let rows: Vec<Block> = (0..cut.rows)
+        .map(|i| Block {
+            offset: i * turns.stride,
+            words: std::array::from_fn(|_| k.reg(RegClass::B32)),
+            scale: k.reg(RegClass::B32),
+        })
+        .collect();
+    let held: Vec<Vec<Reg>> = (0..cut.tokens)
+        .map(|_| (0..8).map(|_| k.reg(RegClass::F32)).collect())
+        .collect();
+    let touched: Vec<Reg> = (0..cut.rows + near_words(cut))
+        .map(|_| k.reg(RegClass::B32))
+        .collect();
+    let seen = k.reg(RegClass::B32);
+    touch(k, "", turns, near, 0, &touched);
+    for row in &rows {
+        row.read(k, "", at, 0);
+    }
+    k.line(format!("mov.b32 {seen}, 0;"));
+    k.line(format!("mov.u32 {left}, {};", turns.count));
+    let blocks = own.columns / 32;
+    let again = format!("@{more} ");
+    for tokens in 1..=cut.tokens {
+        if tokens < cut.tokens {
+            k.line(format!("setp.gt.u32 {more}, {}, {tokens};", turns.tokens));
+            k.line(format!("@{more} bra.uni more_than_{tokens};"));
+        }
+        let held = &held[..tokens as usize];
+        for (&x, to) in turns.xs.iter().zip(held) {
+            inputs(k, "", x, 0, own.split, to);
+        }
+        k.label(&format!("turn_loop_{tokens}"))?;
+        // A second copy of the turn could need more registers than the blocks leave.
+        k.line(".pragma \"nounroll\";");
+        k.line(format!("sub.u32 {left}, {left}, 1;"));
+        k.line(format!("setp.ne.u32 {more}, {left}, 0;"));
+        for b in 0..blocks {
+            // What lies behind the last block belongs to the next turn.
+            let guard = if b + 1 == blocks { again.as_str() } else { "" };
+            for (i, row) in rows.iter().enumerate() {
+                let weights = row.weights(k, b);
+                row.read(k, guard, at, b + 1);
+                for (token, input) in held.iter().enumerate() {
+                    let line = &turns.lines[token * rows.len() + i];
+                    for ((x, weight), sum) in input.iter().zip(&weights).zip(line) {
+                        k.line(format!("fma.rn.f32 {sum}, {x}, {weight}, {sum};"));
+                    }
+                    if i + 1 == rows.len() {
+                        inputs(k, guard, turns.xs[token], 128 * (b + 1), own.split, input);
+                    }
+                }
+            }
+            if b == 0 {
+                // The touches of this turn were sent a turn ago, so nothing waits here but the first turn.
+                for reg in &touched {
+                    k.line(format!("or.b32 {seen}, {seen}, {reg};"));
+                }
+                touch(k, &again, turns, near, 1, &touched);
+            }
+        }
+        for x in turns.xs[..tokens as usize].iter().chain([&near[1]]) {
+            k.line(format!("add.u64 {x}, {x}, {};", 4 * own.columns));
+        }
+        for pointer in [at.row, at.codes, near[0]] {
+            k.line(format!("add.u64 {pointer}, {pointer}, {};", own.bytes));
+        }
+        k.line(format!("@{more} bra.uni turn_loop_{tokens};"));
+        if tokens < cut.tokens {
+            k.line("bra.uni turns_done;");
+            k.label(&format!("more_than_{tokens}"))?;
+        }
+    }
+    k.label("turns_done")?;
+    Ok(seen)
+}
+
+// Sum a tile of an IQ type. `moving` are the pointers into the matrix, and `ends` tell whether the tile ends
+// before each pair of tokens but the first.
+fn grid_turns(
+    k: &mut KernelBuilder,
+    ggml: u32,
+    turns: &Turns,
+    moving: &[Reg],
+    ends: &[Reg],
+) -> Result<(), EmitError> {
+    let Turns {
+        cut,
+        own,
+        at,
+        left,
+        more: p,
+        ..
+    } = *turns;
+    let mut rows: Vec<Row> = (0..cut.rows)
+        .map(|i| Row {
+            offset: i * turns.stride,
+            words: Vec::new(),
+            halves: Vec::new(),
+            factors: Vec::new(),
+        })
+        .collect();
+    k.line(format!("mov.u32 {left}, {};", turns.count));
+    k.label("turn_loop")?;
+    for group in 0..own.columns / 32 {
+        let g = (group % AHEAD) as usize;
+        if g == 0 {
+            for row in &mut rows {
+                read(k, ggml, at, group, row);
+            }
+            for row in &mut rows {
+                settle(k, ggml, at, row);
+            }
+        }
+        let coded: Vec<Vec<Reg>> = rows
+            .iter()
+            .map(|row| codes(k, ggml, at, group, row))
+            .collect();
+        let mut decoded: Vec<Vec<Reg>> = Vec::new();
+        for pair in 0..cut.tokens / TOKENS_PER_PAIR {
+            if pair > 0 {
+                let end = ends[pair as usize - 1];
+                k.line(format!("@{end} bra.uni past_{group};"));
+            }
+            let first = (TOKENS_PER_PAIR * pair) as usize;
+            let mut held: Vec<Vec<Reg>> = Vec::new();
+            for &x in &turns.xs[first..first + TOKENS_PER_PAIR as usize] {
+                let line: Vec<Reg> = (0..8).map(|_| k.reg(RegClass::F32)).collect();
+                inputs(k, "", x, 128 * group, own.split, &line);
+                held.push(line);
+            }
+            // The weights serve every token of the tile.
+            if pair == 0 {
+                for (row, codes) in rows.iter().zip(&coded) {
+                    decoded.push(weights(k, ggml, g, row, codes));
+                }
+            }
+            let sums = turns.lines[first * rows.len()..].chunks(rows.len());
+            for (input, lines) in held.iter().zip(sums) {
+                for (weights, line) in decoded.iter().zip(lines) {
+                    for ((a, b), sum) in input.iter().zip(weights).zip(line) {
+                        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+                    }
+                }
+            }
+        }
+        k.label(&format!("past_{group}"))?;
+    }
+    for x in &turns.xs {
+        k.line(format!("add.u64 {x}, {x}, {};", 4 * own.columns));
+    }
+    for pointer in moving {
+        k.line(format!("add.u64 {pointer}, {pointer}, {};", own.bytes));
+    }
+    k.line(format!("sub.u32 {left}, {left}, 1;"));
+    k.line(format!("setp.ne.u32 {p}, {left}, 0;"));
+    k.line(format!("@{p} bra.uni turn_loop;"));
+    Ok(())
 }
 
 pub(super) fn program(
@@ -755,9 +1052,10 @@ pub(super) fn program(
         Some(k.ld_param("table")?)
     };
     let [share, first] = place(k, cut);
-    let ([matrix, tokens, _], tile) = head(k, cut, input);
+    let ([matrix, tokens, ..], tile) = head(k, cut, input);
     k.line(format!("mad.wide.u32 {row}, {matrix}, 1, {row};"));
     k.line(format!("mad.wide.u32 {row}, {first}, {stride}, {row};"));
+    let near = (ggml == 39).then(|| lines_near(k, cut, share, tile, [row, input]));
 
     // Each token's activations, from the lane's first column on.
     let mut offsets = Vec::new();
@@ -784,9 +1082,14 @@ pub(super) fn program(
         k.line(format!("mad.wide.u32 {x}, {offset}, 1, {input};"));
         xs.push(x);
     }
-    // Whether the tile ends before each pair of tokens but the first.
+    // Whether the tile ends before each pair of tokens but the first. An MXFP4 tile has a loop for each count.
     let mut ends = Vec::new();
-    for pair in 1..cut.tokens / TOKENS_PER_PAIR {
+    let pairs = if ggml == 39 {
+        1
+    } else {
+        cut.tokens / TOKENS_PER_PAIR
+    };
+    for pair in 1..pairs {
         let end = k.reg(RegClass::Pred);
         k.line(format!(
             "setp.lt.u32 {end}, {tokens}, {};",
@@ -836,7 +1139,6 @@ pub(super) fn program(
         k.line(format!("shl.b32 {}, {}, 2;", at.level, at.level));
     }
 
-    // Lines are in token order, then row order, and each has the sums of the lane's eight columns.
     let mut lines: Vec<Vec<Reg>> = Vec::new();
     for _ in 0..cut.tokens * cut.rows {
         let line: Vec<Reg> = (0..8).map(|_| k.reg(RegClass::F32)).collect();
@@ -845,84 +1147,38 @@ pub(super) fn program(
         }
         lines.push(line);
     }
-    let mut rows: Vec<Row> = (0..cut.rows)
-        .map(|i| Row {
-            offset: i * stride,
-            words: Vec::new(),
-            halves: Vec::new(),
-            factors: Vec::new(),
-        })
-        .collect();
     let [left, t] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let p = k.reg(RegClass::Pred);
-    k.line(format!("mov.u32 {left}, {};", columns / own.columns));
-    k.label("turn_loop")?;
-    for group in 0..own.columns / 32 {
-        let g = (group % AHEAD) as usize;
-        if g == 0 {
-            for row in &mut rows {
-                read(k, ggml, at, group, row);
-            }
-            for row in &mut rows {
-                settle(k, ggml, at, row);
-            }
-        }
-        let coded: Vec<Vec<Reg>> = rows.iter().map(|row| codes(k, ggml, at, g, row)).collect();
-        let mut decoded: Vec<Vec<Reg>> = Vec::new();
-        for pair in 0..cut.tokens / TOKENS_PER_PAIR {
-            if pair > 0 {
-                let end = ends[pair as usize - 1];
-                k.line(format!("@{end} bra.uni past_{group};"));
-            }
-            let first = (TOKENS_PER_PAIR * pair) as usize;
-            let mut inputs: Vec<Vec<Reg>> = Vec::new();
-            for x in &xs[first..first + TOKENS_PER_PAIR as usize] {
-                let line: Vec<Reg> = (0..8).map(|_| k.reg(RegClass::F32)).collect();
-                for (four, some) in line.chunks(4).enumerate() {
-                    k.line(format!(
-                        "ld.global.v4.f32 {{{}, {}, {}, {}}}, [{x}+{}];",
-                        some[0],
-                        some[1],
-                        some[2],
-                        some[3],
-                        128 * group + 4 * own.split * four as u32
-                    ));
-                }
-                inputs.push(line);
-            }
-            // The weights serve every token of the tile.
-            if pair == 0 {
-                for (row, codes) in rows.iter().zip(&coded) {
-                    decoded.push(weights(k, ggml, g, row, codes));
-                }
-            }
-            let sums = lines[first * rows.len()..].chunks(rows.len());
-            for (input, lines) in inputs.iter().zip(sums) {
-                for (weights, line) in decoded.iter().zip(lines) {
-                    for ((a, b), sum) in input.iter().zip(weights).zip(line) {
-                        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
-                    }
-                }
-            }
-        }
-        k.label(&format!("past_{group}"))?;
-    }
-    for x in &xs {
-        k.line(format!("add.u64 {x}, {x}, {};", 4 * own.columns));
-    }
-    for pointer in moving {
-        k.line(format!("add.u64 {pointer}, {pointer}, {};", own.bytes));
-    }
-    k.line(format!("sub.u32 {left}, {left}, 1;"));
-    k.line(format!("setp.ne.u32 {p}, {left}, 0;"));
-    k.line(format!("@{p} bra.uni turn_loop;"));
+    let turns = Turns {
+        cut,
+        own,
+        count: columns / own.columns,
+        stride,
+        at,
+        tokens,
+        xs,
+        lines,
+        left,
+        more: p,
+    };
+    let seen = if let Some(near) = near {
+        Some(minifloat_turns(k, &turns, near)?)
+    } else {
+        grid_turns(k, ggml, &turns, &moving, &ends)?;
+        None
+    };
 
     // The place is computed again, so no register holds it through the loop.
     let [share, first] = place(k, cut);
     let own_lines = cut.rows * cut.tokens / 4;
-    let finished = finish_lines(k, own.step, lines, share);
+    let finished = finish_lines(k, own.step, turns.lines, share);
     let input = k.ld_param("input")?;
-    let ([_, tokens, line], _) = head(k, cut, input);
+    let ([_, tokens, line, zero], _) = head(k, cut, input);
+    if let Some(seen) = seen {
+        // Only the packet knows that this adds nothing.
+        k.line(format!("and.b32 {seen}, {seen}, {zero};"));
+        k.line(format!("add.u32 {line}, {line}, {seen};"));
+    }
     let height = k.ld_param("rows")?;
     let y = k.ld_param("out")?;
     k.line(format!("mul.lo.u32 {share}, {share}, {own_lines};"));

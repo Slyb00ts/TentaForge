@@ -218,6 +218,29 @@ fn a_tile_answers_the_one_token_kernels_bits() {
     }
 }
 
+// One, two and three turns of the MXFP4 loop. The bank and the inputs end with their last turn, so a turn that
+// asks for one more leaves its buffer. A bank under one scale shows what the sums of mixed ones hide.
+#[test]
+fn an_mxfp4_tile_never_reads_past_its_last_turn() {
+    let mut random = Random(324);
+    for columns in [128, 256, 384] {
+        for scale in [None, Some(0), Some(1), Some(254), Some(255)] {
+            let shape = [columns, 32];
+            let mut case = Case::new(&mut random, 39, shape, &[1, 2, 3, 4], true);
+            if let Some(scale) = scale {
+                for block in case.bank.as_chunks_mut::<17>().0 {
+                    block[0] = scale;
+                }
+            }
+            for activate in [false, true] {
+                let name = format!("{columns} columns scale {scale:?} up {activate}");
+                let expected = one_pick_at_a_time(&case, activate);
+                assert_same(&tiled(&case, CUT, activate), &expected, &name);
+            }
+        }
+    }
+}
+
 // Every grid entry, sign mask and multiplier of the IQ types, each decoded once for several tokens.
 #[test]
 fn a_tile_answers_with_the_registrys_weights() {
@@ -449,18 +472,52 @@ fn a_tile_reads_its_matrix_once_for_all_its_tokens() {
                     let own = activations(text);
                     assert_eq!(own.is_empty(), !up);
                     assert!(own.iter().all(|lines| *lines == reference[0]));
-                    let (_, turn) = text.split_once("turn_loop:").unwrap();
-                    let (turn, rest) = turn.split_once("turn_loop;").unwrap();
+                    let turn = if ggml == 39 {
+                        format!("turn_loop_{tokens}")
+                    } else {
+                        String::from("turn_loop")
+                    };
+                    let (_, rest) = text.split_once(&format!("{turn}:")).unwrap();
+                    let (turn, rest) = rest.split_once(&format!("{turn};")).unwrap();
                     // Only the descriptor is read again.
                     assert_eq!(rest.matches("ld.global").count(), 1);
                     let inputs = turn.matches("ld.global.v4.f32").count();
                     let groups = if ggml == 39 { 4 } else { 8 };
                     assert_eq!(inputs, groups * 2 * tokens as usize, "type {ggml}");
-                    turn.matches("ld.global").count() - inputs
+                    // The lanes of a warp touch 512 bytes of each token, 32 at a time.
+                    let touches = if ggml == 39 { tokens as usize / 2 } else { 0 };
+                    turn.matches("ld.global").count() - inputs - touches
                 });
                 assert!(reads[0] > 0 && reads.iter().all(|&n| n == reads[0]));
             }
         }
+    }
+}
+
+// A short MXFP4 tile takes the loop of its own token count, which neither reads nor sums a repeated token.
+#[test]
+fn an_mxfp4_tile_has_a_loop_for_every_token_count() {
+    for tokens in [2, 4, 8] {
+        let cut = ExpertTileShape { tokens, ..CUT };
+        let module = program(Target::Sm121a, 39, 768, cut, true).unwrap();
+        let text = module.image.text();
+        for count in 1..=tokens as usize {
+            let (_, turn) = text.split_once(&format!("turn_loop_{count}:")).unwrap();
+            let (turn, _) = turn.split_once(&format!("turn_loop_{count};")).unwrap();
+            assert_eq!(turn.matches("ld.global.v4.f32").count(), 4 * 2 * count);
+            // Eight columns a token in each of a row's four blocks, and one that turns an infinite scale into a NaN.
+            let sums = 4 * cut.rows as usize * (8 * count + 1);
+            assert_eq!(turn.matches("fma.rn.f32").count(), sums);
+            if count < tokens as usize {
+                let (before, _) = text
+                    .split_once(&format!("bra.uni more_than_{count};"))
+                    .unwrap();
+                let test = before.lines().rev().nth(1).unwrap().trim();
+                assert!(test.starts_with("setp.gt.u32 "), "{test}");
+                assert!(test.ends_with(&format!(", {count};")), "{test}");
+            }
+        }
+        assert!(!text.contains(&format!("turn_loop_{}:", tokens + 1)));
     }
 }
 
