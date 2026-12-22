@@ -8,7 +8,7 @@ use super::{NanoArenas, products::PromptShape};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_prefill::experts::{
     Matrices, TILE, expert_tiles, shares_tiles, side_by_side, tile_descriptors, tile_header,
-    tile_views,
+    tile_table_aligned, tile_views,
 };
 use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
@@ -287,6 +287,9 @@ impl NanoExperts {
                                 .ok_or("missing Nano expert table")?;
                             price(&mut left[rank], data.len())?;
                             let buf = card.alloc(data.len())?;
+                            if shares_tiles(code) && !tile_table_aligned(code, buf.address()) {
+                                return Err("unaligned Nano expert lane table".into());
+                            }
                             buf.write(&data)?;
                             slot.insert(Arc::new(buf));
                         }

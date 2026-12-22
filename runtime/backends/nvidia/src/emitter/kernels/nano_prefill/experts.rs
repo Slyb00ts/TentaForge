@@ -12,18 +12,23 @@
 //! tile. The bits of a NaN are not part of this.
 //! - A row and token own 32 column sums. Column `c` adds the products of columns `c`, `c + 32`, ... in that
 //!   order, one FP32 FMA each, from zero. The sums meet at column distances 16, 8, 4, 2 and 1.
-//! - An MXFP4 weight is its E2M1 value, signed zeros included, times its block's power of two. An IQ3 weight
-//!   is its signed grid level times an odd multiplier times the block's factor, 22 bits at most. Both are
-//!   exact in FP32, so the order of their factors does not matter.
+//! - An MXFP4 weight is its E2M1 value, signed zeros included, times its block's power of two. An IQ weight
+//!   is its signed grid level times an odd multiplier times the block's factor, 22 bits at most. An IQ1_S
+//!   level is a grid value and an eighth more or less. All are exact in FP32, so the order of their factors
+//!   does not matter.
 //! - The up projections apply the instructions of `nano_up` to the finished sum.
 //!
 //! **Packet.** `weights` (the bank), `input`, `out` (pointers), `rows` (u32, the rows of one matrix) and, for
-//! the IQ3 types, `table`. `input` starts with a descriptor a tile: the matrix's byte offset, its tokens, the
+//! the IQ types, `table`. `input` starts with a descriptor a tile: the matrix's byte offset, its tokens, the
 //! first output line and a zero, then the byte offset of each token's activations, all u32. A tile short of
 //! tokens repeats its last one, whose sums it does not store. Output line `i` has `rows` FP32 values.
 //!
 //! **Work.** Four lanes share a group of rows, and each owns eight of every 32 columns, so a lane's codes
-//! are one word. A warp holds eight groups. The grid's x walks the rows and its y the tiles.
+//! are one word, or in the IQ2 types and IQ1_S one grid index. A warp holds eight groups. The grid's x walks
+//! the rows and its y the tiles.
+//!
+//! **Table.** It starts at a multiple of 4 bytes, and of 8 for the types with eight levels a grid index, which
+//! one load takes. A device allocation of its own starts at a multiple of 256.
 //!
 //! **Bounds.** A lane reads only inside the three views, and every output is stored once. No shared memory,
 //! no barrier, no local memory: a load refuses a build that spills.
@@ -110,6 +115,10 @@ fn encoding(ggml: u32) -> Option<Encoding> {
         39 => [128, 68, 4, 4, 16],
         18 => [256, 98, 2, 8, 4],
         21 => [256, 110, 2, 8, 4],
+        16 => [256, 66, 2, 8, 4],
+        17 => [256, 74, 2, 8, 4],
+        19 => [256, 50, 2, 8, 4],
+        22 => [256, 82, 2, 8, 4],
         _ => return None,
     };
     Some(Encoding {
@@ -232,6 +241,16 @@ pub(super) fn pack(
     })
 }
 
+/// IQ2 and IQ1 load pairs of words at byte 4224 plus eight times the code.
+/// IQ3 reads single words. MXFP4 has no lane table.
+pub(crate) fn tile_table_aligned(ggml: u32, address: u64) -> bool {
+    match ggml {
+        16 | 17 | 19 | 22 => address.is_multiple_of(8),
+        18 | 21 => address.is_multiple_of(4),
+        _ => false,
+    }
+}
+
 /// Whether the device addresses of the bank, the packet and the output are aligned for the program. The
 /// caller keeps the output apart from both sources.
 pub fn tile_views(ggml: u32, [weights, input, out]: [u64; 3]) -> bool {
@@ -257,15 +276,22 @@ pub fn expert_tiles(
     program(target, ggml, columns, CUT, activate)
 }
 
-/// Where a lane reads: the start of its first row, its codes there, and for the IQ3 types its share of the
-/// sign bytes, the shift to its bits in a shared word and the lane table.
+/// Where a lane reads: the start of its first row, its codes there, and for the IQ types its share of the
+/// sign bytes, the shift to its bits in a shared word, the shift to the level of its half of a group and the
+/// lane table.
 #[derive(Clone, Copy)]
 struct Place {
     row: Reg,
     codes: Reg,
     signs: Reg,
     shift: Reg,
+    level: Reg,
     book: Option<Reg>,
+}
+
+/// Whether a grid index names eight levels, all of a lane's columns in a group.
+fn eight_levels(ggml: u32) -> bool {
+    matches!(ggml, 16 | 17 | 19 | 22)
 }
 
 /// What one row holds of the groups it read ahead.
@@ -297,11 +323,18 @@ fn read(k: &mut KernelBuilder, ggml: u32, at: Place, first: u32, row: &mut Row) 
     }
     let factor = load(k, "b16", RegClass::B16, at.row, offset);
     row.halves.push(factor);
+    let (kind, step) = match ggml {
+        16 => ("u8", 8),
+        19 | 22 => ("u8", 4),
+        _ => ("u16", 8),
+    };
     for g in first..first + AHEAD {
-        let index = load(k, "u16", RegClass::B32, at.codes, offset + 2 + 8 * g);
+        let index = load(k, kind, RegClass::B32, at.codes, offset + 2 + step * g);
         row.words.push(index);
     }
-    if ggml == 21 {
+    if eight_levels(ggml) {
+        eight_level_fields(k, ggml, at, first, row);
+    } else if ggml == 21 {
         for g in first..first + AHEAD {
             let signs = load(k, "u8", RegClass::B32, at.signs, offset + 74 + 4 * g);
             row.words.push(signs);
@@ -323,6 +356,41 @@ fn read(k: &mut KernelBuilder, ggml: u32, at: Place, first: u32, row: &mut Row) 
     }
 }
 
+// What the types with eight levels a grid index read beside the index: whole words or halves of them.
+fn eight_level_fields(k: &mut KernelBuilder, ggml: u32, at: Place, first: u32, row: &mut Row) {
+    let offset = row.offset;
+    let groups = first..first + AHEAD;
+    let halves: Vec<u32> = match ggml {
+        // A word a group, only aligned to two bytes.
+        16 => groups.flat_map(|g| [6 + 8 * g, 8 + 8 * g]).collect(),
+        // The level bytes of the four groups.
+        17 => vec![66 + first, 68 + first],
+        22 => {
+            for g in groups {
+                let signs = load(k, "u8", RegClass::B32, at.signs, offset + 34 + 4 * g);
+                row.words.push(signs);
+            }
+            // Their top index bits, a byte a group, and then the level bytes.
+            [66, 74]
+                .map(|from| from + first)
+                .into_iter()
+                .flat_map(|from| [from, from + 2])
+                .collect()
+        }
+        _ => {
+            for g in groups {
+                let shared = load(k, "u16", RegClass::B32, at.row, offset + 34 + 2 * g);
+                row.words.push(shared);
+            }
+            Vec::new()
+        }
+    };
+    for from in halves {
+        let half = load(k, "b16", RegClass::B16, at.row, offset + from);
+        row.halves.push(half);
+    }
+}
+
 // Turn what a row read into its factors and whole words, after every row's loads.
 fn settle(k: &mut KernelBuilder, ggml: u32, at: Place, row: &mut Row) {
     if ggml == 39 {
@@ -338,22 +406,29 @@ fn settle(k: &mut KernelBuilder, ggml: u32, at: Place, row: &mut Row) {
     k.line(format!("cvt.f32.f16 {factor}, {};", row.halves[0]));
     if ggml == 18 {
         k.line(format!("mul.rn.f32 {factor}, {factor}, 0f3e800000;"));
+    } else if eight_levels(ggml) {
+        k.line(format!("mul.rn.f32 {factor}, {factor}, 0f3e000000;"));
     }
     row.factors.push(factor);
-    for half in row.halves[1..].chunks(2) {
+    for (i, half) in row.halves[1..].chunks(2).enumerate() {
         let word = k.reg(RegClass::B32);
         k.line(format!("mov.b32 {word}, {{{}, {}}};", half[0], half[1]));
         if ggml == 21 {
             // The lane's two top index bits become the low bits of each group's byte.
             k.line(format!("shr.u32 {word}, {word}, {};", at.shift));
+        } else if matches!(ggml, 17 | 22) {
+            // The lane's top index bits, or its level, become the low bits of each group's byte.
+            let tops = ggml == 22 && i == 0;
+            let shift = if tops { at.shift } else { at.level };
+            k.line(format!("shr.u32 {word}, {word}, {shift};"));
         }
         row.words.push(word);
     }
 }
 
 // The codes of the lane's eight columns in group `g` of those read ahead. MXFP4 has one word: the low nibble
-// of byte `i` is the lane's column `i` and the high one its column `4 + i`. The IQ3 types have two words of
-// four grid levels and a byte of eight signs.
+// of byte `i` is the lane's column `i` and the high one its column `4 + i`. The IQ types have two words of
+// four grid levels and, but for IQ1_S, a byte of eight signs.
 fn codes(k: &mut KernelBuilder, ggml: u32, at: Place, g: usize, row: &Row) -> Vec<Reg> {
     if ggml == 39 {
         if g == 3 {
@@ -372,6 +447,49 @@ fn codes(k: &mut KernelBuilder, ggml: u32, at: Place, g: usize, row: &Row) -> Ve
     let to = k.reg(RegClass::B64);
     let part = k.reg(RegClass::B32);
     let mut found = Vec::new();
+    if eight_levels(ggml) {
+        let own = row.words[g];
+        let index = if ggml == 16 {
+            own
+        } else {
+            k.reg(RegClass::B32)
+        };
+        match ggml {
+            16 => {}
+            17 => {
+                k.line(format!("and.b32 {index}, {own}, 511;"));
+            }
+            _ => {
+                let (tops, from, width) = if ggml == 19 {
+                    (row.words[4 + g], at.shift.to_string(), 3)
+                } else {
+                    (row.words[8], (8 * g).to_string(), 2)
+                };
+                k.line(format!("bfe.u32 {part}, {tops}, {from}, {width};"));
+                k.line(format!("mad.lo.u32 {index}, {part}, 256, {own};"));
+            }
+        }
+        k.line(format!("mad.wide.u32 {to}, {index}, 8, {book};"));
+        let [low, high] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        k.line(format!("ld.global.v2.b32 {{{low}, {high}}}, [{to}+4224];"));
+        found.extend([low, high]);
+        match ggml {
+            16 => k.line(format!(
+                "bfe.u32 {part}, {}, {}, 7;",
+                row.words[4 + g],
+                at.shift
+            )),
+            17 => k.line(format!("shr.u32 {part}, {own}, 9;")),
+            22 => {
+                found.push(row.words[4 + g]);
+                return found;
+            }
+            _ => return found,
+        };
+        k.line(format!("mad.wide.u32 {to}, {part}, 1, {book};"));
+        found.push(load(k, "u8", RegClass::B32, to, 4096));
+        return found;
+    }
     for half in 0..2 {
         k.line(format!(
             "bfe.u32 {part}, {}, {}, 8;",
@@ -468,21 +586,56 @@ fn minifloats(k: &mut KernelBuilder, word: Reg, bits: Reg) -> Vec<Reg> {
     first
 }
 
+// The IQ1_S weights of two words of grid values, each a byte of -1, 0 or 1. Eight times a value and one more
+// or less, as the group's top bit says, is an integer that `byte_value`'s way makes exact.
+fn eighths(k: &mut KernelBuilder, words: [Reg; 2], shared: Reg, scale: Reg) -> Vec<Reg> {
+    let [side, bits] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let bias = k.reg(RegClass::F32);
+    // Less 2^23 and the eight that every byte below is too large, and then plus or minus one.
+    k.line(format!("shr.u32 {side}, {shared}, 15;"));
+    k.line(format!("mad.lo.u32 {bits}, {side}, 2, 0xcb000007;"));
+    k.line(format!("mov.b32 {bias}, {bits};"));
+    let mut weights = Vec::new();
+    for word in words {
+        // No byte borrows from the next or reaches into it.
+        let eight = k.reg(RegClass::B32);
+        k.line(format!("xor.b32 {eight}, {word}, 0x80808080;"));
+        k.line(format!("sub.u32 {eight}, {eight}, 0x7f7f7f7f;"));
+        k.line(format!("shl.b32 {eight}, {eight}, 3;"));
+        for byte in 0..4 {
+            let weight = k.reg(RegClass::F32);
+            let select = 0x7650 + byte;
+            k.line(format!(
+                "prmt.b32 {weight}, {eight}, 0x4b000000, 0x{select:04x};"
+            ));
+            k.line(format!("add.rn.f32 {weight}, {weight}, {bias};"));
+            k.line(format!("mul.rn.f32 {weight}, {weight}, {scale};"));
+            weights.push(weight);
+        }
+    }
+    weights
+}
+
 // The FP32 weights of the lane's eight columns in group `g`.
 fn weights(k: &mut KernelBuilder, ggml: u32, g: usize, row: &Row, codes: &[Reg]) -> Vec<Reg> {
     if ggml == 39 {
         return minifloats(k, codes[0], row.factors[g]);
     }
     let level = k.reg(RegClass::B32);
-    if ggml == 21 {
-        k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[8], 4 * g));
-    } else {
-        k.line(format!("shr.u32 {level}, {}, 28;", row.words[4 + g]));
-    }
+    match ggml {
+        21 => k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[8], 4 * g)),
+        17 => k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[4], 8 * g)),
+        22 => k.line(format!("bfe.u32 {level}, {}, {}, 4;", row.words[9], 8 * g)),
+        19 => k.line(format!("bfe.u32 {level}, {}, 12, 3;", row.words[4 + g])),
+        _ => k.line(format!("shr.u32 {level}, {}, 28;", row.words[4 + g])),
+    };
     let scale = k.reg(RegClass::F32);
     k.line(format!("mad.lo.u32 {level}, {level}, 2, 1;"));
     k.line(format!("cvt.rn.f32.u32 {scale}, {level};"));
     k.line(format!("mul.rn.f32 {scale}, {scale}, {};", row.factors[0]));
+    if ggml == 19 {
+        return eighths(k, [codes[0], codes[1]], row.words[4 + g], scale);
+    }
     (0..8)
         .map(|i: u32| {
             let weight = byte_value(k, codes[i as usize / 4], i % 4, 0);
@@ -642,7 +795,8 @@ pub(super) fn program(
         ends.push(end);
     }
 
-    // The lane's codes are its share of 16 bytes, or two of eight index bytes and one of four sign bytes.
+    // The lane's codes are its share of 16 bytes, or two of eight index bytes and one of four sign bytes. With
+    // eight levels an index, they are one of four indices.
     let shift = k.reg(RegClass::B32);
     let codes_at = k.reg(RegClass::B64);
     let mut at = Place {
@@ -650,19 +804,36 @@ pub(super) fn program(
         codes: codes_at,
         signs: row,
         shift,
+        level: shift,
         book,
     };
     let mut moving = vec![row, codes_at];
-    let pitch = if ggml == 39 { 4 } else { 2 };
+    let pitch = match ggml {
+        39 => 4,
+        16 | 19 | 22 => 1,
+        _ => 2,
+    };
     k.line(format!("mad.wide.u32 {codes_at}, {share}, {pitch}, {row};"));
     if ggml == 21 {
         at.signs = k.reg(RegClass::B64);
         k.line(format!("mad.wide.u32 {}, {share}, 1, {row};", at.signs));
         moving.push(at.signs);
     }
-    if ggml != 39 {
-        let bits = if ggml == 21 { 2 } else { 7 };
+    if ggml == 22 {
+        at.signs = codes_at;
+    }
+    if !matches!(ggml, 17 | 39) {
+        let bits = match ggml {
+            21 | 22 => 2,
+            19 => 3,
+            _ => 7,
+        };
         k.line(format!("mul.lo.u32 {shift}, {share}, {bits};"));
+    }
+    if matches!(ggml, 17 | 22) {
+        at.level = k.reg(RegClass::B32);
+        k.line(format!("shr.u32 {}, {share}, 1;", at.level));
+        k.line(format!("shl.b32 {}, {}, 2;", at.level, at.level));
     }
 
     // Lines are in token order, then row order, and each has the sums of the lane's eight columns.

@@ -41,6 +41,24 @@ impl Random {
             .collect()
     }
 
+    /// Random blocks of a mapped type under factors near 2^-7, or under any of `HALVES`.
+    fn blocks(&mut self, ggml: u32, bytes: usize, tame: bool) -> Vec<u8> {
+        let (_, _, size, factors) = *MAPPED.iter().find(|row| row.0 == ggml).unwrap();
+        let mut data: Vec<u8> = (0..bytes).map(|_| self.next() as u8).collect();
+        for block in data.chunks_exact_mut(size) {
+            for &at in factors {
+                let any = self.next();
+                let half = if tame {
+                    0x2000 | (any & 0x83ff) as u16
+                } else {
+                    HALVES[any as usize % HALVES.len()]
+                };
+                block[at..at + 2].copy_from_slice(&half.to_le_bytes());
+            }
+        }
+        data
+    }
+
     /// Random codes under factors near 2^-7, or under any of `HALVES`.
     fn matrix(&mut self, ggml: u32, bytes: u64, tame: bool) -> Vec<u8> {
         let mut data: Vec<u8> = (0..bytes).map(|_| self.next() as u8).collect();
@@ -124,7 +142,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "add.u32" | "add.u64" => a[0].wrapping_add(a[1]),
         "sub.u32" | "sub.s32" => a[0].wrapping_sub(a[1]),
         "mul.lo.u32" => low(0) * low(1),
-        "mad.lo.u32" | "mad.wide.u32" => (low(0) * low(1)).wrapping_add(a[2]),
+        "mad.lo.u32" | "mad.lo.s32" | "mad.wide.u32" => (low(0) * low(1)).wrapping_add(a[2]),
         "min.u32" => low(0).min(low(1)),
         "max.u32" => low(0).max(low(1)),
         "and.b32" => a[0] & a[1],
@@ -370,6 +388,120 @@ fn one_token_at_a_time(
         interpret(&kernel, &launch, &args, &mut memory);
     }
     words(&memory.buffers[2].1)
+}
+
+/// The registered storage of every K and IQ type in the published files, with its block bytes and the place
+/// of its factors.
+const MAPPED: [(u32, &str, usize, &[usize]); 10] = [
+    (12, "gguf-q4-k", 144, &[0, 2]),
+    (13, "gguf-q5-k", 176, &[0, 2]),
+    (14, "gguf-q6-k", 210, &[208]),
+    (16, "gguf-iq2-xxs", 66, &[0]),
+    (17, "gguf-iq2-xs", 74, &[0]),
+    (18, "gguf-iq3-xxs", 98, &[0]),
+    (19, "gguf-iq1-s", 50, &[0]),
+    (21, "gguf-iq3-s", 110, &[0]),
+    (22, "gguf-iq2-s", 82, &[0]),
+    (23, "gguf-iq4-xs", 136, &[0]),
+];
+
+/// The answer that the registry's own weights give, in the order the module states. No kernel, lane table or
+/// packed field has a part in it.
+fn registry_answers(ggml: u32, width: u32, tokens: u32, [weights, inputs]: [&[u8]; 2]) -> Vec<u32> {
+    use tenta_quant::{
+        BlockDecodeBudget, BlockDecodeLimits, BlockInput, RegisteredSemanticRef, ScalarByteOrder,
+    };
+    let (_, name, size, _) = *MAPPED.iter().find(|row| row.0 == ggml).unwrap();
+    let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+    let id = tenta_quant::standard_alias(&registry, name).unwrap();
+    let storage = RegisteredSemanticRef::of(registry.resolve(&id).unwrap()).unwrap();
+    let mut decoded = Vec::new();
+    for bytes in weights.chunks_exact(size) {
+        let mut block = [0; 256];
+        let mut budget = BlockDecodeBudget::new(BlockDecodeLimits {
+            blocks: 1,
+            input_bytes: size as u64,
+            output_elements: 256,
+        });
+        let input = BlockInput {
+            bytes,
+            offset: 0,
+            order: ScalarByteOrder::Little,
+        };
+        tenta_quant::decode_block(&registry, &storage, input, &mut block, &mut budget).unwrap();
+        decoded.extend(block.map(f32::from_bits));
+    }
+    let inputs: Vec<f32> = words(inputs).into_iter().map(f32::from_bits).collect();
+    let width = width as usize;
+    assert_eq!(inputs.len(), width * tokens as usize);
+    let mut answers = Vec::new();
+    for token in inputs.chunks_exact(width) {
+        for row in decoded.chunks_exact(width) {
+            let mut sums = [0_f32; 32];
+            for (column, (a, b)) in token.iter().zip(row).enumerate() {
+                sums[column % 32] = a.mul_add(*b, sums[column % 32]);
+            }
+            for distance in [16, 8, 4, 2, 1] {
+                sums = std::array::from_fn(|lane| sums[lane] + sums[lane ^ distance]);
+            }
+            answers.push(sums[0].to_bits());
+        }
+    }
+    answers
+}
+
+/// Blocks whose fields count through every value they can have, each written where the registry's map says.
+/// Sixty-four blocks name all 2048 grid entries of IQ1_S.
+fn counted(random: &mut Random, ggml: u32, blocks: u32) -> Vec<u8> {
+    let (_, _, size, factors) = *MAPPED.iter().find(|row| row.0 == ggml).unwrap();
+    let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+    let table = words(&tenta_quant::packed_lanes::compile(&registry, ggml).unwrap()[..4096]);
+    let mut bank = Vec::new();
+    for block in 0..blocks {
+        let mut data = vec![0; size];
+        for field in 0..3 {
+            let mut runs: Vec<u32> = table.iter().skip(field).step_by(4).copied().collect();
+            runs.sort_unstable();
+            runs.dedup();
+            for (place, &run) in runs.iter().enumerate().filter(|(_, run)| **run != 0) {
+                // The other fields keep changing beside an index.
+                let step = block * (runs.len() as u32 + field as u32);
+                let mut value = place as u32 + step;
+                for part in [run & 0xffff, run >> 16] {
+                    for bit in (part & 2047)..(part & 2047) + (part >> 11) {
+                        data[bit as usize / 8] |= ((value & 1) << (bit % 8)) as u8;
+                        value >>= 1;
+                    }
+                }
+            }
+        }
+        for &at in factors {
+            let half = 0x2000 | (random.next() & 0x83ff) as u16;
+            data[at..at + 2].copy_from_slice(&half.to_le_bytes());
+        }
+        bank.extend(data);
+    }
+    bank
+}
+
+// Every grid entry, sign mask and multiplier, then random blocks under ordinary and extreme factors.
+#[test]
+fn a_one_token_kernel_answers_with_the_registrys_weights() {
+    let mut random = Random(271);
+    for (ggml, _, size, _) in MAPPED {
+        for (blocks, rows, kind) in [(64, 64, 0), (24, 8, 1), (24, 8, 2)] {
+            let weights = match kind {
+                0 => counted(&mut random, ggml, blocks),
+                _ => random.blocks(ggml, blocks as usize * size, kind == 1),
+            };
+            let width = 256 * blocks / rows;
+            let inputs = random.activations(width);
+            let sources = [&weights[..], &inputs[..]];
+            let own = one_token_at_a_time(ggml, width, [rows, 1], sources, false);
+            let expected = registry_answers(ggml, width, 1, sources);
+            assert_same(&own, &expected, &format!("type {ggml} kind {kind}"));
+        }
+    }
 }
 
 // Every encoding, plain and activated, over whole tiles, last tiles that overlap and axes below a tile.

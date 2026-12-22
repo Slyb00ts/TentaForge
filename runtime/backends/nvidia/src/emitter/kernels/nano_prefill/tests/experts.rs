@@ -7,12 +7,12 @@
 use super::*;
 use crate::emitter::kernels::nano_prefill::experts::{
     CUT, ExpertTileShape, Matrices, TILE, expert_tiles, pack, program, shares_tiles, side_by_side,
-    tile_descriptors, tile_header, tile_views, tiles,
+    tile_descriptors, tile_header, tile_table_aligned, tile_views, tiles,
 };
 use crate::nano_cache::{MIN_SLOTS, Unbound};
 
-/// Every encoding of an expert bank in the UD-Q3_K_XL file.
-const TYPES: [u32; 3] = [39, 21, 18];
+/// Every encoding of an expert bank in the UD-Q3_K_XL and UD-IQ2_XXS files.
+const TYPES: [u32; 7] = [39, 21, 18, 16, 17, 19, 22];
 
 /// Exponents that reach subnormal, ordinary, largest, infinite and NaN weights.
 const SCALES: [u8; 11] = [0, 1, 2, 60, 126, 127, 128, 200, 253, 254, 255];
@@ -44,8 +44,31 @@ fn block(ggml: u32) -> [usize; 3] {
     match ggml {
         39 => [32, 17, 4],
         21 => [256, 110, 2],
-        _ => [256, 98, 2],
+        18 => [256, 98, 2],
+        16 => [256, 66, 2],
+        17 => [256, 74, 2],
+        19 => [256, 50, 2],
+        22 => [256, 82, 2],
+        _ => panic!("no expert bank of type {ggml}"),
     }
+}
+
+/// The smallest alignment the module states for a lane table.
+fn table_align(ggml: u32) -> u64 {
+    if matches!(ggml, 18 | 21) { 4 } else { 8 }
+}
+
+#[test]
+fn expert_tables_require_the_width_of_their_loads() {
+    for code in [16, 17, 19, 22] {
+        assert!(tile_table_aligned(code, 0x1008));
+        assert!(!tile_table_aligned(code, 0x1004));
+    }
+    for code in [18, 21] {
+        assert!(tile_table_aligned(code, 0x1004));
+        assert!(!tile_table_aligned(code, 0x1002));
+    }
+    assert!(!tile_table_aligned(39, 0x1008));
 }
 
 fn table(ggml: u32) -> Vec<u8> {
@@ -146,7 +169,7 @@ fn tiled(case: &Case, cut: ExpertTileShape, activate: bool) -> Vec<u32> {
     assert!(tile_views(ggml, views));
     let mut args = vec![views[0], views[1], views[2], u64::from(rows)];
     if ggml != 39 {
-        args.push(memory.add(table(ggml), 4));
+        args.push(memory.add(table(ggml), table_align(ggml)));
     }
     interpret(&kernel, &launch, &args, &mut memory);
     assert_eq!(4 * memory.stores.len(), case.output());
@@ -192,6 +215,24 @@ fn a_tile_answers_the_one_token_kernels_bits() {
                 assert_same(&tiled(&case, CUT, activate), &expected, &name);
             }
         }
+    }
+}
+
+// Every grid entry, sign mask and multiplier of the IQ types, each decoded once for several tokens.
+#[test]
+fn a_tile_answers_with_the_registrys_weights() {
+    let mut random = Random(272);
+    for ggml in TYPES.into_iter().filter(|&ggml| ggml != 39) {
+        let mut case = Case::new(&mut random, ggml, [256, 64], &[3], true);
+        let bank = counted(&mut random, ggml, 64);
+        assert_eq!(bank.len(), case.bank.len());
+        case.bank = bank;
+        let expected = registry_answers(ggml, 256, 3, [&case.bank, &case.inputs]);
+        assert_same(
+            &tiled(&case, CUT, false),
+            &expected,
+            &format!("type {ggml}"),
+        );
     }
 }
 

@@ -172,105 +172,79 @@ fn mx(k: &mut KernelBuilder, [e, code]: [Reg; 2], lane: Reg, weight: Reg) {
     k.line(format!("mul.rn.f32 {weight}, {weight}, {scale};"));
 }
 
-// Each selector holds up to two runs. Read the next byte only when
-// the run spans bytes, including for fields in the last byte of a row.
-fn extract(k: &mut KernelBuilder, w: Reg, plan: Reg, offset: u32) -> Reg {
-    let [word, index, bit, width, first, part, high, result] =
-        std::array::from_fn(|_| k.reg(RegClass::B32));
-    let addr = k.reg(RegClass::B64);
-    let p = k.reg(RegClass::Pred);
-    k.line(format!("ld.global.u32 {word}, [{plan}+{offset}];"));
-    for base in [0, 16] {
-        k.line(format!("bfe.u32 {bit}, {word}, {base}, 3;"));
-        k.line(format!("bfe.u32 {index}, {word}, {}, 8;", base + 3));
-        k.line(format!("bfe.u32 {width}, {word}, {}, 4;", base + 11));
-        k.line(format!("mad.wide.u32 {addr}, {index}, 1, {w};"));
-        k.line(format!("ld.global.u8 {part}, [{addr}];"));
-        k.line(format!("add.u32 {index}, {bit}, {width};"));
-        k.line(format!("setp.gt.u32 {p}, {index}, 8;"));
-        k.line(format!("mov.u32 {high}, 0;"));
-        k.line(format!("@{p} ld.global.u8 {high}, [{addr}+1];"));
-        k.line(format!("mad.lo.u32 {part}, {high}, 256, {part};"));
-        k.line(format!("bfe.u32 {part}, {part}, {bit}, {width};"));
-        if base == 0 {
-            k.line(format!("mov.b32 {first}, {width};"));
-            k.line(format!("mov.b32 {result}, {part};"));
+// The scale and the minimum of group `g`, six bits each. The last four groups keep their top two bits
+// above the first four groups' fields and their low four in the last word.
+fn six_bits(k: &mut KernelBuilder, words: [Reg; 3], g: usize, tmp: Reg, fields: [Reg; 2]) {
+    let shift = g % 4 * 8;
+    for (i, r) in fields.iter().enumerate() {
+        if g < 4 {
+            k.line(format!("bfe.u32 {r}, {}, {shift}, 6;", words[i]));
         } else {
-            k.line(format!("shl.b32 {part}, {part}, {first};"));
-            k.line(format!("or.b32 {result}, {result}, {part};"));
+            k.line(format!("bfe.u32 {tmp}, {}, {}, 2;", words[i], shift + 6));
+            k.line(format!("bfe.u32 {r}, {}, {}, 4;", words[2], shift + i * 4));
+            k.line(format!("mad.lo.u32 {r}, {tmp}, 16, {r};"));
         }
     }
-    result
 }
 
-fn indexed(k: &mut KernelBuilder, code: u32, w: Reg, book: Reg, plan: Reg, weight: Reg) {
-    let [coord, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let p = k.reg(RegClass::Pred);
-    let addr = k.reg(RegClass::B64);
-    let [d, t] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let half = k.reg(RegClass::B16);
-    let scale = if code == 14 { 208 } else { 0 };
-    k.line(format!("ld.global.b16 {half}, [{w}+{scale}];"));
-    k.line(format!("cvt.f32.f16 {d}, {half};"));
-    let q = extract(k, w, plan, 0);
-    let m = extract(k, w, plan, 4);
-    if matches!(code, 12 | 13) {
-        let minimum = extract(k, w, plan, 8);
-        k.line(format!("ld.global.b16 {half}, [{w}+2];"));
-        k.line(format!("cvt.f32.f16 {t}, {half};"));
-        k.line(format!("cvt.rn.f32.u32 {weight}, {minimum};"));
-        k.line(format!("mul.rn.f32 {t}, {weight}, {t};"));
-        k.line(format!("mul.lo.u32 {tmp}, {q}, {m};"));
-        k.line(format!("cvt.rn.f32.u32 {weight}, {tmp};"));
-        k.line(format!("neg.f32 {t}, {t};"));
-        k.line(format!("fma.rn.f32 {weight}, {d}, {weight}, {t};"));
-        return;
+// Q4_K stores a lane's eight codes in the nibbles of four bytes. Every field sits at a fixed place, so
+// both consumers read a block once and decode it without its lane table. Keep q*scale integral and the
+// separate minimum product rounded.
+fn q4_values(
+    k: &mut KernelBuilder,
+    w: Reg,
+    lane: Reg,
+    mut emit: impl FnMut(&mut KernelBuilder, usize, Reg),
+) {
+    let at = k.reg(RegClass::B64);
+    let [d, dm, b, offset] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let [q, tmp, scale, min] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let low: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let words: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let halves: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B16));
+    for (i, half) in halves.iter().enumerate() {
+        k.line(format!("ld.global.b16 {half}, [{w}+{}];", 2 * i));
     }
-    if code == 14 {
-        k.line(format!("sub.s32 {q}, {q}, 32;"));
-        k.line(format!("bfe.s32 {m}, {m}, 0, 8;"));
-    } else if code == 23 {
-        k.line(format!("mad.wide.u32 {addr}, {q}, 1, {book};"));
-        k.line(format!("ld.global.s8 {q}, [{addr}+4224];"));
-        k.line(format!("sub.s32 {m}, {m}, 32;"));
-    } else {
-        let aux = extract(k, w, plan, 8);
-        let stride = if matches!(code, 18 | 21) { 4 } else { 8 };
-        k.line(format!("ld.global.u32 {coord}, [{plan}+12];"));
-        k.line(format!("and.b32 {tmp}, {coord}, 255;"));
-        k.line(format!("mad.lo.u32 {q}, {q}, {stride}, {tmp};"));
-        k.line(format!("mad.wide.u32 {addr}, {q}, 1, {book};"));
-        k.line(format!("mad.lo.u32 {m}, {m}, 2, 1;"));
-        if code == 19 {
-            k.line(format!("ld.global.s8 {q}, [{addr}+4224];"));
-            k.line(format!("mad.lo.s32 {tmp}, {aux}, -2, 1;"));
-            k.line(format!("mad.lo.s32 {q}, {q}, 8, {tmp};"));
-        } else {
-            k.line(format!("ld.global.u8 {q}, [{addr}+4224];"));
-            if matches!(code, 16..=18) {
-                k.line(format!("mad.wide.u32 {addr}, {aux}, 1, {book};"));
-                k.line(format!("ld.global.u8 {aux}, [{addr}+4096];"));
-                k.line(format!("shr.u32 {coord}, {coord}, 8;"));
-                k.line(format!("bfe.u32 {aux}, {aux}, {coord}, 1;"));
-            }
-            k.line(format!("setp.ne.u32 {p}, {aux}, 0;"));
-            k.line(format!("@{p} neg.s32 {q}, {q};"));
-        }
-        if code != 21 {
-            let factor = if code == 18 {
-                "0f3e800000"
-            } else {
-                "0f3e000000"
-            };
-            k.line(format!("mul.rn.f32 {d}, {d}, {factor};"));
-        }
+    k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
+    for (i, r) in low.iter().enumerate() {
+        k.line(format!("ld.global.u8 {r}, [{at}+{}];", 16 + 32 * i));
     }
-    // Q6_K and IQ4_XS preserve a negative zero when one factor is
-    // negative and the other is zero. Both integers fit exactly in FP32.
-    k.line(format!("cvt.rn.f32.s32 {t}, {m};"));
-    k.line(format!("cvt.rn.f32.s32 {weight}, {q};"));
-    k.line(format!("mul.rn.f32 {weight}, {weight}, {t};"));
-    k.line(format!("mul.rn.f32 {weight}, {weight}, {d};"));
+    k.line(format!("cvt.f32.f16 {d}, {};", halves[0]));
+    k.line(format!("cvt.f32.f16 {dm}, {};", halves[1]));
+    k.line(format!("neg.f32 {dm}, {dm};"));
+    for (r, pair) in words.iter().zip(halves[2..].chunks(2)) {
+        k.line(format!("mov.b32 {r}, {{{}, {}}};", pair[0], pair[1]));
+    }
+    for g in 0..8 {
+        six_bits(k, words, g, tmp, [scale, min]);
+        k.line(format!("bfe.u32 {q}, {}, {}, 4;", low[g / 2], g % 2 * 4));
+        k.line(format!("mul.lo.u32 {q}, {q}, {scale};"));
+        k.line(format!("cvt.rn.f32.u32 {offset}, {min};"));
+        k.line(format!("mul.rn.f32 {offset}, {offset}, {dm};"));
+        k.line(format!("cvt.rn.f32.u32 {b}, {q};"));
+        k.line(format!("fma.rn.f32 {b}, {d}, {b}, {offset};"));
+        emit(k, 128 * g, b);
+    }
+}
+
+// The lane's activations of a whole block, read before its codes are used.
+fn block_inputs(k: &mut KernelBuilder, x: Reg) -> [Reg; 8] {
+    let a: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    for (g, a) in a.iter().enumerate() {
+        k.line(format!("ld.global.f32 {a}, [{x}+{}];", 128 * g));
+    }
+    a
+}
+
+fn q4_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
+    let a = block_inputs(k, x);
+    q4_values(k, w, lane, |k, offset, b| {
+        k.line(format!(
+            "fma.rn.f32 {sum}, {}, {b}, {sum};",
+            a[offset / 128]
+        ));
+    });
+    k.line(format!("add.u64 {x}, {x}, 1024;"));
 }
 
 // One lane walks the same column of each 32-value group in order.
@@ -298,17 +272,8 @@ fn q5_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
         k.line(format!("mov.b32 {r}, {{{half}, {other}}};"));
     }
     for g in 0..8 {
-        let shift = g % 4 * 8;
         k.line(format!("ld.global.f32 {a}, [{x}+{}];", g * 128));
-        for (i, r) in [scale, min].iter().enumerate() {
-            if g < 4 {
-                k.line(format!("bfe.u32 {r}, {}, {shift}, 6;", sc[i]));
-            } else {
-                k.line(format!("bfe.u32 {tmp}, {}, {}, 2;", sc[i], shift + 6));
-                k.line(format!("bfe.u32 {r}, {}, {}, 4;", sc[2], shift + i * 4));
-                k.line(format!("mad.lo.u32 {r}, {tmp}, 16, {r};"));
-            }
-        }
+        six_bits(k, sc, g, tmp, [scale, min]);
         k.line(format!("bfe.u32 {tmp}, {high}, {g}, 1;"));
         k.line(format!("bfe.u32 {q}, {}, {}, 4;", low[g / 2], g % 2 * 4));
         k.line(format!("mad.lo.u32 {q}, {tmp}, 16, {q};"));
@@ -470,6 +435,194 @@ fn iq3_block(k: &mut KernelBuilder, ggml: u32, [w, x, book, lane, sum]: [Reg; 5]
     k.line(format!("add.u64 {x}, {x}, 1024;"));
 }
 
+// IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S keep eight levels per grid index, so eight neighbouring lanes share
+// one. As in `iq3_block`, one round of loads takes every field of the block and a second one the literal
+// books. A weight is an odd multiplier times a level, 11 bits at most, times an eighth of the block's
+// factor. That is exact in FP32, so the order of its factors does not matter.
+fn iq2_block(k: &mut KernelBuilder, ggml: u32, [w, x, book, lane, sum]: [Reg; 5]) {
+    let [eighth, column, shift, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [at, entry, to] = std::array::from_fn(|_| k.reg(RegClass::B64));
+    let [d, b, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let half = k.reg(RegClass::B16);
+    let index: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let sign: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let level: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("shr.u32 {eighth}, {lane}, 3;"));
+    k.line(format!("and.b32 {column}, {lane}, 7;"));
+    k.line(format!("mad.wide.u32 {entry}, {column}, 1, {book};"));
+    // The kind, bytes, first offset and group stride of an index.
+    let (kind, size, from, step) = match ggml {
+        16 => ("u8", 1, 2, 8),
+        17 => ("u16", 2, 2, 8),
+        _ => ("u8", 1, 2, 4),
+    };
+    k.line(format!("mad.wide.u32 {at}, {eighth}, {size}, {w};"));
+    k.line(format!("ld.global.b16 {half}, [{w}];"));
+    let a = block_inputs(k, x);
+    for (g, r) in index.iter().enumerate() {
+        k.line(format!("ld.global.{kind} {r}, [{at}+{}];", from + step * g));
+    }
+    // Eight bytes, one a group, as four words of two.
+    let bytes = |k: &mut KernelBuilder, from: usize| -> [Reg; 4] {
+        std::array::from_fn(|i| {
+            let pair = k.reg(RegClass::B32);
+            k.line(format!("ld.global.u16 {pair}, [{w}+{}];", from + 2 * i));
+            pair
+        })
+    };
+    // The sixteen columns of a lane's half share a four-bit level in IQ2_XS and IQ2_S.
+    let nibbles = |k: &mut KernelBuilder, words: [Reg; 4]| {
+        k.line(format!("shr.u32 {shift}, {lane}, 4;"));
+        k.line(format!("shl.b32 {shift}, {shift}, 2;"));
+        for word in words {
+            k.line(format!("shr.u32 {word}, {word}, {shift};"));
+        }
+        for (g, r) in level.iter().enumerate() {
+            k.line(format!("bfe.u32 {r}, {}, {}, 4;", words[g / 2], g % 2 * 8));
+        }
+    };
+    match ggml {
+        16 => {
+            // Seven bits per eight values select a sign mask, four per group a level. The word is only
+            // aligned to two bytes.
+            let [low, top]: [[Reg; 8]; 2] =
+                std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::B16)));
+            for g in 0..8 {
+                k.line(format!("ld.global.b16 {}, [{w}+{}];", low[g], 6 + 8 * g));
+                k.line(format!("ld.global.b16 {}, [{w}+{}];", top[g], 8 + 8 * g));
+            }
+            k.line(format!("mul.lo.u32 {shift}, {eighth}, 7;"));
+            for g in 0..8 {
+                k.line(format!("mov.b32 {}, {{{}, {}}};", level[g], low[g], top[g]));
+                k.line(format!("bfe.u32 {}, {}, {shift}, 7;", sign[g], level[g]));
+                k.line(format!("shr.u32 {}, {}, 28;", level[g], level[g]));
+            }
+        }
+        17 => {
+            let scales = bytes(k, 66);
+            nibbles(k, scales);
+            for (index, sign) in index.iter().zip(sign) {
+                k.line(format!("shr.u32 {sign}, {index}, 9;"));
+                k.line(format!("and.b32 {index}, {index}, 511;"));
+            }
+        }
+        22 => {
+            for (g, r) in sign.iter().enumerate() {
+                k.line(format!("ld.global.u8 {r}, [{at}+{}];", 34 + 4 * g));
+            }
+            let tops = bytes(k, 66);
+            let scales = bytes(k, 74);
+            k.line(format!("shl.b32 {shift}, {eighth}, 1;"));
+            for top in tops {
+                k.line(format!("shr.u32 {top}, {top}, {shift};"));
+            }
+            for (g, index) in index.iter().enumerate() {
+                k.line(format!("bfe.u32 {tmp}, {}, {}, 2;", tops[g / 2], g % 2 * 8));
+                k.line(format!("mad.lo.u32 {index}, {tmp}, 256, {index};"));
+            }
+            nibbles(k, scales);
+        }
+        _ => {
+            for (g, r) in sign.iter().enumerate() {
+                k.line(format!("ld.global.u16 {r}, [{w}+{}];", 34 + 2 * g));
+            }
+            k.line(format!("mul.lo.u32 {shift}, {eighth}, 3;"));
+            for g in 0..8 {
+                k.line(format!("bfe.u32 {tmp}, {}, {shift}, 3;", sign[g]));
+                k.line(format!(
+                    "mad.lo.u32 {}, {tmp}, 256, {};",
+                    index[g], index[g]
+                ));
+                k.line(format!("bfe.u32 {}, {}, 12, 3;", level[g], sign[g]));
+                k.line(format!("shr.u32 {}, {}, 15;", sign[g], sign[g]));
+            }
+        }
+    }
+    let signed = if ggml == 19 { "s8" } else { "u8" };
+    for index in index {
+        k.line(format!("mad.wide.u32 {to}, {index}, 8, {entry};"));
+        k.line(format!("ld.global.{signed} {index}, [{to}+4224];"));
+    }
+    if matches!(ggml, 16 | 17) {
+        for sign in sign {
+            k.line(format!("mad.wide.u32 {to}, {sign}, 1, {book};"));
+            k.line(format!("ld.global.u8 {sign}, [{to}+4096];"));
+        }
+    }
+    k.line(format!("cvt.f32.f16 {d}, {half};"));
+    k.line(format!("mul.rn.f32 {d}, {d}, 0f3e000000;"));
+    if ggml != 19 {
+        k.line(format!("sub.u32 {column}, 31, {column};"));
+    }
+    for g in 0..8 {
+        k.line(format!("mad.lo.u32 {}, {}, 2, 1;", level[g], level[g]));
+        k.line(format!("cvt.rn.f32.u32 {scale}, {};", level[g]));
+        k.line(format!("mul.rn.f32 {scale}, {scale}, {d};"));
+        if ggml == 19 {
+            // An eighth is added to the group's levels or taken from them.
+            k.line(format!("mad.lo.s32 {tmp}, {}, -2, 1;", sign[g]));
+            k.line(format!("mad.lo.s32 {tmp}, {}, 8, {tmp};", index[g]));
+            k.line(format!("cvt.rn.f32.s32 {b}, {tmp};"));
+            k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
+        } else {
+            // No grid level is zero, so the sign may follow the product.
+            k.line(format!("cvt.rn.f32.u32 {b}, {};", index[g]));
+            k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
+            k.line(format!("shl.b32 {}, {}, {column};", sign[g], sign[g]));
+            k.line(format!("and.b32 {}, {}, 0x80000000;", sign[g], sign[g]));
+            k.line(format!("mov.b32 {tmp}, {b};"));
+            k.line(format!("xor.b32 {tmp}, {tmp}, {};", sign[g]));
+            k.line(format!("mov.b32 {b}, {tmp};"));
+        }
+        k.line(format!("fma.rn.f32 {sum}, {}, {b}, {sum};", a[g]));
+    }
+    k.line(format!("add.u64 {x}, {x}, 1024;"));
+}
+
+// IQ4_XS keeps the 32 codes of a group in the low nibbles and then the high nibbles of 16 bytes. The
+// product keeps a negative zero when one factor is negative and the other is zero.
+fn iq4_block(k: &mut KernelBuilder, [w, x, book, lane, sum]: [Reg; 5]) {
+    let [shift, tops, levels, tmp, m] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [at, to] = std::array::from_fn(|_| k.reg(RegClass::B64));
+    let [d, b, t] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let halves: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::B16));
+    let q: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("and.b32 {tmp}, {lane}, 15;"));
+    k.line(format!("mad.wide.u32 {at}, {tmp}, 1, {w};"));
+    k.line(format!("shr.u32 {shift}, {lane}, 4;"));
+    k.line(format!("shl.b32 {shift}, {shift}, 2;"));
+    for (half, from) in halves.iter().zip([0, 4, 6]) {
+        k.line(format!("ld.global.b16 {half}, [{w}+{from}];"));
+    }
+    k.line(format!("ld.global.u16 {tops}, [{w}+2];"));
+    let a = block_inputs(k, x);
+    for (g, r) in q.iter().enumerate() {
+        k.line(format!("ld.global.u8 {r}, [{at}+{}];", 8 + 16 * g));
+    }
+    for r in q {
+        k.line(format!("bfe.u32 {r}, {r}, {shift}, 4;"));
+        k.line(format!("mad.wide.u32 {to}, {r}, 1, {book};"));
+        k.line(format!("ld.global.s8 {r}, [{to}+4224];"));
+    }
+    k.line(format!("cvt.f32.f16 {d}, {};", halves[0]));
+    k.line(format!(
+        "mov.b32 {levels}, {{{}, {}}};",
+        halves[1], halves[2]
+    ));
+    for g in 0..8 {
+        k.line(format!("bfe.u32 {m}, {levels}, {}, 4;", 4 * g));
+        k.line(format!("bfe.u32 {tmp}, {tops}, {}, 2;", 2 * g));
+        k.line(format!("mad.lo.u32 {m}, {tmp}, 16, {m};"));
+        k.line(format!("sub.s32 {m}, {m}, 32;"));
+        k.line(format!("cvt.rn.f32.s32 {t}, {m};"));
+        k.line(format!("cvt.rn.f32.s32 {b}, {};", q[g]));
+        k.line(format!("mul.rn.f32 {b}, {b}, {t};"));
+        k.line(format!("mul.rn.f32 {b}, {b}, {d};"));
+        k.line(format!("fma.rn.f32 {sum}, {}, {b}, {sum};", a[g]));
+    }
+    k.line(format!("add.u64 {x}, {x}, 1024;"));
+}
+
 /// One exact-width Q8_0 or Q4_K row. Q4_K also binds its packed lane table.
 pub fn nano_packed_embedding_grid(ggml: u32, bytes: [usize; 3]) -> Option<LaunchConfig> {
     let blocks = match (ggml, bytes) {
@@ -505,7 +658,6 @@ pub fn nano_packed_embedding(target: Target, ggml: u32) -> Result<PtxKernel, Emi
     let y = k.ld_param("out")?;
     let lane = k.reg(RegClass::B32);
     let tile = k.reg(RegClass::B32);
-    let v = k.reg(RegClass::F32);
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u32 {tile}, %ctaid.x;"));
     k.line(format!("mad.wide.u32 {w}, {tile}, {stride}, {w};"));
@@ -517,14 +669,9 @@ pub fn nano_packed_embedding(target: Target, ggml: u32) -> Result<PtxKernel, Emi
         let value = direct_weight(&mut k, ggml, lane, raw);
         k.line(format!("st.global.f32 [{y}], {value};"));
     } else {
-        let table = k.ld_param("table")?;
-        let plan = k.reg(RegClass::B64);
-        k.line(format!("mad.wide.u32 {plan}, {lane}, 16, {table};"));
-        for i in 0..8 {
-            indexed(&mut k, ggml, w, table, plan, v);
-            k.line(format!("st.global.f32 [{y}+{}], {v};", i * 128));
-            k.line(format!("add.u64 {plan}, {plan}, 512;"));
-        }
+        q4_values(&mut k, w, lane, |k, offset, value| {
+            k.line(format!("st.global.f32 [{y}+{offset}], {value};"));
+        });
     }
     k.finish()
 }
@@ -791,8 +938,6 @@ fn product_program(
     k.line(format!("mad.wide.u32 {x}, {lane}, 4, {x};"));
     k.line(format!("mad.wide.u32 {y}, {row}, 4, {y};"));
     k.line(format!("mov.b32 {sum}, 0;"));
-    let sub = k.reg(RegClass::B32);
-    let plan = k.reg(RegClass::B64);
     let book = if mapped {
         Some(k.ld_param("table")?)
     } else {
@@ -813,29 +958,16 @@ fn product_program(
         k.line(format!("@{p} bra reduce;"));
     }
     k.label("block_loop")?;
-    if ggml == 13 {
-        q5_block(&mut k, w, x, lane, sum);
-    } else if ggml == 14 {
-        q6_block(&mut k, w, x, lane, sum);
-    } else if direct {
-        direct_blocks(&mut k, ggml, bytes, [w, x, lane, sum], 1);
-        k.line(format!("add.u64 {x}, {x}, 128;"));
-    } else {
-        let table = book.ok_or(EmitError::BadOperand("missing Nano map"))?;
-        if matches!(ggml, 18 | 21) {
-            iq3_block(&mut k, ggml, [w, x, table, lane, sum]);
-        } else {
-            k.line(format!("mad.wide.u32 {plan}, {lane}, 16, {table};"));
-            k.line(format!("mov.u32 {sub}, 8;"));
-            k.label("sub_loop")?;
-            k.line(format!("ld.global.f32 {a}, [{x}];"));
-            indexed(&mut k, ggml, w, table, plan, b);
-            k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+    match (ggml, book) {
+        (12, _) => q4_block(&mut k, w, x, lane, sum),
+        (13, _) => q5_block(&mut k, w, x, lane, sum),
+        (14, _) => q6_block(&mut k, w, x, lane, sum),
+        (16 | 17 | 19 | 22, Some(book)) => iq2_block(&mut k, ggml, [w, x, book, lane, sum]),
+        (18 | 21, Some(book)) => iq3_block(&mut k, ggml, [w, x, book, lane, sum]),
+        (23, Some(book)) => iq4_block(&mut k, [w, x, book, lane, sum]),
+        _ => {
+            direct_blocks(&mut k, ggml, bytes, [w, x, lane, sum], 1);
             k.line(format!("add.u64 {x}, {x}, 128;"));
-            k.line(format!("add.u64 {plan}, {plan}, 512;"));
-            k.line(format!("sub.u32 {sub}, {sub}, 1;"));
-            k.line(format!("setp.ne.u32 {p}, {sub}, 0;"));
-            k.line(format!("@{p} bra sub_loop;"));
         }
     }
     k.line(format!("add.u64 {w}, {w}, {bytes};"));
@@ -1286,6 +1418,82 @@ mod tests {
     }
 
     #[test]
+    fn direct_two_bit_and_four_bit_columns_match_the_registry_fields() {
+        let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+        let run = |start: u32, length: u32| start | (length << 11);
+        for code in [12, 16, 17, 19, 22, 23] {
+            let data = tenta_quant::packed_lanes::compile(&registry, code).unwrap();
+            for col in 0..256_u32 {
+                let words: [u32; 4] = std::array::from_fn(|i| {
+                    let at = col as usize * 16 + i * 4;
+                    u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+                });
+                let (g, lane) = (col / 32, col % 32);
+                let (eighth, column, half) = (lane / 8, lane % 8, lane / 16);
+                let expected = match code {
+                    12 => {
+                        let six = |i: u32| {
+                            let base = (4 + i * 4 + g % 4) * 8;
+                            if g < 4 {
+                                run(base, 6)
+                            } else {
+                                run((12 + g % 4) * 8 + i * 4, 4) | (run(base + 6, 2) << 16)
+                            }
+                        };
+                        let low = run((16 + g / 2 * 32 + lane) * 8 + g % 2 * 4, 4);
+                        [low, six(0), six(1), 0]
+                    }
+                    16 => {
+                        let word = (6 + 8 * g) * 8;
+                        [
+                            run((2 + 8 * g + eighth) * 8, 8),
+                            run(word + 28, 4),
+                            run(word + 7 * eighth, 7),
+                            column | (column << 8),
+                        ]
+                    }
+                    17 => {
+                        let index = (2 + 8 * g + 2 * eighth) * 8;
+                        [
+                            run(index, 9),
+                            run((66 + g) * 8 + 4 * half, 4),
+                            run(index + 9, 7),
+                            column | (column << 8),
+                        ]
+                    }
+                    19 => {
+                        let shared = (34 + 2 * g) * 8;
+                        [
+                            run((2 + 4 * g + eighth) * 8, 8) | (run(shared + 3 * eighth, 3) << 16),
+                            run(shared + 12, 3),
+                            run(shared + 15, 1),
+                            column,
+                        ]
+                    }
+                    22 => [
+                        run((2 + 4 * g + eighth) * 8, 8)
+                            | (run((66 + g) * 8 + 2 * eighth, 2) << 16),
+                        run((74 + g) * 8 + 4 * half, 4),
+                        run((34 + 4 * g + eighth) * 8 + column, 1),
+                        column,
+                    ],
+                    _ => [
+                        run((8 + 16 * g + lane % 16) * 8 + 4 * half, 4),
+                        run((4 + g / 2) * 8 + g % 2 * 4, 4) | (run(2 * 8 + 2 * g, 2) << 16),
+                        0,
+                        0,
+                    ],
+                };
+                assert_eq!(words, expected, "type {code} column {col}");
+            }
+            // A sign may follow the product, since no level is zero.
+            let book = &data[4224..];
+            assert!(matches!(code, 12 | 19) || !book.contains(&0));
+            assert!(code != 19 || book.iter().all(|level| matches!(level, 0 | 1 | 255)));
+        }
+    }
+
+    #[test]
     fn independent_reads_precede_the_first_sum() {
         for target in [Target::Sm86, Target::Sm121a] {
             for (code, reads) in [(0, 16), (30, 16), (8, 24), (39, 24)] {
@@ -1307,7 +1515,16 @@ mod tests {
                     assert_eq!(rest.matches("ld.global").count(), reads / 8);
                 }
             }
-            for (code, reads) in [(18, 49), (21, 39)] {
+            for (code, reads) in [
+                (12, 20),
+                (16, 49),
+                (17, 37),
+                (18, 49),
+                (19, 33),
+                (21, 39),
+                (22, 41),
+                (23, 28),
+            ] {
                 let module = experts(target, code).unwrap();
                 let text = module.image.text();
                 assert!(!text.contains("sub_loop"));
@@ -1315,7 +1532,9 @@ mod tests {
                 let (ahead, sums) = block.split_once("fma.rn.f32").unwrap();
                 assert_eq!(ahead.matches("ld.global").count(), reads);
                 assert!(!sums.contains("ld.global"));
-                assert_eq!(sums.matches("fma.rn.f32").count(), 7);
+                // The first sum is behind the split. A Q4_K weight takes an FMA of its own.
+                let weights = if code == 12 { 8 } else { 0 };
+                assert_eq!(sums.matches("fma.rn.f32").count(), 7 + weights);
             }
         }
     }
