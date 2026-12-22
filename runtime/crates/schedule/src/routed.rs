@@ -220,6 +220,10 @@ pub fn routed_order(
     if top_k == 0 || experts == 0 || top_k > experts || tokens == 0 {
         return Err(RoutedRefusal::BadShape);
     }
+    let tile = u32::try_from(tokens).map_err(|_| RoutedRefusal::BadShape)?;
+    if u32::try_from(ids.len()).is_err() || u32::try_from(experts).is_err() {
+        return Err(RoutedRefusal::BadShape);
+    }
     if !ids.len().is_multiple_of(top_k) {
         return Err(RoutedRefusal::NotWholeRows);
     }
@@ -264,7 +268,6 @@ pub fn routed_order(
             *entry = position;
         }
     }
-    let tile = tokens as u32;
     let mut work = Vec::new();
     for (expert, (&first, &count)) in offsets.iter().zip(&counts).enumerate() {
         let mut done = 0u32;
@@ -274,7 +277,7 @@ pub fn routed_order(
                 first: first + done,
                 count: (count - done).min(tile),
             });
-            done += tile;
+            done += (count - done).min(tile);
         }
     }
     Ok(RoutedOrder {
@@ -541,6 +544,21 @@ mod tests {
         );
         assert_eq!(routed_order(&[0, 1], 2, 1, 8), Err(RoutedRefusal::BadShape));
         assert_eq!(routed_order(&[0, 1], 2, 4, 0), Err(RoutedRefusal::BadShape));
+        #[cfg(target_pointer_width = "64")]
+        {
+            let outside = 1_usize << 32;
+            assert_eq!(
+                routed_order(&[0], 1, 1, outside),
+                Err(RoutedRefusal::BadShape)
+            );
+            assert_eq!(
+                routed_order(&[0], 1, outside, 8),
+                Err(RoutedRefusal::BadShape)
+            );
+        }
+        let widest = routed_order(&[0, 0], 1, 1, u32::MAX as usize).unwrap();
+        assert_eq!(widest.work.len(), 1);
+        assert_eq!(widest.work[0].count, 2);
     }
 
     /// The combine: ranks ascending from +0, the shared expert's term last; a row's output is its own in any batch.

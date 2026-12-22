@@ -7,6 +7,9 @@
 use crate::routed::ranks_above;
 use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS as EXPERTS};
 
+mod rows;
+pub use rows::{prompt_cuts, route_rows, routed_rows, target_rows};
+
 const PICKS: usize = 10;
 const LATENT: usize = 768;
 
@@ -60,6 +63,12 @@ pub fn combine_latent(weights: &[f32; PICKS], ordered: &[&[f32]; PICKS]) -> Opti
 
 const STREAM_WIDTH: usize = 3072;
 
+type Hidden = [f32; STREAM_WIDTH];
+
+fn finite(row: &[f32]) -> bool {
+    row.iter().fold(true, |all, v| all & v.is_finite())
+}
+
 /// Read all three original streams before any residual write. For routed
 /// blocks save the expert shortcut this way before the attention update.
 /// Call again on the updated streams for the shared feed-forward branch.
@@ -69,33 +78,59 @@ pub fn read_streams(
     coefficients: &[f32],
     gain: &[f32],
 ) -> Option<[f32; STREAM_WIDTH]> {
+    let mut result = [0.; STREAM_WIDTH];
+    mix_streams(streams, coefficients, &mut result)?;
+    normalize_hidden(result, gain)
+}
+
+fn mix_streams(streams: [&[f32]; 3], coefficients: &[f32], result: &mut Hidden) -> Option<()> {
     let [a, b, c] = streams;
     let &[x, y, z] = coefficients else {
         return None;
     };
-    if gain.len() != STREAM_WIDTH || streams.iter().any(|row| row.len() != STREAM_WIDTH) {
+    if streams.iter().any(|row| row.len() != STREAM_WIDTH) {
         return None;
     }
-    let mut result = [0.; STREAM_WIDTH];
     for (out, ((u, v), w)) in result.iter_mut().zip(a.iter().zip(b).zip(c)) {
         *out = x * u + y * v + z * w;
     }
-    normalize_hidden(result, gain)
+    Some(())
 }
 
-fn normalize_hidden(mut result: [f32; STREAM_WIDTH], gain: &[f32]) -> Option<[f32; STREAM_WIDTH]> {
+fn normalize_hidden(result: [f32; STREAM_WIDTH], gain: &[f32]) -> Option<[f32; STREAM_WIDTH]> {
+    let mut rows = [result];
+    normalize_rows(&mut rows, gain)?;
+    let [result] = rows;
+    Some(result)
+}
+
+/// Normalize independent rows side by side. Each energy is that row's own
+/// sum in column order. Walking the rows together keeps one addition from
+/// waiting for the previous one of the same row.
+fn normalize_rows<const N: usize>(rows: &mut [Hidden; N], gain: &[f32]) -> Option<()> {
     if gain.len() != STREAM_WIDTH {
         return None;
     }
-    let energy = result.iter().map(|value| value * value).sum::<f32>();
-    if !energy.is_finite() {
-        return None;
+    let mut energies = [0f32; N];
+    for column in 0..STREAM_WIDTH {
+        for (energy, row) in energies.iter_mut().zip(rows.iter()) {
+            let value = row.get(column)?;
+            *energy += value * value;
+        }
     }
-    let scale = (energy / STREAM_WIDTH as f32 + 1e-5).sqrt().recip();
-    for (out, g) in result.iter_mut().zip(gain) {
-        *out = *out * scale * g;
+    for (row, energy) in rows.iter_mut().zip(energies) {
+        if !energy.is_finite() {
+            return None;
+        }
+        let scale = (energy / STREAM_WIDTH as f32 + 1e-5).sqrt().recip();
+        for (out, g) in row.iter_mut().zip(gain) {
+            *out = *out * scale * g;
+        }
+        if !finite(row) {
+            return None;
+        }
     }
-    result.iter().all(|v| v.is_finite()).then_some(result)
+    Some(())
 }
 
 /// Compute three new residuals from a single snapshot. GGUF stores the three
@@ -108,25 +143,32 @@ pub fn write_streams(
     gain: &[f32],
     update: &[f32],
 ) -> Option<[[f32; STREAM_WIDTH]; 3]> {
-    let [a, b, c] = streams;
-    if streams.iter().any(|row| row.len() != STREAM_WIDTH)
-        || update.len() != STREAM_WIDTH
-        || mix.len() != 9
-        || gain.len() != 3
-    {
+    let mut result = [[0.; STREAM_WIDTH]; 3];
+    for (row, stream) in result.iter_mut().zip(streams) {
+        *row = stream.try_into().ok()?;
+    }
+    write_row(result.each_mut(), mix, gain, update)?;
+    Some(result)
+}
+
+fn write_row(streams: [&mut Hidden; 3], mix: &[f32], gain: &[f32], update: &[f32]) -> Option<()> {
+    let &[ax, ay, az, bx, by, bz, cx, cy, cz] = mix else {
+        return None;
+    };
+    let &[ga, gb, gc] = gain else {
+        return None;
+    };
+    if update.len() != STREAM_WIDTH {
         return None;
     }
-    let mut result = [[0.; STREAM_WIDTH]; 3];
-    for ((row, &[x, y, z]), g) in result.iter_mut().zip(mix.as_chunks::<3>().0).zip(gain) {
-        for (out, (((u, v), w), delta)) in row.iter_mut().zip(a.iter().zip(b).zip(c).zip(update)) {
-            *out = x * u + y * v + z * w + g * delta;
-        }
+    let [a, b, c] = streams;
+    for (((a, b), c), delta) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()).zip(update) {
+        let (u, v, w) = (*a, *b, *c);
+        *a = ax * u + ay * v + az * w + ga * delta;
+        *b = bx * u + by * v + bz * w + gb * delta;
+        *c = cx * u + cy * v + cz * w + gc * delta;
     }
-    result
-        .iter()
-        .flatten()
-        .all(|v| v.is_finite())
-        .then_some(result)
+    (finite(a) & finite(b) & finite(c)).then_some(())
 }
 
 /// Advance one independent token through the metadata-14 target. The caller
@@ -249,6 +291,27 @@ pub fn mtp_hidden<'a, E>(
     normalize_hidden(residual, output_gain).ok_or_else(invalid)
 }
 
+/// Weight one row's picks in gate order, then normalize the complete sum once.
+fn normalized_latent(
+    weights: &[f32; PICKS],
+    ordered: &[&[f32]; PICKS],
+    gain: &[f32],
+) -> Option<[f32; LATENT]> {
+    if gain.len() != LATENT {
+        return None;
+    }
+    let mut latent = combine_latent(weights, ordered)?;
+    let energy = latent.iter().map(|x| x * x).sum::<f32>();
+    if !energy.is_finite() {
+        return None;
+    }
+    let scale = (energy / LATENT as f32 + 1e-5).sqrt().recip();
+    for (x, g) in latent.iter_mut().zip(gain) {
+        *x = *x * scale * g;
+    }
+    latent.iter().all(|x| x.is_finite()).then_some(latent)
+}
+
 /// Restore the routed shortcut after the selected down projections. Each
 /// input is in global gate order. Normalize once after weighting, then
 /// project back to the residual width and add the shared branch.
@@ -261,21 +324,10 @@ pub fn routed_output<E>(
     invalid: impl Fn() -> E,
 ) -> Result<[f32; STREAM_WIDTH], E> {
     let mut result: [f32; STREAM_WIDTH] = shared.try_into().map_err(|_| invalid())?;
-    if gain.len() != LATENT || !result.iter().all(|v| v.is_finite()) {
+    if !result.iter().all(|v| v.is_finite()) {
         return Err(invalid());
     }
-    let mut latent = combine_latent(weights, ordered).ok_or_else(&invalid)?;
-    let energy = latent.iter().map(|x| x * x).sum::<f32>();
-    if !energy.is_finite() {
-        return Err(invalid());
-    }
-    let scale = (energy / LATENT as f32 + 1e-5).sqrt().recip();
-    for (x, g) in latent.iter_mut().zip(gain) {
-        *x = *x * scale * g;
-        if !x.is_finite() {
-            return Err(invalid());
-        }
-    }
+    let latent = normalized_latent(weights, ordered, gain).ok_or_else(&invalid)?;
     let expanded = project(&latent)?;
     if expanded.len() != STREAM_WIDTH {
         return Err(invalid());
