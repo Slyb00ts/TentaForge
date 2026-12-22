@@ -419,6 +419,35 @@ pub fn selected_positions(scores: &[&[f32]], visible: usize) -> TensorParallelRe
     Ok(positions)
 }
 
+/// Split a complete chronological top-k result into compact device row IDs.
+/// Bind each plane at its layer base. An empty vector means no local launch.
+/// The visible prefix excludes future rows and padding, even on the last rank.
+pub fn selected_rows(
+    positions: &[usize],
+    visible: usize,
+    ranks: usize,
+) -> TensorParallelResult<Vec<Vec<u32>>> {
+    use crate::partition::{block_slice, slice_compact_row};
+    if visible == 0
+        || positions.len() != visible.min(TOP)
+        || positions.last().is_none_or(|&p| p >= visible)
+        || !positions.is_sorted_by(|a, b| a < b)
+    {
+        return Err(refuse("invalid Nano attention selection"));
+    }
+    // Validate the same grid and bound as a cache write before allocating.
+    sparse_row(0, visible - 1, visible, ranks)?;
+    let mut lists = vec![Vec::new(); ranks];
+    for &p in positions {
+        let rank = block_slice(p / GRID_BLOCK_POSITIONS, ranks);
+        lists
+            .get_mut(rank)
+            .ok_or_else(|| refuse("invalid Nano attention owner"))?
+            .push(slice_compact_row(p, ranks) as u32);
+    }
+    Ok(lists)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,8 +741,26 @@ mod tests {
     }
 
     #[test]
+    fn selected_rows_reject_incomplete_future_and_duplicate_ids() {
+        for positions in [&[0, 0][..], &[0, 2], &[1, 0], &[0], &[], &[0, 1, 2]] {
+            assert!(selected_rows(positions, 2, 1).is_err());
+        }
+        assert!(selected_rows(&[], 0, 1).is_err());
+        assert!(selected_rows(&[0], 1, usize::MAX).is_err());
+        assert!(selected_rows(&[0], 1, 0).is_err());
+        let mut last = (0..TOP - 1).collect::<Vec<_>>();
+        last.push(WINDOW - 1);
+        assert!(selected_rows(&last, WINDOW + 1, 1).is_err());
+        for ranks in 1..=6 {
+            let ids = selected_rows(&last, WINDOW, ranks).unwrap();
+            let (rank, row) = mtp_sparse_row(WINDOW - 1, WINDOW, ranks).unwrap();
+            assert_eq!(ids[rank].last(), Some(&(row as u32)));
+        }
+    }
+
+    #[test]
     fn compact_grid_matches_full_sort_at_boundaries() {
-        for ranks in [1, 2, 3, 4, 7, 8, MAX_TENSOR_RANKS] {
+        for ranks in [1, 2, 3, 4, 5, 6, 7, 8, MAX_TENSOR_RANKS] {
             for visible in [0, 1, 15, 16, 17, 2047, 2048, 2049, 8195, 32821] {
                 let mut slices = vec![vec![]; ranks];
                 let score = |i: usize| ((i * 13) % 29) as f32 - 14.;
@@ -731,6 +778,20 @@ mod tests {
                 expected.truncate(TOP);
                 expected.sort_unstable();
                 assert_eq!(selected_positions(&refs, visible).unwrap(), expected);
+                if visible > 0 && ranks <= 6 {
+                    let rows = selected_rows(&expected, visible, ranks).unwrap();
+                    assert_eq!(rows.len(), ranks);
+                    let mut global = Vec::new();
+                    for (rank, local) in rows.iter().enumerate() {
+                        assert!(local.windows(2).all(|p| p[0] < p[1]));
+                        for &id in local {
+                            let p = id as usize;
+                            global.push((p / 16 * ranks + rank) * 16 + p % 16);
+                        }
+                    }
+                    global.sort_unstable();
+                    assert_eq!(global, expected);
+                }
             }
         }
         let mut zeros = vec![0.; TOP + 1];

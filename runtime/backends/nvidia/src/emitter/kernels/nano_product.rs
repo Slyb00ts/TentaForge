@@ -181,6 +181,56 @@ fn indexed(k: &mut KernelBuilder, code: u32, w: Reg, book: Reg, plan: Reg, weigh
     k.line(format!("mul.rn.f32 {weight}, {weight}, {d};"));
 }
 
+// One lane walks the same column of each 32-value group in order.
+// Keep q*scale integral and the separate minimum product rounded.
+fn q5_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
+    let at = k.reg(RegClass::B64);
+    let half = k.reg(RegClass::B16);
+    let [d, dm, a, b, offset] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let [high, q, tmp, scale, min] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("ld.global.b16 {half}, [{w}];"));
+    k.line(format!("cvt.f32.f16 {d}, {half};"));
+    k.line(format!("ld.global.b16 {half}, [{w}+2];"));
+    k.line(format!("cvt.f32.f16 {dm}, {half};"));
+    k.line(format!("mad.wide.u32 {at}, {lane}, 1, {w};"));
+    k.line(format!("ld.global.u8 {high}, [{at}+16];"));
+    let low: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let sc: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    for (i, r) in low.iter().enumerate() {
+        k.line(format!("ld.global.u8 {r}, [{at}+{}];", 48 + i * 32));
+    }
+    for (i, r) in sc.iter().enumerate() {
+        let other = k.reg(RegClass::B16);
+        k.line(format!("ld.global.b16 {half}, [{w}+{}];", 4 + i * 4));
+        k.line(format!("ld.global.b16 {other}, [{w}+{}];", 6 + i * 4));
+        k.line(format!("mov.b32 {r}, {{{half}, {other}}};"));
+    }
+    for g in 0..8 {
+        let shift = g % 4 * 8;
+        k.line(format!("ld.global.f32 {a}, [{x}+{}];", g * 128));
+        for (i, r) in [scale, min].iter().enumerate() {
+            if g < 4 {
+                k.line(format!("bfe.u32 {r}, {}, {shift}, 6;", sc[i]));
+            } else {
+                k.line(format!("bfe.u32 {tmp}, {}, {}, 2;", sc[i], shift + 6));
+                k.line(format!("bfe.u32 {r}, {}, {}, 4;", sc[2], shift + i * 4));
+                k.line(format!("mad.lo.u32 {r}, {tmp}, 16, {r};"));
+            }
+        }
+        k.line(format!("bfe.u32 {tmp}, {high}, {g}, 1;"));
+        k.line(format!("bfe.u32 {q}, {}, {}, 4;", low[g / 2], g % 2 * 4));
+        k.line(format!("mad.lo.u32 {q}, {tmp}, 16, {q};"));
+        k.line(format!("mul.lo.u32 {q}, {q}, {scale};"));
+        k.line(format!("cvt.rn.f32.u32 {offset}, {min};"));
+        k.line(format!("mul.rn.f32 {offset}, {offset}, {dm};"));
+        k.line(format!("neg.f32 {offset}, {offset};"));
+        k.line(format!("cvt.rn.f32.u32 {b}, {q};"));
+        k.line(format!("fma.rn.f32 {b}, {d}, {b}, {offset};"));
+        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+    }
+    k.line(format!("add.u64 {x}, {x}, 1024;"));
+}
+
 // Q6_K stores four low-byte groups and two high-byte groups per lane.
 // Accumulate in the same eight 32-column steps as the table program.
 fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
@@ -365,7 +415,9 @@ fn product_program(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel
         None
     };
     k.label("block_loop")?;
-    if ggml == 14 {
+    if ggml == 13 {
+        q5_block(&mut k, w, x, lane, sum);
+    } else if ggml == 14 {
         q6_block(&mut k, w, x, lane, sum);
     } else {
         if let Some(table) = book {
@@ -499,6 +551,33 @@ mod tests {
         assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x, out, &mut packet[1..]).is_none());
         assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x[1..], out, &mut packet).is_none());
         assert!(packet.iter().all(|&b| b == 42));
+    }
+
+    #[test]
+    fn direct_five_bit_columns_match_codes_scales_and_minima() {
+        let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+        let data = tenta_quant::packed_lanes::compile(&registry, 13).unwrap();
+        let run = |start: u32, length: u32| start | (length << 11);
+        for col in 0..256_u32 {
+            let at = col as usize * 16;
+            let field = |offset: usize| {
+                u32::from_le_bytes(data[at + offset..at + offset + 4].try_into().unwrap())
+            };
+            let g = col / 32;
+            let lane = col % 32;
+            let lo = (48 + g / 2 * 32 + lane) * 8 + g % 2 * 4;
+            let hi = (16 + lane) * 8 + g;
+            assert_eq!(field(0), run(lo, 4) | (run(hi, 1) << 16));
+            for i in 0..2 {
+                let base = (4 + i * 4 + g % 4) * 8;
+                let expected = if g < 4 {
+                    run(base, 6)
+                } else {
+                    run((12 + g % 4) * 8 + i * 4, 4) | (run(base + 6, 2) << 16)
+                };
+                assert_eq!(field(4 + i as usize * 4), expected);
+            }
+        }
     }
 
     #[test]
