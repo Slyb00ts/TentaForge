@@ -123,6 +123,141 @@ impl NanoSparse {
     }
 }
 
+/// A single MTP layer. The allowances are residual bytes after target placement.
+/// Only the prefix up to the last complete three-plane write can be read.
+pub struct NanoMtpCache {
+    ranks: Vec<Option<[DeviceBuffer; 3]>>,
+    capacity: usize,
+    length: usize,
+    lost: bool,
+}
+
+impl NanoMtpCache {
+    pub fn allocate(
+        cards: &[Arc<Card>],
+        free: &[u64],
+        capacity: usize,
+        target: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+        draft: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+    ) -> Result<(Self, Vec<u64>), EngineError> {
+        if cards.is_empty()
+            || cards.len() != free.len()
+            || cards.iter().enumerate().any(|(i, c)| {
+                cards[..i]
+                    .iter()
+                    .any(|old| old.info().ordinal == c.info().ordinal)
+            })
+        {
+            return Err(EngineError("invalid Nano MTP card grid".into()));
+        }
+        let prices = sparse_backing(
+            capacity,
+            0,
+            &vec![CLASS_GRANULE; cards.len()],
+            target,
+            Some(draft),
+        )
+        .map_err(|e| EngineError(e.to_string()))?;
+        let left = prices
+            .iter()
+            .zip(free)
+            .map(|((_, p), &limit)| p.debit(limit).map_err(|e| EngineError(e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ranks = Vec::with_capacity(cards.len());
+        for (card, (_, p)) in cards.iter().zip(prices) {
+            ranks.push(if p.keys == 0 {
+                None
+            } else {
+                Some([
+                    card.alloc(p.keys as usize)?,
+                    card.alloc(p.values as usize)?,
+                    card.alloc(p.index as usize)?,
+                ])
+            });
+        }
+        Ok((
+            Self {
+                ranks,
+                capacity,
+                length: 0,
+                lost: false,
+            },
+            left,
+        ))
+    }
+
+    pub fn truncate(&mut self, keep: usize) -> Result<(), EngineError> {
+        if self.lost || keep > self.length {
+            return Err(EngineError("invalid Nano MTP prefix".into()));
+        }
+        self.length = keep;
+        Ok(())
+    }
+
+    pub fn append(&mut self, position: usize, input: &[f32; 640]) -> Result<(), EngineError> {
+        if self.lost || position != self.length {
+            return Err(EngineError("invalid Nano MTP position".into()));
+        }
+        let (rank, row) = tenta_tensor_parallel::nemochonk::mtp_sparse_row(
+            position,
+            self.capacity,
+            self.ranks.len(),
+        )
+        .map_err(|e| EngineError(e.to_string()))?;
+        let bytes = tenta_numerics::nano_cache::mtp_row(input)
+            .ok_or_else(|| EngineError("invalid Nano MTP row".into()))?;
+        let [k, v, index] = self.ranks[rank]
+            .as_ref()
+            .ok_or_else(|| EngineError("empty Nano MTP owner".into()))?;
+        self.lost = true;
+        k.view(row * 512, 512)?.write(&bytes[..512])?;
+        v.view(row * 512, 512)?.write(&bytes[512..1024])?;
+        index.view(row * 128, 128)?.write(&bytes[1024..])?;
+        self.length += 1;
+        self.lost = false;
+        Ok(())
+    }
+
+    /// Copy the visible, compact prefix into exact-sized caller buffers.
+    /// No writable device handle escapes the cache.
+    pub fn read_prefix(&self, rank: usize, output: [&mut [u8]; 3]) -> Result<(), EngineError> {
+        let Some(views) = self.visible(rank)? else {
+            return if output.iter().all(|v| v.is_empty()) {
+                Ok(())
+            } else {
+                Err(EngineError(
+                    "nonempty output for empty Nano MTP slice".into(),
+                ))
+            };
+        };
+        if views.iter().zip(&output).any(|(v, o)| v.len() != o.len()) {
+            return Err(EngineError("wrong Nano MTP output length".into()));
+        }
+        for (view, bytes) in views.iter().zip(output) {
+            view.read(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn visible(&self, rank: usize) -> Result<Option<[DeviceView<'_>; 3]>, EngineError> {
+        if self.lost || rank >= self.ranks.len() {
+            return Err(EngineError("invalid Nano MTP read".into()));
+        }
+        let count = slice_positions(self.length, rank, self.ranks.len());
+        if count == 0 {
+            return Ok(None);
+        }
+        let [k, v, index] = self.ranks[rank]
+            .as_ref()
+            .ok_or_else(|| EngineError("empty Nano MTP owner".into()))?;
+        Ok(Some([
+            k.view(0, count * 512)?,
+            v.view(0, count * 512)?,
+            index.view(0, count * 128)?,
+        ]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,4 +319,58 @@ mod tests {
         tail.store(36, 32, &row(12)).unwrap();
         check(&tail, 36, 33, 1, 12);
     }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn draft_prefix_cannot_restore_a_discarded_suffix() {
+        use tenta_core_types::encoding_code::PLAN_FP16;
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let plan = |encoding| {
+            [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
+                PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, [0; 4])
+            })
+        };
+        let target = plan(PLAN_FP8_E4M3);
+        let draft = plan(PLAN_FP16);
+        let make = |bytes| {
+            NanoMtpCache::allocate(
+                std::slice::from_ref(&card),
+                &[bytes],
+                2,
+                (&target, &target),
+                (&draft, &draft),
+            )
+        };
+        let price = 3 * CLASS_GRANULE;
+        assert!(make(price - 1).is_err());
+        let (mut cache, left) = make(price).unwrap();
+        assert_eq!(left, [0]);
+        assert!(cache.append(1, &[1.; 640]).is_err());
+        cache.append(0, &[1.; 640]).unwrap();
+        cache.append(1, &[2.; 640]).unwrap();
+        cache.truncate(1).unwrap();
+        assert!(cache.truncate(2).is_err());
+        let mut keys = [0; 1024];
+        let mut values = [0; 1024];
+        let mut index = [0; 256];
+        assert!(
+            cache
+                .read_prefix(0, [&mut keys, &mut values, &mut index])
+                .is_err()
+        );
+        assert!(cache.append(1, &[f32::NAN; 640]).is_err());
+        cache.append(1, &[3.; 640]).unwrap();
+        cache
+            .read_prefix(0, [&mut keys, &mut values, &mut index])
+            .unwrap();
+        for (i, value) in [1., 3.].into_iter().enumerate() {
+            let expected = tenta_numerics::nano_cache::mtp_row(&[value; 640]).unwrap();
+            assert_eq!(keys[i * 512..][..512], expected[..512]);
+            assert_eq!(values[i * 512..][..512], expected[512..1024]);
+            assert_eq!(index[i * 128..][..128], expected[1024..]);
+        }
+    }
 }
+
+#[path = "nano_prediction.rs"]
+pub mod prediction;

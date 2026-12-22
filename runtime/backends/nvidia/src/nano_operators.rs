@@ -290,12 +290,16 @@ impl NanoOperators {
             .try_into()
             .map_err(|_| invalid())?;
         let (order, weights) = schedule::expert_route(&scores, bias).ok_or_else(invalid)?;
-        let selected = self.experts.run(
-            id,
-            &order,
-            latent.as_slice().try_into().map_err(|_| invalid())?,
-        )?;
-        let shared = self.products.run(id, row)?;
+        let latent = latent.as_slice().try_into().map_err(|_| invalid())?;
+        let (selected, shared) = if self.weights.buffers.len() > 1 {
+            self.experts
+                .beside(id, &order, latent, || self.products.run(id, row))?
+        } else {
+            (
+                self.experts.run(id, &order, latent)?,
+                self.products.run(id, row)?,
+            )
+        };
         let out = schedule::routed_output(
             &weights,
             &selected.each_ref().map(|r| r.as_slice()),

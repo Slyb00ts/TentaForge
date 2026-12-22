@@ -165,6 +165,19 @@ impl NanoExperts {
         route: &[usize; ROUTES],
         latent: &[f32; EXPERT_WIDTH],
     ) -> Result<[[f32; EXPERT_WIDTH]; ROUTES], EngineError> {
+        self.beside(layer, route, latent, || Ok(()))
+            .map(|(rows, ())| rows)
+    }
+
+    /// Enqueue every expert pair before running independent coordinator
+    /// work. Outstanding peer reads must drain even if that work fails.
+    pub(super) fn beside<T>(
+        &mut self,
+        layer: usize,
+        route: &[usize; ROUTES],
+        latent: &[f32; EXPERT_WIDTH],
+        shared: impl FnOnce() -> Result<T, EngineError>,
+    ) -> Result<([[f32; EXPERT_WIDTH]; ROUTES], T), EngineError> {
         if self.failed || !latent.iter().all(|v| v.is_finite()) {
             return Err("invalid Nano expert pass".into());
         }
@@ -235,6 +248,7 @@ impl NanoExperts {
                 launch(up, u, 0, bytes.len(), *split, *activation)?;
                 launch(down, d, *split, MAX_INPUT, header + activation, *out)?;
             }
+            let independent = shared()?;
             let mut rows = [[0f32; EXPERT_WIDTH]; ROUTES];
             for (rank, _, _, _, _, out, _, _) in packets {
                 let mut bytes = vec![0; out];
@@ -255,7 +269,7 @@ impl NanoExperts {
             if !rows.iter().flatten().all(|v| v.is_finite()) {
                 return Err(EngineError("nonfinite Nano expert result".into()));
             }
-            Ok(rows)
+            Ok((rows, independent))
         })();
         if result.is_err() {
             self.drain();

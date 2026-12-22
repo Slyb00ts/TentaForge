@@ -36,22 +36,21 @@ fn debit(bytes: &[u64], limits: &[u64]) -> Result<Vec<u64>, EngineError> {
         .collect()
 }
 
-/// Only covers target arenas. The caller has already reserved modules, scratch,
-/// recurrence and cache independently. Metadata and its load pins are borrowed
-/// for the opening call only.
-pub struct NanoArenaUpload {
+/// Internal receiver constructed only after pricing the target and seat.
+struct NanoArenaUpload {
     receiver: Receiver,
     address: ContentHash,
 }
 
 impl NanoArenaUpload {
-    pub fn open(
+    fn open_checked<T>(
         context: &ResidentMetadataContext<'_>,
         address: &ContentHash,
         metadata: &[u8],
         cards: &[Arc<Card>],
         limits: &[u64],
-    ) -> Result<(Self, Vec<u64>), EngineError> {
+        check: impl FnOnce(Vec<u64>) -> Result<T, EngineError>,
+    ) -> Result<(Self, T), EngineError> {
         if cards.len() != limits.len()
             || cards.iter().enumerate().any(|(i, c)| {
                 cards[..i]
@@ -73,7 +72,8 @@ impl NanoArenaUpload {
         };
         let mut receiver = NanoUpload::open(context, address, metadata, limits, writer, |layout| {
             let sizes = layout.arena_bytes();
-            remaining = Some(debit(sizes, limits).map_err(|e| e.to_string())?);
+            let left = debit(sizes, limits).map_err(|e| e.to_string())?;
+            remaining = Some(check(left).map_err(|e| e.to_string())?);
             cards
                 .iter()
                 .zip(sizes)
@@ -106,7 +106,7 @@ impl NanoArenaUpload {
         ))
     }
 
-    pub fn put(
+    fn put(
         &mut self,
         component: u32,
         offset: u64,
@@ -118,7 +118,7 @@ impl NanoArenaUpload {
             .map_err(error)
     }
 
-    pub fn finish(self) -> Result<NanoArenas, EngineError> {
+    fn finish(self) -> Result<NanoArenas, EngineError> {
         let (layout, buffers) = self.receiver.finish().map_err(error)?;
         for buffer in &buffers {
             buffer.card().synchronize()?;
@@ -196,3 +196,90 @@ pub use routed::NanoExperts;
 #[path = "nano_operators.rs"]
 mod operators;
 pub use operators::{NanoOperators, NanoSession};
+
+use tenta_device::plugin::repr::PrecisionRoleRepr;
+use tenta_execution_artifact::ExecutionManifest;
+
+/// One serialized target seat. The caller budgets code and staging separately.
+pub struct NanoSeatPlan {
+    pub capacity: usize,
+    pub verification: bool,
+    pub requested: Vec<PrecisionRoleRepr>,
+    pub effective: Vec<PrecisionRoleRepr>,
+}
+
+/// One authenticated transfer and its immutable reservation. No borrowed
+/// model metadata or host pointers survive the opening call.
+pub struct NanoTargetUpload {
+    upload: NanoArenaUpload,
+    plan: NanoSeatPlan,
+    workspace: Vec<u64>,
+    host: u64,
+    remaining: (Vec<u64>, u64),
+}
+
+impl NanoTargetUpload {
+    pub fn open(
+        context: &ResidentMetadataContext<'_>,
+        address: &ContentHash,
+        metadata: &[u8],
+        cards: &[Arc<Card>],
+        limits: &[u64],
+        host: u64,
+        plan: NanoSeatPlan,
+    ) -> Result<Self, EngineError> {
+        let manifest = context.manifest.ok_or("missing Nano target manifest")?;
+        let (upload, (workspace, remaining)) =
+            NanoArenaUpload::open_checked(context, address, metadata, cards, limits, |left| {
+                let remaining = NanoSession::workspace(
+                    manifest,
+                    &left,
+                    host,
+                    plan.capacity,
+                    plan.verification,
+                    (&plan.requested, &plan.effective),
+                )?;
+                Ok((left, remaining))
+            })?;
+        Ok(Self {
+            upload,
+            plan,
+            workspace,
+            host,
+            remaining,
+        })
+    }
+
+    pub fn put(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: &ContentHash,
+    ) -> Result<(), EngineError> {
+        self.upload.put(component, offset, bytes, hash)
+    }
+
+    pub fn finish(
+        self,
+        manifest: &ExecutionManifest,
+    ) -> Result<(NanoSession, Vec<u64>, u64), EngineError> {
+        if manifest.content_address().map_err(error)? != self.upload.address {
+            return Err("wrong Nano target seal address".into());
+        }
+        let weights = Arc::new(self.upload.finish()?);
+        let (session, left, host) = NanoSession::bind(
+            weights,
+            manifest,
+            &self.workspace,
+            self.host,
+            self.plan.capacity,
+            self.plan.verification,
+            (&self.plan.requested, &self.plan.effective),
+        )?;
+        if (left.as_slice(), host) != (self.remaining.0.as_slice(), self.remaining.1) {
+            return Err("Nano target reservation changed at seal".into());
+        }
+        Ok((session, left, host))
+    }
+}

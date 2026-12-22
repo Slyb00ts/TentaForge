@@ -123,7 +123,7 @@ impl NanoSession {
         Ok((left, host))
     }
 
-    pub fn bind(
+    pub(in crate::nano_arena) fn bind(
         weights: Arc<NanoArenas>,
         m: &ExecutionManifest,
         device: &[u64],

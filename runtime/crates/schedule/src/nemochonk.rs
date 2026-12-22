@@ -80,6 +80,13 @@ pub fn read_streams(
     for (out, ((u, v), w)) in result.iter_mut().zip(a.iter().zip(b).zip(c)) {
         *out = x * u + y * v + z * w;
     }
+    normalize_hidden(result, gain)
+}
+
+fn normalize_hidden(mut result: [f32; STREAM_WIDTH], gain: &[f32]) -> Option<[f32; STREAM_WIDTH]> {
+    if gain.len() != STREAM_WIDTH {
+        return None;
+    }
     let energy = result.iter().map(|value| value * value).sum::<f32>();
     if !energy.is_finite() {
         return None;
@@ -186,6 +193,62 @@ pub fn target_hidden<'a, E>(
     )
     .ok_or_else(invalid)
 }
+
+/// Evaluate one Nano proposal row. The first token uses a zero prior. Committed
+/// inputs use the previous target readout. A speculative extension instead
+/// feeds back this function's result until the target verifies the branch.
+/// Discard speculative cache rows and replay committed inputs with target
+/// readouts before resuming. After attention starts an error may have changed
+/// the cache, so the caller must fence the affected state.
+pub fn mtp_hidden<'a, E>(
+    embedding: &[f32],
+    previous: &[f32],
+    gain: impl Fn(&'static str) -> Result<&'a [f32], E>,
+    project: impl FnOnce(&[f32]) -> Result<[f32; STREAM_WIDTH], E>,
+    attend: impl FnOnce(&[f32; STREAM_WIDTH]) -> Result<[f32; STREAM_WIDTH], E>,
+    experts: impl FnOnce(&[f32; STREAM_WIDTH], &[f32; STREAM_WIDTH]) -> Result<[f32; STREAM_WIDTH], E>,
+    invalid: impl Fn() -> E,
+) -> Result<[f32; STREAM_WIDTH], E> {
+    let get = |name| {
+        let values = gain(name)?;
+        if values.len() != STREAM_WIDTH || values.iter().any(|x| !x.is_finite()) {
+            return Err(invalid());
+        }
+        Ok(values)
+    };
+    let mut joined = [0.; 2 * STREAM_WIDTH];
+    let (e, h) = joined.split_at_mut(STREAM_WIDTH);
+    e.copy_from_slice(
+        &normalize_hidden(
+            embedding.try_into().map_err(|_| invalid())?,
+            get("nextn.enorm.weight")?,
+        )
+        .ok_or_else(&invalid)?,
+    );
+    h.copy_from_slice(
+        &normalize_hidden(
+            previous.try_into().map_err(|_| invalid())?,
+            get("nextn.hnorm.weight")?,
+        )
+        .ok_or_else(&invalid)?,
+    );
+    let attention_gain = get("attn_norm.weight")?;
+    let shortcut_gain = get("ffn_pre_exp_norm.weight")?;
+    let shared_gain = get("ffn_norm.weight")?;
+    let output_gain = get("nextn.shared_head_norm.weight")?;
+    let mut residual = project(&joined)?;
+    let query = normalize_hidden(residual, attention_gain).ok_or_else(&invalid)?;
+    let shortcut = normalize_hidden(residual, shortcut_gain).ok_or_else(&invalid)?;
+    for (x, y) in residual.iter_mut().zip(attend(&query)?) {
+        *x += y;
+    }
+    let shared = normalize_hidden(residual, shared_gain).ok_or_else(&invalid)?;
+    for (x, y) in residual.iter_mut().zip(experts(&shared, &shortcut)?) {
+        *x += y;
+    }
+    normalize_hidden(residual, output_gain).ok_or_else(invalid)
+}
+
 /// Restore the routed shortcut after the selected down projections. Each
 /// input is in global gate order. Normalize once after weighting, then
 /// project back to the residual width and add the shared branch.
@@ -229,6 +292,108 @@ pub fn routed_output<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mtp_uses_embedding_first_and_the_pre_attention_shortcut() {
+        let gains = [1.; STREAM_WIDTH];
+        let output = mtp_hidden(
+            &[2.; STREAM_WIDTH],
+            &[-1.; STREAM_WIDTH],
+            |_| Ok(&gains),
+            |input| {
+                let (e, h) = input.split_at(STREAM_WIDTH);
+                assert!(e.iter().all(|&x| x > 0.999 && x < 1.));
+                assert!(h.iter().all(|&x| x < -0.999 && x > -1.));
+                Ok([1.; STREAM_WIDTH])
+            },
+            |query| {
+                assert!(query.iter().all(|&x| x > 0.99));
+                Ok([-2.; STREAM_WIDTH])
+            },
+            |shared, route| {
+                assert!(shared.iter().all(|&x| x < -0.99));
+                assert!(route.iter().all(|&x| x > 0.99));
+                Ok([3.; STREAM_WIDTH])
+            },
+            || (),
+        )
+        .unwrap();
+        assert!(output.iter().all(|&x| x > 0.999 && x < 1.));
+    }
+
+    #[test]
+    fn mtp_refuses_malformed_input_before_state_and_skips_experts_on_failure() {
+        let gains = [1.; STREAM_WIDTH];
+        for bad in [
+            "nextn.enorm.weight",
+            "nextn.hnorm.weight",
+            "attn_norm.weight",
+            "ffn_pre_exp_norm.weight",
+            "ffn_norm.weight",
+            "nextn.shared_head_norm.weight",
+        ] {
+            assert_eq!(
+                mtp_hidden(
+                    &gains,
+                    &gains,
+                    |key| Ok(if key == bad { &[] } else { &gains }),
+                    |_| panic!("projected despite invalid gain"),
+                    |_| panic!(),
+                    |_, _| panic!(),
+                    || "bad gain"
+                ),
+                Err("bad gain")
+            );
+        }
+        let call = |error| {
+            mtp_hidden(
+                &gains,
+                &gains,
+                |_| Ok(&gains),
+                |_| Ok(gains),
+                |_| {
+                    if error {
+                        Err("attention")
+                    } else {
+                        Ok([f32::INFINITY; STREAM_WIDTH])
+                    }
+                },
+                |_, _| panic!("expert ran after failed attention"),
+                || "nonfinite",
+            )
+        };
+        assert_eq!(call(true), Err("attention"));
+        assert_eq!(call(false), Err("nonfinite"));
+    }
+
+    #[test]
+    fn mtp_operator_errors_keep_their_stage() {
+        let v = [1.; STREAM_WIDTH];
+        assert_eq!(
+            mtp_hidden(
+                &v,
+                &v,
+                |_| Ok(&v),
+                |_| Err("projection"),
+                |_| panic!(),
+                |_, _| panic!(),
+                || "bad"
+            ),
+            Err("projection")
+        );
+        assert_eq!(
+            mtp_hidden(
+                &v,
+                &v,
+                |_| Ok(&v),
+                |_| Ok(v),
+                |_| Ok(v),
+                |_, _| Err("experts"),
+                || "bad"
+            ),
+            Err("experts")
+        );
+    }
+
     #[test]
     fn correction_selects_but_never_weights() {
         let mut bias = [0f32; 512];
