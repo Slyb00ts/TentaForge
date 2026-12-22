@@ -113,6 +113,10 @@ pub mod nano_sparse;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod nano_arena;
 
+// the placement and the slot directory of a cached Nano target: no driver, so its tests run on every host
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+mod nano_cache;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod row_staging;
 

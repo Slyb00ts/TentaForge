@@ -4,8 +4,12 @@
 // Example: let weights = upload.finish()?;
 // =============================================================================
 
-use crate::driver::{CLASS_GRANULE, Card, DeviceBuffer, DeviceView};
+use crate::driver::{
+    CLASS_GRANULE, Card, CardInfo, DeviceBuffer, PinnedBuffer, host_available_memory,
+};
 use crate::engine::EngineError;
+use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
+use crate::plugin::runtime_overhead::{registration_growth_bytes, registration_table_bytes};
 use std::sync::Arc;
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
@@ -13,8 +17,9 @@ use tenta_execution_artifact::{
 };
 use tenta_tensor_parallel::nemochonk::{NanoRankLayout, NanoUpload};
 
-type Writer = fn(&mut Vec<DeviceBuffer>, usize, u64, &[u8]) -> Result<(), String>;
-type Receiver = NanoUpload<'static, Vec<DeviceBuffer>, Writer>;
+type Writer = fn(&mut Arenas, usize, u64, &[u8]) -> Result<(), String>;
+type Receiver = NanoUpload<'static, Arenas, Writer>;
+const _: () = assert!(crate::nano_cache::GRANULE == CLASS_GRANULE);
 
 fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError(e.to_string())
@@ -36,6 +41,75 @@ fn debit(bytes: &[u64], limits: &[u64]) -> Result<Vec<u64>, EngineError> {
         .collect()
 }
 
+/// One zeroed allocation whose fill has completed.
+fn zeroed(card: &Arc<Card>, length: u64) -> Result<DeviceBuffer, EngineError> {
+    let size = usize::try_from(length).map_err(error)?;
+    let buffer = card.alloc(size).map_err(error)?;
+    buffer.fill(0).map_err(error)?;
+    card.synchronize().map_err(error)?;
+    Ok(buffer)
+}
+
+/// Destinations of one load. A whole target has one arena per rank. A cached
+/// target has one card, whose arena leaves out the expert banks.
+struct Arenas {
+    buffers: Vec<DeviceBuffer>,
+    experts: Option<ExpertStore>,
+}
+
+/// The expert banks of a cached target. Each is whole in page-locked host
+/// memory. Only an upload writes a bank, so every fill reads authenticated
+/// bytes. `slots` holds a bounded number of experts of every bank on the card,
+/// and only the one `NanoExperts` that binds the target can reach it.
+struct ExpertStore {
+    placement: CachedArenaLayout,
+    slots: Unbound<DeviceBuffer>,
+    banks: Vec<PinnedBuffer>,
+}
+
+impl Arenas {
+    /// Allocate exactly what the placement was priced for.
+    fn cached(card: &Arc<Card>, placement: CachedArenaLayout) -> Result<Self, EngineError> {
+        let resident = zeroed(card, placement.resident)?;
+        let slots = Unbound::new(zeroed(card, placement.cache)?, placement.slots);
+        let mut banks = Vec::with_capacity(placement.banks.len());
+        for bank in &placement.banks {
+            let size = usize::try_from(bank.length).map_err(error)?;
+            banks.push(card.alloc_pinned(size).map_err(error)?);
+        }
+        Ok(Self {
+            buffers: vec![resident],
+            experts: Some(ExpertStore {
+                placement,
+                slots,
+                banks,
+            }),
+        })
+    }
+
+    /// Place one authenticated part. It lies inside one interval of its rank.
+    fn write(&mut self, rank: usize, offset: u64, bytes: &[u8]) -> Result<(), EngineError> {
+        let mut resident = offset;
+        if let Some(store) = &mut self.experts {
+            let home = store.placement.home(offset, bytes.len() as u64);
+            match home.ok_or("Nano write crosses its placement")? {
+                Home::Card(at) => resident = at,
+                Home::Bank(bank, at) => {
+                    let at = usize::try_from(at).map_err(error)?;
+                    return store.banks[bank].copy_in(at, bytes).map_err(error);
+                }
+            }
+        }
+        let at = usize::try_from(resident).map_err(error)?;
+        self.buffers
+            .get(rank)
+            .ok_or("missing Nano rank")?
+            .view(at, bytes.len())
+            .and_then(|view| view.write(bytes))
+            .map_err(error)
+    }
+}
+
 /// Internal receiver constructed only after pricing the target and seat.
 struct NanoArenaUpload {
     receiver: Receiver,
@@ -47,44 +121,17 @@ impl NanoArenaUpload {
         context: &ResidentMetadataContext<'_>,
         address: &ContentHash,
         metadata: &[u8],
-        cards: &[Arc<Card>],
         limits: &[u64],
-        check: impl FnOnce(Vec<u64>) -> Result<T, EngineError>,
+        allocate: impl FnOnce(&NanoRankLayout) -> Result<(Arenas, T), EngineError>,
     ) -> Result<(Self, T), EngineError> {
-        if cards.len() != limits.len()
-            || cards.iter().enumerate().any(|(i, c)| {
-                cards[..i]
-                    .iter()
-                    .any(|other| other.info().ordinal == c.info().ordinal)
-            })
-        {
-            return Err("invalid Nano arena card set".into());
-        }
-        let mut remaining = None;
-        let writer: Writer = |destinations, rank, offset, bytes| {
-            let at = usize::try_from(offset).map_err(|e| e.to_string())?;
-            destinations
-                .get(rank)
-                .ok_or("missing Nano rank")?
-                .view(at, bytes.len())
-                .and_then(|view| view.write(bytes))
-                .map_err(|e| e.to_string())
+        let mut price = None;
+        let writer: Writer = |arenas, rank, offset, bytes| {
+            arenas.write(rank, offset, bytes).map_err(|e| e.to_string())
         };
         let mut receiver = NanoUpload::open(context, address, metadata, limits, writer, |layout| {
-            let sizes = layout.arena_bytes();
-            let left = debit(sizes, limits).map_err(|e| e.to_string())?;
-            remaining = Some(check(left).map_err(|e| e.to_string())?);
-            cards
-                .iter()
-                .zip(sizes)
-                .map(|(card, &length)| {
-                    let size = usize::try_from(length).map_err(|e| e.to_string())?;
-                    let buffer = card.alloc(size).map_err(|e| e.to_string())?;
-                    buffer.fill(0).map_err(|e| e.to_string())?;
-                    card.synchronize().map_err(|e| e.to_string())?;
-                    Ok(buffer)
-                })
-                .collect()
+            let (arenas, charge) = allocate(layout).map_err(|e| e.to_string())?;
+            price = Some(charge);
+            Ok(arenas)
         })
         .map_err(error)?;
         for (i, piece) in metadata.chunks(MAX_CHUNK_BYTES).enumerate() {
@@ -102,7 +149,7 @@ impl NanoArenaUpload {
                 address: address.clone(),
                 receiver: receiver.into_payload().map_err(error)?,
             },
-            remaining.ok_or("missing Nano arena price")?,
+            price.ok_or("missing Nano arena price")?,
         ))
     }
 
@@ -119,23 +166,27 @@ impl NanoArenaUpload {
     }
 
     fn finish(self) -> Result<NanoArenas, EngineError> {
-        let (layout, buffers) = self.receiver.finish().map_err(error)?;
+        let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
         for buffer in &buffers {
             buffer.card().synchronize()?;
         }
         Ok(NanoArenas {
             layout,
             buffers,
+            experts,
             address: self.address,
         })
     }
 }
 
-/// Only a complete, authenticated load can expose a rank-local view.
+/// Only a complete, authenticated load can expose a rank-local view. The
+/// layout addresses logical arenas. A cached target keeps those addresses, and
+/// `home` alone knows where their bytes stand.
 pub struct NanoArenas {
     layout: NanoRankLayout,
     address: ContentHash,
     buffers: Vec<DeviceBuffer>,
+    experts: Option<ExpertStore>,
 }
 
 impl NanoArenas {
@@ -145,36 +196,60 @@ impl NanoArenas {
 
     /// Copy an authenticated interval without granting write access to weights.
     pub fn read(&self, span: u32, offset: u64, output: &mut [u8]) -> Result<usize, EngineError> {
-        let (rank, view) = self.view(span, offset, output.len())?;
-        view.read(output)?;
-        Ok(rank)
-    }
-
-    fn view(
-        &self,
-        span: u32,
-        offset: u64,
-        length: usize,
-    ) -> Result<(usize, DeviceView<'_>), EngineError> {
         let (rank, local, available) = self.layout.locate(span, offset).map_err(error)?;
+        let length = output.len();
         if length == 0 || length as u64 > available {
             return Err("Nano view crosses a rank cut".into());
         }
-        Ok((
-            rank,
-            self.buffers[rank].view(usize::try_from(local).map_err(error)?, length)?,
-        ))
+        match self.home(local, length as u64)? {
+            Home::Card(at) => {
+                let at = usize::try_from(at).map_err(error)?;
+                self.buffers[rank].view(at, length)?.read(output)?;
+            }
+            Home::Bank(bank, at) => {
+                let at = usize::try_from(at).map_err(error)?;
+                let bytes = self
+                    .experts
+                    .as_ref()
+                    .and_then(|store| store.banks[bank].as_slice().get(at..)?.get(..length))
+                    .ok_or("Nano view leaves its expert bank")?;
+                output.copy_from_slice(bytes);
+            }
+        }
+        Ok(rank)
+    }
+
+    /// Where a range of one rank's logical arena stands.
+    fn home(&self, local: u64, length: u64) -> Result<Home, EngineError> {
+        match &self.experts {
+            None => Ok(Home::Card(local)),
+            Some(store) => store
+                .placement
+                .home(local, length)
+                .ok_or_else(|| "Nano view crosses its placement".into()),
+        }
+    }
+
+    /// Rank, buffer offset and byte count of a whole tensor that a kernel
+    /// reads from its rank's arena. A cached expert bank is not one.
+    fn resident(&self, span: u32, start: u64, rows: u64) -> Result<(usize, u64, u64), EngineError> {
+        let (rank, local, bytes) = self
+            .layout
+            .locate_rows(span, start, 0, rows)
+            .map_err(error)?;
+        match self.home(local, bytes)? {
+            Home::Card(at) => Ok((rank, at, bytes)),
+            Home::Bank(..) => Err("Nano expert bank is not resident".into()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "reads the retained Nano Q3 target"]
-    fn manifest_reservation_checks_every_rank_and_host_before_upload() {
-        use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
-        use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
+    use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
+
+    fn retained_target() -> OriginalModelProduction {
         let path = std::path::Path::new(tenta_test_models::path(
             "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
         ));
@@ -191,7 +266,11 @@ mod tests {
             path,
             &schema
         ));
-        let manifest = original.produced().unwrap().manifest();
+        original
+    }
+
+    fn seat(capacity: usize) -> NanoSeatPlan {
+        use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
         let modes = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
             PrecisionRoleRepr::request(
                 role,
@@ -200,12 +279,66 @@ mod tests {
                 [0; 4],
             )
         });
-        let mut plan = NanoSeatPlan {
+        NanoSeatPlan {
             requested: modes.to_vec(),
             effective: modes.to_vec(),
-            capacity: 128,
+            capacity,
             verification: true,
+        }
+    }
+
+    /// The figures are those of the measured 182-slot run, except that the
+    /// metadata now stays on the card and the page tables carry their bound.
+    #[test]
+    #[ignore = "reads the retained Nano Q3 target"]
+    fn a_cached_target_is_priced_to_the_byte_and_refused_one_short() {
+        let original = retained_target();
+        let manifest = original.produced().unwrap().manifest();
+        let card = CardInfo {
+            ordinal: 0,
+            name: String::new(),
+            compute_capability: (8, 6),
+            multiprocessors: 82,
+            total_memory: 24 << 30,
+            pci_domain: 0,
+            pci_bus: 1,
+            pci_device: 0,
+            integrated: false,
         };
+        let seen = |visible, slots, card: &CardInfo, limit, host| {
+            let seat = seat(512);
+            NanoCachedPlan { seat, slots }.required_bytes(manifest, card, visible, limit, host)
+        };
+        let price = |slots, card: &CardInfo, limit, host| seen(1, slots, card, limit, host);
+        let (device, host) = price(182, &card, u64::MAX, u64::MAX).unwrap();
+        assert_eq!((device, host), (20_755_513_344, 45_489_375_228));
+        assert_eq!(price(182, &card, device, host).unwrap(), (device, host));
+        assert!(price(182, &card, device - 1, host).is_err());
+        assert!(price(182, &card, device, host - 1).is_err());
+        assert!(price(183, &card, device, u64::MAX).is_err());
+        assert!(price(10, &card, device, host).unwrap().0 < device);
+        for slots in [0, 9, 513] {
+            assert!(price(slots, &card, u64::MAX, u64::MAX).is_err());
+        }
+        // Another visible card would owe page tables that nobody has priced.
+        for visible in [0, 2, 4] {
+            assert!(seen(visible, 182, &card, u64::MAX, u64::MAX).is_err());
+        }
+        // No measured page tables, then one memory for both allowances.
+        let mut other = card.clone();
+        other.compute_capability = (8, 9);
+        assert!(price(182, &other, u64::MAX, u64::MAX).is_err());
+        let mut other = card;
+        other.integrated = true;
+        assert!(price(182, &other, u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    #[ignore = "reads the retained Nano Q3 target"]
+    fn manifest_reservation_checks_every_rank_and_host_before_upload() {
+        let original = retained_target();
+        let manifest = original.produced().unwrap().manifest();
+        let mut plan = seat(128);
         for ranks in [1, 2, 4] {
             let (limits, host) = plan
                 .required_bytes(manifest, &vec![u64::MAX; ranks], u64::MAX)
@@ -257,6 +390,17 @@ pub use routed::NanoExperts;
 mod operators;
 pub use operators::{NanoOperators, NanoSession};
 
+/// Every loaded form is `Send` and `Sync`. A part that is only `Send`, such as
+/// the stream of a cached target, must not take either away from callers.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<NanoSession>();
+    shared::<NanoOperators>();
+    shared::<NanoExperts>();
+    shared::<NanoArenas>();
+    shared::<NanoTargetUpload>();
+};
+
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_execution_artifact::ExecutionManifest;
 
@@ -306,6 +450,135 @@ impl NanoSeatPlan {
     }
 }
 
+/// An explicit request to run a target from one card that holds only `slots`
+/// experts of every bank, with all banks page-locked on the host. The process
+/// must see no other card, because each card would pay for those banks. Nothing
+/// selects this form for a caller, and a refusal never becomes another form.
+pub(crate) struct NanoCachedPlan {
+    pub(crate) seat: NanoSeatPlan,
+    pub(crate) slots: usize,
+}
+
+/// One price of a cached target and its seat, and the placement it pays for.
+struct CachedPrice {
+    placement: CachedArenaLayout,
+    workspace: (Vec<u64>, u64),
+    remaining: (Vec<u64>, u64),
+    charge: (u64, u64),
+}
+
+impl NanoCachedPlan {
+    /// Device and host bytes of the target and its seat on one card: resident
+    /// weights and metadata, slots, the page tables of the page-locked banks,
+    /// the banks themselves, their directories and the decoded vectors.
+    /// Refuse if an allowance is too small, or if `visible`, the number of
+    /// cards that the driver shows this process, is not one. As for a whole
+    /// target, modules, driver overhead and transfer buffers belong to the
+    /// caller, nothing is allocated, and an upload repeats the checks with
+    /// verified metadata.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no serving road requests a cached target yet")
+    )]
+    pub(crate) fn required_bytes(
+        &self,
+        manifest: &ExecutionManifest,
+        card: &CardInfo,
+        visible: u32,
+        limit: u64,
+        host: u64,
+    ) -> Result<(u64, u64), EngineError> {
+        let layout = NanoRankLayout::new(manifest, &[u64::MAX]).map_err(error)?;
+        let price = self.price(manifest, &layout, card, visible, limit, host)?;
+        Ok(price.charge)
+    }
+
+    /// The dry run and the upload share this price. The layout gives logical
+    /// addresses only, so the allowances are checked here and nowhere else.
+    fn price(
+        &self,
+        manifest: &ExecutionManifest,
+        layout: &NanoRankLayout,
+        card: &CardInfo,
+        visible: u32,
+        limit: u64,
+        host: u64,
+    ) -> Result<CachedPrice, EngineError> {
+        sole_card(visible)?;
+        let &[total] = layout.arena_bytes() else {
+            return Err("a cached Nano target takes exactly one card".into());
+        };
+        if card.integrated {
+            return Err("a cached Nano target needs separate card and host memory".into());
+        }
+        let tensors = manifest.tensors.iter().map(|t| {
+            let experts = t.name.ends_with("_exps.weight");
+            (t.span, t.offset, t.length, experts)
+        });
+        let sections = manifest
+            .sections
+            .iter()
+            .map(|s| (s.span, s.offset, s.length, false));
+        let mut intervals = Vec::new();
+        for (span, offset, length, experts) in tensors.chain(sections) {
+            let (_, start, available) = layout.locate(span, offset).map_err(error)?;
+            if available != length {
+                return Err("Nano interval crosses a rank cut".into());
+            }
+            intervals.push(Interval {
+                start,
+                length,
+                experts,
+            });
+        }
+        let placement = CachedArenaLayout::new(total, intervals, self.slots)?;
+        let banks = || placement.banks.iter().map(|bank| bank.length);
+        // A zero means that nobody measured this architecture's page tables.
+        if registration_table_bytes(Some(card.compute_capability), banks(), 0) == 0 {
+            return Err("unmeasured page tables of page-locked memory on this card".into());
+        }
+        // The bound holds whatever else the process has registered. It is
+        // owed once, because this card is the only one the process sees.
+        let tables = registration_growth_bytes(banks());
+        let (device, vectors) = placement.debit(limit, host, tables)?;
+        let workspace = (vec![device], vectors);
+        let remaining = NanoSession::workspace(
+            manifest,
+            &workspace.0,
+            workspace.1,
+            self.seat.capacity,
+            self.seat.verification,
+            (&self.seat.requested, &self.seat.effective),
+        )?;
+        let charge = remaining
+            .0
+            .first()
+            .and_then(|&left| limit.checked_sub(left))
+            .zip(host.checked_sub(remaining.1))
+            .ok_or("cached Nano reservation exceeds its allowances")?;
+        Ok(CachedPrice {
+            placement,
+            workspace,
+            remaining,
+            charge,
+        })
+    }
+}
+
+/// Refuse a charge that the card or the host cannot hold now. Page-locked
+/// memory is never reclaimed, so an unknown host figure is a refusal too.
+fn physical_room(card: &Card, (device, host): (u64, u64)) -> Result<(), EngineError> {
+    let free = card.free_memory()?;
+    let available = host_available_memory().ok_or("unknown host memory for Nano experts")?;
+    if free < device || available < host {
+        return Err(EngineError(format!(
+            "no room for a cached Nano target: {free} of {device} card bytes, \
+             {available} of {host} host bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// One authenticated transfer and its immutable reservation. No borrowed
 /// model metadata or host pointers survive the opening call.
 pub struct NanoTargetUpload {
@@ -327,8 +600,19 @@ impl NanoTargetUpload {
         plan: NanoSeatPlan,
     ) -> Result<Self, EngineError> {
         let manifest = context.manifest.ok_or("missing Nano target manifest")?;
+        if cards.len() != limits.len()
+            || cards.iter().enumerate().any(|(i, c)| {
+                cards[..i]
+                    .iter()
+                    .any(|other| other.info().ordinal == c.info().ordinal)
+            })
+        {
+            return Err("invalid Nano arena card set".into());
+        }
         let (upload, (workspace, remaining)) =
-            NanoArenaUpload::open_checked(context, address, metadata, cards, limits, |left| {
+            NanoArenaUpload::open_checked(context, address, metadata, limits, |layout| {
+                let sizes = layout.arena_bytes();
+                let left = debit(sizes, limits)?;
                 let remaining = NanoSession::workspace(
                     manifest,
                     &left,
@@ -337,13 +621,54 @@ impl NanoTargetUpload {
                     plan.verification,
                     (&plan.requested, &plan.effective),
                 )?;
-                Ok((left, remaining))
+                let mut buffers = Vec::with_capacity(cards.len());
+                for (card, &length) in cards.iter().zip(sizes) {
+                    buffers.push(zeroed(card, length)?);
+                }
+                let arenas = Arenas {
+                    buffers,
+                    experts: None,
+                };
+                Ok((arenas, (left, remaining)))
             })?;
         Ok(Self {
             upload,
             plan,
             workspace,
             host,
+            remaining,
+        })
+    }
+
+    /// `open` for an explicit cached plan on the only card that the process
+    /// sees. The whole charge is checked against both allowances, then against
+    /// what the card and the host have free, before the first allocation.
+    /// `finish` binds the seat against the same price.
+    #[expect(dead_code, reason = "no serving road requests a cached target yet")]
+    pub(crate) fn open_cached(
+        context: &ResidentMetadataContext<'_>,
+        address: &ContentHash,
+        metadata: &[u8],
+        card: &Arc<Card>,
+        limit: u64,
+        host: u64,
+        plan: NanoCachedPlan,
+    ) -> Result<Self, EngineError> {
+        let manifest = context.manifest.ok_or("missing Nano target manifest")?;
+        let visible = card.driver().device_count()?;
+        // The layout holds logical addresses, so its own limit is open.
+        let (upload, (workspace, remaining)) =
+            NanoArenaUpload::open_checked(context, address, metadata, &[u64::MAX], |layout| {
+                let price = plan.price(manifest, layout, card.info(), visible, limit, host)?;
+                physical_room(card, price.charge)?;
+                let arenas = Arenas::cached(card, price.placement)?;
+                Ok((arenas, (price.workspace, price.remaining)))
+            })?;
+        Ok(Self {
+            upload,
+            plan: plan.seat,
+            workspace: workspace.0,
+            host: workspace.1,
             remaining,
         })
     }

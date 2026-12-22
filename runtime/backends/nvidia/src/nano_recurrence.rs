@@ -69,10 +69,7 @@ impl Recurrence {
                 .find(|t| t.name == key)
                 .ok_or("missing Nano convolution")?;
             let g = t.nano_row_geometry().map_err(error)?;
-            let (rank, start, len) = weights
-                .layout
-                .locate_rows(t.span, t.offset, 0, g.rows)
-                .map_err(error)?;
+            let (rank, start, len) = weights.resident(t.span, t.offset, g.rows)?;
             if rank != 0
                 || len != t.length
                 || g.columns != 4

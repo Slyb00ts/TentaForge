@@ -232,9 +232,7 @@ impl NanoFeedForward {
             {
                 return Err("invalid Nano projection shape".into());
             }
-            let (rank, start, bytes) = layout
-                .locate_rows(t.span, t.offset, 0, g.rows)
-                .map_err(|e| EngineError(e.to_string()))?;
+            let (rank, start, bytes) = arenas.resident(t.span, t.offset, g.rows)?;
             if rank != 0
                 || bytes != t.length
                 || start

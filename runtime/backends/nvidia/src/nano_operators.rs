@@ -55,10 +55,7 @@ impl Lookup {
             .find(|t| t.name == "token_embd.weight")
             .ok_or("missing Nano embedding")?;
         let g = t.nano_row_geometry().map_err(error)?;
-        let (rank, start, len) = weights
-            .layout
-            .locate_rows(t.span, t.offset, 0, g.rows)
-            .map_err(error)?;
+        let (rank, start, len) = weights.resident(t.span, t.offset, g.rows)?;
         if rank != 0 || len != t.length || g.columns != WIDTH as u64 {
             return Err("invalid Nano embedding placement".into());
         }

@@ -9,6 +9,7 @@ use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{down_descriptors, experts, nano_up, pack_experts};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
+use crate::nano_cache::MIN_SLOTS as ROUTES;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
@@ -17,27 +18,97 @@ use tenta_tensor_parallel::{nemochonk::expert_dispatch, partition::floor_partiti
 
 const EXPERT_WIDTH: usize = 768;
 const INNER: usize = 4096;
-const ROUTES: usize = 10;
 const HEADER: usize = 16;
 const MAX_INPUT: usize = 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH + 4 * ROUTES * INNER;
 const MAX_RESULT: usize = ROUTES * 4 * EXPERT_WIDTH;
 pub(super) const WORK: usize = MAX_INPUT + MAX_RESULT;
 
+/// `offset` and `bytes` name what a launch indexes: a rank's whole share of
+/// the bank, or its slots when `source` names the host copy behind them.
 struct Bank {
     code: u32,
     offset: usize,
     bytes: usize,
+    source: Option<Source>,
     function: Arc<LoadedKernel>,
     table: Option<Arc<DeviceBuffer>>,
+}
+/// A page-locked bank and the bytes of one expert in it.
+struct Source {
+    bank: usize,
+    stride: usize,
 }
 struct Rank {
     layers: BTreeMap<usize, [Bank; 2]>,
     work: DeviceBuffer,
 }
 
+/// The expert slots of a cached target and the stream that fills them. The
+/// stream is of the blocking kind, so a fill runs after the launches queued
+/// before it and before the launches queued behind. It is `Send` but not
+/// `Sync`. The mutex gives `Sync` back to the types that hold it, and is never
+/// locked, because only an exclusive borrow reaches the stream. The stream
+/// comes first: it waits for queued fills when it drops, before the slots go.
+struct Cache {
+    stream: std::sync::Mutex<crate::driver::Stream>,
+    slots: crate::nano_cache::Bound<DeviceBuffer>,
+}
+
+impl Cache {
+    /// Take the slots of a cached target for good. A whole target has none.
+    fn bind(arenas: &NanoArenas) -> Result<Option<Self>, EngineError> {
+        let Some(store) = &arenas.experts else {
+            return Ok(None);
+        };
+        let layers = (0..tenta_core_types::ModelShape::nemochonk_nano().layers)
+            .filter(|&layer| nemochonk_branches(layer).is_some_and(|(_, branch)| branch == 2));
+        let slots = store
+            .slots
+            .bind(layers)
+            .ok_or("Nano expert slots are already bound")?;
+        let stream = slots
+            .memory()
+            .card()
+            .create_stream(crate::driver::StreamKind::blocking())?;
+        Ok(Some(Self {
+            stream: std::sync::Mutex::new(stream),
+            slots,
+        }))
+    }
+
+    /// Queue both banks of every expert that the pending pass misses.
+    fn fill(
+        &mut self,
+        hosts: &[crate::driver::PinnedBuffer],
+        pair: [&Bank; 2],
+    ) -> Result<(), EngineError> {
+        let stream: &crate::driver::Stream = self
+            .stream
+            .get_mut()
+            .map_err(|_| "poisoned Nano fill stream")?;
+        let fills = self.slots.fills().ok_or("no pending Nano expert pass")?;
+        for fill in fills {
+            for bank in pair {
+                let source = bank
+                    .source
+                    .as_ref()
+                    .ok_or("no host copy of a Nano expert bank")?;
+                self.slots
+                    .memory()
+                    .view(bank.offset + fill.slot * source.stride, source.stride)?
+                    .write_async(&hosts[source.bank], fill.expert * source.stride, stream)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One synchronous row. Outputs retain gate order and have not yet been
 /// weighted. Module residency is outside the supplied per-card allowances.
+/// The cache comes first: its stream waits for queued fills when it drops,
+/// and only then may the arenas release the banks that those fills read.
 pub struct NanoExperts {
+    cache: Option<Cache>,
     arenas: Arc<NanoArenas>,
     ranks: Vec<Rank>,
     failed: bool,
@@ -64,6 +135,8 @@ impl NanoExperts {
         {
             return Err("unbound Nano experts".into());
         }
+        // First, so that a second binding is refused before it has any effect.
+        let cache = Cache::bind(&arenas)?;
         let mut left = allowances.to_vec();
         let mut ranks = Vec::new();
         let registry = NumericRegistry::with_standard_formats().map_err(super::error)?;
@@ -110,6 +183,22 @@ impl NanoExperts {
                     if owner != rank {
                         return Err("wrong expert owner".into());
                     }
+                    let (start, length, source) = match &arenas.experts {
+                        None => (start, length, None),
+                        Some(store) => {
+                            let slots = store.placement.slots as u64;
+                            let index = store
+                                .placement
+                                .bank(start, length)
+                                .ok_or("unplaced Nano expert bank")?;
+                            let bank = &store.placement.banks[index];
+                            let source = Source {
+                                bank: index,
+                                stride: usize::try_from(bank.stride).map_err(super::error)?,
+                            };
+                            (bank.base, bank.stride * slots, Some(source))
+                        }
+                    };
                     let code = shape.ggml_type;
                     let image = if up {
                         nano_up(target, code, true)
@@ -138,6 +227,7 @@ impl NanoExperts {
                         code,
                         offset: usize::try_from(start).map_err(super::error)?,
                         bytes: usize::try_from(length).map_err(super::error)?,
+                        source,
                         function,
                         table,
                     })
@@ -151,6 +241,7 @@ impl NanoExperts {
         }
         Ok((
             Self {
+                cache,
                 arenas,
                 ranks,
                 failed: false,
@@ -196,6 +287,14 @@ impl NanoExperts {
                 .ok_or("no Nano expert bank for layer")?;
             let n = list.len();
             let ids = list.iter().map(|j| j.local_expert).collect::<Vec<_>>();
+            // The kernels index slots exactly as they index a whole bank.
+            let ids = match &mut self.cache {
+                Some(cache) => cache
+                    .slots
+                    .plan(layer, &ids)
+                    .ok_or("no slot for a selected Nano expert")?,
+                None => ids,
+            };
             let header = HEADER * n;
             let split = header + 4 * EXPERT_WIDTH;
             let mut bytes = vec![0; split + header];
@@ -227,10 +326,17 @@ impl NanoExperts {
             for (rank, bytes, split, header, activation, out, u, d) in packets.iter().rev() {
                 let local = &self.ranks[*rank];
                 let [up, down] = &local.layers[&layer];
+                if let (Some(cache), Some(store)) = (&mut self.cache, &self.arenas.experts) {
+                    cache.fill(&store.banks, [up, down])?;
+                }
+                let indexed = match &self.cache {
+                    Some(cache) => cache.slots.memory(),
+                    None => &self.arenas.buffers[*rank],
+                };
                 local.work.view(0, bytes.len())?.write(bytes)?;
                 let launch =
                     |bank: &Bank, grid: &LaunchConfig, x, y, n, m| -> Result<(), EngineError> {
-                        let weights = self.arenas.buffers[*rank].view(bank.offset, bank.bytes)?;
+                        let weights = indexed.view(bank.offset, bank.bytes)?;
                         let input = local.work.view(x, n)?;
                         let output = local.work.view(y, m)?;
                         let width = if x == 0 { EXPERT_WIDTH } else { INNER };
@@ -276,6 +382,9 @@ impl NanoExperts {
         if result.is_err() {
             self.drain();
         } else {
+            if let Some(cache) = &mut self.cache {
+                cache.slots.commit();
+            }
             self.failed = false;
         }
         result
