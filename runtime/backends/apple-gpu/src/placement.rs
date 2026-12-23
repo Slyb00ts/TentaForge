@@ -588,6 +588,9 @@ pub fn kv_block_bytes(
     key_encoding: u32,
     value_encoding: u32,
 ) -> AppleResult<KvBlockBytesRepr> {
+    if crate::nano_price::is_nano(shape) {
+        return crate::nano_price::kv_block_bytes(key_encoding, value_encoding);
+    }
     // a layout of no size is refused by the shared sentence, never priced by its widest figures
     if let Some((shape, _)) =
         crate::placement::program_block_of(shape).map_err(AppleRefusal::PlacementUnanswered)?
@@ -1267,6 +1270,10 @@ pub(crate) fn seat_plan(
         .and_then(|bytes| bytes.checked_mul(blocks.cache_layers))
         .ok_or(unanswered("a pool block past sixty-four bits"))?;
     let fitted = |budget: u64| -> AppleResult<u64> {
+        if crate::nano_price::is_nano(shape) {
+            let room = budget.saturating_sub(headroom);
+            return crate::nano_price::fitted_blocks(room, seats, page, window_blocks);
+        }
         if let Some(family) = crate::encoder_layout::EncoderFamily::of(shape) {
             // **An encoder's caches hold one input whatever the seats** (`pass_pool_blocks`): the
             // budget holds its whole list, caches included, or no pool fits.
@@ -1620,6 +1627,10 @@ pub fn one_budget_seat_record_buffers(
     verifies: bool,
     state_f32: bool,
 ) -> Option<Vec<u64>> {
+    // NemoChonk Nano's engine verifies nothing, and its state has one width
+    if crate::nano_price::is_nano(shape) {
+        return Some(crate::nano_price::state_buffers());
+    }
     let (widths, attention_layers) = hybrid_widths_of(shape)?;
     let recurrent_layers = shape.layers.checked_sub(attention_layers)?;
     let (places, replay) = stream_seat_places(shape, attention_layers)?;
@@ -1936,6 +1947,9 @@ fn working_set_and_parts_of(
     page: u64,
     stream: Option<&StreamHeld>,
 ) -> AppleResult<(WorkingSetRepr, tenta_pool_runtime::WorkingParts)> {
+    if crate::nano_price::is_nano(shape) {
+        return crate::nano_price::working_set(mode, seats, page);
+    }
     let past_sixty_four =
         || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
     let mut buffers = engine_buffers(shape, seats, positions, chunk)?;

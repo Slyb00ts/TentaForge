@@ -7151,7 +7151,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
     ) -> PluginResult<KvBlockBytesRepr> {
         let function = GroupFunction::GetKvBlockBytes;
         self.admit_placement_word(function, device)?;
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         if !KvBlockBytesRepr::defines(key_encoding) || !KvBlockBytesRepr::defines(value_encoding) {
             return Err(PluginRefusal::MalformedBuffer { function });
         }
@@ -7224,7 +7224,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
     ) -> PluginResult<WorkingSetRepr> {
         let function = GroupFunction::PlanWorkingSetBytes;
         self.admit_placement_word(function, device)?;
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         crate::plugin::hosting::admit_working_set_artifacts(manifest, metadata, function)?;
         admit_working_set_frame(
             function,
@@ -7363,7 +7363,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         // The placement words' preamble, which is generic in its function: the capability and the
         // phase, the handle, and a device this client opened.
         self.admit_placement_word(function, device)?;
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         crate::plugin::hosting::admit_window_manifest(manifest, manifest_hash)?;
         if slots == 0 {
             return Err(PluginRefusal::MalformedBuffer { function });

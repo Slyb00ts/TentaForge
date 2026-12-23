@@ -56,8 +56,8 @@ use kv_budget::hold_promise_and_ring;
 pub(crate) use kv_budget::{
     AMD_EXTENTS, ClaimRoom, ImportFit, ImportRoom, ImportRoomShort, KvStoreAt, LedgerShare,
     PoolNeverHolds, PoolRoomShort, RegionsKept, StepRefused, budget_cache, group_store_share,
-    hold_group_map, kv_store_at_line, kv_store_line, mapping_refusal_of, rewinding_store_bytes,
-    settle_group_map, step_refused,
+    hold_group_map, kv_store_at_line, kv_store_line, mapping_refusal_of, pool_account,
+    rewinding_store_bytes, settle_group_map, step_refused,
 };
 use record_layout::RecordLayout;
 use state_records::StateRecords;
@@ -6732,6 +6732,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoIndex
         | Program::NanoProduct
         | Program::NanoProductTiles
+        | Program::NanoExpertTiles
+        | Program::NanoWideTiles
         | Program::DeltaRule
         | Program::DeltaRuleSigmoid
         | Program::DeltaRuleF16

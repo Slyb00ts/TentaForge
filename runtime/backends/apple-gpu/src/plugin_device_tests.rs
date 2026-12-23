@@ -498,6 +498,9 @@ fn every_offered_new_work_function_is_refused_while_draining() {
     // Group 41 (ADR-0013 amendments of ABI 44 and 70) and group 48 (ABI 72).
     let chained = tables.chained_greedy.table;
     let chunk_run = tables.prompt_chunk_run.table;
+    // Groups 50 (ABI 78 and 79) and 51 (ABI 87).
+    let side_rows = tables.step_side_rows.table;
+    let speech_patches = tables.speech_patches.table;
     let (backend, device) = raw_opened();
     let mut allocation = 0_u64;
     assert_eq!(
@@ -1395,6 +1398,55 @@ fn every_offered_new_work_function_is_refused_while_draining() {
                     &raw mut completed,
                 )
             }
+            // ABI group 50: a step's side rows are its input, staged before it or behind it.
+            GroupFunction::StageSideRows | GroupFunction::StageSideRowsBehind => {
+                let steps = [tenta_device::plugin::repr::BatchedStepRepr {
+                    struct_size: std::mem::size_of::<tenta_device::plugin::repr::BatchedStepRepr>(),
+                    slot: 0,
+                    token: 1,
+                    position: 0,
+                }];
+                let bytes = [0_u8; 1];
+                let staged = tenta_device::plugin::repr::StepSideRowsRepr {
+                    struct_size: std::mem::size_of::<tenta_device::plugin::repr::StepSideRowsRepr>(
+                    ),
+                    rows: SliceRepr::of(&steps),
+                    bytes: SliceRepr::of(&bytes),
+                    heads: 1,
+                    row_bytes: 1,
+                };
+                if function == GroupFunction::StageSideRows {
+                    (side_rows.stage_side_rows.expect("f"))(&seat_context, &staged)
+                } else {
+                    (side_rows.stage_side_rows_behind.expect("f"))(&seat_context, 1, &staged)
+                }
+            }
+            // ABI group 51: a reference, a prompt and a patch are new work, each refused before its rows are read.
+            GroupFunction::EncodeReference => {
+                let samples = [0.0_f32; 1];
+                let mut latents = [0.0_f32; 1];
+                let mut patches = 0_u64;
+                (speech_patches.encode_reference.expect("f"))(
+                    ModelHandle::NULL,
+                    &model_context,
+                    SliceRepr::of(&samples),
+                    tenta_device::plugin::repr::MutSliceRepr::of(&mut latents),
+                    &raw mut patches,
+                )
+            }
+            GroupFunction::PrefillSpeech => (speech_patches.prefill_speech.expect("f"))(
+                tenta_device::plugin::repr::ExecutableHandle::NULL,
+                &seat_context,
+                SliceRepr::empty(),
+                tenta_device::plugin::repr::MutSliceRepr::empty(),
+            ),
+            GroupFunction::StepSpeechRows => (speech_patches.step_speech_rows.expect("f"))(
+                tenta_device::plugin::repr::ExecutableHandle::NULL,
+                &seat_context,
+                SliceRepr::empty(),
+                SliceRepr::empty(),
+                tenta_device::plugin::repr::MutSliceRepr::empty(),
+            ),
             other => panic!("{other} is offered new work this test does not drive"),
         }
     };

@@ -193,16 +193,16 @@ use super::{
     mxfp4_gemm_f16_t16_program, mxfp4_gemm_f16_t32_program, mxfp4_gemm_f16_t48_program,
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
-    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program, nano_index_program,
-    nano_partial_program, nano_product_program, nano_product_tiles_program,
-    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
-    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
-    phase_bf16_gemm_f16_t1_program, phase_conv_causal_program, phase_elementwise_program,
-    phase_exchange_flags_program, phase_moe_route_e256_shared_program,
-    phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
-    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
-    phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
-    prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
+    mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program,
+    nano_expert_tiles_program, nano_index_program, nano_partial_program, nano_product_program,
+    nano_product_tiles_program, nano_wide_tiles_program, nucleus_sampling_program,
+    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
+    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
+    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
+    phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
+    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
+    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
+    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
     q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
@@ -2670,6 +2670,12 @@ pub(super) fn build_nano_product(emitter: Emitter) -> Result<NativeModule, Emitt
 }
 pub(super) fn build_nano_product_tiles(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_product_tiles_spec())
+}
+pub(super) fn build_nano_expert_tiles(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_expert_tiles_spec())
+}
+pub(super) fn build_nano_wide_tiles(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_wide_tiles_spec())
 }
 
 pub(super) fn build_delta_rule(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -6979,6 +6985,38 @@ fn nano_product_tiles_spec() -> ModuleSpec {
         program: nano_product_tiles_program().to_vec(),
     }
 }
+/// Four rows of an expert's matrix over eight or sixteen token rows a wave, in the same registers.
+fn nano_expert_tiles_spec() -> ModuleSpec {
+    let mut source_bytes = [0; 24];
+    source_bytes[..16].copy_from_slice(b"gfx1201-nanoexp1");
+    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
+    source_bytes[18..20].copy_from_slice(&64_u16.to_le_bytes());
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-expert-tiles-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 64,
+        // The denormal modes of `nano_product_spec`, or the bits would differ from its rows'.
+        compute_pgm_rsrc1: 0xe00f_0011,
+        source_bytes,
+        program: nano_expert_tiles_program().to_vec(),
+    }
+}
+/// Four rows of a `Q6_K` or `Q8_0` matrix over eight or sixteen token rows a wave, in the same registers.
+fn nano_wide_tiles_spec() -> ModuleSpec {
+    let mut source_bytes = [0; 24];
+    source_bytes[..16].copy_from_slice(b"gfx1201-nanowid1");
+    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
+    source_bytes[18..20].copy_from_slice(&64_u16.to_le_bytes());
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-wide-tiles-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: 64,
+        // The denormal modes of `nano_product_spec`, or the bits would differ from its rows'.
+        compute_pgm_rsrc1: 0xe00f_0011,
+        source_bytes,
+        program: nano_wide_tiles_program().to_vec(),
+    }
+}
 
 /// The delta rule: the register-resident walk holds a state row of a hundred and twenty-eight
 /// (TF-P02-021, eight clients), so the granule is thirty-one.
@@ -8724,6 +8762,8 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-index-v1" => Ok(nano_index_spec()),
         "gfx1201-nano-product-v1" => Ok(nano_product_spec()),
         "gfx1201-nano-product-tiles-v1" => Ok(nano_product_tiles_spec()),
+        "gfx1201-nano-expert-tiles-v1" => Ok(nano_expert_tiles_spec()),
+        "gfx1201-nano-wide-tiles-v1" => Ok(nano_wide_tiles_spec()),
         "gfx1201-delta-rule-v1" => Ok(delta_rule_spec()),
         "gfx1201-delta-rule-sigmoid-v1" => Ok(delta_rule_sigmoid_spec()),
         "gfx1201-delta-rule-f16-v1" => Ok(delta_rule_f16_spec()),

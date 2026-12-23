@@ -123,6 +123,57 @@ fn direct_weight(k: &mut KernelBuilder, ggml: u32, lane: Reg, raw: [Reg; 2]) -> 
     weight
 }
 
+// The two half-warps each load one block's sixteen adjacent byte pairs.
+// Skip the second scale at byte 34. Lane j then consumes byte j from
+// both blocks, preserving the original per-lane accumulation order.
+fn q8_pairs(k: &mut KernelBuilder, [w, x, lane, sum]: [Reg; 4]) {
+    let addr = k.reg(RegClass::B64);
+    let [delta, low, high, shift] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("shr.u32 {delta}, {lane}, 4;"));
+    k.line(format!("add.u32 {delta}, {delta}, {lane};"));
+    k.line(format!("mad.wide.u32 {addr}, {delta}, 2, {w};"));
+    k.line(format!("shr.u32 {low}, {lane}, 1;"));
+    k.line(format!("add.u32 {high}, {low}, 16;"));
+    k.line(format!("and.b32 {shift}, {lane}, 1;"));
+    k.line(format!("shl.b32 {shift}, {shift}, 3;"));
+    let codes: [Reg; AHEAD as usize / 2] = std::array::from_fn(|i| {
+        let pair = k.reg(RegClass::B32);
+        k.line(format!("ld.global.u16 {pair}, [{addr}+{}];", 2 + 68 * i));
+        pair
+    });
+    // One warp load reads all eight binary16 scales. Each group of eight lanes
+    // issues the same addresses. A shuffle broadcasts the original bits in turn.
+    const _: () = assert!(AHEAD.is_power_of_two() && AHEAD <= 32);
+    let index = k.reg(RegClass::B32);
+    let at = k.reg(RegClass::B64);
+    let scales = k.reg(RegClass::B32);
+    k.line(format!("and.b32 {index}, {lane}, {};", AHEAD - 1));
+    k.line(format!("mad.wide.u32 {at}, {index}, 34, {w};"));
+    k.line(format!("ld.global.u16 {scales}, [{at}];"));
+    let inputs: [Reg; AHEAD as usize] = std::array::from_fn(|i| {
+        let a = k.reg(RegClass::F32);
+        k.line(format!("ld.global.f32 {a}, [{x}+{}];", 128 * i));
+        a
+    });
+    for (i, a) in inputs.into_iter().enumerate() {
+        let raw = k.reg(RegClass::B32);
+        let scale = k.reg(RegClass::B16);
+        k.line(format!(
+            "shfl.sync.idx.b32 {raw}, {scales}, {i}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("cvt.u16.u32 {scale}, {raw};"));
+        let code = k.reg(RegClass::B32);
+        let source = if i % 2 == 0 { low } else { high };
+        k.line(format!(
+            "shfl.sync.idx.b32 {code}, {}, {source}, 0x1f, 0xffffffff;",
+            codes[i / 2]
+        ));
+        k.line(format!("bfe.s32 {code}, {code}, {shift}, 8;"));
+        let b = direct_weight(k, 8, lane, [scale, code]);
+        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+    }
+}
+
 // Read a run of direct blocks, then add them in block order.
 fn direct_blocks(
     k: &mut KernelBuilder,
@@ -945,14 +996,22 @@ fn product_program(
     };
     let direct = matches!(ggml, 0 | 8 | 30 | 39);
     if direct {
-        k.line(format!("setp.lt.u32 {p}, {n}, {AHEAD};"));
+        // GB10 dense Q8 decode uses a single code load per lane for each pair of blocks.
+        // The FMA order and the single-block remainder stay unchanged.
+        let paired = matches!(target, Target::Sm121a) && ggml == 8 && !grouped && warps == 1;
+        let ahead = AHEAD;
+        k.line(format!("setp.lt.u32 {p}, {n}, {ahead};"));
         k.line(format!("@{p} bra block_loop;"));
         k.label("tile_loop")?;
-        direct_blocks(&mut k, ggml, bytes, [w, x, lane, sum], AHEAD);
-        k.line(format!("add.u64 {x}, {x}, {};", 128 * AHEAD));
-        k.line(format!("add.u64 {w}, {w}, {};", bytes * AHEAD));
-        k.line(format!("sub.u32 {n}, {n}, {AHEAD};"));
-        k.line(format!("setp.ge.u32 {p}, {n}, {AHEAD};"));
+        if paired {
+            q8_pairs(&mut k, [w, x, lane, sum]);
+        } else {
+            direct_blocks(&mut k, ggml, bytes, [w, x, lane, sum], ahead);
+        }
+        k.line(format!("add.u64 {x}, {x}, {};", 128 * ahead));
+        k.line(format!("add.u64 {w}, {w}, {};", bytes * ahead));
+        k.line(format!("sub.u32 {n}, {n}, {ahead};"));
+        k.line(format!("setp.ge.u32 {p}, {n}, {ahead};"));
         k.line(format!("@{p} bra tile_loop;"));
         k.line(format!("setp.eq.u32 {p}, {n}, 0;"));
         k.line(format!("@{p} bra reduce;"));
@@ -1508,9 +1567,24 @@ mod tests {
                     let (_, tile) = text.split_once("tile_loop:").unwrap();
                     let (tile, rest) = tile.split_once("block_loop:").unwrap();
                     let (ahead, sums) = tile.split_once("fma.rn.f32").unwrap();
-                    assert_eq!(ahead.matches("ld.global").count(), reads);
+                    let blocks = 8;
+                    let paired = matches!((target, code, grouped), (Target::Sm121a, 8, false));
+                    let loads = if paired { 13 } else { reads };
+                    assert_eq!(ahead.matches("ld.global").count(), loads);
+                    if paired {
+                        assert_eq!(ahead.matches("ld.global.u16").count(), 5);
+                        assert_eq!(tile.matches("shfl.sync.idx.b32").count(), 16);
+                        assert_eq!(tile.matches("bfe.s32").count(), 8);
+                        let broadcasts = tile
+                            .lines()
+                            .filter(|line| line.contains("shfl.sync.idx.b32"))
+                            .step_by(2);
+                        for (source, line) in broadcasts.enumerate() {
+                            assert!(line.contains(&format!(", {source}, 0x1f, 0xffffffff;")));
+                        }
+                    }
                     assert!(!sums.contains("ld.global"));
-                    assert_eq!(tile.matches("fma.rn.f32").count(), 8);
+                    assert_eq!(tile.matches("fma.rn.f32").count(), blocks);
                     assert_eq!(rest.matches("fma.rn.f32").count(), 1);
                     assert_eq!(rest.matches("ld.global").count(), reads / 8);
                 }

@@ -807,7 +807,7 @@ mod tests {
             pins.configuration().clone(),
             pair_pins.configuration().clone(),
         ];
-        let changed: [(&str, Composition); 11] = [
+        let changed: [(&str, Composition); 12] = [
             ("three ranks", three()),
             (
                 "a grid",
@@ -870,6 +870,10 @@ mod tests {
                     exchange_block: Composition::E4M3_BLOCK,
                     ..pair()
                 },
+            ),
+            (
+                "the Nano pair summed on the host",
+                Composition::NANO_HOST_PAIR,
             ),
             (
                 "four ranks",
@@ -1006,6 +1010,11 @@ mod tests {
             composition_label(&grid),
             "ranks=6 layout=grid:2x3 sum=rank-tree canonical_depth=3 \
              exchange=step:one-shot,verify:one-shot,chunk:two-shot exchange_precision=e4m3-block16"
+        );
+        assert_eq!(
+            composition_label(&Composition::NANO_HOST_PAIR),
+            "ranks=2 layout=grid:1x2 sum=nano-host canonical_depth=0 \
+             exchange=step:nano-host,verify:nano-host,chunk:nano-host exchange_precision=f32"
         );
     }
 }

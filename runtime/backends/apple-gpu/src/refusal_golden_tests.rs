@@ -7,11 +7,11 @@
 // =============================================================================
 
 //! The table was first captured from the code **before** the backend moved onto `tenta_device::plugin::refusal`
-//! (d910e02e9's tree, 255 lines, SHA-256 `bd1ed3b6...b90dfa0c`); [`GOLDEN`] is what the adopted code answers (280
+//! (d910e02e9's tree, 255 lines, SHA-256 `bd1ed3b6...b90dfa0c`); [`GOLDEN`] is what the adopted code answers (281
 //! lines: seven graph rows and the graph class's shortfall were added after the capture, then the typed input and
 //! streamed-arena refusals with the vision tower's own sentence, then the torn pool's `DEVICE_LOST`, then the disk
 //! directory's refusal of ABI 66 group 46, then a verify's shadow shortage, `records-short`, then a step's claim the block table could not give,
-//! `pool_room_short`, then VoxCPM2's streamed
+//! `pool_room_short`, then VoxCPM2's and NemoChonk Nano's streamed
 //! arena). No status moved. One line a case: `label<TAB>status<TAB>code<TAB>detail<TAB>display` (`-` for a refusal
 //! that records nothing; the detail is the record's text, the display the error's `Display`, a graph error's its
 //! `Debug`, all `{:?}`-quoted). The rows that moved, each named in
@@ -343,6 +343,7 @@ shape	1	other	"the disk tier: the hybrid Metal engine was cut for a streamed run
 shape	1	other	"the disk tier: the Metal encoder holds every layer in memory"	"the disk tier: the Metal encoder holds every layer in memory"
 shape	1	other	"the disk tier: the Metal speech engine holds every layer in memory"	"the disk tier: the Metal speech engine holds every layer in memory"
 shape	1	other	"the disk tier: the Metal VoxCPM2 engine reads every plane in place from memory"	"the disk tier: the Metal VoxCPM2 engine reads every plane in place from memory"
+shape	1	other	"the disk tier: the Metal NemoChonk Nano engine reads every plane in place from memory"	"the disk tier: the Metal NemoChonk Nano engine reads every plane in place from memory"
 shape	3	memory	"an allocation charged 2 bytes exceeds the 1 bytes the device's report leaves free (the device could give more now; the host planned from the report)"	"an allocation charged 2 bytes exceeds the 1 bytes the device's report leaves free (the device could give more now; the host planned from the report)"
 shape	3	other	"a transfer in flight: probe"	"a transfer in flight: probe"
 shape	3	other	"a step is in flight: probe"	"a step is in flight: probe"

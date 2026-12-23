@@ -782,6 +782,9 @@ mod imp {
         /// values blocks of `P` and its stream state a record beside them.
         // cut by `Self::cut` once the voxcpm2 profile's load path lands (this series' next step)
         Patches(Box<crate::voxcpm2::VoxEngine>),
+        /// **NemoChonk Nano** (schedule class 7, TF-P02-142): 32 recurrent blocks and 8 sparse ones over three residual
+        /// streams, a seat's state and its positions' extents records of `P`.
+        Nano(Box<crate::nano::NanoEngine>),
         /// A Qwen3-VL vision tower (ADR-0016 amendment of 2026-11-01, kind 10): image windows in
         /// through group 32, image rows out in the seat's region.
         Vision(Box<crate::vision::VisionTowerModel>),
@@ -800,6 +803,7 @@ mod imp {
                 Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => {}
             }
@@ -862,6 +866,32 @@ mod imp {
                 seats,
             )
             .map(|engine| Self::Patches(Box::new(engine)))
+        }
+
+        /// **Cuts NemoChonk Nano's engine** (schedule class 7): its weights and constants spans, at `bases`, are read in
+        /// place from the sealed arena, its seat ids are `seats`'.
+        pub(crate) fn cut_nano(
+            device: &PlatformDevice,
+            geometry: &[tenta_execution_artifact::NanoRowGeometry],
+            metadata: &tenta_execution_artifact::ResidentMetadata,
+            bases: (usize, usize),
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seats: crate::placement::SeatPlan,
+        ) -> crate::refusal::AppleResult<Self> {
+            if arena.stream().is_some() {
+                return Err(crate::refusal::AppleRefusal::StreamedEngine(
+                    crate::refusal::STREAMED_NANO,
+                ));
+            }
+            crate::nano::NanoEngine::of_resident(
+                device.metal(),
+                geometry,
+                metadata,
+                bases,
+                arena.resident().metal(),
+                seats,
+            )
+            .map(|engine| Self::Nano(Box::new(engine)))
         }
 
         /// Cuts the post-norm encoder (kind 15) from its planes, read in place from the arena's weights span at
@@ -1014,7 +1044,7 @@ mod imp {
         /// **A lone decode row's order from the load's plan** (`lone-decode-row`, role 23): the dense engine runs a pass of
         /// one decode row's `Q4_0` and MLX affine products in that row's own order (ADR-0050 amendments of 2026-12-05 and
         /// 2026-12-07), and the hybrid engine's Stream program its MLX affine products (amendment of 2026-12-10); every
-        /// other engine runs no product it would change.
+        /// other engine runs no product it would change (NemoChonk Nano's rows have one order, `crate::nano`).
         pub(crate) fn set_lone_decode_row(&mut self, on: bool) {
             match self {
                 Self::Dense(engine) => engine.set_lone_decode_row(on),
@@ -1065,17 +1095,20 @@ mod imp {
             }
         }
 
-        /// **The prompt product the engine runs**, as its effective plan answers it.
-        /// **The seats this engine verifies a side-reading model's rows for** (`verify-lanes`, TF-P02-140): a Metal Stream
-        /// program engine's seats, zero for every other engine (it reads no side rows, so the host gates none of its verifies
-        /// on lanes).
-        pub(crate) fn verify_lanes(&self) -> u64 {
+        /// Group 22 belongs to the device. Nano cannot commit a verified prefix
+        /// of its recurrent state, so explicitly decline verification for this model.
+        /// Engines that do not size lanes keep the role absent.
+        pub(crate) fn verify_lanes(&self) -> Option<u64> {
             match self {
-                Self::Hybrid(engine) if engine.runs_stream_program() => engine.seat_count() as u64,
-                _ => 0,
+                Self::Hybrid(engine) if engine.runs_stream_program() => {
+                    Some(engine.seat_count() as u64)
+                }
+                Self::Nano(_) => Some(0),
+                _ => None,
             }
         }
 
+        /// **The prompt product the engine runs**, as its effective plan answers it.
         pub(crate) fn prompt_product(&self) -> crate::precision::PromptProduct {
             if self.prompt_int8_runs() {
                 crate::precision::PromptProduct::Int8
@@ -1103,6 +1136,7 @@ mod imp {
                 Self::Speech(_) => "speech",
                 Self::Voice(_) => "voice",
                 Self::Patches(_) => "speech-patches",
+                Self::Nano(_) => "NemoChonk Nano",
                 Self::Vision(_) => "vision tower",
                 Self::PostNorm(_) => "post-norm encoder",
             };
@@ -1142,6 +1176,9 @@ mod imp {
                         let vocabulary = row.len();
                         super::PassAnswers::picked_on_the_host(&row, vocabulary, &[pick])
                     }),
+                Self::Nano(engine) => {
+                    engine.step_from(device.metal(), view.resident, seat, first, tokens, pick)
+                }
                 Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
                 )),
@@ -1350,6 +1387,7 @@ mod imp {
                 Self::Hybrid(engine) => engine.vocabulary(),
                 Self::Encoder(engine) => engine.vocabulary(),
                 Self::Speech(engine) => engine.vocabulary(),
+                Self::Nano(engine) => engine.vocabulary(),
                 Self::Voice(_) | Self::Patches(_) | Self::Vision(_) | Self::PostNorm(_) => 0,
             }
         }
@@ -1397,7 +1435,8 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => None,
+                | Self::Patches(_)
+                | Self::Nano(_) => None,
             }
         }
 
@@ -1415,7 +1454,8 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => Ok(()),
+                | Self::Patches(_)
+                | Self::Nano(_) => Ok(()),
             }
         }
 
@@ -1430,7 +1470,8 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => (0, 0, 0),
+                | Self::Patches(_)
+                | Self::Nano(_) => (0, 0, 0),
             }
         }
 
@@ -1446,7 +1487,8 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => {
+                | Self::Patches(_)
+                | Self::Nano(_) => {
                     return None;
                 }
             };
@@ -1493,7 +1535,8 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => Err(crate::refusal::AppleRefusal::PrecisionRefused(
+                | Self::Patches(_)
+                | Self::Nano(_) => Err(crate::refusal::AppleRefusal::PrecisionRefused(
                     "the key/value disk tier is a paged seat pool's: this engine holds none"
                         .to_owned(),
                 )),
@@ -1576,6 +1619,7 @@ mod imp {
                 Self::Speech(engine) => engine.seat_count(),
                 Self::Vision(engine) => engine.seat_count(),
                 Self::Patches(engine) => engine.seat_count(),
+                Self::Nano(engine) => engine.pool().seats(),
                 Self::Voice(_) => 0,
             }
         }
@@ -1617,6 +1661,7 @@ mod imp {
                 Self::Speech(engine) => engine.seat_figures(seat),
                 Self::Vision(engine) => engine.seat_figures(seat),
                 Self::Patches(engine) => engine.seat_figures(seat),
+                Self::Nano(engine) => engine.seat_figures(seat),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a voice has no seat",
                 )),
@@ -1634,7 +1679,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => tenta_device::plugin::repr::CrossRegionRepr::NONE,
+                | Self::Patches(_)
+                | Self::Nano(_) => tenta_device::plugin::repr::CrossRegionRepr::NONE,
             }
         }
 
@@ -1671,7 +1717,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                | Self::Patches(_)
+                | Self::Nano(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this model has no speech encoder",
                 )),
             }
@@ -1851,7 +1898,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => Ok(()),
+                | Self::Patches(_)
+                | Self::Nano(_) => Ok(()),
             }
         }
 
@@ -1885,6 +1933,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => 0,
             }
@@ -1952,6 +2001,9 @@ mod imp {
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine's seats hold no recurrent state",
                 )),
+                Self::Nano(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a NemoChonk Nano seat gives no snapshot of its state",
+                )),
             }
         }
 
@@ -1974,6 +2026,9 @@ mod imp {
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine's seats hold no recurrent state",
                 )),
+                Self::Nano(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a NemoChonk Nano seat gives no snapshot of its state",
+                )),
             }
         }
 
@@ -1990,6 +2045,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine shares no prefix blocks",
@@ -2020,6 +2076,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine shares no prefix blocks",
@@ -2039,6 +2096,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Ok(0),
             }
@@ -2051,7 +2109,11 @@ mod imp {
                 Self::Hybrid(engine) => engine.prefix_holding(blocks, seat),
                 Self::Encoder(engine) => (0, engine.seat_pool().held_blocks(seat)),
                 Self::Speech(engine) => (0, engine.pool().held_blocks(seat)),
-                Self::Voice(_) | Self::Patches(_) | Self::Vision(_) | Self::PostNorm(_) => (0, 0),
+                Self::Voice(_)
+                | Self::Patches(_)
+                | Self::Nano(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => (0, 0),
             }
         }
 
@@ -2066,6 +2128,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine holds no prefix blocks",
@@ -2087,6 +2150,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine holds no prefix blocks",
@@ -2121,6 +2185,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Ok(None),
             }
@@ -2162,6 +2227,7 @@ mod imp {
                 Self::Speech(engine) => engine.pool().is_live(seat),
                 Self::Vision(engine) => engine.pool().is_live(seat),
                 Self::Patches(engine) => engine.pool().is_live(seat),
+                Self::Nano(engine) => engine.pool().is_live(seat),
                 Self::Voice(_) => false,
             }
         }
@@ -2181,6 +2247,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Ok(false),
             }
@@ -2202,6 +2269,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Ok(None),
             }
@@ -2222,6 +2290,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine holds no seat image",
@@ -2247,6 +2316,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine holds no seat image",
@@ -2263,6 +2333,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => false,
             }
@@ -2311,6 +2382,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Ok(false),
             }
@@ -2336,6 +2408,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Ok(()),
             }
@@ -2416,6 +2489,7 @@ mod imp {
                 Self::PostNorm(engine) => engine.seat_pool().admit_batch(reaches),
                 Self::Speech(engine) => engine.pool().admit_batch(reaches),
                 Self::Vision(engine) => engine.pool().admit_batch(reaches),
+                Self::Nano(engine) => engine.admit_batch(reaches),
                 Self::Voice(_) | Self::Patches(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a voice has no seat",
                 )),
@@ -2432,6 +2506,7 @@ mod imp {
                 Self::PostNorm(engine) => engine.seat_pool().batch_room(reaches),
                 Self::Speech(engine) => engine.pool().batch_room(reaches),
                 Self::Vision(engine) => engine.pool().batch_room(reaches),
+                Self::Nano(engine) => engine.batch_room(reaches),
                 Self::Voice(_) | Self::Patches(_) => crate::placement::BatchRoom::Never,
             }
         }
@@ -2454,7 +2529,8 @@ mod imp {
                 | Self::Vision(_)
                 | Self::PostNorm(_)
                 | Self::Voice(_)
-                | Self::Patches(_) => tenta_pool_runtime::ImportFit {
+                | Self::Patches(_)
+                | Self::Nano(_) => tenta_pool_runtime::ImportFit {
                     image_blocks: blocks,
                     card_blocks: 0,
                     store_blocks: 0,
@@ -2480,6 +2556,7 @@ mod imp {
                 Self::PostNorm(engine) => engine.seat_pool_mut().reserve(seat, positions),
                 Self::Speech(engine) => engine.pool_mut().reserve(seat, positions),
                 Self::Vision(engine) => engine.pool_mut().reserve(seat, positions),
+                Self::Nano(engine) => engine.reserve(device.metal(), seat, positions),
                 Self::Voice(_) | Self::Patches(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a voice has no seat",
                 )),
@@ -2515,6 +2592,7 @@ mod imp {
                     Ok(returned)
                 }
                 Self::Vision(engine) => engine.pool_mut().truncate(seat, positions),
+                Self::Nano(engine) => engine.truncate(seat, positions),
                 Self::Patches(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a speech-patches seat is reused whole, never cut",
                 )),
@@ -2547,6 +2625,7 @@ mod imp {
                     engine.pool_mut().release(seat)
                 }
                 Self::Patches(engine) => engine.release(seat),
+                Self::Nano(engine) => engine.release(seat),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a voice has no seat",
                 )),
@@ -2576,6 +2655,7 @@ mod imp {
                 Self::Speech(engine) => Ok(engine.acquire(device.metal())),
                 Self::Vision(engine) => Ok(engine.acquire(device.metal())),
                 Self::Patches(engine) => engine.acquire(device.metal()),
+                Self::Nano(engine) => engine.acquire(device.metal()),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a voice has no seat",
                 )),
@@ -2617,6 +2697,7 @@ mod imp {
                     engine.release_record(seat)
                 }
                 Self::Patches(engine) => engine.retire(seat),
+                Self::Nano(engine) => engine.retire(seat),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "a voice has no seat",
                 )),
@@ -2652,6 +2733,7 @@ mod imp {
                         0
                     },
                 ),
+                Self::Nano(engine) => (engine.pool().free_ids() as u64, engine.state_bytes()),
                 Self::Patches(engine) => (
                     engine.free_ids() as u64,
                     if engine.budgeted() {
@@ -2748,6 +2830,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => false,
             }
@@ -2762,6 +2845,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => None,
             }
@@ -2792,6 +2876,9 @@ mod imp {
                             super::PassAnswers::picked_on_the_host(&rows, vocabulary, picked)
                         })
                 }
+                Self::Nano(engine) => {
+                    engine.step_batch(device.metal(), view.resident, steps, picked)
+                }
                 Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
                 )),
@@ -2818,6 +2905,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
@@ -2878,6 +2966,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal engine has no MTP head to lend a drafter to",
@@ -3067,6 +3156,7 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.suppressed = list,
                 Self::Hybrid(engine) => engine.suppressed = list,
+                Self::Nano(engine) => engine.set_suppressed(suppressed),
                 _ => {}
             }
             Ok(())
@@ -3449,6 +3539,7 @@ mod imp {
                 Self::Speech(engine) => engine.pool().budget_mapped(),
                 Self::Vision(engine) => engine.pool().budget_mapped(),
                 Self::Patches(engine) => engine.pool().budget_mapped(),
+                Self::Nano(engine) => engine.pool().budget_mapped(),
                 Self::Encoder(_) | Self::PostNorm(_) | Self::Voice(_) => None,
             }
         }
@@ -3664,6 +3755,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal engine has no MTP head",
@@ -3685,6 +3777,7 @@ mod imp {
                 | Self::Speech(_)
                 | Self::Voice(_)
                 | Self::Patches(_)
+                | Self::Nano(_)
                 | Self::Vision(_)
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
@@ -3700,6 +3793,7 @@ mod imp {
                 Self::Hybrid(engine) => engine.held(),
                 Self::Encoder(engine) => engine.seat_pool().held(0),
                 Self::Speech(engine) => engine.pool().held(0),
+                Self::Nano(engine) => engine.pool().held(0),
                 Self::Voice(_) | Self::Patches(_) | Self::Vision(_) | Self::PostNorm(_) => 0,
             }
         }
@@ -4072,7 +4166,7 @@ mod imp {
             match *self {}
         }
 
-        pub(crate) fn verify_lanes(&self) -> u64 {
+        pub(crate) fn verify_lanes(&self) -> Option<u64> {
             match *self {}
         }
 
@@ -4088,6 +4182,17 @@ mod imp {
             device: &PlatformDevice,
             _metadata: &tenta_execution_artifact::ResidentMetadata,
             _weights_base: usize,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seats: crate::placement::SeatPlan,
+        ) -> crate::refusal::AppleResult<Self> {
+            match *device {}
+        }
+
+        pub(crate) fn cut_nano(
+            device: &PlatformDevice,
+            _geometry: &[tenta_execution_artifact::NanoRowGeometry],
+            _metadata: &tenta_execution_artifact::ResidentMetadata,
+            _bases: (usize, usize),
             _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
             _seats: crate::placement::SeatPlan,
         ) -> crate::refusal::AppleResult<Self> {

@@ -2478,6 +2478,26 @@ impl DeviceBuffer {
 }
 
 impl DeviceView<'_> {
+    /// Copy the source into a bounded part of this view, ordered with both cards' work.
+    pub(crate) fn write_peer(
+        &self,
+        offset: usize,
+        source: &DeviceBuffer,
+    ) -> Result<(), DriverError> {
+        if offset
+            .checked_add(source.bytes)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(refusal(
+                "cuMemcpyPeer",
+                "the copy leaves the destination view",
+            ));
+        }
+        self.buffer
+            .alias(self.offset + offset, source.bytes)?
+            .copy_from(source, source.bytes)
+    }
+
     pub fn address(&self) -> u64 {
         self.buffer.pointer + self.offset as u64
     }

@@ -1223,6 +1223,35 @@ impl MemoryBuffer {
         Ok(())
     }
 
+    /// **`count` single-precision words at byte `offset`, cut into parts of `part` words that host
+    /// threads write side by side**, the last part shorter where the count is no multiple.
+    ///
+    /// One thread fills the PCIe aperture through its own few write-combining buffers. The parts do
+    /// not overlap and each has one owner, so several threads may share one upload, and a buffer of
+    /// another card may be filled beside it. No part is a Rust slice: the aperture is only written.
+    pub(crate) fn f32_parts_mut(
+        &mut self,
+        offset: usize,
+        count: usize,
+        part: usize,
+    ) -> io::Result<Vec<F32Part<'_>>> {
+        let length = count
+            .checked_mul(4)
+            .filter(|_| part > 0)
+            .ok_or_else(|| invalid_part("parts of no words, or past the address space"))?;
+        self.require_aligned_range(offset, length, 4)?;
+        let mut parts = Vec::with_capacity(count.div_ceil(part));
+        for first in (0..count).step_by(part) {
+            parts.push(F32Part {
+                // In bounds by the check above.
+                base: unsafe { self.placed.address.add(offset + first * 4) },
+                words: part.min(count - first),
+                _buffer: std::marker::PhantomData,
+            });
+        }
+        Ok(parts)
+    }
+
     /// **`count` single-precision words of a host-memory buffer, as a slice the caller fills in
     /// place.**
     ///
@@ -1346,6 +1375,51 @@ impl MemoryBuffer {
                 "unaligned KFD buffer access",
             ));
         }
+        Ok(())
+    }
+}
+
+fn invalid_part(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+/// **Words of a buffer that one host thread writes** ([`MemoryBuffer::f32_parts_mut`]).
+#[derive(Debug)]
+pub(crate) struct F32Part<'a> {
+    base: NonNull<u8>,
+    words: usize,
+    _buffer: std::marker::PhantomData<&'a mut [f32]>,
+}
+
+// SAFETY: a part names words of a buffer it borrows exclusively, and no other part names them. It is
+// neither copied nor cloned, so the thread that holds it is their only writer.
+unsafe impl Send for F32Part<'_> {}
+
+impl F32Part<'_> {
+    /// Copies `values` to the part's words from `first` on.
+    ///
+    /// # Errors
+    ///
+    /// A range past the part.
+    pub(crate) fn write(&mut self, first: usize, values: &[f32]) -> io::Result<()> {
+        if first
+            .checked_add(values.len())
+            .is_none_or(|end| end > self.words)
+        {
+            return Err(invalid_part("a write past its part of the buffer"));
+        }
+        // In bounds and aligned; `values` is a distinct host allocation, and the part is this
+        // thread's alone.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                values.as_ptr(),
+                self.base.as_ptr().cast::<f32>().add(first),
+                values.len(),
+            );
+        }
+        // Another thread rings the doorbell, and its fence does not empty this thread's
+        // write-combining buffers.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
@@ -3965,6 +4039,31 @@ mod host_pages_device_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Parts of a buffer are written by their own threads, each inside its own words.**
+    ///
+    /// **Mutation.** Drop the bound in `F32Part::write`, or count it in bytes: a refusal fails.
+    #[test]
+    fn a_part_of_a_buffer_is_written_by_its_thread_alone() {
+        let mut words = vec![0f32; 12];
+        let parts = words.chunks_mut(5).map(|part| F32Part {
+            words: part.len(),
+            base: NonNull::new(part.as_mut_ptr().cast()).unwrap(),
+            _buffer: std::marker::PhantomData,
+        });
+        std::thread::scope(|threads| {
+            for (i, mut part) in parts.enumerate() {
+                threads.spawn(move || {
+                    let (words, value) = (part.words, i as f32 + 1.);
+                    part.write(1, &vec![value; words - 1]).unwrap();
+                    assert!(part.write(2, &vec![value; words - 1]).is_err());
+                    assert!(part.write(usize::MAX, &[value]).is_err());
+                    part.write(words, &[]).unwrap();
+                });
+            }
+        });
+        assert_eq!(words, [0., 1., 1., 1., 1., 0., 2., 2., 2., 2., 0., 3.]);
+    }
 
     #[test]
     fn memory_flags_are_closed_per_role() {

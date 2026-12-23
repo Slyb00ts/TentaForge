@@ -191,7 +191,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 193 * 65_536; // Includes the Nano programs, 343 slots.
+pub const CODE_BYTES: u64 = 195 * 65_536; // Includes the Nano programs, 345 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1162,11 +1162,15 @@ pub enum Program {
     /// `NanoProduct` for four matrix rows and eight token rows a wave, over a table of tiles. A
     /// result has the bits `NanoProduct` gives for its row alone.
     NanoProductTiles,
+    /// `NanoProductTiles` for the types the experts are stored in, up to sixteen token rows a wave.
+    NanoExpertTiles,
+    /// `NanoExpertTiles` over `Q6_K` and `Q8_0`, the types of the large matrices beside the experts.
+    NanoWideTiles,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 343;
+    pub const COUNT: usize = 345;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1517,6 +1521,8 @@ impl Program {
         Self::NanoPartial,
         Self::NanoIndex,
         Self::NanoProductTiles,
+        Self::NanoExpertTiles,
+        Self::NanoWideTiles,
     ];
 
     /// Where this program's descriptor sits.
@@ -1688,6 +1694,8 @@ impl Program {
             Self::NanoPartial => "emit_nano_partial",
             Self::NanoIndex => "emit_nano_index",
             Self::NanoProductTiles => "emit_nano_product_tiles",
+            Self::NanoExpertTiles => "emit_nano_expert_tiles",
+            Self::NanoWideTiles => "emit_nano_wide_tiles",
             Self::DeltaRule => "emit_delta_rule",
             Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
@@ -2085,6 +2093,8 @@ impl Program {
             Self::NanoPartial => emitter.emit_nano_partial(),
             Self::NanoIndex => emitter.emit_nano_index(),
             Self::NanoProductTiles => emitter.emit_nano_product_tiles(),
+            Self::NanoExpertTiles => emitter.emit_nano_expert_tiles(),
+            Self::NanoWideTiles => emitter.emit_nano_wide_tiles(),
             Self::DeltaRule => emitter.emit_delta_rule(),
             Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
@@ -2492,6 +2502,8 @@ impl Program {
             Self::NanoPartial => Some("nano_partial_gfx1201_v1.s"),
             Self::NanoIndex => Some("nano_index_gfx1201_v1.s"),
             Self::NanoProductTiles => Some("nano_product_tiles_gfx1201_v1.s"),
+            Self::NanoExpertTiles => Some("nano_expert_tiles_gfx1201_v1.s"),
+            Self::NanoWideTiles => Some("nano_wide_tiles_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
             Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
@@ -2898,6 +2910,8 @@ impl Program {
             Self::NanoPartial => 32,
             Self::NanoIndex => 32,
             Self::NanoProductTiles => 32,
+            Self::NanoExpertTiles => 32,
+            Self::NanoWideTiles => 32,
             Self::DeltaRule => 128,
             Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
@@ -3258,6 +3272,8 @@ impl Program {
             Self::NanoPartial => 0,
             Self::NanoIndex => 0,
             Self::NanoProductTiles => 0,
+            Self::NanoExpertTiles => 0,
+            Self::NanoWideTiles => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,

@@ -1,0 +1,1596 @@
+// =============================================================================
+// File: plan_tests.rs
+// Description: The packets of a NemoChonk block over a checked memory, against the layers' definitions. No card is opened.
+// Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::plan_tests
+// =============================================================================
+
+use super::host::Landed;
+use super::plan::*;
+use super::{
+    BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS,
+};
+use crate::kernels::program::{Dispatch, Program};
+use std::ops::Range;
+use tenta_execution_artifact::NEMOCHONK_EXPERTS;
+use tenta_schedule::nemochonk::{expert_route, route_rows};
+use tenta_schedule::routed::{RoutedOrder, routed_order};
+use tenta_tensor_parallel::nemochonk::seat_state;
+use tenta_tensor_parallel::partition::slice_positions;
+
+/// A repeatable source of made-up values.
+pub(super) struct Noise(pub(super) u64);
+
+impl Noise {
+    pub(super) fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+    /// Values in `[-size, size)`.
+    pub(super) fn row(&mut self, words: usize, size: f32) -> Vec<f32> {
+        (0..words)
+            .map(|_| (self.next() as f32 / (1u64 << 31) as f32 - 0.5) * 2. * size)
+            .collect()
+    }
+}
+
+/// Equal bits, all of them numbers.
+pub(super) fn same(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
+}
+
+fn logistic(v: f32) -> f32 {
+    1. / (1. + (-v).exp())
+}
+
+/// One word of a made-up matrix over `x`: four nonzero columns a row, all of them taken from its address.
+fn made_word(key: usize, row: usize, x: &[f32], activated: bool) -> f32 {
+    let mut sum = 0f32;
+    for j in 0..4 {
+        let scale = ((key + row * 3 + j) % 13) as f32 * 0.17 - 0.9;
+        sum = scale.mul_add(x[(key + row * 31 + j * 977) % x.len()], sum);
+    }
+    if activated {
+        (16. * (sum.max(0.) / 16.).tanh()).powi(2)
+    } else {
+        sum
+    }
+}
+
+pub(super) fn made(matrix: &ProductMatrix, x: &[f32], activated: bool) -> Vec<f32> {
+    let key = (matrix.weights / 4) as usize;
+    (0..matrix.rows)
+        .map(|row| made_word(key, row, x, activated))
+        .collect()
+}
+
+pub(super) fn made_pair(pair: &ProductPair, x: &[f32]) -> Vec<f32> {
+    made(&pair.down, &made(&pair.up, x, true), false)
+}
+
+/// Words of one head's state matrix.
+pub(super) const HEAD_STATE: usize = HEAD_WORDS * 128;
+
+/// One channel of the causal convolution, the oldest lag first, behind its activation.
+fn convolved(lags: [f32; 3], now: f32, taps: &[f32]) -> f32 {
+    let mut z = lags[0] * taps[0];
+    z = lags[1].mul_add(taps[1], z);
+    z = lags[2].mul_add(taps[2], z);
+    z = now.mul_add(taps[3], z);
+    z * logistic(z)
+}
+
+fn normalized(row: &[f32], inverse: f32, epsilon: f32) -> Vec<f32> {
+    let squares = row.iter().map(|v| v * v).sum::<f32>();
+    let scale = (squares * inverse + epsilon).sqrt().recip();
+    row.iter().map(|v| v * scale).collect()
+}
+
+/// One row of the delta rule: heads of 64 rows of 128, each decayed, moved towards three values and read once.
+/// `mixed` holds the query heads, three key heads for each of them, then the values. `rates` holds the exponents,
+/// then three strengths a head.
+fn stepped(held: &mut [f32], mixed: &[f32], rates: &[f32]) -> Vec<f32> {
+    let heads = rates.len() / 4;
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+    let head_row = |of: usize, head: usize| &mixed[(of * heads + head) * 128..][..128];
+    let mut answer = Vec::with_capacity(heads * HEAD_WORDS);
+    for (wave, row) in held.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        let head = wave / 64;
+        let decay = rates[head].exp();
+        row.iter_mut().for_each(|v| *v *= decay);
+        for c in 0..3 {
+            let key = head_row(c + 1, head);
+            let value = mixed[4 * heads * 128 + c * heads * HEAD_WORDS + wave];
+            let error = rates[(c + 1) * heads + head] * (value - dot(row, key));
+            for (v, key) in row.iter_mut().zip(key) {
+                *v = error.mul_add(*key, *v);
+            }
+        }
+        answer.push(dot(row, head_row(0, head)) * 128f32.sqrt().recip());
+    }
+    answer
+}
+
+/// Made-up attention records over the positions of `list`: every value of a record depends on the head's query
+/// and on each position of its tile. The peak and the mass are ones a tile can have.
+pub(super) fn partials(query: &[f32], list: &[u32]) -> Vec<f32> {
+    let mut words = Vec::with_capacity(list.len().div_ceil(PARTIAL_POSITIONS) * 16 * HEAD_RECORD);
+    for tile in list.chunks(PARTIAL_POSITIONS) {
+        for query in query.as_chunks::<256>().0.iter() {
+            let sum = tile.iter().fold(0f32, |sum, &position| {
+                query[position as usize % 256].mul_add(position as f32 + 0.5, sum)
+            });
+            words.extend((0..HEAD_RECORD - 2).map(|i| sum + i as f32));
+            words.extend([sum / (1. + sum.abs()), 0.5 + tile.len() as f32 * 0.5]);
+        }
+    }
+    words
+}
+
+/// The first address of a checked memory. Every buffer starts four gigabytes behind the one before it.
+const FIRST: u64 = 1 << 44;
+
+struct Space {
+    name: &'static str,
+    values: Vec<u32>,
+    /// The last packet that read a word, and the last that wrote it. Zero is none.
+    read: Vec<u32>,
+    wrote: Vec<u32>,
+}
+
+/// Plays a launch packet by packet. The addressing of each program is its assembly's. The arithmetic is a plain
+/// form of it, which the definitions below share, so equal bits prove the addresses and not the kernels. Refused:
+/// an address outside a buffer, a word read before anything wrote it, two packets of one stage that touch a word
+/// one of them writes, and a 64-byte line that two packets of one stage write.
+#[derive(Default)]
+pub(super) struct Memory {
+    spaces: Vec<Space>,
+    packet: u32,
+    /// The first packet of the running stage.
+    stage: u32,
+}
+
+impl Memory {
+    pub(super) fn space(&mut self, name: &'static str, words: usize) -> u64 {
+        let base = FIRST + ((self.spaces.len() as u64) << 32);
+        self.spaces.push(Space {
+            name,
+            values: vec![0; words],
+            read: vec![0; words],
+            wrote: vec![0; words],
+        });
+        base
+    }
+    fn find(&mut self, address: u64) -> (&mut Space, usize) {
+        assert!(
+            address >= FIRST && address.is_multiple_of(4),
+            "{address:#x}"
+        );
+        let (index, byte) = ((address - FIRST) >> 32, (address - FIRST) & 0xffff_ffff);
+        let space = &mut self.spaces[index as usize];
+        let word = (byte / 4) as usize;
+        assert!(
+            word < space.values.len(),
+            "{} word {word} is past its {}",
+            space.name,
+            space.values.len()
+        );
+        (space, word)
+    }
+    fn bits(&mut self, address: u64) -> u32 {
+        let (packet, stage) = (self.packet, self.stage);
+        let (space, word) = self.find(address);
+        let wrote = space.wrote[word];
+        assert!(wrote != 0, "{} word {word} is read unwritten", space.name);
+        assert!(
+            wrote < stage || wrote == packet,
+            "{} word {word} is read beside its writer",
+            space.name
+        );
+        space.read[word] = packet;
+        space.values[word]
+    }
+    fn get(&mut self, address: u64) -> f32 {
+        f32::from_bits(self.bits(address))
+    }
+    fn row(&mut self, address: u64, words: usize) -> Vec<f32> {
+        (0..words).map(|i| self.get(past(address, i))).collect()
+    }
+    fn put_bits(&mut self, address: u64, value: u32) {
+        let (packet, stage) = (self.packet, self.stage);
+        let (space, word) = self.find(address);
+        let beside = |seen: u32| seen >= stage && seen != packet;
+        assert!(
+            !beside(space.read[word]),
+            "{} word {word} is written beside its reader",
+            space.name
+        );
+        let line = word / 16 * 16..(word / 16 * 16 + 16).min(space.wrote.len());
+        assert!(
+            !space.wrote[line].iter().any(|&seen| beside(seen)),
+            "the line of {} word {word} has two writers",
+            space.name
+        );
+        space.wrote[word] = packet;
+        space.values[word] = value;
+    }
+    fn put(&mut self, address: u64, value: f32) {
+        self.put_bits(address, value.to_bits());
+    }
+    /// A host access, between two launches.
+    fn alone(&mut self) {
+        self.packet += 1;
+        self.stage = self.packet;
+    }
+    pub(super) fn host(&mut self, address: u64, values: &[f32]) {
+        self.alone();
+        for (i, &value) in values.iter().enumerate() {
+            self.put(past(address, i), value);
+        }
+    }
+    pub(super) fn host_bits(&mut self, address: u64, values: impl IntoIterator<Item = u32>) {
+        self.alone();
+        for (i, value) in values.into_iter().enumerate() {
+            self.put_bits(past(address, i), value);
+        }
+    }
+    pub(super) fn load(&mut self, address: u64, words: usize) -> Vec<f32> {
+        self.alone();
+        self.row(address, words)
+    }
+    /// Whether nothing has read or written any of the words.
+    fn untouched(&self, address: u64, words: usize) -> bool {
+        let space = &self.spaces[((address - FIRST) >> 32) as usize];
+        let first = ((address - FIRST) & 0xffff_ffff) as usize / 4;
+        (first..first + words).all(|word| space.read[word] == 0 && space.wrote[word] == 0)
+    }
+    /// Words of a buffer that something wrote.
+    fn written(&self, base: u64) -> usize {
+        let space = &self.spaces[((base - FIRST) >> 32) as usize];
+        space.wrote.iter().filter(|&&packet| packet != 0).count()
+    }
+    pub(super) fn run(&mut self, plan: &[Dispatch]) {
+        assert!(
+            plan.last().is_some_and(|packet| packet.barrier),
+            "the completion does not wait for the launch"
+        );
+        self.alone();
+        for packet in plan {
+            self.packet += 1;
+            if packet.barrier {
+                self.stage = self.packet;
+            }
+            self.step(packet);
+        }
+    }
+    fn step(&mut self, packet: &Dispatch) {
+        let mut block = [0u8; 256];
+        for &(at, value) in &packet.arguments {
+            block[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let long = |at: usize| u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
+        let word = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize;
+        let single = |at: usize| f32::from_bits(word(at) as u32);
+        let groups = packet.workgroups as usize;
+        match packet.program {
+            Program::NanoProductTiles | Program::NanoExpertTiles | Program::NanoWideTiles => {
+                let wide = packet.program != Program::NanoProductTiles;
+                let (weights, x, out, table) = (long(0), long(8), long(16), long(40));
+                let (turns, tiles, magic) = (word(24), word(48), word(52));
+                let activated = word(28) >> 31 == 1;
+                let storage = TileStorage::of(word(28) as u32 & 0x7fff_ffff).unwrap();
+                assert!(turns > 0 && !storage.indexed() && long(32) == 0);
+                let reader = storage.wide().map(|(program, _)| program);
+                assert!(!wide || reader == Some(packet.program));
+                assert!(groups.is_multiple_of(tiles));
+                assert!((0..groups).all(|g| divided(g, tiles, magic) == g / tiles));
+                for tile in 0..tiles {
+                    let record: [u64; TILE_RECORD] = std::array::from_fn(|i| {
+                        u64::from(self.bits(past(table, tile * TILE_RECORD + i)))
+                    });
+                    let inputs = if wide {
+                        wide_inputs(&record)
+                    } else {
+                        record[4..12].to_vec()
+                    };
+                    assert!((1..=inputs.len() as u64).contains(&record[2]));
+                    assert!(record[3] == 0 && record[12..] == [0; 4]);
+                    let key = ((weights + record[0]) / 4) as usize;
+                    for (slot, input) in inputs.into_iter().enumerate() {
+                        // A slot past the live rows is read like the others and stores nothing.
+                        let row = self.row(x + input, turns * 256);
+                        if slot as u64 >= record[2] {
+                            continue;
+                        }
+                        let to = out + record[1] + slot as u64 * long(56);
+                        for r in 0..groups / tiles * 4 {
+                            self.put(past(to, r), made_word(key, r, &row, activated));
+                        }
+                    }
+                }
+            }
+            Program::NanoProduct => {
+                let (weights, x, out) = (long(0), long(8), long(16));
+                let code = (word(28) & 0x7fff_ffff) as u32;
+                let storage = TileStorage::of(code).unwrap_or(Q5_HEAD);
+                assert!(storage.code == code && storage.indexed() == (long(32) != 0));
+                let row = self.row(x, word(24) * storage.elements);
+                for r in 0..groups {
+                    let value = made_word((weights / 4) as usize, r, &row, word(28) >> 31 == 1);
+                    self.put(past(out, r), value);
+                }
+            }
+            Program::ConvCausal => {
+                let (out, input, history, taps) = (long(0), long(8), long(16), long(32));
+                let (channels, rows) = (word(24), word(40));
+                assert!(word(56) == 0 && word(60) == 0 && word(76) == 0);
+                for c in 0..channels.min(groups * 128) {
+                    let taps = self.row(past(taps, 4 * c), 4);
+                    let mut lags: [f32; 3] =
+                        std::array::from_fn(|i| self.get(past(history, i * channels + c)));
+                    for row in 0..rows {
+                        let now = self.get(past(input, row * channels + c));
+                        self.put(past(out, row * channels + c), convolved(lags, now, &taps));
+                        lags = [lags[1], lags[2], now];
+                    }
+                    for (i, lag) in lags.into_iter().enumerate() {
+                        self.put(past(history, i * channels + c), lag);
+                    }
+                }
+            }
+            Program::Elementwise => {
+                let (out, a, b) = (long(0), long(8), long(16));
+                let (count, op, width) = (word(24), word(28), word(40));
+                assert!(op < 2 && word(64) == 0 && long(72) == 0);
+                for g in 0..groups {
+                    for v in (0..width.min(256)).filter(|v| g * width + v < count) {
+                        let x = self.get(past(a, g * word(48) + v));
+                        let y = self.get(past(b, g * word(52) + v));
+                        let gate = if op == 1 {
+                            y * logistic(y)
+                        } else {
+                            logistic(y)
+                        };
+                        self.put(past(out, g * word(44) + v), x * gate);
+                    }
+                }
+            }
+            Program::RmsRow => {
+                let (out, input, width) = (long(0), long(8), word(24));
+                let (first, group, apart) = (word(44), word(48), word(52));
+                assert!(group > 0 && long(16) == 0 && long(56) == 0 && long(64) == 0);
+                for g in 0..groups {
+                    let at = first + g % group * width + g / group * apart;
+                    let row = self.row(past(input, at), width);
+                    let row = normalized(&row, single(36), single(32));
+                    for (i, v) in row.into_iter().enumerate() {
+                        self.put(past(out, at + i), v);
+                    }
+                }
+            }
+            Program::NanoDelta => {
+                let (mixed, rates, state, out) = (long(0), long(8), long(16), long(24));
+                let (heads, rows) = (word(32), word(36));
+                // A row of the program holds its own heads alone, in every plane.
+                assert!((1..=DECAYS).contains(&heads) && groups == heads * HEAD_WORDS);
+                let lanes = heads * (4 * 128 + 3 * HEAD_WORDS);
+                let mut held = self.row(state, heads * HEAD_STATE);
+                for row in 0..rows {
+                    let mixed = self.row(past(mixed, row * lanes), lanes);
+                    let rates = self.row(past(rates, row * 4 * heads), 4 * heads);
+                    let answer = stepped(&mut held, &mixed, &rates);
+                    for (i, v) in answer.into_iter().enumerate() {
+                        self.put(past(out, row * groups + i), v);
+                    }
+                }
+                for (i, v) in held.into_iter().enumerate() {
+                    self.put(past(state, i), v);
+                }
+            }
+            Program::StreamNorm => {
+                let (out, input, gain, width) = (long(0), long(8), long(16), word(24));
+                let heads = word(28);
+                assert!(word(48) != 1 && [64, 72, 80, 88, 96].iter().all(|&at| long(at) == 0));
+                for g in 0..groups {
+                    let (row, head) = (g / heads, g % heads);
+                    let from = row * word(32) + head * word(36);
+                    let values = self.row(past(input, from), width);
+                    let gain = self.row(past(gain, head * width), width);
+                    let values = normalized(&values, single(56), single(52));
+                    let to = row * word(40) + head * word(44);
+                    for (i, (v, gain)) in values.into_iter().zip(gain).enumerate() {
+                        self.put(past(out, to + i), v * gain);
+                    }
+                }
+            }
+            Program::NanoPartial => {
+                let (query, list, out) = (long(16), long(24), long(32));
+                let count = word(40);
+                assert!(count <= word(44) && word(48) == 0);
+                assert_eq!(groups, count.div_ceil(PARTIAL_POSITIONS) * PARTIAL_HEADS);
+                let query = self.row(query, QUERY_WORDS);
+                let list = (0..count)
+                    .map(|i| self.bits(past(list, i)))
+                    .collect::<Vec<_>>();
+                for (i, v) in partials(&query, &list).into_iter().enumerate() {
+                    self.put(past(out, i), v);
+                }
+            }
+            Program::CopyFlat => {
+                let quads = long(16) as usize;
+                assert_eq!(groups, quads.div_ceil(512));
+                for i in 0..4 * quads {
+                    let value = self.bits(past(long(8), i));
+                    self.put_bits(past(long(0), i), value);
+                }
+            }
+            other => panic!("{other:?} is not in a block"),
+        }
+    }
+}
+
+/// The sixteen inputs of an expert tile's record: 16-bit counts of 1,024 bytes, the lower half of a word first.
+fn wide_inputs(record: &[u64; TILE_RECORD]) -> Vec<u64> {
+    let halves = record[4..12]
+        .iter()
+        .flat_map(|two| [two & 0xffff, two >> 16]);
+    halves.map(|units| units * 1024).collect()
+}
+
+/// The tile program's division of a workgroup by the tiles of its packet.
+fn divided(group: usize, tiles: usize, magic: usize) -> usize {
+    if tiles == 1 {
+        group
+    } else {
+        ((group as u64 * magic as u64) >> 32) as usize
+    }
+}
+
+/// An FP32 matrix whose words follow from `key`, which stands for its address.
+pub(super) fn matrix(rank: usize, rows: usize, columns: usize, key: usize) -> ProductMatrix {
+    ProductMatrix {
+        rank,
+        rows,
+        columns,
+        weights: 4 * key as u64,
+        map: 0,
+        storage: TileStorage::of(0).unwrap(),
+    }
+    .checked()
+    .unwrap()
+}
+
+/// The matrix in `Q8_0`, whose tiles take sixteen rows. Its first word still names it to the made-up products.
+pub(super) fn wide(matrix: ProductMatrix) -> ProductMatrix {
+    let storage = TileStorage::of(8).unwrap();
+    ProductMatrix { storage, ..matrix }
+}
+
+/// The buffers of one card at the sizes the engine gives them, and its results in host memory.
+#[derive(Clone, Copy)]
+struct Side {
+    buffers: BlockBuffers,
+    table: u64,
+    host: u64,
+}
+
+fn side(m: &mut Memory) -> Side {
+    Side {
+        buffers: BlockBuffers {
+            input: m.space("input", INPUT_WORDS),
+            hidden: m.space("hidden", HIDDEN_WORDS),
+            results: m.space("staged", RESULT_WORDS),
+        },
+        table: m.space("table", TILE_LIMIT * TILE_RECORD),
+        host: m.space("host", RESULT_WORDS),
+    }
+}
+
+impl Side {
+    /// Where a launch finds word `first` of its rows.
+    fn rows(&self, first: usize) -> u64 {
+        past(self.buffers.input, SEAT_POSITIONS + first)
+    }
+    /// Runs a launch as the engine does and reads what it left in host memory.
+    fn launch(
+        &self,
+        m: &mut Memory,
+        sheet: Option<&Sheet>,
+        stages: Stages,
+        used: usize,
+    ) -> Vec<f32> {
+        if let Some(sheet) = sheet {
+            assert_eq!(sheet.bytes().len(), sheet.words().len() * 4);
+            m.host_bits(self.table, sheet.words().iter().copied());
+        }
+        let plan = landed(stages, self.host, self.buffers.results, used).unwrap();
+        m.run(&plan);
+        m.load(self.host, used)
+    }
+}
+
+/// The recurrent layer row by row, from its definition.
+pub(super) struct Recurrence {
+    history: [Vec<f32>; 3],
+    held: Vec<f32>,
+}
+
+impl Recurrence {
+    /// An empty seat.
+    pub(super) fn empty() -> Self {
+        Self {
+            history: std::array::from_fn(|_| vec![0.; MIXED_WORDS]),
+            held: vec![0.; DECAYS * HEAD_STATE],
+        }
+    }
+    /// Whether a card holds its part of the past rows and of the state.
+    pub(super) fn lies_in(&self, m: &mut Memory, home: &RecurrentHome) -> bool {
+        let held = &self.held[home.heads.start * HEAD_STATE..home.heads.end * HEAD_STATE];
+        let runs = channel_runs(&home.heads);
+        let lags = self.history.iter().flat_map(|row| {
+            let runs = runs.iter().cloned();
+            runs.flat_map(move |run| row[run].iter().copied())
+        });
+        let lags = lags.collect::<Vec<_>>();
+        same(&m.load(home.state, held.len()), held)
+            && same(&m.load(home.history, lags.len()), &lags)
+    }
+    pub(super) fn step(
+        &mut self,
+        [query, key, value, beta, gate, output]: &[ProductMatrix; 6],
+        (taps, gain): (&[f32], &[f32]),
+        decays: &[f32],
+        x: &[f32],
+    ) -> Vec<f32> {
+        let now = [query, key, value]
+            .map(|matrix| made(matrix, x, false))
+            .concat();
+        let [a, b, c] = &self.history;
+        let mut mixed = (0..MIXED_WORDS)
+            .map(|i| convolved([a[i], b[i], c[i]], now[i], &taps[4 * i..][..4]))
+            .collect::<Vec<_>>();
+        self.history.rotate_left(1);
+        self.history[2] = now;
+        for head in mixed[..4 * DECAYS * 128]
+            .as_chunks_mut::<128>()
+            .0
+            .iter_mut()
+        {
+            let unit = normalized(head, 1., 1e-6);
+            head.copy_from_slice(&unit);
+        }
+        let strengths = made(beta, x, false).into_iter().map(logistic);
+        let rates = decays.iter().copied().chain(strengths).collect::<Vec<_>>();
+        let delta = stepped(&mut self.held, &mixed, &rates);
+        let gated = delta
+            .iter()
+            .zip(made(gate, x, false))
+            .map(|(v, gate)| v * (gate * logistic(gate)))
+            .collect::<Vec<_>>();
+        let normed = gated
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .flat_map(|head| normalized(head, 1. / 64., 1e-5))
+            .zip(gain)
+            .map(|(v, gain)| v * gain)
+            .collect::<Vec<_>>();
+        made(output, &normed, false)
+    }
+}
+
+/// The `run` of a made-up matrix on the card `rank`. Its address gives each row the words the whole matrix has there.
+pub(super) fn run_of(whole: &ProductMatrix, rank: usize, run: Range<usize>) -> ProductMatrix {
+    let key = (whole.weights / 4) as usize;
+    let scale = (key + 3 * run.start) % 13;
+    let key = (0..13)
+        .map(|turn| key + 31 * run.start + turn * whole.columns)
+        .find(|key| key % 13 == scale)
+        .unwrap();
+    ProductMatrix {
+        storage: whole.storage,
+        map: whole.map,
+        ..matrix(rank, run.len(), whole.columns, key)
+    }
+}
+
+/// The parts of a made-up recurrent layer on `cards` cards, with an empty seat. Their planes have no address yet.
+pub(super) fn homes(
+    m: &mut Memory,
+    matrices: &[ProductMatrix; 6],
+    (taps, gain): (&[f32], &[f32]),
+    cards: usize,
+) -> Vec<RecurrentHome> {
+    let shares = seat_state(1, cards).unwrap().into_iter().enumerate();
+    let homes = shares.map(|(rank, share)| {
+        let heads = share.heads;
+        let own = share.channels.iter().flat_map(|run| {
+            taps[run.start * NANO_TAPS..run.end * NANO_TAPS]
+                .iter()
+                .copied()
+        });
+        let own = own.collect::<Vec<_>>();
+        let lags = 3 * own.len() / NANO_TAPS;
+        let history = m.space("history", lags);
+        let state = m.space("state", heads.len() * HEAD_STATE);
+        let (conv, scale) = (m.space("taps", own.len()), m.space("gain", gain.len()));
+        m.host(history, &vec![0.; lags]);
+        m.host(state, &vec![0.; heads.len() * HEAD_STATE]);
+        m.host(conv, &own);
+        m.host(scale, gain);
+        let mut inputs: [Vec<ProductMatrix>; 5] = Default::default();
+        for ((runs, whole), (bands, width)) in inputs.iter_mut().zip(matrices).zip(HEAD_BANDS) {
+            let own = head_runs(bands, width, &heads).into_iter();
+            runs.extend(own.map(|run| run_of(whole, rank, run)));
+        }
+        RecurrentHome {
+            inputs,
+            planes: 0,
+            history,
+            state,
+            conv,
+            gain: past(scale, heads.start * HEAD_WORDS),
+            heads,
+        }
+    });
+    homes.collect()
+}
+
+/// Every cut of `total` rows against the definition, with the heads on `cards` cards. The launches and the host's
+/// writes between them are the engine's.
+fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
+    let mut noise = Noise(7);
+    let xs = noise.row(total * STREAM_WORDS, 2.);
+    let decays = noise.row(total * DECAYS, 0.5);
+    let decays = decays.into_iter().map(|v| -v.abs()).collect::<Vec<_>>();
+    let taps = noise.row(NANO_TAPS * MIXED_WORDS, 0.6);
+    let gain = noise.row(DELTA_WORDS, 1.);
+    let mut keys = [11, 23, 37, 41, 59, 73].into_iter();
+    let matrices =
+        RECURRENT_MATRICES.map(|(_, rows, columns)| matrix(0, rows, columns, keys.next().unwrap()));
+    // As in the files: only the strengths are in a type no wide tile reads.
+    let matrices = matrices.map(|of| if of.rows == 72 { of } else { wide(of) });
+    let mut known = Recurrence::empty();
+    let want = xs
+        .as_chunks::<STREAM_WORDS>()
+        .0
+        .iter()
+        .zip(decays.as_chunks::<DECAYS>().0.iter())
+        .flat_map(|(x, decays)| known.step(&matrices, (&taps[..], &gain[..]), decays, x))
+        .collect::<Vec<_>>();
+    for cuts in cuts {
+        assert_eq!(cuts.iter().sum::<usize>(), total);
+        let mut m = Memory::default();
+        let homes = homes(&mut m, &matrices, (&taps, &gain), cards);
+        let mut parts = homes
+            .into_iter()
+            .map(|home| (side(&mut m), home))
+            .collect::<Vec<_>>();
+        let mut first = 0;
+        for &rows in *cuts {
+            let used = rows * STREAM_WORDS;
+            let xs = &xs[first * STREAM_WORDS..][..used];
+            let mut outputs = Vec::new();
+            let mut second = Vec::new();
+            for (rank, (side, home)) in parts.iter_mut().enumerate() {
+                // New planes for each block: a word that no packet of the block wrote is then refused.
+                let planes = HeadPlanes::of(&home.heads);
+                home.planes = m.space("planes", planes.words());
+                m.host(past(home.planes, planes.ones), &[1.; 256]);
+                m.host(side.rows(0), xs);
+                let mut sheet = Sheet::at(side.table);
+                let stages = recurrent_stages(rows, side.buffers, home, &mut sheet).unwrap();
+                if rank == 0 {
+                    let output = matrices[5];
+                    outputs =
+                        recurrent_output(rows, side.buffers, home, output, &mut sheet).unwrap();
+                }
+                m.host_bits(side.table, sheet.words().iter().copied());
+                m.run(&kept(stages.mixed).unwrap());
+                // The host writes the exponents beside that launch, so none of its packets may touch a rate.
+                let rates = planes.rates;
+                let words = rates.end() - rates.first;
+                assert!(m.untouched(past(home.planes, rates.first), words));
+                for row in 0..rows {
+                    let decays = &decays[(first + row) * DECAYS..][..DECAYS];
+                    m.host(
+                        past(home.planes, rates.row(row)),
+                        &decays[home.heads.clone()],
+                    );
+                }
+                second.push(stages.stepped);
+            }
+            let (side, home) = &parts[0];
+            let mut second = second.into_iter();
+            let mut own = second.next().unwrap();
+            if cards == 1 {
+                own.push(std::mem::take(&mut outputs));
+            } else {
+                m.run(&kept(std::mem::take(&mut own)).unwrap());
+                let normed = HeadPlanes::of(&home.heads).normed;
+                for ((side, other), stages) in parts[1..].iter().zip(second) {
+                    let width = other.heads.len() * HEAD_WORDS;
+                    let left = side.launch(&mut m, None, stages, rows * width);
+                    for (row, words) in left.chunks(width).enumerate() {
+                        let place = normed.row(row) + other.heads.start * HEAD_WORDS;
+                        m.host(past(home.planes, place), words);
+                    }
+                }
+                own.push(outputs);
+            }
+            let got = side.launch(&mut m, None, own, used);
+            assert!(
+                same(&got, &want[first * STREAM_WORDS..][..used]),
+                "{cuts:?} on {cards}"
+            );
+            // Mixed rows twice, strengths and rates, then gate, delta and gated. The first card has all normed heads.
+            for (rank, (_, home)) in parts.iter().enumerate() {
+                let normed = if rank == 0 { DELTA_WORDS } else { 0 };
+                let row = home.heads.len() * (2 * 704 + 3 + 4 + 3 * HEAD_WORDS) + normed;
+                assert_eq!(
+                    m.written(home.planes),
+                    256 + rows * row,
+                    "a block of {rows}"
+                );
+            }
+            first += rows;
+        }
+        for (_, home) in &parts {
+            assert!(known.lies_in(&mut m, home));
+        }
+    }
+}
+
+/// Blocks of any cut leave the rows, the past rows and the state that the definition gives row by row.
+#[test]
+fn recurrent_blocks_follow_the_definition() {
+    recurrent_rows(12, &[&[12], &[1, 9, 2]], 1);
+}
+
+/// The same with the heads on several cards. Five cards have shares of two sizes.
+#[test]
+fn the_heads_of_a_recurrent_block_may_lie_on_any_cards() {
+    for cards in [2, 3, 5] {
+        recurrent_rows(9, &[&[9], &[1, 8]], cards);
+    }
+}
+
+/// The same for a whole block of 256 rows, and for one cut where no tile is full.
+#[test]
+#[ignore = "256 rows through the packet interpreter: run it in release"]
+fn a_full_recurrent_block_follows_the_definition() {
+    for cards in [1, 2] {
+        recurrent_rows(
+            BLOCK_ROWS,
+            &[&[256], &[200, 56], &[5, 128, 1, 77, 45]],
+            cards,
+        );
+    }
+}
+
+/// The runs of a card's heads are the channels the shared seat layout gives it, and all cards together have every
+/// row of every matrix once.
+#[test]
+fn head_runs_are_the_shared_layouts_channels() {
+    let rows = |runs: &[Range<usize>]| runs.iter().cloned().flatten().collect::<Vec<_>>();
+    for (&(_, whole, _), (bands, width)) in RECURRENT_MATRICES.iter().zip(HEAD_BANDS) {
+        assert_eq!(whole, bands * DECAYS * width);
+    }
+    for cards in 1..=DECAYS / HEAD_UNIT {
+        let shares = seat_state(1, cards).unwrap();
+        for share in &shares {
+            assert!(share.heads.len().is_multiple_of(HEAD_UNIT) && !share.heads.is_empty());
+            assert_eq!(rows(&channel_runs(&share.heads)), rows(&share.channels));
+        }
+        for (bands, width) in HEAD_BANDS {
+            let mut all = shares
+                .iter()
+                .flat_map(|share| rows(&head_runs(bands, width, &share.heads)))
+                .collect::<Vec<_>>();
+            all.sort_unstable();
+            assert!(all.into_iter().eq(0..bands * DECAYS * width));
+        }
+    }
+    assert_eq!(channel_runs(&(0..DECAYS)).len(), 3);
+}
+
+/// A card's part of a layer that is no whole part, and a launch that would complete before its last packet, are
+/// refused.
+#[test]
+fn a_part_of_no_whole_heads_is_refused() {
+    let buffers = BlockBuffers {
+        input: 0,
+        hidden: 0,
+        results: 0,
+    };
+    let home = |heads: Range<usize>| {
+        let mut inputs: [Vec<ProductMatrix>; 5] = Default::default();
+        for ((runs, (_, _, columns)), (bands, width)) in
+            inputs.iter_mut().zip(RECURRENT_MATRICES).zip(HEAD_BANDS)
+        {
+            let own = head_runs(bands, width, &heads).into_iter();
+            runs.extend(own.map(|run| matrix(0, run.len().max(4), columns, 1 + run.start)));
+        }
+        RecurrentHome {
+            heads,
+            inputs,
+            planes: 0,
+            history: 0,
+            state: 0,
+            conv: 0,
+            gain: 0,
+        }
+    };
+    let taken = |home: &RecurrentHome, rows: usize| {
+        recurrent_stages(rows, buffers, home, &mut Sheet::at(0)).is_ok()
+    };
+    assert!(taken(&home(0..24), 1) && taken(&home(0..12), 256) && taken(&home(20..24), 7));
+    assert!(!taken(&home(0..12), 0) && !taken(&home(0..12), 257));
+    assert!(!taken(&home(0..0), 1) && !taken(&home(24..28), 1));
+    let mut short = home(12..24);
+    short.inputs[1].pop();
+    assert!(!taken(&short, 1));
+    let output = matrix(0, STREAM_WORDS, DELTA_WORDS, 1);
+    let ends = |heads: Range<usize>| {
+        recurrent_output(1, buffers, &home(heads), output, &mut Sheet::at(0)).is_ok()
+    };
+    assert!(ends(0..12) && !ends(12..24));
+    let stages = recurrent_stages(1, buffers, &home(0..12), &mut Sheet::at(0)).unwrap();
+    assert!(stages.mixed[0].len() == 5 && kept(stages.mixed[..1].to_vec()).is_err());
+    assert!(
+        kept(stages.mixed).is_ok() && kept(stages.stepped).is_ok() && kept(Vec::new()).is_err()
+    );
+}
+
+/// Words between a shared matrix and its copy on the next card. A made-up matrix follows from its address, and
+/// addresses this far apart make the same one.
+const COPY_APART: usize = 13 * 12_288;
+
+pub(super) fn shared_pair(rank: usize) -> ProductPair {
+    let key = 5 + rank * COPY_APART;
+    ProductPair {
+        up: wide(matrix(rank, PAIR_WORDS, STREAM_WORDS, key)),
+        down: wide(matrix(rank, STREAM_WORDS, PAIR_WORDS, key + 1)),
+    }
+}
+
+pub(super) fn expert_pair(rank: usize, expert: usize) -> ProductPair {
+    ProductPair {
+        up: matrix(rank, PAIR_WORDS, LATENT_WORDS, 1000 + expert),
+        down: matrix(rank, LATENT_WORDS, PAIR_WORDS, 9000 + expert),
+    }
+}
+
+/// 512 experts in equal runs over the cards.
+fn spread(ranks: usize) -> Vec<ProductPair> {
+    (0..NEMOCHONK_EXPERTS)
+        .map(|expert| expert_pair(expert * ranks / NEMOCHONK_EXPERTS, expert))
+        .collect()
+}
+
+/// The same experts in MXFP4, whose tiles take sixteen rows.
+fn wide_spread(ranks: usize) -> Vec<ProductPair> {
+    let storage = TileStorage::of(39).unwrap();
+    let wide = |matrix: ProductMatrix| ProductMatrix { storage, ..matrix };
+    let pairs = spread(ranks).into_iter();
+    pairs
+        .map(|pair| ProductPair {
+            up: wide(pair.up),
+            down: wide(pair.down),
+        })
+        .collect()
+}
+
+/// Every pick runs its own expert over its own latent on the expert's card, and every shared row runs once. `among`
+/// experts share all picks, so few of them make full tiles.
+fn routed_blocks(cases: &[(usize, usize)], among: usize, spread: fn(usize) -> Vec<ProductPair>) {
+    let mut noise = Noise(99);
+    let mut bias = noise.row(NEMOCHONK_EXPERTS, 0.1);
+    let apart = NEMOCHONK_EXPERTS / among;
+    // A probability is below one, so this much lifts an expert above all others.
+    bias.iter_mut().step_by(apart).for_each(|v| *v += 2.);
+    for &(rows, ranks) in cases {
+        let scores = noise.row(rows * NEMOCHONK_EXPERTS, 4.);
+        let latents = noise.row(rows * LATENT_WORDS, 2.);
+        let y = noise.row(rows * STREAM_WORDS, 2.);
+        let (_, order) = route_rows(&scores, &bias, TILE_TOKENS).unwrap();
+        let experts = spread(ranks);
+        let shared = (0..ranks).map(shared_pair).collect::<Vec<_>>();
+        let shares = level_shares(rows, &order, &shared, &experts).unwrap();
+        let mut m = Memory::default();
+        let sides = (0..ranks).map(|_| side(&mut m)).collect::<Vec<_>>();
+        for (side, share) in sides.iter().zip(&shares) {
+            let own = share.rows.start * STREAM_WORDS..share.rows.end * STREAM_WORDS;
+            m.host(side.rows(0), &latents);
+            m.host(side.rows(latents.len()), &y[own]);
+        }
+        let buffers = sides.iter().map(|side| side.buffers).collect::<Vec<_>>();
+        let picks = routed_picks(rows, &order, &shares, &experts, &buffers).unwrap();
+        let mut left = Vec::new();
+        for (side, picks) in sides.iter().zip(&picks) {
+            left.push(if picks.used == 0 {
+                Vec::new()
+            } else {
+                let mut sheet = Sheet::at(side.table);
+                let stages = picks.stages(&mut sheet).unwrap();
+                side.launch(&mut m, Some(&sheet), stages, picks.used)
+            });
+        }
+        let raw = left.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let found = Landed::find(&picks, &raw, rows, &order).unwrap();
+        for row in 0..rows {
+            let scores = &scores[row * NEMOCHONK_EXPERTS..][..NEMOCHONK_EXPERTS];
+            let (chosen, _) = expert_route(scores, &bias).unwrap();
+            for (gate, &expert) in chosen.iter().enumerate() {
+                let latent = &latents[row * LATENT_WORDS..][..LATENT_WORDS];
+                let want = made_pair(&experts[expert], latent);
+                assert!(
+                    same(found.picks[row * GATES + gate], &want),
+                    "row {row} gate {gate} of {rows} on {ranks}"
+                );
+            }
+            let want = made_pair(&shared[0], &y[row * STREAM_WORDS..][..STREAM_WORDS]);
+            assert!(
+                same(found.shared[row], &want),
+                "shared row {row} of {rows} on {ranks}"
+            );
+        }
+    }
+}
+
+#[test]
+fn routed_blocks_run_every_pick_once() {
+    routed_blocks(&[(1, 1), (5, 2), (19, 3)], NEMOCHONK_EXPERTS, spread);
+}
+
+/// The same with tiles of sixteen rows: full ones, ones with a rest of either width, and single picks.
+#[test]
+fn routed_blocks_run_every_pick_once_in_wide_tiles() {
+    routed_blocks(&[(1, 1), (19, 3)], NEMOCHONK_EXPERTS, wide_spread);
+    routed_blocks(&[(16, 1), (29, 2), (41, 3)], 16, wide_spread);
+}
+
+#[test]
+#[ignore = "256 rows through the packet interpreter: run it in release"]
+fn full_routed_blocks_run_every_pick_once() {
+    let cases = [(256, 1), (256, 2), (200, 2), (77, 3)];
+    routed_blocks(&cases, NEMOCHONK_EXPERTS, spread);
+    routed_blocks(&cases, NEMOCHONK_EXPERTS, wide_spread);
+    routed_blocks(&cases, 16, wide_spread);
+}
+
+/// A row's records are those of its own query over the positions it sees, on every card that holds any of them.
+#[test]
+fn partials_follow_the_definition() {
+    let mut noise = Noise(3);
+    let cases = [
+        (0, 1, 2),
+        (0, 40, 2),
+        (15, 3, 2),
+        (31, 2, 1),
+        (500, 9, 3),
+        (2047, 1, 2),
+    ];
+    for (stored, rows, ranks) in cases {
+        let queries = noise.row(rows * QUERY_WORDS, 1.);
+        let mut next = 0;
+        while next < rows {
+            let batch = partial_batch(stored, next..rows, ranks).unwrap();
+            let taken = batch.places.len();
+            for rank in 0..ranks {
+                let mut m = Memory::default();
+                let side = side(&mut m);
+                m.host_bits(side.buffers.input, 0..SEAT_POSITIONS as u32);
+                m.host(
+                    side.rows(0),
+                    &queries[next * QUERY_WORDS..][..taken * QUERY_WORDS],
+                );
+                let home = SparseHome {
+                    keys: 1 << 20,
+                    values: 1 << 30,
+                    room: slice_positions(SEAT_POSITIONS, rank, ranks),
+                };
+                let seen = batch
+                    .places
+                    .iter()
+                    .enumerate()
+                    .map(|(i, places)| (stored + next + i + 1, places[rank]))
+                    .collect::<Vec<_>>();
+                let stage = partial_stage((rank, ranks), side.buffers, home, &seen).unwrap();
+                assert_eq!(stage.is_empty(), batch.used[rank] == 0);
+                if stage.is_empty() {
+                    continue;
+                }
+                assert!(
+                    stage
+                        .iter()
+                        .all(|p| p.arguments[..2] == [(0, home.keys), (8, home.values)])
+                );
+                let got = side.launch(&mut m, None, vec![stage], batch.used[rank]);
+                for (i, &(visible, place)) in seen.iter().enumerate() {
+                    let held = slice_positions(visible, rank, ranks) as u32;
+                    let query = &queries[(next + i) * QUERY_WORDS..][..QUERY_WORDS];
+                    let want = partials(query, &(0..held).collect::<Vec<_>>());
+                    assert_eq!(want.len(), partial_words(rank, ranks, visible));
+                    let got = &got[place..place + want.len()];
+                    assert!(
+                        same(got, &want),
+                        "{visible} positions, card {rank} of {ranks}"
+                    );
+                }
+            }
+            next += taken;
+        }
+    }
+}
+
+/// The launches of a block name each row once, and a launch ends only where the next row does not fit.
+#[test]
+fn attention_launches_are_as_full_as_they_can_be() {
+    for ranks in 1..=3 {
+        for stored in [0, 1, 255, 1000, SEAT_POSITIONS - BLOCK_ROWS] {
+            let mut next = 0;
+            while next < BLOCK_ROWS {
+                let batch = partial_batch(stored, next..BLOCK_ROWS, ranks).unwrap();
+                assert!(batch.used.iter().all(|&words| words <= PARTIAL_LIMIT));
+                next += batch.places.len();
+                let full = (0..ranks).any(|rank| {
+                    batch.used[rank] + partial_words(rank, ranks, stored + next + 1) > PARTIAL_LIMIT
+                });
+                assert!(next == BLOCK_ROWS || full);
+            }
+            assert_eq!(next, BLOCK_ROWS);
+        }
+    }
+}
+
+/// Dense pairs and plain products answer each row as the row alone, whatever the block.
+#[test]
+fn dense_pairs_and_products_follow_the_definition() {
+    let mut noise = Noise(21);
+    let pair = ProductPair {
+        up: wide(matrix(0, 12_288, STREAM_WORDS, 77)),
+        down: wide(matrix(0, STREAM_WORDS, 12_288, 78)),
+    };
+    let matrices = [
+        matrix(0, NEMOCHONK_EXPERTS, STREAM_WORDS, 80),
+        wide(matrix(0, LATENT_WORDS, STREAM_WORDS, 81)),
+    ];
+    let mut m = Memory::default();
+    let side = side(&mut m);
+    for rows in [1, 8, 13, 21] {
+        let x = noise.row(rows * STREAM_WORDS, 2.);
+        m.host(side.rows(0), &x);
+        let mut sheet = Sheet::at(side.table);
+        let stages = pair_stages(rows, side.buffers, &pair, &mut sheet).unwrap();
+        let dense = side.launch(&mut m, Some(&sheet), stages, rows * STREAM_WORDS);
+        let mut sheet = Sheet::at(side.table);
+        let (stage, used) = product_stage(rows, side.buffers, &matrices, &mut sheet).unwrap();
+        assert_eq!(used, rows * (NEMOCHONK_EXPERTS + LATENT_WORDS));
+        let plain = side.launch(&mut m, Some(&sheet), vec![stage], used);
+        let (scores, latents) = plain.split_at(rows * NEMOCHONK_EXPERTS);
+        for (row, x) in x.as_chunks::<STREAM_WORDS>().0.iter().enumerate() {
+            let of = |all: &[f32], width: usize| all[row * width..][..width].to_vec();
+            assert!(same(&of(&dense, STREAM_WORDS), &made_pair(&pair, x)));
+            assert!(same(
+                &of(scores, NEMOCHONK_EXPERTS),
+                &made(&matrices[0], x, false)
+            ));
+            assert!(same(
+                &of(latents, LATENT_WORDS),
+                &made(&matrices[1], x, false)
+            ));
+        }
+    }
+}
+
+/// What a packet of tiles names: equal weights share tiles, results keep their places, and an indexed type keeps
+/// its table.
+#[test]
+fn tiles_name_every_row_once() {
+    let one = |weights: usize| ProductMatrix {
+        rank: 0,
+        rows: 768,
+        columns: 4096,
+        weights: 4096 * weights as u64,
+        map: 1 << 40,
+        storage: TileStorage::of(14).unwrap(),
+    };
+    let picks = [
+        (3, 5),
+        (3, 1),
+        (3, 5),
+        (4, 0),
+        (9, 2),
+        (9, 3),
+        (9, 4),
+        (9, 6),
+        (9, 7),
+        (9, 8),
+        (9, 9),
+        (9, 10),
+        (9, 11),
+    ];
+    let list = picks
+        .iter()
+        .enumerate()
+        .map(|(i, &(weights, x))| Product {
+            matrix: one(weights),
+            input: (1 << 20) | (x << 12),
+            output: (2 << 20) + 3072 * i as u64,
+        })
+        .collect::<Vec<_>>();
+    let mut sheet = Sheet::at(1 << 30);
+    assert!(narrow_products(&mut sheet, &[], true).unwrap().is_none());
+    narrow_products(&mut sheet, &list[..1], false)
+        .unwrap()
+        .unwrap();
+    let packet = narrow_products(&mut sheet, &list, true).unwrap().unwrap();
+    assert_eq!(
+        (packet.program, packet.workgroups),
+        (Program::NanoProductTiles, 4 * 192)
+    );
+    let quarter = (1u64 << 30) << 32;
+    assert_eq!(
+        packet.arguments,
+        [
+            (0, 3 << 12),
+            (8, 1 << 20),
+            (16, 2 << 20),
+            (24, 16 | (14 << 32) | (1 << 63)),
+            (32, 1 << 40),
+            (40, (1 << 30) + 64),
+            (48, 4 | quarter),
+            (56, 3072),
+        ]
+    );
+    let records = sheet.words()[TILE_RECORD..]
+        .as_chunks::<TILE_RECORD>()
+        .0
+        .iter()
+        .map(|r| {
+            let inputs = r[4..12].iter().map(|x| x >> 12).collect::<Vec<_>>();
+            (r[0] >> 12, r[1] / 3072, r[2], inputs)
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        (0, 0, 3, vec![5, 1, 5, 5, 5, 5, 5, 5]),
+        (1, 3, 1, vec![0; 8]),
+        (6, 4, 8, vec![2, 3, 4, 6, 7, 8, 9, 10]),
+        (6, 12, 1, vec![11; 8]),
+    ];
+    assert_eq!(records, expected);
+}
+
+/// A wide record names sixteen inputs in 1,024 bytes, and one no record can name is refused. A type no wide program
+/// reads keeps tiles of eight rows.
+#[test]
+fn a_wide_tile_takes_sixteen_rows() {
+    let list = |code: u32, inputs: &[u64]| {
+        let one = |(i, input): (usize, &u64)| Product {
+            matrix: ProductMatrix {
+                map: 0,
+                storage: TileStorage::of(code).unwrap(),
+                ..matrix(0, 8, 768, 5)
+            },
+            input: (1 << 20) + *input,
+            output: (2 << 20) + 32 * i as u64,
+        };
+        inputs.iter().enumerate().map(one).collect::<Vec<_>>()
+    };
+    let rows = (0..21).map(|i| i * 3072).collect::<Vec<_>>();
+    for (code, program) in [
+        (39, Program::NanoExpertTiles),
+        (21, Program::NanoExpertTiles),
+        (18, Program::NanoExpertTiles),
+        (14, Program::NanoWideTiles),
+        (8, Program::NanoWideTiles),
+    ] {
+        let turn = u64::from(code) << 32;
+        let mut sheet = Sheet::at(1 << 30);
+        let packet = products(&mut sheet, &list(code, &rows), true);
+        let packet = packet.unwrap().unwrap();
+        assert_eq!(packet.program, program);
+        assert_eq!(packet.workgroups, 2 * 2);
+        assert_eq!(packet.arguments[3], (24, 3 | turn | (1 << 63)));
+        let records = sheet.words().as_chunks::<TILE_RECORD>().0;
+        let records = records.iter().map(|r| r.map(u64::from));
+        let records = records
+            .map(|r| (r[1], r[2], wide_inputs(&r)))
+            .collect::<Vec<_>>();
+        let rest = (16..32).map(|i| rows[i.min(20)]).collect::<Vec<_>>();
+        assert_eq!(records, [(0, 16, rows[..16].to_vec()), (16 * 32, 5, rest)]);
+    }
+    let taken = |inputs: &[u64]| {
+        let list = list(39, inputs);
+        assert!(narrow_products(&mut Sheet::at(0), &list, false).is_ok());
+        products(&mut Sheet::at(0), &list, false).is_ok()
+    };
+    assert!(taken(&[0, 1024 * 0xffff]) && !taken(&[0, 1024 * 0x1_0000]) && !taken(&[0, 512]));
+    let (mut one, mut two) = (Sheet::at(0), Sheet::at(0));
+    let same = list(30, &rows);
+    assert_eq!(
+        products(&mut one, &same, true).unwrap().unwrap().arguments,
+        narrow_products(&mut two, &same, true)
+            .unwrap()
+            .unwrap()
+            .arguments
+    );
+    assert_eq!(one.words(), two.words());
+}
+
+/// The cost of a matrix steps where its tiles do, and a wide tile costs less than two of the others.
+#[test]
+fn a_cost_follows_its_tiles() {
+    for code in [39, 21, 18, 14, 8] {
+        let storage = TileStorage::of(code).unwrap();
+        let of = ProductMatrix {
+            storage,
+            ..matrix(0, 768, 4096, 1)
+        };
+        let costs = [0, 1, 8, 9, 16, 17, 24, 25, 32].map(|picks| of.cost(picks));
+        let [none, one, eight, nine, wide, more, mixed, last, double] = costs;
+        assert_eq!((none, one, nine), (0, eight, wide));
+        assert_eq!(
+            (more, mixed, last, double),
+            (wide + one, wide + one, 2 * wide, 2 * wide)
+        );
+        assert!(one < wide && wide < 2 * one);
+    }
+    let of = matrix(0, 768, 4096, 1);
+    assert_eq!(
+        [0, 1, 8, 9, 16].map(|n| of.cost(n)),
+        [0, 1, 1, 2, 2].map(|n| n * of.cost(8))
+    );
+}
+
+/// Runs of one matrix share a packet, and their answers lie side by side in a row. Uneven rows are refused.
+#[test]
+fn runs_of_a_matrix_share_a_packet() {
+    let packet = |places: [usize; 5]| {
+        let list = [1, 1, 1, 9, 9].into_iter().zip(places);
+        let list = list
+            .map(|(key, place)| Product {
+                matrix: matrix(0, 8, 256, key),
+                input: 0,
+                output: past(1 << 20, place),
+            })
+            .collect::<Vec<_>>();
+        let mut sheet = Sheet::at(0);
+        let packet = products(&mut sheet, &list, false).ok()??;
+        let records = sheet.words().as_chunks::<TILE_RECORD>().0;
+        let tiles = records.iter().map(|r| (r[1] / 4, r[2])).collect::<Vec<_>>();
+        Some((packet.arguments[2], packet.arguments[7], tiles))
+    };
+    let side_by_side = Some(((16, 1 << 20), (56, 256), vec![(0, 3), (8, 2)]));
+    assert_eq!(packet([0, 64, 128, 8, 72]), side_by_side);
+    assert!(packet([0, 64, 130, 8, 72]).is_none() && packet([0, 64, 128, 8, 80]).is_none());
+    assert!(packet([8, 72, 136, 0, 64]).is_none());
+}
+
+/// The program divides by a multiplication. Every launch `products` accepts lies where that is exact.
+#[test]
+fn a_launch_past_the_exact_division_is_refused() {
+    let wide = matrix(0, 12_288, 256, 1);
+    let many = |count: usize| {
+        (0..count)
+            .map(|i| Product {
+                matrix: ProductMatrix {
+                    weights: wide.weights + 4 * i as u64,
+                    ..wide
+                },
+                input: 0,
+                output: 4 * 12_288 * i as u64,
+            })
+            .collect::<Vec<_>>()
+    };
+    let taken = |count: usize| products(&mut Sheet::at(0), &many(count), false).is_ok();
+    // 1,182 tiles of 3,072 workgroups are the last whose product with the tiles fits 32 bits.
+    assert!(taken(1182) && !taken(1183));
+    let small = ProductMatrix { rows: 4, ..wide };
+    let list = many(TILE_LIMIT + 1)
+        .into_iter()
+        .map(|p| Product {
+            matrix: ProductMatrix {
+                rows: 4,
+                ..p.matrix
+            },
+            ..p
+        })
+        .collect::<Vec<_>>();
+    assert!(products(&mut Sheet::at(0), &list, false).is_err());
+    assert!(products(&mut Sheet::at(0), &list[1..], false).is_ok());
+    assert_eq!(small.cost(8) * 3072, wide.cost(8));
+    for tiles in 1..=TILE_LIMIT {
+        let magic = tile_magic(tiles) as usize;
+        for quad in (0..3072).take_while(|quad| tiles * tiles * (quad + 1) <= u32::MAX as usize) {
+            assert_eq!(divided(quad * tiles, tiles, magic), quad);
+            assert_eq!(divided(quad * tiles + tiles - 1, tiles, magic), quad);
+        }
+    }
+}
+
+/// Every way to give `tiles` tiles to `ranks` cards.
+fn deals(tiles: usize, ranks: usize) -> Vec<Vec<usize>> {
+    if ranks == 1 {
+        return vec![vec![tiles]];
+    }
+    (0..=tiles)
+        .flat_map(|own| {
+            deals(tiles - own, ranks - 1)
+                .into_iter()
+                .map(move |mut rest| {
+                    rest.push(own);
+                    rest
+                })
+        })
+        .collect()
+}
+
+/// No other cut of whole tiles lets the fullest card finish earlier, and no cut adds a tile.
+#[test]
+fn the_shared_rows_are_levelled() {
+    let mut noise = Noise(0x1e7e1);
+    for round in 0..600 {
+        let ranks = round % 3 + 1;
+        let bound = if ranks == 3 { 64 } else { BLOCK_ROWS };
+        let rows = noise.next() as usize % bound + 1;
+        let tile = noise.next() % 500 + 1;
+        let loads = (0..ranks).map(|_| noise.next() % 4000).collect::<Vec<_>>();
+        let most = if round % 2 == 0 {
+            TILE_TOKENS
+        } else {
+            2 * TILE_TOKENS
+        };
+        let cut = level(rows, &loads, tile, most);
+        assert_eq!((cut.len(), cut[0].start), (ranks, 0));
+        assert!(cut.windows(2).all(|two| two[0].end == two[1].start));
+        assert_eq!(cut[ranks - 1].end, rows);
+        let own = cut
+            .iter()
+            .map(|rows| rows.len().div_ceil(most))
+            .collect::<Vec<_>>();
+        assert_eq!(own.iter().sum::<usize>(), rows.div_ceil(most));
+        let peak = |own: &[usize]| {
+            let ends = own.iter().zip(&loads);
+            ends.map(|(&tiles, load)| load + tiles as u64 * tile).max()
+        };
+        let best = deals(rows.div_ceil(most), ranks)
+            .iter()
+            .map(|own| peak(own))
+            .min();
+        assert_eq!(Some(peak(&own)), best, "{rows} rows on {loads:?} by {tile}");
+    }
+    for most in [8, 16] {
+        assert_eq!(level(256, &[0, 1 << 40], 9, most), [0..256, 256..256]);
+        assert_eq!(level(256, &[1 << 40, 0], 9, most), [0..0, 0..256]);
+    }
+}
+
+/// The experts' tiles count where they run: a card that runs all of them leaves the shared rows to the other.
+#[test]
+fn the_shared_rows_avoid_the_experts_card() {
+    let mut noise = Noise(0xb42d);
+    let bias = noise.row(NEMOCHONK_EXPERTS, 0.1);
+    let (_, order) =
+        route_rows(&noise.row(64 * NEMOCHONK_EXPERTS, 4.), &bias, TILE_TOKENS).unwrap();
+    let shared = [shared_pair(0), shared_pair(1)];
+    for busy in 0..2 {
+        let experts = (0..NEMOCHONK_EXPERTS)
+            .map(|expert| expert_pair(busy, expert))
+            .collect::<Vec<_>>();
+        let shares = level_shares(64, &order, &shared, &experts).unwrap();
+        assert_eq!(
+            (shares[busy].rows.len(), shares[1 - busy].rows.len()),
+            (0, 64)
+        );
+        assert!(shares.iter().map(|share| share.pair).eq(shared));
+    }
+}
+
+/// 256 rows that scatter their picks as badly as they can, all on one card, fill the table and the results to
+/// their last word and no further.
+#[test]
+fn the_worst_block_fills_its_buffers() {
+    let experts = (0..NEMOCHONK_EXPERTS)
+        .map(|expert| expert_pair(0, expert))
+        .collect::<Vec<_>>();
+    // No type here has wide tiles, which would name the same rows in fewer records.
+    let narrow = ProductPair {
+        up: matrix(0, PAIR_WORDS, STREAM_WORDS, 5),
+        down: matrix(0, STREAM_WORDS, PAIR_WORDS, 6),
+    };
+    let share = Share {
+        rows: 0..BLOCK_ROWS,
+        pair: narrow,
+    };
+    let buffers = BlockBuffers {
+        input: 0,
+        hidden: 1 << 30,
+        results: 1 << 40,
+    };
+    let picks = routed_picks(BLOCK_ROWS, &worst(), &[share], &experts, &[buffers]).unwrap();
+    let mut sheet = Sheet::at(1 << 50);
+    let stages = picks[0].stages(&mut sheet).unwrap();
+    assert_eq!(sheet.words().len(), TILE_LIMIT * TILE_RECORD);
+    assert_eq!(picks[0].used, RESULT_WORDS);
+    assert!(landed(stages, 1 << 41, 1 << 40, picks[0].used).is_ok());
+}
+
+/// Every row takes one expert no other row takes and nine that nine rows share: no order has more tiles.
+fn worst() -> RoutedOrder {
+    let ids = (0..BLOCK_ROWS)
+        .flat_map(|row| {
+            let mut ids = (0..9)
+                .map(|k| ((row + 28 * k) % 256) as u32)
+                .chain([256 + row as u32])
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        })
+        .collect::<Vec<_>>();
+    routed_order(&ids, GATES, NEMOCHONK_EXPERTS, TILE_TOKENS).unwrap()
+}
+
+/// A plan that would read another matrix, or leave a row out, is refused before any packet exists.
+#[test]
+fn a_wrong_copy_and_a_lost_row_are_refused() {
+    let mut noise = Noise(0x4e0);
+    let bias = noise.row(NEMOCHONK_EXPERTS, 0.1);
+    let (_, order) =
+        route_rows(&noise.row(16 * NEMOCHONK_EXPERTS, 4.), &bias, TILE_TOKENS).unwrap();
+    let buffers = [BlockBuffers {
+        input: 0,
+        hidden: 0,
+        results: 0,
+    }; 2];
+    let experts = spread(2);
+    let taken = |cuts: &[(Range<usize>, usize)]| {
+        let shares = cuts
+            .iter()
+            .map(|(rows, rank)| Share {
+                rows: rows.clone(),
+                pair: shared_pair(*rank),
+            })
+            .collect::<Vec<_>>();
+        routed_picks(16, &order, &shares, &experts, &buffers).is_ok()
+    };
+    assert!(
+        taken(&[(0..16, 0)]) && taken(&[(0..8, 0), (8..16, 1)]) && taken(&[(0..0, 0), (0..16, 1)])
+    );
+    assert!(!taken(&[]) && !taken(&[(0..15, 0)]) && !taken(&[(0..8, 0), (9..16, 1)]));
+    assert!(!taken(&[(0..9, 0), (8..16, 1)]) && !taken(&[(0..8, 1), (8..16, 0)]));
+    assert!(!taken(&[(0..8, 0), (8..16, 1), (16..16, 2)]));
+    assert!(routed_picks(16, &order, &[], &experts[1..], &buffers).is_err());
+    assert!(level_shares(16, &order, &[], &experts).is_err());
+    assert!(level_shares(16, &order, &[shared_pair(0)], &experts).is_err());
+    // A tile reads four matrix rows and 256 columns at a time, and its table belongs to an indexed type.
+    let good = matrix(0, 8, 256, 1);
+    for bad in [
+        ProductMatrix { rows: 6, ..good },
+        ProductMatrix {
+            columns: 128,
+            ..good
+        },
+        ProductMatrix { map: 4, ..good },
+        ProductMatrix {
+            storage: TileStorage::of(14).unwrap(),
+            ..good
+        },
+    ] {
+        assert!(bad.checked().is_err(), "{bad:?}");
+    }
+    assert!(TileStorage::of(12).is_none());
+    let (up, down) = (matrix(0, 8, 256, 1), matrix(0, 256, 512, 2));
+    assert!(ProductPair { up, down }.checked().is_err());
+    let down = matrix(1, 256, 256, 2);
+    assert!(
+        ProductPair {
+            up: matrix(0, 256, 256, 1),
+            down
+        }
+        .checked()
+        .is_err()
+    );
+}
+
+/// Stored rows of any whole number of words reach the host, each on a line of its own.
+#[test]
+fn stored_rows_are_fetched_whole() {
+    let mut noise = Noise(0x1a4d);
+    let mut m = Memory::default();
+    let side = side(&mut m);
+    // The last quad of a copy may read behind its row, so the arena is priced with one more.
+    let arena = m.space("arena", 20_000 + QUAD_BYTES / 4);
+    let stored = noise.row(20_000 + QUAD_BYTES / 4, 1.);
+    m.host(arena, &stored);
+    let ranges = [(0, 12), (17, 2520), (3000, 16), (19_999, 4), (4001, 8192)];
+    let ranges = ranges.map(|(word, bytes)| (past(arena, word), bytes));
+    let Fetch {
+        stage,
+        places,
+        words,
+    } = fetch(&ranges, side.buffers.results).unwrap();
+    assert_eq!(places, [0, 64, 2624, 2688, 2752]);
+    // A copy leaves the rest of its line unwritten, and the engine's buffers start zeroed.
+    m.host(side.buffers.results, &vec![0.; words]);
+    let got = side.launch(&mut m, None, vec![stage], words);
+    for (&(from, bytes), place) in ranges.iter().zip(places) {
+        let word = ((from - arena) / 4) as usize;
+        assert!(same(
+            &got[place / 4..][..bytes / 4],
+            &stored[word..][..bytes / 4]
+        ));
+    }
+    let results = side.buffers.results;
+    assert!(fetch(&[(arena + 2, 16)], results).is_err() && fetch(&[(arena, 0)], results).is_err());
+    assert!(fetch(&[], results).is_err());
+    assert!(fetch(&[(arena, RESULT_WORDS * 4 + 4)], results).is_err());
+    // What does not fit one launch is left for the next one.
+    let half = (arena, RESULT_WORDS * 2);
+    assert_eq!(fetch(&[half; 3], results).unwrap().places.len(), 2);
+    for words in [0, 6, RESULT_WORDS + 4] {
+        assert!(landed(Vec::new(), side.host, results, words).is_err());
+    }
+}
+
+/// Each plane starts where the one before it ends, on a line of its own.
+#[test]
+fn the_planes_of_a_block_do_not_touch() {
+    for heads in [0..24, 0..12, 12..24, 8..16, 20..24] {
+        let all = HeadPlanes::of(&heads);
+        let planes = [
+            all.projected,
+            all.beta,
+            all.gate,
+            all.convolved,
+            all.rates,
+            all.delta,
+            all.gated,
+            all.normed,
+        ];
+        assert!(planes.windows(2).all(|two| two[0].end() == two[1].first));
+        assert!(
+            planes
+                .iter()
+                .all(|p| p.first % 16 == 0 && p.stride % 16 == 0)
+        );
+        assert_eq!((all.normed.end(), all.words()), (all.ones, all.ones + 256));
+        assert!(all.beta.stride >= 3 * heads.len());
+        assert_eq!(all.normed.stride > 0, heads.start == 0);
+    }
+    // All heads on one card: two mixed rows, the strengths' 128 words, 96 rates and four rows of 1,536.
+    let row = 2 * MIXED_WORDS + 128 + 96 + 4 * DELTA_WORDS;
+    assert_eq!(HeadPlanes::of(&(0..DECAYS)).ones, BLOCK_ROWS * row);
+}
+
+#[test]
+fn the_q5_head_reads_only_the_final_hidden_row() {
+    let buffers = BlockBuffers {
+        input: 4096,
+        hidden: 8192,
+        results: 12288,
+    };
+    let mut sheet = Sheet::at(16384);
+    let head = ProductMatrix {
+        rank: 0,
+        rows: super::NANO.vocabulary,
+        columns: super::STREAM_WORDS,
+        weights: 65536,
+        map: 131072,
+        storage: Q5_HEAD,
+    };
+    assert!(TileStorage::of(13).is_none());
+    let (stage, used) = product_stage(1, buffers, &[head], &mut sheet).unwrap();
+    assert_eq!(used, head.rows);
+    assert_eq!(stage.len(), 1);
+    assert!(sheet.bytes().is_empty());
+    assert_eq!(stage[0].arguments[3], (24, (13u64 << 32) | 12));
+    assert!(product_stage(2, buffers, &[head], &mut sheet).is_err());
+    assert!(product_stage(1, buffers, &[head, head], &mut sheet).is_err());
+}

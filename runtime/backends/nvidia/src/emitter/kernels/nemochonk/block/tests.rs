@@ -258,7 +258,27 @@ mod card {
         let rates_rows = bench.load(nano_rates_rows(target));
         let delta_rows = bench.load(nano_delta_rows(target));
         let gate_rows = bench.load(nano_gate_rows(target));
-        for t in [1, 2, 3, 5, 8, 9, 10, 11, 15, 16, 17, 33, 63, 64] {
+        for t in [
+            1,
+            2,
+            3,
+            5,
+            8,
+            9,
+            10,
+            11,
+            15,
+            16,
+            17,
+            33,
+            63,
+            64,
+            65,
+            127,
+            128,
+            255,
+            MOST_TOKENS,
+        ] {
             let count = Arg::U32(t as u32);
             let qkv = bench.noise(16896 * t, 6.);
             let projected = bench.noise(96 * t, 4.);

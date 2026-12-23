@@ -86,7 +86,7 @@ fn the_w8a8_prompt_product_is_a_required_int8_entry_on_a_decoder() {
         (planned.answers[0].encoding, planned.answers[0].reason),
         (PLAN_INT8, Role::REASON_HONOURED)
     );
-    let effective = planned.effective(512, crate::precision::PromptProduct::Int8, 0);
+    let effective = planned.effective(512, crate::precision::PromptProduct::Int8, None);
     let prompt = effective
         .iter()
         .find(|entry| entry.role == role::PROMPT_ACTIVATION)
@@ -107,7 +107,7 @@ fn the_w8a8_prompt_product_is_a_required_int8_entry_on_a_decoder() {
     );
     assert!(
         preferred
-            .effective(512, crate::precision::PromptProduct::Native, 0)
+            .effective(512, crate::precision::PromptProduct::Native, None)
             .iter()
             .all(|entry| entry.encoding != PLAN_INT8)
     );
@@ -194,7 +194,7 @@ fn the_pool_accounting_role_names_the_one_budget_accounting() {
         (planned.answers[0].parameters, planned.answers[0].reason),
         ([1, 0, 0, 0], Role::REASON_HONOURED)
     );
-    let effective = planned.effective(512, crate::precision::PromptProduct::Native, 0);
+    let effective = planned.effective(512, crate::precision::PromptProduct::Native, None);
     admit_effective_plan(&effective, GroupFunction::GetPrecisionPlan).expect("an effective plan");
     let entry = effective
         .iter()
@@ -223,7 +223,7 @@ fn the_pool_accounting_role_names_the_one_budget_accounting() {
         GroupFunction::SetPrecisionPlan,
     )
     .expect("an answer the host admits");
-    let echoed = capped.effective(512, crate::precision::PromptProduct::Native, 0);
+    let echoed = capped.effective(512, crate::precision::PromptProduct::Native, None);
     admit_effective_plan(&echoed, GroupFunction::GetPrecisionPlan).expect("an effective plan");
     assert_eq!(
         echoed
@@ -249,7 +249,7 @@ fn the_pool_accounting_role_names_the_one_budget_accounting() {
     let other = resolve_plan(&[], Some(&hybrid)).expect("no plan");
     assert!(!other.one_budget);
     assert_eq!(other.pool_mode(), PoolMode::Seats);
-    let effective = other.effective(512, crate::precision::PromptProduct::Native, 0);
+    let effective = other.effective(512, crate::precision::PromptProduct::Native, None);
     admit_effective_plan(&effective, GroupFunction::GetPrecisionPlan).expect("an effective plan");
     assert!(
         effective
@@ -290,7 +290,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
     use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
     use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
     let cache_roles = |plan: &crate::precision::LoadPrecision| -> Vec<u32> {
-        plan.effective(512, crate::precision::PromptProduct::Native, 0)
+        plan.effective(512, crate::precision::PromptProduct::Native, None)
             .iter()
             .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
             .map(|entry| entry.encoding)
@@ -326,7 +326,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
     // nothing asked: the effective entries are unnamed and honoured
     assert!(
         unasked
-            .effective(512, crate::precision::PromptProduct::Native, 0)
+            .effective(512, crate::precision::PromptProduct::Native, None)
             .iter()
             .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
             .all(
@@ -406,7 +406,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
         );
         assert_eq!(cache_roles(&half), [PLAN_FP16, PLAN_FP16]);
         assert!(
-            half.effective(512, crate::precision::PromptProduct::Native, 0)
+            half.effective(512, crate::precision::PromptProduct::Native, None)
                 .iter()
                 .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
                 .all(|entry| entry.reason == Role::REASON_NOT_IN_MODEL)
@@ -446,7 +446,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
     // with the reason the load-time answer gave, not a new one
     assert!(
         downgraded
-            .effective(512, crate::precision::PromptProduct::Native, 0)
+            .effective(512, crate::precision::PromptProduct::Native, None)
             .iter()
             .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
             .all(|entry| entry.reason == Role::REASON_NOT_IN_MODEL)
@@ -514,7 +514,7 @@ fn the_kv_disk_store_role_is_listed_and_held_for_a_model_whose_seats_rewind() {
             "the answer echoes both"
         );
         let effective = held
-            .effective(512, crate::precision::PromptProduct::Native, 0)
+            .effective(512, crate::precision::PromptProduct::Native, None)
             .into_iter()
             .find(|entry| entry.role == role::KV_DISK_STORE)
             .expect("the effective entry");
@@ -542,7 +542,7 @@ fn the_kv_disk_store_role_is_listed_and_held_for_a_model_whose_seats_rewind() {
     let none = resolve_plan(&[], Some(&hybrid)).expect("no plan");
     assert_eq!(none.kv_disk_bytes, None);
     assert!(
-        none.effective(512, crate::precision::PromptProduct::Native, 0)
+        none.effective(512, crate::precision::PromptProduct::Native, None)
             .iter()
             .all(|entry| entry.role != role::KV_DISK_STORE),
         "no entry for a disk tier the plan did not name"
@@ -831,7 +831,7 @@ fn gemma4_admits_the_w8a8_prompt_and_the_disk_tier_in_its_plan() {
                     } else {
                         crate::precision::PromptProduct::Native
                     },
-                    0,
+                    None,
                 )
                 .into_iter()
                 .find(|entry| entry.role == role::PROMPT_ACTIVATION)
@@ -890,7 +890,7 @@ fn muse_glimmers_int8_road_is_a_preferred_int8_pair() {
             } else {
                 PromptProduct::Native
             },
-            0,
+            None,
         )
         .into_iter()
         .filter(|entry| {
@@ -952,7 +952,7 @@ fn the_stream_programs_prompt_roads_are_named_in_the_plan() {
         )
         .expect("a plan");
         let entry = planned
-            .effective(512, product, 0)
+            .effective(512, product, None)
             .into_iter()
             .find(|entry| entry.role == role::PROMPT_ACTIVATION)
             .expect("the prompt entry");
@@ -1033,7 +1033,7 @@ fn the_bf16_activation_road_is_the_stream_programs_word() {
         declined(prompt_entry(&elsewhere.effective(
             512,
             crate::precision::PromptProduct::Native,
-            0
+            None
         ))),
         not_computed
     );
@@ -1045,7 +1045,7 @@ fn the_bf16_activation_road_is_the_stream_programs_word() {
         declined(prompt_entry(&listed.effective(
             512,
             crate::precision::PromptProduct::Bf16,
-            0
+            None
         ))),
         (PLAN_BF16, Role::REASON_HONOURED)
     );
@@ -1076,7 +1076,8 @@ fn the_bf16_activation_road_is_the_stream_programs_word() {
     decided.decide_stream_road(false).expect("a preference");
     assert!(!decided.prompt_bf16 && !decided.stream_state_f32());
     assert_eq!(declined(prompt_entry(&decided.answers)), not_computed);
-    let effective = prompt_entry(&decided.effective(512, crate::precision::PromptProduct::Bf16, 0));
+    let effective =
+        prompt_entry(&decided.effective(512, crate::precision::PromptProduct::Bf16, None));
     assert_eq!(
         (effective.encoding, effective.reason),
         (PLAN_BF16, Role::REASON_NOT_COMPUTED)
@@ -1126,7 +1127,7 @@ fn a_seats_offered_prompt_word_is_one_of_the_stream_programs_words() {
         );
         admit_precision_answer(&plan, &planned.answers, GroupFunction::SetPrecisionPlan)
             .expect("an answer the host admits");
-        let effective = planned.effective(512, crate::precision::PromptProduct::Native, 0);
+        let effective = planned.effective(512, crate::precision::PromptProduct::Native, None);
         admit_effective_plan(&effective, GroupFunction::GetPrecisionPlan)
             .expect("an effective plan");
         let entry = effective
@@ -1147,5 +1148,20 @@ fn a_seats_offered_prompt_word_is_one_of_the_stream_programs_words() {
                 "the refusal names the word: {refused}"
             );
         }
+    }
+}
+
+#[test]
+fn nano_declines_device_verification_without_changing_unplanned_engines() {
+    use crate::precision::resolve_plan;
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let plan = resolve_plan(&[], None).unwrap();
+    for lanes in [None, Some(0), Some(3)] {
+        let entries = plan.effective(256, crate::precision::PromptProduct::Native, lanes);
+        let row = entries.iter().find(|r| r.role == role::VERIFY_LANES);
+        assert_eq!(
+            row.map(|r| (r.encoding, r.parameters)),
+            lanes.map(|n| (Role::NATIVE, [n, 0, 0, 0]))
+        );
     }
 }

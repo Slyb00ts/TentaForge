@@ -300,6 +300,10 @@ tenta-w4a8 = { path = "../../crates/w4a8" }
 tenta-ngram = { path = "../../crates/ngram" }
 tenta-cpu-simd = { path = "../../crates/cpu-simd" }
 sha2 = { workspace = true }
+# The E4M3 row NemoChonk's prompt engine stores for a cached position (TF-P02-142), and for the tests the contract's
+# binary64 exp, tanh and logarithm the Piper VITS programs' CPU definitions are written with (TF-P02-082). A
+# dependency-free `no_std` crate.
+tenta-numerics = { path = "../../crates/numerics" }
 
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.
@@ -309,9 +313,6 @@ tenta-test-models = { path = "../../crates/test-models" }
 # dependency, so no shipped build of this backend reaches the CPU kernels.
 tenta-w4a8 = { path = "../../crates/w4a8" }
 tenta-cpu-simd = { path = "../../crates/cpu-simd" }
-# The contract's binary64 exp, tanh and logarithm the Piper VITS programs' CPU definitions are
-# written with (TF-P02-082): a dependency-free `no_std` crate, for the tests only.
-tenta-numerics = { path = "../../crates/numerics" }
 # `FrozenGguf`, `GgufLimits` and `MAX_PAYLOAD_READ_BYTES`, for the examples that open a real frozen
 # file to compare a kernel against an exact CPU reference. A development dependency is not compiled
 # into anything that depends on this crate, so it is not a road `tenta` can take: the measured-path

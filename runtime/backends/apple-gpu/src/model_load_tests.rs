@@ -311,11 +311,7 @@ fn the_muse_glimmer_text_profile_is_computed() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
-        (
-            "nemochonk-nano",
-            "no Metal engine for the Nano GDP schedule",
-        ),
+    const NOT_YET_ON_METAL: [(&str, &str); 2] = [
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
@@ -483,6 +479,74 @@ fn a_manifest_is_admitted_only_as_declared_and_computed() {
         &a_snapshot(&hybrid, "qwen35-hybrid"),
     )
     .expect("the hybrid class under the hybrid profile");
+}
+
+/// Exercise all target formats and reject invalid metadata after a valid prefix.
+#[test]
+fn nano_products_cover_the_manifest_and_price_every_lookup_table() {
+    let of = |name: &str, encoding: u32, stride: usize| {
+        let mut own = tensor(name, encoding, 0, 0, &vec![0; 2 * stride]);
+        own.dimensions = vec![256, 2];
+        own
+    };
+    // (GGUF type, its encoding in the registry, the bytes of 256 columns)
+    let decoded = [
+        (0, 0, 1024),
+        (30, 1, 512),
+        (8, 9, 272),
+        (39, 180, 136),
+        (12, 3, 144),
+        (13, 120, 176),
+        (14, 4, 210),
+        (18, 154, 98),
+        (21, 156, 110),
+        (16, 148, 66),
+        (17, 150, 74),
+        (22, 152, 82),
+        (19, 158, 50),
+        (23, 132, 136),
+    ];
+    let mut tensors = decoded
+        .iter()
+        .map(|&(code, encoding, stride)| of(&format!("type.{code}"), encoding, stride))
+        .collect::<Vec<_>>();
+    assert_eq!(model_load::admit_nano_types(&tensors), Ok(()));
+    tensors.push(of("invalid.weight", u32::MAX, 66));
+    assert!(model_load::admit_nano_types(&tensors).is_err());
+    let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+    for (code, size) in crate::nano_price::BOOKED {
+        let words = tenta_quant::packed_lanes::compile(&registry, code).unwrap();
+        assert_eq!(words.len(), size, "type {code}");
+        if matches!(code, 18 | 21) {
+            continue;
+        }
+        // The shader shares one multiplier, literal and sign source across four columns.
+        for group in words[..4096].as_chunks::<64>().0 {
+            let field = |i: usize, f: usize| {
+                let start = 16 * i + 4 * f;
+                u32::from_le_bytes(group[start..start + 4].try_into().unwrap())
+            };
+            for i in 0..4 {
+                assert_eq!(field(i, 1), field(0, 1));
+                if code == 23 {
+                    continue;
+                }
+                assert_eq!(field(i, 0), field(0, 0));
+                assert_eq!(field(i, 3) & 255, (field(0, 3) & 255) + i as u32);
+                assert!(field(i, 3) & 255 < 8);
+                if code == 22 {
+                    assert_eq!(field(i, 2), field(0, 2) + i as u32);
+                    assert_eq!(field(i, 2) >> 3, field(0, 2) >> 3);
+                } else {
+                    assert_eq!(field(i, 2), field(0, 2));
+                    if matches!(code, 16 | 17) {
+                        assert_eq!(field(i, 3) >> 8, (field(0, 3) >> 8) + i as u32);
+                        assert!(field(i, 3) >> 8 < 8);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

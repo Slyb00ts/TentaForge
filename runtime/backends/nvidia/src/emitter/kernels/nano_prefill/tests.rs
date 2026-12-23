@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::emitter::kernels::nano_product::{nano_product, nano_up, product_grid};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod experts;
 
@@ -105,6 +105,9 @@ fn assert_same(actual: &[u32], expected: &[u32], case: &str) {
 struct Memory {
     buffers: Vec<(u64, Vec<u8>)>,
     stores: BTreeMap<u64, u32>,
+    /// Sectors of 32 bytes that ordinary loads reached, then those that loads ahead of a turn reached. A load
+    /// is ahead if it has a guard or stands before the first label.
+    sectors: [BTreeSet<u64>; 2],
 }
 
 impl Memory {
@@ -148,6 +151,11 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "and.b32" => a[0] & a[1],
         "or.b32" => a[0] | a[1],
         "xor.b32" => a[0] ^ a[1],
+        "lop3.b32" => (0..32).fold(0, |word, bit| {
+            // The three sources' bits name a bit of the table.
+            let [x, y, z] = [0, 1, 2].map(|i| (a[i] >> bit) & 1);
+            word | (((a[3] >> (4 * x + 2 * y + z)) & 1) << bit)
+        }),
         "shl.b32" => low(0) << a[1],
         "shr.u32" => low(0) >> a[1],
         "bfe.u32" => (low(0) >> a[1]) & ((1 << a[2]) - 1),
@@ -222,6 +230,7 @@ fn warp(lines: &[&str], args: &HashMap<&str, u64>, place: [u64; 4], memory: &mut
         };
         [value; 32]
     };
+    let entry = lines.iter().position(|line| line.ends_with(':'));
     let mut at = 0;
     while let Some(&line) = lines.get(at) {
         at += 1;
@@ -276,9 +285,12 @@ fn warp(lines: &[&str], args: &HashMap<&str, u64>, place: [u64; 4], memory: &mut
             let (bytes, sign) = element(op);
             let from = reach(&held, from);
             let whole = bytes * to.len() as u64;
+            let ahead = line.starts_with('@') || entry.is_some_and(|entry| at <= entry);
             let mut loaded = [0; 32];
             for lane in (0..32).filter(|&lane| on[lane] != 0) {
                 loaded[lane] = memory.load(from[lane], whole);
+                // No load is wider than its alignment, so it lies in one sector.
+                memory.sectors[usize::from(ahead)].insert(from[lane] / 32);
             }
             for (i, &name) in to.iter().enumerate() {
                 let value = loaded.map(|value| {
@@ -306,10 +318,18 @@ fn warp(lines: &[&str], args: &HashMap<&str, u64>, place: [u64; 4], memory: &mut
             if op == "shfl.sync.bfly.b32" {
                 return sources[0][lane ^ sources[1][lane] as usize];
             }
+            if op == "shfl.sync.idx.b32" {
+                // The mask's lanes stay, and the rest of the lane's number is the asked one, up to the limit.
+                let [asked, limits] = [&sources[1], &sources[2]].map(|of| of[lane] as usize);
+                let mask = limits >> 8 & 0x1f;
+                let from = (lane & mask) | (asked & !mask & 0x1f);
+                assert!(from <= (lane & mask) | (limits & !mask & 0x1f));
+                return sources[0][from];
+            }
             if op == "mov.b32" && sources.len() == 2 {
                 return sources[0][lane] | (sources[1][lane] << 16);
             }
-            let mut taken = [0; 3];
+            let mut taken = [0; 4];
             for (to, source) in taken.iter_mut().zip(&sources) {
                 *to = source[lane];
             }
@@ -546,6 +566,89 @@ fn a_prompt_block_answers_the_one_token_kernels_bits() {
     }
 }
 
+// Every code of the encodings that are packed, against weights in which no kernel has a part.
+#[test]
+fn a_prompt_block_answers_with_the_registrys_weights() {
+    let mut random = Random(389);
+    for ggml in [12, 13, 14, 23] {
+        let bank = counted(&mut random, ggml, 64);
+        blocks_answer_with_the_registrys_weights(&mut random, ggml, &bank);
+    }
+    blocks_answer_with_the_registrys_weights(&mut random, 14, &six_bit_blocks());
+}
+
+fn blocks_answer_with_the_registrys_weights(random: &mut Random, ggml: u32, bank: &[u8]) {
+    let axes = [64, 8];
+    let bytes = sizes(ggml, 256, axes);
+    let inputs = random.activations(8 * 256);
+    let (kernel, launch) = prefill_product(Target::Sm121a, ggml, 256, axes, bytes, false).unwrap();
+    let mut memory = Memory::default();
+    let mut args = [bank.to_vec(), inputs.clone(), vec![0; bytes[2] as usize]]
+        .map(|data| memory.add(data, 0))
+        .to_vec();
+    args.extend(axes.map(u64::from));
+    interpret(&kernel, &launch, &args, &mut memory);
+    let expected = registry_answers(ggml, 256, 8, [bank, &inputs]);
+    assert_same(
+        &words(&memory.buffers[2].1),
+        &expected,
+        &format!("type {ggml}"),
+    );
+}
+
+/// Sixty-four Q6_K blocks that hold each of the 64 codes in each of the 256 places.
+fn six_bit_blocks() -> Vec<u8> {
+    let mut bank = Vec::new();
+    for block in 0..64 {
+        let code = |column: usize| ((5 * column + column / 64 + block) % 64) as u8;
+        let mut data = [0_u8; 210];
+        for half in 0..2 {
+            for lane in 0..32 {
+                let four: [u8; 4] = std::array::from_fn(|i| code(128 * half + 32 * i + lane));
+                for i in 0..2 {
+                    data[64 * half + 32 * i + lane] = (four[i] & 15) | ((four[i + 2] & 15) << 4);
+                }
+                data[128 + 32 * half + lane] = (four[0] >> 4)
+                    | ((four[1] >> 4) << 2)
+                    | ((four[2] >> 4) << 4)
+                    | ((four[3] >> 4) << 6);
+            }
+        }
+        for scale in 0..16 {
+            data[192 + scale] = (17 * scale + 7 * block) as u8 | 1;
+        }
+        data[208..].copy_from_slice(&0x2155_u16.to_le_bytes());
+        bank.extend(data);
+    }
+    bank
+}
+
+// A block alone asks for each sector it reads, a turn early, and for no other. The matrix starts as the rank
+// arena starts it.
+#[test]
+fn a_block_asks_for_the_lines_of_a_turn_before_it() {
+    let mut random = Random(388);
+    for ggml in TYPES {
+        for axes in [[32, 16], [32, 4], [4, 16]] {
+            let bytes = sizes(ggml, 768, axes);
+            let (kernel, launch) =
+                prefill_product(Target::Sm121a, ggml, 768, axes, bytes, false).unwrap();
+            assert_eq!(launch.grid, [1, 1, 1]);
+            let mut memory = Memory::default();
+            let mut args = vec![
+                memory.add(random.matrix(ggml, bytes[0], true), 0),
+                memory.add(random.activations(axes[1] * 768), 0),
+                memory.add(vec![0; bytes[2] as usize], 0),
+            ];
+            args.extend(axes.map(u64::from));
+            interpret(&kernel, &launch, &args, &mut memory);
+            let [read, asked] = &memory.sectors;
+            assert!(read.len() as u64 >= (bytes[0] + bytes[1]) / 32);
+            assert!(read == asked, "type {ggml} {axes:?}");
+        }
+    }
+}
+
 #[test]
 fn a_launch_needs_the_exact_block() {
     let axes = [4608, 64];
@@ -666,15 +769,15 @@ fn the_activation_is_the_one_token_kernels_own() {
 
 #[test]
 fn a_warp_decodes_a_row_once_for_all_its_tokens() {
-    // Loads of one row over a turn of 256 columns.
-    for (ggml, reads) in [
-        (0, 8),
-        (8, 16),
-        (12, 6),
-        (13, 7),
-        (14, 15),
-        (23, 9),
-        (30, 8),
+    // Loads of one row over a turn of 256 columns, and a lane's loads ahead over its four rows.
+    for (ggml, reads, ahead) in [
+        (0, 8, 8),
+        (8, 16, 4),
+        (12, 6, 2),
+        (13, 7, 2),
+        (14, 15, 2),
+        (23, 9, 2),
+        (30, 8, 4),
     ] {
         for tokens in [1, 2, 4, 8] {
             let axes = [32, tokens];
@@ -685,9 +788,15 @@ fn a_warp_decodes_a_row_once_for_all_its_tokens() {
             assert_eq!((bounds.max_local_bytes, bounds.static_shared_bytes), (0, 0));
             let text = module.image.text();
             assert!(text.contains(".minnctapersm 1"));
-            let (_, turn) = text.split_once("turn_loop:").unwrap();
+            let (entry, turn) = text.split_once("turn_loop:").unwrap();
             let (turn, rest) = turn.split_once("bra turn_loop;").unwrap();
-            let loads = turn.matches("ld.global").count();
+            // Four warps share the activations of a tile, so each asks for a fourth of the tokens.
+            let ahead = ahead + tokens.div_ceil(4);
+            let guarded = |line: &&str| line.starts_with('@') && line.contains("ld.global");
+            let asked = turn.lines().map(str::trim).filter(guarded).count();
+            assert_eq!(asked as u32, ahead, "type {ggml}");
+            assert_eq!(entry.matches("ld.global").count(), asked, "type {ggml}");
+            let loads = turn.matches("ld.global").count() - asked;
             assert_eq!(loads as u32, 4 * reads + 8 * tokens, "type {ggml}");
             // Q4_K and Q5_K weights take one of their own.
             let weights = if matches!(ggml, 12 | 13) { 64 } else { 0 };
@@ -848,13 +957,14 @@ mod card {
         }
     }
 
-    /// A diagnostic for choosing `CUT`, never a gate result: kernel time alone, on random weights.
+    /// A diagnostic for choosing `CUT`, never a gate result: kernel time alone, on random weights. A prompt
+    /// reads each matrix once a block, so every launch here reads a copy of its own that no cache holds.
     #[test]
     #[ignore = "opens card 0"]
     fn cuts_of_a_prompt_block_are_timed_beside_the_token_loop() {
         let bench = Bench::open();
         let mut random = Random(142);
-        let repeats = 8_u32;
+        let repeats = 8;
         let cut = |tile, warps, resident| Cut {
             tile,
             warps,
@@ -862,8 +972,10 @@ mod card {
         };
         let cuts = [
             CUT,
-            cut([8, 8], [4, 2], 1),
+            cut([8, 8], [6, 2], 1),
             cut([8, 8], [8, 2], 1),
+            cut([8, 16], [8, 1], 1),
+            cut([8, 16], [4, 1], 2),
             cut([8, 8], [4, 1], 4),
             cut([8, 8], [2, 2], 4),
             cut([8, 4], [4, 4], 1),
@@ -873,34 +985,45 @@ mod card {
         ];
         for ggml in TYPES {
             let table = bench.table(ggml);
-            for (width, axes) in [(3072, [4608, 64]), (3072, [1536, 64]), (3072, [4608, 256])] {
+            for (width, axes) in [
+                (3072, [9216, 64]),
+                (3072, [4608, 64]),
+                (3072, [1536, 64]),
+                (4096, [3072, 64]),
+                (12288, [1536, 64]),
+            ] {
                 let bytes = sizes(ggml, width, axes);
-                let weights = bench.buffer(&random.matrix(ggml, bytes[0], true), 0);
+                let one = random.matrix(ggml, bytes[0], true);
+                let copies: Vec<_> = (0..repeats).map(|_| bench.buffer(&one, 0)).collect();
                 let inputs = bench.buffer(&random.activations(axes[1] * width), 0);
                 let out = bench.card.alloc(bytes[2] as usize).unwrap();
                 // The first run settles clocks and code, then the queue holds only this kernel.
-                let time = |run: &dyn Fn()| {
-                    run();
+                let time = |run: &dyn Fn(&DeviceBuffer)| {
+                    run(&copies[repeats - 1]);
                     bench.card.synchronize().unwrap();
                     let started = Instant::now();
-                    for _ in 0..repeats {
-                        run();
-                    }
+                    copies.iter().for_each(run);
                     bench.card.synchronize().unwrap();
-                    started.elapsed().as_secs_f64() * 1e3 / f64::from(repeats)
+                    started.elapsed().as_secs_f64() * 1e3 / repeats as f64
+                };
+                let answer = || {
+                    let mut read = vec![0; bytes[2] as usize];
+                    out.read(&mut read).unwrap();
+                    words(&read)
                 };
                 let products = f64::from(axes[0]) * f64::from(axes[1]) * f64::from(width);
                 let (kernel, launch) =
                     coordinator_product(bench.target, ggml, width, axes[0], bytes[0], false)
                         .unwrap();
                 let module = bench.load(&kernel);
-                let views = [&weights, &inputs, &out].map(|b| b.view(0, b.len()).unwrap());
                 let shape = [ggml, width, axes[0], axes[1]];
-                let ms = time(&|| {
+                let ms = time(&|weights| {
+                    let views = [weights, &inputs, &out].map(|b| b.view(0, b.len()).unwrap());
                     token_loop(&module, &launch, views.each_ref(), &table, shape);
                 });
+                let expected = answer();
                 eprintln!(
-                    "type {ggml} {axes:?} token loop: {ms:.3} ms, {:.0} G products/s",
+                    "type {ggml} {width} {axes:?} token loop: {ms:.3} ms, {:.0} G products/s",
                     products / ms / 1e6
                 );
                 for cut in cuts {
@@ -911,21 +1034,25 @@ mod card {
                     let module = match loaded {
                         Ok(module) => module,
                         Err(refusal) => {
-                            eprintln!("type {ggml} {axes:?} {cut:?}: {refusal:?}");
+                            eprintln!("type {ggml} {width} {axes:?} {cut:?}: {refusal:?}");
                             continue;
                         }
                     };
                     let launch = cut.launch(axes);
-                    let args = [
-                        Arg::Ptr(&weights),
-                        Arg::Ptr(&inputs),
-                        Arg::Ptr(&out),
-                        Arg::U32(axes[0]),
-                        Arg::U32(axes[1]),
-                    ];
-                    let ms = time(&|| module.launch(&launch, &args, None).unwrap());
+                    out.fill(0xa5).unwrap();
+                    let ms = time(&|weights| {
+                        let args = [
+                            Arg::Ptr(weights),
+                            Arg::Ptr(&inputs),
+                            Arg::Ptr(&out),
+                            Arg::U32(axes[0]),
+                            Arg::U32(axes[1]),
+                        ];
+                        module.launch(&launch, &args, None).unwrap();
+                    });
+                    assert_same(&answer(), &expected, &format!("type {ggml} {cut:?}"));
                     eprintln!(
-                        "type {ggml} {axes:?} {cut:?}: {ms:.3} ms, {:.0} G products/s, registers {}",
+                        "type {ggml} {width} {axes:?} {cut:?}: {ms:.3} ms, {:.0} G products/s, registers {}",
                         products / ms / 1e6,
                         module.attributes().registers
                     );

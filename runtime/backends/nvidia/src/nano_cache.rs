@@ -1,12 +1,13 @@
 // =============================================================================
 // File: nano_cache.rs
 // Description: Bounded expert slots on one card and the placement of a cached arena.
-// Example: let ids = slots.plan(layer, &route).ok_or("no slot")?; slots.commit();
+// Example: let turns = slots.plan_block(layer, experts).ok_or("no slot")?; slots.commit();
 // =============================================================================
 
 // This file knows no driver, so its tests run on every host.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use tenta_execution_artifact::NEMOCHONK_EXPERTS as EXPERTS;
@@ -41,11 +42,59 @@ pub(crate) struct SlotFill {
     pub(crate) slot: usize,
 }
 
-/// The slot of every selected expert in gate order, and the missing experts.
+/// Jobs that read the slots together, by their place in the pass and in gate order, and their share of the copies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Turn {
+    /// The following copies use disjoint slots, so they may overlap these reads.
+    overlap: bool,
+    jobs: Vec<usize>,
+    fills: Range<usize>,
+}
+
+/// The slot of every job in gate order, and the missing experts, turn by turn. Turns run one after the other, each
+/// behind its own copies, and a slot may hold another expert in a later turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Plan {
     slots: Vec<usize>,
     fills: Vec<SlotFill>,
+    turns: Vec<Turn>,
+    /// The slots of the experts that the last turn leaves behind, once for every use in gate order.
+    uses: Vec<usize>,
+}
+
+impl Plan {
+    /// Within a turn every fill has a different destination, and hits are
+    /// held throughout. Start the hits with the first group of misses.
+    /// Keep a barrier before a later turn can evict any of these experts.
+    fn pipeline(&mut self) {
+        const GROUP: usize = 16;
+        if self.turns.iter().all(|t| t.fills.len() <= GROUP) {
+            return;
+        }
+        for turn in std::mem::take(&mut self.turns) {
+            if turn.fills.len() <= GROUP {
+                self.turns.push(turn);
+                continue;
+            }
+            let mut group = [0; EXPERTS];
+            let base = self.turns.len();
+            for (i, fill) in self.fills[turn.fills.clone()].iter().enumerate() {
+                group[fill.slot] = i / GROUP;
+            }
+            let end = turn.fills.end;
+            for start in turn.fills.step_by(GROUP) {
+                let until = end.min(start + GROUP);
+                self.turns.push(Turn {
+                    overlap: until < end,
+                    jobs: Vec::new(),
+                    fills: start..until,
+                });
+            }
+            for job in turn.jobs {
+                self.turns[base + group[self.slots[job]]].jobs.push(job);
+            }
+        }
+    }
 }
 
 /// The experts that one routed layer holds. Its up and down banks are always
@@ -75,45 +124,146 @@ impl Directory {
         (EXPERTS * place + slots * (place + size_of::<u64>())) as u64
     }
 
-    /// Choose slots without changing anything. Every hit of the route is held
-    /// before the first victim is chosen, and a victim is held once chosen, so
-    /// no expert of this pass can lose its slot to another one. Refuse a route
-    /// that is empty, repeats an expert or names more than there are.
+    /// Choose slots for one route without changing anything. Refuse one that is empty, repeats an expert, names
+    /// more than there are or does not fit.
     fn plan(&self, route: &[usize]) -> Option<Plan> {
-        if route.is_empty()
-            || route.len() > self.used.len()
-            || route
-                .iter()
-                .enumerate()
-                .any(|(i, id)| *id >= EXPERTS || route[..i].contains(id))
-        {
+        if route.is_empty() || route.len() > self.used.len() {
             return None;
         }
-        let mut held = vec![false; self.used.len()];
+        // Decode has one distinct route. Reserve all hits before selecting any victim,
+        // including hits that come after a miss in gate order.
+        let mut named = [false; EXPERTS];
+        let mut slots = Vec::with_capacity(route.len());
+        let mut missing = 0;
         for &expert in route {
-            if let Some(slot) = self.slot_of[expert] {
-                held[slot] = true;
+            if std::mem::replace(named.get_mut(expert)?, true) {
+                return None;
+            }
+            let slot = self.slot_of[expert];
+            missing += usize::from(slot.is_none());
+            slots.push(slot.unwrap_or(usize::MAX));
+        }
+        let mut fills = Vec::with_capacity(missing);
+        if missing != 0 {
+            let mut free = [0; EXPERTS];
+            let mut count = 0;
+            for (slot, &expert) in self.expert_in.iter().enumerate() {
+                if expert.is_none_or(|id| !named[id]) {
+                    *free.get_mut(count)? = slot;
+                    count += 1;
+                }
+            }
+            let victims = self.victims(&mut free[..count], missing);
+            for (slot, &expert) in slots.iter_mut().zip(route) {
+                if *slot == usize::MAX {
+                    *slot = *victims.get(fills.len())?;
+                    fills.push(SlotFill {
+                        expert,
+                        slot: *slot,
+                    });
+                }
             }
         }
-        let mut plan = Plan {
-            slots: Vec::with_capacity(route.len()),
-            fills: Vec::new(),
+        Some(Plan {
+            turns: vec![Turn {
+                overlap: false,
+                jobs: (0..route.len()).collect(),
+                fills: 0..fills.len(),
+            }],
+            uses: slots.clone(),
+            slots,
+            fills,
+        })
+    }
+
+    /// Take only the required victims, breaking ties between empty slots by index.
+    fn victims<'a>(&self, free: &'a mut [usize], needed: usize) -> &'a mut [usize] {
+        let order = |&slot: &usize| (self.used[slot], slot);
+        let chosen = if needed < free.len() {
+            free.select_nth_unstable_by_key(needed, order).0
+        } else {
+            free
         };
-        for &expert in route {
-            let slot = if let Some(slot) = self.slot_of[expert] {
-                slot
-            } else {
-                // A vacant slot was never used, so its zero sorts first.
-                let slot = (0..held.len())
-                    .filter(|&slot| !held[slot])
-                    .min_by_key(|&slot| self.used[slot])?;
-                held[slot] = true;
-                plan.fills.push(SlotFill { expert, slot });
-                slot
-            };
-            plan.slots.push(slot);
+        chosen.sort_unstable_by_key(order);
+        chosen
+    }
+
+    /// Choose slots for the jobs of a block without changing anything. An expert has all of its jobs in one turn,
+    /// so it is copied at most once. Every hit runs in the first turn and is held before the first victim is
+    /// chosen, and a victim is held once chosen. A later turn starts when all slots have been read, and takes them
+    /// from the experts whose last job came first. No turn can therefore lose an expert that it still reads.
+    ///
+    /// A block whose experts fit is one turn. Any other takes the fewest turns that hold its experts.
+    fn plan_block(&self, jobs: &[usize]) -> Option<Plan> {
+        let slots = self.used.len();
+        if jobs.is_empty() || slots == 0 {
+            return None;
         }
-        Some(plan)
+        // The last job of every expert, and its slot and turn.
+        let mut last = [None; EXPERTS];
+        let mut seat = [(usize::MAX, 0); EXPERTS];
+        let mut named = 0;
+        let mut missing = Vec::new();
+        for (job, &expert) in jobs.iter().enumerate() {
+            if last.get_mut(expert)?.replace(job).is_none() {
+                named += 1;
+                match self.slot_of[expert] {
+                    Some(slot) => seat[expert].0 = slot,
+                    None => missing.push(expert),
+                }
+            }
+        }
+        let mut expert_in = self.expert_in.clone();
+        if named > slots {
+            // The experts that the next block is likeliest to want come last and stay.
+            missing.sort_by_key(|&expert| last[expert]);
+        }
+        // A vacant slot was never used, so its zero sorts first.
+        let mut free: Vec<_> = (0..slots)
+            .filter(|&slot| expert_in[slot].is_none_or(|expert| last[expert].is_none()))
+            .collect();
+        let available = self.victims(&mut free, missing.len()).len();
+        free.truncate(available);
+        let mut turns = Vec::new();
+        let mut fills = Vec::with_capacity(missing.len());
+        let mut rest = missing.as_slice();
+        loop {
+            let (now, later) = rest.split_at(rest.len().min(free.len()));
+            let start = fills.len();
+            for (&expert, &slot) in now.iter().zip(&free) {
+                expert_in[slot] = Some(expert);
+                seat[expert] = (slot, turns.len());
+                fills.push(SlotFill { expert, slot });
+            }
+            turns.push(Turn {
+                overlap: false,
+                jobs: Vec::new(),
+                fills: start..fills.len(),
+            });
+            rest = later;
+            if rest.is_empty() {
+                break;
+            }
+            // Every slot holds an expert of this block now, and its turn has read it.
+            free = (0..slots).collect();
+            free.sort_by_key(|&slot| expert_in[slot].and_then(|expert| last[expert]));
+        }
+        let mut placed = Vec::with_capacity(jobs.len());
+        let mut uses = Vec::with_capacity(jobs.len());
+        for (job, &expert) in jobs.iter().enumerate() {
+            let (slot, turn) = seat[expert];
+            placed.push(slot);
+            turns[turn].jobs.push(job);
+            if expert_in[slot] == Some(expert) {
+                uses.push(slot);
+            }
+        }
+        Some(Plan {
+            slots: placed,
+            fills,
+            turns,
+            uses,
+        })
     }
 
     /// Record a plan of this very state once its pass has succeeded. A pass
@@ -126,7 +276,7 @@ impl Directory {
             }
             self.slot_of[fill.expert] = Some(fill.slot);
         }
-        for &slot in &plan.slots {
+        for &slot in &plan.uses {
             self.clock += 1;
             self.used[slot] = self.clock;
         }
@@ -180,42 +330,40 @@ impl<M> Bound<M> {
     /// Choose the slot of every selected expert. No directory changes before
     /// `commit`, and no slot changes before the fills are queued.
     pub(crate) fn plan(&mut self, layer: usize, route: &[usize]) -> Option<Vec<usize>> {
-        let plan = self.layers.get(&layer)?.plan(route)?;
-        let slots = plan.slots.clone();
+        let mut plan = self.layers.get(&layer)?.plan(route)?;
+        let slots = std::mem::take(&mut plan.slots);
         self.pending = Some((layer, plan));
         Some(slots)
     }
 
-    /// Map every job of a block in gate order. Reserve each distinct expert
-    /// exactly once, including hits used again by a later row.
+    /// Map every job of a block and cut the block into turns that the slots hold. A turn lists its jobs in gate
+    /// order, each as its place in the block and its slot. The turns must run in order, each behind its own
+    /// `fills`. Every expert is copied at most once, and its slot counts each use in row order.
     pub(crate) fn plan_block(
         &mut self,
         layer: usize,
-        experts: impl ExactSizeIterator<Item = usize>,
-    ) -> Option<Vec<usize>> {
-        let mut positions = [usize::MAX; EXPERTS];
-        let mut unique = Vec::with_capacity(experts.len().min(EXPERTS));
-        let mut jobs = Vec::with_capacity(experts.len());
-        for expert in experts {
-            let at = positions.get_mut(expert)?;
-            if *at == usize::MAX {
-                *at = unique.len();
-                unique.push(expert);
-            }
-            jobs.push(*at);
-        }
-        let slots = self.plan(layer, &unique)?;
-        for job in &mut jobs {
-            *job = slots[*job];
-        }
-        // Fill once, but advance recency at every actual use in row order.
-        self.pending.as_mut()?.1.slots.clone_from(&jobs);
-        Some(jobs)
+        experts: impl Iterator<Item = usize>,
+    ) -> Option<Vec<Vec<(usize, usize)>>> {
+        let experts: Vec<_> = experts.collect();
+        let mut plan = self.layers.get(&layer)?.plan_block(&experts)?;
+        plan.pipeline();
+        let turns = plan.turns.iter().map(|turn| {
+            let jobs = turn.jobs.iter();
+            jobs.map(|&job| (job, plan.slots[job])).collect()
+        });
+        let turns = turns.collect();
+        self.pending = Some((layer, plan));
+        Some(turns)
     }
 
-    /// The experts that the pending pass misses.
-    pub(crate) fn fills(&self) -> Option<&[SlotFill]> {
-        self.pending.as_ref().map(|(_, plan)| plan.fills.as_slice())
+    pub(crate) fn overlap(&self, turn: usize) -> Option<bool> {
+        self.pending.as_ref()?.1.turns.get(turn).map(|t| t.overlap)
+    }
+
+    /// The experts that a turn of the pending pass misses. A pass of one route is one turn.
+    pub(crate) fn fills(&self, turn: usize) -> Option<&[SlotFill]> {
+        let (_, plan) = self.pending.as_ref()?;
+        plan.fills.get(plan.turns.get(turn)?.fills.clone())
     }
 
     /// Record the pending pass after it has succeeded. A failed pass leaves
@@ -430,6 +578,7 @@ mod tests {
                 let route = noise.route(step);
                 let plan = seats.plan(&route).unwrap();
                 assert_eq!(plan, seats.plan(&route).unwrap());
+                assert_eq!(plan, seats.plan_block(&route).unwrap());
                 let missing: Vec<_> = route.iter().filter(|id| !recent.contains(id)).collect();
                 assert!(plan.fills.iter().map(|fill| &fill.expert).eq(missing));
                 for fill in &plan.fills {
@@ -483,6 +632,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_disjoint_groups_can_overlap_before_reusing_slots() {
+        let pool = Unbound::new((), 33);
+        let mut bound = pool.bind([1]).unwrap();
+        let jobs = bound.plan_block(1, 0..51).unwrap();
+        assert_eq!(
+            jobs.iter().map(Vec::len).collect::<Vec<_>>(),
+            [16, 16, 1, 16, 2]
+        );
+        for (i, overlap) in [true, true, false, true, false].into_iter().enumerate() {
+            assert_eq!(bound.overlap(i), Some(overlap));
+        }
+        assert_eq!(bound.overlap(jobs.len()), None);
+        bound.commit();
+        assert_eq!(bound.overlap(0), None);
+        assert_eq!(bound.plan_block(1, 18..51).unwrap().len(), 1);
+        assert!(bound.fills(0).unwrap().is_empty());
+        assert_eq!(bound.overlap(0), Some(false));
+    }
+
     /// The binding that every cached target uses, over any slot memory.
     #[test]
     fn block_slots_follow_job_order_and_keep_repeated_experts() {
@@ -490,18 +659,21 @@ mod tests {
         let mut bound = pool.bind([1]).unwrap();
         let first = bound.plan_block(1, 0..MIN_SLOTS).unwrap();
         bound.commit();
-        assert!(bound.plan_block(1, 0..MIN_SLOTS + 1).is_none());
+        assert_eq!(first, [(0..MIN_SLOTS).map(|i| (i, i)).collect::<Vec<_>>()]);
         assert!(bound.plan_block(1, [EXPERTS].into_iter()).is_none());
-        assert!(bound.fills().is_none());
+        assert!(bound.plan_block(1, [].into_iter()).is_none());
+        assert!(bound.plan_block(2, [0].into_iter()).is_none());
+        assert!(bound.fills(0).is_none());
         let again = bound
             .plan_block(1, [MIN_SLOTS, 0, MIN_SLOTS, 0, 2].into_iter())
             .unwrap();
-        assert_eq!(again[0], again[2]);
-        assert_eq!(again[1], first[0]);
-        assert_eq!(again[3], first[0]);
-        assert_eq!(again[4], first[2]);
-        assert_eq!(bound.fills().unwrap().len(), 1);
-        assert!(![first[0], first[2]].contains(&again[0]));
+        assert_eq!(again, [[(0, 1), (1, 0), (2, 1), (3, 0), (4, 2)]]);
+        let fill = SlotFill {
+            expert: MIN_SLOTS,
+            slot: 1,
+        };
+        assert_eq!(bound.fills(0).unwrap(), [fill]);
+        assert!(bound.fills(1).is_none());
     }
 
     #[test]
@@ -511,7 +683,106 @@ mod tests {
         jobs.push(0);
         let placed = bound.plan_block(1, jobs.into_iter()).unwrap();
         bound.commit();
-        assert_eq!(bound.plan(1, &[MIN_SLOTS]).unwrap(), [placed[1]]);
+        assert_eq!(bound.plan(1, &[MIN_SLOTS]).unwrap(), [placed[0][1].1]);
+    }
+
+    /// One expert more than the slots hold. The hits run first, then the miss of the latest job takes the slot
+    /// whose last job came first.
+    #[test]
+    fn a_block_past_the_slots_runs_its_hits_first_and_keeps_its_latest_experts() {
+        let mut bound = Unbound::new((), MIN_SLOTS).bind([1]).unwrap();
+        bound.plan(1, &[3, 5]).unwrap();
+        bound.commit();
+        // Expert 5 has its last job at the very end, and expert 9 is named before expert 3.
+        let jobs = [5, 9, 3, 10, 11, 12, 13, 14, 15, 16, 17, 5];
+        let turns = bound.plan_block(1, jobs.into_iter()).unwrap();
+        let place = |turn: &[(usize, usize)]| turn.iter().map(|job| job.0).collect::<Vec<_>>();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(place(&turns[0]), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11]);
+        assert_eq!(place(&turns[1]), [10]);
+        let taken = turns[1][0].1;
+        assert_eq!((9, taken), (jobs[1], turns[0][1].1));
+        assert_eq!(bound.fills(0).unwrap().len(), 8);
+        let last = SlotFill {
+            expert: 17,
+            slot: taken,
+        };
+        assert_eq!(bound.fills(1).unwrap(), [last]);
+        assert!(bound.fills(2).is_none());
+        bound.commit();
+        // Expert 9 left. Expert 3 is now the oldest, and the last job kept expert 5 the newest.
+        let kept = [3, 10, 11, 12, 13, 14, 15, 16, 17, 5];
+        bound.plan(1, &kept).unwrap();
+        assert!(bound.fills(0).unwrap().is_empty());
+        let three = turns[0][2].1;
+        assert_eq!(bound.plan(1, &[9]).unwrap(), [three]);
+    }
+
+    /// The simulated card runs the turns in order: a turn's copies, then its reads. A block that fits must have the
+    /// plan of one long route, so the turns change nothing for it.
+    #[test]
+    fn turns_copy_an_expert_once_and_read_only_what_they_hold() {
+        let mut cut = 0;
+        for slots in [10, 11, 37, 182, 511, 512] {
+            let mut seats = Directory::new(slots);
+            let mut card = vec![None; slots];
+            let mut noise = Noise(slots as u64 + 439);
+            for step in 0..150 {
+                let rows = [1, 2, 16, 39, 64][noise.below(5)];
+                let jobs = (0..rows).flat_map(|_| noise.route(step));
+                let jobs = jobs.collect::<Vec<_>>();
+                let mut named = Vec::new();
+                for &expert in &jobs {
+                    if !named.contains(&expert) {
+                        named.push(expert);
+                    }
+                }
+                let hits = named.iter().filter(|&&id| seats.slot_of[id].is_some());
+                let copies = named.len() - hits.count();
+                let plan = seats.plan_block(&jobs).unwrap();
+                assert_eq!(plan, seats.plan_block(&jobs).unwrap());
+                assert_eq!(plan.fills.len(), copies, "an expert was copied twice");
+                assert_eq!(plan.turns.len(), named.len().div_ceil(slots));
+                if let Some(route) = seats.plan(&named) {
+                    assert_eq!((&plan.fills, plan.turns.len()), (&route.fills, 1));
+                } else {
+                    cut += 1;
+                }
+                let mut plan = plan;
+                plan.pipeline();
+                let mut busy = vec![false; slots];
+                let mut read = vec![false; jobs.len()];
+                let mut end = 0;
+                for turn in &plan.turns {
+                    assert_eq!(turn.fills.start, end);
+                    end = turn.fills.end;
+                    for fill in &plan.fills[turn.fills.clone()] {
+                        assert!(!busy[fill.slot], "overwriting an active expert");
+                        card[fill.slot] = Some(fill.expert);
+                    }
+                    assert!(turn.jobs.is_sorted() && !turn.jobs.is_empty());
+                    for &job in &turn.jobs {
+                        assert!(!std::mem::replace(&mut read[job], true));
+                        assert_eq!(card[plan.slots[job]], Some(jobs[job]));
+                        busy[plan.slots[job]] = true;
+                    }
+                    assert!(turn.fills.len() <= 16);
+                    if !turn.overlap {
+                        busy.fill(false);
+                    }
+                }
+                assert!(!busy.contains(&true));
+                assert!(end == copies && read.iter().all(|&read| read));
+                seats.commit(&plan);
+                assert_eq!(seats.expert_in, card);
+                for (expert, slot) in seats.slot_of.iter().enumerate() {
+                    assert!(slot.is_none_or(|slot| card[slot] == Some(expert)));
+                }
+                let held = seats.slot_of.iter().flatten().count();
+                assert_eq!(held, card.iter().flatten().count());
+            }
+        }
+        assert!(cut > 100, "only {cut} blocks took turns");
     }
 
     #[test]
@@ -540,21 +811,21 @@ mod tests {
     fn only_a_committed_pass_changes_the_directory_of_its_own_layer() {
         let mut slots = Unbound::new((), 12).bind([2, 5]).unwrap();
         let route: Vec<_> = (100..100 + MIN_SLOTS).collect();
-        assert!(slots.fills().is_none());
+        assert!(slots.fills(0).is_none());
         assert!(slots.plan(3, &route).is_none());
         assert!(slots.plan(2, &[7, 7]).is_none());
-        assert!(slots.fills().is_none());
+        assert!(slots.fills(0).is_none());
         // Without a commit the same experts are missing again.
         for _ in 0..2 {
             assert_eq!(slots.plan(2, &route).unwrap().len(), MIN_SLOTS);
-            assert_eq!(slots.fills().unwrap().len(), MIN_SLOTS);
+            assert_eq!(slots.fills(0).unwrap().len(), MIN_SLOTS);
         }
         slots.commit();
-        assert!(slots.fills().is_none());
+        assert!(slots.fills(0).is_none());
         slots.plan(2, &route).unwrap();
-        assert!(slots.fills().unwrap().is_empty());
+        assert!(slots.fills(0).unwrap().is_empty());
         slots.plan(5, &route).unwrap();
-        assert_eq!(slots.fills().unwrap().len(), MIN_SLOTS);
+        assert_eq!(slots.fills(0).unwrap().len(), MIN_SLOTS);
     }
 
     #[test]

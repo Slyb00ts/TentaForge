@@ -234,8 +234,8 @@ impl LoadPrecision {
     }
 
     /// **The effective plan** (`get_precision_plan`): one entry for each row of
-    /// [`capability_rows`] (`pool-accounting` and `kv-disk-store` only where the plan named them, `verify-lanes` only where
-    /// the engine verifies a side-reading model's seats: `verify_lanes`, its seats, past zero), in increasing role order, with the requirement the plan asked (zero for
+    /// [`capability_rows`] (`pool-accounting` and `kv-disk-store` only where the plan named them, `verify-lanes` where
+    /// the engine declares lanes, including an explicit zero for Nano), in increasing role order, with the requirement the plan asked (zero for
     /// a role it did not name) and the format that runs. `policy_pass` is the workspace policy's cut,
     /// the pass of a load that named none; `prompt` the prompt product the cut engine runs (a preferred W8A8 ask its
     /// engine could not compute runs the half product, answered `not-computed`; the Stream program's bf16 expert operands
@@ -245,7 +245,7 @@ impl LoadPrecision {
         &self,
         policy_pass: u64,
         prompt: PromptProduct,
-        verify_lanes: u64,
+        verify_lanes: Option<u64>,
     ) -> Vec<Role> {
         let int8_runs = prompt == PromptProduct::Int8;
         // the per-token road runs every pass of a Muse Glimmer engine or none
@@ -257,8 +257,8 @@ impl LoadPrecision {
             .filter(|row| row.role != role::POOL_ACCOUNTING || self.one_budget)
             // nor has `kv-disk-store` (absent is no disk tier)
             .filter(|row| row.role != role::KV_DISK_STORE || self.kv_disk_bytes.is_some())
-            // nor has `verify-lanes` where the engine holds none
-            .filter(|row| row.role != role::VERIFY_LANES || verify_lanes > 0)
+            // zero lanes explicitly decline verification, absence leaves group 22 in force
+            .filter(|row| row.role != role::VERIFY_LANES || verify_lanes.is_some())
             .map(|row| {
                 let asked = self.answers.iter().find(|answer| answer.role == row.role);
                 let mut entry = Role::request(
@@ -313,7 +313,7 @@ impl LoadPrecision {
                     }
                     role::VERIFY_LANES => {
                         entry.encoding = Role::NATIVE;
-                        entry.parameters = [verify_lanes, 0, 0, 0];
+                        entry.parameters = [verify_lanes.unwrap_or(0), 0, 0, 0];
                         if asked.is_some() {
                             entry.reason = Role::REASON_NOT_COMPUTED;
                         }

@@ -32,12 +32,21 @@ pub fn expert_route(logits: &[f32], bias: &[f32]) -> Option<([usize; PICKS], [f3
         }
         let probability = (1.0 + (-x).exp()).recip();
         let corrected = probability + correction;
-        let mut candidate = (id, corrected, probability);
-        for slot in &mut best {
-            if ranks_above((candidate.0, candidate.1), (slot.0, slot.1)) {
-                std::mem::swap(slot, &mut candidate);
-            }
+        // IDs arrive in increasing order, so a tie cannot displace the last pick.
+        // Only move the suffix that a new winner actually displaces.
+        if corrected <= best[PICKS - 1].1 {
+            continue;
         }
+        let mut at = PICKS - 1;
+        while at > 0 {
+            let previous = *best.get(at - 1)?;
+            if !ranks_above((id, corrected), (previous.0, previous.1)) {
+                break;
+            }
+            *best.get_mut(at)? = previous;
+            at -= 1;
+        }
+        *best.get_mut(at)? = (id, corrected, probability);
     }
     let mass = best
         .iter()
@@ -449,6 +458,34 @@ mod tests {
             ),
             Err("experts")
         );
+    }
+
+    #[test]
+    fn route_matches_a_stable_full_sort_at_the_cut() {
+        for seed in 0..64 {
+            let mut logits = [0.; EXPERTS];
+            let mut bias = [0.; EXPERTS];
+            for id in 0..EXPERTS {
+                let bucket = (id * (seed * 2 + 1) + seed) % 97;
+                logits[id] = (bucket as f32 - 48.) / 4.;
+                // Force ties between different probabilities and move the cut late.
+                bias[id] = match seed % 4 {
+                    0 => id as f32,
+                    1 => -(id as f32),
+                    2 => ((id + seed) % 13) as f32 * 0.125,
+                    _ => f32::from(id >= EXPERTS - 12) - (1. + (-logits[id]).exp()).recip(),
+                };
+            }
+            let probabilities = logits.map(|x| (1. + (-x).exp()).recip());
+            let corrected = |i: usize| probabilities[i] + bias[i];
+            let mut sorted: Vec<_> = (0..EXPERTS).collect();
+            sorted.sort_by(|&a, &b| corrected(b).partial_cmp(&corrected(a)).unwrap());
+            let (ids, weights) = expert_route(&logits, &bias).unwrap();
+            assert_eq!(ids, sorted[..PICKS]);
+            let mass = ids.iter().fold(0., |sum, &id| sum + probabilities[id]);
+            let expected = ids.map(|id| probabilities[id] * NEMOCHONK_EXPERT_SCALE / mass);
+            assert_eq!(weights.map(f32::to_bits), expected.map(f32::to_bits));
+        }
     }
 
     #[test]

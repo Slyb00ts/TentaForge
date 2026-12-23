@@ -69,7 +69,7 @@ pub(super) struct Host {
     pub(super) device: DeviceHandle,
     /// **The second card, when the host opened a pair** ([`Host::open_pair`]): a load asked to span
     /// it runs as an in-process tensor group of two ranks, rank zero on [`Host::device`].
-    peer: Option<DeviceHandle>,
+    pub(super) peer: Option<DeviceHandle>,
     installation: SourceOperationContext,
     loads: u64,
     /// **The compute-precision plan the next loads carry** (ABI 22 group 24), set between their begin

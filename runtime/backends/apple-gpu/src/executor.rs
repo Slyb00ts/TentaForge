@@ -3739,6 +3739,47 @@ fn cut_engine(
         ));
     }
     let chunk = usize::try_from(pass).map_err(|_| AppleRefusal::OutOfRange)?;
+    // **NemoChonk Nano** (schedule class 7) is cut from its planes, read in place from the sealed arena handed to every
+    // step: its own passes cut a word's rows, so the plan's pass sizes no buffer of it.
+    if model.metadata.schedule_class == crate::model_load::NANO_SCHEDULE_CLASS {
+        if model.precision.kv_disk_bytes.is_some() {
+            return Err(AppleRefusal::PrecisionRefused(
+                "NemoChonk Nano's keys and values stay on the device: the plan's key/value disk tier (kv-disk-store) \
+                 holds none of them"
+                    .to_owned(),
+            ));
+        }
+        let mut seats = placement::seat_plan(
+            policy,
+            &placement::shape_repr(&model.metadata.shape),
+            fit.free,
+            fit.headroom,
+            fit.page,
+            model.precision.cache,
+        )?;
+        seats.account_cap = model.precision.account_cap;
+        seats.owner = owner;
+        let mut engine = PlatformEngine::cut_nano(
+            device,
+            &model.nano_geometry,
+            &model.metadata,
+            (weights_base, constants_base),
+            &model.arena,
+            seats,
+        )?;
+        engine.set_suppressed(device, &model.suppressed)?;
+        return Ok(EngineRecord {
+            engine: with_prompt_int8(engine, model)?,
+            window,
+            chunk,
+            shares: BTreeMap::new(),
+            snapshot_budget: 0,
+            transfer: transfer_words::TransferState::default(),
+            parked: park_words::ParkedStore::default(),
+            moves: transfer_async_words::AsyncMoves::default(),
+            chained: chained_words::ModelChains::default(),
+        });
+    }
     // `W` of a ring pool: the policy's own prompt chunk, the rows of one seat's word the host cuts (decision 4)
     let ring_word =
         usize::try_from(policy.prefill_chunk_tokens).map_err(|_| AppleRefusal::OutOfRange)?;

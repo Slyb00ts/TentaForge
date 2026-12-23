@@ -407,7 +407,8 @@ impl LoadedModel {
                 }
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => {}
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => {}
             }
         }
     }
@@ -423,7 +424,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => engine.card_transfer().moves_idle(),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => true,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => true,
             })
     }
 
@@ -515,7 +517,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.advance_transfer(),
             Self::Dense(engine) => engine.advance_card_jobs(),
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => {}
         }
     }
 
@@ -523,7 +525,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.card_transfer().job(ticket),
             Self::Dense(engine) => engine.card_transfer().job(ticket),
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => None,
         }
     }
 
@@ -535,7 +537,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
             Self::Dense(engine) => {
                 engine.card_transfer().cancel_job(ticket);
             }
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => {}
         }
     }
 
@@ -543,7 +545,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.retire_transfer_job(ticket),
             Self::Dense(engine) => engine.retire_card_job(ticket),
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => None,
         }
     }
 
@@ -553,7 +555,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
             Self::Dense(engine) => {
                 engine.abandon_card_job(ticket);
             }
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => {}
         }
     }
 
@@ -561,7 +563,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.card_transfer().uncertain(),
             Self::Dense(engine) => engine.card_transfer().uncertain(),
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => false,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => false,
         }
     }
 }
@@ -847,7 +849,8 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
         self.cards().any(|engine| match engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => false,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => false,
             ResidentEngine::Dense(engine) => engine.held_blocks(seat) != 0,
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat) != 0,
         })
@@ -1233,7 +1236,8 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
                 ResidentEngine::Dense(engine) => Some(engine.transfer_context()),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
             })
             .collect();
         if contexts.is_empty() || self.member.is_some() {
@@ -1330,7 +1334,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => Some(engine.card_transfer()),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
             });
         for (transfer, address) in engines.zip(addresses.iter().copied()) {
             transfer.hold_region(id, address, bytes);
@@ -1358,7 +1363,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => Some(engine.transfer_context()),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
             })
             .collect();
         let Some((first, peers)) = contexts.split_first() else {
@@ -1449,7 +1455,8 @@ impl LoadedModel {
                     ResidentEngine::Dense(engine) => engine.card_transfer(),
                     ResidentEngine::Whisper(_)
                     | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_) => continue,
+                    | ResidentEngine::PostNorm(_)
+                    | ResidentEngine::Nano(_) => continue,
                 };
                 pending |= !transfer.moves_idle();
                 transfer.settle();
@@ -1501,7 +1508,8 @@ impl LoadedModel {
                     ResidentEngine::Dense(engine) => engine.card_transfer().drop_region(id),
                     ResidentEngine::Whisper(_)
                     | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_) => {}
+                    | ResidentEngine::PostNorm(_)
+                    | ResidentEngine::Nano(_) => {}
                 }
             }
             if lent {

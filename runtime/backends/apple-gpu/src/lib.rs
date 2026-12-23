@@ -56,6 +56,9 @@ mod selftest;
 pub mod shape;
 #[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
 mod voxcpm2_price;
+// NemoChonk Nano's, by the same rule
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+mod nano_price;
 // the Stream program's host half is read by the Metal platform's cut, which a non-Apple build does not compile
 #[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
 mod stream_program;
@@ -287,6 +290,12 @@ mod vits;
 ))]
 pub use vits::PiperVoice;
 
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+mod nano;
 #[cfg(all(
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),

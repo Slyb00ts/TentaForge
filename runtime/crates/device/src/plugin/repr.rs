@@ -982,6 +982,23 @@ impl ModelShapeRepr {
         }
     }
 
+    // Only the Nano placement words know this nonperiodic schedule.
+    // Generic engines and layer splits still require admit_for.
+    pub(crate) fn admit_placement_shape(&self, function: GroupFunction) -> PluginResult<()> {
+        if self.gdp != [0; 4]
+            && matches!(
+                function,
+                GroupFunction::GetKvBlockBytes
+                    | GroupFunction::PlanWorkingSetBytes
+                    | GroupFunction::GetTensorPlacement
+                    | GroupFunction::StreamingWindowBytes
+            )
+        {
+            return self.admit_nemochonk(function);
+        }
+        self.admit_for(function)
+    }
+
     /// **Whether this shape is exactly `shape`**: every dimension, the rotary base and the epsilon bits, and no recurrence or routed block. The one comparison the
     /// placement words (asked before any load, with a shape and no profile) and the host use to recognise a closed profile shape.
     #[must_use]
@@ -8433,7 +8450,7 @@ pub const TENSOR_COMPOSITION_MAX_DEPTH: u32 = 6;
 /// 12      4      layout (TensorPlacementRepr LAYOUT_*; zero for no group)
 /// 16      4      key_groups (a grid's g, one otherwise; zero for no group)
 /// 20      4      slices (a grid's s, one otherwise; zero for no group)
-/// 24      4      sum_rule (SUM_PAIR, SUM_RANK_TREE; zero for no group)
+/// 24      4      sum_rule (SUM_PAIR, SUM_RANK_TREE, SUM_NANO_HOST; zero for no group)
 /// 28      4      canonical_depth (the MXFP4 contractions' cut, 2^d pieces)
 /// 32      4      step_exchange (EXCHANGE_*: one-token passes)
 /// 36      4      verify_exchange (a verify pass's rows)
@@ -8466,6 +8483,9 @@ impl TensorCompositionRepr {
     pub const SUM_PAIR: u32 = 1;
     /// The balanced rank tree over the rank indices (ADR-0049 rule 2), past a pair.
     pub const SUM_RANK_TREE: u32 = 2;
+    /// NemoChonk Nano's sum over a pair: the host adds the partials in the shared schedule's slice and routed expert
+    /// order (ADR-0049 amendment of 2026-12-23).
+    pub const SUM_NANO_HOST: u32 = 3;
 
     /// A pair's mirrored one-shot road, which a pair keeps by rule.
     pub const EXCHANGE_PAIR: u32 = 1;
@@ -8473,6 +8493,8 @@ impl TensorCompositionRepr {
     pub const EXCHANGE_ONE_SHOT: u32 = 2;
     /// Reduce-scatter, then all-gather (ADR-0049 decision 5).
     pub const EXCHANGE_TWO_SHOT: u32 = 3;
+    /// Both cards' partials are collected in host memory, where [`Self::SUM_NANO_HOST`] adds them.
+    pub const EXCHANGE_NANO_HOST: u32 = 4;
 
     /// The exact exchange's encoding: `f32`, fixed code 0.
     pub const ENCODING_F32: u32 = 0;
@@ -8502,6 +8524,25 @@ impl TensorCompositionRepr {
         reserved: 0,
     };
 
+    /// **NemoChonk Nano over a pair of cards**: a grid of one key group by two slices, summed on the host in `f32`. The
+    /// one composition that may name [`Self::SUM_NANO_HOST`] or [`Self::EXCHANGE_NANO_HOST`] (ADR-0049 amendment of
+    /// 2026-12-23). The verify and chunk fields say where such a pass would add, not that the model runs one.
+    pub const NANO_HOST_PAIR: Self = Self {
+        struct_size: std::mem::size_of::<Self>(),
+        ranks: 2,
+        layout: TensorPlacementRepr::LAYOUT_GRID,
+        key_groups: 1,
+        slices: 2,
+        sum_rule: Self::SUM_NANO_HOST,
+        canonical_depth: 0,
+        step_exchange: Self::EXCHANGE_NANO_HOST,
+        verify_exchange: Self::EXCHANGE_NANO_HOST,
+        chunk_exchange: Self::EXCHANGE_NANO_HOST,
+        exchange_encoding: Self::ENCODING_F32,
+        exchange_block: 0,
+        reserved: 0,
+    };
+
     /// **The composition of a model that is no tensor group**, its contractions cut at `depth`.
     #[must_use]
     pub const fn single(canonical_depth: u32) -> Self {
@@ -8525,6 +8566,7 @@ impl TensorCompositionRepr {
         Some(match sum {
             Self::SUM_PAIR => "pair",
             Self::SUM_RANK_TREE => "rank-tree",
+            Self::SUM_NANO_HOST => "nano-host",
             _ => return None,
         })
     }
@@ -8536,6 +8578,7 @@ impl TensorCompositionRepr {
             Self::EXCHANGE_PAIR => "pair",
             Self::EXCHANGE_ONE_SHOT => "one-shot",
             Self::EXCHANGE_TWO_SHOT => "two-shot",
+            Self::EXCHANGE_NANO_HOST => "nano-host",
             _ => return None,
         })
     }
@@ -8558,7 +8601,8 @@ impl TensorCompositionRepr {
     /// [`TENSOR_SPAN_MIN_RANKS`] to [`TENSOR_SPAN_MAX_RANKS`] answering a layout the ABI defines (a
     /// whole or key-head layout one group by one slice, a grid's `key_groups · slices` the group with
     /// at least two slices), a pair's sum and road for a pair and the rank tree with one-shot or
-    /// two-shot past it, in every pass class, and an exchange precision the ABI defines.
+    /// two-shot past it, in every pass class, and an exchange precision the ABI defines. The one exception is
+    /// [`Self::NANO_HOST_PAIR`], admitted whole: its sum and exchange tags are refused in any other composition.
     pub fn admit(&self) -> PluginResult<()> {
         let malformed = || PluginRefusal::MalformedBuffer {
             function: GroupFunction::GetTensorComposition,
@@ -8578,6 +8622,9 @@ impl TensorCompositionRepr {
             } else {
                 Err(malformed())
             };
+        }
+        if *self == Self::NANO_HOST_PAIR {
+            return Ok(());
         }
         let ranks = usize::try_from(self.ranks).map_err(|_| malformed())?;
         if !(TENSOR_SPAN_MIN_RANKS..=TENSOR_SPAN_MAX_RANKS).contains(&ranks) {
@@ -10784,5 +10831,33 @@ mod source_control_tests {
         );
         reply.receipt = 0;
         assert!(reply.admit_for(&request, Status::OK, function).is_err());
+    }
+}
+
+#[cfg(test)]
+mod nano_placement_tests {
+    use super::*;
+    #[test]
+    fn only_dedicated_placement_words_accept_the_exact_nano_shape() {
+        let shape = ModelShapeRepr::nemochonk_nano();
+        for word in [
+            GroupFunction::GetKvBlockBytes,
+            GroupFunction::PlanWorkingSetBytes,
+            GroupFunction::GetTensorPlacement,
+            GroupFunction::StreamingWindowBytes,
+        ] {
+            assert!(shape.admit_for(word).is_err());
+            assert!(shape.admit_placement_shape(word).is_ok());
+            let mut changed = shape;
+            changed.gdp[0] ^= 1;
+            assert!(changed.admit_placement_shape(word).is_err());
+        }
+        for word in [
+            GroupFunction::WorkingSetBytes,
+            GroupFunction::PlanStageWorkingSet,
+            GroupFunction::PlanUnitTiers,
+        ] {
+            assert!(shape.admit_placement_shape(word).is_err());
+        }
     }
 }

@@ -11199,6 +11199,13 @@ pub(crate) mod tests {
             (2, 0),
             "the post-norm encoder's plan holds its weights and no cache"
         );
+        // **The Nano pair reads its cache off its seat's own buffers** (schedule class 7): one `Placement::reported(`
+        // a card over them and one `KvPool::reported(`.
+        assert_eq!(
+            production_of("plugin", "nano.rs"),
+            (2, 0),
+            "the Nano pair's plan is read off the buffers of its seat"
+        );
         // (the memory plan's S3 for the dense engine, 2026-11-26: under the one byte budget its
         // plan is read off the pool's mapped bytes, `memory::MappedPool`, a second `of_arenas`
         // beside the arenas' one, both in `resident_weights::placement`)
@@ -11244,6 +11251,8 @@ pub(crate) mod tests {
     /// * `memory/mod.rs` — the `Seamed` implementations (`SplitArena`, `MemoryBuffer` for the
     ///   Whisper engine's whole allocations, `CacheArena`, and `MappedPool`, the one byte budget's
     ///   mapped pool).
+    /// * `plugin/nano.rs` — the Nano pair's `placements()` and `kv_pool()`, their imports and their two constructor
+    ///   calls (schedule class 7).
     /// * `plugin/resident.rs` — `pool()` and the two ABI projections' parameters.
     /// * `plugin/tests.rs` — the ledger projection's test: its import and two test plans.
     /// * `submit/mod.rs` — the re-export of `DeviceMemory`.
@@ -11261,7 +11270,7 @@ pub(crate) mod tests {
     // (`DenseWeightsAsk`, both dense programs' constructors); `kernels/chunk/gemma4_program.rs` names the crate twice,
     // Gemma 4's per-layer token table placed by its one rule (`place_gather_part` over a `GatherPart`); and
     // `kernels/gemma4_engine_device_tests.rs` once, for the `WeightsOnCard` asks its card test makes.
-    const MENTIONS: [&str; 14] = [
+    const MENTIONS: [&str; 15] = [
         "kernels/chunk/gemma4_program.rs [0, 0, 2, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "kernels/chunk.rs [5, 3, 10, 0, 7, 1, 1, 1] [0, 0, 8, 0, 18, 0, 1, 1]",
         "kernels/gemma4_engine_device_tests.rs [0, 0, 0, 0, 0, 0, 0, 0] [0, 0, 1, 0, 0, 0, 0, 0]",
@@ -11272,6 +11281,7 @@ pub(crate) mod tests {
         "kernels/whisper.rs [2, 2, 0, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "memory/mod.rs [0, 0, 4, 4, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "plugin/error.rs [0, 0, 1, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
+        "plugin/nano.rs [3, 3, 0, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "plugin/refusal_golden_tests.rs [0, 0, 0, 0, 0, 0, 0, 0] [0, 0, 1, 0, 0, 0, 0, 0]",
         "plugin/resident.rs [1, 2, 1, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "plugin/tests.rs [0, 0, 0, 0, 0, 0, 0, 0] [3, 0, 0, 0, 0, 0, 0, 0]",

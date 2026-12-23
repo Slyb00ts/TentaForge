@@ -34,6 +34,9 @@
 //! keeps the compiler from dropping them. Every number of tokens has a loop of its own, so a short tile never
 //! sums a repeated token.
 //!
+//! **Scales.** On sm_121a the four lanes of a row group read the scales of a turn's four MXFP4 blocks once, one
+//! lane a scale, and a shuffle hands each block its own. Elsewhere every lane reads the scale of its block.
+//!
 //! **Table.** It starts at a multiple of 4 bytes, and of 8 for the types with eight levels a grid index, which
 //! one load takes. A device allocation of its own starts at a multiple of 256.
 //!
@@ -48,6 +51,8 @@ use std::collections::BTreeMap;
 
 /// Row groups of a warp, four lanes each.
 const GROUPS: u32 = 8;
+/// Lanes of a row group.
+const LANES: u32 = 4;
 /// Tokens whose activations a lane holds at once.
 const TOKENS_PER_PAIR: u32 = 2;
 /// Groups of 32 columns whose fields a lane reads before it adds, so that they wait on memory once.
@@ -287,8 +292,8 @@ pub fn expert_tiles(
     program(target, ggml, columns, CUT, activate)
 }
 
-/// Where a lane reads: the start of its first row, its codes there, and for the IQ types its share of the
-/// sign bytes, the shift to its bits in a shared word, the shift to the level of its half of a group and the
+/// Where a lane reads: the start of its first row, its codes there, for MXFP4 the scales it reads and for the IQ
+/// types its share of the sign bytes, the shift to its bits in a shared word, the shift to the level of its half of a group and the
 /// lane table.
 #[derive(Clone, Copy)]
 struct Place {
@@ -719,6 +724,8 @@ struct Turns {
     lines: Vec<Vec<Reg>>,
     left: Reg,
     more: Reg,
+    /// Whether the lanes of a row group share their reads of the scales.
+    shared: bool,
 }
 
 // The lane's eight activations of a token in the group at `offset`.
@@ -735,11 +742,13 @@ fn inputs(k: &mut KernelBuilder, guard: &str, x: Reg, offset: u32, split: u32, t
     }
 }
 
-/// The MXFP4 block that a lane holds of a row: the words of its codes and its scale.
+/// The MXFP4 block that a lane holds of a row: the words of its codes and its scale, or under `shared` the scale of
+/// the turn's block that has the lane's place in its row group.
 struct Block {
     offset: u32,
     words: [Reg; 2],
     scale: Reg,
+    shared: bool,
 }
 
 impl Block {
@@ -759,11 +768,13 @@ impl Block {
                 at.codes
             ));
         }
-        let from = self.offset + BLOCK * b;
-        k.line(format!(
-            "{guard}ld.global.u8 {}, [{}+{from}];",
-            self.scale, at.row
-        ));
+        if !self.shared || b.is_multiple_of(LANES) {
+            let from = self.offset + BLOCK * b;
+            k.line(format!(
+                "{guard}ld.global.u8 {}, [{}+{from}];",
+                self.scale, at.signs
+            ));
+        }
     }
 
     // The FP32 weights of the lane's eight columns, once block `b` is in the registers.
@@ -779,7 +790,16 @@ impl Block {
         // The power of two of an E8M0 exponent. Zero is the subnormal 2^-127. The largest exponent makes an
         // infinity here and a NaN of its product with zero below.
         let bits = k.reg(RegClass::B32);
-        k.line(format!("shl.b32 {bits}, {}, 23;", self.scale));
+        if self.shared {
+            // The mask keeps the lane's row group and takes the lane of the block in it.
+            let (scale, limits) = (self.scale, 0x1f | (32 - LANES) << 8);
+            k.line(format!(
+                "shfl.sync.idx.b32 {bits}, {scale}, {b}, 0x{limits:x}, 0xffffffff;"
+            ));
+            k.line(format!("shl.b32 {bits}, {bits}, 23;"));
+        } else {
+            k.line(format!("shl.b32 {bits}, {}, 23;", self.scale));
+        }
         k.line(format!("max.u32 {bits}, {bits}, 0x00400000;"));
         minifloats(k, word, bits)
     }
@@ -858,6 +878,7 @@ fn minifloat_turns(k: &mut KernelBuilder, turns: &Turns, near: [Reg; 2]) -> Resu
             offset: i * turns.stride,
             words: std::array::from_fn(|_| k.reg(RegClass::B32)),
             scale: k.reg(RegClass::B32),
+            shared: turns.shared,
         })
         .collect();
     let held: Vec<Vec<Reg>> = (0..cut.tokens)
@@ -916,7 +937,7 @@ fn minifloat_turns(k: &mut KernelBuilder, turns: &Turns, near: [Reg; 2]) -> Resu
         for x in turns.xs[..tokens as usize].iter().chain([&near[1]]) {
             k.line(format!("add.u64 {x}, {x}, {};", 4 * own.columns));
         }
-        for pointer in [at.row, at.codes, near[0]] {
+        for pointer in [at.signs, at.codes, near[0]] {
             k.line(format!("add.u64 {pointer}, {pointer}, {};", own.bytes));
         }
         k.line(format!("@{more} bra.uni turn_loop_{tokens};"));
@@ -1125,6 +1146,14 @@ pub(super) fn program(
     if ggml == 22 {
         at.signs = codes_at;
     }
+    let shared = matches!((target, ggml), (Target::Sm121a, 39));
+    if shared {
+        at.signs = k.reg(RegClass::B64);
+        k.line(format!(
+            "mad.wide.u32 {}, {share}, {BLOCK}, {row};",
+            at.signs
+        ));
+    }
     if !matches!(ggml, 17 | 39) {
         let bits = match ggml {
             21 | 22 => 2,
@@ -1160,6 +1189,7 @@ pub(super) fn program(
         lines,
         left,
         more: p,
+        shared,
     };
     let seen = if let Some(near) = near {
         Some(minifloat_turns(k, &turns, near)?)

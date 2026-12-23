@@ -362,17 +362,32 @@ pub fn stage_layers_of_manifest(
 ) -> io::Result<(Vec<StageLayer>, StageTail)> {
     let decoded = tenta_execution_artifact::ExecutionManifest::decode(manifest)
         .map_err(|error| io::Error::other(format!("the manifest: {error}")))?;
-    let layers = usize::try_from(shape.layers)
-        .map_err(|_| io::Error::other("a layer count past the host"))?;
-    if shape.gdp != [0; 4] {
+    if shape.gdp != [0; 4] || decoded.schedule_class == 7 {
         return Err(io::Error::other("GDP requires a dedicated stage schedule"));
     }
+    layer_ledger(&decoded, shape)
+}
+
+// Nano has no pipeline split. Only an authenticated tensor pair may use
+// its nonperiodic layer ledger to price the declared group.
+fn layer_ledger(
+    decoded: &tenta_execution_artifact::ExecutionManifest,
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+) -> io::Result<(Vec<StageLayer>, StageTail)> {
+    let layers = usize::try_from(shape.layers)
+        .map_err(|_| io::Error::other("a layer count past the host"))?;
     let interval = shape.recurrence_full_attention_interval;
+    let nano = (decoded.schedule_class == 7).then(tenta_core_types::ModelShape::nemochonk_nano);
     let mut staged: Vec<StageLayer> = (0..layers)
         .map(|layer| StageLayer {
             weight_bytes: 0,
-            cached: shape.recurrence_present == 0
-                || (interval > 0 && (layer as u64 + 1).is_multiple_of(interval)),
+            cached: match &nano {
+                Some(model) => model.kind_of(layer) == tenta_core_types::LayerKind::FullAttention,
+                None => {
+                    shape.recurrence_present == 0
+                        || (interval > 0 && (layer as u64 + 1).is_multiple_of(interval))
+                }
+            },
         })
         .collect();
     let mut tail = StageTail {
@@ -737,9 +752,30 @@ pub fn span_model(
     working: u64,
     groups: &[GroupFigures],
 ) -> io::Result<ModelSpec> {
-    let (layers, tail) = stage_layers_of_manifest(manifest, shape)?;
     let decoded = tenta_execution_artifact::ExecutionManifest::decode(manifest)
         .map_err(|error| io::Error::other(format!("the manifest: {error}")))?;
+    let nano = decoded.schedule_class == 7;
+    if nano || shape.gdp != [0; 4] {
+        use tenta_tensor_parallel::partition::AttentionLayout;
+        if !nano
+            || *shape != tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano()
+            || !matches!(
+                groups,
+                [GroupFigures {
+                    weights: 1..,
+                    layout: AttentionLayout::Grid {
+                        key_groups: 1,
+                        slices: 2
+                    }
+                }]
+            )
+        {
+            return Err(io::Error::other(
+                "GDP requires the Nano tensor pair and its grid",
+            ));
+        }
+    }
+    let (layers, tail) = layer_ledger(&decoded, shape)?;
     let word =
         |value: u64| usize::try_from(value).map_err(|_| io::Error::other("a shape past usize"));
     let figures = SpanShape {
@@ -756,7 +792,11 @@ pub fn span_model(
             None
         },
     };
-    let served = served_tensor_degree(decoded.schedule_class);
+    let served = if nano {
+        2
+    } else {
+        served_tensor_degree(decoded.schedule_class)
+    };
     let mut model = span_model_of(
         &layers,
         &tail,
@@ -777,7 +817,7 @@ pub fn span_model(
             weights: groups.iter().map(|group| group.weights).collect(),
             layouts: groups.iter().map(|group| group.layout).collect(),
             // both engines' ranks hold their shards (the dense engine's since S24-5)
-            sharded: matches!(decoded.schedule_class, 0 | 1 | 5),
+            sharded: matches!(decoded.schedule_class, 0 | 1 | 5 | 7),
         },
     );
     model.served_degree = served;
@@ -1292,13 +1332,26 @@ mod tests {
             })
             .collect();
         ExecutionManifest {
-            profile: ProfileDescriptor {
-                name: "s24-4-test".to_owned(),
-                version: 1,
-                body_hash: hash(),
-                schema_ref: hash(),
+            profile: if schedule_class == 7 {
+                tenta_execution_artifact::resident_profiles()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p.name == tenta_execution_artifact::NEMOCHONK_PROFILE_NAME)
+                    .unwrap()
+                    .descriptor()
+            } else {
+                ProfileDescriptor {
+                    name: "s24-4-test".to_owned(),
+                    version: 1,
+                    body_hash: hash(),
+                    schema_ref: hash(),
+                }
             },
-            model_snapshot_hash: hash(),
+            model_snapshot_hash: if schedule_class == 7 {
+                ContentHash::new(SchemaId::new("model-snapshot", 2).unwrap(), [0; 32])
+            } else {
+                hash()
+            },
             binding_schema_id: "decode-v1".to_owned(),
             binding_schema_version: 1,
             binding_schema_hash: hash(),
@@ -1324,6 +1377,68 @@ mod tests {
 
     fn qwen38_manifest() -> Vec<u8> {
         manifest_of(qwen38_tensors(), 1)
+    }
+
+    #[test]
+    fn nano_pair_uses_only_the_explicit_sparse_layers() {
+        use tenta_tensor_parallel::partition::AttentionLayout;
+        let mut shape = tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano();
+        let manifest = manifest_of(
+            (0..shape.layers)
+                .map(|i| (format!("blk.{i:02}.input.weight"), 256, 1, BF16, 512))
+                .collect(),
+            7,
+        );
+        let pair = GroupFigures {
+            weights: 8192,
+            layout: AttentionLayout::Grid {
+                key_groups: 1,
+                slices: 2,
+            },
+        };
+        let plan = |shape: &tenta_device::plugin::repr::ModelShapeRepr, groups: &[GroupFigures]| {
+            span_model(&manifest, shape, 4096, 16, 1024, groups)
+        };
+        assert!(stage_layers_of_manifest(&manifest, &shape).is_err());
+        assert!(plan(&shape, &[]).is_err());
+        assert!(plan(&shape, &[GroupFigures::UNSPLIT_DEGREE]).is_err());
+        assert!(plan(&shape, &[pair, pair]).is_err());
+        assert!(
+            plan(
+                &shape,
+                &[GroupFigures {
+                    layout: AttentionLayout::Whole,
+                    ..pair
+                }]
+            )
+            .is_err()
+        );
+        let model = plan(&shape, &[pair]).unwrap();
+        assert_eq!(model.served_degree, 2);
+        let declared = span_parallel_plan(
+            span_topology(&cards(&[32 << 30; 2]), None).unwrap(),
+            model.clone(),
+            ContextTarget {
+                positions: 2048,
+                seats: 1,
+            },
+            &Declared::TensorGroup(vec![0, 1]),
+        )
+        .unwrap();
+        assert_eq!(span_order(&declared), vec![0, 1]);
+        assert_eq!(declared.replicas[0].stages[0].degree(), 2);
+        let sparse: Vec<_> = model
+            .profile
+            .unwrap()
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.cached.then_some(i))
+            .collect();
+        assert_eq!(sparse.len(), model.attention_layers);
+        assert_eq!(sparse, [3, 7, 12, 17, 22, 27, 32, 36]);
+        shape.gdp[0] ^= 1;
+        assert!(plan(&shape, &[pair]).is_err());
     }
 
     #[test]

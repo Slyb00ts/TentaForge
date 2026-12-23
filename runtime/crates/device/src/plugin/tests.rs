@@ -31329,7 +31329,7 @@ fn tensor_composition_group_function_and_predicates_are_one_row() {
 /// **A composition is admitted by one rule on both sides** (ABI 24): a model that is no group
 /// answers one rank and nothing else but its depth; a group of two to thirty-two answers a layout
 /// the ABI defines, a pair's sum and road on a pair and the rank tree with one-shot or two-shot past
-/// it, and an exchange precision the ABI defines.
+/// it, and an exchange precision the ABI defines. NemoChonk Nano's host pair is admitted whole or not at all.
 ///
 /// **Mutation.** Drop any clause of `TensorCompositionRepr::admit`: its row is admitted.
 #[test]
@@ -31359,7 +31359,87 @@ fn a_tensor_composition_is_held_to_its_rules() {
         ..widest
     };
     assert_eq!(grid.admit(), Ok(()));
+    let nano = Composition::NANO_HOST_PAIR;
+    assert_eq!(nano.admit(), Ok(()));
+    assert!(nano.is_group());
+    assert_eq!(Composition::sum_name(nano.sum_rule), Some("nano-host"));
+    assert_eq!(
+        Composition::exchange_name(nano.chunk_exchange),
+        Some("nano-host")
+    );
     for (case, composition) in [
+        (
+            "a host sum over a pair's road",
+            Composition {
+                sum_rule: Composition::SUM_NANO_HOST,
+                ..pair
+            },
+        ),
+        (
+            "a pair's sum over the host's collection",
+            Composition {
+                sum_rule: Composition::SUM_PAIR,
+                ..nano
+            },
+        ),
+        (
+            "a host pair with one mirrored step",
+            Composition {
+                step_exchange: Composition::EXCHANGE_PAIR,
+                ..nano
+            },
+        ),
+        (
+            "a host pair with one mirrored verify pass",
+            Composition {
+                verify_exchange: Composition::EXCHANGE_PAIR,
+                ..nano
+            },
+        ),
+        (
+            "a host pair with one mirrored chunk",
+            Composition {
+                chunk_exchange: Composition::EXCHANGE_PAIR,
+                ..nano
+            },
+        ),
+        (
+            "a host pair of key heads",
+            Composition {
+                layout: Rank::LAYOUT_KEY_HEADS,
+                slices: 1,
+                ..nano
+            },
+        ),
+        (
+            "four ranks summed on the host",
+            Composition {
+                ranks: 4,
+                slices: 4,
+                ..nano
+            },
+        ),
+        (
+            "a host pair cut at a depth",
+            Composition {
+                canonical_depth: 3,
+                ..nano
+            },
+        ),
+        (
+            "a host pair in BF16",
+            Composition {
+                exchange_encoding: Composition::ENCODING_BF16,
+                ..nano
+            },
+        ),
+        (
+            "a host pair with a reserved word",
+            Composition {
+                reserved: 1,
+                ..nano
+            },
+        ),
         (
             "one rank with a layout",
             Composition {

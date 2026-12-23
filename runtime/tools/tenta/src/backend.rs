@@ -460,6 +460,19 @@ pub(crate) enum Backend {
     Nvidia,
 }
 
+/// **The seats and the window an engine is cut to for a family it serves no wider** (`(seats, positions)`), or `None`
+/// where the start's own rules bound them. AMD's pair serves NemoChonk Nano on one seat of 2,048 positions, past which its
+/// attention would have to select positions; every other request waits in the queue. An unwritten `--positions` and the
+/// workspace's seat ids are held to it, so a default start serves what the engine computes; a written window past it is
+/// refused by the backend by name.
+pub(crate) fn engine_reach(
+    backend: Backend,
+    family: Option<tenta_serving::ModelFamily>,
+) -> Option<(usize, usize)> {
+    (backend == Backend::Amd && family == Some(tenta_serving::ModelFamily::NemoChonkNano))
+        .then_some((1, tenta_backend_amd::kernels::NEMOCHONK_SEAT_POSITIONS))
+}
+
 /// **The longest window `backend` serves a model whose sparse attention pools `sparse_block` positions a block key**
 /// (`None`: no sparse attention, or no bound of the backend's own): AMD's `qsa_index_select` selects among the mask words
 /// of one workgroup ([`tenta_backend_amd::kernels::schedule::SPARSE_ATTENTION_MOST_BLOCKS`], 32,768 blocks: 131,072

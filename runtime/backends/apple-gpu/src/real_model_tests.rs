@@ -1511,6 +1511,10 @@ impl Stepping {
         } else if model.recognised().family == tenta_serving::ModelFamily::Qwen4Exp {
             tenta_serving::qwen4exp_artifact::qwen4exp_load_snapshot(&model)
                 .expect("a snapshot repr")
+        } else if model.recognised().family == tenta_serving::ModelFamily::NemoChonkNano {
+            // the target's own snapshot, as the server takes it: the ordinary one is refused for this family
+            snapshot_repr(&model.nano_target_snapshot().expect("a Nano snapshot"))
+                .expect("a snapshot repr")
         } else {
             snapshot_repr(&model.snapshot().expect("a snapshot")).expect("a snapshot repr")
         };
@@ -16170,8 +16174,41 @@ fn qwen38_27b_mxfp4_a_prompt_cut_at_its_last_16_point_answers_the_uncut_prompts_
     run_a_hybrid_prompt_cut_at_its_last_16_point("qwen38-27b-mxfp4-w4a4.gguf", true, 256);
 }
 
+/// **NemoChonk Nano on its own engine** (TF-P02-142), under the plan a server writes. This is the Metal run
+/// `model_load::RUN_PROFILES` names for profile `nemochonk-nano`.
+#[test]
+#[ignore = "opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file through the plugin's words"]
+fn nemochonk_nano_answers_the_oracles_tokens_through_group_31() {
+    nemochonk_group31::oracle_tokens();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file through the plugin's words"]
+fn nemochonk_nano_rows_are_the_same_alone_in_a_batch_and_after_a_reset() {
+    nemochonk_group31::rows_alone_in_a_batch_and_after_a_reset();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
+fn nemochonk_nano_mxfp4_answers_its_oracle() {
+    nemochonk_group31::mxfp4_against_its_oracle();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano UD-Q4_K_XL pair through the plugin's words"]
+fn nemochonk_nano_q4_k_xl_answers_its_oracle() {
+    nemochonk_group31::q4_k_xl_against_its_oracle();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file through the plugin's words"]
+fn nemochonk_nano_iq2_xxs_answers_its_oracle() {
+    nemochonk_group31::iq2_xxs_against_its_oracle();
+}
+
 mod dspine_draft;
 mod dspine_serve;
+mod nemochonk_group31;
 mod piper_group34;
 mod vision_group32;
 mod whisper_group32;

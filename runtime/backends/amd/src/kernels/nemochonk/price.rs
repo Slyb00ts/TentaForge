@@ -1,0 +1,694 @@
+// =============================================================================
+// File: price.rs
+// Description: The tensors of a NemoChonk target by name, and the bytes a seat of it holds on every card and on the host.
+// Example: let quote = NemochonkQuote::of(manifest, &allowance, &seat)?; let cards = quote.cards()?;
+// =============================================================================
+
+//! The price is read from the manifest alone, before any buffer exists. The load allocates each buffer from the
+//! same field, and refuses a buffer that is larger than its price. What a card's runner holds since it was opened
+//! (its queue, its code and its argument blocks) belongs to the caller, and so do the file and the upload's chunks.
+
+use super::decode::PLAN_BYTES;
+use super::plan::{
+    DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS, MIXED_WORDS,
+    NANO_TAPS, ProductPair, QUAD_BYTES, RECURRENT_MATRICES, RESULT_WORDS, TILE_LIMIT, TILE_RECORD,
+    TileStorage, channel_runs, head_runs,
+};
+use super::{
+    BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS,
+    malformed, other, refused,
+};
+use crate::kernels::qwen::allocation_bytes;
+use crate::memory::{PAGE_BYTES, mapping_overhead_bytes};
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::Range;
+use tenta_device::plugin::repr::PrecisionRoleRepr;
+use tenta_execution_artifact::{
+    ExecutionManifest, NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches,
+};
+use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, seat_state, sparse_backing};
+
+/// Where one tensor lies in the manifest, and its stored rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PlacedTensor {
+    pub(super) span: u32,
+    pub(super) offset: u64,
+    pub(super) geometry: NanoRowGeometry,
+}
+
+/// The tensors of the target by name.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Directory(BTreeMap<String, PlacedTensor>);
+
+impl Directory {
+    pub(super) fn of(manifest: &ExecutionManifest) -> io::Result<Self> {
+        let mut table = BTreeMap::new();
+        for tensor in &manifest.tensors {
+            let stored = PlacedTensor {
+                span: tensor.span,
+                offset: tensor.offset,
+                geometry: tensor.nano_row_geometry().map_err(malformed)?,
+            };
+            table.insert(tensor.name.clone(), stored);
+        }
+        Ok(Self(table))
+    }
+    #[cfg(test)]
+    pub(super) fn made(tensors: impl IntoIterator<Item = (String, PlacedTensor)>) -> Self {
+        Self(tensors.into_iter().collect())
+    }
+    pub(super) fn get(&self, name: &str) -> io::Result<&PlacedTensor> {
+        self.0
+            .get(name)
+            .ok_or_else(|| refused(&format!("the file has no {name}")))
+    }
+    /// A tensor of an exact shape, which a kernel or the host reads by it.
+    pub(super) fn shaped(
+        &self,
+        name: &str,
+        rows: usize,
+        columns: usize,
+    ) -> io::Result<&PlacedTensor> {
+        let stored = self.get(name)?;
+        let shape = (stored.geometry.rows, stored.geometry.columns);
+        if shape != (rows as u64, columns as u64) {
+            return Err(refused(&format!(
+                "{name} has {} rows of {}, not {rows} of {columns}",
+                shape.0, shape.1
+            )));
+        }
+        Ok(stored)
+    }
+    /// A matrix of an exact shape in a type the tile program reads. Another type is refused by name.
+    pub(super) fn matrix(
+        &self,
+        name: &str,
+        rows: usize,
+        columns: usize,
+    ) -> io::Result<(&PlacedTensor, TileStorage)> {
+        let stored = self.shaped(name, rows, columns)?;
+        let code = stored.geometry.ggml_type;
+        if name == READOUT.0 && code == super::plan::Q5_HEAD.code {
+            return Ok((stored, super::plan::Q5_HEAD));
+        }
+        let storage = TileStorage::of(code).ok_or_else(|| {
+            refused(&format!(
+                "{name} is stored in GGUF type {code}, which no tile product of this backend reads"
+            ))
+        })?;
+        Ok((stored, storage))
+    }
+    /// Refuses, by name, a tensor the host reads in a type it does not decode.
+    pub(super) fn readable(&self) -> io::Result<()> {
+        let name = "token_embd.weight";
+        let embedding = self.shaped(name, NANO.vocabulary, STREAM_WORDS)?;
+        super::target::decoder(name, embedding)?;
+        for (name, stored) in self.vectors() {
+            super::target::decoder(name, stored)?;
+        }
+        let recurrent =
+            |&layer: &usize| nemochonk_branches(layer).is_some_and(|(sparse, _)| !sparse);
+        for layer in (0..NANO.layers).filter(recurrent) {
+            let name = named(layer, "ssm_alpha.weight");
+            super::target::decoder(&name, self.shaped(&name, DECAYS, STREAM_WORDS)?)?;
+        }
+        Ok(())
+    }
+    /// The residual and gain vectors the host keeps in binary32.
+    pub(super) fn vectors(&self) -> impl Iterator<Item = (&str, &PlacedTensor)> {
+        self.0.iter().filter_map(|(name, stored)| {
+            let mixes =
+                name.ends_with(".hc_attn_mix.weight") || name.ends_with(".hc_ffn_mix.weight");
+            (stored.geometry.rows == 1 || mixes).then_some((name.as_str(), stored))
+        })
+    }
+}
+
+/// The full name of a layer's tensor.
+pub(super) fn named(layer: usize, key: &str) -> String {
+    format!("blk.{layer}.{key}")
+}
+
+/// A matrix of a layer: its key, its rows and its columns.
+pub(super) type MatrixShape = (&'static str, usize, usize);
+
+/// The matrices of a sparse attention, the products over the residual row first.
+pub(super) const SPARSE_MATRICES: [MatrixShape; 5] = [
+    ("attn_q", QUERY_WORDS, STREAM_WORDS),
+    ("attn_k", 256, STREAM_WORDS),
+    ("attn_v", 256, STREAM_WORDS),
+    ("indexer.attn_k", 128, STREAM_WORDS),
+    ("attn_output", STREAM_WORDS, QUERY_WORDS),
+];
+pub(super) const DENSE_PAIR: [MatrixShape; 2] = [
+    ("ffn_up", NANO.feed_forward, STREAM_WORDS),
+    ("ffn_down", STREAM_WORDS, NANO.feed_forward),
+];
+const _: () = assert!(NANO.feed_forward <= (GATES + 1) * PAIR_WORDS);
+/// The router, the way into the experts' width, and the way back.
+pub(super) const ROUTED_MATRICES: [MatrixShape; 3] = [
+    ("ffn_gate_inp", NEMOCHONK_EXPERTS, STREAM_WORDS),
+    ("ffn_latent_down", LATENT_WORDS, STREAM_WORDS),
+    ("ffn_latent_up", STREAM_WORDS, LATENT_WORDS),
+];
+pub(super) const SHARED_PAIR: [MatrixShape; 2] = [
+    ("ffn_up_shexp", PAIR_WORDS, STREAM_WORDS),
+    ("ffn_down_shexp", STREAM_WORDS, PAIR_WORDS),
+];
+/// Whole banks of 512 experts.
+pub(super) const EXPERT_BANKS: [MatrixShape; 2] = [
+    ("ffn_up_exps", NEMOCHONK_EXPERTS * PAIR_WORDS, LATENT_WORDS),
+    (
+        "ffn_down_exps",
+        NEMOCHONK_EXPERTS * LATENT_WORDS,
+        PAIR_WORDS,
+    ),
+];
+
+/// Every matrix a block reads, with its full name.
+pub(super) fn matrices() -> io::Result<Vec<(String, usize, usize)>> {
+    let (name, rows, columns) = READOUT;
+    let mut all = vec![(name.to_owned(), rows, columns)];
+    for layer in 0..NANO.layers {
+        let (sparse, forward) =
+            nemochonk_branches(layer).ok_or_else(|| refused("a layer of no kind"))?;
+        let attention: &[MatrixShape] = if sparse {
+            &SPARSE_MATRICES
+        } else {
+            &RECURRENT_MATRICES
+        };
+        let forward: [&[MatrixShape]; 3] = match forward {
+            0 => [&[], &[], &[]],
+            1 => [&DENSE_PAIR, &[], &[]],
+            _ => [&ROUTED_MATRICES, &SHARED_PAIR, &EXPERT_BANKS],
+        };
+        for &(key, rows, columns) in attention.iter().chain(forward.into_iter().flatten()) {
+            all.push((named(layer, &format!("{key}.weight")), rows, columns));
+        }
+    }
+    Ok(all)
+}
+
+/// The taps of a recurrent layer's convolution, a row a channel, and the gain of its norm.
+pub(super) const TAPS: MatrixShape = ("ssm_conv1d", MIXED_WORDS, NANO_TAPS);
+pub(super) const GAIN: MatrixShape = ("ssm_norm", 1, DELTA_WORDS);
+
+/// Whole stored rows of a tensor of the first card that a card keeps a copy of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Piece {
+    pub(super) name: String,
+    /// The rows and the columns of the whole tensor.
+    pub(super) shape: (usize, usize),
+    pub(super) rows: Range<usize>,
+}
+
+/// The copies of the card `rank`, which steps `heads` of every recurrent layer, in the order they lie there. The
+/// first card reads its matrices in its arena, and packs the taps where it has some of the heads. Another card has
+/// the shared pairs too, and all that its heads read.
+pub(super) fn pieces(rank: usize, heads: &Range<usize>) -> io::Result<Vec<Piece>> {
+    let whole = |(_, rows, _): MatrixShape| std::iter::once(0..rows).collect::<Vec<_>>();
+    let mut all = Vec::new();
+    for layer in 0..NANO.layers {
+        let (sparse, forward) =
+            nemochonk_branches(layer).ok_or_else(|| refused("a layer of no kind"))?;
+        let mut keep = |(key, rows, columns): MatrixShape, runs: Vec<Range<usize>>| {
+            all.extend(runs.into_iter().map(|run| Piece {
+                name: named(layer, &format!("{key}.weight")),
+                shape: (rows, columns),
+                rows: run,
+            }));
+        };
+        if rank > 0 && forward == 2 {
+            for shape in SHARED_PAIR {
+                keep(shape, whole(shape));
+            }
+        }
+        if sparse || heads.is_empty() {
+            continue;
+        }
+        if heads.len() < DECAYS {
+            keep(TAPS, channel_runs(heads));
+        }
+        if rank > 0 {
+            for (shape, (bands, width)) in RECURRENT_MATRICES.into_iter().zip(HEAD_BANDS) {
+                keep(shape, head_runs(bands, width, heads));
+            }
+            keep(GAIN, whole(GAIN));
+        }
+    }
+    Ok(all)
+}
+
+/// The one seat of a target, and the precision its cache was asked for and answered with.
+pub(crate) struct NemochonkSeat<'a> {
+    pub(crate) positions: usize,
+    pub(crate) requested: &'a [PrecisionRoleRepr],
+    pub(crate) effective: &'a [PrecisionRoleRepr],
+}
+
+/// The bytes a load may still take: on each card, and of host memory.
+pub(crate) struct NemochonkAllowance {
+    pub(crate) cards: Vec<u64>,
+    /// The most of them that may be weights, where the operator named one.
+    pub(crate) weights: Option<u64>,
+    pub(crate) host: u64,
+}
+
+/// What a load takes of one card, by what it is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NemochonkHolding {
+    /// The rank's weights, its copies of the first card's, and the lane tables they are read through.
+    pub(crate) weights: u64,
+    /// The seat's keys, values, index rows, state matrices and past rows, a buffer each. A part of zero has none.
+    pub(crate) seat: [u64; 5],
+    /// What every block and every step writes over again.
+    pub(crate) working: u64,
+    /// A bound on the page tables of all three.
+    pub(crate) tables: u64,
+}
+
+/// The buffers of a card that every block and every step writes over again, as the allocator maps them. Together they
+/// are [`NemochonkHolding::working`]. A part of zero has no buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NemochonkWorking {
+    /// The rows a card is sent, and the results it answers.
+    pub(crate) exchange: [u64; 2],
+    /// The records that name a launch's tiles.
+    pub(crate) table: u64,
+    /// The rows between two products, and the planes of a recurrent block.
+    pub(crate) scratch: [u64; 2],
+}
+
+impl NemochonkHolding {
+    /// All of it.
+    pub(crate) fn total(&self) -> io::Result<u64> {
+        [self.weights, self.working, self.tables]
+            .into_iter()
+            .chain(self.seat)
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| refused("a card's bytes overflow"))
+    }
+}
+
+/// The bytes of one card's buffers. A part of zero bytes has no buffer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CardPrice {
+    /// The heads of the recurrent layers the card steps, which size its copies and its recurrence.
+    pub(super) heads: Range<usize>,
+    /// The rows of the readout a one-token step takes on this card, from a copy of them. Empty on the first card, and
+    /// where no card has room for the copy.
+    pub(super) readout: Range<usize>,
+    /// The rank's weights, and the quad a flat copy may read past them.
+    pub(super) arena: u64,
+    /// The [`Self::pieces`] of the first card's tensors.
+    pub(super) copies: u64,
+    /// The lane table of each indexed type.
+    pub(super) maps: BTreeMap<u32, u64>,
+    pub(super) input: u64,
+    pub(super) hidden: u64,
+    pub(super) staged: u64,
+    pub(super) table: u64,
+    /// Keys, values and index rows of the seat.
+    pub(super) sparse: [u64; 3],
+    /// The planes of a recurrent block, the state matrices and the convolution's past rows.
+    pub(super) recurrence: [u64; 3],
+}
+
+/// What the allocator maps for a buffer of `bytes`.
+pub(super) fn mapped_bytes(bytes: u64) -> io::Result<u64> {
+    if bytes == 0 {
+        return Ok(0);
+    }
+    allocation_bytes(bytes)
+        .checked_next_multiple_of(PAGE_BYTES)
+        .ok_or_else(|| refused("a buffer past the address space"))
+}
+
+/// The matrix behind the last hidden row.
+pub(super) const READOUT: MatrixShape = ("output.weight", NANO.vocabulary, STREAM_WORDS);
+
+impl CardPrice {
+    /// The [`pieces`] of the card `rank`, and its rows of the readout behind them.
+    pub(super) fn pieces(&self, rank: usize) -> io::Result<Vec<Piece>> {
+        let mut all = pieces(rank, &self.heads)?;
+        if !self.readout.is_empty() {
+            let (name, rows, columns) = READOUT;
+            all.push(Piece {
+                name: name.to_owned(),
+                shape: (rows, columns),
+                rows: self.readout.clone(),
+            });
+        }
+        Ok(all)
+    }
+    /// The card's buffers that hold nothing between two blocks.
+    pub(super) fn working(&self) -> io::Result<NemochonkWorking> {
+        Ok(NemochonkWorking {
+            exchange: [mapped_bytes(self.input)?, mapped_bytes(self.staged)?],
+            table: mapped_bytes(self.table)?,
+            scratch: [
+                mapped_bytes(self.hidden)?,
+                mapped_bytes(self.recurrence[0])?,
+            ],
+        })
+    }
+    /// The card's bytes by what they are for, as the allocator maps them.
+    pub(super) fn holding(&self) -> io::Result<NemochonkHolding> {
+        let [_, states, history] = self.recurrence;
+        let [keys, values, index] = self.sparse;
+        let mapped = |parts: &[u64]| {
+            parts.iter().try_fold(0u64, |sum, &bytes| {
+                sum.checked_add(mapped_bytes(bytes)?)
+                    .ok_or_else(|| refused("a card's bytes overflow"))
+            })
+        };
+        let maps = self.maps.values().copied().collect::<Vec<_>>();
+        let NemochonkWorking {
+            exchange: [input, staged],
+            table,
+            scratch: [hidden, planes],
+        } = self.working()?;
+        let held = NemochonkHolding {
+            weights: mapped(&[self.arena, self.copies])?
+                .checked_add(mapped(&maps)?)
+                .ok_or_else(|| refused("a card's bytes overflow"))?,
+            seat: [
+                mapped_bytes(keys)?,
+                mapped_bytes(values)?,
+                mapped_bytes(index)?,
+                mapped_bytes(states)?,
+                mapped_bytes(history)?,
+            ],
+            working: mapped(&[input, hidden, staged, table, planes])?,
+            tables: 0,
+        };
+        Ok(NemochonkHolding {
+            tables: mapping_overhead_bytes(held.total()?),
+            ..held
+        })
+    }
+    /// The card's bytes with the bound on its page tables, or the part that has no size.
+    #[cfg(test)]
+    pub(super) fn total(&self) -> io::Result<u64> {
+        self.holding()?.total()
+    }
+}
+
+/// A bound on the words of host memory a target keeps for each row of its largest block: the three streams, the two
+/// rows read from them, the embedding as stored and as decoded, a routed layer's shared row, and at most 20,000 words
+/// of the rest. That is 8,960 words of latents, queries and heads, which stay between layers, a position's cache row
+/// and the lists that name a routed launch's products.
+const HOST_ROW_WORDS: usize = 8 * STREAM_WORDS + 20_000;
+
+/// The bytes one seat of a target holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Price {
+    pub(super) cards: Vec<CardPrice>,
+    /// The results of each card in host memory.
+    pub(super) results: u64,
+    /// The results of all cards, the vectors, the decays, the experts' addresses, a bound on a block's rows and one on
+    /// the packets of a one-token step.
+    pub(super) host: u64,
+    pub(super) workers: u64,
+}
+
+impl Price {
+    /// The price with the recurrent heads on as many cards as have room for their part, `most` at the most. A start
+    /// that fits with all heads on the first card is never refused for the others. The second card then also takes its
+    /// part of the readout, if that still fits: the heads are placed first, and no start is refused for the readout.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::of`], or the refusal of [`Self::admit`] with all heads on the first card.
+    pub(super) fn admitted(
+        directory: &Directory,
+        arena: &[u64],
+        seat: &NemochonkSeat<'_>,
+        allowance: &NemochonkAllowance,
+        most: usize,
+    ) -> io::Result<Self> {
+        let most = most.min(arena.len()).min(DECAYS / HEAD_UNIT);
+        for stepping in (2..=most).rev() {
+            let price = Self::of(directory, arena, seat, stepping)?;
+            if price.admit(allowance).is_ok() {
+                return price.widened(directory, allowance);
+            }
+        }
+        let price = Self::of(directory, arena, seat, 1)?;
+        price.admit(allowance)?;
+        price.widened(directory, allowance)
+    }
+
+    /// An admitted price with the readout on two cards where that is admitted too, or as it was.
+    fn widened(self, directory: &Directory, allowance: &NemochonkAllowance) -> io::Result<Self> {
+        let shared = self.clone().sharing_readout(directory)?;
+        Ok(if shared.admit(allowance).is_ok() {
+            shared
+        } else {
+            self
+        })
+    }
+
+    /// The price with a copy of the readout's second half on the second card, if there is one.
+    pub(super) fn sharing_readout(mut self, directory: &Directory) -> io::Result<Self> {
+        if let Some(card) = self.cards.get_mut(1) {
+            let (name, rows, columns) = READOUT;
+            let stored = directory.shaped(name, rows, columns)?;
+            card.readout = rows / 2..rows;
+            // The last piece, so the others stay where they are.
+            card.copies = copy_end(card.copies, stored, card.readout.len())?;
+        }
+        Ok(self)
+    }
+
+    /// Price a target over `arena.len()` cards, `arena` being the weights the rank layout gives each. The first
+    /// `stepping` of them share the heads of the recurrent layers.
+    ///
+    /// # Errors
+    ///
+    /// A seat of no or too many positions, a tensor of another shape, a matrix in a type the tile program does not
+    /// read, a cache of another precision, or heads on no or too many cards.
+    pub(super) fn of(
+        directory: &Directory,
+        arena: &[u64],
+        seat: &NemochonkSeat<'_>,
+        stepping: usize,
+    ) -> io::Result<Self> {
+        if !(1..=arena.len()).contains(&stepping) {
+            return Err(refused("recurrent heads on no or too many cards"));
+        }
+        if !(1..=SEAT_POSITIONS).contains(&seat.positions) {
+            return Err(refused(&format!(
+                "a seat of {} positions: this engine serves 1 to {SEAT_POSITIONS}, where a row attends to every \
+                 position before it",
+                seat.positions
+            )));
+        }
+        let mut maps = BTreeMap::new();
+        let registry = tenta_quant::NumericRegistry::with_standard_formats().map_err(other)?;
+        for (name, rows, columns) in matrices()? {
+            let (_, storage) = directory.matrix(&name, rows, columns)?;
+            if storage.indexed() && !maps.contains_key(&storage.code) {
+                let table = tenta_quant::packed_lanes::compile(&registry, storage.code)
+                    .ok_or_else(|| refused(&format!("GGUF type {} has no lanes", storage.code)))?;
+                maps.insert(storage.code, table.len() as u64);
+            }
+        }
+        let single = |words: usize| (words * 4) as u64;
+        let planes = sparse_backing(
+            seat.positions,
+            0,
+            &vec![PAGE_BYTES; arena.len()],
+            (seat.requested, seat.effective),
+            None,
+        )
+        .map_err(other)?;
+        let shares = seat_state(1, stepping).map_err(other)?;
+        let recurrent = NanoGdpLayout::for_ranks(stepping).map_err(other)?;
+        let mut cards = Vec::with_capacity(arena.len());
+        for (rank, (&weights, (sparse, _))) in arena.iter().zip(planes).enumerate() {
+            let heads = shares.get(rank).map_or(0..0, |share| share.heads.clone());
+            let recurrence = recurrent.get(rank).map_or([0; 3], |layout| {
+                let [states, history] = layout.lengths().map(|bytes| bytes as u64);
+                [single(HeadPlanes::of(&heads).words()), states, history]
+            });
+            let mut copies = 0;
+            for piece in pieces(rank, &heads)? {
+                let (rows, columns) = piece.shape;
+                let stored = directory.shaped(&piece.name, rows, columns)?;
+                copies = copy_end(copies, stored, piece.rows.len())?;
+            }
+            cards.push(CardPrice {
+                heads,
+                readout: 0..0,
+                arena: weights + QUAD_BYTES as u64,
+                copies,
+                maps: maps.clone(),
+                input: single(INPUT_WORDS),
+                hidden: single(HIDDEN_WORDS),
+                staged: single(RESULT_WORDS),
+                table: single(TILE_LIMIT * TILE_RECORD),
+                sparse: [sparse.keys, sparse.values, sparse.index],
+                recurrence,
+            });
+        }
+        let results = single(RESULT_WORDS);
+        let vectors = directory
+            .vectors()
+            .map(|(_, stored)| stored.geometry.rows * stored.geometry.columns * 4)
+            .sum::<u64>();
+        let kinds = (0..NANO.layers).filter_map(nemochonk_branches);
+        let decays = kinds.clone().filter(|(sparse, _)| !sparse).count();
+        let routed = kinds.filter(|&(_, forward)| forward == 2).count();
+        let workers = super::host::pool_bytes();
+        let host = mapped_bytes(results)? * cards.len() as u64
+            + vectors
+            + single(decays * DECAYS * STREAM_WORDS)
+            + (routed * NEMOCHONK_EXPERTS * size_of::<ProductPair>()) as u64
+            + single(BLOCK_ROWS * HOST_ROW_WORDS)
+            + PLAN_BYTES * cards.len() as u64
+            + workers
+            // Bound both the fetched bytes and their contiguous copy while binding decay matrices.
+            + 2 * single(DECAYS * STREAM_WORDS);
+        Ok(Self {
+            cards,
+            results,
+            host,
+            workers,
+        })
+    }
+
+    /// Refuses a start whose card or host has less room than its price, before anything is allocated.
+    pub(super) fn admit(&self, allowance: &NemochonkAllowance) -> io::Result<()> {
+        if self.cards.len() != allowance.cards.len() {
+            return Err(refused("one allowance a card"));
+        }
+        for (rank, (price, &room)) in self.cards.iter().zip(&allowance.cards).enumerate() {
+            let held = price.holding()?;
+            if let Some(most) = allowance.weights.filter(|&most| held.weights > most) {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!(
+                        "NemoChonk: card {rank} needs {} bytes of weights and may take {most}",
+                        held.weights
+                    ),
+                ));
+            }
+            let need = held.total()?;
+            if need > room {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("NemoChonk: card {rank} needs {need} bytes and may take {room}"),
+                ));
+            }
+        }
+        if self.host > allowance.host {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "NemoChonk: the host needs {} bytes and may take {}",
+                    self.host, allowance.host
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The price of one load, read from its manifest before a card is asked for a byte. The load allocates what it names.
+#[derive(Clone, Debug)]
+pub(crate) struct NemochonkQuote {
+    pub(super) directory: Directory,
+    /// The weights the rank layout gives each card.
+    pub(super) arena: Vec<u64>,
+    pub(super) price: Price,
+    pub(super) positions: usize,
+}
+
+impl NemochonkQuote {
+    /// Prices one seat of the manifest's target over `allowance.cards.len()` cards.
+    ///
+    /// # Errors
+    ///
+    /// A manifest that is not this target's, a tensor in a type this engine does not read, a seat or a cache it does
+    /// not serve, or the card or the host that is short of room, which is an [`io::ErrorKind::OutOfMemory`].
+    pub(crate) fn of(
+        manifest: &ExecutionManifest,
+        allowance: &NemochonkAllowance,
+        seat: &NemochonkSeat<'_>,
+    ) -> io::Result<Self> {
+        Self::over(manifest, allowance, seat, allowance.cards.len())
+    }
+
+    /// [`Self::of`] with the recurrent heads on at most `most` cards, which a test keeps on the first one.
+    pub(super) fn over(
+        manifest: &ExecutionManifest,
+        allowance: &NemochonkAllowance,
+        seat: &NemochonkSeat<'_>,
+        most: usize,
+    ) -> io::Result<Self> {
+        // The price names the short card, so the layout is asked without a limit.
+        let layout = NanoRankLayout::new(manifest, &vec![u64::MAX; allowance.cards.len()])
+            .map_err(malformed)?;
+        let directory = Directory::of(manifest)?;
+        directory.readable()?;
+        let arena = layout.arena_bytes().to_vec();
+        let price = Price::admitted(&directory, &arena, seat, allowance, most)?;
+        Ok(Self {
+            directory,
+            arena,
+            price,
+            positions: seat.positions,
+        })
+    }
+
+    /// What the load takes of each card.
+    pub(crate) fn cards(&self) -> io::Result<Vec<NemochonkHolding>> {
+        self.price.cards.iter().map(CardPrice::holding).collect()
+    }
+
+    /// The working buffers of each card, one by one.
+    pub(crate) fn working(&self) -> io::Result<Vec<NemochonkWorking>> {
+        self.price.cards.iter().map(CardPrice::working).collect()
+    }
+
+    /// The host memory the load takes for all of its cards together.
+    pub(crate) fn host(&self) -> u64 {
+        self.price.host
+    }
+}
+
+/// Where `rows` copied rows of a tensor end in their card's copies, once `from` bytes of them are taken. A copy
+/// starts on a multiple of 256, as the arena's tensors do.
+pub(super) fn copy_end(from: u64, stored: &PlacedTensor, rows: usize) -> io::Result<u64> {
+    (rows as u64)
+        .checked_mul(stored.geometry.stride)
+        .and_then(|bytes| from.checked_next_multiple_of(256)?.checked_add(bytes))
+        .ok_or_else(|| refused("the copies of a card overflow"))
+}
+
+/// The vectors [`tenta_schedule::nemochonk::advance_rows`] reads for a layer, and their words.
+pub(super) fn residual_vectors(forward: u32) -> Vec<(&'static str, usize)> {
+    let mut all = vec![
+        ("hc_attn_read.weight", 3),
+        ("attn_norm.weight", STREAM_WORDS),
+        ("hc_attn_mix.weight", 9),
+        ("hc_attn_write.weight", 3),
+    ];
+    if forward != 0 {
+        all.extend([
+            ("hc_ffn_read.weight", 3),
+            ("ffn_norm.weight", STREAM_WORDS),
+            ("hc_ffn_mix.weight", 9),
+            ("hc_ffn_write.weight", 3),
+        ]);
+    }
+    if forward == 2 {
+        all.extend([
+            ("hc_moe_read.weight", 3),
+            ("ffn_pre_exp_norm.weight", STREAM_WORDS),
+        ]);
+    }
+    all
+}

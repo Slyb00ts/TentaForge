@@ -1,0 +1,394 @@
+// =============================================================================
+// File: nano_price.rs
+// Description: What the Metal NemoChonk Nano engine holds beside its weights and P: its pass slots by number, its code
+//              books, and the records one seat takes from P, sized here alone, so the engine allocates and the
+//              placement words count one list.
+// Example: let priced = nano_price::working_set(seats, page)?;
+// =============================================================================
+
+pub(crate) use tenta_execution_artifact::NEMOCHONK_EXPERTS as EXPERTS;
+
+use tenta_device::plugin::repr::{KvBlockBytesRepr, ModelShapeRepr, WorkingSetRepr};
+use tenta_pool_runtime::{Pricing, WorkingParts, price};
+
+use crate::placement::{ApplePricing, METAL_BLOCK_POSITIONS, PoolMode, block_table_bytes};
+use crate::refusal::{AppleRefusal, AppleResult};
+
+pub(crate) const BLOCKS: usize = 40;
+pub(crate) const MODEL_WIDTH: usize = 3072;
+pub(crate) const STREAMS: usize = 3;
+pub(crate) const VOCABULARY: usize = 262_144;
+/// Key heads of a recurrent block, and the channels its convolution carries: q[3072], k[9216], v[4608].
+pub(crate) const RECURRENT_HEADS: usize = 24;
+pub(crate) const CHANNELS: usize = 16_896;
+pub(crate) const RECURRENT_BLOCKS: usize = 32;
+/// Query heads of a sparse block over its one key head, and the channels of a head.
+pub(crate) const SIDES: usize = 16;
+pub(crate) const SIDE_WIDTH: usize = 256;
+pub(crate) const INDEX: usize = 128;
+/// Index heads a query asks with past [`LIMIT`] positions.
+pub(crate) const INDEX_SIDES: usize = 4;
+pub(crate) const SPARSE_BLOCKS: usize = 8;
+/// Positions a sparse block attends to: all of them up to here, the index's best beyond.
+pub(crate) const LIMIT: usize = 2048;
+pub(crate) const ROUTE_PICKS: usize = 10;
+pub(crate) const LATENT_CHANNELS: usize = 768;
+pub(crate) const WIDE: usize = 4096;
+pub(crate) const DENSE_WIDE: usize = 12_288;
+
+/// Rows of one pass. A multiple of eight, so a product's last tile walks rows its slot holds.
+pub(crate) const ROWS: usize = 256;
+/// Words of an expert tile: the expert, its jobs and their eight slots.
+pub(crate) const TILE_WORDS: usize = 10;
+
+/// **The buffers of a pass, by slot in its set.** A slot holds [`ROWS`] rows of its width, but for the last two.
+pub(crate) mod slot {
+    pub(crate) const STREAMS: usize = 0;
+    pub(crate) const INPUT: usize = 1;
+    pub(crate) const SHORTCUT: usize = 2;
+    pub(crate) const FEED: usize = 3;
+    pub(crate) const UPDATE: usize = 4;
+    pub(crate) const NORMED: usize = 5;
+    pub(crate) const SHARED: usize = 6;
+    pub(crate) const EXPANDED: usize = 7;
+    pub(crate) const HEAD: usize = 8;
+    pub(crate) const QUERY: usize = 9;
+    pub(crate) const KEY: usize = 10;
+    pub(crate) const VALUE: usize = 11;
+    pub(crate) const BETA: usize = 12;
+    pub(crate) const ALPHA: usize = 13;
+    pub(crate) const GATE: usize = 14;
+    pub(crate) const MIXED: usize = 15;
+    pub(crate) const RATES: usize = 16;
+    pub(crate) const CORRECTED: usize = 17;
+    pub(crate) const GATED: usize = 18;
+    pub(crate) const INDEX: usize = 19;
+    pub(crate) const INDEX_QUERY: usize = 20;
+    pub(crate) const INDEX_GATE: usize = 21;
+    pub(crate) const ATTENDED: usize = 22;
+    pub(crate) const SCORES: usize = 23;
+    pub(crate) const LATENT_ROW: usize = 24;
+    pub(crate) const SHARED_UP: usize = 25;
+    pub(crate) const EXPERT_UP: usize = 26;
+    pub(crate) const EXPERT_DOWN: usize = 27;
+    pub(crate) const MERGED: usize = 28;
+    pub(crate) const TILES: usize = 29;
+    pub(crate) const WEIGHTS: usize = 30;
+    /// One row for a whole pass.
+    pub(crate) const LOGITS: usize = 31;
+    /// One word for a whole pass.
+    pub(crate) const STATUS: usize = 32;
+    /// The slots a load allocates.
+    pub(crate) const COUNT: usize = 33;
+}
+
+/// The floats, or words, of `slot`.
+pub(crate) const fn slot_words(slot: usize) -> usize {
+    let row = match slot {
+        slot::STATUS => return 1,
+        slot::LOGITS => return VOCABULARY,
+        slot::STREAMS => STREAMS * MODEL_WIDTH,
+        slot::QUERY | slot::ATTENDED => SIDES * SIDE_WIDTH,
+        slot::SHARED_UP => WIDE,
+        slot::KEY => 9216,
+        slot::VALUE => 4608,
+        slot::BETA => 3 * RECURRENT_HEADS,
+        slot::ALPHA => RECURRENT_HEADS,
+        slot::GATE | slot::CORRECTED | slot::GATED => RECURRENT_HEADS * 64,
+        slot::MIXED => CHANNELS,
+        slot::RATES => 4 * RECURRENT_HEADS,
+        slot::INDEX => INDEX,
+        slot::INDEX_QUERY => INDEX_SIDES * INDEX,
+        slot::INDEX_GATE => INDEX_SIDES,
+        slot::SCORES => EXPERTS,
+        slot::LATENT_ROW | slot::MERGED => LATENT_CHANNELS,
+        slot::TILES => ROUTE_PICKS * TILE_WORDS,
+        slot::WEIGHTS => ROUTE_PICKS,
+        slot::EXPERT_UP => ROUTE_PICKS * WIDE,
+        slot::EXPERT_DOWN => ROUTE_PICKS * LATENT_CHANNELS,
+        _ => MODEL_WIDTH,
+    };
+    ROWS * row
+}
+
+const _: () = {
+    // A pass notes the slots a dispatch touches in 64 bits. A dense branch borrows the experts' slot.
+    assert!(slot::COUNT <= 64 && ROWS.is_multiple_of(8));
+    assert!(ROWS * DENSE_WIDE <= slot_words(slot::EXPERT_UP));
+};
+
+/// **The GGUF types a product decodes**, the bytes of 256 columns, and the alignment its loads need.
+pub(crate) const DECODED: [(u32, usize, usize); 14] = [
+    (0, 1024, 4),
+    (30, 512, 2),
+    (8, 272, 2),
+    (39, 136, 1),
+    (12, 144, 2),
+    (13, 176, 2),
+    (14, 210, 2),
+    (16, 66, 2),
+    (17, 74, 2),
+    (18, 98, 2),
+    (19, 50, 2),
+    (21, 110, 2),
+    (22, 82, 2),
+    (23, 136, 2),
+];
+
+/// Lane descriptions, sign masks and literal bytes for each IQ format.
+/// The loader and the placement ledger reserve identical independent buffers.
+pub(crate) const BOOKED: [(u32, usize); 7] = [
+    (16, 4224 + 256 * 8),
+    (17, 4224 + 512 * 8),
+    (18, 4224 + 256 * 4),
+    (19, 4224 + 2048 * 8),
+    (21, 4224 + 512 * 4),
+    (22, 4224 + 1024 * 8),
+    (23, 4224 + 16),
+];
+
+/// The matrix a recurrent block keeps for a seat, and the three rows its convolution looks back on.
+pub(crate) const MATRIX_BYTES: usize = RECURRENT_HEADS * 64 * 128 * 4;
+pub(crate) const HISTORY_BYTES: usize = 3 * CHANNELS * 4;
+
+/// Bytes of a stored position in one sparse block: 256 key codes, then 256 value codes. The index's 128 lie apart.
+pub(crate) const RECORD: usize = 2 * SIDE_WIDTH;
+/// **An extent of a seat's keys, values and index**: [`LIMIT`] positions of every sparse block, block after block, the
+/// key and value plane of a block and then its index plane.
+pub(crate) const PLANE_BYTES: usize = LIMIT * RECORD;
+pub(crate) const INDEX_PLANE_BYTES: usize = LIMIT * INDEX;
+pub(crate) const EXTENT_BYTES: usize = SPARSE_BLOCKS * (PLANE_BYTES + INDEX_PLANE_BYTES);
+
+/// Where `block`'s keys and values, or its index rows, begin in an extent.
+pub(crate) const fn plane_at(block: usize) -> usize {
+    block * (PLANE_BYTES + INDEX_PLANE_BYTES)
+}
+pub(crate) const fn index_at(block: usize) -> usize {
+    plane_at(block) + PLANE_BYTES
+}
+
+/// The extents a seat of `positions` positions holds.
+pub(crate) const fn extents(positions: usize) -> usize {
+    positions.div_ceil(LIMIT)
+}
+
+/// **What a seat's recurrent state is charged**: a matrix and a history for every recurrent block, each in whole pages.
+pub(crate) const fn state_record_bytes(page: u64) -> u64 {
+    RECURRENT_BLOCKS as u64 * (paged(MATRIX_BYTES as u64, page) + paged(HISTORY_BYTES as u64, page))
+}
+
+/// **What an extent is charged.**
+pub(crate) const fn extent_record_bytes(page: u64) -> u64 {
+    paged(EXTENT_BYTES as u64, page)
+}
+
+const fn paged(bytes: u64, page: u64) -> u64 {
+    bytes.next_multiple_of(if page == 0 { 1 } else { page })
+}
+
+/// Whether a placement word names NemoChonk Nano: every word of the shape, its recurrence and its routed block.
+pub(crate) fn is_nano(shape: &ModelShapeRepr) -> bool {
+    *shape == ModelShapeRepr::nemochonk_nano()
+}
+
+/// **What a pool block of Nano costs**: sixteen positions of its eight sparse blocks in the target's one cache, unscaled
+/// E4M3 (ADR-0050 amendment of 2026-12-21), a position's index codes beside its keys. The recurrent blocks hold no
+/// position.
+///
+/// # Errors
+///
+/// Any pair but fp8-e4m3 beside fp8-e4m3.
+pub(crate) fn kv_block_bytes(
+    key_encoding: u32,
+    value_encoding: u32,
+) -> AppleResult<KvBlockBytesRepr> {
+    const FP8: u32 = KvBlockBytesRepr::ENCODING_FP8_E4M3;
+    if (key_encoding, value_encoding) != (FP8, FP8) {
+        return Err(AppleRefusal::PlacementUnanswered(
+            "NemoChonk Nano holds fp8-e4m3 keys beside fp8-e4m3 values and no other pair",
+        ));
+    }
+    let positions = METAL_BLOCK_POSITIONS;
+    Ok(KvBlockBytesRepr {
+        struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+        key_encoding,
+        value_encoding,
+        block_positions: positions,
+        cache_layers: SPARSE_BLOCKS as u64,
+        key_bytes_per_block: positions * (SIDE_WIDTH + INDEX) as u64,
+        value_bytes_per_block: positions * SIDE_WIDTH as u64,
+        key_slack_bytes: 0,
+        value_slack_bytes: 0,
+        most_pool_bytes: 0,
+    })
+}
+
+/// The buffers a seat's recurrent state is made of, a matrix and a history for every recurrent block.
+pub(crate) fn state_buffers() -> Vec<u64> {
+    [MATRIX_BYTES as u64, HISTORY_BYTES as u64].repeat(RECURRENT_BLOCKS)
+}
+
+/// **Nano's working set on the Apple GPU** for `seats` seat ids, whatever the window, and the parts it is priced from:
+/// the pass slots as pass scratch, the books and the ids' table as code, each allocation at `page`'s grain. Under the
+/// one budget a seat's state and its extents are records of `P`; under a pool of seats every seat's state is charged
+/// beside the parts, as the hybrid engine's is. The weights are read where the arena holds them.
+///
+/// # Errors
+///
+/// A figure past sixty-four bits.
+pub(crate) fn working_set(
+    mode: PoolMode,
+    seats: u64,
+    page: u64,
+) -> AppleResult<(WorkingSetRepr, WorkingParts)> {
+    let past = || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
+    let table = block_table_bytes(seats, 1).ok_or_else(past)?.max(4);
+    let parts = WorkingParts {
+        code: BOOKED.iter().map(|&(_, size)| size as u64).collect(),
+        tables: vec![table],
+        pass_scratch: (0..slot::COUNT)
+            .map(|slot| slot_words(slot) as u64 * 4)
+            .collect(),
+        ..WorkingParts::default()
+    };
+    let mut priced = price(&parts, Pricing::charge(&ApplePricing::at_page(page)))?;
+    // `bytes` is what the buffers hold and `budgeted` what they take, so the host charges the second and no granule
+    let own = [&parts.code, &parts.tables, &parts.pass_scratch];
+    priced.bytes = own.into_iter().flatten().sum();
+    if mode == PoolMode::Seats {
+        let state = state_buffers();
+        let add = |total: u64, a_seat: u64| {
+            let states = a_seat.checked_mul(seats);
+            states
+                .and_then(|states| total.checked_add(states))
+                .ok_or_else(past)
+        };
+        priced.bytes = add(priced.bytes, state.iter().sum())?;
+        priced.budgeted = add(priced.budgeted, state_record_bytes(page))?;
+        priced.allocations = add(priced.allocations, state.len() as u64)?;
+    }
+    Ok((priced, parts))
+}
+
+/// **The blocks of a pool of seats that `room` bytes hold** beside the working set, in whole extents.
+///
+/// # Errors
+///
+/// As [`working_set`].
+pub(crate) fn fitted_blocks(
+    room: u64,
+    seats: u64,
+    page: u64,
+    window_blocks: u64,
+) -> AppleResult<u64> {
+    let (held, _) = working_set(PoolMode::Seats, seats, page)?;
+    let available = room.saturating_sub(held.budgeted) / extent_record_bytes(page);
+    let per_extent = LIMIT as u64 / METAL_BLOCK_POSITIONS;
+    // A short final extent cannot back the start of another seat. Pack
+    // complete windows first and count only full extents in the remainder.
+    let per_window = window_blocks.div_ceil(per_extent);
+    let complete = (available / per_window).min(seats);
+    let tail = if complete == seats {
+        0
+    } else {
+        (available % per_window) * per_extent
+    };
+    complete
+        .checked_mul(window_blocks)
+        .and_then(|n| n.checked_add(tail))
+        .ok_or(AppleRefusal::OutOfRange)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seat_and_a_pass_take_the_bytes_the_model_names() {
+        // 24 heads of 64 by 128 floats, three rows of 16896 floats, in pages of 16 KiB
+        assert_eq!((MATRIX_BYTES, HISTORY_BYTES), (786_432, 202_752));
+        assert_eq!(state_record_bytes(16_384), 32 * (786_432 + 212_992));
+        // 640 bytes a position and sparse block
+        assert_eq!(EXTENT_BYTES, 8 * 2048 * 640);
+        assert_eq!(extent_record_bytes(16_384), EXTENT_BYTES as u64);
+        assert_eq!([0, 1, 2048, 2049].map(extents), [0, 1, 1, 2]);
+        assert_eq!(
+            index_at(SPARSE_BLOCKS - 1) + INDEX_PLANE_BYTES,
+            EXTENT_BYTES
+        );
+        let scratch = (0..slot::COUNT)
+            .map(|slot| slot_words(slot) * 4)
+            .sum::<usize>();
+        assert!(scratch < 136 << 20, "{scratch}");
+    }
+
+    #[test]
+    fn the_placement_words_answer_nano_in_its_one_cache() {
+        let shape = ModelShapeRepr::nemochonk_nano();
+        let fp8 = KvBlockBytesRepr::ENCODING_FP8_E4M3;
+        let block = crate::placement::kv_block_bytes(&shape, fp8, fp8).expect("the target's cache");
+        let layer = block.key_bytes_per_block + block.value_bytes_per_block;
+        assert_eq!((layer, block.cache_layers), (16 * 640, 8));
+        let half = KvBlockBytesRepr::ENCODING_FP16;
+        assert!(crate::placement::kv_block_bytes(&shape, half, half).is_err());
+        // another shape of the family is not this model
+        let mut other = shape;
+        other.recurrence_full_attention_interval = 4;
+        assert!(!is_nano(&other));
+        assert!(crate::placement::kv_block_bytes(&other, fp8, fp8).is_err());
+    }
+
+    #[test]
+    fn the_working_set_does_not_grow_with_the_window() {
+        let price = |mode, positions| {
+            crate::placement::working_set(
+                mode,
+                &ModelShapeRepr::nemochonk_nano(),
+                4,
+                positions,
+                512,
+                16_384,
+            )
+            .expect("a price")
+        };
+        let own = price(PoolMode::OneBudget, 4096);
+        assert_eq!(own, price(PoolMode::OneBudget, 262_144));
+        assert_eq!(own.pass_scratch_bytes + own.code_bytes, own.budgeted);
+        assert!(own.bytes < own.budgeted);
+        // a pool of seats holds the four states beside it
+        let seats = price(PoolMode::Seats, 4096);
+        assert_eq!(
+            seats.budgeted - own.budgeted,
+            4 * state_record_bytes(16_384)
+        );
+        assert_eq!(seats.allocations - own.allocations, 4 * 64);
+    }
+
+    #[test]
+    fn a_seat_record_is_the_state_the_engine_takes_and_a_fit_is_whole_extents() {
+        let shape = ModelShapeRepr::nemochonk_nano();
+        let pricing = ApplePricing::at_page(16_384);
+        for verifies in [false, true] {
+            assert_eq!(
+                pricing.seat_record_bytes(&shape, verifies),
+                Some(state_record_bytes(16_384))
+            );
+        }
+        let (held, _) = working_set(PoolMode::Seats, 2, 16_384).expect("a price");
+        let extent = extent_record_bytes(16_384);
+        for (windows, count, expected) in [
+            (64, 1, 64),
+            (64, 2, 128),
+            (129, 2, 129),
+            (129, 3, 257),
+            (129, 4, 258),
+        ] {
+            let room = held.budgeted + count * extent;
+            assert_eq!(fitted_blocks(room, 2, 16_384, windows).unwrap(), expected);
+        }
+        for (extra, blocks) in [(0, 0), (extent - 1, 0), (extent, 128), (5 * extent, 640)] {
+            let fitted = fitted_blocks(held.budgeted + extra, 2, 16_384, 512).expect("a fit");
+            assert_eq!(fitted, blocks);
+        }
+    }
+}

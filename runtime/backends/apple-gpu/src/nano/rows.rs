@@ -1,0 +1,309 @@
+// =============================================================================
+// File: nano/rows.rs
+// Description: The NemoChonk Nano kernels between products, a dispatch a call: the residual streams, the recurrent
+//              block's convolution, rates and gate, and the experts' sum.
+// Example: let job = rows.read(count, streams, reading.mix, gain, site, [out, status])?;
+// =============================================================================
+
+use crate::device::{
+    MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView,
+};
+use crate::error::MetalError;
+use crate::nano_price::{
+    CHANNELS, HISTORY_BYTES, LATENT_CHANNELS, MODEL_WIDTH, RECURRENT_HEADS, ROUTE_PICKS, ROWS,
+    STREAMS,
+};
+
+use super::plan::StreamsWrite;
+use super::words;
+
+/// Bytes of a hidden row.
+const ROW: usize = MODEL_WIDTH * 4;
+
+/// Refuses a buffer below what its kernel walks: `(argument, held, needed)`.
+fn hold(kernel: &'static str, ranges: &[(&'static str, usize, usize)]) -> Result<(), MetalError> {
+    match ranges.iter().find(|(_, held, needed)| held < needed) {
+        None => Ok(()),
+        Some((argument, held, needed)) => Err(MetalError::InvalidShape {
+            kernel,
+            reason: format!("{argument} holds {held} bytes of {needed}"),
+        }),
+    }
+}
+
+/// The rows of a pass a kernel is asked for.
+fn admit_rows(kernel: &'static str, rows: usize) -> Result<(), MetalError> {
+    if (1..=ROWS).contains(&rows) {
+        return Ok(());
+    }
+    Err(MetalError::InvalidShape {
+        kernel,
+        reason: format!("{rows} rows, a pass takes 1 to {ROWS}"),
+    })
+}
+
+fn bits(values: impl IntoIterator<Item = f32>) -> impl Iterator<Item = u32> {
+    values.into_iter().map(f32::to_bits)
+}
+
+pub(super) struct NanoRows {
+    read: MetalPipeline,
+    write: MetalPipeline,
+    write_sum: MetalPipeline,
+    convolution: MetalPipeline,
+    rates: MetalPipeline,
+    gate: MetalPipeline,
+    latent: MetalPipeline,
+}
+
+impl NanoRows {
+    /// # Errors
+    ///
+    /// A device that compiles no such kernel, or not at the threads its groups have.
+    pub(super) fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        let library = device.compile(include_str!("../nano_rows.metal"))?;
+        // a kernel shares its threadgroup rows among exactly these threads
+        let kernel = |name: &str, threads: usize| {
+            let pipeline = device.pipeline(&library, name)?;
+            let maximum = pipeline.max_threads_per_threadgroup();
+            if maximum < threads {
+                return Err(MetalError::InvalidThreadgroup {
+                    requested: threads,
+                    maximum,
+                });
+            }
+            Ok(pipeline)
+        };
+        Ok(Self {
+            read: kernel("nano_read_rows", 256)?,
+            write: kernel("nano_write_rows", 32)?,
+            write_sum: kernel("nano_write_sum_rows", 32)?,
+            convolution: kernel("nano_convolution_rows", 32)?,
+            rates: kernel("nano_rates_rows", 32)?,
+            gate: kernel("nano_gate_rows", 32)?,
+            latent: kernel("nano_latent_rows", 256)?,
+        })
+    }
+
+    /// Every row's three streams mixed into one, normalized and gained.
+    pub(super) fn read<'a>(
+        &'a self,
+        rows: usize,
+        streams: &'a MetalBuffer,
+        mix: [f32; STREAMS],
+        gain: MetalView<'a>,
+        site: u32,
+        [out, status]: [&'a mut MetalBuffer; 2],
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_read_rows";
+        admit_rows(NAME, rows)?;
+        hold(
+            NAME,
+            &[
+                ("streams", streams.byte_len(), rows * STREAMS * ROW),
+                ("gain", gain.byte_len(), ROW),
+                ("out", out.byte_len(), rows * ROW),
+                ("status", status.byte_len(), 4),
+            ],
+        )?;
+        Ok(MetalDispatch::checked(
+            &self.read,
+            vec![
+                MetalBinding::Read(streams),
+                MetalBinding::ReadAt(gain),
+                MetalBinding::Write(out),
+                MetalBinding::Write(status),
+                MetalBinding::Inline(words(bits(mix).chain([site]))),
+            ],
+            [rows, 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// Every row's streams advance by its update, or by the sum of the shared branch and the experts.
+    pub(super) fn write<'a>(
+        &'a self,
+        rows: usize,
+        streams: &'a mut MetalBuffer,
+        updates: &[&'a MetalBuffer],
+        residual: StreamsWrite,
+        site: u32,
+        status: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_write_rows";
+        admit_rows(NAME, rows)?;
+        let pipeline = match updates {
+            [_] => &self.write,
+            [_, _] => &self.write_sum,
+            _ => {
+                return Err(MetalError::InvalidShape {
+                    kernel: NAME,
+                    reason: format!("{} updates of a row", updates.len()),
+                });
+            }
+        };
+        hold(
+            NAME,
+            &[
+                ("streams", streams.byte_len(), rows * STREAMS * ROW),
+                ("status", status.byte_len(), 4),
+            ],
+        )?;
+        let mut bindings = vec![MetalBinding::Write(streams)];
+        for &update in updates {
+            hold(NAME, &[("update", update.byte_len(), rows * ROW)])?;
+            bindings.push(MetalBinding::Read(update));
+        }
+        bindings.push(MetalBinding::Write(status));
+        let coefficients = bits(residual.mix).chain(bits(residual.gain));
+        bindings.push(MetalBinding::Inline(words(coefficients.chain([site]))));
+        Ok(MetalDispatch::checked(
+            pipeline,
+            bindings,
+            [rows * MODEL_WIDTH / 128, 1, 1],
+            [32, 1, 1],
+        ))
+    }
+
+    /// The causal convolution over `q`, `k` and `v`, each row behind the one before it; the seat's history advances by
+    /// every row.
+    pub(super) fn convolution<'a>(
+        &'a self,
+        rows: usize,
+        [q, k, v]: [&'a MetalBuffer; 3],
+        weights: MetalView<'a>,
+        history: &'a mut MetalBuffer,
+        mixed: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_convolution_rows";
+        admit_rows(NAME, rows)?;
+        hold(
+            NAME,
+            &[
+                ("q", q.byte_len(), rows * 3072 * 4),
+                ("k", k.byte_len(), rows * 9216 * 4),
+                ("v", v.byte_len(), rows * 4608 * 4),
+                ("weights", weights.byte_len(), CHANNELS * 16),
+                ("history", history.byte_len(), HISTORY_BYTES),
+                ("mixed", mixed.byte_len(), rows * CHANNELS * 4),
+            ],
+        )?;
+        Ok(MetalDispatch::checked(
+            &self.convolution,
+            vec![
+                MetalBinding::Read(q),
+                MetalBinding::Read(k),
+                MetalBinding::Read(v),
+                MetalBinding::ReadAt(weights),
+                MetalBinding::Write(history),
+                MetalBinding::Write(mixed),
+                MetalBinding::Inline(words([rows as u32])),
+            ],
+            [CHANNELS / 128, 1, 1],
+            [32, 1, 1],
+        ))
+    }
+
+    /// The log decays and the three gates of every head and row.
+    pub(super) fn rates<'a>(
+        &'a self,
+        rows: usize,
+        [alpha, beta]: [&'a MetalBuffer; 2],
+        [bias, decay]: [MetalView<'a>; 2],
+        out: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_rates_rows";
+        admit_rows(NAME, rows)?;
+        hold(
+            NAME,
+            &[
+                ("alpha", alpha.byte_len(), rows * RECURRENT_HEADS * 4),
+                ("beta", beta.byte_len(), rows * 3 * RECURRENT_HEADS * 4),
+                ("bias", bias.byte_len(), RECURRENT_HEADS * 4),
+                ("decay", decay.byte_len(), RECURRENT_HEADS * 4),
+                ("rates", out.byte_len(), rows * 4 * RECURRENT_HEADS * 4),
+            ],
+        )?;
+        Ok(MetalDispatch::checked(
+            &self.rates,
+            vec![
+                MetalBinding::Read(alpha),
+                MetalBinding::Read(beta),
+                MetalBinding::ReadAt(bias),
+                MetalBinding::ReadAt(decay),
+                MetalBinding::Write(out),
+            ],
+            [rows * 4 * RECURRENT_HEADS / 32, 1, 1],
+            [32, 1, 1],
+        ))
+    }
+
+    /// The gated row, a norm a head.
+    pub(super) fn gate<'a>(
+        &'a self,
+        rows: usize,
+        [row, gate]: [&'a MetalBuffer; 2],
+        gain: MetalView<'a>,
+        out: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_gate_rows";
+        const WIDTH: usize = RECURRENT_HEADS * 64 * 4;
+        admit_rows(NAME, rows)?;
+        hold(
+            NAME,
+            &[
+                ("row", row.byte_len(), rows * WIDTH),
+                ("gate", gate.byte_len(), rows * WIDTH),
+                ("gain", gain.byte_len(), WIDTH),
+                ("out", out.byte_len(), rows * WIDTH),
+            ],
+        )?;
+        Ok(MetalDispatch::checked(
+            &self.gate,
+            vec![
+                MetalBinding::Read(row),
+                MetalBinding::Read(gate),
+                MetalBinding::ReadAt(gain),
+                MetalBinding::Write(out),
+            ],
+            [rows * RECURRENT_HEADS, 1, 1],
+            [32, 1, 1],
+        ))
+    }
+
+    /// A row's ten reduced answers summed in its gate order by its weights, normalized and gained.
+    pub(super) fn latent<'a>(
+        &'a self,
+        rows: usize,
+        [reduced, weights]: [&'a MetalBuffer; 2],
+        gain: MetalView<'a>,
+        out: &'a mut MetalBuffer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_latent_rows";
+        admit_rows(NAME, rows)?;
+        hold(
+            NAME,
+            &[
+                (
+                    "reduced",
+                    reduced.byte_len(),
+                    rows * ROUTE_PICKS * LATENT_CHANNELS * 4,
+                ),
+                ("weights", weights.byte_len(), rows * ROUTE_PICKS * 4),
+                ("gain", gain.byte_len(), LATENT_CHANNELS * 4),
+                ("out", out.byte_len(), rows * LATENT_CHANNELS * 4),
+            ],
+        )?;
+        Ok(MetalDispatch::checked(
+            &self.latent,
+            vec![
+                MetalBinding::Read(reduced),
+                MetalBinding::Read(weights),
+                MetalBinding::ReadAt(gain),
+                MetalBinding::Write(out),
+            ],
+            [rows, 1, 1],
+            [256, 1, 1],
+        ))
+    }
+}

@@ -464,6 +464,9 @@ pub enum ResidentEngine {
     /// **The post-norm cross-encoder** (profile kind 15, ADR-0043 amendment of 2026-12-01): one card,
     /// never spanned, no pool, no prefix sharing, no step word; its one word is the encode word.
     PostNorm(Box<crate::kernels::post_norm::AmdPostNormEngine>),
+    /// **NemoChonk Nano on two cards** (schedule class 7, ADR-0016 amendment of 2026-12-22): one opaque owner over both,
+    /// so the model has no stages and no ranks; one seat, prompts and one-token steps.
+    Nano(Box<super::nano::NanoResidentPair>),
 }
 
 // SAFETY: restated for the engine exactly as `unsafe impl Send for SharedAllocation` argues it for
@@ -477,7 +480,9 @@ pub enum ResidentEngine {
 // to the same engine's `state_pages`), so both clones move together with the engine when `run_group`
 // hands a rank engine to a follower thread; every detach road (and `take_dspine_apart`) takes the
 // rings back into a table of the drafter's own first, so no `Rc` is shared past the attachment
-// (`RingPool::take_back` debug-asserts `strong_count == 1`).
+// (`RingPool::take_back` debug-asserts `strong_count == 1`). **The Nano pair** holds two cards' runners and buffers of
+// the same kind and shares nothing outside its box: the worker lease of a prompt lives inside the call that took it, so
+// no lease crosses a thread with the engine.
 unsafe impl Send for ResidentEngine {}
 
 impl ResidentEngine {
@@ -487,7 +492,7 @@ impl ResidentEngine {
         match self {
             Self::Mixed(engine) => Some(engine.as_ref()),
             Self::Dense(engine) => Some(engine.as_ref()),
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => None,
         }
     }
 
@@ -496,7 +501,7 @@ impl ResidentEngine {
         match self {
             Self::Mixed(engine) => Some(engine.as_mut()),
             Self::Dense(engine) => Some(engine.as_mut()),
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => None,
         }
     }
 
@@ -509,7 +514,7 @@ impl ResidentEngine {
         Option<crate::kernels::precision::Outcome>,
     ) {
         match self {
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => (None, None),
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => (None, None),
             // a Gemma 4 program reports its prompt part (ADR-0016 amendment of 2026-12-07); the Bielik plan none
             Self::Dense(engine) => (engine.gemma4_prompt_outcome(), None),
             Self::Mixed(engine) => engine.precision_outcomes(),
@@ -520,7 +525,7 @@ impl ResidentEngine {
     /// engine's groups and a Gemma 4 rank's by default; the Bielik plan's groups exchange `f32` rows.
     pub(super) fn tensor_exchange_bf16(&self) -> bool {
         match self {
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => false,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => false,
             Self::Dense(engine) => engine.tensor_exchange_bf16(),
             Self::Mixed(engine) => engine.tensor_exchange_bf16(),
         }
@@ -536,6 +541,7 @@ impl ResidentEngine {
             Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {
                 crate::kernels::catalogue::CacheStreams::HALF
             }
+            Self::Nano(_) => crate::kernels::catalogue::CacheStreams::FP8,
             Self::Dense(engine) => engine.cache_streams(),
             Self::Mixed(engine) => engine.cache_streams(),
         }
@@ -544,7 +550,7 @@ impl ResidentEngine {
     /// The pipeline stage this engine is, when its model spans cards (ABI 21 group 23).
     pub(super) fn stage_port(&mut self) -> Option<&mut crate::kernels::stage::StagePort> {
         match self {
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => None,
             Self::Dense(engine) => engine.stage_port_mut(),
             Self::Mixed(engine) => engine.stage_port_mut(),
         }
@@ -553,7 +559,7 @@ impl ResidentEngine {
     /// Selects the seat the next single-seat word runs on.
     pub(super) fn select(&mut self, seat: crate::kernels::chunk::Seat) -> io::Result<()> {
         match self {
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => Ok(()),
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => Ok(()),
             Self::Dense(engine) => engine.set_sequence(seat),
             Self::Mixed(engine) => engine.select_seat(seat),
         }
@@ -561,6 +567,15 @@ impl ResidentEngine {
 
     fn placement_ledger(&self) -> io::Result<PlacementLedgerRepr> {
         let (placement, retention) = match self {
+            // both cards' figures, each card counted once
+            Self::Nano(pair) => {
+                let cards = pair.placements()?;
+                let ledgers = cards
+                    .into_iter()
+                    .map(|(card, plan, retention)| (card, placement_ledger_of(&plan, retention)));
+                return fold_stage_ledgers(&ledgers.collect::<Vec<_>>())
+                    .ok_or_else(|| io::Error::other("a model of no cards"));
+            }
             Self::Whisper(engine) => engine.placement(),
             Self::Vision(engine) => engine.placement(),
             Self::PostNorm(engine) => engine.placement(),
@@ -1126,10 +1141,11 @@ pub(super) fn apply_occupancy(
 
 impl LoadedModel {
     /// **Whether a step word of this model may run with the plugin's lock released** (TF-P02-117):
-    /// a whole model on one card — no later stage, no tensor group, no member of one, no peer road.
-    /// Every other model's words keep the lock for their whole length, as before.
+    /// a whole model on one card — no later stage, no tensor group, no member of one, no peer road, no Nano pair, whose
+    /// one engine runs on two. Every other model's words keep the lock for their whole length, as before.
     pub(crate) fn steps_unlocked(&self) -> bool {
-        self.stages.is_empty()
+        !matches!(self.engine, ResidentEngine::Nano(_))
+            && self.stages.is_empty()
             && !self.tensor
             && self.member.is_none()
             && self.member_link.is_none()
@@ -1951,6 +1967,7 @@ impl LoadedModel {
         report.one_budget = match &self.engine {
             ResidentEngine::Mixed(engine) => engine.record_budget().is_some(),
             ResidentEngine::Dense(engine) => engine.one_budget_bytes().is_some(),
+            ResidentEngine::Nano(pair) => pair.one_budget(),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => false,
@@ -1972,7 +1989,8 @@ impl LoadedModel {
             ResidentEngine::Dense(engine) => engine.holds_disk_tier(),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => false,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => false,
         };
         report.kv_disk_store = if holds_disk_tier {
             super::precision::kv_disk_store_of(&self.plan)
@@ -1983,12 +2001,15 @@ impl LoadedModel {
         report.account_cap = match &self.engine {
             ResidentEngine::Mixed(engine) if report.one_budget => engine.account_cap().unwrap_or(0),
             ResidentEngine::Dense(engine) if report.one_budget => engine.account_cap().unwrap_or(0),
+            ResidentEngine::Nano(_) if report.one_budget => {
+                super::precision::account_cap_of(&self.plan).unwrap_or(0)
+            }
             _ => 0,
         };
         // the verify lanes of a routed stream whole on one card or over an in-process tensor group (role 12): the
         // fewest verify shadows any of its cards holds (every rank takes a shadow for each verifying seat); none on a
         // span by layers or a member
-        report.verify_lanes = if (!self.spanned() || self.tensor)
+        let lanes = if (!self.spanned() || self.tensor)
             && self.member.is_none()
             && self.member_link.is_none()
         {
@@ -2003,6 +2024,10 @@ impl LoadedModel {
         } else {
             0
         };
+        // The pair has no rollback state. A missing row would let the host
+        // ask this model for the device-wide verification operation.
+        report.verify_lanes =
+            (lanes > 0 || matches!(self.engine, ResidentEngine::Nano(_))).then_some(lanes);
         super::precision::effective_plan(&report, &self.plan)
     }
 }
@@ -2023,7 +2048,7 @@ impl LoadedModel {
                     "vocabulary head: its classifier is the host's, over the first hidden row",
                 ));
             }
-            ResidentEngine::Whisper(_) => true,
+            ResidentEngine::Whisper(_) | ResidentEngine::Nano(_) => true,
             // **VoxCPM2 answers patches through group 51, never a logits row** (ADR-0071): a text word on its seat
             // is `INVALID` before any effect.
             ResidentEngine::Dense(engine) if engine.vox_info().is_some() => {
@@ -2158,6 +2183,17 @@ impl LoadedModel {
         let (row, elapsed) = match &mut self.engine {
             ResidentEngine::Vision(_) => return Err(vision_road("step word")),
             ResidentEngine::PostNorm(_) => return Err(post_norm_road("step word")),
+            ResidentEngine::Nano(pair) => {
+                let lone = request.decode_token().is_some();
+                let ran = pair.run(
+                    request.first_position,
+                    &request.tokens,
+                    into.as_deref_mut(),
+                    lone,
+                );
+                let ran = super::nano::fencing(&mut self.fenced, ran);
+                (None, ran.map_err(io::Error::other)?)
+            }
             ResidentEngine::Whisper(engine) => {
                 // **A step starts at most where the seat stands** (ADR-0060; the NVIDIA twin's
                 // rule): past it the rows between were never written for this window, and the
@@ -2354,7 +2390,8 @@ impl LoadedModel {
             ResidentEngine::Dense(engine) => engine.stage_reach_blocks() as u64,
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => 0,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => 0,
         }
     }
 
@@ -2370,6 +2407,7 @@ impl LoadedModel {
         // answers a seat, so the served window is cut by the same reach)
         let reach = usize::try_from(self.stage_reach_blocks()).unwrap_or(usize::MAX);
         let pool_blocks = match &self.engine {
+            ResidentEngine::Nano(pair) => pair.kv_pool().blocks(),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => 0,
@@ -2479,7 +2517,7 @@ impl LoadedModel {
                 region.bytes = shape.cross_region_bytes();
             }
             ResidentEngine::Vision(model) => region = model.cross_region(),
-            ResidentEngine::PostNorm(_) => {}
+            ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => {}
             ResidentEngine::Dense(_) | ResidentEngine::Mixed(_) => {}
         }
         region
@@ -2494,7 +2532,7 @@ impl LoadedModel {
                 .drop_cross(seat)
                 .map_err(|refusal| device_refusal(&refusal.into_io())),
             ResidentEngine::Vision(model) => model.drop_region(seat).map_err(vision_word_refusal),
-            ResidentEngine::PostNorm(_) => Ok(()),
+            ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => Ok(()),
             ResidentEngine::Dense(_) | ResidentEngine::Mixed(_) => Ok(()),
         }
     }
@@ -2738,6 +2776,7 @@ impl LoadedModel {
             ResidentEngine::Whisper(engine) => engine.kv_pool(),
             ResidentEngine::Vision(engine) => engine.kv_pool(),
             ResidentEngine::PostNorm(engine) => engine.kv_pool(),
+            ResidentEngine::Nano(pair) => pair.kv_pool(),
             ResidentEngine::Dense(engine) => engine.kv_pool(),
             ResidentEngine::Mixed(engine) => engine.kv_pool(),
         }
@@ -2788,6 +2827,10 @@ impl LoadedModel {
                 }
                 Ok(None)
             }
+            // the one seat was cut whole at the load, so its window is always promised. A host asks for the padding of a
+            // prompt beside it, which this engine never writes, and a run past the window is refused at its own word
+            // (`NanoResidentPair::admit`)
+            ResidentEngine::Nano(_) => Ok(None),
             ResidentEngine::Dense(engine) => engine.reserve_sequence(seat, positions),
             ResidentEngine::Mixed(engine) => engine.reserve_sequence(seat, positions),
         }
@@ -2954,7 +2997,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => engine.trim_shared_tail(land),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => Ok(0),
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => Ok(0),
             };
             if let Err(error) = trimmed {
                 let queue_lost = engine
@@ -3002,14 +3046,22 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                 ResidentEngine::Vision(_) => Err(vision_road("a span")),
                 ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
+                ResidentEngine::Nano(_) => Err(super::nano::nano_road("span")),
                 ResidentEngine::Dense(engine) => engine.truncate_sequence(seat, kept),
                 ResidentEngine::Mixed(engine) => engine.truncate_sequence(seat, kept),
             })? as u64
         } else {
             match &mut self.engine {
+                // (cut to nothing, or left where it stands: `admit_truncation` refused the rest)
+                ResidentEngine::Nano(pair) if kept == 0 => {
+                    let held = pair.held_blocks();
+                    let emptied = super::nano::fencing(&mut self.fenced, pair.empty());
+                    emptied.map(|()| held).map_err(io::Error::other)
+                }
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => Ok(0),
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => Ok(0),
                 ResidentEngine::Dense(engine) => engine.truncate_sequence(seat, kept),
                 ResidentEngine::Mixed(engine) => engine.truncate_sequence(seat, kept),
             }
@@ -3062,6 +3114,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
                 | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_)
                 | ResidentEngine::Dense(_) => None,
             })
     }
@@ -3225,6 +3278,7 @@ impl LoadedModel {
         }
         self.admit_not_pending(slot)?;
         let blocks = match &self.engine {
+            ResidentEngine::Nano(pair) => pair.held_blocks(),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => 0,
@@ -3385,7 +3439,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => engine.advance_card_jobs(),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => {}
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => {}
             }
         }
         self.advance_transfers();
@@ -3400,7 +3455,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => engine.card_parked_pieces(),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => 0,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => 0,
             })
             .sum()
     }
@@ -3413,7 +3469,8 @@ impl LoadedModel {
             ResidentEngine::Dense(engine) => engine.card_parked(),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => false,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => false,
         })
     }
 
@@ -3431,7 +3488,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => engine.credit_card_parked(),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => 0,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => 0,
             })
             .sum()
     }
@@ -3445,7 +3503,8 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => Some(engine.gpu_id()),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
             })
             .collect()
     }
@@ -3469,6 +3528,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
                 | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_)
                 | ResidentEngine::Dense(_) => None,
             })
             .collect::<Vec<_>>()
@@ -3661,7 +3721,7 @@ impl LoadedModel {
             ResidentEngine::Vision(model) => model
                 .drop_region(slot as usize)
                 .map_err(vision_word_refusal)?,
-            ResidentEngine::PostNorm(_) | ResidentEngine::Mixed(_) => {}
+            ResidentEngine::PostNorm(_) | ResidentEngine::Mixed(_) | ResidentEngine::Nano(_) => {}
             // a released VoxCPM2 seat gives its request and its stream state record back (a dense engine running
             // another program holds neither)
             ResidentEngine::Dense(engine) => engine
@@ -3717,7 +3777,8 @@ impl LoadedModel {
             let parked = self.cards().any(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => false,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => false,
                 ResidentEngine::Mixed(engine) => engine.has_parked_seats(),
                 ResidentEngine::Dense(_) => false,
             });
@@ -3726,7 +3787,8 @@ impl LoadedModel {
                 .map(|engine| match engine {
                     ResidentEngine::Whisper(_)
                     | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_) => 0,
+                    | ResidentEngine::PostNorm(_)
+                    | ResidentEngine::Nano(_) => 0,
                     ResidentEngine::Mixed(engine) => engine.parked_seats().0,
                     ResidentEngine::Dense(_) => 0,
                 })
@@ -3756,15 +3818,9 @@ impl LoadedModel {
         if self.spanned() {
             return self.spanned_ledger();
         }
-        let (placement, retention) = match &self.engine {
-            ResidentEngine::Whisper(engine) => engine.placement(),
-            ResidentEngine::Vision(engine) => engine.placement(),
-            ResidentEngine::PostNorm(engine) => engine.placement(),
-            ResidentEngine::Dense(engine) => engine.placement(),
-            ResidentEngine::Mixed(engine) => engine.placement(),
-        }
-        .map_err(|error| device_refusal(&error))?;
-        Ok(placement_ledger_of(&placement, retention))
+        self.engine
+            .placement_ledger()
+            .map_err(|error| device_refusal(&error))
     }
 
     /// **The bytes of this model its spill file streams** (ADR-0040 §4, group 19): the placement
@@ -3773,18 +3829,23 @@ impl LoadedModel {
     pub fn weights_on_disk(
         &self,
     ) -> AmdPluginResult<tenta_device::plugin::repr::WeightsOnDiskRepr> {
-        let (placement, _) = match &self.engine {
+        let on_disk = |weights_on_disk: u64| tenta_device::plugin::repr::WeightsOnDiskRepr {
+            struct_size: std::mem::size_of::<tenta_device::plugin::repr::WeightsOnDiskRepr>(),
+            weights_on_disk,
+        };
+        let weights_on_disk = match &self.engine {
             ResidentEngine::Whisper(engine) => engine.placement(),
             ResidentEngine::Vision(engine) => engine.placement(),
             ResidentEngine::PostNorm(engine) => engine.placement(),
             ResidentEngine::Dense(engine) => engine.placement(),
             ResidentEngine::Mixed(engine) => engine.placement(),
+            // both cards hold their weights whole
+            ResidentEngine::Nano(_) => return Ok(on_disk(0)),
         }
-        .map_err(|error| device_refusal(&error))?;
-        Ok(tenta_device::plugin::repr::WeightsOnDiskRepr {
-            struct_size: std::mem::size_of::<tenta_device::plugin::repr::WeightsOnDiskRepr>(),
-            weights_on_disk: placement.weights_on_disk(),
-        })
+        .map_err(|error| device_refusal(&error))?
+        .0
+        .weights_on_disk();
+        Ok(on_disk(weights_on_disk))
     }
 
     /// **How many positions the seat's recurrent state has folded**, asked of the engine that
@@ -3794,6 +3855,7 @@ impl LoadedModel {
     /// truncations are exact whatever this answers, because its shape rewinds.
     fn folded_positions(&self, seat: crate::kernels::chunk::Seat) -> u64 {
         match &self.engine {
+            ResidentEngine::Nano(pair) => pair.position(),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => 0,
@@ -3816,6 +3878,7 @@ impl LoadedModel {
         let seat = self.seat_of(slot)?;
         let pool = self.pool();
         let (held, per_block, parked_used, parked_limit, widest) = match &self.engine {
+            ResidentEngine::Nano(pair) => (pair.held_blocks() as u64, 0, 0, 0, 0),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => (0, 0, 0, 0, 0),
@@ -3915,15 +3978,18 @@ impl LoadedModel {
         let (mut any, mut present) = (false, true);
         // a card is read once however many ranks it runs (an emulated group's)
         let mut read: Vec<u32> = Vec::new();
-        for engine in std::iter::once(&self.engine).chain(self.stages.iter()) {
+        let cards = self.cards().flat_map(|engine| {
             // either engine's mapped bytes (a dense stage's or rank's pool is mapped whole at its cut)
-            let (bytes, card) = match engine {
-                ResidentEngine::Mixed(engine) => (engine.one_budget_mapped(), engine.card()),
-                ResidentEngine::Dense(engine) => (engine.one_budget_bytes(), engine.card()),
+            match engine {
+                ResidentEngine::Mixed(engine) => vec![(engine.one_budget_mapped(), engine.card())],
+                ResidentEngine::Dense(engine) => vec![(engine.one_budget_bytes(), engine.card())],
+                ResidentEngine::Nano(pair) => pair.budgets().collect(),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => continue,
-            };
+                | ResidentEngine::PostNorm(_) => Vec::new(),
+            }
+        });
+        for (bytes, card) in cards {
             let Some(bytes) = bytes else {
                 continue;
             };
@@ -3973,7 +4039,8 @@ impl LoadedModel {
             every_card_shares: self.cards().all(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => false,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => false,
                 ResidentEngine::Mixed(engine) => engine.shares_blocks(),
                 ResidentEngine::Dense(_) => false,
             }),
@@ -3988,7 +4055,8 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn SnapshotCard),
                 ResidentEngine::Dense(_) => None,
             })
@@ -4106,6 +4174,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
                 | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_)
                 | ResidentEngine::Dense(_) => None,
             })
             .collect()
@@ -4127,6 +4196,7 @@ fn image_row_cards<'a>(
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_)
             | ResidentEngine::Dense(_) => None,
         })
         .collect()
@@ -4143,6 +4213,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
                 | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_)
                 | ResidentEngine::Dense(_) => None,
             })
             .collect();
@@ -4192,7 +4263,8 @@ impl LoadedModel {
         match &mut self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => None,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => None,
             ResidentEngine::Dense(engine) => Some(engine.as_mut()),
             ResidentEngine::Mixed(engine) => Some(engine.as_mut()),
         }
@@ -4209,7 +4281,8 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
                 ResidentEngine::Dense(engine) => Some(engine.as_mut() as &mut dyn PrefixBlocks),
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn PrefixBlocks),
             })
@@ -4242,7 +4315,8 @@ impl LoadedModel {
         match &mut self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => None,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => None,
             ResidentEngine::Dense(engine) => Some(engine),
             ResidentEngine::Mixed(_) => None,
         }
@@ -4604,6 +4678,7 @@ impl LoadedModel {
         }
         // An engine that shares nothing: a seat is the last holder of every block it holds.
         let held = match &self.engine {
+            ResidentEngine::Nano(pair) => pair.held_blocks(),
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
             | ResidentEngine::PostNorm(_) => 0,
@@ -4646,6 +4721,9 @@ impl LoadedModel {
                 ResidentEngine::Vision(_) => return Err(vision_refused("prefix transfer image")),
                 ResidentEngine::PostNorm(_) => {
                     return Err(post_norm_refused("prefix transfer image"));
+                }
+                ResidentEngine::Nano(_) => {
+                    return Err(super::nano::nano_refused("prefix transfer image"));
                 }
                 // **one card's part, or every rank's of a tensor group** (ADR-0069 amendment of 2026-12-08, a group's
                 // prefix image): a group's handle is every rank's blocks under one map, so its image is each rank's own
@@ -4774,6 +4852,9 @@ impl LoadedModel {
                     Some(ResidentEngine::Vision(_)) => Err(vision_road("prefix transfer image")),
                     Some(ResidentEngine::PostNorm(_)) => {
                         Err(post_norm_road("prefix transfer image"))
+                    }
+                    Some(ResidentEngine::Nano(_)) => {
+                        Err(super::nano::nano_road("prefix transfer image"))
                     }
                     Some(ResidentEngine::Dense(engine)) => engine.read_export(at, into),
                     Some(ResidentEngine::Mixed(engine)) => engine.read_export(at, into),
@@ -4910,7 +4991,8 @@ impl LoadedModel {
             match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => {}
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => {}
                 ResidentEngine::Dense(engine) => engine.card_transfer().forget_export(),
                 ResidentEngine::Mixed(engine) => engine.card_transfer().forget_export(),
             }
@@ -4932,7 +5014,8 @@ impl LoadedModel {
             match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => {}
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => {}
                 ResidentEngine::Dense(engine) => engine.end_export(),
                 ResidentEngine::Mixed(engine) => engine.end_export(),
             }
@@ -4959,7 +5042,8 @@ impl LoadedModel {
             match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => {}
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => {}
                 ResidentEngine::Dense(engine) => engine.end_transfer(),
                 ResidentEngine::Mixed(engine) => engine.end_transfer(),
             }
@@ -5004,7 +5088,8 @@ impl LoadedModel {
             let released = match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => Ok(0),
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => Ok(0),
                 ResidentEngine::Dense(engine) => engine.truncate_sequence(seat, 0),
                 ResidentEngine::Mixed(engine) => engine.truncate_sequence(seat, 0),
             };
@@ -5063,7 +5148,8 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut()),
                 ResidentEngine::Dense(_) => None,
             })
@@ -5205,7 +5291,8 @@ impl LoadedModel {
         let held = self.cards().any(|engine| match engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => false,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => false,
             ResidentEngine::Dense(engine) => engine.held_blocks(seat) != 0,
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat) != 0,
         });
@@ -5370,6 +5457,9 @@ impl LoadedModel {
                 Some(ResidentEngine::Whisper(_)) => Err(whisper_road("prefix transfer image")),
                 Some(ResidentEngine::Vision(_)) => Err(vision_road("prefix transfer image")),
                 Some(ResidentEngine::PostNorm(_)) => Err(post_norm_road("prefix transfer image")),
+                Some(ResidentEngine::Nano(_)) => {
+                    Err(super::nano::nano_road("prefix transfer image"))
+                }
                 Some(ResidentEngine::Dense(engine)) => engine.write_import(at, from),
                 Some(ResidentEngine::Mixed(engine)) => engine.write_import(at, from),
                 None => Err(std::io::Error::other("a window past the image's cards")),
@@ -5411,6 +5501,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_) => Err(whisper_road("prefix transfer image")),
                 ResidentEngine::Vision(_) => Err(vision_road("prefix transfer image")),
                 ResidentEngine::PostNorm(_) => Err(post_norm_road("prefix transfer image")),
+                ResidentEngine::Nano(_) => Err(super::nano::nano_road("prefix transfer image")),
                 ResidentEngine::Dense(engine) => engine.settle_import(),
                 ResidentEngine::Mixed(engine) => engine.settle_import(seat),
             };
@@ -5455,7 +5546,8 @@ impl LoadedModel {
         let grid = match &self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => crate::kernels::chunk::KV_BLOCK_POSITIONS,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => crate::kernels::chunk::KV_BLOCK_POSITIONS,
             ResidentEngine::Mixed(engine) => engine.snapshot_grid(),
             ResidentEngine::Dense(_) => crate::kernels::chunk::KV_BLOCK_POSITIONS,
         };
@@ -5484,7 +5576,8 @@ impl LoadedModel {
         match &mut self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => None,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => None,
             ResidentEngine::Dense(engine) => Some(engine),
             ResidentEngine::Mixed(_) => None,
         }
@@ -5504,7 +5597,8 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => None,
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => None,
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn SeatCard),
                 ResidentEngine::Dense(_) => None,
             })
@@ -5523,7 +5617,8 @@ impl LoadedModel {
         match &mut self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => Ok(()),
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => Ok(()),
             ResidentEngine::Dense(engine) => engine.set_sequence(seat),
             ResidentEngine::Mixed(engine) => engine.select_seat(seat),
         }
@@ -5746,7 +5841,9 @@ impl LoadedModel {
     #[must_use]
     pub fn encode_window(&self) -> u64 {
         let limit = match &self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::Nano(_) => {
+                None
+            }
             ResidentEngine::PostNorm(engine) => Some(engine.window()),
             ResidentEngine::Mixed(engine) => engine.encode_limit(),
             ResidentEngine::Dense(_) => None,
@@ -5868,6 +5965,7 @@ impl LoadedModel {
                     "the post-norm encoder's encode word is its own",
                 ));
             }
+            ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("encode word")),
             ResidentEngine::Mixed(engine) => engine.encode_mean_limit(),
             ResidentEngine::Dense(_) => 0,
         };
@@ -5896,6 +5994,7 @@ impl LoadedModel {
                     "the post-norm encoder's encode word is its own",
                 ));
             }
+            ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("encode word")),
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat),
             ResidentEngine::Dense(_) => {
                 return Err(AmdPluginRefusal::NoResidentModel(
@@ -6208,6 +6307,7 @@ impl LoadedModel {
             match &mut self.engine {
                 ResidentEngine::Vision(_) => return Err(vision_refused("step word")),
                 ResidentEngine::PostNorm(_) => return Err(post_norm_refused("step word")),
+                ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("step word")),
                 ResidentEngine::Whisper(engine) => {
                     let elapsed = whisper_batch(engine, &self.written, steps, seats)?;
                     for (index, row) in rows_only(answers)?.iter_mut().enumerate() {
@@ -7171,7 +7271,8 @@ impl LoadedModel {
         let detached = match self.last_stage() {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => None,
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => None,
             ResidentEngine::Mixed(engine) => engine.detach_drafter(),
             ResidentEngine::Dense(_) => None,
         };
@@ -7189,6 +7290,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
                 | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_)
                 | ResidentEngine::Dense(_) => None,
             })
     }
@@ -7529,6 +7631,7 @@ impl LoadedModel {
             ResidentEngine::Whisper(_) => Err(whisper_refused("drafter")),
             ResidentEngine::Vision(_) => Err(vision_refused("drafter")),
             ResidentEngine::PostNorm(_) => Err(post_norm_refused("drafter")),
+            ResidentEngine::Nano(_) => Err(super::nano::nano_refused("drafter")),
             ResidentEngine::Mixed(engine) => {
                 let position = engine.folded_positions(crate::kernels::chunk::Seat::admitted(seat));
                 // **the shared DFlash 2 drafter** (`kernels::schedule::shared_drafter`): a seat whose context does not
@@ -7931,6 +8034,10 @@ impl LoadedModel {
                 ResidentEngine::PostNorm(_) => {
                     return Err(post_norm_refused("prompt words"));
                 }
+                ResidentEngine::Nano(pair) => {
+                    pair.admit(chunk.first, &chunk.tokens)?;
+                    Ok(())
+                }
                 ResidentEngine::Mixed(engine) => {
                     engine.admit_prompt_chunk(seat, first, chunk.tokens.len())
                 }
@@ -8126,6 +8233,9 @@ impl LoadedModel {
                     }
                     ResidentEngine::PostNorm(_) => {
                         return Err(post_norm_refused("prompt words"));
+                    }
+                    ResidentEngine::Nano(_) => {
+                        return Err(super::nano::nano_refused("packed prompt pass"));
                     }
                     ResidentEngine::Mixed(engine) => engine
                         .prefill_packed_answers(&planned, &mut destinations)
@@ -8421,6 +8531,7 @@ impl LoadedModel {
                         ResidentEngine::Whisper(_) => Err(whisper_road("verify pass")),
                         ResidentEngine::Vision(_) => Err(vision_road("verify pass")),
                         ResidentEngine::PostNorm(_) => Err(post_norm_road("verify pass")),
+                        ResidentEngine::Nano(_) => Err(super::nano::nano_road("verify pass")),
                         ResidentEngine::Mixed(engine) => engine.verify_rows(&planned, rows),
                         ResidentEngine::Dense(engine) => engine.verify_rows(&tokens, &streams),
                     })
@@ -8428,6 +8539,7 @@ impl LoadedModel {
                         ResidentEngine::Whisper(_) => Err(whisper_refused("verify pass")),
                         ResidentEngine::Vision(_) => Err(vision_refused("verify pass")),
                         ResidentEngine::PostNorm(_) => Err(post_norm_refused("verify pass")),
+                        ResidentEngine::Nano(_) => Err(super::nano::nano_refused("verify pass")),
                         ResidentEngine::Dense(engine) => engine
                             .run_output_head_batch_logits_rows(rows)
                             .map_err(|error| device_refusal(&error)),
@@ -8467,6 +8579,7 @@ impl LoadedModel {
             ResidentEngine::Whisper(_) => return Err(whisper_refused("verify pass")),
             ResidentEngine::Vision(_) => return Err(vision_refused("verify pass")),
             ResidentEngine::PostNorm(_) => return Err(post_norm_refused("verify pass")),
+            ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("verify pass")),
             ResidentEngine::Mixed(engine) => {
                 let planned: Vec<crate::kernels::schedule::VerifyRun<'_>> = runs
                     .iter()
@@ -8643,6 +8756,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_) => return Err(whisper_refused("verify pass")),
                 ResidentEngine::Vision(_) => return Err(vision_refused("verify pass")),
                 ResidentEngine::PostNorm(_) => return Err(post_norm_refused("verify pass")),
+                ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("verify pass")),
                 ResidentEngine::Mixed(engine) => {
                     let planned: Vec<(crate::kernels::chunk::Seat, usize)> = commits
                         .iter()
@@ -8745,6 +8859,7 @@ impl LoadedModel {
             match &mut self.engine {
                 ResidentEngine::Vision(_) => return Err(vision_refused("step word")),
                 ResidentEngine::PostNorm(_) => return Err(post_norm_refused("step word")),
+                ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("step word")),
                 ResidentEngine::Whisper(engine) => {
                     let elapsed = whisper_batch(engine, &self.written, steps, seats)?;
                     for (index, row) in into.chunks_exact_mut(self.vocabulary).enumerate() {
@@ -8985,6 +9100,17 @@ impl LoadedModel {
     /// **One stage's placement ledger**, or the whole model's for stage zero of a model that is
     /// not spanned (group 23 `get_stage_ledger`).
     pub fn stage_ledger(&self, stage: usize) -> AmdPluginResult<PlacementLedgerRepr> {
+        // A single Nano owner executes both ranks. Only the model ledger folds them.
+        if let ResidentEngine::Nano(pair) = &self.engine {
+            let cards = pair.placements().map_err(|error| device_refusal(&error))?;
+            let count = cards.len();
+            let (_, plan, retention) = cards.into_iter().nth(stage).ok_or_else(|| {
+                AmdPluginRefusal::SpanRefused(format!(
+                    "rank {stage} of a Nano group of {count} ranks"
+                ))
+            })?;
+            return Ok(placement_ledger_of(&plan, retention));
+        }
         let engine = match stage {
             0 => &self.engine,
             _ => self
@@ -9014,6 +9140,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(engine) => engine.card().gpu_id(),
                 ResidentEngine::Vision(engine) => engine.card().gpu_id(),
                 ResidentEngine::PostNorm(engine) => engine.card().gpu_id(),
+                ResidentEngine::Nano(_) => return Err(super::nano::placement_refused("a stage")),
                 ResidentEngine::Dense(engine) => engine.card().gpu_id(),
                 ResidentEngine::Mixed(engine) => engine.card().gpu_id(),
             };
@@ -9156,6 +9283,7 @@ impl LoadedModel {
             ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
             ResidentEngine::Vision(_) => Err(vision_road("a span")),
             ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
+            ResidentEngine::Nano(_) => Err(super::nano::nano_road("span")),
             ResidentEngine::Dense(engine) => engine.reserve_sequence(seat, positions),
             ResidentEngine::Mixed(engine) => engine.reserve_sequence(seat, positions),
         };
@@ -9272,6 +9400,7 @@ impl LoadedModel {
                     ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                     ResidentEngine::Vision(_) => Err(vision_road("a span")),
                     ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
+                    ResidentEngine::Nano(_) => Err(super::nano::nano_road("span")),
                     ResidentEngine::Dense(engine) => {
                         engine.decode_step_logits_into(token, at, into)
                     }
@@ -9295,6 +9424,7 @@ impl LoadedModel {
                     ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                     ResidentEngine::Vision(_) => Err(vision_road("a span")),
                     ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
+                    ResidentEngine::Nano(_) => Err(super::nano::nano_road("span")),
                     ResidentEngine::Dense(engine) => engine.prefill_span(piece, base, decide),
                     ResidentEngine::Mixed(engine) => engine.prefill_span(piece, base, decide),
                 }
@@ -9330,6 +9460,7 @@ impl LoadedModel {
                 ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                 ResidentEngine::Vision(_) => Err(vision_road("a span")),
                 ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
+                ResidentEngine::Nano(_) => Err(super::nano::nano_road("span")),
                 ResidentEngine::Dense(engine) => engine.decode_batch(tokens, streams),
                 ResidentEngine::Mixed(engine) => {
                     engine.decode_batch_logits_rows(tokens, streams, rows)
@@ -9341,6 +9472,7 @@ impl LoadedModel {
             ResidentEngine::Whisper(_) => return Err(whisper_refused("a span")),
             ResidentEngine::Vision(_) => return Err(vision_refused("a span")),
             ResidentEngine::PostNorm(_) => return Err(post_norm_refused("a span")),
+            ResidentEngine::Nano(_) => return Err(super::nano::nano_refused("span")),
             ResidentEngine::Dense(engine) => engine
                 .run_output_head_batch_logits_rows(rows)
                 .map_err(|error| device_refusal(&error))?,
@@ -9424,6 +9556,7 @@ fn admit_commit_on(
         ResidentEngine::Whisper(_) => Err(whisper_road("verify pass")),
         ResidentEngine::Vision(_) => Err(vision_road("verify pass")),
         ResidentEngine::PostNorm(_) => Err(post_norm_road("verify pass")),
+        ResidentEngine::Nano(_) => Err(super::nano::nano_road("verify pass")),
         ResidentEngine::Mixed(engine) => engine.admit_commit(planned),
         ResidentEngine::Dense(engine) => planned
             .iter()
@@ -9442,6 +9575,7 @@ pub(super) fn commit_on(
         ResidentEngine::Whisper(_) => Err(whisper_road("verify pass")),
         ResidentEngine::Vision(_) => Err(vision_road("verify pass")),
         ResidentEngine::PostNorm(_) => Err(post_norm_road("verify pass")),
+        ResidentEngine::Nano(_) => Err(super::nano::nano_road("verify pass")),
         ResidentEngine::Mixed(engine) => {
             engine.commit_verified(planned)?;
             // the shared DFlash 2 drafter's share on this rank keeps the context its target kept
@@ -9988,6 +10122,9 @@ enum WeightsDestination {
         cut: Box<crate::kernels::post_norm::PostNormCut>,
         shape: ModelShape,
     },
+    /// **NemoChonk Nano over its two cards** (schedule class 7, ADR-0016 amendment of 2026-12-22): one
+    /// load over both, which checks a write against the manifest before either card gets a byte of it.
+    Nano(Box<super::nano::NanoLoad>),
     /// A poisoned or aborted load's destination, **released**: whatever it held was dropped, which
     /// parks every allocation with the card's retention owner (ADR-0032). No write reaches it and no
     /// seal can build on it, so a byte placed by a refused write is never read by anything.
@@ -10216,7 +10353,7 @@ impl MixedWeights for StreamCut {
 // SAFETY: the same argument `unsafe impl Send for ResidentEngine` makes, for the engine a load has
 // already cut: a mapped KFD allocation, its handle and its file descriptors belong to the process
 // and not to the thread that made them. A `PendingLoad` lives only inside `AmdBackend`, behind the
-// process's one mutex.
+// process's one mutex. The Nano pair's load is its engine's buffers before they are bound.
 unsafe impl Send for WeightsDestination {}
 
 /// One model load in progress.
@@ -10300,6 +10437,21 @@ pub fn resident_bytes_of_manifest(
     manifest_bytes: &[u8],
     artifact_hash: ContentHashRepr,
 ) -> AmdPluginResult<u64> {
+    let manifest = manifest_named(manifest_bytes, artifact_hash)?;
+    let (start, end) = plan::resident_tail(&manifest.tensors)
+        .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+    Ok(end - start)
+}
+
+/// Decodes the manifest that `artifact_hash` names.
+///
+/// # Errors
+///
+/// Bytes that are no manifest, or another one's address.
+pub(crate) fn manifest_named(
+    manifest_bytes: &[u8],
+    artifact_hash: ContentHashRepr,
+) -> AmdPluginResult<ExecutionManifest> {
     let manifest =
         ExecutionManifest::decode(manifest_bytes).map_err(|error| manifest_refusal(&error))?;
     let address = manifest
@@ -10310,9 +10462,7 @@ pub fn resident_bytes_of_manifest(
     {
         return Err(AmdPluginRefusal::ArtifactHashMismatch);
     }
-    let (start, end) = plan::resident_tail(&manifest.tensors)
-        .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
-    Ok(end - start)
+    Ok(manifest)
 }
 
 /// **A written FP8 cache over a Gemma 4 tensor group whose ranks' layers have no FP8 programs** (ADR-0049 amendment of
@@ -10396,6 +10546,9 @@ impl PendingLoad {
                     .to_owned(),
             ));
         }
+        if super::nano::is_nano(&manifest) {
+            super::nano::admit_policy(policy)?;
+        }
         let leaves = LeafLedger::of(&manifest);
         // **A developer variable the backend refuses is refused where its part is cut** (review
         // L5): at the engines' cut, not at every begin, so a drafter's load is not refused for a
@@ -10475,6 +10628,19 @@ impl PendingLoad {
         {
             return Err(AmdPluginRefusal::MalformedStruct("PrecisionRoleRepr"));
         }
+        // **NemoChonk Nano's one road** (ADR-0016 amendment of 2026-12-22): its own answers, since the
+        // roles below are read against a periodic shape
+        if super::nano::is_nano(&self.manifest) {
+            let (precision, answers) = match super::nano::resolve_plan(plan) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(why)),
+            };
+            if let Some(why) = self.one_budget_refusal(plan) {
+                return Ok(Err(why));
+            }
+            self.take_precision(precision, plan)?;
+            return Ok(Ok(answers));
+        }
         // **VoxCPM2's one road** (ADR-0050 amendment of 2026-12-18): the exact road, a required E4M3 cache and a pool
         // outside the one byte budget refused by name, with no effect
         let vox = self.manifest.profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
@@ -10533,14 +10699,31 @@ impl PendingLoad {
                 self.policy.pool_kind
             )));
         }
+        if let Some(why) = self.one_budget_refusal(plan) {
+            return Ok(Err(why));
+        }
+        let mut precision = crate::kernels::precision::ModelPrecision::resolve(planned)
+            .map_err(|error| load_refusal(&error))?;
+        if vox {
+            precision.cache = crate::kernels::catalogue::CacheStreams::HALF;
+        }
+        self.take_precision(precision, plan)?;
+        Ok(Ok(answers))
+    }
+
+    /// Why the workspace cannot run under the byte budget the plan or its policy names, if it cannot.
+    fn one_budget_refusal(
+        &self,
+        plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    ) -> Option<String> {
         if super::precision::pool_mode_of(plan) == tenta_cache::one_budget::PoolMode::OneBudget
             && self.policy.pool_kind != WorkspacePolicyRepr::POOL_ONE_BUDGET
         {
-            return Ok(Err(format!(
+            return Some(format!(
                 "the plan names the one byte budget (pool-accounting 1) for a workspace whose pool \
                  kind is {}, not POOL_ONE_BUDGET",
                 self.policy.pool_kind
-            )));
+            ));
         }
         // **One `P` a card** (the memory plan's A12): a workspace under the one byte budget whose card's
         // ledger already holds another `P` is refused here, with no effect, rather than at the cut
@@ -10553,15 +10736,17 @@ impl PendingLoad {
                 crate::kernels::chunk::DEVICE_ALLOCATION_GRANULE_BYTES,
             )
         {
-            return Ok(Err(format!(
-                "tenta-backend-amd one_budget refused: {mismatch}"
-            )));
+            return Some(format!("tenta-backend-amd one_budget refused: {mismatch}"));
         }
-        let mut precision = crate::kernels::precision::ModelPrecision::resolve(planned)
-            .map_err(|error| load_refusal(&error))?;
-        if vox {
-            precision.cache = crate::kernels::catalogue::CacheStreams::HALF;
-        }
+        None
+    }
+
+    /// Holds the load to what its plan resolved to.
+    fn take_precision(
+        &mut self,
+        precision: crate::kernels::precision::ModelPrecision,
+        plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    ) -> AmdPluginResult<()> {
         // **ADR-0050 decision 8**: the model's pass is at least the host's cut, which the policy
         // declared at begin; a plan for a shorter one is refused, with nothing changed.
         if (precision.pass as u64) < self.policy.prefill_chunk_tokens {
@@ -10573,7 +10758,7 @@ impl PendingLoad {
         self.precision = precision;
         self.precision_refusal = None;
         self.plan = Some(plan.to_vec());
-        Ok(Ok(answers))
+        Ok(())
     }
 
     /// **Takes the weight tiers a host set on this load** (ADR-0040): before the first weights
@@ -10595,6 +10780,12 @@ impl PendingLoad {
         if self.tiers.is_some() {
             return Err(AmdPluginRefusal::WeightTiers(
                 "the load's tiers were already set".to_owned(),
+            ));
+        }
+        if super::nano::is_nano(&self.manifest) {
+            return Err(AmdPluginRefusal::WeightTiers(
+                "NemoChonk Nano holds its weights on its cards: it streams none from disk"
+                    .to_owned(),
             ));
         }
         // **A spanned or emulated load streams nothing from disk**: `admit_span` refuses a span
@@ -10980,6 +11171,18 @@ impl PendingLoad {
 
     /// Decodes the staged metadata against the manifest this load was begun with.
     fn decode_metadata(&self) -> AmdPluginResult<ResidentMetadata> {
+        self.with_metadata_context(|context| {
+            ResidentMetadata::decode(&self.metadata.bytes, context)
+                .map(crate::kernels::gemma4::muse::onto_gemma4_road)
+                .map_err(|error| manifest_refusal(&error))
+        })
+    }
+
+    /// Runs `read` with what this load was begun with, which its metadata is held to.
+    fn with_metadata_context<T>(
+        &self,
+        read: impl FnOnce(&ResidentMetadataContext<'_>) -> AmdPluginResult<T>,
+    ) -> AmdPluginResult<T> {
         // The manifest's own descriptor, which `begin` has already compared with the snapshot's
         // profile reference. One profile, named once.
         let profile = lookup_resident_profile(&self.manifest.profile)
@@ -11002,16 +11205,68 @@ impl PendingLoad {
             version: self.manifest.binding_schema_version,
             hash: self.manifest.binding_schema_hash.clone(),
         };
-        let context = ResidentMetadataContext {
+        read(&ResidentMetadataContext {
             profile,
             manifest: Some(&self.manifest),
             admitted_source: &admitted_source,
             expected_model_snapshot: &expected_snapshot,
             expected_binding_schema: &expected_binding_schema,
-        };
-        ResidentMetadata::decode(&self.metadata.bytes, &context)
-            .map(crate::kernels::gemma4::muse::onto_gemma4_road)
-            .map_err(|error| manifest_refusal(&error))
+        })
+    }
+
+    /// **NemoChonk Nano's cut** (ADR-0016 amendment of 2026-12-22): the pair priced and its memory taken over the two
+    /// cards `span_tensor` named, then the constants, which arrived before the first weight.
+    fn cut_nano(&self) -> AmdPluginResult<super::nano::NanoLoad> {
+        if !self.tensor_span || self.member.is_some() || self.emulated.is_some() {
+            return Err(super::nano::placement_refused("one card"));
+        }
+        let address = self
+            .manifest
+            .content_address()
+            .map_err(|error| manifest_refusal(&error))?;
+        let mut load = self.with_metadata_context(|context| {
+            super::nano::NanoLoad::open(
+                self.span.iter().map(|(card, _)| card.clone()).collect(),
+                context,
+                &address,
+                &self.metadata.bytes,
+                &self.policy,
+                self.plan.as_deref().unwrap_or(&[]),
+            )
+        })?;
+        let constants = self
+            .manifest
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.span == 1);
+        for tensor in constants {
+            let bytes = usize::try_from(tensor.offset)
+                .ok()
+                .zip(usize::try_from(tensor.length).ok())
+                .and_then(|(start, length)| {
+                    self.constants.bytes.get(start..start.checked_add(length)?)
+                })
+                .filter(|_| {
+                    let end = tensor.offset + tensor.length;
+                    self.constants.written.covers(tensor.offset, end)
+                })
+                .ok_or_else(|| {
+                    AmdPluginRefusal::ModelManifest(format!(
+                        "constants tensor {} was not written whole",
+                        tensor.name
+                    ))
+                })?;
+            let pieces = bytes.chunks(tenta_execution_artifact::MAX_CHUNK_BYTES);
+            for (at, piece) in (tensor.offset..)
+                .step_by(tenta_execution_artifact::MAX_CHUNK_BYTES)
+                .zip(pieces)
+            {
+                let hash = tenta_execution_artifact::chunk_hash(piece)
+                    .map_err(|error| manifest_refusal(&error))?;
+                load.put(COMPONENT_CONSTANTS, at, piece, &hash)?;
+            }
+        }
+        Ok(load)
     }
 
     /// **Whether this load is a Piper voice's** (ABI 35 group 34): the manifest names the voice
@@ -11604,7 +11859,8 @@ impl PendingLoad {
             | WeightsDestination::Drafter { .. }
             | WeightsDestination::Whisper { .. }
             | WeightsDestination::Vision { .. }
-            | WeightsDestination::PostNorm { .. } => return Ok(()),
+            | WeightsDestination::PostNorm { .. }
+            | WeightsDestination::Nano(_) => return Ok(()),
         }
         if self.is_drafter() {
             return self.plan_drafter();
@@ -11635,6 +11891,11 @@ impl PendingLoad {
                  extents do not cover them",
                 self.metadata.bytes.len()
             )));
+        }
+        // The pair's receiver decodes the metadata and checks the constants itself, a tensor at a time.
+        if super::nano::is_nano(&self.manifest) {
+            self.weights = WeightsDestination::Nano(Box::new(self.cut_nano()?));
+            return Ok(());
         }
         let metadata = self.decode_metadata()?;
         let constants_end = metadata
@@ -12026,6 +12287,9 @@ impl PendingLoad {
             return Err(AmdPluginRefusal::SpanRefused(why));
         }
         self.admit_unspanned()?;
+        if super::nano::is_nano(&self.manifest) {
+            return Err(super::nano::placement_refused("a span by layers"));
+        }
         let most = tenta_device::plugin::repr::DEVICE_SPAN_MAX_STAGES;
         if !(2..=most).contains(&stages.len())
             || stages.windows(2).any(|pair| pair[0].1 >= pair[1].1)
@@ -12062,6 +12326,9 @@ impl PendingLoad {
                 "a tensor-parallel group is two to {} ranks",
                 crate::kernels::group::MAX_GROUP_CARDS
             )));
+        }
+        if super::nano::is_nano(&self.manifest) {
+            super::nano::admit_ranks(cards.len())?;
         }
         super::tensor::admit_group_cards(true, cards.len(), self.manifest.schedule_class)?;
         self.admit_span_cards(cards)
@@ -12203,6 +12470,11 @@ impl PendingLoad {
             return Err(AmdPluginRefusal::SpanRefused(why));
         }
         self.admit_unspanned_but_emulated()?;
+        if super::nano::is_nano(&self.manifest) {
+            return Err(super::nano::placement_refused(
+                "a member of a group across processes",
+            ));
+        }
         super::tensor::admit_group_cards(true, ranks, self.manifest.schedule_class)?;
         self.admit_span_cards(cards)
     }
@@ -12291,6 +12563,9 @@ impl PendingLoad {
             return Err(AmdPluginRefusal::SpanRefused(
                 "an emulated group is declared before the first chunk of its load".to_owned(),
             ));
+        }
+        if super::nano::is_nano(&self.manifest) {
+            return Err(super::nano::placement_refused("a group of emulated ranks"));
         }
         super::tensor::admit_group_cards(true, ranks, self.manifest.schedule_class)?;
         crate::kernels::group::TensorRank::new(0, ranks)
@@ -12827,6 +13102,7 @@ impl PendingLoad {
             WeightsDestination::Whisper { cut, .. } => cut.arena_bytes(),
             WeightsDestination::Vision { cut, .. } => cut.arena_bytes(),
             WeightsDestination::PostNorm { cut, .. } => cut.arena_bytes(),
+            WeightsDestination::Nano(load) => load.weights(),
             WeightsDestination::Unplanned | WeightsDestination::Released => 0,
         };
         self.weights = WeightsDestination::Released;
@@ -12855,6 +13131,16 @@ impl PendingLoad {
     ) -> AmdPluginResult<()> {
         self.plan_now()?;
         let (index, first) = self.locate_weights(offset, bytes.len() as u64)?;
+        // The pair's own receiver compares the leaves with the manifest before it places a byte.
+        if let WeightsDestination::Nano(load) = &mut self.weights {
+            let hash = chunk_hash
+                .to_hash()
+                .map_err(|_| AmdPluginRefusal::ArtifactHashMismatch)?;
+            load.put(COMPONENT_WEIGHTS, offset, bytes, &hash)?;
+            let leaves = bytes.len().div_ceil(TREE_CHUNK_BYTES as usize);
+            self.mark_verified(index, first, leaves);
+            return Ok(());
+        }
         let threads = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .min(MAX_VERIFY_THREADS);
@@ -12885,15 +13171,20 @@ impl PendingLoad {
         })?;
         placed?;
         self.verify_weights(index, first, bytes.len() as u64, &leaves, chunk_hash)?;
+        self.mark_verified(index, first, leaves.len());
+        Ok(())
+    }
+
+    /// Records `leaves` of tensor `index` from leaf `first` as written and compared with the manifest.
+    fn mark_verified(&mut self, index: usize, first: usize, leaves: usize) {
         if let Some(flags) = self
             .leaves
             .verified
             .get_mut(index)
-            .and_then(|flags| flags.get_mut(first..first + leaves.len()))
+            .and_then(|flags| flags.get_mut(first..first + leaves))
         {
             flags.fill(true);
         }
-        Ok(())
     }
 
     /// The weights tensor a write of `length` bytes at `offset` belongs to, and its first leaf.
@@ -12968,6 +13259,9 @@ impl PendingLoad {
                 "the weights destination was not cut".to_owned(),
             )),
             WeightsDestination::Released => Err(AmdPluginRefusal::ModelLoadPoisoned),
+            WeightsDestination::Nano(_) => Err(AmdPluginRefusal::ModelManifest(
+                "the pair takes its weights with their hash".to_owned(),
+            )),
             WeightsDestination::Dense { engine, .. }
             | WeightsDestination::Gemma4 { engine, .. }
             | WeightsDestination::Vox { engine, .. } => engine
@@ -13095,6 +13389,7 @@ impl PendingLoad {
             match engine {
                 ResidentEngine::Dense(engine) => engine.set_suppressed(suppressed.ids()),
                 ResidentEngine::Mixed(engine) => engine.set_suppressed(suppressed.ids()),
+                // (the Nano pair's shape is admitted without such words)
                 _ => Ok(()),
             }
             .map_err(|error| load_refusal(&error))?;
@@ -13692,6 +13987,55 @@ impl PendingLoad {
                     images: None,
                 })
             }
+            WeightsDestination::Nano(load) => {
+                let pair = load.finish()?;
+                Ok(LoadedModel {
+                    device,
+                    physical,
+                    snapshot: snapshot.snapshot_hash,
+                    vocabulary: ModelShape::nemochonk_nano().vocabulary,
+                    seats,
+                    minimum_prefill_chunk: 1,
+                    window,
+                    engine: ResidentEngine::Nano(Box::new(pair)),
+                    // One engine over both cards: no stage follows, and no rank reduces a partial sum of another
+                    stages: Vec::new(),
+                    fenced: None,
+                    in_flight: tenta_pool_runtime::FlightSlot::default(),
+                    chained: tenta_pool_runtime::ChainedRounds::new(
+                        super::async_step::AMD_TICKET_LIMITS.chained,
+                    ),
+                    shape: ModelShape::nemochonk_nano(),
+                    occupancy: vec![OCCUPANCY_UNKNOWN; seats],
+                    pending: vec![None; seats],
+                    seat_ids: vec![false; seats],
+                    seat_cost_named: None,
+                    seat_credit_named: None,
+                    card_queues_named: None,
+                    seat_image: super::seat_images::SeatImageState::default(),
+                    pages_started: false,
+                    written: vec![Some(0); seats],
+                    road: None,
+                    tensor: false,
+                    tensor_rows: Vec::new(),
+                    tensor_links: Vec::new(),
+                    tensor_composition: None,
+                    member,
+                    member_link: None,
+                    member_pool_least: None,
+                    tensor_meeting: None,
+                    drafter_feed_forwards: None,
+                    precision,
+                    plan: precision_plan.clone(),
+                    move_pool_promise: move_pool_promise.take(),
+                    shares: std::collections::BTreeMap::new(),
+                    snapshot_budget: 0,
+                    transfer: TransferState::default(),
+                    transfers: Default::default(),
+                    image_token,
+                    images: None,
+                })
+            }
             WeightsDestination::Mixed { plan, arena } => {
                 covered(&plan.arena_sources)?;
                 let vocabulary = plan.vocabulary;
@@ -14162,6 +14506,7 @@ fn card_figures(engine: &ResidentEngine) -> tenta_pool_runtime::CardFigures {
         ResidentEngine::Whisper(engine) => engine.kv_pool(),
         ResidentEngine::Vision(engine) => engine.kv_pool(),
         ResidentEngine::PostNorm(engine) => engine.kv_pool(),
+        ResidentEngine::Nano(pair) => pair.kv_pool(),
         ResidentEngine::Dense(engine) => engine.kv_pool(),
         ResidentEngine::Mixed(engine) => engine.kv_pool(),
     };
@@ -15722,6 +16067,146 @@ mod tests {
         let mut streamed = a_load(WeightsDestination::Unplanned);
         streamed.metadata.bytes.push(0);
         assert!(streamed.admit_emulated(2).is_err(), "after the first chunk");
+    }
+
+    /// A load of NemoChonk Nano, named as its own profile and schedule class name it.
+    fn a_nano_load() -> PendingLoad {
+        let mut load = a_load(WeightsDestination::Unplanned);
+        load.manifest.profile = tenta_execution_artifact::resident_profiles()
+            .expect("the profiles")
+            .iter()
+            .find(|profile| profile.name == tenta_execution_artifact::NEMOCHONK_PROFILE_NAME)
+            .expect("the profile")
+            .descriptor();
+        load.manifest.schedule_class = 7;
+        let hash = |schema: &str, version, digest| {
+            ContentHash::new(SchemaId::new(schema, version).expect("a schema"), digest)
+        };
+        load.manifest.model_snapshot_hash = hash("model-snapshot", 2, [4; 32]);
+        // The schedule of a manifest without regions is its class alone.
+        let schedule = [
+            &b"tentaforge-execution-schedule/1"[..],
+            &7_u32.to_le_bytes(),
+        ]
+        .concat();
+        load.manifest.schedule_hash = hash(
+            "tentaforge-execution-schedule",
+            1,
+            Sha256::digest(schedule).into(),
+        );
+        load.snapshot.shape = ModelShapeRepr::nemochonk_nano();
+        load.policy.pool_kind = WorkspacePolicyRepr::POOL_WHOLE;
+        load
+    }
+
+    /// **NemoChonk Nano is placed on two whole cards and nowhere else** (ADR-0016 amendment of 2026-12-22): every other
+    /// placement word refuses it by name, before a card is opened and with the load as it was.
+    #[test]
+    fn a_nano_load_takes_two_cards_and_no_other_placement() {
+        let mut load = a_nano_load();
+        load.admit_tensor_span(&[2, 9]).expect("a pair");
+        let refused = |answer: AmdPluginResult<()>, named: &str| {
+            let refusal = answer.expect_err(named).to_string();
+            assert!(
+                refusal.contains("NemoChonk Nano") && refusal.contains(named),
+                "{refusal}"
+            );
+        };
+        refused(load.admit_tensor_span(&[2, 9, 10]), "a group of 3");
+        refused(load.admit_span(&[(2, 20), (9, 48)]), "a span by layers");
+        refused(load.admit_emulated(2), "emulated ranks");
+        let member =
+            tenta_device::plugin::repr::TensorMemberRepr::new(2, 0, 1_000, [1; 32], "/tmp/relay")
+                .expect("a member");
+        refused(load.admit_tensor_member(&member, &[2]), "across processes");
+        let tiers = WeightTiersRepr::host_only(1 << 30);
+        refused(load.set_tiers(&tiers), "streams none from disk");
+        // One card names no group, so a first write finds no road before anything is opened.
+        refused(load.cut_nano().map(drop), "one card");
+        assert!(load.span.is_empty() && load.tiers.is_none() && !load.poisoned);
+    }
+
+    /// **NemoChonk Nano's plan is answered by its own rules**: the shape's periodic checks never see it, a plan without
+    /// the required FP8 cache is refused with nothing changed, and the workspace's budget is still the plan's.
+    #[test]
+    fn a_nano_loads_plan_requires_the_fp8_cache() {
+        use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+        let pair = [role::KV_CACHE_KEY, role::KV_CACHE_VALUE].map(|id| {
+            let fp8 = tenta_core_types::encoding_code::PLAN_FP8_E4M3;
+            Role::request(id, Role::REQUIRED, fp8, [0; 4])
+        });
+        let mut load = a_nano_load();
+        assert!(load.set_precision(&pair[..1]).expect("a call").is_err());
+        let budget = Role::request(
+            role::POOL_ACCOUNTING,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1, 0, 0, 0],
+        );
+        let answer = load
+            .set_precision(&[pair[0], pair[1], budget])
+            .expect("a call");
+        assert!(
+            answer
+                .expect_err("another pool")
+                .contains("POOL_ONE_BUDGET")
+        );
+        assert!(load.plan.is_none());
+        let answers = load
+            .set_precision(&pair)
+            .expect("a call")
+            .expect("the plan");
+        assert_eq!(answers.len(), 2);
+        assert_eq!(
+            load.precision.cache,
+            crate::kernels::catalogue::CacheStreams::FP8
+        );
+        let mut long = a_nano_load();
+        long.policy.prefill_chunk_tokens = 1 << 20;
+        assert!(long.set_precision(&pair).is_err() && long.plan.is_none());
+    }
+
+    /// **A workspace NemoChonk Nano does not serve is refused as the load begins**, before its card is asked.
+    #[test]
+    fn a_nano_load_begins_with_one_short_seat() {
+        let load = a_nano_load();
+        let hash = |hash: &ContentHash| ContentHashRepr::of(hash).expect("a wire hash");
+        let profile = &load.manifest.profile;
+        let mut snapshot = load.snapshot;
+        snapshot.profile = ProfileRefRepr::new(
+            &profile.name,
+            profile.version,
+            hash(&profile.body_hash),
+            hash(&profile.schema_ref),
+        )
+        .expect("a profile");
+        snapshot.snapshot_hash = hash(&load.manifest.model_snapshot_hash);
+        let bytes = load.manifest.encode().expect("a manifest");
+        let address = hash(&load.manifest.content_address().expect("an address"));
+        let begin = |policy: &WorkspacePolicyRepr| {
+            PendingLoad::begin(
+                1,
+                2,
+                load.security,
+                1,
+                3,
+                &bytes,
+                address,
+                &snapshot,
+                policy,
+            )
+            .map(drop)
+        };
+        begin(&load.policy).expect("one seat of 64 positions");
+        for (seats, positions) in [(2, 64), (1, 2_049)] {
+            let refusal = begin(&WorkspacePolicyRepr {
+                seats,
+                selected_context: positions,
+                ..load.policy
+            })
+            .expect_err("another workspace");
+            assert!(matches!(refusal, AmdPluginRefusal::PlacementUnanswered(_)));
+        }
     }
 
     /// A load session whose manifest and snapshot are never read, for the two rules below.

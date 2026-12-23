@@ -125,13 +125,15 @@ pub(super) fn admit_emulated_host_arenas(needed: u64) -> AmdPluginResult<()> {
     if needed == 0 {
         return Ok(());
     }
-    admit_host_room(
-        needed,
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(mem_available),
-    )
+    admit_host_room(needed, host_memory_available())
+}
+
+/// The host memory a new allocation may take now, or none where the kernel does not say.
+pub(super) fn host_memory_available() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(mem_available)
 }
 
 /// [`admit_emulated_host_arenas`] on the bytes `needed` and the `MemAvailable` read.
@@ -300,7 +302,7 @@ trait GroupCard: Send {
 impl GroupCard for ResidentEngine {
     fn release(&mut self) {
         match self {
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => unreachable!(
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             Self::Dense(engine) => engine.tensor_break_up(),
@@ -763,7 +765,8 @@ impl LoadedModel {
         let card = |engine: &ResidentEngine| match engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(engine) => engine.card().clone(),
@@ -832,7 +835,7 @@ impl LoadedModel {
         {
             let rank = first + at;
             answers[rank] = match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!(
+                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) => engine.tensor_prepare_in(rank, &placed),
@@ -846,7 +849,7 @@ impl LoadedModel {
         admit_links(&answers, emulation.forces_any_in(ranks)).map_err(refuse)?;
         for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!(
+                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) => engine.tensor_connect(&answers, meeting.clone()),
@@ -875,7 +878,7 @@ impl LoadedModel {
                 .enumerate()
             {
                 let bank = match engine {
-                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
+                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
                     ResidentEngine::Dense(engine) => engine.tensor_bank(),
                     ResidentEngine::Mixed(engine) => engine.tensor_bank(),
                 }
@@ -887,7 +890,7 @@ impl LoadedModel {
         let blocks: Vec<String> = std::iter::once(&self.engine)
             .chain(self.stages.iter())
             .map(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!(
+                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) => engine.kv_pool().blocks(),
@@ -924,7 +927,7 @@ impl LoadedModel {
         let layouts: Vec<Result<(usize, usize), &'static str>> = std::iter::once(&self.engine)
             .chain(self.stages.iter())
             .map(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!(
+                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) => engine.attention_layout(ranks),
@@ -934,7 +937,8 @@ impl LoadedModel {
         let output_splits = match &self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(engine) => engine.output_splits(ranks),
@@ -946,7 +950,8 @@ impl LoadedModel {
         let compressed = match &self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(engine) => engine.tensor_exchange_compressed(),
@@ -963,7 +968,7 @@ impl LoadedModel {
         let held: Vec<String> = std::iter::once(&self.engine)
             .chain(self.stages.iter())
             .map(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!(
+                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) => engine.weight_arena_bytes(),
@@ -1030,7 +1035,8 @@ impl LoadedModel {
         let widest = match &self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(engine) => engine.tensor_widest_rows(),
@@ -1065,7 +1071,8 @@ impl LoadedModel {
                         match engine {
                             ResidentEngine::Whisper(_)
                             | ResidentEngine::Vision(_)
-                            | ResidentEngine::PostNorm(_) => unreachable!(
+                            | ResidentEngine::PostNorm(_)
+                            | ResidentEngine::Nano(_) => unreachable!(
                                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                             ),
                             ResidentEngine::Dense(engine) => engine.tensor_probe_round_trips(
@@ -1148,7 +1155,8 @@ impl LoadedModel {
                                 match engine {
                                     ResidentEngine::Whisper(_)
                                     | ResidentEngine::Vision(_)
-                                    | ResidentEngine::PostNorm(_) => {
+                                    | ResidentEngine::PostNorm(_)
+                                    | ResidentEngine::Nano(_) => {
                                         unreachable!(
                                             "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                                         )
@@ -1207,7 +1215,8 @@ impl LoadedModel {
         let cuts = |rows: usize| match &self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(engine) => engine.tensor_two_shot_cuts(rows),
@@ -1236,7 +1245,7 @@ impl LoadedModel {
         }
         for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!(
+                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) => engine.tensor_set_exchange(choice),
@@ -1326,7 +1335,8 @@ impl LoadedModel {
         let row_bytes = match &self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(engine) => engine.tensor_row_bytes(),
@@ -1383,7 +1393,8 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => (0, 0),
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => (0, 0),
                 ResidentEngine::Dense(engine) => (engine.kv_pool().blocks() as u64, 0),
                 ResidentEngine::Mixed(engine) => {
                     let store = engine.host_tier().map_or(0, |tier| tier.1 as u64);
@@ -1423,7 +1434,8 @@ impl LoadedModel {
             let (blocks, layout, compressed, budget) = match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => unreachable!(
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) => (
@@ -1488,10 +1500,13 @@ impl LoadedModel {
     }
 
     /// **What this model is composed as** (ABI 24 group 26 `get_tensor_composition`): a tensor
-    /// group's facts as its load settled them, or one rank — one card, or a span of layer stages,
-    /// each layer whole on one card — at the backend's canonical depth.
+    /// group's facts as its load settled them, the Nano pair's host sum (ADR-0049 amendment of 2026-12-23), or one rank —
+    /// one card, or a span of layer stages, each layer whole on one card — at the backend's canonical depth.
     #[must_use]
     pub fn tensor_composition(&self) -> tenta_device::plugin::repr::TensorCompositionRepr {
+        if matches!(self.engine, ResidentEngine::Nano(_)) {
+            return tenta_device::plugin::repr::TensorCompositionRepr::NANO_HOST_PAIR;
+        }
         match (self.tensor, self.tensor_composition) {
             (true, Some(composition)) => composition,
             _ => tenta_device::plugin::repr::TensorCompositionRepr::single(
@@ -1525,7 +1540,8 @@ impl LoadedModel {
                     match engine {
                         ResidentEngine::Whisper(_)
                         | ResidentEngine::Vision(_)
-                        | ResidentEngine::PostNorm(_) => unreachable!(
+                        | ResidentEngine::PostNorm(_)
+                        | ResidentEngine::Nano(_) => unreachable!(
                             "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                         ),
                         ResidentEngine::Dense(engine) => engine.tensor_break_up(),
@@ -1580,7 +1596,8 @@ impl LoadedModel {
                     match engine {
                         ResidentEngine::Whisper(_)
                         | ResidentEngine::Vision(_)
-                        | ResidentEngine::PostNorm(_) => unreachable!(
+                        | ResidentEngine::PostNorm(_)
+                        | ResidentEngine::Nano(_) => unreachable!(
                             "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                         ),
                         ResidentEngine::Dense(engine) => engine.tensor_break_up(),
@@ -1905,7 +1922,8 @@ impl LoadedModel {
                 match engine {
                     ResidentEngine::Whisper(_)
                     | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_) => unreachable!(
+                    | ResidentEngine::PostNorm(_)
+                    | ResidentEngine::Nano(_) => unreachable!(
                         "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                     ),
                     ResidentEngine::Mixed(engine) => engine.decode_logits_into(token, first, row),
@@ -1993,7 +2011,8 @@ impl LoadedModel {
                 match engine {
                     ResidentEngine::Whisper(_)
                     | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_) => unreachable!(
+                    | ResidentEngine::PostNorm(_)
+                    | ResidentEngine::Nano(_) => unreachable!(
                         "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                     ),
                     ResidentEngine::Dense(engine) => engine.prefill_span(piece, base, decide),
@@ -2156,7 +2175,8 @@ impl LoadedModel {
             match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => unreachable!(
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Dense(engine) if gemma4 => {
@@ -2177,7 +2197,8 @@ impl LoadedModel {
                 match engine {
                     ResidentEngine::Whisper(_)
                     | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_) => unreachable!(
+                    | ResidentEngine::PostNorm(_)
+                    | ResidentEngine::Nano(_) => unreachable!(
                         "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                     ),
                     ResidentEngine::Dense(engine) if gemma4 => {
@@ -2198,7 +2219,8 @@ impl LoadedModel {
         let written = match &mut self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(_) if gemma4 => n,
@@ -2434,7 +2456,7 @@ impl LoadedModel {
         run_group(
             &mut self.engine,
             |engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
+                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
                 ResidentEngine::Mixed(engine) => engine.draft_assist_on(
                     Some((requests, want)),
                     scanned,
@@ -2448,7 +2470,7 @@ impl LoadedModel {
             self.stages.iter_mut().enumerate().map(|(index, engine)| {
                 let rank = index + 1;
                 (engine, move |engine: &mut ResidentEngine| match engine {
-                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
+                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
                     ResidentEngine::Mixed(engine) if rank == drafter => {
                         engine.draft_split(requests, want).map(Some)
                     }
@@ -2734,7 +2756,8 @@ impl LoadedModel {
         let follow = |engine: &mut ResidentEngine| match engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Mixed(engine) => engine.prefill_packed(planned, &mut []),
@@ -2748,7 +2771,8 @@ impl LoadedModel {
             |engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_) => unreachable!(
+                | ResidentEngine::PostNorm(_)
+                | ResidentEngine::Nano(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
                 ResidentEngine::Mixed(engine) => engine.prefill_packed(planned, rows),
@@ -2963,7 +2987,7 @@ impl LoadedModel {
             |engine| {
                 let start = began.elapsed().as_micros();
                 let result = match engine {
-                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
+                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
                     ResidentEngine::Dense(engine) if gemma4 => {
                         let began = std::time::Instant::now();
                         super::resident::gemma4_answers(engine, tokens, streams, answers, true)
@@ -2990,7 +3014,7 @@ impl LoadedModel {
                 (engine, move |engine: &mut ResidentEngine| {
                     let start = began.elapsed().as_micros();
                     let result = match engine {
-                        ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
+                        ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) | ResidentEngine::Nano(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
                         ResidentEngine::Dense(engine) if gemma4 => {
                             let began = std::time::Instant::now();
                             engine
@@ -3064,7 +3088,8 @@ impl LoadedModel {
         match &mut self.engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_) => unreachable!(
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Nano(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
             ResidentEngine::Dense(_) if gemma4 => Ok(total),

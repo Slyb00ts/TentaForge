@@ -183,7 +183,7 @@ pub(crate) fn kv_host_store_of(plan: &[tenta_device::plugin::repr::PrecisionRole
 
 /// **Whether `entry` names the one byte budget** (`pool-accounting`, its one spelling `NATIVE`
 /// `[1, cap, 0, 0]`: ABI 50's parameter 1, and since ABI 52 the account cap, zero for none).
-fn names_one_budget(entry: &tenta_device::plugin::repr::PrecisionRoleRepr) -> bool {
+pub(super) fn names_one_budget(entry: &tenta_device::plugin::repr::PrecisionRoleRepr) -> bool {
     entry.role == role::POOL_ACCOUNTING
         && entry.encoding == Role::NATIVE
         && entry.parameters[0] == 1
@@ -850,9 +850,9 @@ pub(crate) struct ModelReport {
     pub attention_exact: bool,
     /// **The verify lanes the model's engine holds** (`verify-lanes`, ADR-0050 amendment of 2026-10-28): the verify
     /// shadows of the mixed engine serving a routed stream whole on one card, which the host gates a side-reading model's
-    /// verify on (`side_reading_model_verifies`); zero answers no entry, so every other model verifies as it did, the
-    /// host limiting no round to lanes: set by the model.
-    pub verify_lanes: u64,
+    /// verify on (`side_reading_model_verifies`); absence leaves verification to the device declaration.
+    /// An explicit zero declines verification for the sealed model.
+    pub verify_lanes: Option<u64>,
     /// **Which passes' products read Muse Glimmer's per-token eight-bit activations** (ADR-0050 amendment of 2026-12-19):
     /// what its engine admitted over its planes, set by the model; neither for any other model.
     pub token_int8: TokenInt8,
@@ -892,7 +892,7 @@ impl ModelReport {
             cache,
             pass,
             attention_exact: false,
-            verify_lanes: 0,
+            verify_lanes: None,
             token_int8: TokenInt8::NONE,
         }
     }
@@ -1003,8 +1003,8 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
         .filter(|row| row.role != role::LONE_DECODE_ROW || precision.lone_decode_row)
         // the split delta rule is answered only where the plan named it and the load runs it (role 25)
         .filter(|row| row.role != role::DELTA_RULE_PRODUCT || precision.delta_split)
-        // the verify lanes only where the engine holds them (role 12)
-        .filter(|row| row.role != role::VERIFY_LANES || report.verify_lanes > 0)
+        // the verify lanes where the engine sizes or explicitly declines them (role 12)
+        .filter(|row| row.role != role::VERIFY_LANES || report.verify_lanes.is_some())
         .map(|row| {
             let asked = plan.iter().find(|entry| entry.role == row.role).copied();
             let base = asked.unwrap_or(Role {
@@ -1194,7 +1194,7 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                 }
                 role::VERIFY_LANES => settle(
                     Role::NATIVE,
-                    [report.verify_lanes, 0, 0, 0],
+                    [report.verify_lanes.unwrap_or(0), 0, 0, 0],
                     Role::REASON_NOT_COMPUTED,
                 ),
                 role::DRAFTER_SPLIT => settle(
@@ -1787,7 +1787,7 @@ mod tests {
     /// would limit a hybrid's rounds), or the lanes left out of the answer.
     #[test]
     fn the_verify_lanes_are_answered_where_the_engine_holds_them() {
-        let lanes = |verify_lanes: u64| {
+        let lanes = |verify_lanes: Option<u64>| {
             let mut report = ModelReport::of(
                 ModelPrecision::EXACT,
                 &[(None, None)],
@@ -1799,8 +1799,11 @@ mod tests {
                 .into_iter()
                 .find(|entry| entry.role == role::VERIFY_LANES)
         };
-        assert!(lanes(0).is_none());
-        let answered = lanes(32).expect("the entry");
+        assert!(lanes(None).is_none());
+        let nano = lanes(Some(0)).expect("an explicit refusal to verify");
+        assert_eq!(nano.parameters, [0; 4]);
+        assert_eq!(nano.encoding, Role::NATIVE);
+        let answered = lanes(Some(32)).expect("the entry");
         assert_eq!(answered.parameters, [32, 0, 0, 0]);
         assert_eq!(answered.encoding, Role::NATIVE);
         assert_eq!(answered.requirement, Role::UNNAMED);

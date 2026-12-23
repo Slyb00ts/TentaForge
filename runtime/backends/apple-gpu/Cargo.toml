@@ -49,13 +49,14 @@ tenta-vision-tower = { path = "../../crates/vision-tower" }
 # VoxCPM2's shared served load (`tenta_voxcpm2::served`, ADR-0071): the shape, the planes by name, the host's folds and
 # the wire's request every backend's group 51 reads; its device tests hold the engine to the crate's CPU oracle.
 tenta-voxcpm2 = { path = "../../crates/voxcpm2" }
+# `tenta-soft-cap` v2, the definition the card's soft-cap is held to bit for bit, and the unscaled E4M3 codes NemoChonk
+# Nano's keys, values and index are stored in.
+tenta-numerics = { path = "../../crates/numerics" }
 
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.
 tenta-test-models = { path = "../../crates/test-models" }
 tenta-reference = { path = "../../crates/reference" }
-# `tenta-soft-cap` v2, the definition the card's soft-cap is held to bit for bit.
-tenta-numerics = { path = "../../crates/numerics" }
 # The device crate's worker fixture (the status table and the process deadline), for the worker
 # hosting test only; the shipped library keeps the plain dependency.
 tenta-device = { path = "../../crates/device", features = ["fixture"] }

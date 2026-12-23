@@ -1,0 +1,98 @@
+// =============================================================================
+// File: nemochonk.rs
+// Description: NemoChonk Nano prompt blocks of up to 256 rows and one-token steps over the RDNA4 cards that hold its experts.
+// Example: let logits = target.prompt_block(&tokens, true)?; let next = target.decode(token)?;
+// =============================================================================
+
+//! The engine of the Nano target's prompt and decode. A block runs one layer for all of its rows before the next layer
+//! starts (`tenta_schedule::nemochonk::advance_rows`), so a tile reads and decodes a matrix once for up to eight token
+//! rows, or sixteen in the types that have a program of wide tiles, and an expert takes every row of the block that
+//! chose it. A row's bits do not depend on the cut.
+//!
+//! The first card holds everything but the experts, which `tenta_tensor_parallel::nemochonk::NanoRankLayout`
+//! spreads over all cards. Every other card also holds a copy of the shared pairs, so the cards share those rows
+//! until they finish together. A launch stores its results in card memory, and one copy takes them to the host,
+//! where the shared crates fold, route and reduce them.
+//!
+//! No head of a recurrent layer reads another one before the output product. So the cards share the heads, each with
+//! copies of its heads' matrix rows and with their state, and the first card multiplies the joined rows by the
+//! output matrix. Where the other cards have no room for that, the first card keeps all heads.
+//!
+//! A one-token step gives the bits of a block of one row, over the same buffers and the same seat. Its packets are built
+//! at the load, the other cards start their experts beside the first card's attention, and the host polls for each
+//! completion. Two cards share its readout where the second one has room for half of the matrix.
+//!
+//! - `price` sizes every buffer before the first one is allocated, and refuses a start by the part that is short.
+//! - `plan` builds the packets. It opens no card, and its tests run them over a checked memory.
+//! - `host` is the host's arithmetic between two launches, on a lease of the process's worker pool.
+//! - `decode` is the one-token step.
+//! - `target` loads the weights, binds every matrix and runs the blocks and the steps.
+//!
+//! The Plugin ABI's road to it is `crate::plugin::nano`. Not here: more than one seat, and a seat past
+//! [`SEAT_POSITIONS`], where the attention starts to select positions through its index.
+
+mod decode;
+mod host;
+mod plan;
+mod price;
+mod target;
+
+#[cfg(test)]
+mod decode_device_tests;
+#[cfg(test)]
+mod decode_tests;
+#[cfg(test)]
+pub(crate) mod device_tests;
+#[cfg(test)]
+pub(crate) mod host_tests;
+#[cfg(test)]
+mod plan_tests;
+
+use std::io;
+use tenta_core_types::ModelShape;
+
+pub(crate) use price::{NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeat};
+pub(crate) use target::{NemochonkTarget, NemochonkUpload};
+
+const NANO: ModelShape = ModelShape::nemochonk_nano();
+
+/// Words of one residual stream row.
+const STREAM_WORDS: usize = NANO.hidden;
+/// Words of an expert's input and output.
+const LATENT_WORDS: usize = 768;
+/// Activations of one expert pair, and of the shared pair.
+const PAIR_WORDS: usize = 4096;
+/// Experts a row picks.
+const GATES: usize = 10;
+/// Words of one attention query: sixteen heads of 256.
+const QUERY_WORDS: usize = NANO.query_heads * NANO.head_dim;
+
+/// The most rows of one block. The buffers follow it, a row's bits do not.
+const BLOCK_ROWS: usize = 256;
+/// The most positions of a seat. Up to here a row attends to every position before it. Past it the model selects
+/// 2,048 of them by index, which this engine does not run, so a longer seat is refused.
+pub const SEAT_POSITIONS: usize = 2048;
+
+/// Whether this engine has a product or a host decoder of a GGUF type. Which tensors it reads in the type is for
+/// [`NemochonkQuote`] to say, by name.
+#[cfg(test)]
+pub(crate) fn reads_type(code: u32) -> bool {
+    code == plan::Q5_HEAD.code
+        || plan::TileStorage::of(code).is_some()
+        || host::StoredRowDecoder::of(code).is_ok_and(|decoder| decoder.is_some())
+}
+
+/// A refusal that says what is wrong.
+fn refused(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("NemoChonk: {reason}"))
+}
+
+/// Bytes or tables that are not the file's.
+fn malformed(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("NemoChonk: {error}"))
+}
+
+/// Another layer's refusal, in this engine's error type.
+fn other(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("NemoChonk: {error}"))
+}

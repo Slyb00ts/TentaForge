@@ -363,13 +363,9 @@ impl NanoSession {
         }
         let start = self.position;
         let end = start + tokens.len();
-        // Every row may select a disjoint set. Reserve every selection until
-        // both products complete, even on a minimally funded cached seat.
-        let weights = &self.ops.weights;
-        let rows = weights.prompt().rows;
-        let width = weights.experts.as_ref().map_or(rows, |store| {
-            rows.min(store.placement.slots / crate::nano_cache::MIN_SLOTS)
-        });
+        // Rows may select disjoint experts. A cached seat runs those that its
+        // slots cannot hold together in turns, so no slot count cuts a block.
+        let width = self.ops.weights.prompt().rows;
         let cuts = tenta_schedule::nemochonk::prompt_cuts(start..end, width).ok_or_else(invalid)?;
         let mut logits = None;
         for cut in cuts.flat_map(super::context::split_selection) {

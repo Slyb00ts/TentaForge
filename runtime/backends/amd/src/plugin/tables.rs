@@ -4126,7 +4126,7 @@ extern "C" fn get_tensor_placement(
             return Status::INVALID;
         };
         if bytes.is_empty()
-            || shape.admit_for(function).is_err()
+            || (shape.admit_for(function).is_err() && shape.admit_nemochonk(function).is_err())
             || query.admit(!plan.is_empty()).is_err()
             || (!plan.is_empty()
                 && tenta_device::plugin::repr::admit_precision_plan(&plan, function).is_err())
@@ -4356,6 +4356,9 @@ extern "C" fn plan_working_set_bytes(
         {
             return Status::INVALID;
         }
+        let named = asked
+            .as_ref()
+            .map(|(manifest, _)| (*manifest, artifact.hash));
         // the resident metadata the manifest names, decoded for pricing (it grants nothing)
         let metadata = match asked {
             Some((manifest, Some((metadata, _)))) => {
@@ -4392,14 +4395,22 @@ extern "C" fn plan_working_set_bytes(
         }
         let mut backend = executor::backend();
         let raw = backend.open_device_raw(device);
-        match backend.plan_working_set_bytes(
-            device,
-            &shape,
-            metadata.as_ref(),
-            seats,
-            positions,
-            &plan,
-        ) {
+        let priced = if shape
+            .admit_nemochonk(GroupFunction::PlanWorkingSetBytes)
+            .is_ok()
+        {
+            backend.nano_working_set(device, named, (seats, positions), &plan)
+        } else {
+            backend.plan_working_set_bytes(
+                device,
+                &shape,
+                metadata.as_ref(),
+                seats,
+                positions,
+                &plan,
+            )
+        };
+        match priced {
             Ok(Ok(value)) => answer(out, value),
             Ok(Err(why)) => {
                 backend.note_unsupported(raw, RefusalReasonRepr::UNSUPPORTED_ENCODING, &why);

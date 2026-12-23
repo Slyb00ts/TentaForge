@@ -1873,6 +1873,10 @@ extern "C" fn encode_reference(
         if !ffi::can_write(out) {
             return Status::INVALID;
         }
+        // new work, refused while draining: what the model is, read next, is an observation that a drain still serves
+        if let Err(refusal) = executor::backend().admit_call(GroupFunction::EncodeReference) {
+            return refusal.refused();
+        }
         let info = match executor::backend().get_speech_patches(model, &context) {
             Ok(info) => info,
             Err(refusal) => return refusal.refused(),

@@ -334,10 +334,12 @@ mod mxfp4_w4a8_r64_t16;
 mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
 mod nano_delta;
+mod nano_expert_tiles;
 mod nano_index;
 mod nano_partial;
 mod nano_product;
 mod nano_product_tiles;
+mod nano_wide_tiles;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
 mod nvfp4_gemm_f16_t1;
@@ -822,6 +824,8 @@ pub enum Instruction {
     NanoIndexProgram,
     NanoProductProgram,
     NanoProductTilesProgram,
+    NanoExpertTilesProgram,
+    NanoWideTilesProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
@@ -9323,6 +9327,14 @@ impl Emitter {
                 output.extend_from_slice(&nano_product_tiles::program());
                 return Ok(());
             }
+            Instruction::NanoExpertTilesProgram => {
+                output.extend_from_slice(&nano_expert_tiles::program());
+                return Ok(());
+            }
+            Instruction::NanoWideTilesProgram => {
+                output.extend_from_slice(&nano_wide_tiles::program());
+                return Ok(());
+            }
             Instruction::DeltaRuleProgram => {
                 output.extend_from_slice(&delta_rule::program());
                 return Ok(());
@@ -11567,6 +11579,12 @@ impl Emitter {
     pub fn emit_nano_product_tiles(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_product_tiles(self)
     }
+    pub fn emit_nano_expert_tiles(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_expert_tiles(self)
+    }
+    pub fn emit_nano_wide_tiles(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_wide_tiles(self)
+    }
 
     pub fn emit_delta_rule(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_rule(self)
@@ -13448,6 +13466,12 @@ fn nano_product_program() -> [Instruction; 1] {
 }
 fn nano_product_tiles_program() -> [Instruction; 1] {
     [Instruction::NanoProductTilesProgram]
+}
+fn nano_expert_tiles_program() -> [Instruction; 1] {
+    [Instruction::NanoExpertTilesProgram]
+}
+fn nano_wide_tiles_program() -> [Instruction; 1] {
+    [Instruction::NanoWideTilesProgram]
 }
 
 fn delta_rule_program() -> [Instruction; 1] {

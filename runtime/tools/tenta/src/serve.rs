@@ -1776,7 +1776,7 @@ pub(crate) fn template_effort_default(template: &str) -> Option<&'static str> {
 }
 
 /// The reasoning markers a chat template source clearly declares: both `<think>` and `</think>`
-/// spelled in it, or Muse Glimmer's channels (its thinking message's header written whole after the assistant's
+/// spelled in it, Nano's `[THINK]` and `[/THINK]`, or Muse Glimmer's channels (its thinking message's header written whole after the assistant's
 /// `<|start|>`, `tenta_serving::REASONING_SPEC_MUSE_GLIMMER`), else none. A pair merely present in a vocabulary is
 /// not a declaration.
 #[must_use]
@@ -1786,6 +1786,9 @@ pub(crate) fn reasoning_markers_of(template: &str) -> Option<&'static str> {
         tenta_serving::MUSE_GLIMMER_THINKING_HEADER
     )) {
         return Some(tenta_serving::REASONING_SPEC_MUSE_GLIMMER);
+    }
+    if template.contains("[THINK]") && template.contains("[/THINK]") {
+        return Some("[THINK],[/THINK]");
     }
     (template.contains("<think>") && template.contains("</think>")).then_some("<think>,</think>")
 }

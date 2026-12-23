@@ -296,7 +296,8 @@ mod tests {
     }
 
     /// The figures are those of the measured 182-slot run, except that the
-    /// metadata now stays on the card and the page tables carry their bound.
+    /// metadata now stays on the card, the page tables carry their bound and
+    /// the prompt blocks have the width of a whole target's.
     #[test]
     #[ignore = "reads the retained Nano Q3 target"]
     fn a_cached_target_is_priced_to_the_byte_and_refused_one_short() {
@@ -319,7 +320,7 @@ mod tests {
         };
         let price = |slots, card: &CardInfo, limit, host| seen(1, slots, card, limit, host);
         let (device, host) = price(182, &card, u64::MAX, u64::MAX).unwrap();
-        assert_eq!((device, host), (20_761_804_800, 45_491_186_812));
+        assert_eq!((device, host), (20_784_873_472, 45_523_308_540));
         assert_eq!(price(182, &card, device, host).unwrap(), (device, host));
         assert!(price(182, &card, device - 1, host).is_err());
         assert!(price(182, &card, device, host - 1).is_err());

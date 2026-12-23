@@ -63,6 +63,7 @@ pub mod muse_glimmer;
 pub mod mx_quantize;
 pub mod mxfp4_w4a8;
 pub mod nano_delta;
+pub mod nano_expert_tiles;
 pub mod nano_index;
 pub mod nano_partial;
 pub mod nano_product;

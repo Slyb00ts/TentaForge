@@ -23,7 +23,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Most consecutive tokens of one block.
-pub const MOST_TOKENS: usize = 64;
+pub const MOST_TOKENS: usize = 256;
 
 /// Consecutive tokens whose inputs a warp or a block asks for together.
 const TILE: u32 = 8;

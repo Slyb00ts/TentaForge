@@ -425,8 +425,10 @@ impl NanoOperators {
             .ok_or_else(invalid)?
             .into_iter()
             .unzip();
-        let packet = self.experts.gather_block(id, &routes, &latent, &weights)?;
         let [target, latents] = self.products.reduction(tokens)?;
+        let packet = self
+            .experts
+            .gather_block(&target, id, &routes, &latent, &weights)?;
         let local = self.experts.local(tokens)?;
         self.residual
             .reduce(id, &packet, [&target, &local, &latents])?;

@@ -1,0 +1,907 @@
+// =============================================================================
+// File: host_tests.rs
+// Description: The host's part of a NemoChonk block, its prices and its load's bookkeeping, against the shared definitions. No card is opened.
+// Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::host_tests
+// =============================================================================
+
+use super::host::{
+    Blocks, Decays, IndexNorm, Landed, StoredRowDecoder, Team, abreast, abreast_into, add_rows,
+    blend, blend_plain, finite_block, fold_row, route_block,
+};
+use super::plan::{
+    DECAYS, HEAD_RECORD, PARTIAL_HEADS, PARTIAL_POSITIONS, Picks, TILE_TOKENS, TileStorage,
+};
+use super::plan_tests::{Noise, same};
+use super::price::{
+    Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeat, Piece, PlacedTensor, Price,
+    SHARED_PAIR, TAPS, copy_end, mapped_bytes, matrices, named, pieces, residual_vectors,
+};
+use super::target::{Twin, layer_key, twin_parts};
+use super::{GATES, LATENT_WORDS, NANO, SEAT_POSITIONS, STREAM_WORDS};
+use std::ops::Range;
+use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
+use tenta_device::plugin::repr::PrecisionRoleRepr;
+use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
+use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches};
+use tenta_schedule::nemochonk::{Alone, normalized_latent, route_rows, routed_rows};
+use tenta_schedule::routed::RoutedOrder;
+use tenta_tensor_parallel::nemochonk::{NanoPartialOrder, merge_selected};
+use tenta_tensor_parallel::partition::slice_positions;
+
+const HEAD_VALUES: usize = HEAD_RECORD - 2;
+
+/// Records of `rows` positions as a card leaves them: peaks of any size and masses a tile can have.
+fn made_records(noise: &mut Noise, rows: usize) -> Vec<f32> {
+    let mut words = Vec::new();
+    for tile in 0..rows.div_ceil(PARTIAL_POSITIONS) {
+        let most = (rows - tile * PARTIAL_POSITIONS).min(PARTIAL_POSITIONS) as f32;
+        for _ in 0..PARTIAL_HEADS {
+            words.extend(noise.row(HEAD_VALUES, 3.));
+            // Some tiles lie so far below the largest peak that their weight is zero.
+            let reach = if noise.next().is_multiple_of(5) {
+                300.
+            } else {
+                6.
+            };
+            words.extend(noise.row(1, reach));
+            words.push(1. + (most - 1.) * noise.row(1, 1.)[0].abs());
+        }
+    }
+    words
+}
+
+/// The fold in place gives `merge_selected`'s bits, and refuses what it refuses.
+#[test]
+fn a_folded_row_is_the_shared_merge() {
+    let mut noise = Noise(0x51ed);
+    for ranks in 1..=3 {
+        for visible in [1, 16, 17, 32, 33, 65, 96, 500, 1025, SEAT_POSITIONS] {
+            let counts = (0..ranks)
+                .map(|rank| slice_positions(visible, rank, ranks))
+                .collect::<Vec<_>>();
+            let records = counts
+                .iter()
+                .map(|&rows| made_records(&mut noise, rows))
+                .collect::<Vec<_>>();
+            let all = (0..visible).collect::<Vec<_>>();
+            let merged = |records: &[Vec<f32>]| {
+                let parts = records.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                merge_selected(&all, visible, NanoPartialOrder::TileHeads, &parts).ok()
+            };
+            let folded = |records: &[Vec<f32>]| {
+                let parts = counts
+                    .iter()
+                    .zip(records)
+                    .map(|(&rows, words)| (rows, words.as_slice()))
+                    .collect::<Vec<_>>();
+                let mut row = vec![f32::NAN; PARTIAL_HEADS * HEAD_VALUES];
+                fold_row(&parts, &mut row).map(|()| row)
+            };
+            let (want, got) = (merged(&records).unwrap(), folded(&records).unwrap());
+            assert!(same(&got, &want), "{visible} positions on {ranks} cards");
+            // One spoiled word in the last record of the last card that holds any.
+            let rank = (0..ranks).rev().find(|&rank| counts[rank] > 0).unwrap();
+            let last = records[rank].len() - HEAD_RECORD;
+            let most = ((counts[rank] - 1) % PARTIAL_POSITIONS + 1) as f32;
+            for (word, value) in [
+                (0, f32::NAN),
+                (HEAD_VALUES - 1, f32::INFINITY),
+                (7, f32::NEG_INFINITY),
+                (HEAD_VALUES, f32::NAN),
+                (HEAD_VALUES, f32::INFINITY),
+                (HEAD_VALUES, f32::NEG_INFINITY),
+                (HEAD_VALUES + 1, f32::NAN),
+                (HEAD_VALUES + 1, 0.99),
+                (HEAD_VALUES + 1, most + 0.01),
+            ] {
+                let mut bad = records.clone();
+                bad[rank][last + word] = value;
+                assert!(
+                    merged(&bad).is_none() && folded(&bad).is_none(),
+                    "{word}: {value}"
+                );
+            }
+            // Numbers whose sums overflow, inside one card or in the last merge alone.
+            if counts.iter().filter(|&&rows| rows > 0).count() > 1
+                || counts[rank] > PARTIAL_POSITIONS
+            {
+                let mut huge = records.clone();
+                for record in huge
+                    .iter_mut()
+                    .flat_map(|all| all.as_chunks_mut::<HEAD_RECORD>().0.iter_mut())
+                {
+                    record.fill(f32::MAX);
+                    record[HEAD_VALUES..].copy_from_slice(&[0., 1.]);
+                }
+                assert!(merged(&huge).is_none() && folded(&huge).is_none());
+            }
+            let mut short = records.clone();
+            short[rank].truncate(last);
+            assert!(merged(&short).is_none() && folded(&short).is_none());
+        }
+    }
+    let mut row = vec![0.; PARTIAL_HEADS * HEAD_VALUES];
+    let (none, one): (&[f32], &[f32]) = (&[], &[1.]);
+    for parts in [vec![], vec![(0, none), (0, none)], vec![(0, one)]] {
+        assert!(fold_row(&parts, &mut row).is_none());
+    }
+}
+
+/// The wide form against the plain one, on values that do not round alike in two steps.
+#[test]
+fn the_wide_blend_is_the_plain_one() {
+    let mut noise = Noise(0x9e1);
+    let weights = noise.row(100, 1.);
+    for weight in weights
+        .into_iter()
+        .chain([0., 1., f32::MIN_POSITIVE, 1e-42])
+    {
+        let values: [f32; HEAD_VALUES] = noise.row(HEAD_VALUES, 4.).try_into().unwrap();
+        let first: [f32; HEAD_VALUES] = noise.row(HEAD_VALUES, 4.).try_into().unwrap();
+        let (mut wide, mut plain) = (first, first);
+        blend(weight, &values, &mut wide);
+        blend_plain(weight, &values, &mut plain);
+        assert!(same(&wide, &plain));
+    }
+}
+
+/// Routes chosen on several threads are the shared ones, and a score that is no number is refused by both.
+#[test]
+fn a_routed_block_has_the_shared_order() {
+    let mut noise = Noise(0x90a7);
+    let bias = noise.row(NEMOCHONK_EXPERTS, 0.1);
+    let team = Team::lease();
+    for rows in [1, 3, 39, 77, 256] {
+        let mut scores = noise.row(rows * NEMOCHONK_EXPERTS, 4.);
+        let (weights, order) = route_block(&team, &scores, &bias, rows).unwrap();
+        let (want, known) = route_rows(&scores, &bias, TILE_TOKENS).unwrap();
+        assert!(order == known && same(weights.as_flattened(), want.as_flattened()));
+        scores[rows * NEMOCHONK_EXPERTS - 1] = f32::NAN;
+        assert!(route_block(&team, &scores, &bias, rows).is_none());
+        assert!(route_rows(&scores, &bias, TILE_TOKENS).is_none());
+    }
+    assert!(route_block(&team, &[], &bias, 0).is_none());
+    assert!(route_block(&team, &[0.; NEMOCHONK_EXPERTS], &bias, 2).is_none());
+}
+
+/// A routed block as two cards leave it: the shared rows cut in two, every other expert row on the second card.
+struct Split {
+    cards: [Picks; 2],
+    raw: [Vec<f32>; 2],
+    /// The expert rows by sorted position and the shared rows, as `routed_rows` takes them.
+    outputs: Vec<f32>,
+    shared: Vec<f32>,
+}
+
+fn made_split(noise: &mut Noise, rows: usize) -> Split {
+    let outputs = noise.row(rows * GATES * LATENT_WORDS, 1.);
+    let shared = noise.row(rows * STREAM_WORDS, 1.);
+    let mut cards = [Picks::default(), Picks::default()];
+    let mut raw = [Vec::new(), Vec::new()];
+    let cut = rows / 3;
+    for (rank, (card, raw)) in cards.iter_mut().zip(&mut raw).enumerate() {
+        card.shared = if rank == 0 { 0..cut } else { cut..rows };
+        raw.extend_from_slice(
+            &shared[card.shared.start * STREAM_WORDS..card.shared.end * STREAM_WORDS],
+        );
+        for position in (rank..rows * GATES).step_by(2) {
+            card.placed.push(position);
+            raw.extend_from_slice(&outputs[position * LATENT_WORDS..][..LATENT_WORDS]);
+        }
+        card.used = raw.len();
+    }
+    Split {
+        cards,
+        raw,
+        outputs,
+        shared,
+    }
+}
+
+/// The latent rows and the sums of a block, from the words its cards left. `expanded` stands for the last product.
+fn reduced(
+    team: &Team,
+    split: &Split,
+    (weights, order): (&[[f32; GATES]], &RoutedOrder),
+    gain: &[f32],
+    expanded: &[f32],
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let rows = weights.len();
+    let raw = split.raw.each_ref().map(Vec::as_slice);
+    // What an earlier block left in the buffers does not matter.
+    let mut shared = vec![f32::NAN; rows * STREAM_WORDS];
+    let mut latents = vec![f32::NAN; rows * LATENT_WORDS];
+    Landed::find(&split.cards, &raw, rows, order)?.reduce(
+        team,
+        weights,
+        gain,
+        &mut shared,
+        &mut latents,
+    )?;
+    add_rows(team, &mut shared, expanded)?;
+    Some((latents, shared))
+}
+
+/// Rows reduced where they landed have the bits of the shared reduction over sorted copies of them.
+#[test]
+fn a_reduction_in_place_is_the_shared_one() {
+    let mut noise = Noise(0x4ed);
+    let bias = noise.row(NEMOCHONK_EXPERTS, 0.1);
+    let gain = noise.row(LATENT_WORDS, 1.);
+    let team = Team::lease();
+    for rows in [1, 3, 8, 39, 77, 256] {
+        let scores = noise.row(rows * NEMOCHONK_EXPERTS, 4.);
+        let (weights, order) = route_rows(&scores, &bias, TILE_TOKENS).unwrap();
+        let split = made_split(&mut noise, rows);
+        let expanded = noise.row(rows * STREAM_WORDS, 1.);
+        let mut known = Vec::new();
+        let sums = routed_rows(
+            &weights,
+            &order,
+            &split.outputs,
+            &gain,
+            split.shared.clone(),
+            |latents| {
+                known = latents.to_vec();
+                Ok(expanded.clone())
+            },
+            || "refused",
+        );
+        let routes = (weights.as_slice(), &order);
+        let (latents, shared) = reduced(&team, &split, routes, &gain, &expanded).unwrap();
+        assert!(same(&latents, &known), "the latents of {rows} rows");
+        assert!(same(&shared, &sums.unwrap()), "the sums of {rows} rows");
+    }
+}
+
+/// The sum of a row runs in gate order. Picks in another order of the same values give other bits.
+#[test]
+fn a_row_is_summed_in_gate_order() {
+    let (mut large, mut opposite, small) = (
+        [1e20; LATENT_WORDS],
+        [-1e20; LATENT_WORDS],
+        [3.; LATENT_WORDS],
+    );
+    (large[0], opposite[0]) = (0., 0.);
+    let zero = [0.; LATENT_WORDS];
+    let mut picks = [&zero[..]; GATES];
+    (picks[0], picks[1], picks[2]) = (&large[..], &opposite[..], &small[..]);
+    let gain = [1.; LATENT_WORDS];
+    let kept = normalized_latent(&[1.; GATES], &picks, &gain).unwrap();
+    picks.swap(1, 2);
+    let lost = normalized_latent(&[1.; GATES], &picks, &gain).unwrap();
+    assert!(kept[1] > 0.9 && lost[1] == 0. && lost[0] > 0.);
+}
+
+/// A block whose picks do not fill it, or whose rows are no numbers, leaves no answer.
+#[test]
+fn a_block_with_a_missing_pick_is_refused() {
+    let mut noise = Noise(5);
+    let rows = 6;
+    let team = Team::lease();
+    let scores = noise.row(rows * NEMOCHONK_EXPERTS, 4.);
+    let (weights, order) = route_rows(&scores, &[0.; NEMOCHONK_EXPERTS], TILE_TOKENS).unwrap();
+    let gain = [1.; LATENT_WORDS];
+    let expanded = vec![0.5; rows * STREAM_WORDS];
+    let answers = |split: &Split, order: &RoutedOrder, gain: &[f32], expanded: &[f32]| {
+        let routes = (weights.as_slice(), order);
+        reduced(&team, split, routes, gain, expanded).is_some()
+    };
+    let refuses = |spoil: &dyn Fn(&mut Split)| {
+        let mut split = made_split(&mut Noise(6), rows);
+        spoil(&mut split);
+        !answers(&split, &order, &gain, &expanded)
+    };
+    assert!(!refuses(&|_| ()));
+    // One pick twice, one off the block, one card's words short, a shared row twice, a row no card ran.
+    assert!(refuses(
+        &|split| split.cards[1].placed[3] = split.cards[0].placed[3]
+    ));
+    assert!(refuses(&|split| split.cards[0].placed[3] = rows * GATES));
+    assert!(refuses(&|split| split.raw[1].truncate(1)));
+    assert!(refuses(&|split| split.cards[1].shared = 1..rows - 1));
+    assert!(refuses(&|split| split.cards[1].shared = 2..rows - 1));
+    // A word that is no number in the first and the last row of each card.
+    for rank in 0..2 {
+        assert!(refuses(&|split| split.raw[rank][0] = f32::NAN));
+        assert!(refuses(&|split| {
+            let last = split.raw[rank].len() - 1;
+            split.raw[rank][last] = f32::INFINITY;
+        }));
+    }
+    let split = made_split(&mut Noise(6), rows);
+    for change in [
+        |order: &mut RoutedOrder| order.slot_of[1] = order.slot_of[0],
+        |order: &mut RoutedOrder| order.slot_of[0] = u32::MAX,
+        |order: &mut RoutedOrder| order.order.swap(0, 1),
+        |order: &mut RoutedOrder| order.order.truncate(1),
+    ] {
+        let mut bad = order.clone();
+        change(&mut bad);
+        assert!(!answers(&split, &bad, &gain, &expanded));
+    }
+    assert!(!answers(&split, &order, &gain[1..], &expanded));
+    assert!(!answers(&split, &order, &gain, &expanded[1..]));
+    let mut huge = expanded.clone();
+    huge[rows * STREAM_WORDS - 1] = f32::INFINITY;
+    assert!(!answers(&split, &order, &gain, &huge));
+}
+
+#[test]
+fn a_team_keeps_the_rows_in_order() {
+    let team = Team::lease();
+    for rows in 0..70 {
+        let squares = (0..rows).map(|row| row * row).collect::<Vec<_>>();
+        assert_eq!(abreast(&team, rows, |row| row * row), Some(squares.clone()));
+        assert_eq!(abreast(&Alone, rows, |row| row * row), Some(squares));
+        let mut out = vec![0.; rows * 3];
+        let done = abreast_into(&team, &mut out, 3, |row, words| {
+            words.fill(row as f32);
+            Some(())
+        });
+        assert!(done.is_some() && out.iter().enumerate().all(|(i, &v)| v == (i / 3) as f32));
+        let refused = abreast_into(&team, &mut out, 3, |row, _| (row + 1 != rows).then_some(()));
+        assert_eq!(refused.is_none(), rows > 0);
+    }
+    assert!(abreast_into(&team, &mut [0.; 4], 3, |_, _| Some(())).is_none());
+    let mut words = vec![1.; 9 * STREAM_WORDS + 1];
+    assert!(finite_block(&team, &words) && finite_block(&team, &[]));
+    for place in [0, 5 * STREAM_WORDS, 9 * STREAM_WORDS] {
+        words[place] = f32::NAN;
+        assert!(!finite_block(&team, &words));
+        words[place] = 1.;
+    }
+}
+
+/// The exponents are `decay * softplus(alpha . x + bias)`, also where the exponential of the sum overflows.
+#[test]
+fn exponents_follow_the_softplus() {
+    let mut noise = Noise(0xdeca);
+    let alpha = noise.row(DECAYS * STREAM_WORDS, 0.05);
+    let mut bias = noise.row(DECAYS, 2.);
+    (bias[0], bias[1]) = (900., -900.);
+    let decay = noise.row(DECAYS, 2550.);
+    let decays = Decays::checked(alpha.clone(), bias.clone(), decay.clone()).unwrap();
+    let x = noise.row(STREAM_WORDS, 2.);
+    let got = decays.exponents(&x);
+    for (head, got) in got.into_iter().enumerate() {
+        let row = &alpha[head * STREAM_WORDS..][..STREAM_WORDS];
+        let sum = row
+            .iter()
+            .zip(&x)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b));
+        let z = sum.sum::<f64>() + f64::from(bias[head]);
+        let softplus = if z > 700. { z } else { z.exp().ln_1p() };
+        let want = f64::from(decay[head]) * softplus;
+        assert!(
+            (f64::from(got) - want).abs() <= want.abs() * 1e-6 + 1e-30,
+            "head {head}"
+        );
+    }
+    assert!(Decays::checked(alpha[1..].to_vec(), bias.clone(), decay.clone()).is_err());
+    bias[3] = f32::NAN;
+    assert!(Decays::checked(alpha, bias, decay).is_err());
+}
+
+/// A stored position is the shared E4M3 row over the key, the value and the normalized index.
+#[test]
+fn a_stored_position_is_the_shared_cache_row() {
+    let mut noise = Noise(0x5703);
+    let (gain, bias) = (noise.row(128, 1.), noise.row(128, 0.5));
+    let norm = IndexNorm::checked(gain.clone(), bias.clone()).unwrap();
+    for size in [0., 1e-6, 0.004, 3., 60.] {
+        let row = noise.row(640, size);
+        let (kept, index) = row.split_at(512);
+        let mean = index.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.;
+        let spread = index
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / 128.;
+        let mut want = kept.to_vec();
+        for ((&v, &gain), &bias) in index.iter().zip(&gain).zip(&bias) {
+            let unit = (f64::from(v) - mean) / (spread + 1e-6).sqrt();
+            want.push((unit * f64::from(gain) + f64::from(bias)) as f32);
+        }
+        let want = <[f32; 640]>::try_from(want).unwrap();
+        let got = norm.stored_row(&row[..256], &row[256..512], index);
+        assert_eq!(
+            got.unwrap(),
+            tenta_numerics::nano_cache::target_row(&want).unwrap()
+        );
+    }
+    let bad = [f32::NAN; 128];
+    assert!(norm.stored_row(&[0.; 256], &[0.; 256], &bad).is_none());
+    assert!(
+        norm.stored_row(&[0.; 255], &[0.; 256], &[0.; 128])
+            .is_none()
+    );
+    assert!(IndexNorm::checked(gain, bad.to_vec()).is_err());
+}
+
+/// The rows the host decodes, against the layouts of their GGUF types.
+#[test]
+fn stored_rows_decode_to_their_values() {
+    let decoder = |code: u32| StoredRowDecoder::of(code).unwrap().unwrap();
+    let mut out = [0.; 32];
+    let values: [f32; 32] = std::array::from_fn(|i| i as f32 * 0.25 - 3.);
+    let bytes = values.map(f32::to_le_bytes);
+    decoder(0).decode(bytes.as_flattened(), &mut out).unwrap();
+    assert!(same(&out, &values));
+    assert!(
+        decoder(0)
+            .decode(&bytes.as_flattened()[1..], &mut out)
+            .is_none()
+    );
+    // GGUF 30 stores the high two bytes of each IEEE binary32 value.
+    let bf = decoder(30);
+    bf.decode(&[0x80, 0x3f, 0, 0x3f, 0, 0xc0], &mut out[..3])
+        .unwrap();
+    assert_eq!(out[..3], [1., 0.5, -2.]);
+    assert!(bf.decode(&[0x80], &mut out[..1]).is_none());
+    for word in 0..=u16::MAX {
+        let [lo, hi] = word.to_le_bytes();
+        let wanted = f32::from_le_bytes([0, 0, lo, hi]);
+        assert_eq!(
+            bf.decode(&[lo, hi], &mut out[..1]).is_some(),
+            wanted.is_finite()
+        );
+        if wanted.is_finite() {
+            assert_eq!(out[0].to_bits(), wanted.to_bits());
+        }
+    }
+    // Q8_0: an FP16 scale, then 32 signed codes.
+    let codes: [i8; 32] = std::array::from_fn(|i| (i * 9) as i8);
+    let mut block = vec![0x00, 0x38];
+    block.extend(codes.map(|code| code as u8));
+    decoder(8).decode(&block, &mut out).unwrap();
+    assert!(same(&out, &codes.map(|code| f32::from(code) * 0.5)));
+    assert!(decoder(8).decode(&block[1..], &mut out).is_none());
+    // Q6_K: 128 bytes of low bits, 64 of high ones, 16 signed scales and an FP16 one, two blocks of it.
+    let mut noise = Noise(0x6b);
+    let mut stored = (0..420).map(|_| noise.next() as u8).collect::<Vec<_>>();
+    let mut want = Vec::new();
+    for block in stored.as_chunks_mut::<210>().0.iter_mut() {
+        block[208..].copy_from_slice(&[0x00, 0x38]);
+        for i in 0..256 {
+            let (half, part, lane) = (i / 128, i % 128 / 32, i % 32);
+            let low = (block[half * 64 + part % 2 * 32 + lane] >> (part / 2 * 4)) & 15;
+            let high = (block[128 + half * 32 + lane] >> (part * 2)) & 3;
+            let code = f32::from(low | (high << 4)) - 32.;
+            want.push(0.5 * f32::from(block[192 + i / 16] as i8) * code);
+        }
+    }
+    let mut out = vec![0.; 512];
+    decoder(14).decode(&stored, &mut out).unwrap();
+    assert!(out == want, "a sign of zero may differ, a value may not");
+    // The registry has the signs as well, under steps that are negative, subnormal, zero or no number.
+    let registered = Blocks::of("gguf-q6-k", 256, 210).unwrap();
+    for step in [
+        0x3800, 0xb8a7, 0x0001, 0x83ff, 0x0000, 0x8000, 0x7bff, 0x7e00,
+    ] {
+        for block in stored.as_chunks_mut::<210>().0.iter_mut() {
+            block[208..].copy_from_slice(&u16::to_le_bytes(step));
+        }
+        let number = decoder(14).decode(&stored, &mut out).is_some();
+        assert_eq!(number, step != 0x7e00);
+        if number {
+            let mut want = vec![0.; 512];
+            registered.decode(&stored, &mut want).unwrap();
+            assert!(same(&out, &want), "step {step:#x}");
+        }
+    }
+    assert!(decoder(14).decode(&stored[..419], &mut out).is_none());
+    for (code, bytes) in [(12, 144), (13, 176), (23, 136)] {
+        let mut out = [1.; 256];
+        decoder(code).decode(&vec![0; bytes], &mut out).unwrap();
+        assert_eq!(out, [0.; 256], "GGUF type {code}");
+        assert!(
+            decoder(code)
+                .decode(&vec![0; bytes + 1], &mut out)
+                .is_none()
+        );
+    }
+    assert!(StoredRowDecoder::of(21).unwrap().is_none());
+}
+
+/// A write that crosses copied ranges sends exactly their bytes on, wherever it was cut.
+#[test]
+fn a_copied_range_receives_every_byte_once() {
+    let twins = [(100..140, 0), (140..150, 256), (300..420, 512)];
+    let twins = twins.map(|(source, copy)| Twin { source, copy });
+    let source = (0..500u32).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>();
+    for cut in [1, 9, 64, 149, 500] {
+        let mut copies = vec![None; 640];
+        for (i, part) in source.chunks(cut).enumerate() {
+            for (bytes, to) in twin_parts(&twins, (i * cut) as u64, part.len() as u64) {
+                for (slot, &byte) in copies[to..].iter_mut().zip(&part[bytes]) {
+                    assert!(slot.replace(byte).is_none(), "a byte is copied twice");
+                }
+            }
+        }
+        for (i, copied) in copies.iter().enumerate() {
+            let of = twins.iter().find_map(|twin| {
+                let from = (i as u64).checked_sub(twin.copy)? + twin.source.start;
+                twin.source.contains(&from).then(|| source[from as usize])
+            });
+            assert_eq!(*copied, of, "byte {i} in cuts of {cut}");
+        }
+    }
+    assert!(twin_parts(&twins, 150, 150).is_empty() && twin_parts(&[], 0, 9).is_empty());
+}
+
+#[test]
+fn a_tensor_name_gives_its_layer_and_key() {
+    assert_eq!(
+        layer_key("output_norm.weight").unwrap(),
+        (NANO.layers, "output_norm.weight")
+    );
+    assert_eq!(
+        layer_key(&named(7, "indexer.k_norm.bias")).unwrap(),
+        (7, "indexer.k_norm.bias")
+    );
+    for bad in ["blk.40.ssm_a.weight", "blk.x.ssm_a.weight", "blk.7"] {
+        assert!(layer_key(bad).is_err(), "{bad}");
+    }
+}
+
+/// A file of the target's shapes: the experts in two types, everything else in a third.
+fn made_directory() -> Directory {
+    let stored = |code: u32, rows: usize, columns: usize| {
+        let storage = TileStorage::of(code).unwrap();
+        PlacedTensor {
+            span: 0,
+            offset: 0,
+            geometry: NanoRowGeometry {
+                ggml_type: code,
+                columns: columns as u64,
+                rows: rows as u64,
+                stride: (columns * storage.bytes / storage.elements) as u64,
+            },
+        }
+    };
+    let made = matrices()
+        .unwrap()
+        .into_iter()
+        .map(|(name, rows, columns)| {
+            let code = if name.ends_with("ffn_up_exps.weight") {
+                39
+            } else if name.ends_with("ffn_down_exps.weight") {
+                21
+            } else {
+                14
+            };
+            (name, stored(code, rows, columns))
+        });
+    let recurrent = (0..NANO.layers)
+        .filter(|&layer| nemochonk_branches(layer).is_some_and(|(sparse, _)| !sparse))
+        .flat_map(|layer| {
+            [TAPS, GAIN].map(|(key, rows, columns)| {
+                let name = named(layer, &format!("{key}.weight"));
+                (name, stored(0, rows, columns))
+            })
+        });
+    let vector = ("output_norm.weight".to_owned(), stored(0, 1, STREAM_WORDS));
+    Directory::made(made.chain(recurrent).chain([vector]))
+}
+
+fn cache_plan() -> [PrecisionRoleRepr; 2] {
+    [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
+        PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
+    })
+}
+
+/// The quote of one seat over two cards that have room for everything, for a file of the target's shapes.
+pub(crate) fn made_quote(positions: usize) -> NemochonkQuote {
+    let (directory, plan, arena) = (made_directory(), cache_plan(), vec![1 << 30, 3 << 28]);
+    let seat = NemochonkSeat {
+        positions,
+        requested: &plan,
+        effective: &plan,
+    };
+    let room = NemochonkAllowance {
+        cards: vec![u64::MAX; 2],
+        weights: None,
+        host: u64::MAX,
+    };
+    let price = Price::admitted(&directory, &arena, &seat, &room, 2).unwrap();
+    NemochonkQuote {
+        directory,
+        arena,
+        price,
+        positions,
+    }
+}
+
+/// A start is priced whole before it takes anything, and one byte less than its price refuses it.
+#[test]
+fn a_start_is_admitted_at_its_price_and_not_below_it() {
+    let (directory, plan) = (made_directory(), cache_plan());
+    let seat = |positions: usize| NemochonkSeat {
+        positions,
+        requested: &plan,
+        effective: &plan,
+    };
+    let price = Price::of(&directory, &[1 << 30, 3 << 28], &seat(SEAT_POSITIONS), 1).unwrap();
+    let [first, second] = price.cards.as_slice() else {
+        panic!("two cards");
+    };
+    // Only the types the matrices use have a table, on both cards.
+    for card in [first, second] {
+        assert_eq!(card.maps.keys().copied().collect::<Vec<_>>(), [14, 21]);
+    }
+    // The copies are the shared pairs of 28 layers, each matrix on a multiple of 256.
+    let copies = (0..NANO.layers)
+        .flat_map(|layer| SHARED_PAIR.map(|(key, ..)| named(layer, &format!("{key}.weight"))))
+        .filter_map(|name| directory.get(&name).ok())
+        .map(|stored| (stored.geometry.rows * stored.geometry.stride).next_multiple_of(256))
+        .sum::<u64>();
+    assert!(first.copies == 0 && (copies - 255..=copies).contains(&second.copies));
+    assert!(first.recurrence.iter().all(|&bytes| bytes > 0) && second.recurrence == [0; 3]);
+    // Eight sparse layers of 2,048 positions, half of them on each card.
+    assert_eq!(
+        first.sparse,
+        [8 * 1024 * 256, 8 * 1024 * 256, 8 * 1024 * 128]
+    );
+    assert_eq!(first.sparse, second.sparse);
+    let cards = [first.total().unwrap(), second.total().unwrap()];
+    let admits = |cards: &[u64], host: u64| {
+        let cards = cards.to_vec();
+        price
+            .admit(&NemochonkAllowance {
+                cards,
+                weights: None,
+                host,
+            })
+            .is_ok()
+    };
+    assert!(admits(&cards, price.host));
+    assert!(!admits(&[cards[0] - 1, cards[1]], price.host));
+    assert!(!admits(&[cards[0], cards[1] - 1], price.host));
+    assert!(!admits(&cards, price.host - 1) && !admits(&cards[..1], price.host));
+    // The parts a card is accounted by add up to its price, and a bound on its weights is one more limit.
+    let held = second.holding().unwrap();
+    assert_eq!(held.total().unwrap(), cards[1]);
+    assert_eq!(held.seat[..3], second.sparse);
+    assert_eq!(held.seat[3..], [0; 2]);
+    assert!(held.weights >= second.arena + second.copies && held.working > 0 && held.tables > 0);
+    let heaviest = first.holding().unwrap().weights.max(held.weights);
+    let bounded = |most: u64| {
+        price.admit(&NemochonkAllowance {
+            cards: cards.to_vec(),
+            weights: Some(most),
+            host: price.host,
+        })
+    };
+    assert!(bounded(heaviest).is_ok());
+    let short = bounded(heaviest - 1).unwrap_err();
+    assert_eq!(short.kind(), std::io::ErrorKind::OutOfMemory);
+    // A shorter seat holds fewer keys and values and the same buffers.
+    let short = Price::of(&directory, &[1 << 30, 3 << 28], &seat(17), 1).unwrap();
+    assert!(short.cards[0].sparse[0] < first.sparse[0] && short.host == price.host);
+    for positions in [0, SEAT_POSITIONS + 1] {
+        assert!(Price::of(&directory, &[1 << 30], &seat(positions), 1).is_err());
+    }
+    let half = [KV_CACHE_KEY].map(|role| {
+        PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
+    });
+    let seat = NemochonkSeat {
+        positions: 64,
+        requested: &half,
+        effective: &half,
+    };
+    assert!(Price::of(&directory, &[1 << 30], &seat, 1).is_err());
+}
+
+/// The heads of the recurrent layers go to every card that has room for its part of them, and a card without that
+/// room costs no start.
+#[test]
+fn the_recurrent_heads_go_where_there_is_room() {
+    let (directory, plan) = (made_directory(), cache_plan());
+    let seat = NemochonkSeat {
+        positions: SEAT_POSITIONS,
+        requested: &plan,
+        effective: &plan,
+    };
+    let arena = [1 << 30, 3 << 28];
+    let price = |stepping: usize| Price::of(&directory, &arena, &seat, stepping);
+    let (one, two) = (price(1).unwrap(), price(2).unwrap());
+    assert!(price(0).is_err() && price(3).is_err());
+    let heads = |price: &Price| {
+        price
+            .cards
+            .iter()
+            .map(|card| card.heads.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (heads(&one), heads(&two)),
+        (vec![0..24, 0..0], vec![0..12, 12..24])
+    );
+    // State and past rows are divided, not copied.
+    for part in 1..3 {
+        let whole = one.cards[0].recurrence[part];
+        assert_eq!(two.cards[0].recurrence[part], whole / 2);
+        assert_eq!(two.cards[1].recurrence[part], whole / 2);
+    }
+    // The first card packs the taps of its 12 heads in 32 layers: 704 channels a head, four words each.
+    assert_eq!(two.cards[0].copies, 32 * 12 * 704 * 16);
+    assert!(two.cards[1].copies > one.cards[1].copies + two.cards[0].copies);
+    assert_eq!(two.host, one.host);
+    let room = |price: &Price| {
+        price
+            .cards
+            .iter()
+            .map(|card| card.total().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let placed = |cards: &[u64], most: usize| {
+        let (cards, host) = (cards.to_vec(), one.host);
+        Price::admitted(
+            &directory,
+            &arena,
+            &seat,
+            &NemochonkAllowance {
+                cards,
+                weights: None,
+                host,
+            },
+            most,
+        )
+        .ok()
+    };
+    let (alone, shared) = (room(&one), room(&two));
+    // The second card's half of the readout is priced behind the heads, and only where it fits as well.
+    let wide = |price: &Price| price.clone().sharing_readout(&directory).unwrap();
+    let ample = [alone[0].max(shared[0]), alone[1].max(shared[1])];
+    let wider = room(&wide(&two))[1].max(room(&wide(&one))[1]);
+    assert!(wider > ample[1]);
+    assert_eq!(placed(&ample, 9).as_ref(), Some(&two));
+    assert_eq!(placed(&[ample[0], wider], 9), Some(wide(&two)));
+    assert_eq!(placed(&[ample[0], wider], 1), Some(wide(&one)));
+    let least = room(&wide(&one))[1];
+    assert_eq!(placed(&[ample[0], least - 1], 1).as_ref(), Some(&one));
+    let kept = placed(&[ample[0], shared[1] - 1], 2).unwrap();
+    assert_eq!(heads(&kept), heads(&one));
+    assert_eq!(placed(&[alone[0] - 1, shared[1] - 1], 2), None);
+}
+
+/// The second card's rows of the readout lie behind its other copies, and a lone card keeps the whole matrix.
+#[test]
+fn a_shared_readout_moves_no_other_copy() {
+    let (directory, plan) = (made_directory(), cache_plan());
+    let seat = NemochonkSeat {
+        positions: SEAT_POSITIONS,
+        requested: &plan,
+        effective: &plan,
+    };
+    let two = Price::of(&directory, &[1 << 30, 3 << 28], &seat, 2).unwrap();
+    let wide = two.clone().sharing_readout(&directory).unwrap();
+    assert_eq!(wide.cards[0], two.cards[0]);
+    let half = NANO.vocabulary / 2;
+    assert_eq!(wide.cards[1].readout, half..NANO.vocabulary);
+    let stride = directory.get("output.weight").unwrap().geometry.stride;
+    let place = two.cards[1].copies.next_multiple_of(256);
+    assert_eq!(wide.cards[1].copies, place + half as u64 * stride);
+    let (before, after) = (
+        two.cards[1].pieces(1).unwrap(),
+        wide.cards[1].pieces(1).unwrap(),
+    );
+    let names = |pieces: &[Piece]| {
+        let names = pieces.iter().map(|piece| piece.name.clone());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(names(&after)[..before.len()], names(&before));
+    assert_eq!(names(&after)[before.len()..], ["output.weight"]);
+    let one = Price::of(&directory, &[1 << 30], &seat, 1).unwrap();
+    assert_eq!(one.clone().sharing_readout(&directory).unwrap(), one);
+}
+
+/// A card copies what its heads read and nothing else, and the taps follow each other in its copies.
+#[test]
+fn a_card_copies_what_its_heads_read() {
+    let count = |rank: usize, heads: Range<usize>| pieces(rank, &heads).unwrap().len();
+    // 28 routed layers have a shared pair. A recurrent one has seven runs of taps, eleven of matrices and a gain.
+    assert_eq!((count(0, 0..24), count(0, 0..12)), (0, 32 * 7));
+    assert_eq!(
+        (count(1, 0..0), count(1, 12..24)),
+        (28 * 2, 28 * 2 + 32 * 19)
+    );
+    let directory = made_directory();
+    for (rank, heads) in [(0, 0..12), (1, 12..24), (1, 8..16), (5, 20..24)] {
+        let (mut end, mut taps) = (0, 0);
+        for piece in pieces(rank, &heads).unwrap() {
+            let (rows, columns) = piece.shape;
+            let stored = directory.shaped(&piece.name, rows, columns).unwrap();
+            assert!(!piece.rows.is_empty() && piece.rows.end <= rows);
+            let next = copy_end(end, stored, piece.rows.len()).unwrap();
+            let start = next - piece.rows.len() as u64 * stored.geometry.stride;
+            if piece.name.ends_with("ssm_conv1d.weight") {
+                assert!(taps % 7 == 0 || start == end, "{}", piece.name);
+                taps += 1;
+            }
+            end = next;
+        }
+        assert_eq!(taps, 32 * 7);
+    }
+}
+
+/// A tensor of another shape or of a type without a tile product is refused by its name.
+#[test]
+fn a_tensor_the_tiles_cannot_read_is_named() {
+    let directory = made_directory();
+    let name = named(3, "attn_q.weight");
+    let (stored, storage) = directory.matrix(&name, 4096, STREAM_WORDS).unwrap();
+    assert_eq!((storage.code, stored.geometry.rows), (14, 4096));
+    let refusal = |directory: &Directory, name: &str, rows: usize| {
+        let answer = directory.matrix(name, rows, STREAM_WORDS);
+        answer.map(|_| ()).unwrap_err().to_string()
+    };
+    assert!(refusal(&directory, &name, 4095).contains(&name));
+    assert!(refusal(&directory, "blk.3.none", 4096).contains("blk.3.none"));
+    let mut other = *stored;
+    other.geometry.ggml_type = 12;
+    let made = Directory::made([(name.clone(), other)]);
+    let refusal = refusal(&made, &name, 4096);
+    assert!(
+        refusal.contains(&name) && refusal.contains("type 12"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn buffers_and_copies_are_sized_as_they_are_mapped() {
+    let sizes = [0, 1, 4096, 4097].map(|bytes| mapped_bytes(bytes).unwrap());
+    assert_eq!(sizes, [0, 4096, 4096, 8192]);
+    assert!(mapped_bytes(u64::MAX).is_err());
+    let geometry = NanoRowGeometry {
+        ggml_type: 14,
+        columns: 256,
+        rows: 3,
+        stride: 210,
+    };
+    let stored = PlacedTensor {
+        span: 0,
+        offset: 0,
+        geometry,
+    };
+    let first = copy_end(0, &stored, 3).unwrap();
+    assert_eq!(
+        (first, copy_end(first, &stored, 2).unwrap()),
+        (630, 768 + 420)
+    );
+    assert!(copy_end(u64::MAX - 300, &stored, 3).is_err());
+    let counts = [0, 1, 2].map(|forward| residual_vectors(forward).len());
+    assert_eq!(counts, [4, 8, 10]);
+}
+
+/// Process isolation prevents another user of the global pool from warming it during admission.
+#[test]
+#[ignore = "requires a fresh process without other pool users"]
+fn cold_host_refusal_does_not_start_workers() {
+    use tenta_cpu_simd::WorkerPool;
+    let (directory, plan) = (made_directory(), cache_plan());
+    let seat = NemochonkSeat {
+        positions: SEAT_POSITIONS,
+        requested: &plan,
+        effective: &plan,
+    };
+    let arena = [1 << 30, 3 << 28];
+    assert!(!WorkerPool::global_started());
+    let cold = Price::of(&directory, &arena, &seat, 2).unwrap();
+    let mut limit = NemochonkAllowance {
+        cards: vec![u64::MAX; 2],
+        weights: None,
+        host: cold.host - 1,
+    };
+    assert!(Price::admitted(&directory, &arena, &seat, &limit, 2).is_err());
+    assert!(!WorkerPool::global_started());
+    limit.host += 1;
+    let admitted = Price::admitted(&directory, &arena, &seat, &limit, 2).unwrap();
+    assert_eq!(cold.host, admitted.host);
+    assert!(!WorkerPool::global_started());
+    let reservation = WorkerPool::global_reservation_bytes() as u64;
+    let actual = WorkerPool::global().held_bytes() as u64;
+    let warm = Price::admitted(&directory, &arena, &seat, &limit, 2).unwrap();
+    assert_eq!(cold.host - warm.host, reservation - actual);
+}

@@ -1,0 +1,1011 @@
+// =============================================================================
+// File: nemochonk_group31.rs
+// Description: NemoChonk Nano through the plugin tables on Metal: prompts through group 31 and decode steps through groups 15, 17 and 33 against the pinned texts and the CPU oracles, a row alone against the same row in a batch, and a seat's reset, bit for bit.
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib real_model_tests::nemochonk_nano_ -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+//! **A row has the same bits everywhere**: alone and in a batch, as a prompt's row and as a decode step. Two loads hold
+//! it, one whose plan names `lone-decode-row` (role 23), as the host's does for a decoder on this backend
+//! ([`oracle_tokens`]), and one whose plan leaves it out ([`rows_alone_in_a_batch_and_after_a_reset`]): the role orders
+//! nothing of this model. An engine that attended in `f32` for a lone decode row under it told another token at the
+//! sixtieth of an answer ([`the_sixtieth_row`]).
+//!
+//! **A load reads fifty gigabytes**, so a run gathers what does not hold and names all of it at its end ([`Report`]). A
+//! word that is refused where it should answer ends the run at once.
+//!
+//! Every rate printed here is this harness's, a diagnostic, taken without rest (`sustained`).
+
+use super::*;
+use sha2::{Digest, Sha256};
+use std::time::Instant;
+use tenta_device::plugin::error::PluginRefusal;
+use tenta_device::plugin::repr::{GreedyPickRepr, SeatAcquireRepr, precision_role};
+
+/// A file of the model beside five rows the external CPU oracle answered over it.
+#[derive(Debug)]
+struct Release {
+    /// The file, or the directory of a split pair, told by its length: reading it whole for a digest would double a
+    /// load.
+    file: &'static str,
+    bytes: u64,
+    /// Each row a vocabulary of logits and a hidden row, `f32` little-endian.
+    oracle: &'static str,
+    sha256: &'static str,
+    /// The tokens the oracle read, one a row.
+    inputs: [u32; 5],
+}
+
+const Q3_K_XL: Release = Release {
+    file: "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+    bytes: 49_906_151_968,
+    oracle: "whole/q3.bin",
+    sha256: "896c81ca0c4e49d8d43538f13f4233ef55b8413a654e0fb9d02512667863e662",
+    inputs: [1, 4559, 2487, 4514, 1046],
+};
+const MXFP4: Release = Release {
+    file: "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    bytes: 53_382_640_032,
+    oracle: "whole/mxfp4.bin",
+    sha256: "843b58ecaf1ef5746cf19de7ec53d18fedd242968f8f915bc62a9454f64bc041",
+    inputs: [1, 4559, 2487, 4514, 1046],
+};
+const Q4_K_XL: Release = Release {
+    file: "nano-pair",
+    bytes: 53_382_844_864,
+    oracle: "whole/split.bin",
+    sha256: "2123333e39b0fce2f915d5f08fc2c06fcd6c7791704e5bb1b6bf31340a61ba8c",
+    inputs: [1, 35_909, 21_410, 27_649, 27_983],
+};
+/// The least cosine to an oracle row, as the probes hold it.
+const NEAR: f64 = 0.95;
+/// How far an oracle row's best logit lies ahead of its second where its pick is held too. The oracle's caches and
+/// sums are not this engine's, so a row closer than this may pick the other one.
+const DECIDED: f32 = 0.5;
+
+const VOCABULARY: usize = 262_144;
+const HIDDEN: usize = 3_072;
+/// Positions a row attends to whole; the index picks the best ones beyond.
+const LIMIT: usize = 2_048;
+/// Tokens of one prompt call for one seat, the server's.
+const CHUNK: usize = 512;
+const SEATS: u32 = 4;
+/// Two extents of [`LIMIT`] positions a seat, so a text can cross the first one's end.
+const WINDOW: u64 = 4_096;
+/// `P`: four seats take 212 MB of it, a state and two extents each.
+const BUDGET: u64 = 512 << 20;
+/// Decode steps behind each prompt that is compared bit for bit.
+const STEPS: usize = 8;
+
+/// The greeting's prompt, and its answer up to and with the end token.
+const GREETING: [u32; 16] = [
+    1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 35909, 4,
+];
+const GREETING_ANSWERS: usize = 81;
+const GREETING_TEXT: &str = "2033d13a3d8719562c3380856a8349f79267f99379b337833c62910323229def";
+const END: u32 = 2;
+
+const PROMPT: [u32; 39] = [
+    1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 19089, 1263, 3779,
+    18798, 64674, 16702, 3309, 1263, 7356, 7301, 69481, 1327, 101_021, 1670, 1398, 1263, 72541,
+    45493, 1413, 168_563, 1263, 23650, 78986, 1046, 4,
+];
+const TEXT_ANSWERS: usize = 256;
+
+/// What the probes of this Mac answered behind a prompt of `tokens`. A text is the digest of its token ids.
+struct Pinned {
+    tokens: usize,
+    /// The digest of the first logits, each widened to `f64`.
+    logits: &'static str,
+    /// The first eight tokens, where they were pinned.
+    eight: Option<&'static str>,
+    /// 256 tokens.
+    text: &'static str,
+}
+
+/// The first is [`PROMPT`], the rest are [`extended`].
+const PINNED: [Pinned; 4] = [
+    Pinned {
+        tokens: 39,
+        logits: "5d8fbb317bac6d17f92516cbfbe84a7d986377ed162f7c618cfb9be418fec960",
+        eight: None,
+        text: "f80d9fd289ea77fa9c0eb7b18fd1e5c656766104c397ee302a04480c40cec875",
+    },
+    Pinned {
+        tokens: 256,
+        logits: "c38fdb925fcea7c56693b57998ff5237e58d7c6e680e5a93b4d06308004c2bf9",
+        eight: Some("ab9dae58bbb4aa74157183d1bfc756cb700470cdd1dc697c00b29916ad05ba4d"),
+        text: "093e00abe2634ffd69161c7ba9f83e7263897a5d693f4098c485d95744dfd647",
+    },
+    Pinned {
+        tokens: 1_024,
+        logits: "1c1e7372e34a4c8de00f7e06411953a0e9b1dfec141803a812f33a13c611f28c",
+        eight: Some("03f684bfeff2e6d31f654ae0c54499efd152ce403d83abbda39934dbee17711e"),
+        text: "ceb0b7b2ea22b0d89b8dca51f34aecff799df66785768e89aed1aec7abade782",
+    },
+    Pinned {
+        tokens: 1_792,
+        logits: "80d325473e8ee831da6f4779e00f396b69284c19962936a0a25169804c046ae6",
+        eight: Some("ab9dae58bbb4aa74157183d1bfc756cb700470cdd1dc697c00b29916ad05ba4d"),
+        text: "35eb2607c944ba321a6e8e2a80e776019125005c615f8190c7a554e75df6daae",
+    },
+];
+
+/// [`PROMPT`] with its middle repeated to `count` tokens, as the probes lengthen it.
+fn extended(count: usize) -> Vec<u32> {
+    let middle = PROMPT[14..38].iter().cycle().take(count - PROMPT.len());
+    let tokens = PROMPT[..14].iter().chain(middle).chain(&PROMPT[14..]);
+    let tokens: Vec<u32> = tokens.copied().collect();
+    assert_eq!(tokens.len(), count);
+    tokens
+}
+
+// ---- what a run found ---------------------------------------------------------------------------
+
+/// What held and what did not, named together at the end of a run.
+#[derive(Default)]
+struct Report {
+    held: usize,
+    broken: Vec<String>,
+}
+
+impl Report {
+    fn holds(&mut self, held: bool, what: impl FnOnce() -> String) {
+        if held {
+            self.held += 1;
+            return;
+        }
+        let what = what();
+        eprintln!("nano BROKEN {what}");
+        self.broken.push(what);
+    }
+
+    /// Holds `got` to the very bits of `wanted`.
+    fn same_row(&mut self, got: &[u8], wanted: &[u8], what: impl FnOnce() -> String) {
+        self.holds(got == wanted, || {
+            let (got, wanted) = (row_floats(got), row_floats(wanted));
+            let pairs = || got.iter().zip(&wanted);
+            let other = pairs().filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let most = pairs().map(|(a, b)| (a - b).abs()).fold(0_f32, f32::max);
+            format!(
+                "{}: {other} of {} logits have other bits, the furthest {most:e} away, picks {:?} and {:?}",
+                what(),
+                wanted.len(),
+                GreedyPickRepr::of_row(&got).chosen(),
+                GreedyPickRepr::of_row(&wanted).chosen()
+            )
+        });
+    }
+
+    /// Holds a word to a refusal as invalid.
+    fn refused<T>(&mut self, answer: PluginResult<T>, what: &str) {
+        let answer = answer.map(|_| ());
+        let invalid = matches!(
+            answer,
+            Err(PluginRefusal::PluginRefused {
+                status: Status::INVALID,
+                ..
+            })
+        );
+        self.holds(invalid, || format!("{what} answered {answer:?}"));
+    }
+
+    fn end(self, run: &str) {
+        eprintln!("nano {run} held={} broken={}", self.held, self.broken.len());
+        assert!(
+            self.broken.is_empty(),
+            "{run}: {} checks do not hold:\n{}",
+            self.broken.len(),
+            self.broken.join("\n")
+        );
+    }
+}
+
+/// The answer of a word that must not be refused.
+fn ran<T>(what: &str, answer: PluginResult<T>) -> T {
+    answer.unwrap_or_else(|refusal| panic!("{what}: {refusal:?}: {}", last_reason()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn text_digest(ids: &[u32]) -> String {
+    let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    hex(&Sha256::digest(&bytes))
+}
+
+/// The probes' digest of a row: every logit widened to `f64`, its bits little-endian.
+fn logits_digest(row: &[u8]) -> String {
+    let wide = row_floats(row).into_iter().map(f64::from);
+    let bytes: Vec<u8> = wide.flat_map(|x| x.to_bits().to_le_bytes()).collect();
+    hex(&Sha256::digest(&bytes))
+}
+
+/// The greedy pick of a row, whose every logit is finite.
+fn pick(row: &[u8]) -> u32 {
+    let row = row_floats(row);
+    assert!(
+        row.iter().all(|logit| logit.is_finite()),
+        "a row with a logit that is no number: {}",
+        last_reason()
+    );
+    GreedyPickRepr::of_row(&row).token
+}
+
+/// How near a row lies to its control.
+struct Near {
+    cosine: f64,
+    /// Each one's pick is among the other's best five.
+    in_five: bool,
+}
+
+impl Near {
+    fn of(own: &[f32], wanted: &[f32]) -> Self {
+        assert_eq!(own.len(), wanted.len());
+        let dot = |a: &[f32], b: &[f32]| -> f64 {
+            let pairs = a.iter().zip(b);
+            pairs.map(|(a, b)| f64::from(*a) * f64::from(*b)).sum()
+        };
+        let best = |row: &[f32]| {
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            let down = |a: &usize, b: &usize| row[*b].total_cmp(&row[*a]).then(a.cmp(b));
+            order.select_nth_unstable_by(5, down);
+            order.truncate(5);
+            order.sort_unstable_by(down);
+            order
+        };
+        let (mine, theirs) = (best(own), best(wanted));
+        Self {
+            cosine: dot(own, wanted) / (dot(own, own) * dot(wanted, wanted)).sqrt(),
+            in_five: mine.contains(&theirs[0]) && theirs.contains(&mine[0]),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.cosine >= NEAR && self.in_five
+    }
+}
+
+/// The oracle's logits over `release`, a row an input.
+fn oracle_rows(release: &Release) -> Vec<Vec<f32>> {
+    let path = PathBuf::from(tenta_test_models::path(release.oracle));
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|error| panic!("the CPU oracle's rows at {}: {error}", path.display()));
+    assert_eq!(
+        hex(&Sha256::digest(&bytes)),
+        release.sha256,
+        "{} is another oracle",
+        path.display()
+    );
+    let rows = row_floats(&bytes);
+    let rows = rows.chunks(VOCABULARY + HIDDEN);
+    rows.map(|row| row[..VOCABULARY].to_vec()).collect()
+}
+
+// ---- the model and its seats --------------------------------------------------------------------
+
+fn model(release: &Release) -> PathBuf {
+    let path = PathBuf::from(tenta_test_models::path(release.file));
+    let length = if path.is_dir() {
+        let members = std::fs::read_dir(&path).expect("the pair's directory");
+        members
+            .map(|member| member.and_then(|member| std::fs::metadata(member.path())))
+            .map(|member| member.map(|file| file.len()))
+            .sum()
+    } else {
+        std::fs::metadata(&path).map(|file| file.len())
+    };
+    assert!(
+        length.as_ref().is_ok_and(|&own| own == release.bytes),
+        "the real-model test needs the {} bytes of {}: {length:?}",
+        release.bytes,
+        path.display()
+    );
+    path
+}
+
+/// The model bound under one budget as the server binds it, with [`SEATS`] seats taken. `lone` names `lone-decode-row`.
+fn open(path: &Path, lone: bool) -> Stepping {
+    let native = |role, parameters| {
+        PrecisionRoleRepr::request(
+            role,
+            PrecisionRoleRepr::REQUIRED,
+            PrecisionRoleRepr::NATIVE,
+            parameters,
+        )
+    };
+    let mut plan = fp8_cache_plan();
+    plan.push(native(precision_role::POOL_ACCOUNTING, [1, 0, 0, 0]));
+    if lone {
+        plan.push(native(precision_role::LONE_DECODE_ROW, [0; 4]));
+    }
+    let started = Instant::now();
+    let mut stepping = Stepping::open_seated_planned(
+        path,
+        Seating::OneBudgetWindowed {
+            seats: SEATS,
+            bytes: BUDGET,
+            window: WINDOW,
+        },
+        &plan,
+    );
+    assert_eq!(stepping.row_bytes, VOCABULARY * 4);
+    assert!(
+        stepping
+            .plan_answers
+            .iter()
+            .all(PrecisionRoleRepr::honoured),
+        "{:?}",
+        stepping.plan_answers
+    );
+    for slot in 0..SEATS {
+        assert_eq!(acquired(&mut stepping), slot, "the lowest free id");
+    }
+    eprintln!(
+        "nano lone_decode_row={lone} loaded_and_seated_s={:.1}",
+        started.elapsed().as_secs_f64()
+    );
+    stepping
+}
+
+fn acquired(stepping: &mut Stepping) -> u32 {
+    let workspace = stepping.seat(0);
+    let taken = ran("a seat", stepping.adapter.acquire_seat(&workspace));
+    assert_eq!(taken.exhausted, SeatAcquireRepr::EXHAUSTED_NONE);
+    taken.seat
+}
+
+/// The blocks of sixteen positions `slot` holds.
+fn held(stepping: &mut Stepping, slot: u32) -> u64 {
+    let seat = stepping.seat(slot);
+    let (capacity, _) = ran(
+        "a seat's figures",
+        stepping.adapter.get_seat_capacity(&seat),
+    );
+    capacity.held_blocks
+}
+
+// ---- requests -----------------------------------------------------------------------------------
+
+/// `tokens` on `slot` from position zero through group 31, `cut` tokens a call: the row of the last one.
+fn prompt(stepping: &mut Stepping, slot: u32, tokens: &[u32], cut: usize) -> Vec<u8> {
+    let end = tokens.len() as u64;
+    let mut first = 0;
+    let mut answered = Vec::new();
+    for part in tokens.chunks(cut) {
+        let next = first + part.len() as u64;
+        let call = [(slot, next == end, first, part.to_vec())];
+        answered = ran(
+            "a prompt chunk",
+            stepping.prefill_rows_ending(&call, &[Some(end)]),
+        );
+        first = next;
+    }
+    answered.pop().expect("the row of the deciding chunk")
+}
+
+/// One decode step alone in its call.
+fn step(stepping: &mut Stepping, slot: u32, token: u32, position: usize) -> Vec<u8> {
+    let mut rows = ran(
+        "a lone decode step",
+        stepping.rows_of(&[(slot, token, position as u64)]),
+    );
+    rows.pop().expect("a row a step")
+}
+
+/// One request on its own: its prompt's row, then a row a decode step, and the greedy token of each.
+struct Alone {
+    prompt: Vec<u32>,
+    rows: Vec<Vec<u8>>,
+    picks: Vec<u32>,
+}
+
+impl Alone {
+    fn of(stepping: &mut Stepping, slot: u32, tokens: &[u32], steps: usize) -> Self {
+        let mut rows = vec![prompt(stepping, slot, tokens, CHUNK)];
+        let mut picks = vec![pick(&rows[0])];
+        for at in 0..steps {
+            let row = step(stepping, slot, picks[at], tokens.len() + at);
+            picks.push(pick(&row));
+            rows.push(row);
+        }
+        Self {
+            prompt: tokens.to_vec(),
+            rows,
+            picks,
+        }
+    }
+
+    /// Decode step `at` on `slot`, with the token this request gave it.
+    fn step(&self, slot: u32, at: usize) -> (u32, u32, u64) {
+        (slot, self.picks[at], (self.prompt.len() + at) as u64)
+    }
+
+    /// Asks the same again on `slot`, its prompt cut every `cut` tokens, and holds every row.
+    fn again(
+        &self,
+        stepping: &mut Stepping,
+        report: &mut Report,
+        slot: u32,
+        cut: usize,
+        what: &str,
+    ) {
+        let name = |row: &str| format!("{what}, prompt of {}, {row}", self.prompt.len());
+        let row = prompt(stepping, slot, &self.prompt, cut);
+        report.same_row(&row, &self.rows[0], || name("its row"));
+        for at in 0..self.rows.len() - 1 {
+            let mut rows = ran(
+                "a lone decode step",
+                stepping.rows_of(&[self.step(slot, at)]),
+            );
+            let row = rows.pop().expect("a row a step");
+            report.same_row(&row, &self.rows[at + 1], || name(&format!("step {at}")));
+        }
+    }
+}
+
+/// The prompts of `asked` at once, request `i` on `seats[i]`: a chunk of every one that is not through, a call. Answers
+/// their rows.
+fn prompts_together(stepping: &mut Stepping, asked: &[&Alone], seats: &[u32]) -> Vec<Vec<u8>> {
+    let mut rows = vec![Vec::new(); asked.len()];
+    let longest = asked.iter().map(|one| one.prompt.len()).max();
+    for first in (0..longest.unwrap_or(0)).step_by(CHUNK) {
+        let (mut chunks, mut ends, mut deciding) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, (one, &slot)) in asked.iter().zip(seats).enumerate() {
+            let left = one.prompt.get(first..).unwrap_or(&[]);
+            if left.is_empty() {
+                continue;
+            }
+            let part = &left[..left.len().min(CHUNK)];
+            let decides = part.len() == left.len();
+            if decides {
+                deciding.push(at);
+            }
+            chunks.push((slot, decides, first as u64, part.to_vec()));
+            ends.push(Some(one.prompt.len() as u64));
+        }
+        let answered = ran(
+            "a call of several prompts",
+            stepping.prefill_rows_ending(&chunks, &ends),
+        );
+        for (at, row) in deciding.into_iter().zip(answered) {
+            rows[at] = row;
+        }
+    }
+    rows
+}
+
+/// Decode step `at` of every request in one call, through group 15 or group 17 by turns and the seats in either order.
+/// Answers the rows in the order of `asked`.
+fn steps_together(
+    stepping: &mut Stepping,
+    asked: &[&Alone],
+    seats: &[u32],
+    at: usize,
+) -> Vec<Vec<u8>> {
+    let steps = asked
+        .iter()
+        .zip(seats)
+        .map(|(one, &slot)| one.step(slot, at));
+    let mut steps: Vec<_> = steps.collect();
+    let backwards = at % 2 == 1;
+    if backwards {
+        steps.reverse();
+    }
+    let answered = if at % 4 < 2 {
+        stepping.rows_of(&steps)
+    } else {
+        stepping.batched(&steps)
+    };
+    let mut rows = ran("a batch of decode steps", answered);
+    if backwards {
+        rows.reverse();
+    }
+    rows
+}
+
+/// Every request of `asked` at once, held to its rows alone.
+fn together(stepping: &mut Stepping, report: &mut Report, asked: &[&Alone], seats: &[u32]) {
+    let name = |one: &Alone, row: &str| {
+        let (tokens, count) = (one.prompt.len(), asked.len());
+        format!("one of {count} on seats {seats:?}, prompt of {tokens}, {row}")
+    };
+    let rows = prompts_together(stepping, asked, seats);
+    for (row, one) in rows.iter().zip(asked) {
+        report.same_row(row, &one.rows[0], || name(one, "its row"));
+    }
+    let steps = asked.iter().map(|one| one.rows.len() - 1).min();
+    for at in 0..steps.unwrap_or(0) {
+        let rows = steps_together(stepping, asked, seats, at);
+        for (row, one) in rows.iter().zip(asked) {
+            report.same_row(row, &one.rows[at + 1], || name(one, &format!("step {at}")));
+        }
+    }
+}
+
+/// A greedy text through the words a server calls, whose decode steps answer a pick and no row.
+struct Told {
+    row: Vec<u8>,
+    ids: Vec<u32>,
+}
+
+fn tell(
+    stepping: &mut Stepping,
+    slot: u32,
+    tokens: &[u32],
+    answers: usize,
+    end: Option<u32>,
+) -> Told {
+    let started = Instant::now();
+    let row = prompt(stepping, slot, tokens, CHUNK);
+    let prompt_s = started.elapsed().as_secs_f64();
+    let mut token = pick(&row);
+    let mut ids = vec![token];
+    let started = Instant::now();
+    while ids.len() < answers && Some(token) != end {
+        let at = (tokens.len() + ids.len() - 1) as u64;
+        let (_, picks) = ran(
+            "a greedy decode step",
+            stepping.greedy_of(&[(slot, token, at)], &[1]),
+        );
+        token = picks[0]
+            .chosen()
+            .unwrap_or_else(|| panic!("a row with no number at {at}: {}", last_reason()));
+        ids.push(token);
+    }
+    let decode_s = started.elapsed().as_secs_f64();
+    let steps = ids.len() - 1;
+    eprintln!(
+        "nano told prompt={} prompt_ms={:.1} prompt_tokens_a_s={:.1} decode_steps={steps} decode_ms_a_step={:.2} \
+         (harness diagnostic, sustained)",
+        tokens.len(),
+        prompt_s * 1e3,
+        tokens.len() as f64 / prompt_s,
+        decode_s * 1e3 / steps.max(1) as f64
+    );
+    Told { row, ids }
+}
+
+impl Told {
+    /// Holds the first tokens of the text to a digest.
+    fn holds(&self, report: &mut Report, tokens: usize, answers: usize, digest: &str) {
+        let ids = self.ids.get(..answers).unwrap_or(&self.ids);
+        let own = text_digest(ids);
+        report.holds(own == digest, || {
+            format!("prompt of {tokens}: {answers} tokens pinned as {digest}, told {own}: {ids:?}")
+        });
+    }
+}
+
+/// The greeting and the pinned texts, all on seat 0, so each one starts over on what the last one left. `text` is how
+/// many answers each pinned text is told to.
+fn tell_the_pinned(stepping: &mut Stepping, report: &mut Report, text: impl Fn(&Pinned) -> usize) {
+    let greeting = tell(stepping, 0, &GREETING, 2 * GREETING_ANSWERS, Some(END));
+    report.holds(greeting.ids.len() == GREETING_ANSWERS, || {
+        format!("the greeting's answer has {} tokens", greeting.ids.len())
+    });
+    greeting.holds(report, GREETING.len(), GREETING_ANSWERS, GREETING_TEXT);
+    for pinned in &PINNED {
+        let told = tell(stepping, 0, &extended(pinned.tokens), text(pinned), None);
+        let own = logits_digest(&told.row);
+        report.holds(own == pinned.logits, || {
+            format!(
+                "prompt of {}: its logits are {own}, the probe's {}",
+                pinned.tokens, pinned.logits
+            )
+        });
+        if let Some(eight) = pinned.eight {
+            told.holds(report, pinned.tokens, 8, eight);
+        }
+        if told.ids.len() == TEXT_ANSWERS {
+            told.holds(report, pinned.tokens, TEXT_ANSWERS, pinned.text);
+        }
+    }
+}
+
+/// The oracle's five tokens on both roads: each one a prompt chunk of its own, then two as a prompt and three decoded.
+fn hold_to_the_oracle(
+    stepping: &mut Stepping,
+    report: &mut Report,
+    inputs: &[u32; 5],
+    oracle: &[Vec<f32>],
+) {
+    let mut compare = |road: &str, at: usize, row: &[u8]| {
+        let own = pick(row);
+        let near = Near::of(&row_floats(row), &oracle[at]);
+        let wanted = GreedyPickRepr::of_row(&oracle[at]).token;
+        let best = oracle[at][wanted as usize];
+        let others = (0_u32..).zip(&oracle[at]).filter(|&(id, _)| id != wanted);
+        let ahead = best - others.map(|(_, &logit)| logit).fold(f32::MIN, f32::max);
+        eprintln!(
+            "nano oracle road={road} row={at} cosine={:.8} pick={own} the oracle's={wanted} ahead={ahead:.3}",
+            near.cosine
+        );
+        report.holds(near.holds(), || {
+            format!("{road}, oracle row {at}: cosine {:.8}", near.cosine)
+        });
+        if ahead >= DECIDED {
+            report.holds(own == wanted, || {
+                format!("{road}, oracle row {at}: picks {own}, not {wanted}")
+            });
+        }
+    };
+    for (at, &token) in inputs.iter().enumerate() {
+        let call = [(0, true, at as u64, vec![token])];
+        let rows = ran("an oracle token", stepping.prefill_rows(&call));
+        compare("prompt", at, &rows[0]);
+    }
+    let row = prompt(stepping, 0, &inputs[..2], CHUNK);
+    compare("decode", 1, &row);
+    for (at, &token) in inputs.iter().enumerate().skip(2) {
+        let row = step(stepping, 0, token, at);
+        compare("decode", at, &row);
+    }
+}
+
+/// Four prompts of other lengths: inside a pass, over the edge of one, and over the edge of a call.
+fn four_prompts() -> [Vec<u32>; 4] {
+    [
+        GREETING.to_vec(),
+        PROMPT.to_vec(),
+        extended(300),
+        extended(700),
+    ]
+}
+
+/// The decode row of `one` behind its prompt on seat 0, marked as such in a group 31 call that begins with the prompt
+/// of `beside` on seat 1. Answers the prompt's row and the decode row.
+fn marked_beside_a_prompt(
+    stepping: &mut Stepping,
+    one: &Alone,
+    beside: &Alone,
+) -> (Vec<u8>, Vec<u8>) {
+    prompt(stepping, 0, &one.prompt, CHUNK);
+    let (slot, token, at) = one.step(0, 0);
+    let call = [
+        (1, true, 0, beside.prompt.clone()),
+        (slot, true, at, vec![token]),
+    ];
+    let rows = ran(
+        "a prompt beside a decode row",
+        stepping.prefill_rows_marked(&call, &[], &[false, true]),
+    );
+    let [prompt, decode] = <[Vec<u8>; 2]>::try_from(rows).expect("two deciding chunks");
+    (prompt, decode)
+}
+
+// ---- under lone-decode-row ----------------------------------------------------------------------
+
+/// **The pinned texts and the oracle's rows under `lone-decode-row`**, which orders nothing of this model:
+/// - the oracle's five rows, as prompt chunks and as decode steps;
+/// - the greeting to its end token and 256 tokens behind 39, 256, 1,024 and 1,792;
+/// - the row whose best two logits lie closest, alone and in a batch;
+/// - lone rows twice, and in a batch of four, bit for bit.
+///
+/// **Mutation:** give a lone decode row a sum of another order or another width: the 39-token text and the sixtieth row
+/// differ, and every lone row from its batch's.
+pub(super) fn oracle_tokens() {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let (path, oracle) = (model(&Q3_K_XL), oracle_rows(&Q3_K_XL));
+    let mut stepping = open(&path, true);
+    let mut report = Report::default();
+
+    hold_to_the_oracle(&mut stepping, &mut report, &Q3_K_XL.inputs, &oracle);
+    tell_the_pinned(&mut stepping, &mut report, |_| TEXT_ANSWERS);
+    the_sixtieth_row(&mut stepping, &mut report);
+
+    let prompts = four_prompts();
+    let alone = prompts
+        .each_ref()
+        .map(|tokens| Alone::of(&mut stepping, 0, tokens, STEPS));
+    for one in &alone {
+        one.again(&mut stepping, &mut report, 2, CHUNK, "a lone request twice");
+    }
+    together(&mut stepping, &mut report, &alone.each_ref(), &[0, 1, 2, 3]);
+
+    drop(stepping);
+    executor::reset();
+    report.end("oracle_tokens");
+}
+
+/// **The row behind 59 answers of [`PROMPT`]**, whose best two tokens lie 2e-5 apart: an error of one part in a million
+/// tells the other one, and every token behind it. It is held to both tokens, and to its bits in a batch.
+fn the_sixtieth_row(stepping: &mut Stepping, report: &mut Report) {
+    const BEST: [u32; 2] = [1413, 1046];
+    let one = Alone::of(stepping, 0, &PROMPT, 59);
+    let row = row_floats(&one.rows[59]);
+    let mut order: Vec<u32> = (0..VOCABULARY as u32).collect();
+    order.sort_unstable_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+    let apart = row[order[0] as usize] - row[order[1] as usize];
+    eprintln!("nano sixtieth row best={:?} apart={apart:e}", &order[..2]);
+    report.holds(order[..2] == BEST && apart < 1e-4, || {
+        format!(
+            "the sixtieth row's best are {:?}, {apart:e} apart",
+            &order[..2]
+        )
+    });
+    together(stepping, report, &[&one, &one], &[1, 3]);
+}
+
+// ---- the other quantizations ---------------------------------------------------------------------
+
+/// The IQ2 file mixes four routed weight encodings and IQ4_XS dense projections.
+pub(super) fn iq2_xxs_against_its_oracle() {
+    against_its_oracle(&Release {
+        file: "whole/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+        bytes: 26_760_020_512,
+        oracle: "whole/iq2.bin",
+        sha256: "e8de710474e2eecb62735057b9c28bd3ef83cdbdb4072ed5d1db37408d4e6136",
+        inputs: [1, 4559, 2487, 4514, 1046],
+    });
+}
+
+/// **The MXFP4 file against its own oracle**: its experts are `MXFP4`, its other matrices `Q8_0`.
+pub(super) fn mxfp4_against_its_oracle() {
+    against_its_oracle(&MXFP4);
+}
+
+/// **The split pair of UD-Q4_K_XL against its own oracle**: a model of two files.
+pub(super) fn q4_k_xl_against_its_oracle() {
+    against_its_oracle(&Q4_K_XL);
+}
+
+/// The oracle's rows on both roads, the greeting told to its end token, and two requests alone and together, bit for
+/// bit. No text of these files is pinned: the oracle's rows are what they are held to.
+fn against_its_oracle(release: &Release) {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let (path, oracle) = (model(release), oracle_rows(release));
+    let mut stepping = open(&path, true);
+    let mut report = Report::default();
+    hold_to_the_oracle(&mut stepping, &mut report, &release.inputs, &oracle);
+
+    let told = tell(&mut stepping, 0, &GREETING, TEXT_ANSWERS, Some(END));
+    eprintln!("nano greeting ids={:?}", told.ids);
+    report.holds(told.ids.last() == Some(&END), || {
+        format!("the greeting's answer does not end in {TEXT_ANSWERS} tokens")
+    });
+
+    let alone = [GREETING.to_vec(), extended(300)]
+        .map(|tokens| Alone::of(&mut stepping, 0, &tokens, STEPS));
+    together(&mut stepping, &mut report, &alone.each_ref(), &[2, 1]);
+    drop(stepping);
+    executor::reset();
+    report.end(release.file);
+}
+
+// ---- one order for every row --------------------------------------------------------------------
+
+/// **A row's bits are its own** where the plan leaves `lone-decode-row` out: alone, beside one or three others, on any
+/// seat, in any order, through groups 15, 17, 31 and 33, however the prompt is cut, as a prompt's row and as a decode
+/// step, on both sides of 2,048 positions, and after every kind of reset. The probes' texts are held as well.
+///
+/// **Mutation:** leave the state or the convolution history of a seat as it was when the seat starts over: the rows
+/// behind a reset differ. Take the place of a step in its call for its seat: the reversed calls differ.
+pub(super) fn rows_alone_in_a_batch_and_after_a_reset() {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let mut stepping = open(&model(&Q3_K_XL), false);
+    let mut report = Report::default();
+
+    // the other load tells all of them to the end
+    tell_the_pinned(&mut stepping, &mut report, |pinned| {
+        if pinned.eight.is_some() {
+            8
+        } else {
+            TEXT_ANSWERS
+        }
+    });
+
+    let prompts = four_prompts();
+    let alone = prompts
+        .each_ref()
+        .map(|tokens| Alone::of(&mut stepping, 0, tokens, STEPS));
+    let asked = alone.each_ref();
+    let [greeting, short, middle, long] = asked;
+    together(&mut stepping, &mut report, &asked, &[0, 1, 2, 3]);
+    together(&mut stepping, &mut report, &asked, &[2, 3, 1, 0]);
+    together(&mut stepping, &mut report, &[long, short], &[3, 1]);
+    picks_are_the_rows(&mut stepping, &mut report, &asked);
+
+    let (prompt, decode) = marked_beside_a_prompt(&mut stepping, short, greeting);
+    report.same_row(&prompt, &greeting.rows[0], || {
+        "a prompt beside a decode row".to_owned()
+    });
+    report.same_row(&decode, &short.rows[1], || {
+        "a decode row beside a prompt".to_owned()
+    });
+
+    // passes end at multiples of 256, so these cuts make passes of other lengths, and the steps read what they left
+    for cut in [256, 128, 100, 37] {
+        let what = format!("cut every {cut} tokens");
+        middle.again(&mut stepping, &mut report, 1, cut, &what);
+    }
+    short.again(&mut stepping, &mut report, 1, 1, "a token a call");
+
+    a_step_is_a_prompts_row(&mut stepping, &mut report, long);
+    resets(&mut stepping, &mut report, short, middle, long);
+    refusals(&mut stepping, &mut report, short);
+
+    // the last positions the attention reads whole and the first ones the index picks for
+    let crossing = Alone::of(&mut stepping, 0, &extended(LIMIT - 2), 4);
+    together(
+        &mut stepping,
+        &mut report,
+        &[middle, &crossing, short],
+        &[0, 3, 1],
+    );
+    a_step_is_a_prompts_row(&mut stepping, &mut report, &crossing);
+    drop(stepping);
+    executor::reset();
+    report.end("rows_alone_in_a_batch_and_after_a_reset");
+}
+
+/// The last decode step of `one` as the last row of a prompt, which is attended for among other rows.
+fn a_step_is_a_prompts_row(stepping: &mut Stepping, report: &mut Report, one: &Alone) {
+    let steps = one.rows.len() - 1;
+    let whole = [&one.prompt[..], &one.picks[..steps]].concat();
+    let row = prompt(stepping, 2, &whole, CHUNK);
+    report.same_row(&row, &one.rows[steps], || {
+        format!("position {} as a prompt's row", whole.len() - 1)
+    });
+}
+
+/// Group 33's records are the picks of the rows: of the prompts in one call, then of a step behind each.
+fn picks_are_the_rows(stepping: &mut Stepping, report: &mut Report, asked: &[&Alone; 4]) {
+    // the prompts one call holds whole
+    let chunks: Vec<_> = (0_u32..)
+        .zip(asked)
+        .filter(|(_, one)| one.prompt.len() <= CHUNK)
+        .map(|(slot, one)| (slot, true, 0, one.prompt.clone()))
+        .collect();
+    let (_, picks) = ran(
+        "greedy prompts",
+        stepping.prefill_greedy_of(&chunks, &vec![1; chunks.len()]),
+    );
+    let steps: Vec<_> = chunks
+        .iter()
+        .map(|chunk| asked[chunk.0 as usize].step(chunk.0, 0))
+        .collect();
+    let (_, stepped) = ran(
+        "a greedy batch",
+        stepping.greedy_of(&steps, &vec![1; steps.len()]),
+    );
+    for (row, picks) in [picks, stepped].iter().enumerate() {
+        report.holds(picks.len() == chunks.len(), || {
+            format!(
+                "{} greedy records for {} entries",
+                picks.len(),
+                chunks.len()
+            )
+        });
+        for (chunk, own) in chunks.iter().zip(picks) {
+            let wanted = GreedyPickRepr::of_row(&row_floats(&asked[chunk.0 as usize].rows[row]));
+            report.holds(*own == wanted, || {
+                format!(
+                    "the greedy record of seat {} row {row}: {own:?}, not {wanted:?}",
+                    chunk.0
+                )
+            });
+        }
+    }
+}
+
+/// The ways a seat starts over.
+#[derive(Clone, Copy, Debug)]
+enum Reset {
+    /// A prompt from position zero over whatever the seat holds.
+    Restart,
+    Truncate,
+    Release,
+    /// The id given back and taken again.
+    Retire,
+}
+
+fn reset(stepping: &mut Stepping, slot: u32, way: Reset) {
+    let seat = stepping.seat(slot);
+    match way {
+        Reset::Restart => return,
+        Reset::Truncate => {
+            ran("a cut to zero", stepping.adapter.truncate_seat(&seat, 0));
+        }
+        Reset::Release => ran("a release", stepping.adapter.release_seat(&seat)),
+        Reset::Retire => {
+            // an id that holds positions is not given back
+            ran("a release", stepping.adapter.release_seat(&seat));
+            ran("a retirement", stepping.adapter.retire_seat(&seat));
+            assert_eq!(acquired(stepping), slot, "the one free id");
+        }
+    }
+    assert_eq!(held(stepping, slot), 0, "{way:?} leaves positions");
+}
+
+/// Seat 1 starts over eight times, on what a prompt with its steps or a prompt cut short left, and answers `one` as it
+/// did on a seat of its own. Seat 3 goes on with `neighbour` in between, a step a reset.
+fn resets(
+    stepping: &mut Stepping,
+    report: &mut Report,
+    one: &Alone,
+    dirt: &Alone,
+    neighbour: &Alone,
+) {
+    prompt(stepping, 3, &neighbour.prompt, CHUNK);
+    let ways = [
+        Reset::Restart,
+        Reset::Truncate,
+        Reset::Release,
+        Reset::Retire,
+    ];
+    for (at, way) in ways.into_iter().cycle().take(STEPS).enumerate() {
+        if at < ways.len() {
+            prompt(stepping, 1, &dirt.prompt, CHUNK);
+            ran("a step to undo", stepping.rows_of(&[dirt.step(1, 0)]));
+        } else {
+            let part = dirt.prompt[..100].to_vec();
+            let end = Some(dirt.prompt.len() as u64);
+            ran(
+                "a prompt left in the middle",
+                stepping.prefill_rows_ending(&[(1, false, 0, part)], &[end]),
+            );
+        }
+        reset(stepping, 1, way);
+        let what = format!("reset {at} by {way:?}");
+        one.again(stepping, report, 1, CHUNK, &what);
+        let rows = ran(
+            "a neighbour's step",
+            stepping.rows_of(&[neighbour.step(3, at)]),
+        );
+        report.same_row(&rows[0], &neighbour.rows[at + 1], || {
+            format!("the neighbour's step {at} beside {what}")
+        });
+    }
+}
+
+/// A seat that cannot rewind refuses a step or a prompt chunk that begins behind or past where it stands, and answers
+/// its next step as if nobody had asked.
+fn refusals(stepping: &mut Stepping, report: &mut Report, one: &Alone) {
+    let end = one.prompt.len() as u64;
+    let token = one.picks[0];
+    prompt(stepping, 2, &one.prompt, CHUNK);
+    let blocks = held(stepping, 2);
+    report.refused(
+        stepping.rows_of(&[(2, token, end - 1)]),
+        "a step behind what its seat holds",
+    );
+    report.refused(
+        stepping.rows_of(&[(2, token, end + 1)]),
+        "a step past what its seat holds",
+    );
+    report.refused(
+        stepping.prefill_rows(&[(2, true, end + 1, vec![token, token])]),
+        "a prompt chunk past what its seat holds",
+    );
+    // its status is printed and not held: the executor calls this one `PARTIAL`, though the engine refuses it unmoved
+    let behind = stepping.prefill_rows(&[(2, true, end - 1, vec![token, token])]);
+    let behind = behind.map(|_| ());
+    eprintln!("nano a prompt chunk behind what its seat holds: {behind:?}");
+    report.holds(behind.is_err(), || {
+        "a prompt chunk behind what its seat holds ran".to_owned()
+    });
+    let now = held(stepping, 2);
+    report.holds(now == blocks, || {
+        format!("a refused word moved its seat from {blocks} blocks to {now}")
+    });
+    let rows = ran(
+        "a step behind refusals",
+        stepping.rows_of(&[one.step(2, 0)]),
+    );
+    report.same_row(&rows[0], &one.rows[1], || {
+        "the step behind the refusals".to_owned()
+    });
+}

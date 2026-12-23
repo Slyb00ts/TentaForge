@@ -211,7 +211,7 @@ fn fp_profile_bits(
 /// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
 /// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
 /// a profile of that kind is refused by name until a run of it is recorded here.
-pub(crate) const RUN_PROFILES: [(&str, &str); 16] = [
+pub(crate) const RUN_PROFILES: [(&str, &str); 17] = [
     (
         tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME,
         "device_tests::stream_engine::qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program",
@@ -276,6 +276,10 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 16] = [
         tenta_execution_artifact::MUSE_GLIMMER_TEXT_PROFILE_NAME,
         "gemma4_engine::muse_glimmer_answers_the_oracles_goldens",
     ),
+    (
+        tenta_execution_artifact::NEMOCHONK_PROFILE_NAME,
+        "real_model_tests::nemochonk_nano_answers_the_oracles_tokens_through_group_31",
+    ),
 ];
 
 /// **The destinations Gemma 4's text profile stores** (ADR-0016 amendment of 2026-12-02, slice 7), each as its file
@@ -310,6 +314,41 @@ pub(crate) const VOX_DESTINATIONS: [u32; 6] = [
 /// The schedule classes whose arena this backend cuts an engine for: the dense decoder (class 0)
 /// and the mixed recurrence-and-attention model (class 1).
 pub(crate) const COMPUTED_SCHEDULE_CLASSES: u64 = 0b11;
+
+/// **NemoChonk Nano's schedule class**: its own profile's alone, whose engine (`crate::nano`) admits every plane by name
+/// and type at the cut.
+pub(crate) const NANO_SCHEDULE_CLASS: u32 = 7;
+
+/// Stream and Nano validate each stored encoding at the program cut.
+/// Use the same rule for manifest admission and decoded metadata.
+const fn validates_its_own_planes(schedule: u32) -> bool {
+    matches!(
+        schedule,
+        tenta_execution_artifact::STREAM_SCHEDULE_CLASS | NANO_SCHEDULE_CLASS
+    )
+}
+
+/// **A Nano tensor of a GGUF type no product decodes is refused by its name**, before a byte of the file is asked for.
+pub(crate) fn admit_nano_types(
+    tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
+) -> AppleResult<()> {
+    for tensor in tensors {
+        let code = tensor
+            .nano_row_geometry()
+            .map_err(|error| AppleRefusal::ModelManifest(format!("{}: {error}", tensor.name)))?
+            .ggml_type;
+        if !crate::nano_price::DECODED
+            .iter()
+            .any(|&(own, ..)| own == code)
+        {
+            return Err(AppleRefusal::NotComputed(format!(
+                "tensor {} is of GGUF type {code}, which no Metal product of NemoChonk Nano decodes",
+                tensor.name
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// The weights and constants span ordinals of ADR-0016's arena.
 const WEIGHTS_SPAN: u32 = 0;
@@ -392,7 +431,9 @@ pub(crate) fn computed_profile(
     let body = profile
         .decode_body()
         .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
-    for recipe in &body.recipes {
+    // NemoChonk Nano's planes lie as its file stores them, and its engine admits each, or refuses it by tensor and type
+    let nano = profile.name == tenta_execution_artifact::NEMOCHONK_PROFILE_NAME;
+    for recipe in body.recipes.iter().filter(|_| !nano) {
         for format in &recipe.formats {
             if !has_kernel_for(format.destination_encoding)
                 && !(profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
@@ -421,6 +462,7 @@ pub(crate) fn computed_profile(
         && !voice
         && !vision
         && !patches
+        && !nano
         && (1_u64 << body.profile_kind.schedule_class()) & COMPUTED_SCHEDULE_CLASSES == 0
     {
         return Err(AppleRefusal::NotComputed(format!(
@@ -469,6 +511,9 @@ pub(crate) fn capability_row(
     let stream = profile.name == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME;
     // VoxCPM2 (kind 17, class 6) stores each plane in a row of its own four: the row names exactly those
     let patches = profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
+    // NemoChonk Nano (kind 19, class 7) lists every code its files store; its engine refuses by tensor what it does not
+    // read
+    let nano = profile.name == tenta_execution_artifact::NEMOCHONK_PROFILE_NAME;
     Ok(ModelArtifactLoadCapabilityRepr {
         struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
         profile: *reference,
@@ -485,7 +530,7 @@ pub(crate) fn capability_row(
             } else {
                 (1 << 0) | (1 << 6)
             }
-        } else if fp4_profile || gemma4 || glimmer || stream || patches {
+        } else if fp4_profile || gemma4 || glimmer || stream || patches || nano {
             fp_profile_bits(profile)?.0
         } else if qwen3 {
             (1 << 0) | (1 << 6) | (1 << 8)
@@ -506,6 +551,8 @@ pub(crate) fn capability_row(
             1 << tenta_execution_artifact::STREAM_SCHEDULE_CLASS
         } else if patches {
             1 << tenta_execution_artifact::VOX_SCHEDULE_CLASS
+        } else if nano {
+            1 << NANO_SCHEDULE_CLASS
         } else {
             COMPUTED_SCHEDULE_CLASSES
         },
@@ -518,7 +565,7 @@ pub(crate) fn capability_row(
             words
         } else if encoder || speech || voice || post_norm {
             [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
-        } else if fp4_profile || gemma4 || glimmer || stream || patches {
+        } else if fp4_profile || gemma4 || glimmer || stream || patches || nano {
             fp_profile_bits(profile)?.1
         } else if qwen3 {
             // the dense `qwen3` encoder reads a release kept as released: BF16 resident planes
@@ -653,7 +700,11 @@ pub(crate) fn admit_manifest(
     // stores for that tensor is the metadata's to say, checked against the manifest at seal.
     // (a routed-stream manifest's tensors are the file's as stored: the Metal Stream program holds the planes it lays
     // out to a product at its first weights write, `crate::stream_program`)
-    let program = manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS;
+    // (and a Nano manifest's too: its types are held here, its planes' shapes by `crate::nano` at the cut)
+    let program = validates_its_own_planes(manifest.schedule_class);
+    if manifest.schedule_class == NANO_SCHEDULE_CLASS {
+        admit_nano_types(&manifest.tensors)?;
+    }
     if let Some(tensor) = manifest.tensors.iter().filter(|_| !program).find(|tensor| {
         !kernel_for_profile(profile.name, tensor.encoding)
             || (encoder.is_some_and(|family| !family.is_qwen3())
@@ -934,6 +985,7 @@ pub(crate) struct SealedModel<A: tenta_pool_runtime::weights::ArenaBuffer> {
     /// The decoded per-model metadata the arena was sealed against: shape, sources, layers. The
     /// Metal engine is cut from it.
     #[allow(dead_code)]
+    pub(crate) nano_geometry: Vec<tenta_execution_artifact::NanoRowGeometry>,
     pub(crate) metadata: ResidentMetadata,
     /// `(arena offset, length)` of the weights span and of the constants span: where the planes'
     /// offsets start, and the norms the engine reads. A routed-stream model's are its program's buffer: the plan's
@@ -1629,7 +1681,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         }
         // a routed-stream image's sources are the file's tensors as stored: the Metal Stream program holds each plane it
         // lays out to a product at its plan (`crate::stream_program::stream_program_plan`), not the stored encodings here
-        if metadata.schedule_class != tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+        if !validates_its_own_planes(metadata.schedule_class)
             && let Some(source) = metadata.sources.iter().find(|source| {
                 !kernel_for_profile(
                     self.profile.map_or("", |p| p.name),
@@ -1712,6 +1764,33 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             return Err(AppleRefusal::ModelLoadPoisoned);
         };
         self.check_constants(arena)?;
+        // A Nano source occupies one manifest tensor in source order. Keep
+        // only its checked storage geometry when the manifest is released.
+        let mut nano_geometry = Vec::new();
+        if metadata.schedule_class == NANO_SCHEDULE_CLASS {
+            if metadata.sources.len() != self.manifest.tensors.len() {
+                return Err(AppleRefusal::ModelManifest("Nano tensor count".into()));
+            }
+            for (source, tensor) in metadata.sources.iter().zip(&self.manifest.tensors) {
+                if source.name != tensor.name
+                    || source.source_dimensions != tensor.dimensions
+                    || source.destination_span != tensor.span
+                    || source.destination_offset != tensor.offset
+                    || source.destination_length != tensor.length
+                    || source.destination_encoding != tensor.encoding
+                {
+                    return Err(AppleRefusal::ModelManifest(format!(
+                        "Nano tensor binding for {}",
+                        source.name
+                    )));
+                }
+                nano_geometry.push(
+                    tensor
+                        .nano_row_geometry()
+                        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
+                );
+            }
+        }
         let Self {
             device,
             security,
@@ -1726,6 +1805,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             return Err(AppleRefusal::ModelLoadPoisoned);
         };
         Ok(SealedModel {
+            nano_geometry,
             device,
             security,
             arena,
@@ -1774,6 +1854,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         let (weights_span, constants_span) = weights.spans();
         let arena = weights.into_arena()?;
         Ok(SealedModel {
+            nano_geometry: Vec::new(),
             device,
             security,
             arena: StreamArena::whole(arena),

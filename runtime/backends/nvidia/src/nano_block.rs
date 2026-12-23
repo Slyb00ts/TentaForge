@@ -39,13 +39,17 @@ pub(in crate::nano_arena) struct PromptShape {
 }
 
 impl PromptShape {
-    /// Every matrix stays on its card, so a wider block spreads each read and each wait over more rows.
+    /// A wider block spreads each read and each wait over more rows.
     pub(in crate::nano_arena) const WHOLE: Self = Self {
         rows: MOST_TOKENS,
         lanes: SPARSE_QUERY_LANES,
     };
-    /// The rows of one block share the expert slots, and the scratch competes with them for the card.
-    pub(in crate::nano_arena) const CACHED: Self = Self { rows: 16, lanes: 1 };
+    /// An expert crosses the bus at most once a block, so a wider one also spreads its copies. The slots do not
+    /// bound the rows, because a block that names more experts than they hold runs its jobs in turns.
+    pub(in crate::nano_arena) const CACHED: Self = Self {
+        rows: MOST_TOKENS,
+        lanes: SPARSE_QUERY_LANES,
+    };
 }
 
 /// Token tiles of the loaded programs. A block takes the widest one it fills.
@@ -79,10 +83,10 @@ pub(in crate::nano_arena) const fn work(rows: usize) -> usize {
     rows * TOKEN
 }
 
-/// The scratch is charged as six granules for a whole target and as two for a cached one.
+/// The scratch is charged as 24 granules for either form.
 const _: () = assert!(
-    (work(PromptShape::WHOLE.rows) as u64).div_ceil(CLASS_GRANULE) == 6
-        && (work(PromptShape::CACHED.rows) as u64).div_ceil(CLASS_GRANULE) == 2
+    (work(PromptShape::WHOLE.rows) as u64).div_ceil(CLASS_GRANULE) == 24
+        && (work(PromptShape::CACHED.rows) as u64).div_ceil(CLASS_GRANULE) == 24
 );
 
 /// Scratch offset of the router's rows of a block.
@@ -602,10 +606,7 @@ mod tests {
     #[test]
     fn every_block_layout_ends_inside_the_scratch() {
         let shapes = [PromptShape::CACHED, PromptShape::WHOLE];
-        assert_eq!(
-            shapes.map(|shape| work(shape.rows)),
-            [3_059_712, 12_238_848]
-        );
+        assert_eq!(shapes.map(|shape| work(shape.rows)), [48_955_392; 2]);
         assert_eq!(
             [GATED_AT, RATES_AT, KEPT_AT, STREAMS_AT, TOKEN],
             [73_728, 141_696, 142_080, 154_368, 191_232]

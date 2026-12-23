@@ -4877,7 +4877,7 @@ impl BackendAdapter for InProcessAdapter {
             .ok_or(PluginRefusal::MissingOutput { function })?;
         // **Refused before the backend is reached, with no effect**: a tag this ABI does not define
         // is not an encoding (ADR-0013), and a shape that is not one sizes nothing.
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         if !KvBlockBytesRepr::defines(key_encoding) || !KvBlockBytesRepr::defines(value_encoding) {
             return Err(PluginRefusal::MalformedBuffer { function });
         }
@@ -4969,7 +4969,7 @@ impl BackendAdapter for InProcessAdapter {
             .precision_word(function, device)?
             .plan_working_set_bytes
             .ok_or(PluginRefusal::MissingOutput { function })?;
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         admit_working_set_artifacts(manifest, metadata, function)?;
         if seats == 0 || positions == 0 {
             return Err(PluginRefusal::MalformedBuffer { function });
@@ -5151,7 +5151,7 @@ impl BackendAdapter for InProcessAdapter {
         // nothing, a shape that is not one sizes nothing, and a manifest the load could not begin
         // with — none, one past the transport's cap, or a content address that is not canonical —
         // describes no arena.
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         admit_window_manifest(manifest, manifest_hash)?;
         if slots == 0 {
             return Err(PluginRefusal::MalformedBuffer { function });
@@ -12337,7 +12337,7 @@ pub(crate) fn admit_tensor_placement_question(
     plan: &[crate::plugin::repr::PrecisionRoleRepr],
 ) -> PluginResult<()> {
     let function = GroupFunction::GetTensorPlacement;
-    shape.admit_for(function)?;
+    shape.admit_placement_shape(function)?;
     admit_manifest_for(manifest, manifest_hash, function)?;
     if let Some((bytes, hash)) = metadata {
         admit_metadata_for(bytes, hash, function)?;

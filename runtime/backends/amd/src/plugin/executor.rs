@@ -1481,6 +1481,14 @@ impl AmdBackend {
     ) -> AmdPluginResult<tenta_device::plugin::repr::StreamingWindowRepr> {
         self.admit_call(GroupFunction::StreamingWindowBytes)?;
         self.device_raw(device)?;
+        if shape
+            .admit_nemochonk(GroupFunction::StreamingWindowBytes)
+            .is_ok()
+        {
+            return Err(AmdPluginRefusal::PlacementUnanswered(
+                "NemoChonk Nano holds every weight on its two cards and streams none".to_owned(),
+            ));
+        }
         let resident =
             crate::plugin::resident::resident_bytes_of_manifest(manifest, manifest_hash)?;
         crate::plugin::placement::streaming_window(shape, slots, resident)
@@ -2639,7 +2647,18 @@ impl AmdBackend {
         // amendment of 2026-12-07) adds its vectors `BF16` as released (1), its matrices MXFP4 resident (95) and its
         // word table `BF16` resident (71), the dense engine's own layouts; an MLX release's matrices and word table
         // the affine resident layout (185, the release door's ADR-0016 amendment of 2026-12-07, its note of 2026-12-11), the dense engine's affine products' own
+        let mut supported_schedule_classes = Self::AMD_SUPPORTED_SCHEDULE_CLASSES;
         let (supported_encodings, supported_registry_encodings) = if profile
+            .name()
+            .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
+            == tenta_execution_artifact::NEMOCHONK_PROFILE_NAME
+        {
+            // **NemoChonk Nano** (schedule class 7, ADR-0016 amendment of 2026-12-22): the encodings its engine over
+            // two cards reads, under the one class no other profile is offered
+            let (fixed, registry, classes) = super::nano::capability();
+            supported_schedule_classes = classes;
+            (fixed, registry)
+        } else if profile
             .name()
             .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
             == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
@@ -2717,7 +2736,7 @@ impl AmdBackend {
             profile: *profile,
             manifest_version: ModelArtifactLoadCapabilityRepr::MANIFEST_VERSION,
             supported_encodings,
-            supported_schedule_classes: Self::AMD_SUPPORTED_SCHEDULE_CLASSES,
+            supported_schedule_classes,
             max_chunk_bytes: ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES,
             supported_registry_encodings,
 
@@ -3168,6 +3187,14 @@ impl AmdBackend {
     ) -> AmdPluginResult<Result<Vec<tenta_device::plugin::repr::TensorPlacementRepr>, String>> {
         self.admit_call(GroupFunction::GetTensorPlacement)?;
         let physical = self.device_physical(device)?;
+        if shape
+            .admit_nemochonk(GroupFunction::GetTensorPlacement)
+            .is_ok()
+        {
+            let card = self.context_for(physical)?;
+            let manifest = (manifest, manifest_hash);
+            return crate::plugin::nano::placement::tensor_placement(&card, manifest, query, plan);
+        }
         let precision = if plan.is_empty() {
             // ABI 14's road: the native path at the asked pass
             let mut precision = crate::kernels::precision::ModelPrecision::native()
@@ -3413,6 +3440,21 @@ impl AmdBackend {
                 crate::plugin::placement::weights_uploaded(metadata, cwsr_size)?;
         }
         Ok(Ok(working))
+    }
+
+    /// [`Self::plan_working_set_bytes`] for NemoChonk Nano, whose shape alone gives no figure: it is priced from its
+    /// manifest. The inner `Err` is a plan the engine does not compute (`UNSUPPORTED`).
+    pub(crate) fn nano_working_set(
+        &mut self,
+        device: DeviceHandle,
+        manifest: Option<(&[u8], ContentHashRepr)>,
+        window: (u64, u64),
+        plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    ) -> AmdPluginResult<Result<tenta_device::plugin::repr::WorkingSetRepr, String>> {
+        self.admit_call(GroupFunction::PlanWorkingSetBytes)?;
+        let physical = self.device_physical(device)?;
+        let card = self.context_for(physical)?;
+        crate::plugin::nano::placement::working_set(&card, manifest, window, plan)
     }
 
     /// **ABI 56 group 23 `plan_stage_working_set`**: before any load, one working set a stage of

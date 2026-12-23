@@ -520,28 +520,25 @@ fn the_plugin_answers_the_same_in_both_hosting_modes() {
         WorkerProcessStatus::CleanShutdown
     );
 
-    // **Groups 44 and 47 never cross the worker bridge** (a registered region is the host process's own memory; a
-    // graph call's outputs stay on the worker's device until a collect the bridge has no word for, ABI 67): the
-    // worker declares every predicate the in-process host does but `prefix-transfer-async` and `tensor-graph-async`,
-    // and answers the rest alike
-    for (predicate, group) in [
-        (CapabilityPredicate::PrefixTransferAsync, 44),
-        (CapabilityPredicate::TensorGraphAsync, 47),
+    // The bridge cannot send registered memory, collect a pending graph,
+    // carry a partial chunk count on refusal or feed a step already in flight.
+    // Ordinary side rows still cross. Check each exception before comparing.
+    let mut bridged = 0;
+    for predicate in [
+        CapabilityPredicate::PrefixTransferAsync,
+        CapabilityPredicate::TensorGraphAsync,
+        CapabilityPredicate::PromptChunkRun,
+        CapabilityPredicate::SideRowsBehind,
     ] {
         let bit = predicate.mask();
-        assert_ne!(
-            here.predicates & bit,
-            0,
-            "in process, group {group} is declared"
-        );
-        assert_eq!(
-            there.predicates & bit,
-            0,
-            "over the bridge, group {group} is absent"
-        );
+        assert_ne!(here.predicates & bit, 0, "missing local {predicate:?}");
+        assert_eq!(there.predicates & bit, 0, "unexpected worker {predicate:?}");
+        bridged |= bit;
     }
-    let bridged = CapabilityPredicate::PrefixTransferAsync.mask()
-        | CapabilityPredicate::TensorGraphAsync.mask();
+    assert_ne!(
+        there.predicates & CapabilityPredicate::StepSideRows.mask(),
+        0
+    );
     // **Group 46 does cross it** (opcode 136): bit 54 is declared in both modes and is not masked
     let disk_directory = CapabilityPredicate::DiskDirectory.mask();
     assert_eq!(CapabilityPredicate::DiskDirectory.bit(), 54);

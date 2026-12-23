@@ -45,6 +45,7 @@ pub mod hosting;
 pub mod identity;
 pub(crate) mod image_rows;
 pub(crate) mod import_miss;
+pub(crate) mod nano;
 pub mod pipeline;
 pub(crate) mod placement;
 pub(crate) mod precision;
@@ -112,6 +113,8 @@ mod head_skip_card_tests;
 mod host_tier_card_tests;
 #[cfg(test)]
 mod kv_budget_card_tests;
+#[cfg(test)]
+mod nano_card_tests;
 #[cfg(test)]
 mod one_budget_records_card_tests;
 #[cfg(test)]

@@ -150,8 +150,13 @@ impl Case {
     }
 }
 
-/// The interpreted tiles over a case. The sources stand at the smallest alignment the module states.
+/// The interpreted tiles over a case.
 fn tiled(case: &Case, cut: ExpertTileShape, activate: bool) -> Vec<u32> {
+    tiled_on(Target::Sm121a, case, cut, activate)
+}
+
+/// [`tiled`] by the program of `target`. The sources stand at the smallest alignment the module states.
+fn tiled_on(target: Target, case: &Case, cut: ExpertTileShape, activate: bool) -> Vec<u32> {
     let Matrices {
         ggml,
         columns,
@@ -159,7 +164,7 @@ fn tiled(case: &Case, cut: ExpertTileShape, activate: bool) -> Vec<u32> {
         ..
     } = case.from;
     let (launch, packet) = case.packet(cut);
-    let kernel = program(Target::Sm121a, ggml, columns, cut, activate).unwrap();
+    let kernel = program(target, ggml, columns, cut, activate).unwrap();
     let mut memory = Memory::default();
     let views = [
         memory.add(case.bank.clone(), block(ggml)[2] as u64),
@@ -219,7 +224,8 @@ fn a_tile_answers_the_one_token_kernels_bits() {
 }
 
 // One, two and three turns of the MXFP4 loop. The bank and the inputs end with their last turn, so a turn that
-// asks for one more leaves its buffer. A bank under one scale shows what the sums of mixed ones hide.
+// asks for one more leaves its buffer. A bank under one scale shows what the sums of mixed ones hide. Both ways of
+// reading the scales answer the same bits.
 #[test]
 fn an_mxfp4_tile_never_reads_past_its_last_turn() {
     let mut random = Random(324);
@@ -233,9 +239,13 @@ fn an_mxfp4_tile_never_reads_past_its_last_turn() {
                 }
             }
             for activate in [false, true] {
-                let name = format!("{columns} columns scale {scale:?} up {activate}");
                 let expected = one_pick_at_a_time(&case, activate);
-                assert_same(&tiled(&case, CUT, activate), &expected, &name);
+                for target in [Target::Sm86, Target::Sm121a] {
+                    let name =
+                        format!("{target:?} {columns} columns scale {scale:?} up {activate}");
+                    let answers = tiled_on(target, &case, CUT, activate);
+                    assert_same(&answers, &expected, &name);
+                }
             }
         }
     }
@@ -296,6 +306,24 @@ fn jobs_of_one_matrix_meet_in_the_order_they_had() {
     assert_eq!(tiles(&given, CUT).count(), given.len() - 1);
 }
 
+/// The picks of a block's tokens in gate order, each an expert and its output line. Every other pick of a token
+/// comes from twelve experts that the tokens share.
+fn gate(random: &mut Random, [tokens, experts]: [usize; 2]) -> Vec<(usize, usize)> {
+    let mut gate = Vec::new();
+    for token in 0..tokens {
+        let mut route = Vec::new();
+        while route.len() < MIN_SLOTS {
+            let among = if route.len() % 2 == 0 { 12 } else { experts };
+            let expert = random.next() as usize % among;
+            if !route.contains(&expert) {
+                route.push(expert);
+            }
+        }
+        gate.extend(route.into_iter().zip(token * MIN_SLOTS..));
+    }
+    gate
+}
+
 /// The road of a cached one-card target without its card. A block chooses slots in gate order, fills the
 /// missing experts and only then brings the picks of a slot together. Every block must miss exactly the experts
 /// that a recency list in gate order has lost, and the last one must have the answers of the whole bank.
@@ -304,7 +332,7 @@ fn a_cached_block_reads_the_slots_it_filled() {
     const EXPERTS: usize = 30;
     const TOKENS: usize = 2;
     const ROWS: usize = 32;
-    // The smallest cache that admits a block of this many tokens.
+    // The smallest cache that holds every block of this many tokens at once.
     const SLOTS: usize = TOKENS * MIN_SLOTS;
     let mut random = Random(183);
     for ggml in TYPES {
@@ -315,42 +343,38 @@ fn a_cached_block_reads_the_slots_it_filled() {
         let mut card = vec![0xff; SLOTS * matrix];
         let mut recent: Vec<usize> = Vec::new();
         let mut filled = Vec::new();
-        let (mut gate, mut jobs) = (Vec::new(), Vec::new());
+        let (mut picks, mut jobs) = (Vec::new(), Vec::new());
         for _ in 0..8 {
-            // Every other pick of a token comes from twelve experts that the tokens share.
-            gate.clear();
-            for token in 0..TOKENS {
-                let mut route = Vec::new();
-                while route.len() < MIN_SLOTS {
-                    let among = if route.len() % 2 == 0 { 12 } else { EXPERTS };
-                    let expert = random.next() as usize % among;
-                    if !route.contains(&expert) {
-                        route.push(expert);
-                    }
-                }
-                gate.extend(route.into_iter().zip(token * MIN_SLOTS..));
+            picks = gate(&mut random, [TOKENS, EXPERTS]);
+            let turns = bound.plan_block(0, picks.iter().map(|job| job.0)).unwrap();
+            // The whole block fits. Groups may overlap, but there must
+            // be exactly one barrier and no slot reuse before it.
+            assert!(!turns.is_empty());
+            for i in 0..turns.len() {
+                assert_eq!(bound.overlap(i), Some(i + 1 < turns.len()));
             }
-
-            let slots = bound.plan_block(0, gate.iter().map(|job| job.0)).unwrap();
             let mut missing = Vec::new();
-            for (expert, _) in &gate {
+            for (expert, _) in &picks {
                 if !recent.contains(expert) && !missing.contains(expert) {
                     missing.push(*expert);
                 }
             }
-            let fills = bound.fills().unwrap();
-            assert!(fills.iter().map(|fill| &fill.expert).eq(&missing));
+            let fills = (0..turns.len()).flat_map(|i| bound.fills(i).unwrap());
+            assert!(fills.clone().map(|fill| &fill.expert).eq(&missing));
             for fill in fills {
                 let source = &whole.bank[fill.expert * matrix..][..matrix];
                 card[fill.slot * matrix..][..matrix].copy_from_slice(source);
             }
             filled.push(missing.len());
-            let places = gate.iter().map(|job| job.1);
-            jobs = slots.into_iter().zip(places).collect();
+            jobs = turns
+                .iter()
+                .flatten()
+                .map(|&(job, slot)| (slot, picks[job].1))
+                .collect();
             side_by_side(&mut jobs, |job| job.0);
 
             bound.commit();
-            for (expert, _) in &gate {
+            for (expert, _) in &picks {
                 recent.retain(|id| id != expert);
                 recent.push(*expert);
             }
@@ -360,7 +384,7 @@ fn a_cached_block_reads_the_slots_it_filled() {
         assert!(filled.iter().sum::<usize>() > EXPERTS, "{filled:?}");
         assert!((1..MIN_SLOTS).contains(&filled[7]), "{filled:?}");
 
-        let [cached, direct] = [(&card, &jobs), (&whole.bank, &gate)].map(|(bank, jobs)| Case {
+        let [cached, direct] = [(&card, &jobs), (&whole.bank, &picks)].map(|(bank, jobs)| Case {
             from: Matrices {
                 bytes: bank.len() as u64,
                 ..whole.from
@@ -376,6 +400,55 @@ fn a_cached_block_reads_the_slots_it_filled() {
         }
         let expected = one_pick_at_a_time(&direct, true);
         assert_same(&restored, &expected, &format!("type {ggml}"));
+    }
+}
+
+/// The same road with fewer slots than a block has experts. Each turn fills its slots, some of them read by the turn
+/// before, and answers its own picks into its own part of the work. The lines must be those of the whole bank.
+#[test]
+fn a_block_past_the_slots_answers_turn_by_turn() {
+    const EXPERTS: usize = 30;
+    const TOKENS: usize = 3;
+    const ROWS: usize = 32;
+    let mut random = Random(439);
+    for ggml in TYPES {
+        let shape = [256, ROWS as u32];
+        let whole = Case::new(&mut random, ggml, shape, &[TOKENS; EXPERTS], true);
+        let matrix = whole.bank.len() / EXPERTS;
+        let of = |bank: &[u8], jobs: &[(usize, usize)]| Case {
+            from: Matrices {
+                bytes: bank.len() as u64,
+                ..whole.from
+            },
+            bank: bank.to_vec(),
+            inputs: whole.inputs.clone(),
+            jobs: jobs.iter().map(|&(id, to)| (id, to / MIN_SLOTS)).collect(),
+        };
+        let mut bound = Unbound::new((), MIN_SLOTS).bind([0]).unwrap();
+        let mut card = vec![0xff; MIN_SLOTS * matrix];
+        // The second block finds experts of the first one, whose last turn chose what stays.
+        for block in 0..2 {
+            let picks = gate(&mut random, [TOKENS, EXPERTS]);
+            let turns = bound.plan_block(0, picks.iter().map(|job| job.0)).unwrap();
+            assert!(turns.len() > 1, "type {ggml} block {block}");
+            let mut restored = vec![0; picks.len() * ROWS];
+            for (at, turn) in turns.iter().enumerate() {
+                for fill in bound.fills(at).unwrap() {
+                    let source = &whole.bank[fill.expert * matrix..][..matrix];
+                    card[fill.slot * matrix..][..matrix].copy_from_slice(source);
+                }
+                let jobs = turn.iter().map(|&(job, slot)| (slot, picks[job].1));
+                let mut jobs: Vec<_> = jobs.collect();
+                side_by_side(&mut jobs, |job| job.0);
+                let answers = tiled(&of(&card, &jobs), CUT, true);
+                for ((_, to), line) in jobs.iter().zip(answers.as_chunks::<ROWS>().0) {
+                    restored[to * ROWS..][..ROWS].copy_from_slice(line);
+                }
+            }
+            bound.commit();
+            let expected = one_pick_at_a_time(&of(&whole.bank, &picks), true);
+            assert_same(&restored, &expected, &format!("type {ggml} block {block}"));
+        }
     }
 }
 
@@ -518,6 +591,23 @@ fn an_mxfp4_tile_has_a_loop_for_every_token_count() {
             }
         }
         assert!(!text.contains(&format!("turn_loop_{}:", tokens + 1)));
+    }
+}
+
+// On sm_121a a row group reads the four scales of a turn once, a lane each, and shares them by a shuffle.
+#[test]
+fn an_mxfp4_row_group_shares_its_scales_on_sm_121a() {
+    for (target, reads, shuffles) in [(Target::Sm86, 4, 0), (Target::Sm121a, 1, 4)] {
+        let module = expert_tiles(target, 39, 768, false).unwrap();
+        let (_, turn) = module.image.text().split_once("turn_loop_4:").unwrap();
+        let (turn, _) = turn.split_once("turn_loop_4;").unwrap();
+        let rows = CUT.rows as usize;
+        assert_eq!(turn.matches("ld.global.u8").count(), reads * rows);
+        assert_eq!(turn.matches("shfl.sync.idx.b32").count(), shuffles * rows);
+        for block in 0..shuffles {
+            let shuffle = format!(", {block}, 0x1c1f, 0xffffffff;");
+            assert_eq!(turn.matches(&shuffle).count(), rows);
+        }
     }
 }
 

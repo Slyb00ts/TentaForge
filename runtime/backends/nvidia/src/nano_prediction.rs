@@ -45,7 +45,7 @@ const _: () = assert!(
         && QUERY + LANE + FOLDS + WEIGHTS <= BASE
 );
 
-/// Rows that share their uploads and waits in a prompt block of a whole target.
+/// Rows of a prompt block that share their uploads and waits.
 pub(crate) const SPARSE_QUERY_LANES: usize = 16;
 /// Host threads that one group's selections or merges are spread over, and the scores and partial words that
 /// are worth one of them.
@@ -279,6 +279,7 @@ fn lane_words(raw: &[Vec<u8>], counts: &[Vec<usize>], lane: usize) -> Vec<Vec<f3
 }
 
 pub(crate) struct SparseWork<const HALF: bool> {
+    join: Option<Arc<LoadedKernel>>,
     ranks: Vec<Rank>,
     capacity: usize,
     lanes: usize,
@@ -316,7 +317,21 @@ impl<const HALF: bool> SparseWork<HALF> {
             });
         }
 
+        let join = if !HALF && cards.len() > 1 && lanes > 1 {
+            let card = &cards[0];
+            let kernel =
+                crate::emitter::kernels::nemochonk::rank_merge(target_of(card)?, cards.len())
+                    .map_err(|e| EngineError(format!("{e:?}")))?;
+            Some(
+                modules
+                    .load(card, &kernel.descriptor, &kernel.image)
+                    .map_err(error)?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
+            join,
             ranks,
             capacity,
             lanes,
@@ -616,6 +631,56 @@ impl<const HALF: bool> SparseWork<HALF> {
         Ok(outputs)
     }
 
+    /// Reuse the consumed tile records. The first fold is already at
+    /// offset zero. Place each peer at its physical rank offset, followed
+    /// by the coefficients. An empty rank has no copy and no read.
+    fn merge_on_card<'a>(
+        &self,
+        rows: &[SparseQuery<'_>],
+        queries: &[u8],
+        visible: impl Fn(usize, usize) -> Result<Option<Planes<'a>>, EngineError>,
+        output: &DeviceView<'_>,
+        join: &LoadedKernel,
+        batch: usize,
+    ) -> Result<(), EngineError> {
+        let n = self.ranks.len();
+        let root = &self.ranks[0];
+        let mut raw = vec![Vec::new(); n];
+
+        let mut done = 0;
+        while done < rows.len() {
+            let group = self.next(&rows[done..], batch);
+            let size = group.len() * QUERY;
+            let place = Rows::Host(&queries[done * QUERY..done * QUERY + size]);
+            let marks = self.attend(group, &place, &visible, &mut raw)?;
+            let params = rank_coefficients(&marks, group.len())?;
+            let data = root.work.view(0, n * size)?;
+            for (rank, m) in marks.iter().enumerate().skip(1) {
+                if m.is_some() {
+                    data.write_peer(rank * size, &self.ranks[rank].work.alias(0, size)?)?;
+                }
+            }
+            let coeff = root.work.view(n * size, params.len() * 4)?;
+            coeff.write(&bytes(&params, f32::to_le_bytes))?;
+            let grid = crate::kernel::LaunchConfig {
+                grid: [HEADS as u32, group.len() as u32, 1],
+                block: [256, 1, 1],
+                dynamic_shared_bytes: 0,
+            };
+            let args = [
+                Arg::View(&data),
+                Arg::View(&coeff),
+                Arg::View(output),
+                Arg::U32(size as u32),
+                Arg::U32(done as u32),
+            ];
+            join.launch(&grid, &args, None).map_err(error)?;
+            done += group.len();
+        }
+
+        Ok(())
+    }
+
     /// Attend with the query rows of a pass, `[rows, 4096]` on the first card, and leave the merged rows in the
     /// second view there, queued and unread. `visible` names a rank and a prefix length, and every row reads only
     /// its own prefix. The caller has stored the prefixes of all rows. The rows of a pass share launches, uploads
@@ -635,6 +700,15 @@ impl<const HALF: bool> SparseWork<HALF> {
         if self.ranks.len() > 1 {
             let mut queries = vec![0; size];
             places[0].read(&mut queries)?;
+
+            if let Some(join) = self.join.as_ref().filter(|_| rows.len() > 1) {
+                let ranks = self.ranks.len();
+                let line = QUERY * ranks + HEADS * (ranks + 1) * 4;
+                let batch = self.lanes.min(self.ranks[0].work.len() / line);
+                if batch != 0 {
+                    return self.merge_on_card(rows, &queries, visible, places[1], join, batch);
+                }
+            }
             let merged = self.merge(rows, &queries, visible)?;
             places[1].write(&bytes(&merged, f32::to_le_bytes))?;
             return Ok(());
@@ -648,6 +722,41 @@ impl<const HALF: bool> SparseWork<HALF> {
         }
         Ok(())
     }
+}
+
+/// Preserve physical order and the exact binary32 weights of
+/// combine_slice_records. A zero weight from underflow is still a
+/// participating rank, distinct from a missing slice.
+fn rank_coefficients(marks: &[Option<Marks>], rows: usize) -> Result<Vec<f32>, EngineError> {
+    let n = marks.len();
+    let mut params = Vec::with_capacity(rows * HEADS * (n + 1));
+
+    for h in 0..rows * HEADS {
+        let active = marks
+            .iter()
+            .map(|rank| rank.as_ref().map(|m| m[h]).filter(|m| m[1] > 0.));
+        let peak = active
+            .clone()
+            .flatten()
+            .map(|m| m[0])
+            .fold(-f32::MAX, f32::max);
+        let mut total = 0f32;
+        for m in active {
+            if let Some([max, mass]) = m {
+                let w = ((max - peak) * LOG2_E).exp2();
+                total = w.mul_add(mass, total);
+                params.push(w);
+            } else {
+                params.push(-1.);
+            }
+        }
+        if !(total >= 1. && total.is_finite()) {
+            return Err(invalid());
+        }
+        params.push(total.recip());
+    }
+
+    Ok(params)
 }
 
 /// One merged row from the slices of the ranks that hold a position of it, in rank order: their folded sums, and
@@ -747,6 +856,20 @@ impl NanoPrediction {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_absent_rank_is_different_from_a_weight_that_underflows() {
+        let rank = |peak, mass| Some(vec![[peak, mass]; HEADS * 2]);
+        let absent = rank(0., 0.);
+        let params =
+            rank_coefficients(&[rank(-500., 1.), None, absent.clone(), rank(2., 2.)], 2).unwrap();
+        assert_eq!(params.len(), 2 * HEADS * 5);
+        for &words in params.as_chunks::<5>().0 {
+            assert_eq!(words, [0., -1., -1., 1., 0.5]);
+        }
+        assert!(rank_coefficients(&[None, absent], 2).is_err());
+    }
+
     #[test]
     fn every_query_needs_a_backed_prefix() {
         let row = |visible| SparseQuery {

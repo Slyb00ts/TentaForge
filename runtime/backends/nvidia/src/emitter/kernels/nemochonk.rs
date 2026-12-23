@@ -509,6 +509,57 @@ pub fn nano_fold(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
+/// Combine rank-major FP32 slices into the coordinator's output. Each
+/// thread owns one channel. A negative coefficient marks an absent
+/// slice whose data must never be read. The last coefficient is the
+/// reciprocal mass computed by the same host arithmetic as one step.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) fn rank_merge(target: Target, ranks: usize) -> Result<PtxKernel, EmitError> {
+    if !(2..=32).contains(&ranks) {
+        return Err(EmitError::BadOperand("invalid Nano rank count"));
+    }
+    let mut k = KernelBuilder::new(target, "nano_rank_merge")?;
+    k.exact_block([256, 1, 1])?;
+    for name in ["data", "params", "output"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["stride", "first"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let data = k.ld_param("data")?;
+    let params = k.ld_param("params")?;
+    let output = k.ld_param("output")?;
+    let stride = k.ld_param("stride")?;
+    let first = k.ld_param("first")?;
+    let [lane, head, row, offset] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [sum, value, w] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let skip = k.reg(RegClass::Pred);
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {head}, %ctaid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    k.line(format!("mad.lo.u32 {head}, {row}, 16, {head};"));
+    k.line(format!(
+        "mad.wide.u32 {params}, {head}, {}, {params};",
+        4 * (ranks + 1)
+    ));
+    k.line(format!("mad.lo.u32 {offset}, {head}, 256, {lane};"));
+    k.line(format!("mad.wide.u32 {data}, {offset}, 4, {data};"));
+    k.line(format!("mad.lo.u32 {offset}, {first}, 4096, {offset};"));
+    k.line(format!("mad.wide.u32 {output}, {offset}, 4, {output};"));
+    k.line(format!("mov.f32 {sum}, 0f00000000;"));
+    for r in 0..ranks {
+        k.line(format!("ld.global.f32 {w}, [{params}+{}];", 4 * r));
+        k.line(format!("setp.lt.f32 {skip}, {w}, 0f00000000;"));
+        k.line(format!("@!{skip} ld.global.f32 {value}, [{data}];"));
+        k.line(format!("@!{skip} fma.rn.f32 {sum}, {w}, {value}, {sum};"));
+        k.line(format!("mad.wide.u32 {data}, {stride}, 1, {data};"));
+    }
+    k.line(format!("ld.global.f32 {w}, [{params}+{}];", 4 * ranks));
+    k.line(format!("mul.rn.f32 {sum}, {w}, {sum};"));
+    k.line(format!("st.global.f32 [{output}], {sum};"));
+    k.finish()
+}
+
 /// Exact byte views for one GDP projection, filters, layer history and result, in binding order.
 /// Check disjointness and alignment before supplying the views.
 pub fn nano_convolution_grid(bytes: [usize; 4]) -> Option<LaunchConfig> {
@@ -900,6 +951,23 @@ mod tests {
             let mut short = sizes;
             short[i] -= 1;
             assert!(nano_fold_grid(&lanes, 3, short).is_none());
+        }
+    }
+
+    #[test]
+    fn rank_merge_skips_absent_slices_and_uses_one_fma_per_rank() {
+        for target in [Target::Sm86, Target::Sm121a] {
+            for ranks in [0, 1, 33] {
+                assert!(rank_merge(target, ranks).is_err());
+            }
+            for ranks in [2, 3, 4, 32] {
+                let program = rank_merge(target, ranks).unwrap();
+                let text = program.image.text();
+                assert_eq!(text.matches("fma.rn.f32").count(), ranks);
+                assert_eq!(text.matches("@!").count(), 2 * ranks);
+                assert_eq!(text.matches("st.global.f32").count(), 1);
+                assert!(!text.contains("ex2") && !text.contains("rcp"));
+            }
         }
     }
 
