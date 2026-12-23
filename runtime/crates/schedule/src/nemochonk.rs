@@ -14,7 +14,8 @@ pub use rows::{
     RowOperators, RowSpace, advance_rows, prompt_cuts, route_rows, routed_rows, target_rows,
 };
 
-const PICKS: usize = 10;
+/// Experts that a row takes.
+pub const PICKS: usize = 10;
 const LATENT: usize = 768;
 
 /// The correction bias participates only in selection. Keep the ten scores in

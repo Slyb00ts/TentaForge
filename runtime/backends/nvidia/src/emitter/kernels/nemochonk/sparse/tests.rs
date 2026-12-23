@@ -57,11 +57,11 @@ fn a_fold_ends_inside_every_view() {
     }
 }
 
-/// The steps that [`exp2`] writes, on the host.
-fn exp2_steps(x: f32) -> f32 {
+/// The steps that [`power`] writes, on the host.
+fn power_steps(x: f32, per: f64) -> f32 {
     let d = f64::from(x.max(-160.));
-    let shifted = d + SHIFT;
-    let r = d - (shifted - SHIFT);
+    let shifted = d.mul_add(per, SHIFT);
+    let r = d.mul_add(per, SHIFT - shifted);
     let turn = shifted.to_bits();
     let power = f64::from_bits(POWERS[(turn % 32) as usize].wrapping_add(turn << 47));
     let [c3, c2, c1] = CUBIC.map(f64::from_bits);
@@ -71,23 +71,44 @@ fn exp2_steps(x: f32) -> f32 {
 
 #[test]
 fn a_tile_weighs_what_the_host_library_says() {
-    assert_eq!(exp2_steps(0.).to_bits(), 1f32.to_bits());
-    assert_eq!(exp2_steps(-1.), 0.5);
-    assert_eq!(exp2_steps(-149.), f32::from_bits(1));
-    assert_eq!(exp2_steps(-151.), 0.);
-    assert_eq!(exp2_steps(-f32::MAX), 0.);
+    assert_eq!(power_steps(0., 1.).to_bits(), 1f32.to_bits());
+    assert_eq!(power_steps(-1., 1.), 0.5);
+    assert_eq!(power_steps(-149., 1.), f32::from_bits(1));
+    assert_eq!(power_steps(-151., 1.), 0.);
+    assert_eq!(power_steps(-f32::MAX, 1.), 0.);
     // The GNU library has these very steps. Another may round a value in 2^20 the other way.
     let step = 9973;
     let words = (0x8000_0000_u32..0xc316_0000).step_by(step);
     let count = words.len();
     let other = words
         .map(f32::from_bits)
-        .filter(|&x| exp2_steps(x).to_bits() != x.exp2().to_bits())
+        .filter(|&x| power_steps(x, 1.).to_bits() != x.exp2().to_bits())
         .count();
     if cfg!(all(target_os = "linux", target_env = "gnu")) {
         assert_eq!(other, 0);
     }
     assert!(other <= count / 1000, "{other} of {count}");
+}
+
+/// The router's sigmoid takes the exponential of any finite score, whose power [`power`] then holds below 2^129.
+#[test]
+fn the_exponential_is_what_the_host_library_says() {
+    let step = 9973;
+    let words = (0..0x7f80_0000_u32).chain(0x8000_0000..0xff80_0000);
+    let (mut count, mut other) = (0, 0);
+    for x in words.step_by(step).map(f32::from_bits) {
+        let found = power_steps(x.min(89.), std::f64::consts::LOG2_E);
+        count += 1;
+        other += usize::from(found.to_bits() != x.exp().to_bits());
+    }
+    if cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64"
+    )) {
+        assert_eq!(other, 0);
+    }
+    assert!(other <= count / 100, "{other} of {count}");
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

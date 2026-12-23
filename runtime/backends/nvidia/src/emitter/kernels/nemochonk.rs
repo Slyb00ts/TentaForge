@@ -12,6 +12,7 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 pub mod block;
 pub mod int8;
 pub mod residual;
+pub mod route;
 mod serial;
 pub mod sparse;
 

@@ -9,9 +9,12 @@ use super::super::{
     products::{PromptShape, handoff_bytes},
 };
 use super::{MODEL, NanoOperators, context::SparseContext, picks::CardPicks};
+#[path = "nano_recorded.rs"]
+mod recorded;
 use crate::engine::EngineError;
 use crate::nano_sparse::prediction::host_scratch;
 use crate::nano_state::NanoState;
+use recorded::RowPart;
 use std::sync::Arc;
 use tenta_device::plugin::repr::{PrecisionRoleRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
@@ -25,6 +28,7 @@ fn invalid() -> EngineError {
 /// new prefix. Invalid tokens and positions fail before any submission.
 pub struct NanoSession {
     ops: NanoOperators,
+    parts: Vec<RowPart>,
     gdp: NanoState,
     cache: SparseContext,
     capacity: usize,
@@ -123,6 +127,9 @@ impl NanoSession {
         debit(first, 4 * (MODEL.hidden + MODEL.vocabulary))?;
         debit(first, super::super::products::block_work(prompt))?;
         debit(first, picks::WORK)?;
+        if ranks == 1 {
+            debit(first, recorded::WORK)?;
+        }
         for code in coordinator {
             debit(first, table(code)?)?;
         }
@@ -151,7 +158,7 @@ impl NanoSession {
         }
         let prompt = weights.prompt();
         let expected = Self::workspace(m, device, host, capacity, verification, precision, prompt)?;
-        let (ops, mut left, host) = NanoOperators::bind(weights, m, device, host)?;
+        let (mut ops, mut left, host) = NanoOperators::bind(weights, m, device, host)?;
         let host = host
             .checked_sub(host_scratch(
                 capacity,
@@ -169,12 +176,17 @@ impl NanoSession {
         let (gdp, remaining) =
             NanoState::allocate(ops.weights.buffers[0].card(), layout, verification, left[0])?;
         left[0] = remaining;
+        if device.len() == 1 {
+            super::debit(&mut left[0], recorded::WORK)?;
+        }
         if expected.0 != left || expected.1 != host {
             return Err("Nano workspace does not match the bound allocations".into());
         }
+        let parts = RowPart::all(&mut ops, &gdp, &cache, &(0..MODEL.layers))?;
         Ok((
             Self {
                 ops,
+                parts,
                 gdp,
                 cache,
                 capacity,
@@ -352,19 +364,11 @@ impl NanoSession {
     fn evaluate(&mut self, token: usize, scores: bool) -> Result<(), EngineError> {
         self.scored = false;
         self.cache.open(self.position, 1)?;
-        self.ops.open(token)?;
-        for id in 0..MODEL.layers {
-            let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
-            self.ops.advance((id, false), |ops| {
-                if sparse {
-                    self.cache.attend(ops, id, self.position)
-                } else {
-                    ops.queue_recurrent(id, &self.gdp, None)
-                }
-            })?;
-            if branch != 0 {
-                self.ops
-                    .advance((id, true), |ops| ops.queue_feed_forward(id))?;
+        self.ops.look_up(token)?;
+        for part in &self.parts {
+            part.run(&mut self.ops, &self.gdp, &self.cache)?;
+            if let Some(id) = part.attention {
+                self.cache.attend(&mut self.ops, id, self.position)?;
             }
         }
         self.ops.close(scores)?;

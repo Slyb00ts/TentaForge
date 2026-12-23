@@ -11,6 +11,7 @@ use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{
     nano_embedding_q6, nano_embedding_q6_grid, nano_packed_embedding, nano_packed_embedding_grid,
 };
+use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_HEAD;
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use std::collections::BTreeMap;
@@ -334,9 +335,9 @@ impl NanoOperators {
 
     /// Queue one feed-forward branch and leave its update on the coordinator.
     /// The row at the scratch start feeds the dense or the shared branch, and
-    /// the shortcut row feeds the router. Only the router's scores and latent
-    /// row and the peers' expert rows cross to the host, which picks the
-    /// experts.
+    /// the shortcut row feeds the router. One card with every expert picks
+    /// them itself. Elsewhere the router's scores and latent row and the peers'
+    /// expert rows cross to the host, which picks them.
     fn queue_feed_forward(&mut self, id: usize) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano branch input");
         match nemochonk_branches(id).ok_or_else(invalid)?.1 {
@@ -347,15 +348,25 @@ impl NanoOperators {
             2 => {}
             _ => return Err(invalid()),
         }
-        let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
-        let ((order, weights), latent) = self.products.route(id, bias)?;
-        let latent = latent.as_slice().try_into().map_err(|_| invalid())?;
-        let packet = self.experts.gather(id, &order, latent, &weights)?;
         let target = self.residual.packet()?;
+        if self.experts.chooses() {
+            let correction = self.residual.correction(id)?;
+            let head = target.part(0, NANO_PACKET_HEAD)?;
+            let experts = &mut self.experts;
+            self.products.route_on_card(id, |scores| {
+                experts.choose(id, [scores, &correction, &head])
+            })?;
+            // The shared branch has run beside them.
+            self.experts.join()?;
+        } else {
+            let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
+            let ((order, weights), latent) = self.products.route(id, bias)?;
+            let latent = latent.as_slice().try_into().map_err(|_| invalid())?;
+            target.write(&self.experts.gather(id, &order, latent, &weights)?)?;
+        }
         let local = self.experts.local(1)?;
         let latent = self.products.latent()?;
-        self.residual
-            .reduce(id, &packet, [&target, &local, &latent])?;
+        self.residual.reduce(id, [&target, &local, &latent])?;
         let [at, expanded] = self.products.expand(id)?;
         Ok(Update {
             at,
@@ -441,8 +452,8 @@ impl NanoOperators {
             .experts
             .gather_block(&target, id, &routes, &latent, &weights)?;
         let local = self.experts.local(tokens)?;
-        self.residual
-            .reduce(id, &packet, [&target, &local, &latents])?;
+        target.write(&packet)?;
+        self.residual.reduce(id, [&target, &local, &latents])?;
         let [at, expanded] = self.products.expand_rows(id, tokens)?;
         Ok(Update {
             at,

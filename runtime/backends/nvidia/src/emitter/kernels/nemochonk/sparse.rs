@@ -884,9 +884,15 @@ const CUBIC: [u64; 3] = [
 /// Adding it leaves a value's 32nds in the lowest bits of the sum.
 const SHIFT: f64 = 6_755_399_441_055_744. / 32.;
 
-/// `exp2f` of the FP32 value `x`, which is no larger than zero, in the C library's binary64 steps: 32 powers of two and a
-/// cubic between them, rounded to FP32 once.
+/// `exp2f` of the FP32 value `x`, which is no larger than zero, in the C library's binary64 steps.
 fn exp2(k: &mut KernelBuilder, x: Reg) -> Reg {
+    power(k, x, 1.)
+}
+
+/// `2^(x * per)` of the FP32 value `x`, whose power is below 2^1000, in the C library's binary64 steps: 32 powers of two
+/// and a cubic between them, rounded to FP32 once. `per` is one for its `exp2f` and `1 / ln 2` for its `expf`, which
+/// fuses the product with the sum and the difference.
+pub(super) fn power(k: &mut KernelBuilder, x: Reg, per: f64) -> Reg {
     let real = |v: f64| format!("0d{:016X}", v.to_bits());
     let [c3, c2, c1] = CUBIC.map(|bits| format!("0d{bits:016X}"));
     let [d, whole, r, square, high, low] = regs(k, RegClass::F64);
@@ -899,10 +905,15 @@ fn exp2(k: &mut KernelBuilder, x: Reg) -> Reg {
         (-160_f32).to_bits()
     ));
     k.line(format!("cvt.f64.f32 {d}, {out};"));
-    k.line(format!("add.rn.f64 {whole}, {d}, {};", real(SHIFT)));
+    k.line(format!(
+        "fma.rn.f64 {whole}, {d}, {}, {};",
+        real(per),
+        real(SHIFT)
+    ));
     k.line(format!("mov.b64 {turn}, {whole};"));
     k.line(format!("sub.rn.f64 {whole}, {whole}, {};", real(SHIFT)));
-    k.line(format!("sub.rn.f64 {r}, {d}, {whole};"));
+    k.line(format!("neg.f64 {whole}, {whole};"));
+    k.line(format!("fma.rn.f64 {r}, {d}, {}, {whole};", real(per)));
     k.line(format!("cvt.u32.u64 {index}, {turn};"));
     // The table as a tree of choices, the lowest bit of the index first.
     let mut table: Vec<String> = POWERS.iter().map(|word| format!("0x{word:016x}")).collect();

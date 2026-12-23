@@ -14,8 +14,10 @@ use crate::emitter::kernels::nemochonk::residual::{
 };
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
+use crate::nano_state::NanoState;
+use std::ops::Range;
 use std::sync::Arc;
-use tenta_execution_artifact::nemochonk_branches;
+use tenta_execution_artifact::{NEMOCHONK_EXPERTS as EXPERTS, nemochonk_branches};
 
 const ROW: usize = 4 * WIDTH;
 /// Launches, read records and routed layers of one row through 40 layers.
@@ -27,8 +29,10 @@ const CONSTANTS: usize = STREAMS + NANO_PACKET_BYTES;
 
 /// The streams and the reduction packet of one row, then the constants. A
 /// prompt block keeps its own streams and packet in the block scratch.
-pub(super) const WORK: usize =
-    CONSTANTS + TURNS * NANO_WRITE_BYTES + READS * NANO_READ_BYTES + ROUTED * 4 * LATENT;
+pub(super) const WORK: usize = CONSTANTS
+    + TURNS * NANO_WRITE_BYTES
+    + READS * NANO_READ_BYTES
+    + ROUTED * 4 * (LATENT + EXPERTS);
 
 /// A layer and whether its feed-forward branch is meant.
 pub(super) type ResidualSource = (usize, bool);
@@ -82,6 +86,31 @@ fn turns() -> Option<Vec<Turn>> {
     Some(turns)
 }
 
+/// The parts of a decode row between its attentions over some of the layers, as turns, and the layer whose attention
+/// follows each. Every operator of these layers has the turn behind it here, and the first layer has the one in front too.
+/// A part behind an attention begins with the turn that takes its update. Layers that begin with an attention begin with a
+/// part of no turn.
+pub(super) fn parts(layers: &Range<usize>) -> Option<Vec<(Range<usize>, Option<usize>)>> {
+    let turns = turns()?;
+    let own = |turn: &Turn| match turn.source {
+        Some((id, _)) => layers.contains(&id),
+        None => layers.contains(&0),
+    };
+    let mut start = turns.iter().position(own)?;
+    let end = start + turns[start..].iter().take_while(|turn| own(turn)).count();
+    let mut parts = Vec::new();
+    for (index, turn) in turns.iter().enumerate().take(end).skip(start) {
+        if let Some((id, false)) = turn.source
+            && nemochonk_branches(id)?.0
+        {
+            parts.push((start..index, Some(id)));
+            start = index;
+        }
+    }
+    parts.push((start..end, None));
+    Some(parts)
+}
+
 /// One turn's records in the work buffer.
 struct Step {
     source: Option<ResidualSource>,
@@ -93,6 +122,7 @@ struct Step {
 /// The work buffer is an alias of room that the recurrence owns and pays for.
 pub(super) struct Residual {
     steps: Vec<Step>,
+    /// Where a routed layer's gain lies, and behind it the correction of every expert.
     gains: [Option<usize>; MODEL.layers],
     turn: Arc<LoadedKernel>,
     latent: Arc<LoadedKernel>,
@@ -157,6 +187,13 @@ impl Residual {
                     "ffn_routed_norm.weight",
                     LATENT,
                 )?;
+                append(
+                    &mut constants,
+                    vectors,
+                    Some(id),
+                    "exp_probs_b.bias",
+                    EXPERTS,
+                )?;
             }
         }
         if work.len() != WORK || CONSTANTS + constants.len() != WORK || steps.len() != TURNS {
@@ -214,20 +251,24 @@ impl Residual {
         self.turn.launch(&grid, &args, None).map_err(error)
     }
 
+    /// The correction that every expert of a routed layer has in the choice.
+    pub(super) fn correction(&self, id: usize) -> Result<DeviceView<'_>, EngineError> {
+        let gain = self.gains.get(id).copied().flatten().ok_or_else(invalid)?;
+        Ok(self.work.view(gain + 4 * LATENT, 4 * EXPERTS)?)
+    }
+
     /// Queue the weighted, normalized sum of ten expert rows for every latent
-    /// row of `out`. The peers' rows come with the packet, which goes to
-    /// `target`, and the coordinator's are already on the card.
+    /// row of `out`. The packet has the weights and the peers' rows, and the
+    /// coordinator's own are already on the card.
     pub(super) fn reduce(
         &self,
         id: usize,
-        packet: &[u8],
         [target, local, out]: [&DeviceView<'_>; 3],
     ) -> Result<(), EngineError> {
         let gain = self.gains.get(id).copied().flatten().ok_or_else(invalid)?;
         let gain = self.work.view(gain, 4 * LATENT)?;
         let views = [target, local, &gain, out];
         let grid = nano_latent_grid(views.map(|v| v.len())).ok_or_else(invalid)?;
-        target.write(packet)?;
         self.latent
             .launch(&grid, &views.map(Arg::View), None)
             .map_err(error)
@@ -241,13 +282,45 @@ impl Residual {
 /// it. An error leaves the operators failed. The caller must invalidate the
 /// seat then.
 impl NanoOperators {
-    /// Start one row from its token and queue the first operator inputs.
-    pub(super) fn open(&mut self, token: usize) -> Result<(), EngineError> {
-        self.look_up(token)?;
-        let source = self.lookup.output.view(0, ROW)?;
-        self.queue_turn(0, NanoTurn::Row, [&source; 2], 0)?;
-        self.turn = Some((0, NanoTurn::Row));
+    /// Queue one part of a decode row: the turn that its first operator waits for, then every operator with the turn
+    /// behind it, up to the next attention. The update that the first turn takes is the token's row or what the attention
+    /// before the part left. The launches are the same ones for every token and every position.
+    pub(super) fn queue_part(
+        &mut self,
+        part: &Range<usize>,
+        seat: &NanoState,
+    ) -> Result<(), EngineError> {
+        let source = |index: usize| self.residual.steps.get(index).map(|step| step.source);
+        let sources: Option<Vec<_>> = part.clone().map(source).collect();
+        for (index, source) in part.clone().zip(sources.ok_or_else(invalid)?) {
+            let update = match source {
+                None => {
+                    let row = self.lookup.output.view(0, ROW)?;
+                    self.queue_turn(index, NanoTurn::Row, [&row; 2], 0)?;
+                    continue;
+                }
+                Some((id, true)) => self.queue_feed_forward(id)?,
+                Some((id, false)) if nemochonk_branches(id).is_some_and(|(sparse, _)| sparse) => {
+                    Update {
+                        at: self.products.output(id)?,
+                        extra: None,
+                    }
+                }
+                Some((id, false)) => self.queue_recurrent(id, seat, None)?,
+            };
+            self.follow(index, NanoTurn::Row, &update)?;
+        }
         Ok(())
+    }
+
+    /// Queue the turn that takes the update of the operator before it.
+    fn follow(&self, index: usize, pass: NanoTurn, update: &Update) -> Result<(), EngineError> {
+        let first = self.products.rows(update.at, pass)?;
+        let second = self
+            .products
+            .rows(update.extra.unwrap_or(update.at), pass)?;
+        let terms = 1 + u32::from(update.extra.is_some());
+        self.queue_turn(index, pass, [&first, &second], terms)
     }
 
     /// `open` for the consecutive tokens of a prompt block.
@@ -292,22 +365,14 @@ impl NanoOperators {
             return Err(invalid());
         }
         let update = operator(self)?;
-        let first = self.products.rows(update.at, pass)?;
-        let second = self
-            .products
-            .rows(update.extra.unwrap_or(update.at), pass)?;
-        let terms = 1 + u32::from(update.extra.is_some());
-        self.queue_turn(next, pass, [&first, &second], terms)?;
+        self.follow(next, pass, &update)?;
         self.turn = Some((next, pass));
         Ok(())
     }
 
-    /// End the row. Its scores stay on the coordinator for the picks, unwaited, and carry every earlier nonfinite value.
-    /// A row without scores is waited for and checked.
+    /// End the row behind its last part. Its scores stay on the coordinator for the picks, unwaited, and carry every
+    /// earlier nonfinite value. A row without scores is waited for and checked.
     pub(super) fn close(&mut self, scores: bool) -> Result<(), EngineError> {
-        if self.turn.take() != Some((TURNS - 1, NanoTurn::Row)) {
-            return Err(invalid());
-        }
         if scores {
             self.score()?;
         } else {
@@ -355,6 +420,7 @@ mod tests {
     fn count(key: &str) -> usize {
         match key {
             k if k.contains("_mix.") => 9,
+            "exp_probs_b.bias" => EXPERTS,
             k if k.starts_with("hc_") => 3,
             "ffn_routed_norm.weight" => LATENT,
             _ => WIDTH,
@@ -431,6 +497,40 @@ mod tests {
         assert_eq!(planned(), events.into_inner());
     }
 
+    /// The parts and the attentions between them are the turns in their order, however the layers are cut, and no part
+    /// holds an attention.
+    #[test]
+    fn the_parts_of_a_row_are_its_turns_between_the_attentions() {
+        let turns = turns().unwrap();
+        let sparse = |id: usize| nemochonk_branches(id).unwrap().0;
+        for cuts in [vec![0, 40], vec![0, 14, 27, 40], (0..=40).collect()] {
+            let mut next = 0;
+            for layers in cuts.windows(2).map(|cut| cut[0]..cut[1]) {
+                let parts = parts(&layers).unwrap();
+                let mut attention = None;
+                for (part, following) in &parts {
+                    assert_eq!(part.start, next);
+                    for (index, turn) in turns.iter().enumerate().take(part.end).skip(part.start) {
+                        let taken = attention.take();
+                        match turn.source {
+                            Some((id, false)) if sparse(id) => assert_eq!(taken, Some(id)),
+                            source => {
+                                assert!(taken.is_none() && source.is_none() == (index == 0));
+                            }
+                        }
+                    }
+                    assert!(attention.is_none());
+                    (next, attention) = (part.end, *following);
+                }
+                assert!(attention.is_none());
+                let attentions = parts.iter().filter_map(|(_, id)| *id);
+                assert!(attentions.eq(layers.filter(|&id| sparse(id))));
+            }
+            assert_eq!(next, TURNS);
+        }
+        assert!(parts(&(40..41)).is_none());
+    }
+
     #[test]
     fn the_work_holds_every_record_of_the_turns() {
         let turns = turns().unwrap();
@@ -441,7 +541,7 @@ mod tests {
         assert!(turns[0].write.is_none() && turns[0].source.is_none());
         let routed = |id: &usize| nemochonk_branches(*id).unwrap().1 == 2;
         assert_eq!((0..MODEL.layers).filter(routed).count(), ROUTED);
-        assert_eq!(WORK, 1_399_888);
+        assert_eq!(WORK, 1_399_888 + 57_344);
         for bytes in [
             STREAMS,
             NANO_PACKET_BYTES,
@@ -494,8 +594,9 @@ mod tests {
         }
         for (id, gain) in gains.iter_mut().take(MODEL.layers).enumerate() {
             if nemochonk_branches(id).unwrap().1 == 2 {
-                let key = "ffn_routed_norm.weight";
-                gain.insert(key.to_owned(), noise.row(count(key), 2.));
+                for key in ["ffn_routed_norm.weight", "exp_probs_b.bias"] {
+                    gain.insert(key.to_owned(), noise.row(count(key), 2.));
+                }
             }
         }
         gains
@@ -607,9 +708,8 @@ mod tests {
             }
             local.write(&own).unwrap();
             let packet = [heads, peers].concat();
-            residual
-                .reduce(id, &packet, [&target, &local, &out])
-                .unwrap();
+            target.write(&packet).unwrap();
+            residual.reduce(id, [&target, &local, &out]).unwrap();
             assert!(same(&read(&out), &expected), "latent {id} of {tokens}");
         }
     }

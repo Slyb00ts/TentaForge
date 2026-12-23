@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano_context.rs
 // Description: Selected FP8 rows and chronological attention on a Nano CUDA grid.
-// Example: let update = context.attend(&mut operators, layer, position)?;
+// Example: context.attend(&mut operators, layer, position)?;
 // =============================================================================
 
 use super::super::{Projection, error, products::NanoTurn};
@@ -96,6 +96,16 @@ impl SparseContext {
         self.work.check()
     }
 
+    /// Queue the products of a decode row's sparse layer that no position moves, where one card holds every position.
+    /// [`Self::attend`] goes on from them.
+    pub(super) fn project(&self, ops: &mut NanoOperators, id: usize) -> Result<(), EngineError> {
+        if self.ranks.len() != 1 {
+            return Ok(());
+        }
+        let raised = self.work.raised(0)?;
+        ops.products.queue_sparse(id, NanoTurn::Row, false, &raised)
+    }
+
     /// Attend with the rows of a pass on a card that holds every position. The rows, their cache planes and their
     /// selections stay there, and nothing waits for them. Every row is stored before the first read, and each then reads
     /// only its own prefix.
@@ -113,7 +123,11 @@ impl SparseContext {
         // A pass is cut where the selection starts, so its rows select or none does.
         let selects = end > PICKS;
         let raised = self.work.raised(0)?;
-        ops.products.queue_sparse(id, pass, selects, &raised)?;
+        match pass {
+            NanoTurn::Row if selects => ops.products.queue_index_weights(id)?,
+            NanoTurn::Row => {}
+            NanoTurn::Block(_) => ops.products.queue_sparse(id, pass, selects, &raised)?,
+        }
         let prefix = self.ranks[0].visible(id, end)?.ok_or_else(invalid)?;
         let [k, v, index] = &prefix;
         let places = [
@@ -172,19 +186,18 @@ impl SparseContext {
         })
     }
 
-    /// Attend from the row at the scratch start and leave the update on the
-    /// coordinator. The cache row is stored before any rank reads it.
+    /// Attend from the row at the scratch start, behind [`Self::project`], and
+    /// leave the merged row on the coordinator for its output projection. The
+    /// cache row is stored before any rank reads it.
     pub(super) fn attend(
         &self,
         ops: &mut NanoOperators,
         id: usize,
         pos: usize,
-    ) -> Result<Update, EngineError> {
+    ) -> Result<(), EngineError> {
         let count = self.ranks.len();
         if count == 1 {
-            self.attend_alone(ops, id, pos, NanoTurn::Row)?;
-            let at = ops.products.output(id)?;
-            return Ok(Update { at, extra: None });
+            return self.attend_alone(ops, id, pos, NanoTurn::Row);
         }
         let (owner, _) = target_sparse_row(id, pos, self.capacity, count).map_err(error)?;
         let n = pos + 1;
@@ -208,9 +221,7 @@ impl SparseContext {
             index: &index,
             weights: &weights,
         };
-        self.merge(ops, id, NanoTurn::Row, from_ref(&query))?;
-        let at = ops.products.output(id)?;
-        Ok(Update { at, extra: None })
+        self.merge(ops, id, NanoTurn::Row, from_ref(&query))
     }
 
     /// The index queries and weights of the `tokens` rows at `first`, from the rows themselves and their index

@@ -2729,7 +2729,7 @@ impl Function {
             .iter_mut()
             .map(|slot| (slot as *mut u64).cast())
             .collect();
-        let handle = stream.map_or(std::ptr::null_mut(), |stream| stream.handle);
+        let handle = stream.map_or_else(|| default_lane(card), |stream| stream.handle);
         // SAFETY: each pointer names a live slot that holds its argument (a u32 is little-endian
         // in the slot's first bytes, which is where a 4-byte parameter is read); the function,
         // stream and context are live.
@@ -4078,7 +4078,7 @@ impl Event {
     /// Records the event on `stream` (the default stream when `None`).
     pub fn record(&self, stream: Option<&Stream>) -> Result<(), DriverError> {
         self.card.bind()?;
-        let stream = stream.map_or(std::ptr::null_mut(), |stream| stream.handle);
+        let stream = stream.map_or_else(|| default_lane(&self.card), |stream| stream.handle);
         // SAFETY: live event and stream (or the default stream) of this card's context.
         self.card.driver.check("cuEventRecord", unsafe {
             (self.card.driver.entries.event_record)(self.handle, stream)
@@ -4088,9 +4088,10 @@ impl Event {
     /// Makes later work on the default stream wait for this event.
     pub fn hold_default(&self) -> Result<(), DriverError> {
         self.card.bind()?;
+        let lane = default_lane(&self.card);
         // SAFETY: a live event of this card's context, whose default stream the null handle names.
         self.card.driver.check("cuStreamWaitEvent", unsafe {
-            (self.card.driver.entries.stream_wait_event)(std::ptr::null_mut(), self.handle, 0)
+            (self.card.driver.entries.stream_wait_event)(lane, self.handle, 0)
         })
     }
 
@@ -4618,6 +4619,53 @@ impl Stream {
     }
 }
 
+thread_local! {
+    /// The card whose default stream this thread records, and the stream that stands in for it ([`Stream::record`]).
+    static RECORDED_LANE: std::cell::Cell<(*const Card, CuStream)> =
+        const { std::cell::Cell::new((std::ptr::null(), std::ptr::null_mut())) };
+}
+
+/// Where work that names no stream goes: the default stream of `card`, or what records it on this thread.
+fn default_lane(card: &Arc<Card>) -> CuStream {
+    let (recorded, stream) = RECORDED_LANE.get();
+    if std::ptr::eq(recorded, Arc::as_ptr(card)) {
+        stream
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+impl Stream {
+    /// **Records what `work` queues on its card's default stream**, launches and events alike, without running it: this
+    /// stream stands in for the default one on this thread until `work` returns. Another stream that waits for a recorded
+    /// event joins the recording, and the default one must take it up again behind an event of its own. `None` where the
+    /// capture was skipped ([`Self::begin_capture`]): nothing was queued.
+    ///
+    /// # Errors
+    /// The refusal of `work`, or the driver's.
+    pub(crate) fn record<E: From<DriverError>>(
+        &self,
+        work: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Option<GraphTemplate>, E> {
+        /// Gives the default stream back, however `work` ends.
+        struct Lane((*const Card, CuStream));
+        impl Drop for Lane {
+            fn drop(&mut self) {
+                RECORDED_LANE.set(self.0);
+            }
+        }
+        let Some(capture) = self.begin_capture()? else {
+            return Ok(None);
+        };
+        let lane = Lane(RECORDED_LANE.replace((Arc::as_ptr(&self.card), self.handle)));
+        let worked = work();
+        drop(lane);
+        let template = capture.end();
+        worked?;
+        Ok(Some(template?))
+    }
+}
+
 /// **An open graph capture of one stream** ([`Stream::begin_capture`]): ended by [`Self::end`], and **abandoned by
 /// its drop on every other path**, an unwinding included (every plugin word catches a panic and the engine and its
 /// stream live on, so a capture left open would hold the card's gate for ever and every later wait of the card
@@ -4841,6 +4889,15 @@ impl CapturedGraph {
         // SAFETY: live exec and stream of one context.
         self.card.driver.check("cuGraphUpload", unsafe {
             (self.card.driver.entries.graph_upload)(self.exec, stream.handle)
+        })
+    }
+
+    /// Queues the recorded launches on the card's default stream and returns without waiting.
+    pub(crate) fn replay(&self) -> Result<(), DriverError> {
+        self.card.bind()?;
+        // SAFETY: a live exec, on the default stream of its own context.
+        self.card.driver.check("cuGraphLaunch", unsafe {
+            (self.card.driver.entries.graph_launch)(self.exec, std::ptr::null_mut())
         })
     }
 

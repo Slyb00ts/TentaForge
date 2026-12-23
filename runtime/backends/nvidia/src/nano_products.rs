@@ -875,6 +875,24 @@ impl NanoFeedForward {
         Ok(())
     }
 
+    /// Queue the weights of a decode row's four index queries, from the row at the scratch start.
+    pub(super) fn queue_index_weights(&mut self, layer: usize) -> Result<(), EngineError> {
+        let weights = self
+            .projections
+            .get(&(layer, Projection::IndexWeights))
+            .filter(|m| shaped(m, WIDTH, &[INDEX_WEIGHTS]))
+            .ok_or("missing Nano product group")?;
+        if self.failed {
+            return Err("invalid Nano product input".into());
+        }
+        let arena = &self.arenas.buffers[0];
+        let weights = Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?;
+        self.failed = true;
+        weights.submit()?;
+        self.failed = false;
+        Ok(())
+    }
+
     /// The planes of the last queued sparse call, `[tokens, 256]`, `[tokens, 256]` and `[tokens, 128]`.
     pub(super) fn cache_planes(&self, pass: NanoTurn) -> Result<DeviceView<'_>, EngineError> {
         let (scratch, tokens) = (self.scratch(pass), pass.tokens());
@@ -975,6 +993,34 @@ impl NanoFeedForward {
         layer: usize,
         bias: &[f32],
     ) -> Result<(GateRoute, Vec<f32>), EngineError> {
+        self.score(layer, |handoff, scores| handoff.send(scores))?;
+        let bytes = 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
+        let words = finite(self.handoff.take(bytes)?);
+        let words = words.ok_or("nonfinite Nano projection")?;
+        let (scores, latent) = words
+            .split_at_checked(ROUTER_ROWS[0] as usize)
+            .ok_or("missing Nano scores")?;
+        let route = expert_route(scores, bias).ok_or("invalid Nano route")?;
+        Ok((route, latent.to_vec()))
+    }
+
+    /// `route` where the card chooses: `choose` queues the choice and the experts from the scores and the latent row
+    /// behind them. Nothing is read back.
+    pub(super) fn route_on_card(
+        &mut self,
+        layer: usize,
+        choose: impl FnOnce(&DeviceView<'_>) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.score(layer, |_, scores| choose(scores))
+    }
+
+    /// Queue the router of the shortcut row, what `beside` does with its rows, and the shared branch of the row at the
+    /// scratch start.
+    fn score(
+        &mut self,
+        layer: usize,
+        beside: impl FnOnce(&mut RouterHandoff, &DeviceView<'_>) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let router = self
             .projections
             .get(&(layer, Projection::Router))
@@ -994,18 +1040,11 @@ impl NanoFeedForward {
         let down = Group::resolve(down, arena, &self.scratch, SHARED_MID, SHARED_OUT)?;
         self.failed = true;
         scores.submit()?;
-        self.handoff.send(&scores.output)?;
+        beside(&mut self.handoff, &scores.output)?;
         up.submit()?;
         down.submit()?;
-        let words = finite(self.handoff.take(scores.output.len())?);
-        let words = words.ok_or("nonfinite Nano projection")?;
-        let (scores, latent) = words
-            .split_at_checked(ROUTER_ROWS[0] as usize)
-            .ok_or("missing Nano scores")?;
-        let route = expert_route(scores, bias).ok_or("invalid Nano route")?;
-        let latent = latent.to_vec();
         self.staged = Some((layer, Projection::Router));
-        Ok((route, latent))
+        Ok(())
     }
 
     /// Where the reduced latent row goes between route and expand. The shared

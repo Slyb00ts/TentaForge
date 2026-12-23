@@ -25,6 +25,10 @@ use crate::emitter::kernels::nemochonk::int8::{
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
 };
+use crate::emitter::kernels::nemochonk::route::{
+    ROUTE_BIAS, ROUTE_GATES, ROUTE_GRID, ROUTE_PACKET, ROUTE_SCORES, nano_expert_launches,
+    nano_route,
+};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::{LaunchConfig, Target};
 use crate::nano_cache::MIN_SLOTS as ROUTES;
@@ -209,28 +213,29 @@ struct Cache {
     slots: crate::nano_cache::Bound<DeviceBuffer>,
 }
 
-/// Most bytes of the packet of one decode row: the descriptors of both launches and the latent row between them.
-const ROW_PACKET: usize = 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH;
-
-/// The stream of a decode row's experts on one card. Its launches start while the shared branch still drains from the
-/// default stream, so no launch of either waits for memory alone. The default stream takes their results up behind
-/// `done`. The pages may be written again once the host has read anything that the default stream computed after that.
-/// The stream drops before the pages and waits for its work.
-/// The one page of host memory is below what the seat's host price counts.
+/// What a decode row runs where one card holds every expert: the choice of its experts and their pairs, on a stream of
+/// their own behind the router's `scored`. The default stream takes their results up behind `done`. In a recorded row those
+/// two events alone order them, so they start while the shared branch still drains, and no launch of either waits for memory
+/// alone. Launched one by one they are in order with everything on the default stream, for the stream is a blocking one:
+/// a row that fails between the two events leaves nothing that a wait for the card would miss.
 struct Beside {
+    scored: Event,
     done: Event,
     stream: std::sync::Mutex<Stream>,
-    pages: crate::driver::PinnedBuffer,
+    route: Arc<LoadedKernel>,
 }
+const _: () = assert!(ROUTE_PACKET == 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH);
 
 impl Beside {
-    fn bind(card: &Arc<crate::driver::Card>) -> Result<Self, EngineError> {
+    fn bind(card: &Arc<crate::driver::Card>, modules: &ModuleMap) -> Result<Self, EngineError> {
+        let route = nano_route(target_of(card)?).map_err(|e| EngineError(format!("{e:?}")))?;
+        let route = modules.load(card, &route.descriptor, &route.image);
+        let stream = card.create_stream(crate::driver::StreamKind::blocking())?;
         Ok(Self {
+            scored: card.create_event()?,
             done: card.create_event()?,
-            stream: std::sync::Mutex::new(
-                card.create_stream(crate::driver::StreamKind::non_blocking())?,
-            ),
-            pages: card.alloc_pinned(ROW_PACKET)?,
+            stream: std::sync::Mutex::new(stream),
+            route: route.map_err(super::error)?,
         })
     }
 }
@@ -642,7 +647,7 @@ impl NanoExperts {
             });
         }
         let beside = match (&cache, ranks.as_slice()) {
-            (None, [rank]) => Some(Beside::bind(rank.work.card())?),
+            (None, [rank]) => Some(Beside::bind(rank.work.card(), &modules)?),
             _ => None,
         };
         Ok((
@@ -698,6 +703,83 @@ impl NanoExperts {
         let jobs = self.submit(layer, route, latent)?;
         let result = self.packet(&jobs, weights);
         self.settle(result)
+    }
+
+    /// Whether one card holds every expert and chooses those of a decode row itself.
+    pub(super) fn chooses(&self) -> bool {
+        self.beside.is_some()
+    }
+
+    /// Queue the choice of a decode row's experts and the ten pairs beside the work already queued. Bind the router's
+    /// rows, the correction of every expert and the head of the reduction's packet. The default stream waits for the
+    /// pairs from [`Self::join`] on. A row with a value that is no number gets gate weights that are none.
+    pub(super) fn choose(
+        &mut self,
+        layer: usize,
+        [scores, correction, gates]: [&DeviceView<'_>; 3],
+    ) -> Result<(), EngineError> {
+        let invalid = || EngineError::from("invalid Nano expert choice");
+        let results = self.results();
+        let (Some(beside), [rank], [arena], false) = (
+            &mut self.beside,
+            self.ranks.as_slice(),
+            self.arenas.buffers.as_slice(),
+            self.failed,
+        ) else {
+            return Err(invalid());
+        };
+        if [scores, correction, gates].map(DeviceView::len)
+            != [ROUTE_SCORES, ROUTE_BIAS, ROUTE_GATES]
+        {
+            return Err(invalid());
+        }
+        let banks = rank.layers.get(&layer).ok_or_else(invalid)?;
+        let shapes = banks
+            .each_ref()
+            .map(|bank| ((bank.target, bank.code), bank.bytes as u64));
+        let (strides, grids) = nano_expert_launches(shapes).ok_or_else(invalid)?;
+        // The second descriptors lie behind the latent row, and their activations behind them.
+        let packet = rank.work.view(0, ROUTE_PACKET)?;
+        let below = ROUTE_PACKET - HEADER * ROUTES;
+        let activated = 4 * ROUTES * INNER;
+        let input = rank.work.view(below, HEADER * ROUTES + activated)?;
+        let places = [
+            (&packet, rank.work.view(ROUTE_PACKET, activated)?),
+            (&input, rank.work.view(results, ROW_RESULT)?),
+        ];
+        let views = [scores, correction, &packet, gates].map(Arg::View);
+        let args = [views.as_slice(), &strides.map(Arg::U64)].concat();
+        let stream = beside.stream.get_mut();
+        let stream: &Stream = stream.map_err(|_| "poisoned Nano expert stream")?;
+        self.failed = true;
+        let queued = (|| -> Result<(), EngineError> {
+            beside.scored.record(None)?;
+            stream.wait_event(&beside.scored)?;
+            let route = beside.route.launch(&ROUTE_GRID, &args, Some(stream));
+            route.map_err(super::error)?;
+            for (((bank, grid), (input, output)), width) in banks
+                .iter()
+                .zip(&grids)
+                .zip(&places)
+                .zip([EXPERT_WIDTH, INNER])
+            {
+                let weights = arena.view(bank.offset, bank.bytes)?;
+                let mut args = [&weights, input, output].map(Arg::View).to_vec();
+                args.push(Arg::U32(width as u32));
+                args.extend(bank.table.as_deref().map(Arg::Ptr));
+                bank.function
+                    .launch(grid, &args, Some(stream))
+                    .map_err(super::error)?;
+            }
+            Ok(beside.done.record(Some(stream))?)
+        })();
+        self.settle(queued)
+    }
+
+    /// Make the default stream wait for the rows of the last [`Self::choose`].
+    pub(super) fn join(&self) -> Result<(), EngineError> {
+        let beside = self.beside.as_ref().ok_or("no Nano row is routed here")?;
+        Ok(beside.done.hold_default()?)
     }
 
     /// Whether the banks of a layer read coded latent rows in a prompt block.
@@ -813,8 +895,7 @@ impl NanoExperts {
 
     /// Enqueue every expert pair. The coordinator's pair comes last. Its
     /// packet copy may wait for the work already queued there, and the peers
-    /// start meanwhile. One card with every expert runs the pair beside the
-    /// work already queued. The lane stays failed until settle.
+    /// start meanwhile. The lane stays failed until settle.
     fn submit(
         &mut self,
         layer: usize,
@@ -885,24 +966,7 @@ impl NanoExperts {
                     None => &self.arenas.buffers[*rank],
                 };
                 let packet = local.work.view(0, bytes.len())?;
-                let own: Option<(&Stream, &Event)> = match &mut self.beside {
-                    Some(Beside {
-                        done,
-                        stream,
-                        pages,
-                    }) => {
-                        let stream = stream.get_mut();
-                        let stream = stream.map_err(|_| "poisoned Nano expert stream")?;
-                        pages.copy_in(0, bytes)?;
-                        packet.write_async(pages, 0, stream)?;
-                        Some((stream, done))
-                    }
-                    None => {
-                        packet.write(bytes)?;
-                        None
-                    }
-                };
-                let stream = own.map(|(stream, _)| stream);
+                packet.write(bytes)?;
                 let launch =
                     |bank: &Bank, grid: &LaunchConfig, x, y, n, m| -> Result<(), EngineError> {
                         let weights = indexed.view(bank.offset, bank.bytes)?;
@@ -919,15 +983,11 @@ impl NanoExperts {
                             args.push(Arg::Ptr(table));
                         }
                         bank.function
-                            .launch(grid, &args, stream)
+                            .launch(grid, &args, None)
                             .map_err(super::error)
                     };
                 launch(up, u, 0, bytes.len(), *split, *activation)?;
                 launch(down, d, *split, results, header + activation, *out)?;
-                if let Some((stream, done)) = own {
-                    done.record(Some(stream))?;
-                    done.hold_default()?;
-                }
             }
             Ok(())
         })();
