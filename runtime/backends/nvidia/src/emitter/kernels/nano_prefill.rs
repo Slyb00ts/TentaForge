@@ -637,7 +637,7 @@ fn finish_sums(k: &mut KernelBuilder, mut sums: Vec<[Reg; 2]>, pair: Reg) -> Vec
 }
 
 // The bounded squared ReLU of `nano_up`, instruction for instruction.
-fn activated(k: &mut KernelBuilder, sum: Reg) {
+pub(super) fn activated(k: &mut KernelBuilder, sum: Reg) {
     let [a, b, z] = std::array::from_fn(|_| k.reg(RegClass::F32));
     let p = k.reg(RegClass::Pred);
     k.line(format!("max.f32 {sum}, {sum}, 0f00000000;"));

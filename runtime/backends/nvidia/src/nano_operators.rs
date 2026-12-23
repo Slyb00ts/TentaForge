@@ -4,8 +4,9 @@
 // Example: let embedding = operators.embedding(token)?;
 // =============================================================================
 
-use super::products::{ROW_AT, SHORTCUT_AT};
-use super::{NanoArenas, NanoExperts, NanoFeedForward, Projection, error};
+use super::products::{NanoTurn, ROW_AT, SHORTCUT_AT};
+use super::routed::Latents;
+use super::{NanoArenas, NanoExperts, NanoFeedForward, error};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{
     nano_embedding_q6, nano_embedding_q6_grid, nano_packed_embedding, nano_packed_embedding_grid,
@@ -24,6 +25,10 @@ use recurrence::Recurrence;
 #[path = "nano_residual.rs"]
 mod residual;
 use residual::Residual;
+
+#[path = "nano_picks.rs"]
+mod picks;
+use picks::CardPicks;
 
 const MODEL: ModelShape = ModelShape::nemochonk_nano();
 const WIDTH: usize = MODEL.hidden;
@@ -135,14 +140,21 @@ pub struct NanoOperators {
     lookup: Lookup,
     residual: Residual,
     recurrence: Recurrence,
+    picks: CardPicks,
     products: NanoFeedForward,
     experts: NanoExperts,
-    turn: Option<(usize, usize)>,
+    turn: Option<(usize, NanoTurn)>,
     failed: bool,
 }
 
 fn gain(rows: u64, name: &str) -> bool {
     rows == 1 || name.ends_with(".hc_attn_mix.weight") || name.ends_with(".hc_ffn_mix.weight")
+}
+
+fn vector<'a>(gains: &'a Gains, index: usize, key: &str) -> Result<&'a [f32], EngineError> {
+    let row = gains.get(index).and_then(|gains| gains.get(key));
+    row.map(Vec::as_slice)
+        .ok_or_else(|| "missing Nano vector".into())
 }
 
 fn vectors(
@@ -223,6 +235,8 @@ impl NanoOperators {
         let lookup = Lookup::bind(&weights, m, &mut left[0])?;
         let (products, remainder) = NanoFeedForward::bind(weights.clone(), m, left[0])?;
         left[0] = remainder;
+        debit(&mut left[0], picks::WORK)?;
+        let picks = CardPicks::bind(products.scores()?)?;
         Ok((
             Self {
                 weights,
@@ -230,6 +244,7 @@ impl NanoOperators {
                 lookup,
                 recurrence,
                 residual,
+                picks,
                 products,
                 experts,
                 turn: None,
@@ -279,10 +294,7 @@ impl NanoOperators {
             None => MODEL.layers,
             _ => return Err("invalid Nano vector index".into()),
         };
-        self.gains[index]
-            .get(key)
-            .map(Vec::as_slice)
-            .ok_or_else(|| "missing Nano vector".into())
+        vector(&self.gains, index, key)
     }
 
     pub fn feed_forward(
@@ -326,7 +338,6 @@ impl NanoOperators {
     /// row and the peers' expert rows cross to the host, which picks the
     /// experts.
     fn queue_feed_forward(&mut self, id: usize) -> Result<Update, EngineError> {
-        use tenta_schedule::nemochonk as schedule;
         let invalid = || EngineError::from("invalid Nano branch input");
         match nemochonk_branches(id).ok_or_else(invalid)?.1 {
             1 => {
@@ -337,9 +348,7 @@ impl NanoOperators {
             _ => return Err(invalid()),
         }
         let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
-        let [scores, latent]: [Vec<f32>; 2] =
-            self.products.route(id)?.try_into().map_err(|_| invalid())?;
-        let (order, weights) = schedule::expert_route(&scores, bias).ok_or_else(invalid)?;
+        let ((order, weights), latent) = self.products.route(id, bias)?;
         let latent = latent.as_slice().try_into().map_err(|_| invalid())?;
         let packet = self.experts.gather(id, &order, latent, &weights)?;
         let target = self.residual.packet()?;
@@ -356,9 +365,8 @@ impl NanoOperators {
 }
 impl Drop for NanoOperators {
     fn drop(&mut self) {
-        if self.failed {
-            let _ = self.lookup.output.card().synchronize();
-        }
+        // Scores may be queued and unread.
+        let _ = self.lookup.output.card().synchronize();
     }
 }
 
@@ -402,7 +410,6 @@ impl NanoOperators {
     /// `queue_feed_forward` for a prompt block. The coordinator runs the shared branch while the host picks
     /// the experts of every row and packs them by matrix.
     fn queue_feed_forward_rows(&mut self, id: usize, tokens: usize) -> Result<Update, EngineError> {
-        use tenta_schedule::nemochonk as schedule;
         let invalid = || EngineError::from("invalid Nano branch block");
         match nemochonk_branches(id).ok_or_else(invalid)?.1 {
             1 => {
@@ -413,19 +420,16 @@ impl NanoOperators {
             _ => return Err(invalid()),
         }
         let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
-        let [scores, latent]: [Vec<f32>; 2] = self
-            .products
-            .route_rows(id, tokens)?
-            .try_into()
-            .map_err(|_| invalid())?;
-        let (routes, weights): (Vec<_>, Vec<_>) = scores
-            .chunks_exact(scores.len() / tokens)
-            .map(|row| schedule::expert_route(row, bias))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(invalid)?
-            .into_iter()
-            .unzip();
+        let half = self.experts.half(id);
+        let (routes, host) = self.products.route_rows(id, tokens, !half, bias)?;
+        let (routes, weights): (Vec<_>, Vec<_>) = routes.into_iter().unzip();
         let [target, latents] = self.products.reduction(tokens)?;
+        let latent = if half {
+            let (plane, rounding) = self.products.latents(tokens)?.ok_or_else(invalid)?;
+            Latents::Card(plane, rounding)
+        } else {
+            Latents::Host(host.ok_or_else(invalid)?)
+        };
         let packet = self
             .experts
             .gather_block(&target, id, &routes, &latent, &weights)?;

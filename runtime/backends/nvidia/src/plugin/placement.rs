@@ -880,6 +880,9 @@ pub(crate) fn kv_block_bytes(
             "the engine's cache holds f16 keys beside f16 values, or E4M3 beside E4M3, and no other pair",
         ));
     }
+    if crate::plugin::nano::is_nano(shape) {
+        return crate::plugin::nano::kv_block_bytes(key_encoding, value_encoding);
+    }
     // **a layered pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
     // row's block a side; Muse Glimmer's 2 rows of 256), never the wire shape's widest figures
     if let Some(layered) =
@@ -1045,6 +1048,9 @@ fn seat_records_of(
 ) -> Option<tenta_pool_runtime::SeatRecords> {
     if shape.recurrence_present == 0 {
         return None;
+    }
+    if crate::plugin::nano::is_nano(shape) {
+        return crate::plugin::nano::seat_records();
     }
     let engine = engine_shape(shape).ok()?;
     // **the stream engine's page** (`stream::StreamEngineShape::page_bytes`: every GDN layer's state and window, the n-gram
@@ -1839,6 +1845,9 @@ fn card_working_parts(
         integrated,
         ref beside,
     } = *query;
+    if crate::plugin::nano::is_nano(shape) {
+        return crate::plugin::nano::working_parts(query);
+    }
     match tenta_pool_runtime::layered_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)? {
         Some(tenta_pool_runtime::LayeredShape::Gemma4 { shape, block }) => {
             return gemma4_working_parts((&shape, &block), query);
@@ -2032,7 +2041,7 @@ const MOVE_POOL_CHUNK_BYTES: u64 = 256 << 20;
 /// card maps every portable registration of its process). The card owes the rule over all of them with one lead, shared
 /// among the workspaces on it: the first prices its own pieces beside the others', a later one only the pages its own add
 /// to the ones before it on the card. Nothing where the architecture's rule is not measured or nothing is registered.
-fn registration_tables(
+pub(super) fn registration_tables(
     registered: Vec<u64>,
     plan: Option<&[tenta_device::plugin::repr::PrecisionRoleRepr]>,
     compute_capability: Option<(u32, u32)>,

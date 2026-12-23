@@ -8,11 +8,15 @@ use super::NanoMtpCache;
 use crate::driver::DeviceView;
 use crate::driver::{Arg, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::driver::{CLASS_GRANULE, Card};
-use crate::emitter::kernels::nemochonk::{
-    nano_fold, nano_fold_grid, nano_index_f32, nano_index_grid, nano_partial, nano_partial_grid,
+use crate::emitter::kernels::nemochonk::sparse::{
+    cache_rows, cache_rows_grid, fold, fold_grid, index_pick, index_pick_grid, index_scan,
+    index_scan_grid,
 };
+use crate::emitter::kernels::nemochonk::{nano_partial, nano_partial_grid};
+use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::EngineError;
 use crate::engine::target_of;
+use crate::kernel::Target;
 use std::f32::consts::LOG2_E;
 use std::slice::from_ref;
 use std::sync::Arc;
@@ -24,28 +28,28 @@ const QUERY: usize = 4096 * 4;
 /// Each sparse query head occupies 256 FP32 words.
 const HEADS: usize = QUERY / (256 * 4);
 const PICKS: usize = 2048;
-/// Bytes of one row's index queries and weights.
-const INDEX: usize = (512 + 4) * 4;
+/// Bytes of one row's index queries, and of their weights.
+const INDEX_QUERY: usize = 512 * 4;
+const INDEX_WEIGHT: usize = 4 * 4;
 /// Words that all sixteen heads leave for one tile of 32 positions: their sums, then a peak and a mass each.
 const PARTIAL: usize = HEADS * 258;
 /// Bytes of one row's lane in a launch.
 const LANE: usize = 16;
-/// Upload bytes of one row: its queries, its lane and its longest row list.
-const BASE: usize = QUERY + LANE + PICKS * 4;
-const _: () = assert!(INDEX <= BASE && INDEX.is_multiple_of(16) && BASE.is_multiple_of(16));
-/// Bytes with which one row's heads start and end their folds, and the weights of its most tiles.
-const FOLDS: usize = HEADS * 16;
-const WEIGHTS: usize = PICKS.div_ceil(32) * HEADS * 4;
-/// Most rows of one launch. Their queries stay on the card, so the uploads of one lane hold the lanes and the
-/// folds of them all, beside a list of its own and one that the rows without a selection share.
+/// Bytes of the peak and the mass of every head of a row.
+const SLICES: usize = HEADS * 8;
+/// Bytes of one row before its answers: its queries, its slices, its lane and its longest list.
+const BASE: usize = QUERY + SLICES + LANE + PICKS * 4;
+const _: () = assert!(INDEX_QUERY + INDEX_WEIGHT <= BASE && BASE.is_multiple_of(16));
+/// Most rows of one launch.
 const GROUP: usize = 64;
-const _: () = assert!(
-    GROUP * LANE + 2 * PICKS * 4 <= BASE
-        && GROUP * (LANE + FOLDS) + WEIGHTS <= BASE
-        && QUERY + LANE + FOLDS + WEIGHTS <= BASE
-);
+/// Bytes of the word that a refused value raises, behind everything else.
+const RAISED: usize = 16;
+// What a card alone keeps before the answers, in this order: the lists that a group picked, its slices, the list of a row
+// that sees no more than it may pick, and the lanes of a whole pass.
+const SLICES_AT: usize = 4 * PICKS;
+const _: () = assert!(GROUP * SLICES == SLICES_AT);
 
-/// Rows of a prompt block that share their uploads and waits.
+/// Rows of a prompt block that share the work of one group.
 pub(crate) const SPARSE_QUERY_LANES: usize = 16;
 /// Host threads that one group's selections or merges are spread over, and the scores and partial words that
 /// are worth one of them.
@@ -100,6 +104,27 @@ struct Rank {
     work: DeviceBuffer,
 }
 
+/// What a card that holds every position runs besides. No row of it crosses to the host.
+struct Alone {
+    store: Arc<LoadedKernel>,
+    pick: Arc<LoadedKernel>,
+}
+
+/// The rows of a pass over a card alone, whose lanes lie on it for every sparse layer.
+pub(crate) struct AttendedRows {
+    first: usize,
+    rows: usize,
+    /// The lanes of each group, in row order.
+    groups: Vec<Vec<[u32; 4]>>,
+}
+
+impl AttendedRows {
+    /// Whether these are the rows of the pass at `first`.
+    pub(crate) fn covers(&self, first: usize, rows: usize) -> bool {
+        (self.first, self.rows) == (first, rows)
+    }
+}
+
 /// The visible key, value and index rows of one rank.
 type Planes<'a> = [DeviceView<'a>; 3];
 
@@ -114,23 +139,15 @@ fn valid_prefixes(rows: &[SparseQuery<'_>], capacity: usize) -> bool {
     !rows.is_empty() && rows.iter().all(|row| (1..=capacity).contains(&row.visible))
 }
 
-/// Where the query rows of a group lie, `[rows, 4096]`, and where its folds leave their rows.
-enum Rows<'a, 'v> {
-    /// Both planes of a pass on the only card, and the group's first row in them.
-    Card([&'a DeviceView<'v>; 2], usize),
-    /// The group's bytes on the host. Every rank takes them and leaves its own slice in their place.
-    Host(&'a [u8]),
-}
-
 /// The local rows that one row of a group reads on every rank. A prefix without a selection has no lists.
 type Lists = Option<Vec<Vec<u32>>>;
 
-/// The records that one group left on a rank, whose folds are not queued yet.
-struct Run {
-    lanes: Vec<[u32; 4]>,
-    /// The first upload byte behind the queries.
-    base: usize,
-    records: usize,
+/// Where a group's folds go: from row `first` of the view on. Rows that one card holds whole are finished there, and the
+/// others keep the slice of their rank.
+struct Folded<'a, 'v> {
+    out: &'a DeviceView<'v>,
+    first: usize,
+    whole: bool,
 }
 
 /// The peak and the mass of each head on one rank, `[rows, 16]`. A row without positions there has a zero mass.
@@ -164,7 +181,7 @@ fn unpack(b: &[u8]) -> Vec<f32> {
 /// Work bytes of one rank for groups of `lanes` rows: their uploads, then their answers.
 pub(crate) fn scratch(capacity: usize, rank: usize, count: usize, lanes: usize) -> usize {
     let visible = slice_positions(capacity, rank, count);
-    lanes * (BASE + 4 * visible.max(most_tiles(visible) * PARTIAL))
+    lanes * (BASE + 4 * visible.max(most_tiles(visible) * PARTIAL)) + RAISED
 }
 
 /// Tiles of a row that reads at most [`PICKS`] of `visible` local positions.
@@ -189,7 +206,9 @@ fn together(
             *used += tiles(positions, rank);
         }
         let fits = |(rank, &used): (usize, &usize)| used <= lanes * tiles(capacity, rank);
-        if count > 0 && (chosen > lanes || !used.iter().enumerate().all(fits)) {
+        // A row that selects needs room for a list and the scores of its prefix.
+        let picks = chosen > 0 && count >= lanes;
+        if count > 0 && (picks || !used.iter().enumerate().all(fits)) {
             break;
         }
         count += 1;
@@ -197,34 +216,14 @@ fn together(
     count
 }
 
-/// The fold of one head's tiles on one rank, from their peaks and masses: the four words [`nano_fold`] reads for
-/// the head, its peak and its mass. Appends the weight of every tile. With `whole` the rank holds every position
-/// of the row and leaves the finished row, else the slice that [`combine_slice_records`] takes.
-///
-/// These are the words of `tenta_tensor_parallel::nemochonk::merge_selected`. A single tile is a slice as it is,
-/// so the sums start at the zero that changes no sign. A finished row adds the positive zero of the last fold,
-/// whose only weight is one.
-fn fold_words(marks: &[[f32; 2]], whole: bool, weights: &mut Vec<f32>) -> ([f32; 4], [f32; 2]) {
-    let peaks = marks.iter().map(|mark| mark[0]);
-    let largest = peaks.fold(f32::NEG_INFINITY, f32::max).max(-f32::MAX);
-    let mut total = 0_f32;
-    for &[peak, mass] in marks {
-        let weight = ((peak - largest) * LOG2_E).exp2();
-        total = weight.mul_add(mass, total);
-        weights.push(weight);
-    }
-    let start = if marks.len() == 1 { -0. } else { 0. };
-    let [end, scale] = if whole {
-        [0., total.recip()]
-    } else {
-        [-0., 1.]
-    };
-    ([start, end, scale, 0.], [largest, total])
+/// The host threads that a pass may take.
+pub(crate) fn host_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS))
 }
 
 /// Answer `count` rows in row order, over at most `threads` host threads. `answer` sees one row, so no bit of
 /// it depends on the threads. The first refused row is the one reported.
-fn spread<T: Send>(
+pub(crate) fn spread<T: Send>(
     count: usize,
     threads: usize,
     answer: impl Fn(usize) -> Result<T, EngineError> + Sync,
@@ -267,19 +266,21 @@ fn spread<T: Send>(
     })
 }
 
-/// The words that every rank answered for one lane of a group. `counts` holds each rank's words a lane.
-fn lane_words(raw: &[Vec<u8>], counts: &[Vec<usize>], lane: usize) -> Vec<Vec<f32>> {
+/// The scores that every rank answered for one lane of a group. A rank's `counts` are the scores of each lane, which lie
+/// as far apart as its longest lane is.
+fn lane_scores(raw: &[Vec<u8>], counts: &[Vec<usize>], lane: usize) -> Vec<Vec<f32>> {
     raw.iter()
         .zip(counts)
         .map(|(raw, counts)| {
-            let start = 4 * counts[..lane].iter().sum::<usize>();
-            unpack(&raw[start..start + 4 * counts[lane]])
+            let stride = counts.iter().copied().max().unwrap_or(0);
+            unpack(&raw[4 * lane * stride..][..4 * counts[lane]])
         })
         .collect()
 }
 
 pub(crate) struct SparseWork<const HALF: bool> {
     join: Option<Arc<LoadedKernel>>,
+    alone: Option<Alone>,
     ranks: Vec<Rank>,
     capacity: usize,
     lanes: usize,
@@ -300,42 +301,44 @@ impl<const HALF: bool> SparseWork<HALF> {
         for (i, card) in cards.iter().enumerate() {
             let bytes = scratch(capacity, i, cards.len(), lanes);
             let target = target_of(card)?;
-            let index = nano_index_f32(target).map_err(|e| EngineError(format!("{e:?}")))?;
-            let partial = nano_partial(target, HALF).map_err(|e| EngineError(format!("{e:?}")))?;
-            let fold = nano_fold(target).map_err(|e| EngineError(format!("{e:?}")))?;
+            let load = |kernel| load(&modules, card, kernel);
+            let work = card.alloc(bytes)?;
+            work.view(bytes - RAISED, RAISED)?.fill(0)?;
             ranks.push(Rank {
-                scan: modules
-                    .load(card, &index.descriptor, &index.image)
-                    .map_err(error)?,
-                attend: modules
-                    .load(card, &partial.descriptor, &partial.image)
-                    .map_err(error)?,
-                fold: modules
-                    .load(card, &fold.descriptor, &fold.image)
-                    .map_err(error)?,
-                work: card.alloc(bytes)?,
+                scan: load(index_scan(target))?,
+                attend: load(nano_partial(target, HALF))?,
+                fold: load(fold(target))?,
+                work,
             });
         }
+        let alone = match cards {
+            [card] => {
+                let load = |build: fn(Target) -> Result<PtxKernel, EmitError>| {
+                    load(&modules, card, build(target_of(card)?))
+                };
+                Some(Alone {
+                    store: load(cache_rows)?,
+                    pick: load(index_pick)?,
+                })
+            }
+            _ => None,
+        };
 
         let join = if !HALF && cards.len() > 1 && lanes > 1 {
             let card = &cards[0];
             let kernel =
-                crate::emitter::kernels::nemochonk::rank_merge(target_of(card)?, cards.len())
-                    .map_err(|e| EngineError(format!("{e:?}")))?;
-            Some(
-                modules
-                    .load(card, &kernel.descriptor, &kernel.image)
-                    .map_err(error)?,
-            )
+                crate::emitter::kernels::nemochonk::rank_merge(target_of(card)?, cards.len());
+            Some(load(&modules, card, kernel)?)
         } else {
             None
         };
         Ok(Self {
             join,
+            alone,
             ranks,
             capacity,
             lanes,
-            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS)),
+            threads: host_threads(),
         })
     }
 
@@ -348,55 +351,32 @@ impl<const HALF: bool> SparseWork<HALF> {
         raw: &mut [Vec<u8>],
     ) -> Result<Vec<Lists>, EngineError> {
         let asked: Vec<_> = rows.iter().filter(|row| row.visible > PICKS).collect();
-        if asked.is_empty() {
+        let Some(longest) = asked.iter().map(|row| row.visible).max() else {
             return Ok(rows.iter().map(|_| None).collect());
-        }
-        let mut upload = Vec::with_capacity(asked.len() * INDEX);
-        for row in &asked {
-            upload.extend(pack(row.index).chain(pack(row.weights)));
-        }
-        let mut counts = vec![vec![0; asked.len()]; self.ranks.len()];
-        for (i, (r, counts)) in self.ranks.iter().zip(&mut counts).enumerate() {
-            let mut jobs = Vec::with_capacity(asked.len());
-            let mut end = self.lanes * BASE;
-            for (lane, (row, count)) in asked.iter().zip(counts).enumerate() {
-                let Some([_, _, key]) = visible(i, row.visible)? else {
-                    continue;
-                };
-                *count = key.len() / 128;
-                let grid = nano_index_grid(*count as u32).ok_or_else(invalid)?;
-                let query = r.work.view(lane * INDEX, 2048)?;
-                let weights = r.work.view(lane * INDEX + 2048, 16)?;
-                let scores = r.work.view(end, 4 * *count)?;
-                end += scores.len();
-                jobs.push((grid, [key, query, weights, scores]));
-            }
-            if jobs.is_empty() {
+        };
+        let queries = asked.iter().flat_map(|row| pack(row.index));
+        let weights = asked.iter().flat_map(|row| pack(row.weights));
+        let upload: Vec<u8> = queries.chain(weights).collect();
+        let ranks = self.ranks.len();
+        let own = |rank| move |row: &&SparseQuery<'_>| slice_positions(row.visible, rank, ranks);
+        let counts: Vec<Vec<_>> = (0..ranks)
+            .map(|rank| asked.iter().map(own(rank)).collect())
+            .collect();
+        for (i, r) in self.ranks.iter().enumerate() {
+            let Some([_, _, key]) = visible(i, longest)? else {
                 continue;
-            }
+            };
+            let queries = r.work.view(0, asked.len() * INDEX_QUERY)?;
+            let weights = r.work.view(queries.len(), asked.len() * INDEX_WEIGHT)?;
             r.work.view(0, upload.len())?.write(&upload)?;
-            for (grid, [key, query, weights, scores]) in &jobs {
-                r.scan
-                    .launch(
-                        grid,
-                        &[
-                            Arg::View(key),
-                            Arg::View(query),
-                            Arg::View(weights),
-                            Arg::View(scores),
-                        ],
-                        None,
-                    )
-                    .map_err(error)?;
-            }
+            self.scan(i, asked.len(), &key, [&queries, &weights])?;
         }
         self.collect(&counts, raw)?;
         let raw = &*raw;
         let scores = counts.iter().flatten().sum::<usize>();
         let threads = self.threads.min(scores / SCORES_A_THREAD);
-        let ranks = self.ranks.len();
         let mut chosen = spread(asked.len(), threads, |lane| {
-            let local = lane_words(raw, &counts, lane);
+            let local = lane_scores(raw, &counts, lane);
             let local = local.iter().map(Vec::as_slice).collect::<Vec<_>>();
             let visible = asked[lane].visible;
             let picks = selected_positions(&local, visible).map_err(error)?;
@@ -411,10 +391,40 @@ impl<const HALF: bool> SparseWork<HALF> {
             .collect()
     }
 
-    /// Wait for the scores of a group. They follow each other in lane order behind the uploads.
+    /// Queue the scores of `rows` rows over the index rows `key` of one rank, `[rows, positions]` behind the uploads.
+    fn scan(
+        &self,
+        rank: usize,
+        rows: usize,
+        key: &DeviceView<'_>,
+        [queries, weights]: [&DeviceView<'_>; 2],
+    ) -> Result<(), EngineError> {
+        let r = &self.ranks[rank];
+        let visible = key.len() / 128;
+        let scores = r.work.view(self.lanes * BASE, 4 * rows * visible)?;
+        let sizes = [queries.len(), weights.len()];
+        if sizes != [INDEX_QUERY, INDEX_WEIGHT].map(|bytes| rows * bytes) {
+            return Err(invalid());
+        }
+        let [rows, visible] = [rows, visible].map(|n| n as u32);
+        let grid = index_scan_grid(rows, visible).ok_or_else(invalid)?;
+        let args = [key, queries, weights, &scores].map(Arg::View);
+        let [key, queries, weights, scores] = args;
+        let args = [
+            key,
+            queries,
+            weights,
+            scores,
+            Arg::U32(rows),
+            Arg::U32(visible),
+        ];
+        r.scan.launch(&grid, &args, None).map_err(error)
+    }
+
+    /// Wait for the scores of a group.
     fn collect(&self, counts: &[Vec<usize>], raw: &mut [Vec<u8>]) -> Result<(), EngineError> {
         for ((r, counts), raw) in self.ranks.iter().zip(counts).zip(raw) {
-            let bytes = 4 * counts.iter().sum::<usize>();
+            let bytes = 4 * counts.len() * counts.iter().copied().max().unwrap_or(0);
             if bytes == 0 {
                 continue;
             }
@@ -436,16 +446,17 @@ impl<const HALF: bool> SparseWork<HALF> {
         &rows[..together(rows.iter().map(|row| row.visible), limits)]
     }
 
-    /// Queue the records of a group on one rank, unless it holds no position of any row. A row reads only its own
-    /// prefix, whatever the others see.
+    /// Queue the records and the folds of a group on one rank, whose query rows come from the host and whose slices take
+    /// their place. A rank without a position of any row has none. A row reads only its own prefix, whatever the others
+    /// see.
     fn partials<'a>(
         &self,
         rank: usize,
         rows: &[SparseQuery<'_>],
         lists: &[Lists],
-        place: &Rows<'_, '_>,
+        queries: &[u8],
         visible: &impl Fn(usize, usize) -> Result<Option<Planes<'a>>, EngineError>,
-    ) -> Result<Option<Run>, EngineError> {
+    ) -> Result<bool, EngineError> {
         let own = |row: &SparseQuery<'_>| slice_positions(row.visible, rank, self.ranks.len());
         let whole = rows.iter().zip(lists).filter(|(_, lists)| lists.is_none());
         let shared = whole.map(|(row, _)| own(row)).max().unwrap_or(0);
@@ -464,41 +475,54 @@ impl<const HALF: bool> SparseWork<HALF> {
             records += HEADS * selected.div_ceil(32);
         }
         if records == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         let longest = rows.iter().map(|row| row.visible).max().unwrap_or(0);
         let [k, v, _] = visible(rank, longest)?.ok_or_else(invalid)?;
-        let r = &self.ranks[rank];
-        let (base, first) = match place {
-            Rows::Card(_, first) => (0, *first as u32),
-            Rows::Host(bytes) => (bytes.len(), 0),
-        };
-        let sent = r.work.view(0, base)?;
-        let x = match place {
-            Rows::Card([queries, _], _) => *queries,
-            Rows::Host(bytes) => {
-                sent.write(bytes)?;
-                &sent
-            }
-        };
+        let work = &self.ranks[rank].work;
+        let x = work.view(0, queries.len())?;
+        x.write(queries)?;
         let upload = [lanes.as_flattened(), &listed].concat();
         let upload = bytes(&upload, u32::to_le_bytes);
-        let heads = lanes.len() * LANE;
-        let lane = r.work.view(base, heads)?;
-        let list = r.work.view(base + heads, upload.len() - heads)?;
-        let [y, marks] = self.answers(rank, records)?;
-        let views = [&k, &v, x, &list, &lane, &y, &marks];
-        let grid = nano_partial_grid(&lanes, first, HALF, views.map(DeviceView::len));
+        // The slices lie before the lanes, where the host finds them for any list.
+        let start = self.slices(rank, rows.len())?;
+        let lane = work.view(start.len() + x.len(), lanes.len() * LANE)?;
+        let list = x.len() + start.len() + lane.len();
+        let list = work.view(list, upload.len() - lane.len())?;
+        work.view(x.len() + start.len(), upload.len())?
+            .write(&upload)?;
+        self.records(rank, &lanes, [&k, &v, &x, &list, &lane], 0)?;
+        let folded = Folded {
+            out: &x,
+            first: 0,
+            whole: false,
+        };
+        self.folds(rank, &lanes, &lane, &folded, &start)?;
+        Ok(true)
+    }
+
+    /// The slices of a group whose query rows came from the host, behind those rows.
+    fn slices(&self, rank: usize, rows: usize) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.ranks[rank].work.view(rows * QUERY, rows * SLICES)?)
+    }
+
+    /// Queue the records of a group, whose query rows start at row `first` of the third view.
+    fn records(
+        &self,
+        rank: usize,
+        lanes: &[[u32; 4]],
+        [k, v, x, list, lane]: [&DeviceView<'_>; 5],
+        first: usize,
+    ) -> Result<(), EngineError> {
+        let [y, marks] = self.answers(rank, records(lanes))?;
+        let views = [k, v, x, list, lane, &y, &marks];
+        let first = first as u32;
+        let grid = nano_partial_grid(lanes, first, HALF, views.map(DeviceView::len));
         let grid = grid.ok_or_else(invalid)?;
-        r.work.view(base, upload.len())?.write(&upload)?;
         let [k, v, x, list, lane, y, marks] = views.map(Arg::View);
         let args = [k, v, x, list, lane, y, marks, Arg::U32(first)];
-        r.attend.launch(&grid, &args, None).map_err(error)?;
-        Ok(Some(Run {
-            lanes,
-            base,
-            records,
-        }))
+        let attend = &self.ranks[rank].attend;
+        attend.launch(&grid, &args, None).map_err(error)
     }
 
     /// The sums of a group's records on one rank, and the peaks and masses behind them.
@@ -511,81 +535,198 @@ impl<const HALF: bool> SparseWork<HALF> {
         ])
     }
 
-    /// Wait for the peaks and masses of a group's records on one rank and queue their folds. Every record holds a
-    /// maximum of weight one, and no weight is larger. The cache holds finite values alone, so sums under an
-    /// admitted peak and mass are finite.
-    fn folds(&self, rank: usize, run: &Run, place: &Rows<'_, '_>) -> Result<Marks, EngineError> {
-        let r = &self.ranks[rank];
-        let [y, marks] = self.answers(rank, run.records)?;
-        let mut raw = vec![0; marks.len()];
-        marks.read(&mut raw)?;
-        let marks = unpack(&raw);
-        let marks = marks.as_chunks::<2>().0;
-        let whole = matches!(place, Rows::Card(..));
-        let mut heads = Vec::with_capacity(run.lanes.len() * HEADS);
-        let mut slices = Vec::with_capacity(run.lanes.len() * HEADS);
-        let mut weights = Vec::with_capacity(run.records);
-        for &[selected, .., record] in &run.lanes {
-            let tiles = selected.div_ceil(32) as usize;
-            for head in 0..HEADS {
-                let first = record as usize + head * tiles;
-                let marks = &marks[first..first + tiles];
-                for (tile, [peak, mass]) in marks.iter().enumerate() {
-                    let rows = (selected - 32 * tile as u32).min(32);
-                    if !(1.0..=rows as f32).contains(mass) || !peak.is_finite() {
-                        return Err("invalid Nano attention partials".into());
-                    }
-                }
-                let (words, slice) = if tiles == 0 {
-                    ([0.; 4], [0.; 2])
-                } else {
-                    fold_words(marks, whole, &mut weights)
-                };
-                heads.push(words);
-                slices.push(slice);
-            }
-        }
-        // The records are read, so the folds take the place of the lists behind the lanes.
-        let upload = [heads.as_flattened(), &weights].concat();
-        let upload = bytes(&upload, f32::to_le_bytes);
-        let start = run.base + run.lanes.len() * LANE;
-        let lane = r.work.view(run.base, run.lanes.len() * LANE)?;
-        let head = r.work.view(start, run.lanes.len() * FOLDS)?;
-        let weight = r.work.view(start + head.len(), upload.len() - head.len())?;
-        let sent = r.work.view(0, run.base)?;
-        let (out, first) = match place {
-            Rows::Card([_, merged], first) => (*merged, *first as u32),
-            Rows::Host(_) => (&sent, 0),
-        };
-        let views = [&y, &lane, &head, &weight, out];
-        let grid = nano_fold_grid(&run.lanes, first, views.map(DeviceView::len));
-        let grid = grid.ok_or_else(invalid)?;
-        r.work.view(start, upload.len())?.write(&upload)?;
-        let [y, lane, head, weight, out] = views.map(Arg::View);
-        let args = [y, lane, head, weight, out, Arg::U32(first)];
-        r.fold.launch(&grid, &args, None).map_err(error)?;
-        Ok(slices)
+    /// Queue the folds of a group's records. Every record holds a maximum of weight one, and no weight is larger. The
+    /// cache holds finite values alone, so sums under an admitted peak and mass are finite.
+    fn folds(
+        &self,
+        rank: usize,
+        lanes: &[[u32; 4]],
+        lane: &DeviceView<'_>,
+        to: &Folded<'_, '_>,
+        slices: &DeviceView<'_>,
+    ) -> Result<(), EngineError> {
+        let [y, marks] = self.answers(rank, records(lanes))?;
+        let views = [&y, &marks, lane, to.out, slices];
+        let first = to.first as u32;
+        let grid = fold_grid(lanes, first, views.map(DeviceView::len)).ok_or_else(invalid)?;
+        let raised = self.raised(rank)?;
+        let [y, marks, lane, out, slices] = views.map(Arg::View);
+        let args = [
+            y,
+            marks,
+            lane,
+            out,
+            slices,
+            Arg::View(&raised),
+            Arg::U32(first),
+            Arg::U32(to.whole.into()),
+        ];
+        let fold = &self.ranks[rank].fold;
+        fold.launch(&grid, &args, None).map_err(error)
     }
 
-    /// Attend with one group. Every rank with a position of it leaves its folds queued.
+    /// The word that a value raises which no definition admits. It is never lowered, because the pass that raised it fails
+    /// and takes its seat along.
+    pub(crate) fn raised(&self, rank: usize) -> Result<DeviceView<'_>, EngineError> {
+        let work = &self.ranks[rank].work;
+        Ok(work.view(work.len() - RAISED, 4)?)
+    }
+
+    /// Wait for the queued work and refuse a pass that met such a value.
+    pub(crate) fn check(&self) -> Result<(), EngineError> {
+        for rank in 0..self.ranks.len() {
+            let mut word = [0; 4];
+            self.raised(rank)?.read(&mut word)?;
+            if word != [0; 4] {
+                return Err("nonfinite Nano sparse attention".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Attend with one group. Every rank with a position of it leaves its folds in the place of the queries, and the host
+    /// has their peaks and masses.
     fn attend<'a>(
         &self,
         rows: &[SparseQuery<'_>],
-        place: &Rows<'_, '_>,
+        queries: &[u8],
         visible: &impl Fn(usize, usize) -> Result<Option<Planes<'a>>, EngineError>,
         raw: &mut [Vec<u8>],
     ) -> Result<Vec<Option<Marks>>, EngineError> {
         let lists = self.select(rows, visible, raw)?;
-        let runs = (0..self.ranks.len())
-            .map(|rank| self.partials(rank, rows, &lists, place, visible))
+        let held = (0..self.ranks.len())
+            .map(|rank| self.partials(rank, rows, &lists, queries, visible))
             .collect::<Result<Vec<_>, _>>()?;
-        runs.iter()
-            .enumerate()
-            .map(|(rank, run)| {
-                let folds = run.as_ref().map(|run| self.folds(rank, run, place));
-                folds.transpose()
-            })
-            .collect()
+        let marks = held.into_iter().enumerate().map(|(rank, held)| {
+            let read = || {
+                let slices = self.slices(rank, rows.len())?;
+                let mut raw = vec![0; slices.len()];
+                slices.read(&mut raw)?;
+                Ok(unpack(&raw).as_chunks::<2>().0.to_vec())
+            };
+            held.then(read).transpose()
+        });
+        let marks = marks.collect::<Result<_, EngineError>>()?;
+        self.check()?;
+        Ok(marks)
+    }
+
+    /// Lay out the pass of `rows` rows at `first` on a card alone and send its lanes, which every sparse layer reads.
+    /// Call it before the pass queues anything, because the upload waits for the card.
+    pub(crate) fn stage(&self, first: usize, rows: usize) -> Result<AttendedRows, EngineError> {
+        let end = first.checked_add(rows).filter(|&end| end <= self.capacity);
+        let ([rank], Some(end)) = (self.ranks.as_slice(), end) else {
+            return Err(invalid());
+        };
+        let mut groups = Vec::new();
+        let mut done = first;
+        while done < end {
+            let limits = [1, self.capacity, self.lanes, GROUP];
+            let count = together(done + 1..end + 1, limits);
+            let mut records = 0;
+            let group = (0..count).map(|row| {
+                let visible = done + row + 1;
+                let list = if visible > PICKS { row } else { self.lanes + 1 };
+                let selected = visible.min(PICKS);
+                let lane = [selected, visible, list * PICKS, records].map(|n| n as u32);
+                records += HEADS * selected.div_ceil(32);
+                lane
+            });
+            groups.push(group.collect::<Vec<_>>());
+            done += count;
+        }
+        let list: Vec<u32> = (0..PICKS as u32).collect();
+        let lanes = groups.concat();
+        let upload = bytes(&[&list, lanes.as_flattened()].concat(), u32::to_le_bytes);
+        let at = self.lanes * SLICES_AT + SLICES_AT;
+        if at + upload.len() > self.lanes * BASE {
+            return Err(invalid());
+        }
+        rank.work.view(at, upload.len())?.write(&upload)?;
+        Ok(AttendedRows {
+            first,
+            rows,
+            groups,
+        })
+    }
+
+    /// Queue the cache rows of a staged pass, from its FP32 planes `[rows,256]`, `[rows,256]` and `[rows,128]`, into the
+    /// places of these rows in the cache.
+    pub(crate) fn store(
+        &self,
+        staged: &AttendedRows,
+        planes: &DeviceView<'_>,
+        places: &Planes<'_>,
+    ) -> Result<(), EngineError> {
+        let sizes = [planes, &places[0], &places[1], &places[2]].map(DeviceView::len);
+        let alone = self.alone.as_ref().ok_or_else(invalid)?;
+        if sizes != [2560, 256, 256, 128].map(|width| staged.rows * width) {
+            return Err(invalid());
+        }
+        let rows = staged.rows as u32;
+        let grid = cache_rows_grid(rows).ok_or_else(invalid)?;
+        let raised = self.raised(0)?;
+        let [k, v, index] = places;
+        let [planes, k, v, index, raised] = [planes, k, v, index, &raised].map(Arg::View);
+        let args = [planes, k, v, index, raised, Arg::U32(rows)];
+        alone.store.launch(&grid, &args, None).map_err(error)
+    }
+
+    /// Attend with the rows of a staged pass on a card alone. Their queries lie in the first of `places`, `[rows,4096]`,
+    /// and the finished rows go to the second. `index` holds the index queries and weights of every row where the pass
+    /// selects, and `planes` the longest prefix. Nothing is read back: [`Self::check`] closes the pass. The rows share
+    /// launches, never a sum, so each has the bits of a pass of its own.
+    pub(crate) fn run(
+        &self,
+        staged: &AttendedRows,
+        places: [&DeviceView<'_>; 2],
+        index: Option<[&DeviceView<'_>; 2]>,
+        planes: &Planes<'_>,
+    ) -> Result<(), EngineError> {
+        let alone = self.alone.as_ref().ok_or_else(invalid)?;
+        let longest = staged.first + staged.rows;
+        let [k, v, key] = planes;
+        let sizes = [places[0], places[1], k, v, key].map(DeviceView::len);
+        let rows = staged.rows * QUERY;
+        if sizes != [rows, rows, longest * 256, longest * 256, longest * 128] {
+            return Err(invalid());
+        }
+        let work = &self.ranks[0].work;
+        let slices = self.lanes * SLICES_AT;
+        let list = work.view(0, slices + SLICES_AT + 4 * PICKS)?;
+        let mut at = list.len();
+        let mut first = 0;
+        for lanes in &staged.groups {
+            let lane = work.view(at, lanes.len() * LANE)?;
+            at += lane.len();
+            let visible = lanes.last().ok_or_else(invalid)?[1] as usize;
+            if visible > PICKS {
+                let [queries, weights] = index.ok_or_else(invalid)?;
+                let index = [
+                    queries.part(first * INDEX_QUERY, lanes.len() * INDEX_QUERY)?,
+                    weights.part(first * INDEX_WEIGHT, lanes.len() * INDEX_WEIGHT)?,
+                ];
+                let key = key.part(0, visible * 128)?;
+                self.scan(0, lanes.len(), &key, index.each_ref())?;
+                let count = lanes.len() as u32;
+                let scores = work.view(self.lanes * BASE, 4 * lanes.len() * visible)?;
+                let raised = self.raised(0)?;
+                let grid = index_pick_grid(count).ok_or_else(invalid)?;
+                let [scores, lane, list, raised] = [&scores, &lane, &list, &raised].map(Arg::View);
+                let args = [scores, lane, list, raised, Arg::U32(visible as u32)];
+                alone.pick.launch(&grid, &args, None).map_err(error)?;
+            }
+            self.records(0, lanes, [k, v, places[0], &list, &lane], first)?;
+            let folded = Folded {
+                out: places[1],
+                first,
+                whole: true,
+            };
+            let slices = work.view(slices, lanes.len() * SLICES)?;
+            self.folds(0, lanes, &lane, &folded, &slices)?;
+            first += lanes.len();
+        }
+        Ok(())
     }
 
     /// Answer the query rows of a pass, `[rows, 4096]` FP32 bytes on the host. Every rank folds its own tiles, and
@@ -605,8 +746,8 @@ impl<const HALF: bool> SparseWork<HALF> {
         while done < rows.len() {
             let group = self.next(&rows[done..], self.lanes);
             let count = group.len();
-            let place = Rows::Host(&queries[done * QUERY..(done + count) * QUERY]);
-            let marks = self.attend(group, &place, &visible, &mut raw)?;
+            let sent = &queries[done * QUERY..(done + count) * QUERY];
+            let marks = self.attend(group, sent, &visible, &mut raw)?;
             let size = count * QUERY;
             let mut slices = Vec::with_capacity(self.ranks.len());
             for ((r, marks), raw) in self.ranks.iter().zip(marks).zip(&mut raw) {
@@ -651,8 +792,8 @@ impl<const HALF: bool> SparseWork<HALF> {
         while done < rows.len() {
             let group = self.next(&rows[done..], batch);
             let size = group.len() * QUERY;
-            let place = Rows::Host(&queries[done * QUERY..done * QUERY + size]);
-            let marks = self.attend(group, &place, &visible, &mut raw)?;
+            let sent = &queries[done * QUERY..done * QUERY + size];
+            let marks = self.attend(group, sent, &visible, &mut raw)?;
             let params = rank_coefficients(&marks, group.len())?;
             let data = root.work.view(0, n * size)?;
             for (rank, m) in marks.iter().enumerate().skip(1) {
@@ -681,9 +822,9 @@ impl<const HALF: bool> SparseWork<HALF> {
         Ok(())
     }
 
-    /// Attend with the query rows of a pass, `[rows, 4096]` on the first card, and leave the merged rows in the
-    /// second view there, queued and unread. `visible` names a rank and a prefix length, and every row reads only
-    /// its own prefix. The caller has stored the prefixes of all rows. The rows of a pass share launches, uploads
+    /// Attend with the query rows of a pass over several cards, `[rows, 4096]` on the first of them, and leave the merged
+    /// rows in the second view there, queued and unread. `visible` names a rank and a prefix length, and every row reads
+    /// only its own prefix. The caller has stored the prefixes of all rows. The rows of a pass share launches, uploads
     /// and waits, never a sum, so each has the bits of a pass of its own. A nonfinite query is refused here, since
     /// no peak or mass survives one. After an error the caller must wait for every card before it writes the cache
     /// or drops this value.
@@ -697,31 +838,38 @@ impl<const HALF: bool> SparseWork<HALF> {
         if !valid_prefixes(rows, self.capacity) || places.map(DeviceView::len) != [size; 2] {
             return Err(invalid());
         }
-        if self.ranks.len() > 1 {
-            let mut queries = vec![0; size];
-            places[0].read(&mut queries)?;
-
-            if let Some(join) = self.join.as_ref().filter(|_| rows.len() > 1) {
-                let ranks = self.ranks.len();
-                let line = QUERY * ranks + HEADS * (ranks + 1) * 4;
-                let batch = self.lanes.min(self.ranks[0].work.len() / line);
-                if batch != 0 {
-                    return self.merge_on_card(rows, &queries, visible, places[1], join, batch);
-                }
+        let mut queries = vec![0; size];
+        places[0].read(&mut queries)?;
+        if let Some(join) = self.join.as_ref().filter(|_| rows.len() > 1) {
+            let ranks = self.ranks.len();
+            let line = QUERY * ranks + HEADS * (ranks + 1) * 4;
+            let room = self.ranks[0].work.len() - RAISED;
+            let batch = self.lanes.min(room / line);
+            if batch != 0 {
+                return self.merge_on_card(rows, &queries, visible, places[1], join, batch);
             }
-            let merged = self.merge(rows, &queries, visible)?;
-            places[1].write(&bytes(&merged, f32::to_le_bytes))?;
-            return Ok(());
         }
-        let mut raw = [Vec::new()];
-        let mut done = 0;
-        while done < rows.len() {
-            let group = self.next(&rows[done..], GROUP);
-            self.attend(group, &Rows::Card(places, done), &visible, &mut raw)?;
-            done += group.len();
-        }
+        let merged = self.merge(rows, &queries, visible)?;
+        places[1].write(&bytes(&merged, f32::to_le_bytes))?;
         Ok(())
     }
+}
+
+/// The records of a group.
+fn records(lanes: &[[u32; 4]]) -> usize {
+    let tiles = lanes.iter().map(|lane| lane[0].div_ceil(32) as usize);
+    HEADS * tiles.sum::<usize>()
+}
+
+fn load(
+    modules: &ModuleMap,
+    card: &Arc<Card>,
+    kernel: Result<PtxKernel, EmitError>,
+) -> Result<Arc<LoadedKernel>, EngineError> {
+    let kernel = kernel.map_err(|e| EngineError(format!("{e:?}")))?;
+    modules
+        .load(card, &kernel.descriptor, &kernel.image)
+        .map_err(error)
 }
 
 /// Preserve physical order and the exact binary32 weights of
@@ -935,34 +1083,41 @@ mod tests {
     }
 
     #[test]
-    fn a_lane_takes_its_own_words_of_every_rank() {
+    fn a_lane_takes_its_own_scores_of_every_rank() {
         let words = |range: std::ops::Range<u32>| {
             let words = range.map(|v| v as f32).collect::<Vec<_>>();
             pack(&words).collect::<Vec<u8>>()
         };
-        // The second rank has no words for lane 0, and its buffer kept a longer group's tail.
-        let raw = [words(0..6), words(10..19)];
+        // The second rank has no score for lane 0, and its buffer kept a longer group's tail.
+        let raw = [words(0..9), words(10..24)];
         let counts = [vec![1, 2, 3], vec![0, 4, 1]];
-        let lanes: Vec<_> = (0..3).map(|lane| lane_words(&raw, &counts, lane)).collect();
+        let lanes: Vec<_> = (0..3)
+            .map(|lane| lane_scores(&raw, &counts, lane))
+            .collect();
         assert_eq!(lanes[0], [vec![0.], vec![]]);
-        assert_eq!(lanes[1], [vec![1., 2.], vec![10., 11., 12., 13.]]);
-        assert_eq!(lanes[2], [vec![3., 4., 5.], vec![14.]]);
+        assert_eq!(lanes[1], [vec![3., 4.], vec![14., 15., 16., 17.]]);
+        assert_eq!(lanes[2], [vec![6., 7., 8.], vec![18.]]);
     }
 
     /// One lane keeps the price of a one-row pass. The uploads of a full group end before its answers, and
     /// those end inside the work, even where one rank holds every selected position.
     #[test]
     fn a_group_fits_its_work() {
-        assert_eq!(scratch(512, 0, 1, 1), 288_784);
-        assert_eq!(scratch(512, 0, 1, SPARSE_QUERY_LANES), 4_620_544);
-        assert_eq!(scratch(512, 3, 4, SPARSE_QUERY_LANES), 1_450_240);
-        assert_eq!(scratch(8192, 0, 1, SPARSE_QUERY_LANES), 17_301_760);
-        assert_eq!(QUERY + LANE + 4 * PICKS, BASE);
+        assert_eq!(scratch(512, 0, 1, 1), 288_928);
+        assert_eq!(scratch(512, 0, 1, SPARSE_QUERY_LANES), 4_622_608);
+        assert_eq!(scratch(512, 3, 4, SPARSE_QUERY_LANES), 1_452_304);
+        assert_eq!(scratch(8192, 0, 1, SPARSE_QUERY_LANES), 17_303_824);
+        assert_eq!(QUERY + SLICES + LANE + 4 * PICKS, BASE);
+        // The lanes of the widest prompt block follow the lists on a card alone.
+        const {
+            assert!((SPARSE_QUERY_LANES + 2) * SLICES_AT + 1024 * LANE <= SPARSE_QUERY_LANES * BASE)
+        };
         for ranks in 1..=4 {
             for capacity in [1, 17, 512, 2048, 2049, 8192, 300_000] {
                 for rank in 0..ranks {
                     let room = scratch(capacity, rank, ranks, SPARSE_QUERY_LANES)
-                        - SPARSE_QUERY_LANES * BASE;
+                        - SPARSE_QUERY_LANES * BASE
+                        - RAISED;
                     let held = slice_positions(capacity, rank, ranks);
                     let tiles = held.min(PICKS).div_ceil(32);
                     assert!(SPARSE_QUERY_LANES * 4 * tiles * PARTIAL <= room);
@@ -1008,15 +1163,14 @@ mod tests {
                                     let work = scratch(capacity, rank, ranks, lanes);
                                     let tiles = group.iter().map(|&n| most_tiles(own(n)));
                                     let tiles = tiles.sum::<usize>();
-                                    let room = work - lanes * BASE;
+                                    let room = work - lanes * BASE - RAISED;
                                     assert!(4 * tiles * PARTIAL <= room);
                                     // A list of a chosen row holds at most every pick.
-                                    let sent = if most == lanes { count * QUERY } else { 0 };
                                     let lists = chosen + usize::from(chosen < count);
-                                    let lists = 4 * PICKS * lists;
-                                    let folds = count * FOLDS + 4 * HEADS * tiles;
-                                    let sent = sent + count * LANE + lists.max(folds);
-                                    assert!(sent <= lanes * BASE);
+                                    let sent = count * (QUERY + SLICES + LANE);
+                                    let sent = sent + 4 * PICKS * lists;
+                                    assert!(most > lanes || sent <= lanes * BASE);
+                                    assert!(chosen == 0 || count <= lanes);
                                 }
                                 done += count;
                             }
@@ -1040,6 +1194,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The fold of one head's tiles on one rank, from their peaks and masses: the four words that `nano_fold` finds for
+    /// the head, its peak and its mass. Appends the weight of every tile. With `whole` the rank holds every position
+    /// of the row and leaves the finished row, else the slice that [`combine_slice_records`] takes.
+    ///
+    /// These are the words of `tenta_tensor_parallel::nemochonk::merge_selected`. A single tile is a slice as it is,
+    /// so the sums start at the zero that changes no sign. A finished row adds the positive zero of the last fold,
+    /// whose only weight is one.
+    fn fold_words(marks: &[[f32; 2]], whole: bool, weights: &mut Vec<f32>) -> ([f32; 4], [f32; 2]) {
+        let peaks = marks.iter().map(|mark| mark[0]);
+        let largest = peaks.fold(f32::NEG_INFINITY, f32::max).max(-f32::MAX);
+        let mut total = 0_f32;
+        for &[peak, mass] in marks {
+            let weight = ((peak - largest) * LOG2_E).exp2();
+            total = weight.mul_add(mass, total);
+            weights.push(weight);
+        }
+        let start = if marks.len() == 1 { -0. } else { 0. };
+        let [end, scale] = if whole {
+            [0., total.recip()]
+        } else {
+            [-0., 1.]
+        };
+        ([start, end, scale, 0.], [largest, total])
     }
 
     /// What `nano_fold` computes for one value of a head.
@@ -1192,6 +1371,10 @@ mod tests {
             view.read(&mut raw).unwrap();
             unpack(&raw)
         };
+        let index_rows = (
+            card.alloc(64 * INDEX_QUERY).unwrap(),
+            card.alloc(64 * INDEX_WEIGHT).unwrap(),
+        );
         for ranks in [1, 4] {
             let cards = vec![Arc::clone(&card); ranks];
             let seats: Vec<_> = (0..ranks)
@@ -1209,6 +1392,31 @@ mod tests {
             let visible = |rank: usize, n: usize| seats[rank].visible(12, n);
             let one = SparseWork::<false>::bind(&cards, CAPACITY, 1).unwrap();
             let group = SparseWork::<false>::bind(&cards, CAPACITY, SPARSE_QUERY_LANES).unwrap();
+            let answer = |work: &SparseWork<false>,
+                          rows: &[SparseQuery<'_>],
+                          places: [&DeviceView<'_>; 2]| {
+                if ranks > 1 {
+                    return work.execute(rows, places, visible);
+                }
+                let first = rows[0].visible - 1;
+                let staged = work.stage(first, rows.len())?;
+                assert!(staged.covers(first, rows.len()) && !staged.covers(first + 1, rows.len()));
+                let index = [&index_rows.0, &index_rows.1];
+                index[0].write(&rows.iter().flat_map(|r| pack(r.index)).collect::<Vec<_>>())?;
+                index[1].write(
+                    &rows
+                        .iter()
+                        .flat_map(|r| pack(r.weights))
+                        .collect::<Vec<_>>(),
+                )?;
+                let index = [
+                    index[0].view(0, rows.len() * INDEX_QUERY)?,
+                    index[1].view(0, rows.len() * INDEX_WEIGHT)?,
+                ];
+                let prefix = visible(0, first + rows.len())?.unwrap();
+                work.run(&staged, places, Some(index.each_ref()), &prefix)?;
+                work.check()
+            };
             for (first, count) in [
                 (0, 64),
                 (5, 27),
@@ -1229,11 +1437,11 @@ mod tests {
                     })
                     .collect();
                 let places = [&place(0, 0, count), &place(1, 0, count)];
-                group.execute(&queries, places, visible).unwrap();
+                answer(&group, &queries, places).unwrap();
                 let block = read(place(1, 0, count));
                 for (i, (query, found)) in queries.iter().zip(block.chunks(4096)).enumerate() {
                     let places = [&place(0, i, 1), &place(2, i, 1)];
-                    one.execute(from_ref(query), places, visible).unwrap();
+                    answer(&one, from_ref(query), places).unwrap();
                     let alone = read(place(2, i, 1));
                     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                     assert!(alone.iter().any(|v| *v != 0.));
@@ -1248,6 +1456,20 @@ mod tests {
                         assert_eq!(bits(&alone), bits(&row), "row {}", first + i);
                     }
                 }
+            }
+            // A row that no definition admits fails its pass, and every later one of its seat.
+            if ranks == 1 {
+                let mut index = inputs[0].0;
+                index[511] = f32::NAN;
+                let query = |visible, index| SparseQuery {
+                    visible,
+                    index,
+                    weights: &inputs[0].1,
+                };
+                let places = [&place(0, 0, 1), &place(1, 0, 1)];
+                answer(&one, &[query(PICKS, &index)], places).unwrap();
+                assert!(answer(&one, &[query(PICKS + 1, &index)], places).is_err());
+                assert!(answer(&one, &[query(PICKS + 1, &inputs[0].0)], places).is_err());
             }
         }
     }

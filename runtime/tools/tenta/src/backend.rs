@@ -462,15 +462,22 @@ pub(crate) enum Backend {
 
 /// **The seats and the window an engine is cut to for a family it serves no wider** (`(seats, positions)`), or `None`
 /// where the start's own rules bound them. AMD's pair serves NemoChonk Nano on one seat of 2,048 positions, past which its
-/// attention would have to select positions; every other request waits in the queue. An unwritten `--positions` and the
+/// attention would have to select positions; NVIDIA serves it on one seat of the model's whole window, whose recurrent
+/// state no other seat could be given a copy of. Every other request waits in the queue. An unwritten `--positions` and the
 /// workspace's seat ids are held to it, so a default start serves what the engine computes; a written window past it is
 /// refused by the backend by name.
 pub(crate) fn engine_reach(
     backend: Backend,
     family: Option<tenta_serving::ModelFamily>,
 ) -> Option<(usize, usize)> {
-    (backend == Backend::Amd && family == Some(tenta_serving::ModelFamily::NemoChonkNano))
-        .then_some((1, tenta_backend_amd::kernels::NEMOCHONK_SEAT_POSITIONS))
+    if family != Some(tenta_serving::ModelFamily::NemoChonkNano) {
+        return None;
+    }
+    if backend == Backend::Amd {
+        return Some((1, tenta_backend_amd::kernels::NEMOCHONK_SEAT_POSITIONS));
+    }
+    let window = tenta_serving::ModelShape::nemochonk_nano().context;
+    backend.is_nvidia().then_some((1, window))
 }
 
 /// **The longest window `backend` serves a model whose sparse attention pools `sparse_block` positions a block key**
@@ -3657,6 +3664,24 @@ pub(crate) fn nvidia_gemma4_pass(
     None
 }
 
+/// **The exact prompt pass of NemoChonk Nano on NVIDIA** (printed `pass_rule=nano-wide-pass`): the backend's longest pass
+/// (1,024 rows). Its one seat has no other decode to hold up and no cached prefix to end a chunk on, and a row's bits do
+/// not depend on the block that holds it. A block reads each expert its rows picked once, and 256 rows already pick most
+/// of them.
+pub(crate) fn nvidia_nano_pass(
+    backend: Backend,
+    classes: &[tenta_serving::ModelClass],
+) -> Option<usize> {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia)
+        && matches!(classes, [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano)
+    {
+        return Some(tenta_backend_nvidia::plugin::NVIDIA_LONGEST_PROMPT_PASS as usize);
+    }
+    let _ = (backend, classes);
+    None
+}
+
 /// **The least prompt chunk `backend`'s engine states for a model, read before its load** (the seat capacity's
 /// `minimum_prefill_chunk` the load answers, by the backend's own rule): NVIDIA's Gemma 4 program cuts a prompt on its
 /// 256-row grid with the same bits whatever its pass (`tenta_backend_nvidia::plugin::prompt_cut_grid`), one card or a
@@ -3792,6 +3817,29 @@ pub(crate) fn int8_activation_listed(classes: &[tenta_serving::ModelClass]) -> b
         && classes
             .iter()
             .all(|class| INT8_ACTIVATION_ROWS.contains(&class.kind))
+}
+
+/// **What NemoChonk Nano's prompt runs on each backend where nothing was written** (the owner's order of 2026-12-23,
+/// ADR-0050 amendment of 2026-12-23): the fastest product of the device's matrix units for the encodings the file stores.
+/// Asked preferred, so an engine without the product answers exact; `--prompt-precision exact` keeps the ordered `f32`
+/// chain. A row lands with the kernels it names, after they held the amendment's guard; a backend without one is asked the
+/// exact products.
+///
+/// | backend | activations |
+/// |---|---|
+/// | NVIDIA | `fp16`, one term an operand |
+pub(crate) const NANO_PROMPT_ROWS: &[(&str, crate::precision::Prompt)] =
+    &[("nvidia", crate::precision::Prompt::Fp16)];
+
+/// The row of [`NANO_PROMPT_ROWS`] a load of NemoChonk Nano alone takes on `backend`, named by its CLI name.
+pub(crate) fn nano_prompt(
+    backend: &str,
+    classes: &[tenta_serving::ModelClass],
+) -> Option<crate::precision::Prompt> {
+    let nano = tenta_serving::ModelFamily::NemoChonkNano;
+    let alone = !classes.is_empty() && classes.iter().all(|class| class.family == nano);
+    let mut rows = NANO_PROMPT_ROWS.iter().filter(|_| alone);
+    rows.find(|row| row.0 == backend).map(|row| row.1)
 }
 
 /// **The rows of the load-time `Q8_0` copy of a release's 16-bit matrices** (`weight-copy`, plan role 26; the owner's decision

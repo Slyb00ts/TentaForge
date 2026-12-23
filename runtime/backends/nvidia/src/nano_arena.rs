@@ -10,7 +10,8 @@ use crate::driver::{
 use crate::engine::EngineError;
 use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
 use crate::plugin::runtime_overhead::{registration_growth_bytes, registration_table_bytes};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
     COMPONENT_METADATA, MAX_CHUNK_BYTES, ResidentMetadataContext, chunk_hash,
@@ -165,18 +166,28 @@ impl NanoArenaUpload {
             .map_err(error)
     }
 
-    fn finish(self) -> Result<NanoArenas, EngineError> {
+    /// Seal the weights. `half` is the plan's choice of the prompt arithmetic.
+    fn finish(self, half: bool) -> Result<NanoArenas, EngineError> {
         let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
         for buffer in &buffers {
             buffer.card().synchronize()?;
         }
         Ok(NanoArenas {
+            prompt: PromptShape::of(experts.is_some(), half),
             layout,
             buffers,
             experts,
             address: self.address,
+            narrowed: Mutex::default(),
         })
     }
+}
+
+/// The upper half of every little-endian F32 word, where all the lower halves are zero.
+fn upper_halves(words: &[u8]) -> Option<Vec<u8>> {
+    let words = words.as_chunks::<4>().0;
+    let exact = words.iter().all(|w| w[..2] == [0; 2]);
+    exact.then(|| words.iter().flat_map(|w| [w[2], w[3]]).collect())
 }
 
 /// Only a complete, authenticated load can expose a rank-local view. The
@@ -187,6 +198,10 @@ pub struct NanoArenas {
     address: ContentHash,
     buffers: Vec<DeviceBuffer>,
     experts: Option<ExpertStore>,
+    /// The prompt blocks of this form. Its seat is priced and bound for them.
+    prompt: PromptShape,
+    /// Where the coordinator's F32 matrices that a binding asked about lie, and whether each holds BF16 values since.
+    narrowed: Mutex<BTreeMap<u64, bool>>,
 }
 
 impl NanoArenas {
@@ -194,12 +209,8 @@ impl NanoArenas {
         &self.layout
     }
 
-    /// The prompt blocks of this form. Its seat is priced and bound for them.
     fn prompt(&self) -> PromptShape {
-        match self.experts {
-            None => PromptShape::WHOLE,
-            Some(_) => PromptShape::CACHED,
-        }
+        self.prompt
     }
 
     /// Copy an authenticated interval without granting write access to weights.
@@ -211,6 +222,10 @@ impl NanoArenas {
         }
         match self.home(local, length as u64)? {
             Home::Card(at) => {
+                let narrowed = self.narrowed.lock().map_err(error)?;
+                if rank == 0 && narrowed.get(&at) == Some(&true) {
+                    return Err("a narrowed Nano matrix has no F32 bytes".into());
+                }
                 let at = usize::try_from(at).map_err(error)?;
                 self.buffers[rank].view(at, length)?.read(output)?;
             }
@@ -225,6 +240,25 @@ impl NanoArenas {
             }
         }
         Ok(rank)
+    }
+
+    /// Store the F32 matrix of `bytes` at `at` of the coordinator's buffer as BF16 in the first half of its place, if that
+    /// keeps every value, and tell whether it lies there so. Every later caller gets the first one's answer.
+    fn narrow(&self, at: u64, bytes: u64) -> Result<bool, EngineError> {
+        let mut narrowed = self.narrowed.lock().map_err(error)?;
+        if let Some(&known) = narrowed.get(&at) {
+            return Ok(known);
+        }
+        let [start, length] = [at, bytes].map(usize::try_from);
+        let (start, length) = (start.map_err(error)?, length.map_err(error)?);
+        let mut words = vec![0; length];
+        self.buffers[0].view(start, length)?.read(&mut words)?;
+        let halves = upper_halves(&words);
+        if let Some(halves) = &halves {
+            self.buffers[0].view(start, halves.len())?.write(halves)?;
+        }
+        narrowed.insert(at, halves.is_some());
+        Ok(halves.is_some())
     }
 
     /// Where a range of one rank's logical arena stands.
@@ -292,6 +326,7 @@ mod tests {
             effective: modes.to_vec(),
             capacity,
             verification: true,
+            half_prompt: false,
         }
     }
 
@@ -373,6 +408,19 @@ mod tests {
     }
 
     #[test]
+    fn a_matrix_is_narrowed_only_without_loss() {
+        let bytes = |values: [f32; 3]| values.map(f32::to_le_bytes).concat();
+        let exact = [1.5, -0.007_812_5, 0.];
+        let halves = upper_halves(&bytes(exact)).unwrap();
+        let back = halves.as_chunks::<2>().0.iter();
+        let back: Vec<_> = back
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+            .collect();
+        assert_eq!(back, exact);
+        assert!(upper_halves(&bytes([1.5, 0.1, 0.])).is_none());
+    }
+
+    #[test]
     fn charge_each_rank_before_allocating_any_arena() {
         let g = CLASS_GRANULE;
         let sizes = [g + 1, 2 * g, 1];
@@ -389,8 +437,8 @@ mod tests {
 
 #[path = "nano_products.rs"]
 mod products;
-use products::PromptShape;
 pub use products::{NanoFeedForward, Projection};
+use products::{PromptShape, handoff_bytes};
 
 #[path = "nano_experts.rs"]
 mod routed;
@@ -418,11 +466,19 @@ use tenta_execution_artifact::ExecutionManifest;
 pub struct NanoSeatPlan {
     pub capacity: usize,
     pub verification: bool,
+    /// Whether the linear projections of a prompt read FP16 activations (ADR-0050 amendment of 2026-12-22). The rows
+    /// of a decode step never do.
+    pub half_prompt: bool,
     pub requested: Vec<PrecisionRoleRepr>,
     pub effective: Vec<PrecisionRoleRepr>,
 }
 
 impl NanoSeatPlan {
+    /// Host bytes that the seat registers with the card.
+    pub(crate) const fn registered_bytes(&self) -> u64 {
+        handoff_bytes(PromptShape::of(false, self.half_prompt).rows) as u64
+    }
+
     /// Estimate per-rank device bytes and host vector and sparse workspace bytes for this target and seat.
     /// Refuse if any allowance is too small. The estimate excludes modules, driver
     /// overhead and transfer buffers. It allocates no device memory and does not
@@ -442,7 +498,7 @@ impl NanoSeatPlan {
             self.capacity,
             self.verification,
             (&self.requested, &self.effective),
-            PromptShape::WHOLE,
+            PromptShape::of(false, self.half_prompt),
         )?;
         let charges = limits
             .iter()
@@ -543,7 +599,11 @@ impl NanoCachedPlan {
             });
         }
         let placement = CachedArenaLayout::new(total, intervals, self.slots)?;
-        let banks = || placement.banks.iter().map(|bank| bank.length);
+        let handoff = handoff_bytes(PromptShape::of(true, self.seat.half_prompt).rows) as u64;
+        let banks = || {
+            let banks = placement.banks.iter().map(|bank| bank.length);
+            banks.chain([handoff])
+        };
         // A zero means that nobody measured this architecture's page tables.
         if registration_table_bytes(Some(card.compute_capability), banks(), 0) == 0 {
             return Err("unmeasured page tables of page-locked memory on this card".into());
@@ -560,7 +620,7 @@ impl NanoCachedPlan {
             self.seat.capacity,
             self.seat.verification,
             (&self.seat.requested, &self.seat.effective),
-            PromptShape::CACHED,
+            PromptShape::of(true, self.seat.half_prompt),
         )?;
         let charge = remaining
             .0
@@ -632,7 +692,7 @@ impl NanoTargetUpload {
                     plan.capacity,
                     plan.verification,
                     (&plan.requested, &plan.effective),
-                    PromptShape::WHOLE,
+                    PromptShape::of(false, plan.half_prompt),
                 )?;
                 let mut buffers = Vec::with_capacity(cards.len());
                 for (card, &length) in cards.iter().zip(sizes) {
@@ -703,7 +763,7 @@ impl NanoTargetUpload {
         if manifest.content_address().map_err(error)? != self.upload.address {
             return Err("wrong Nano target seal address".into());
         }
-        let weights = Arc::new(self.upload.finish()?);
+        let weights = Arc::new(self.upload.finish(self.plan.half_prompt)?);
         let (session, left, host) = NanoSession::bind(
             weights,
             manifest,

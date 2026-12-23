@@ -47,7 +47,6 @@ use super::{activated, byte_value, load, meet};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 
 /// Row groups of a warp, four lanes each.
 const GROUPS: u32 = 8;
@@ -159,15 +158,26 @@ pub struct Matrices {
 /// that most jobs name come first, so a launch ends on its smallest tiles. `matrix` is the place in the bank
 /// that a job reads. Cached slots are therefore chosen before this, while the jobs still have the gate order
 /// that their recency follows.
-pub fn side_by_side<T>(jobs: &mut [T], matrix: impl Fn(&T) -> usize) {
-    let mut picks = BTreeMap::new();
+pub fn side_by_side<T: Copy>(jobs: &mut [T], matrix: impl Fn(&T) -> usize) {
+    let count = jobs.iter().map(|job| matrix(job) + 1).max().unwrap_or(0);
+    let mut picks = vec![0_usize; count];
     for job in jobs.iter() {
-        *picks.entry(matrix(job)).or_insert(0_usize) += 1;
+        picks[matrix(job)] += 1;
     }
-    jobs.sort_by_key(|job| {
-        let own = matrix(job);
-        (Reverse(picks[&own]), own)
-    });
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_unstable_by_key(|&own| (Reverse(picks[own]), own));
+    let mut next = vec![0; count];
+    let mut end = 0;
+    for own in order {
+        next[own] = end;
+        end += picks[own];
+    }
+    let given = jobs.to_vec();
+    for job in given {
+        let at = &mut next[matrix(&job)];
+        jobs[*at] = job;
+        *at += 1;
+    }
 }
 
 // Neighbouring jobs of one matrix share a tile, up to the cut's tokens.

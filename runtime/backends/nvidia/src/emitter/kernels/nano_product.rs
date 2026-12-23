@@ -123,54 +123,185 @@ fn direct_weight(k: &mut KernelBuilder, ggml: u32, lane: Reg, raw: [Reg; 2]) -> 
     weight
 }
 
-// The two half-warps each load one block's sixteen adjacent byte pairs.
-// Skip the second scale at byte 34. Lane j then consumes byte j from
-// both blocks, preserving the original per-lane accumulation order.
-fn q8_pairs(k: &mut KernelBuilder, [w, x, lane, sum]: [Reg; 4]) {
-    let addr = k.reg(RegClass::B64);
-    let [delta, low, high, shift] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    k.line(format!("shr.u32 {delta}, {lane}, 4;"));
-    k.line(format!("add.u32 {delta}, {delta}, {lane};"));
-    k.line(format!("mad.wide.u32 {addr}, {delta}, 2, {w};"));
-    k.line(format!("shr.u32 {low}, {lane}, 1;"));
-    k.line(format!("add.u32 {high}, {low}, 16;"));
-    k.line(format!("and.b32 {shift}, {lane}, 1;"));
-    k.line(format!("shl.b32 {shift}, {shift}, 3;"));
-    let codes: [Reg; AHEAD as usize / 2] = std::array::from_fn(|i| {
-        let pair = k.reg(RegClass::B32);
-        k.line(format!("ld.global.u16 {pair}, [{addr}+{}];", 2 + 68 * i));
-        pair
-    });
-    // One warp load reads all eight binary16 scales. Each group of eight lanes
-    // issues the same addresses. A shuffle broadcasts the original bits in turn.
-    const _: () = assert!(AHEAD.is_power_of_two() && AHEAD <= 32);
-    let index = k.reg(RegClass::B32);
-    let at = k.reg(RegClass::B64);
-    let scales = k.reg(RegClass::B32);
-    k.line(format!("and.b32 {index}, {lane}, {};", AHEAD - 1));
-    k.line(format!("mad.wide.u32 {at}, {index}, 34, {w};"));
-    k.line(format!("ld.global.u16 {scales}, [{at}];"));
-    let inputs: [Reg; AHEAD as usize] = std::array::from_fn(|i| {
-        let a = k.reg(RegClass::F32);
-        k.line(format!("ld.global.f32 {a}, [{x}+{}];", 128 * i));
-        a
-    });
-    for (i, a) in inputs.into_iter().enumerate() {
+/// Bytes of its rows that a warp of the GB10 has in the second-level cache ahead of what it reads. A register that waits for
+/// memory keeps another warp out, and a prefetch holds none.
+const FETCHED: u32 = 512;
+
+/// The prefetch of a warp's rows, a group of blocks at a time and never past their end.
+struct Fetch {
+    /// The sector of this lane, in the group that the next turn asks for.
+    next: Reg,
+    /// Bytes of a group.
+    group: u32,
+    /// Groups from the one a turn reads to the one it asks for.
+    ahead: u32,
+}
+
+impl Fetch {
+    /// Whether the one-warp program of a type prefetches its rows, as the GB10 measured each: an eighth to a third less
+    /// time for these, and up to a fifth more for the types with the most reads a byte, which wait on those instead.
+    const fn pays(target: Target, ggml: u32) -> bool {
+        matches!(target, Target::Sm121a) && matches!(ggml, 8 | 12..=14 | 19 | 21 | 23 | 39)
+    }
+
+    /// Ask for the start of a warp's rows of `bytes` at `w`, before the first turn.
+    fn start(k: &mut KernelBuilder, [w, lane, bytes]: [Reg; 3], group: u32) -> Self {
+        let ahead = FETCHED.div_ceil(group);
+        const _: () = assert!(FETCHED + 256 <= 32 * 32);
+        let [sector, own] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        let [at, next] = std::array::from_fn(|_| k.reg(RegClass::B64));
+        // Sectors 32 bytes apart and the last byte touch every sector, wherever the first one starts.
+        k.line(format!("shl.b32 {sector}, {lane}, 5;"));
+        k.line(format!("min.u32 {own}, {sector}, {};", group - 1));
+        k.line(format!("mad.wide.u32 {next}, {own}, 1, {w};"));
+        k.line(format!("add.u64 {next}, {next}, {};", ahead * group));
+        k.line(format!("min.u32 {own}, {bytes}, {};", ahead * group));
+        k.line(format!("sub.u32 {own}, {own}, 1;"));
+        k.line(format!("min.u32 {sector}, {sector}, {own};"));
+        k.line(format!("mad.wide.u32 {at}, {sector}, 1, {w};"));
+        k.line(format!("prefetch.global.L2 [{at}];"));
+        Self { next, group, ahead }
+    }
+
+    /// Ask for a later group, where the warp still has `n` blocks in groups of `blocks`, the one that this turn reads first.
+    fn turn(&self, k: &mut KernelBuilder, n: Reg, blocks: u32, p: Reg) {
+        k.line(format!(
+            "setp.ge.u32 {p}, {n}, {};",
+            (self.ahead + 1) * blocks
+        ));
+        k.line(format!("@{p} prefetch.global.L2 [{}];", self.next));
+        k.line(format!("add.u64 {0}, {0}, {1};", self.next, self.group));
+    }
+}
+
+/// Where a warp reads a row's blocks in pairs. The two half-warps read a block each and shuffles hand every lane its own
+/// codes and scales, so a pair costs one read and [`AHEAD`] scales another. A lane adds the blocks in their order.
+struct Pairs {
+    ggml: u32,
+    /// The lane that holds this lane's codes of an even and of an odd block.
+    from: [Reg; 2],
+    /// The bit of this lane's code in what that lane read.
+    shift: Reg,
+    codes: Reg,
+    scales: Reg,
+    x: Reg,
+}
+
+impl Pairs {
+    /// Whether the target's one-warp program of a type reads pairs.
+    const fn read(target: Target, ggml: u32, warps: u32) -> bool {
+        matches!(target, Target::Sm121a) && matches!(ggml, 8 | 39) && warps == 1
+    }
+
+    fn new(k: &mut KernelBuilder, ggml: u32, [w, x, lane]: [Reg; 3]) -> Self {
+        let block = if ggml == 8 { 34 } else { 17 };
+        let [half, own, low, high, index] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        let [codes, scales, input] = std::array::from_fn(|_| k.reg(RegClass::B64));
+        k.line(format!("shr.u32 {half}, {lane}, 4;"));
+        k.line(format!("and.b32 {own}, {lane}, 15;"));
+        // `Q8_0`: sixteen byte pairs behind a binary16. MXFP4: sixteen bytes of two codes behind a byte.
+        let [head, wide] = if ggml == 8 { [2, 2] } else { [1, 1] };
+        k.line(format!("mul.lo.u32 {half}, {half}, {block};"));
+        k.line(format!("mad.lo.u32 {own}, {own}, {wide}, {half};"));
+        k.line(format!("add.u32 {own}, {own}, {head};"));
+        k.line(format!("mad.wide.u32 {codes}, {own}, 1, {w};"));
+        const _: () = assert!(AHEAD.is_power_of_two() && AHEAD <= 32 && AHEAD.is_multiple_of(2));
+        k.line(format!("and.b32 {index}, {lane}, {};", AHEAD - 1));
+        k.line(format!("mad.wide.u32 {scales}, {index}, {block}, {w};"));
+        k.line(format!("mov.b64 {input}, {x};"));
+        let shift = k.reg(RegClass::B32);
+        if ggml == 8 {
+            k.line(format!("shr.u32 {low}, {lane}, 1;"));
+            k.line(format!("and.b32 {shift}, {lane}, 1;"));
+            k.line(format!("shl.b32 {shift}, {shift}, 3;"));
+        } else {
+            k.line(format!("and.b32 {low}, {lane}, 15;"));
+            k.line(format!("shr.u32 {shift}, {lane}, 4;"));
+            k.line(format!("shl.b32 {shift}, {shift}, 2;"));
+        }
+        k.line(format!("add.u32 {high}, {low}, 16;"));
+        Self {
+            ggml,
+            from: [low, high],
+            shift,
+            codes,
+            scales,
+            x: input,
+        }
+    }
+
+    const fn block(&self) -> u32 {
+        if self.ggml == 8 { 34 } else { 17 }
+    }
+
+    /// Read [`AHEAD`] blocks and add them to the lane's sum in their order.
+    fn add(&self, k: &mut KernelBuilder, sum: Reg) {
+        let kind = if self.ggml == 8 { "u16" } else { "u8" };
+        let codes = (0..AHEAD / 2).map(|pair| {
+            let code = k.reg(RegClass::B32);
+            let at = 2 * pair * self.block();
+            k.line(format!("ld.global.{kind} {code}, [{}+{at}];", self.codes));
+            code
+        });
+        let codes: Vec<_> = codes.collect();
         let raw = k.reg(RegClass::B32);
-        let scale = k.reg(RegClass::B16);
-        k.line(format!(
-            "shfl.sync.idx.b32 {raw}, {scales}, {i}, 0x1f, 0xffffffff;"
-        ));
-        k.line(format!("cvt.u16.u32 {scale}, {raw};"));
-        let code = k.reg(RegClass::B32);
-        let source = if i % 2 == 0 { low } else { high };
-        k.line(format!(
-            "shfl.sync.idx.b32 {code}, {}, {source}, 0x1f, 0xffffffff;",
-            codes[i / 2]
-        ));
-        k.line(format!("bfe.s32 {code}, {code}, {shift}, 8;"));
-        let b = direct_weight(k, 8, lane, [scale, code]);
-        k.line(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};"));
+        k.line(format!("ld.global.{kind} {raw}, [{}];", self.scales));
+        let inputs = (0..AHEAD).map(|i| {
+            let a = k.reg(RegClass::F32);
+            k.line(format!("ld.global.f32 {a}, [{}+{}];", self.x, 128 * i));
+            a
+        });
+        let inputs: Vec<_> = inputs.collect();
+        // A lane widens the one scale that it read, and the shuffles hand it to all.
+        let scales = k.reg(RegClass::F32);
+        if self.ggml == 8 {
+            let half = k.reg(RegClass::B16);
+            k.line(format!("cvt.u16.u32 {half}, {raw};"));
+            k.line(format!("cvt.f32.f16 {scales}, {half};"));
+        } else {
+            power(k, raw, scales);
+        }
+        for (i, a) in inputs.iter().enumerate() {
+            let code = k.reg(RegClass::B32);
+            let [scale, weight] = std::array::from_fn(|_| k.reg(RegClass::F32));
+            k.line(format!(
+                "shfl.sync.idx.b32 {scale}, {scales}, {i}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!(
+                "shfl.sync.idx.b32 {code}, {}, {}, 0x1f, 0xffffffff;",
+                codes[i / 2],
+                self.from[i % 2]
+            ));
+            if self.ggml == 8 {
+                k.line(format!("bfe.s32 {code}, {code}, {}, 8;", self.shift));
+                k.line(format!("cvt.rn.f32.s32 {weight}, {code};"));
+            } else {
+                // The code's exponent and mantissa under an FP32 exponent field 126 too small, and its sign.
+                k.line(format!("bfe.s32 {code}, {code}, {}, 4;", self.shift));
+                k.line(format!("shl.b32 {code}, {code}, 22;"));
+                k.line(format!("and.b32 {code}, {code}, 0x81c00000;"));
+                k.line(format!("mov.b32 {weight}, {code};"));
+                k.line(format!("mul.rn.f32 {weight}, {weight}, 0f7e800000;"));
+            }
+            k.line(format!("mul.rn.f32 {weight}, {weight}, {scale};"));
+            k.line(format!("fma.rn.f32 {sum}, {a}, {weight}, {sum};"));
+        }
+    }
+
+    /// Read the input from its start `x` for the next row, whose blocks follow those of a row of whole groups.
+    fn again(&self, k: &mut KernelBuilder, x: Reg) {
+        k.line(format!("mov.b64 {}, {x};", self.x));
+    }
+
+    /// Go on to the next group.
+    fn advance(&self, k: &mut KernelBuilder) {
+        for (at, step) in [
+            (self.codes, self.block()),
+            (self.scales, self.block()),
+            (self.x, 128),
+        ] {
+            k.line(format!("add.u64 {at}, {at}, {};", AHEAD * step));
+        }
     }
 }
 
@@ -214,13 +345,20 @@ fn mx(k: &mut KernelBuilder, [e, code]: [Reg; 2], lane: Reg, weight: Reg) {
     k.line(format!("and.b32 {code}, {code}, 8;"));
     k.line(format!("setp.ne.u32 {p}, {code}, 0;"));
     k.line(format!("@{p} neg.f32 {weight}, {weight};"));
+    power(k, e, scale);
+    k.line(format!("mul.rn.f32 {weight}, {weight}, {scale};"));
+}
+
+/// The FP32 value of an E8M0 byte.
+fn power(k: &mut KernelBuilder, e: Reg, scale: Reg) {
+    let tmp = k.reg(RegClass::B32);
+    let p = k.reg(RegClass::Pred);
     k.line(format!("shl.b32 {tmp}, {e}, 23;"));
     k.line(format!("setp.eq.u32 {p}, {e}, 0;"));
     k.line(format!("@{p} mov.b32 {tmp}, 0x00400000;"));
     k.line(format!("setp.eq.u32 {p}, {e}, 255;"));
     k.line(format!("@{p} mov.b32 {tmp}, 0x7fc00000;"));
     k.line(format!("mov.b32 {scale}, {tmp};"));
-    k.line(format!("mul.rn.f32 {weight}, {weight}, {scale};"));
 }
 
 // The scale and the minimum of group `g`, six bits each. The last four groups keep their top two bits
@@ -772,18 +910,19 @@ pub fn nano_embedding_q6(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, false, false, 1)
+    product_program(target, ggml, Form::Matrix, false, 1)
 }
 
 /// Pack the up or down projections of one token in local gate order.
 /// Bind exactly the contiguous expert bank described by `bank_bytes`.
+/// The launch is that of the target's program for the encoding.
 /// The 16-byte descriptors contain a weight byte offset (u64), an
 /// activation offset and an output offset (u32 each). Up projections
 /// share one latent vector. Down projections each read one activation.
 /// The first byte of the packet must be eight-byte aligned on the device.
 /// Invalid input leaves the packet untouched. Skip ranks with no jobs.
 pub fn pack_experts(
-    ggml: u32,
+    (target, ggml): (Target, u32),
     width: u32,
     bank_bytes: u64,
     selected: &[usize],
@@ -797,7 +936,7 @@ pub fn pack_experts(
         return None;
     }
     let launch = expert_descriptors(
-        ggml,
+        (target, ggml),
         width,
         bank_bytes,
         selected,
@@ -815,7 +954,7 @@ pub fn pack_experts(
 /// fills the adjacent activation region on the same stream. The device view
 /// must span both the descriptors and that exact region, in selection order.
 pub fn down_descriptors(
-    ggml: u32,
+    (target, ggml): (Target, u32),
     bank_bytes: u64,
     selected: &[usize],
     activation_bytes: usize,
@@ -823,7 +962,7 @@ pub fn down_descriptors(
     descriptors: &mut [u8],
 ) -> Option<LaunchConfig> {
     expert_descriptors(
-        ggml,
+        (target, ggml),
         4096,
         bank_bytes,
         selected,
@@ -834,7 +973,7 @@ pub fn down_descriptors(
 }
 
 fn expert_descriptors(
-    ggml: u32,
+    (target, ggml): (Target, u32),
     width: u32,
     bank_bytes: u64,
     selected: &[usize],
@@ -868,6 +1007,7 @@ fn expert_descriptors(
         return None;
     }
     let mut launch = product_grid(ggml, width, rows, bytes)?;
+    launch.grid[0] /= expert_rows(target, ggml);
     launch.grid[1] = count as u32;
     for (slot, (desc, &id)) in descriptors
         .as_chunks_mut::<16>()
@@ -894,7 +1034,7 @@ fn expert_descriptors(
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, true, false, 1)
+    product_program(target, ggml, Form::Experts, false, 1)
 }
 
 /// Emit the bounded squared ReLU directly into the next projection's input.
@@ -904,7 +1044,8 @@ pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn nano_up(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, grouped, true, 1)
+    let form = if grouped { Form::Experts } else { Form::Matrix };
+    product_program(target, ggml, form, true, 1)
 }
 
 /// Keep the row mapping and its exact block size together. On SM86 a
@@ -921,27 +1062,126 @@ pub(crate) fn coordinator_product(
 ) -> Result<(PtxKernel, LaunchConfig), EmitError> {
     let mut grid = product_grid(ggml, width, rows, bytes)
         .ok_or(EmitError::BadOperand("invalid Nano projection grid"))?;
-    if matches!(target, Target::Sm86) && rows.is_multiple_of(4) {
+    tile(target, &mut grid, rows.is_multiple_of(4));
+    let kernel = product_program(target, ggml, Form::Matrix, activate, grid.block[1])?;
+    Ok((kernel, grid))
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+fn tile(target: Target, grid: &mut LaunchConfig, whole: bool) {
+    if matches!(target, Target::Sm86) && whole {
         grid.grid[0] /= 4;
         grid.block[1] = 4;
     }
-    let kernel = product_program(target, ggml, false, activate, grid.block[1])?;
+}
+
+/// Most matrices of one launch: the input group of the recurrence.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) const MOST_PARTS: usize = 6;
+
+/// One launch over the rows of several matrices of one encoding and width that read one input. Each part is the rows
+/// and bytes of a matrix. A row runs as in [`coordinator_product`], so it has the same bits, and the card neither drains
+/// nor fills between the matrices. Bind the arguments of the first matrix, whose output view reaches to the end of the
+/// last one's, and then for each further matrix its weights, the launch row that it starts at, and the output rows that
+/// lie between the launch's rows and its own.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) fn coordinator_group(
+    target: Target,
+    ggml: u32,
+    width: u32,
+    parts: &[(u32, u64)],
+) -> Result<(PtxKernel, LaunchConfig), EmitError> {
+    let invalid = EmitError::BadOperand("invalid Nano projection group");
+    if !(2..=MOST_PARTS).contains(&parts.len()) {
+        return Err(invalid);
+    }
+    let mut rows = 0u32;
+    let mut whole = true;
+    for &(count, bytes) in parts {
+        let end = rows.checked_add(count).filter(|&n| n <= i32::MAX as u32);
+        match (product_grid(ggml, width, count, bytes), end) {
+            (Some(_), Some(end)) => rows = end,
+            _ => return Err(invalid),
+        }
+        whole &= count.is_multiple_of(4);
+    }
+    let mut grid = LaunchConfig {
+        grid: [rows, 1, 1],
+        block: [32, 1, 1],
+        dynamic_shared_bytes: 0,
+    };
+    tile(target, &mut grid, whole);
+    let form = Form::Group(parts.len());
+    let kernel = product_program(target, ggml, form, false, grid.block[1])?;
     Ok((kernel, grid))
+}
+
+/// Whose rows one launch takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Those of one contiguous matrix.
+    Matrix,
+    /// Those of so many matrices, which read one input.
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "windows")),
+        expect(dead_code, reason = "only a coordinator with a card builds one")
+    )]
+    Group(usize),
+    /// Those of the picked matrices of a bank, each with a descriptor.
+    Experts,
+}
+
+/// Consecutive rows of an expert that one warp of its one-row program adds, one after another. The rows of an `MXFP4`
+/// expert are short, so a warp of the GB10 spends more on its start than on one of them: four take an eighth less time
+/// than four warps of one. The other types gain nothing or lose.
+#[must_use]
+pub const fn expert_rows(target: Target, ggml: u32) -> u32 {
+    if matches!(target, Target::Sm121a) && ggml == 39 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Take the launch row of a group to its matrix: point `w` at its weights and `y` at its output, and make `row` its own.
+fn part_of_row(
+    k: &mut KernelBuilder,
+    parts: usize,
+    [w, y, row, p]: [Reg; 4],
+) -> Result<(), EmitError> {
+    let [first, skip] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("mov.u32 {first}, 0;"));
+    k.line(format!("mov.u32 {skip}, 0;"));
+    for part in 1..parts {
+        let weights = k.ld_param(&format!("weights{part}"))?;
+        let from = k.ld_param(&format!("first{part}"))?;
+        let apart = k.ld_param(&format!("skip{part}"))?;
+        k.line(format!("setp.ge.u32 {p}, {row}, {from};"));
+        k.line(format!("selp.b64 {w}, {weights}, {w}, {p};"));
+        k.line(format!("selp.b32 {first}, {from}, {first}, {p};"));
+        k.line(format!("selp.b32 {skip}, {apart}, {skip}, {p};"));
+    }
+    k.line(format!("add.u32 {skip}, {skip}, {first};"));
+    k.line(format!("mad.wide.u32 {y}, {skip}, 4, {y};"));
+    k.line(format!("sub.u32 {row}, {row}, {first};"));
+    Ok(())
 }
 
 fn product_program(
     target: Target,
     ggml: u32,
-    grouped: bool,
+    form: Form,
     activate: bool,
     warps: u32,
 ) -> Result<PtxKernel, EmitError> {
     let bytes = step(ggml).ok_or(EmitError::BadOperand("Nano matrix encoding"))?;
-    let name = match (grouped, activate) {
-        (false, false) => "nano_product",
-        (true, false) => "nano_experts",
-        (false, true) => "nano_up",
-        (true, true) => "nano_experts_up",
+    let name = match (form, activate) {
+        (Form::Matrix, false) => "nano_product".to_owned(),
+        (Form::Group(parts), false) => format!("nano_products{parts}"),
+        (Form::Experts, false) => "nano_experts".to_owned(),
+        (Form::Matrix, true) => "nano_up".to_owned(),
+        (Form::Experts, true) => "nano_experts_up".to_owned(),
+        (Form::Group(_), true) => return Err(EmitError::BadOperand("Nano activation of a group")),
     };
     let tile = if warps == 1 { "" } else { "_wide" };
     let mut k = KernelBuilder::new(target, &format!("{name}{tile}_{ggml}"))?;
@@ -953,6 +1193,13 @@ fn product_program(
     let mapped = (12..=23).contains(&ggml);
     if mapped {
         k.param("table", ArgKind::Ptr)?;
+    }
+    if let Form::Group(parts) = form {
+        for part in 1..parts {
+            k.param(&format!("weights{part}"), ArgKind::Ptr)?;
+            k.param(&format!("first{part}"), ArgKind::U32)?;
+            k.param(&format!("skip{part}"), ArgKind::U32)?;
+        }
     }
     let w = k.ld_param("weights")?;
     let x = k.ld_param("input")?;
@@ -967,7 +1214,10 @@ fn product_program(
         k.line(format!("mov.u32 {t}, %tid.y;"));
         k.line(format!("mad.lo.u32 {row}, {row}, {warps}, {t};"));
     }
-    if grouped {
+    if let Form::Group(parts) = form {
+        part_of_row(&mut k, parts, [w, y, row, p])?;
+    }
+    if form == Form::Experts {
         let slot = k.reg(RegClass::B32);
         let desc = k.reg(RegClass::B64);
         let offset = k.reg(RegClass::B64);
@@ -985,6 +1235,13 @@ fn product_program(
     k.line(format!("setp.eq.u32 {p}, {n}, 0;"));
     k.line(format!("@{p} ret;"));
     k.line(format!("mul.lo.u32 {stride}, {n}, {bytes};"));
+    let several = match form {
+        Form::Experts => expert_rows(target, ggml),
+        _ => 1,
+    };
+    if several > 1 {
+        k.line(format!("mul.lo.u32 {row}, {row}, {several};"));
+    }
     k.line(format!("mad.wide.u32 {w}, {row}, {stride}, {w};"));
     k.line(format!("mad.wide.u32 {x}, {lane}, 4, {x};"));
     k.line(format!("mad.wide.u32 {y}, {row}, 4, {y};"));
@@ -995,28 +1252,57 @@ fn product_program(
         None
     };
     let direct = matches!(ggml, 0 | 8 | 30 | 39);
+    let group = if direct { AHEAD } else { 1 };
+    // What a warp of several rows starts each of them from: the input, the blocks of a row and the rows that it still has.
+    // `rest` counts the blocks of them all.
+    let mut rest = n;
+    let mut rows = None;
+    if several > 1 {
+        let [blocks, left] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        let from = k.reg(RegClass::B64);
+        rest = k.reg(RegClass::B32);
+        k.line(format!("mov.b64 {from}, {x};"));
+        k.line(format!("mov.u32 {blocks}, {n};"));
+        k.line(format!("mov.u32 {left}, {several};"));
+        k.line(format!("mul.lo.u32 {rest}, {n}, {several};"));
+        k.line(format!("mul.lo.u32 {stride}, {stride}, {several};"));
+        rows = Some((from, blocks, left));
+    }
+    let fetch =
+        Fetch::pays(target, ggml).then(|| Fetch::start(&mut k, [w, lane, stride], group * bytes));
+    let pairs = Pairs::read(target, ggml, warps).then(|| Pairs::new(&mut k, ggml, [w, x, lane]));
+    if rows.is_some() {
+        k.label("row_loop")?;
+    }
     if direct {
-        // GB10 dense Q8 decode uses a single code load per lane for each pair of blocks.
-        // The FMA order and the single-block remainder stay unchanged.
-        let paired = matches!(target, Target::Sm121a) && ggml == 8 && !grouped && warps == 1;
-        let ahead = AHEAD;
-        k.line(format!("setp.lt.u32 {p}, {n}, {ahead};"));
+        k.line(format!("setp.lt.u32 {p}, {n}, {AHEAD};"));
         k.line(format!("@{p} bra block_loop;"));
         k.label("tile_loop")?;
-        if paired {
-            q8_pairs(&mut k, [w, x, lane, sum]);
-        } else {
-            direct_blocks(&mut k, ggml, bytes, [w, x, lane, sum], ahead);
+        if let Some(fetch) = &fetch {
+            fetch.turn(&mut k, rest, AHEAD, p);
         }
-        k.line(format!("add.u64 {x}, {x}, {};", 128 * ahead));
-        k.line(format!("add.u64 {w}, {w}, {};", bytes * ahead));
-        k.line(format!("sub.u32 {n}, {n}, {ahead};"));
-        k.line(format!("setp.ge.u32 {p}, {n}, {ahead};"));
+        match &pairs {
+            Some(pairs) => {
+                pairs.add(&mut k, sum);
+                pairs.advance(&mut k);
+            }
+            None => direct_blocks(&mut k, ggml, bytes, [w, x, lane, sum], AHEAD),
+        }
+        k.line(format!("add.u64 {x}, {x}, {};", 128 * AHEAD));
+        k.line(format!("add.u64 {w}, {w}, {};", bytes * AHEAD));
+        k.line(format!("sub.u32 {n}, {n}, {AHEAD};"));
+        if several > 1 {
+            k.line(format!("sub.u32 {rest}, {rest}, {AHEAD};"));
+        }
+        k.line(format!("setp.ge.u32 {p}, {n}, {AHEAD};"));
         k.line(format!("@{p} bra tile_loop;"));
         k.line(format!("setp.eq.u32 {p}, {n}, 0;"));
         k.line(format!("@{p} bra reduce;"));
     }
     k.label("block_loop")?;
+    if let Some(fetch) = fetch.as_ref().filter(|_| !direct) {
+        fetch.turn(&mut k, rest, 1, p);
+    }
     match (ggml, book) {
         (12, _) => q4_block(&mut k, w, x, lane, sum),
         (13, _) => q5_block(&mut k, w, x, lane, sum),
@@ -1031,6 +1317,9 @@ fn product_program(
     }
     k.line(format!("add.u64 {w}, {w}, {bytes};"));
     k.line(format!("sub.u32 {n}, {n}, 1;"));
+    if several > 1 {
+        k.line(format!("sub.u32 {rest}, {rest}, 1;"));
+    }
     k.line(format!("setp.ne.u32 {p}, {n}, 0;"));
     k.line(format!("@{p} bra block_loop;"));
     k.label("reduce")?;
@@ -1068,6 +1357,20 @@ fn product_program(
     }
     k.line(format!("setp.eq.u32 {p}, {lane}, 0;"));
     k.line(format!("@{p} st.global.f32 [{y}], {sum};"));
+    if let Some((from, blocks, left)) = rows {
+        k.line(format!("sub.u32 {left}, {left}, 1;"));
+        k.line(format!("setp.eq.u32 {p}, {left}, 0;"));
+        k.line(format!("@{p} ret;"));
+        // The weights of the next row follow. Its input starts over.
+        k.line(format!("mov.b64 {x}, {from};"));
+        if let Some(pairs) = &pairs {
+            pairs.again(&mut k, from);
+        }
+        k.line(format!("mov.u32 {n}, {blocks};"));
+        k.line(format!("mov.b32 {sum}, 0;"));
+        k.line(format!("add.u64 {y}, {y}, 4;"));
+        k.line("bra row_loop;");
+    }
     k.line("ret;");
     k.finish()
 }
@@ -1084,7 +1387,7 @@ fn product_program(
 /// follow the descriptors directly in the same view. A launch holds at most
 /// 65535 jobs, the bound of the second grid dimension.
 pub(crate) fn block_descriptors(
-    ggml: u32,
+    (target, ggml): (Target, u32),
     shape: (u32, u32),
     bank_bytes: u64,
     jobs: &[(usize, usize)],
@@ -1097,6 +1400,10 @@ pub(crate) fn block_descriptors(
     let stride = (width / group).checked_mul(step(ggml)?)?;
     let bytes = u64::from(stride) * u64::from(rows);
     let mut launch = product_grid(ggml, width, rows, bytes)?;
+    if !rows.is_multiple_of(expert_rows(target, ggml)) {
+        return None;
+    }
+    launch.grid[0] /= expert_rows(target, ggml);
     let input = width as usize * 4;
     let output = rows as usize * 4;
     let header = jobs.len().checked_mul(16)?;
@@ -1255,8 +1562,16 @@ mod tests {
                 let cols = if (12..=23).contains(&code) { 256 } else { 32 };
                 let matrix = u64::from(rows * (width / cols) * step(code).unwrap());
                 let mut packet = vec![0; 160 + n * 4];
-                let grid =
-                    pack_experts(code, width, 128 * matrix, &ids, &xs, out, &mut packet).unwrap();
+                let grid = pack_experts(
+                    (Target::Sm86, code),
+                    width,
+                    128 * matrix,
+                    &ids,
+                    &xs,
+                    out,
+                    &mut packet,
+                )
+                .unwrap();
                 if width == 4096 {
                     for count in 1..=ids.len() {
                         let mut desc = vec![0xaa; 16 * count];
@@ -1266,7 +1581,7 @@ mod tests {
                             let mut wrong = vec![0xaa; 16 * count - 1 + delta];
                             assert!(
                                 down_descriptors(
-                                    code,
+                                    (Target::Sm86, code),
                                     128 * matrix,
                                     &ids[..count],
                                     act,
@@ -1280,14 +1595,28 @@ mod tests {
                         let mut wrong = ids[..count].to_vec();
                         wrong[0] = 128;
                         assert!(
-                            down_descriptors(code, 128 * matrix, &wrong, act, size, &mut desc)
-                                .is_none()
+                            down_descriptors(
+                                (Target::Sm86, code),
+                                128 * matrix,
+                                &wrong,
+                                act,
+                                size,
+                                &mut desc
+                            )
+                            .is_none()
                         );
                         if count > 1 {
                             wrong[0] = wrong[1];
                             assert!(
-                                down_descriptors(code, 128 * matrix, &wrong, act, size, &mut desc)
-                                    .is_none()
+                                down_descriptors(
+                                    (Target::Sm86, code),
+                                    128 * matrix,
+                                    &wrong,
+                                    act,
+                                    size,
+                                    &mut desc
+                                )
+                                .is_none()
                             );
                         }
                         assert!(desc.iter().all(|&x| x == 0xaa));
@@ -1299,7 +1628,7 @@ mod tests {
                         ] {
                             assert!(
                                 down_descriptors(
-                                    code,
+                                    (Target::Sm86, code),
                                     128 * matrix,
                                     &ids[..count],
                                     a,
@@ -1312,7 +1641,7 @@ mod tests {
                         }
                         let mut reference = vec![0; act + desc.len()];
                         let expected = pack_experts(
-                            code,
+                            (Target::Sm86, code),
                             width,
                             128 * matrix,
                             &ids[..count],
@@ -1322,7 +1651,7 @@ mod tests {
                         )
                         .unwrap();
                         let actual = down_descriptors(
-                            code,
+                            (Target::Sm86, code),
                             128 * matrix,
                             &ids[..count],
                             act,
@@ -1391,11 +1720,46 @@ mod tests {
             (matrix, &[]),
             (matrix, &[0; 11]),
         ] {
-            assert!(pack_experts(12, 768, bank, ids, &x, out, &mut packet).is_none());
+            assert!(
+                pack_experts((Target::Sm86, 12), 768, bank, ids, &x, out, &mut packet).is_none()
+            );
         }
-        assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x, out - 1, &mut packet).is_none());
-        assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x, out, &mut packet[1..]).is_none());
-        assert!(pack_experts(12, 768, 2 * matrix, &[1, 0], &x[1..], out, &mut packet).is_none());
+        assert!(
+            pack_experts(
+                (Target::Sm86, 12),
+                768,
+                2 * matrix,
+                &[1, 0],
+                &x,
+                out - 1,
+                &mut packet
+            )
+            .is_none()
+        );
+        assert!(
+            pack_experts(
+                (Target::Sm86, 12),
+                768,
+                2 * matrix,
+                &[1, 0],
+                &x,
+                out,
+                &mut packet[1..]
+            )
+            .is_none()
+        );
+        assert!(
+            pack_experts(
+                (Target::Sm86, 12),
+                768,
+                2 * matrix,
+                &[1, 0],
+                &x[1..],
+                out,
+                &mut packet
+            )
+            .is_none()
+        );
         assert!(packet.iter().all(|&b| b == 42));
     }
 
@@ -1564,29 +1928,22 @@ mod tests {
                     };
                     let module = module.unwrap();
                     let text = module.image.text();
-                    let (_, tile) = text.split_once("tile_loop:").unwrap();
-                    let (tile, rest) = tile.split_once("block_loop:").unwrap();
-                    let (ahead, sums) = tile.split_once("fma.rn.f32").unwrap();
-                    let blocks = 8;
-                    let paired = matches!((target, code, grouped), (Target::Sm121a, 8, false));
-                    let loads = if paired { 13 } else { reads };
-                    assert_eq!(ahead.matches("ld.global").count(), loads);
-                    if paired {
-                        assert_eq!(ahead.matches("ld.global.u16").count(), 5);
-                        assert_eq!(tile.matches("shfl.sync.idx.b32").count(), 16);
-                        assert_eq!(tile.matches("bfe.s32").count(), 8);
-                        let broadcasts = tile
-                            .lines()
-                            .filter(|line| line.contains("shfl.sync.idx.b32"))
-                            .step_by(2);
-                        for (source, line) in broadcasts.enumerate() {
-                            assert!(line.contains(&format!(", {source}, 0x1f, 0xffffffff;")));
-                        }
-                    }
-                    assert!(!sums.contains("ld.global"));
-                    assert_eq!(tile.matches("fma.rn.f32").count(), blocks);
+                    let (tile, rest) = text.split_once("block_loop:").unwrap();
                     assert_eq!(rest.matches("fma.rn.f32").count(), 1);
                     assert_eq!(rest.matches("ld.global").count(), reads / 8);
+                    let (start, tile) = tile.split_once("tile_loop:").unwrap();
+                    let (ahead, sums) = tile.split_once("fma.rn.f32").unwrap();
+                    let paired = Pairs::read(target, code, 1);
+                    let loads = if paired { 13 } else { reads };
+                    assert_eq!(ahead.matches("ld.global").count(), loads);
+                    assert!(!sums.contains("ld.global"));
+                    assert_eq!(tile.matches("fma.rn.f32").count(), 8);
+                    let shuffles = if paired { 16 } else { 0 };
+                    assert_eq!(tile.matches("shfl.sync.idx.b32").count(), shuffles);
+                    // A row's start is asked for once and every turn asks for a later group, where there is one.
+                    let fetched = usize::from(Fetch::pays(target, code));
+                    assert_eq!(start.matches(" prefetch.").count(), fetched);
+                    assert_eq!(tile.matches(" prefetch.").count(), fetched);
                 }
             }
             for (code, reads) in [
@@ -1657,7 +2014,16 @@ mod tests {
     fn block_jobs_can_repeat_sources_but_never_destinations() {
         let mut bytes = [0; 48];
         let jobs = [(1, 0), (0, 1), (1, 0)];
-        let launch = block_descriptors(12, (256, 2), 576, &jobs, 2048, 24, &mut bytes).unwrap();
+        let launch = block_descriptors(
+            (Target::Sm86, 12),
+            (256, 2),
+            576,
+            &jobs,
+            2048,
+            24,
+            &mut bytes,
+        )
+        .unwrap();
         assert_eq!(launch.grid, [2, 3, 1]);
         for (row, (matrix, input, output)) in bytes.as_chunks::<16>().0.iter().zip([
             (288_u64, 48_u32, 0_u32),
@@ -1672,13 +2038,259 @@ mod tests {
         for bad in [(2, 0), (0, 2)] {
             let mut broken = jobs;
             broken[2] = bad;
-            assert!(block_descriptors(12, (256, 2), 576, &broken, 2048, 24, &mut bytes).is_none());
+            assert!(
+                block_descriptors(
+                    (Target::Sm86, 12),
+                    (256, 2),
+                    576,
+                    &broken,
+                    2048,
+                    24,
+                    &mut bytes
+                )
+                .is_none()
+            );
         }
         for (bank, input, output) in [(575, 2048, 24), (576, 2047, 24), (576, 2048, 23)] {
             assert!(
-                block_descriptors(12, (256, 2), bank, &jobs, input, output, &mut bytes).is_none()
+                block_descriptors(
+                    (Target::Sm86, 12),
+                    (256, 2),
+                    bank,
+                    &jobs,
+                    input,
+                    output,
+                    &mut bytes
+                )
+                .is_none()
             );
         }
         assert_eq!(before, bytes);
+    }
+
+    /// Rows of a type at every whole and broken count of groups, against one FP32 chain a column and the lanes' tree.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_row_has_the_bits_of_one_chain_a_column_on_a_card() {
+        use crate::driver::{Arg, Driver, ModuleMap};
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let target = crate::engine::target_of(&card).unwrap();
+        let modules = ModuleMap::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const LEVELS: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
+        for code in [8, 39] {
+            let kernel = nano_product(target, code).unwrap();
+            let loaded = modules.load(&card, &kernel.descriptor, &kernel.image);
+            let loaded = loaded.unwrap();
+            for blocks in (1..=41).chain([96, 128, 384]) {
+                let rows = 19;
+                let mut file = Vec::new();
+                let mut weights = Vec::new();
+                for _ in 0..rows * blocks {
+                    let bits = next();
+                    if code == 8 {
+                        let scale = 0x2c00 | (bits as u16 & 0x07ff);
+                        file.extend(scale.to_le_bytes());
+                        let scale = f32::from_bits((u32::from(scale) << 13) + (112 << 23));
+                        for _ in 0..32 {
+                            let value = next() as i8;
+                            file.push(value.cast_unsigned());
+                            weights.push(f32::from(value) * scale);
+                        }
+                    } else {
+                        let scale = [0, 1, 90, 160, 120][(bits % 9).min(4) as usize]
+                            + (bits >> 8) as u8 % 9;
+                        file.push(scale);
+                        let bytes = [0; 16].map(|_| next() as u8);
+                        file.extend(bytes);
+                        for column in 0..32 {
+                            let value = bytes[column % 16] >> (column / 16 * 4);
+                            let size = LEVELS[usize::from(value & 7)];
+                            let size = if value & 8 == 0 { size } else { -size };
+                            let scale = f32::from_bits((u32::from(scale) << 23).max(1 << 22));
+                            weights.push(size * scale);
+                        }
+                    }
+                }
+                let input: Vec<f32> = (0..32 * blocks)
+                    .map(|_| (next() >> 40) as f32 / (1 << 21) as f32 - 4.)
+                    .collect();
+                let expected = weights.chunks(input.len()).map(|row| {
+                    let mut lanes = [0_f32; 32];
+                    for (i, (a, b)) in input.iter().zip(row).enumerate() {
+                        lanes[i % 32] = a.mul_add(*b, lanes[i % 32]);
+                    }
+                    for d in [16, 8, 4, 2, 1] {
+                        lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ d]);
+                    }
+                    lanes[0].to_bits()
+                });
+                let place = |bytes: &[u8]| {
+                    let buffer = card.alloc(bytes.len()).unwrap();
+                    buffer.write(bytes).unwrap();
+                    buffer
+                };
+                let width = input.len() as u32;
+                let grid = product_grid(code, width, rows as u32, file.len() as u64).unwrap();
+                let weights = place(&file);
+                let row: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let [row, out] = [row, vec![0; 4 * rows]].map(|bytes| place(&bytes));
+                let args = [
+                    Arg::Ptr(&weights),
+                    Arg::Ptr(&row),
+                    Arg::Ptr(&out),
+                    Arg::U32(width),
+                ];
+                loaded.launch(&grid, &args, None).unwrap();
+                let mut found = vec![0; 4 * rows];
+                out.read(&mut found).unwrap();
+                let found = found.as_chunks::<4>().0.iter();
+                let found: Vec<_> = found.map(|word| u32::from_le_bytes(*word)).collect();
+                assert_eq!(found, expected.collect::<Vec<_>>(), "{code} {blocks}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_takes_two_to_six_whole_matrices_of_one_shape() {
+        let part = |rows: u32| (rows, u64::from(rows) * 8 * 34);
+        for (target, rows, grid, warps) in [
+            (Target::Sm121a, vec![12, 4, 72], 88, 1),
+            (Target::Sm86, vec![12, 4, 72], 22, 4),
+            (Target::Sm86, vec![12, 5], 17, 1),
+        ] {
+            let parts: Vec<_> = rows.iter().map(|&n| part(n)).collect();
+            let (kernel, launch) = coordinator_group(target, 8, 256, &parts).unwrap();
+            assert_eq!(launch.grid, [grid, 1, 1]);
+            assert_eq!(launch.block, [32, warps, 1]);
+            let further = 3 * (parts.len() - 1);
+            assert_eq!(kernel.descriptor.args.len(), 4 + further);
+        }
+        let refused =
+            |parts: &[(u32, u64)]| coordinator_group(Target::Sm86, 8, 256, parts).is_err();
+        assert!(refused(&[part(4)]));
+        assert!(refused(&[part(4); MOST_PARTS + 1]));
+        assert!(refused(&[part(4), (4, 1)]));
+        assert!(refused(&[part(4), part(0)]));
+        assert!(!refused(&[part(4); MOST_PARTS]));
+    }
+
+    /// Several matrices in one launch write what each writes alone, and nothing between their rows.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_group_has_the_bits_of_its_matrices_on_a_card() {
+        use crate::driver::{Arg, Driver, ModuleMap};
+        const GAP: u32 = 3;
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let target = crate::engine::target_of(&card).unwrap();
+        let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+        let modules = ModuleMap::new();
+        let place = |bytes: &[u8]| {
+            let buffer = card.alloc(bytes.len()).unwrap();
+            buffer.write(bytes).unwrap();
+            buffer
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut noise = |bytes: usize| -> Vec<u8> {
+            let words = (0..bytes.div_ceil(8)).flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed.to_le_bytes()
+            });
+            words.take(bytes).collect()
+        };
+        for code in [0, 8, 12, 13, 14, 23, 30, 39] {
+            let width = 768;
+            let group = if (12..=23).contains(&code) { 256 } else { 32 };
+            let stride = (width / group * step(code).unwrap()) as usize;
+            let table = tenta_quant::packed_lanes::compile(&registry, code).map(|t| place(&t));
+            let table = table.filter(|_| group == 256);
+            let input: Vec<u8> = (0..width)
+                .flat_map(|i| (0.37 * i as f32 - 90.).to_le_bytes())
+                .collect();
+            let input = place(&input);
+            for counts in [
+                vec![96, 8, 24],
+                vec![96, 288, 144, 72, 24, 48],
+                vec![7, 1, 30],
+            ] {
+                let files: Vec<_> = counts
+                    .iter()
+                    .map(|&rows| place(&noise(rows as usize * stride)))
+                    .collect();
+                let parts: Vec<_> = counts
+                    .iter()
+                    .zip(&files)
+                    .map(|(&rows, file)| (rows, file.len() as u64))
+                    .collect();
+                let rows = counts.iter().sum::<u32>() + GAP * (counts.len() as u32 - 1);
+                let blank = vec![0xa5; 4 * rows as usize];
+                let [alone, merged] = [&blank; 2].map(|bytes| place(bytes));
+                let (kernel, grid) = coordinator_group(target, code, width, &parts).unwrap();
+                let loaded = modules.load(&card, &kernel.descriptor, &kernel.image);
+                let mut args = vec![Arg::Ptr(&files[0]), Arg::Ptr(&input), Arg::Ptr(&merged)];
+                args.push(Arg::U32(width));
+                args.extend(table.as_ref().map(Arg::Ptr));
+                let mut first = 0;
+                for (i, (&(rows, bytes), file)) in parts.iter().zip(&files).enumerate() {
+                    let skip = GAP * i as u32;
+                    if i > 0 {
+                        args.extend([Arg::Ptr(file), Arg::U32(first), Arg::U32(skip)]);
+                    }
+                    let (kernel, grid) =
+                        coordinator_product(target, code, width, rows, bytes, false).unwrap();
+                    let single = modules.load(&card, &kernel.descriptor, &kernel.image);
+                    let at = 4 * (first + skip) as usize;
+                    let out = alone.view(at, 4 * rows as usize).unwrap();
+                    let mut args = vec![Arg::Ptr(file), Arg::Ptr(&input), Arg::View(&out)];
+                    args.push(Arg::U32(width));
+                    args.extend(table.as_ref().map(Arg::Ptr));
+                    single.unwrap().launch(&grid, &args, None).unwrap();
+                    first += rows;
+                }
+                loaded.unwrap().launch(&grid, &args, None).unwrap();
+                let [alone, merged] = [alone, merged].map(|buffer| {
+                    let mut bytes = blank.clone();
+                    buffer.read(&mut bytes).unwrap();
+                    bytes
+                });
+                assert!(alone != blank);
+                assert!(alone == merged, "{code} {counts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_short_expert_rows_share_a_warp() {
+        for target in [Target::Sm86, Target::Sm121a] {
+            for code in [8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 39] {
+                let several = expert_rows(target, code);
+                assert_eq!(several == 4, target == Target::Sm121a && code == 39);
+                let text = experts(target, code).unwrap().image.text().to_owned();
+                assert_eq!(text.contains("row_loop"), several > 1);
+                let single = nano_product(target, code).unwrap();
+                assert!(!single.image.text().contains("row_loop"));
+            }
+        }
+        // The rows of a launch are whole warps.
+        let jobs = [(0, 0)];
+        let grid = |rows: u32| {
+            let bytes = u64::from(rows) * 24 * 17;
+            let shape = (768, rows);
+            let out = 4 * rows as usize;
+            let kind = (Target::Sm121a, 39);
+            block_descriptors(kind, shape, bytes, &jobs, 3072, out, &mut [0; 16])
+        };
+        assert_eq!(grid(4096).unwrap().grid, [1024, 1, 1]);
+        assert!(grid(4094).is_none());
     }
 }

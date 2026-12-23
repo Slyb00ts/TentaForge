@@ -1,16 +1,19 @@
 // =============================================================================
 // File: nano_session.rs
 // Description: A serialized Nano target seat across an expert and KV grid.
-// Example: let (hidden, logits) = session.step(token, true)?;
+// Example: session.step(token, true)?; let record = session.greedy()?;
 // =============================================================================
 
-use super::super::{NanoArenas, error, products::PromptShape};
-use super::{MODEL, NanoOperators, context::SparseContext};
+use super::super::{
+    NanoArenas, error,
+    products::{PromptShape, handoff_bytes},
+};
+use super::{MODEL, NanoOperators, context::SparseContext, picks::CardPicks};
 use crate::engine::EngineError;
 use crate::nano_sparse::prediction::host_scratch;
 use crate::nano_state::NanoState;
 use std::sync::Arc;
-use tenta_device::plugin::repr::PrecisionRoleRepr;
+use tenta_device::plugin::repr::{PrecisionRoleRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
 use tenta_tensor_parallel::nemochonk::NanoGdpLayout;
 
@@ -31,6 +34,8 @@ pub struct NanoSession {
     failed: bool,
     pending: Vec<u32>,
     committed_boundary: Option<usize>,
+    /// Whether the last pass left scores.
+    scored: bool,
 }
 
 impl NanoSession {
@@ -46,7 +51,7 @@ impl NanoSession {
         precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
         prompt: PromptShape,
     ) -> Result<(Vec<u64>, u64), EngineError> {
-        use super::{context, debit, gain, recurrence};
+        use super::{context, debit, gain, picks, recurrence};
         use crate::driver::CLASS_GRANULE;
         use std::collections::BTreeSet;
         use tenta_tensor_parallel::nemochonk::sparse_backing;
@@ -57,6 +62,7 @@ impl NanoSession {
         }
         host = host
             .checked_sub(host_scratch(capacity, ranks, prompt.lanes, prompt.rows))
+            .and_then(|host| host.checked_sub(handoff_bytes(prompt.rows) as u64))
             .ok_or("Nano sparse host budget exhausted")?;
         let planes = sparse_backing(capacity, 0, &vec![CLASS_GRANULE; ranks], precision, None)
             .map_err(error)?;
@@ -115,7 +121,8 @@ impl NanoSession {
         // The vocabulary projection has the widest combined input and
         // output of all groups in this profile.
         debit(first, 4 * (MODEL.hidden + MODEL.vocabulary))?;
-        debit(first, super::super::products::block_work(prompt.rows))?;
+        debit(first, super::super::products::block_work(prompt))?;
+        debit(first, picks::WORK)?;
         for code in coordinator {
             debit(first, table(code)?)?;
         }
@@ -152,6 +159,7 @@ impl NanoSession {
                 prompt.lanes,
                 prompt.rows,
             ))
+            .and_then(|host| host.checked_sub(handoff_bytes(prompt.rows) as u64))
             .ok_or("Nano sparse host budget exhausted")?;
         let cache = SparseContext::bind(&ops, capacity, precision, &mut left)?;
         let layout = NanoGdpLayout::for_ranks(1)
@@ -176,6 +184,7 @@ impl NanoSession {
                 failed: false,
                 pending: Vec::new(),
                 committed_boundary: None,
+                scored: false,
             },
             left,
             host,
@@ -250,12 +259,8 @@ impl NanoSession {
             self.committed_boundary = Some(first);
         }
         for &token in tokens {
-            let (_, row) = self.step(token as usize, true)?;
-            let Some(row) = row else {
-                self.fence();
-                return Err(invalid());
-            };
-            rows.push(row);
+            self.step(token as usize, true)?;
+            rows.push(self.scores().inspect_err(|_| self.fence())?);
         }
         if tokens.len() > 1 {
             self.pending.extend_from_slice(tokens);
@@ -293,11 +298,41 @@ impl NanoSession {
         Ok(())
     }
 
-    pub fn step(
-        &mut self,
-        token: usize,
-        logits: bool,
-    ) -> Result<([f32; MODEL.hidden], Option<Vec<f32>>), EngineError> {
+    /// The tokens that no later pick answers.
+    pub fn suppress(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        self.ops.picks.suppress(tokens)
+    }
+
+    /// Wait for what the last pass left of its last row, and refuse a pass whose attention met a nonfinite value.
+    fn answer<T>(
+        &self,
+        read: impl FnOnce(&CardPicks) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        if self.failed || !self.scored {
+            return Err("no scores of a Nano pass".into());
+        }
+        let answer = read(&self.ops.picks)?;
+        self.cache.close()?;
+        Ok(answer)
+    }
+
+    /// The scores of the last row, the suppressed tokens at negative infinity.
+    pub fn scores(&self) -> Result<Vec<f32>, EngineError> {
+        self.answer(CardPicks::read)
+    }
+
+    /// The greedy pick of the last row, as the words of `GreedyPickRepr`. The row does not cross to the host.
+    pub fn greedy(&self) -> Result<[u32; 4], EngineError> {
+        self.answer(CardPicks::greedy)
+    }
+
+    /// The draw from the last row, as the words of `SampledPickRepr`. The row does not cross to the host.
+    pub fn sampled(&self, params: SamplingParamsRepr) -> Result<[u32; 4], EngineError> {
+        self.answer(|picks| picks.sampled(params))
+    }
+
+    /// Run one row. With `scores` it returns before the card is done, and an answer above waits for it.
+    pub fn step(&mut self, token: usize, scores: bool) -> Result<(), EngineError> {
         if self.failed
             || !self.pending.is_empty()
             || self.position >= self.capacity
@@ -305,7 +340,7 @@ impl NanoSession {
         {
             return Err(invalid());
         }
-        let result = self.evaluate(token, logits);
+        let result = self.evaluate(token, scores);
         if result.is_err() {
             self.fence();
         } else {
@@ -314,11 +349,9 @@ impl NanoSession {
         result
     }
 
-    fn evaluate(
-        &mut self,
-        token: usize,
-        logits: bool,
-    ) -> Result<([f32; MODEL.hidden], Option<Vec<f32>>), EngineError> {
+    fn evaluate(&mut self, token: usize, scores: bool) -> Result<(), EngineError> {
+        self.scored = false;
+        self.cache.open(self.position, 1)?;
         self.ops.open(token)?;
         for id in 0..MODEL.layers {
             let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
@@ -334,8 +367,14 @@ impl NanoSession {
                     .advance((id, true), |ops| ops.queue_feed_forward(id))?;
             }
         }
-        let (hidden, scores) = self.ops.close(logits)?;
-        Ok((hidden, scores))
+        self.ops.close(scores)?;
+        self.end(scores)
+    }
+
+    /// A pass with scores is checked with them.
+    fn end(&mut self, scores: bool) -> Result<(), EngineError> {
+        self.scored = scores;
+        if scores { Ok(()) } else { self.cache.close() }
     }
 }
 impl NanoSession {
@@ -343,17 +382,13 @@ impl NanoSession {
         !self.failed && self.saved.is_none() && count > 0 && count <= self.capacity - self.position
     }
 
-    /// Consume consecutive prompt tokens. Only the final cut produces scores
+    /// Consume consecutive prompt tokens. Only the final cut leaves scores,
     /// when requested. A failed submission fences the seat.
     ///
     /// # Errors
     /// Reject invalid positions, token IDs and active verification before submission.
     /// Propagate execution and state errors from every layer.
-    pub fn prompt_block(
-        &mut self,
-        tokens: &[u32],
-        last: bool,
-    ) -> Result<Option<Vec<f32>>, EngineError> {
+    pub fn prompt_block(&mut self, tokens: &[u32], scores: bool) -> Result<(), EngineError> {
         if !self.accepts_pass(tokens.len())
             || self.committed_boundary.is_some()
             || !self.pending.is_empty()
@@ -367,36 +402,28 @@ impl NanoSession {
         // slots cannot hold together in turns, so no slot count cuts a block.
         let width = self.ops.weights.prompt().rows;
         let cuts = tenta_schedule::nemochonk::prompt_cuts(start..end, width).ok_or_else(invalid)?;
-        let mut logits = None;
         for cut in cuts.flat_map(super::context::split_selection) {
-            match self.prompt_slice(
-                &tokens[cut.start - start..cut.end - start],
-                last && cut.end == end,
-            ) {
-                Ok(row) => {
-                    self.position = cut.end;
-                    logits = row;
-                }
-                Err(e) => {
-                    self.fence();
-                    return Err(e);
-                }
+            let slice = &tokens[cut.start - start..cut.end - start];
+            if let Err(e) = self.prompt_slice(slice, scores && cut.end == end) {
+                self.fence();
+                return Err(e);
             }
+            self.position = cut.end;
         }
-        Ok(logits)
+        Ok(())
     }
 
     /// `evaluate` for the consecutive rows of one cut, layer by layer. A row
-    /// alone has no block programs and takes the decode road.
-    fn prompt_slice(
-        &mut self,
-        tokens: &[u32],
-        last: bool,
-    ) -> Result<Option<Vec<f32>>, EngineError> {
-        if let [token] = *tokens {
-            return Ok(self.evaluate(token as usize, last)?.1);
+    /// alone takes the decode road, unless the prompt has arithmetic of its own.
+    fn prompt_slice(&mut self, tokens: &[u32], scores: bool) -> Result<(), EngineError> {
+        if let [token] = *tokens
+            && !self.ops.weights.prompt().half
+        {
+            return self.evaluate(token as usize, scores);
         }
+        self.scored = false;
         let rows = tokens.len();
+        self.cache.open(self.position, rows)?;
         self.ops.open_rows(tokens)?;
         for id in 0..MODEL.layers {
             let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
@@ -412,6 +439,7 @@ impl NanoSession {
                     .advance((id, true), |ops| ops.queue_feed_forward_rows(id, rows))?;
             }
         }
-        self.ops.close_rows(last)
+        self.ops.close_rows(scores)?;
+        self.end(scores)
     }
 }

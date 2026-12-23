@@ -12,6 +12,26 @@ use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_tensor_parallel::nemochonk::{seat_state, sparse_backing, target_sparse_row};
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, slice_positions};
 
+/// Normalize one row of the index in binary64: its mean and its variance are summed in the order of the row. The program
+/// `index_norm` has the same bits.
+pub(crate) fn normalize(x: &[f32], gain: &[f32], bias: &[f32]) -> Result<Vec<f32>, EngineError> {
+    if x.is_empty() || x.len() != gain.len() || x.len() != bias.len() {
+        return Err("invalid Nano sparse input".into());
+    }
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / x.len() as f64;
+    let var = x
+        .iter()
+        .map(|&v| (f64::from(v) - mean).powi(2))
+        .sum::<f64>()
+        / x.len() as f64;
+    let denom = (var + 1e-6).sqrt();
+    Ok(x.iter()
+        .zip(gain)
+        .zip(bias)
+        .map(|((&a, &g), &b)| ((f64::from(a) - mean) / denom * f64::from(g) + f64::from(b)) as f32)
+        .collect())
+}
+
 /// The rows of a block that one rank owns, and the place of the first of them in the rank's planes. Compaction
 /// keeps the order of a rank's positions and leaves no gap, so they follow each other there.
 fn own_run(

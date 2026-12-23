@@ -4,7 +4,10 @@
 // Example: let rows = experts.run(layer, &selection, &latent)?;
 // =============================================================================
 
-use super::{NanoArenas, products::PromptShape};
+use super::{
+    NanoArenas,
+    products::{PromptShape, Rounding},
+};
 use crate::driver::{
     Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, Event, LoadedKernel, ModuleMap, Stream,
 };
@@ -15,11 +18,14 @@ use crate::emitter::kernels::nano_prefill::experts::{
 use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
 };
+use crate::emitter::kernels::nemochonk::half::{
+    HALF_TILE, HalfForm, HalfOut, half_descriptors, half_header, half_product, half_views,
+};
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
 };
 use crate::engine::{EngineError, target_of};
-use crate::kernel::LaunchConfig;
+use crate::kernel::{LaunchConfig, Target};
 use crate::nano_cache::MIN_SLOTS as ROUTES;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -31,6 +37,8 @@ use tenta_tensor_parallel::partition::floor_partition;
 
 const INNER: usize = 4096;
 
+/// The encoding whose banks read FP16 rows.
+const MXFP4: u32 = 39;
 const HEADER: usize = 16;
 /// Most packet and activation bytes of one pick: its two descriptors, of which
 /// a tile's is the longest, its latent row and its activations. The picks of a
@@ -47,15 +55,28 @@ pub(super) const fn work(rows: usize) -> usize {
     rows * (ROW_INPUT + ROW_RESULT)
 }
 const _: () = assert!(TILE >= HEADER);
-/// Either form is charged as 28 granules.
+/// Bytes of one FP16 latent row. A pass over FP16 rows takes less than an exact one: its activations have half the
+/// bytes, and one copy of the latent rows, behind the packets, serves every turn.
+const HALF_ROW: usize = 2 * EXPERT_WIDTH;
+const _: () = assert!(ROUTES * (2 * HALF_TILE + 2 * INNER) + HALF_ROW <= ROW_INPUT);
+/// The granules either form is charged as.
 const _: () = assert!(
-    (work(PromptShape::WHOLE.rows) as u64).div_ceil(CLASS_GRANULE) == 28
-        && (work(PromptShape::CACHED.rows) as u64).div_ceil(CLASS_GRANULE) == 28
+    (work(PromptShape::HALF.rows) as u64).div_ceil(CLASS_GRANULE) == 111
+        && (work(PromptShape::EXACT.rows) as u64).div_ceil(CLASS_GRANULE) == 28
 );
+
+/// The latent rows of a block, in token order.
+pub(super) enum Latents<'a> {
+    /// Read by the host, which packs those that a rank reads.
+    Host(Vec<f32>),
+    /// Still on the coordinator, with what rounds them there, for a layer whose banks read FP16 rows.
+    Card(DeviceView<'a>, &'a Rounding),
+}
 
 /// `offset` and `bytes` name what a launch indexes: a rank's whole share of
 /// the bank, or its slots when `source` names the host copy behind them.
 struct Bank {
+    target: Target,
     code: u32,
     columns: u32,
     rows: u32,
@@ -65,29 +86,55 @@ struct Bank {
     function: Arc<LoadedKernel>,
     /// The prompt block's program, for an encoding that has one. It reads a matrix once for several tokens.
     tiles: Option<Arc<LoadedKernel>>,
+    /// The prompt block's program over FP16 rows, in both banks of a layer or in none, and what it stores.
+    half: Option<(Arc<LoadedKernel>, HalfOut)>,
     table: Option<Arc<DeviceBuffer>>,
 }
 
 impl Bank {
+    /// Bytes of one input and of one output value of a prompt block.
+    fn values(&self) -> [usize; 2] {
+        match &self.half {
+            Some((_, out)) => [2, out.bytes() as usize],
+            None => [4; 2],
+        }
+    }
+
     /// Descriptor bytes of a prompt block's jobs, each a matrix and an input row.
     fn header(&self, jobs: &[(usize, usize)]) -> usize {
-        if self.tiles.is_some() {
+        if self.half.is_some() {
+            half_header(jobs)
+        } else if self.tiles.is_some() {
             tile_header(jobs)
         } else {
             HEADER * jobs.len()
         }
     }
 
-    /// Address a prompt block's jobs over `input` bytes of rows and `output` bytes of lines.
+    /// Address a prompt block's jobs over `input` bytes of rows and `output` bytes of lines. The rows start `at` bytes
+    /// behind the descriptors' start, which is their end for all but the FP16 latent rows.
     fn address(
         &self,
         jobs: &[(usize, usize)],
+        at: usize,
         [input, output]: [usize; 2],
         descriptors: &mut [u8],
     ) -> Option<LaunchConfig> {
         let (ggml, columns, rows) = (self.code, self.columns, self.rows);
         let bytes = self.bytes as u64;
-        if self.tiles.is_some() {
+        if let Some((_, out)) = &self.half {
+            half_descriptors(
+                [columns, rows],
+                bytes,
+                jobs,
+                *out,
+                at,
+                [input, output],
+                descriptors,
+            )
+        } else if at != descriptors.len() {
+            None
+        } else if self.tiles.is_some() {
             let from = Matrices {
                 ggml,
                 columns,
@@ -97,7 +144,15 @@ impl Bank {
             tile_descriptors(from, jobs, [input, output], descriptors)
         } else {
             let shape = (columns, rows);
-            block_descriptors(ggml, shape, bytes, jobs, input, output, descriptors)
+            block_descriptors(
+                (self.target, ggml),
+                shape,
+                bytes,
+                jobs,
+                input,
+                output,
+                descriptors,
+            )
         }
     }
 
@@ -112,10 +167,13 @@ impl Bank {
         let weights = indexed.view(self.offset, self.bytes)?;
         let views = [weights.address(), input.address(), output.address()];
         // A tile takes the rows of a matrix, a grouped job its columns.
-        let (function, extent) = match &self.tiles {
-            Some(tiles) if tile_views(self.code, views) => (tiles, self.rows),
-            Some(_) => return Err("unaligned Nano expert tile".into()),
-            None => (&self.function, self.columns),
+        let (function, extent) = match (&self.half, &self.tiles) {
+            (Some((half, out)), _) if half_views(HalfForm::Routed, *out, views) => {
+                (half, self.rows)
+            }
+            (None, Some(tiles)) if tile_views(self.code, views) => (tiles, self.rows),
+            (None, None) => (&self.function, self.columns),
+            _ => return Err("unaligned Nano expert tile".into()),
         };
         let mut args = vec![
             Arg::View(&weights),
@@ -123,7 +181,7 @@ impl Bank {
             Arg::View(&output),
             Arg::U32(extent),
         ];
-        if let Some(table) = &self.table {
+        if let Some(table) = self.table.as_ref().filter(|_| self.half.is_none()) {
             args.push(Arg::Ptr(table));
         }
         function.launch(grid, &args, stream).map_err(super::error)
@@ -245,10 +303,22 @@ fn take(from: &mut Range<usize>, bytes: usize) -> Option<Range<usize>> {
     Some(std::mem::replace(&mut from.start, end)..end)
 }
 
-/// One up and down launch over some jobs of a block. The up descriptors, the latent rows, the down descriptors and
-/// the activations follow each other from `start` on. No other pass of the block touches them or the output lines.
-struct Pass {
+/// The latent rows that the passes of one rank read.
+#[derive(Clone)]
+enum Rows<'a> {
+    /// Rows of the host, of which a pass packs its own.
+    Packed(&'a [f32]),
+    /// The place of the whole block's FP16 rows in the rank's work.
+    Placed(Range<usize>),
+}
+
+/// One up and down launch over some jobs of a block. The up descriptors, the latent rows that the host packed, the
+/// down descriptors and the activations follow each other from `start` on. No other pass of the block touches them or
+/// the output lines. FP16 latent rows lie behind every pass of the block, which all read them.
+struct JobPacket {
     start: usize,
+    /// Where the bytes that the up launch reads end.
+    reach: usize,
     /// Everything before the activations.
     packet: Vec<u8>,
     /// Packet bytes before the down descriptors.
@@ -259,22 +329,31 @@ struct Pass {
     down: LaunchConfig,
 }
 
-impl Pass {
+impl JobPacket {
     /// Sort the jobs into the order of the lines they write, and address them in the next free part of the work.
     fn pack(
         [up, down]: &[Bank; 2],
         list: &mut [ExpertJob],
-        latent: &[f32],
+        latent: Rows<'_>,
         room: &mut Room,
     ) -> Result<Self, EngineError> {
         // Recency has already followed the gate order. The picks of an expert name one place in the bank,
         // its slot or the expert itself, so they come together in token order.
-        if up.tiles.is_some() || down.tiles.is_some() {
+        if [up, down]
+            .iter()
+            .any(|b| b.tiles.is_some() || b.half.is_some())
+        {
             side_by_side(list, |job| job.local_expert);
         }
-        let mut tokens: Vec<_> = list.iter().map(|job| job.destination / ROUTES).collect();
-        tokens.sort_unstable();
-        tokens.dedup();
+        let tokens: Vec<_> = match &latent {
+            Rows::Packed(_) => {
+                let mut tokens: Vec<_> = list.iter().map(|job| job.destination / ROUTES).collect();
+                tokens.sort_unstable();
+                tokens.dedup();
+                tokens
+            }
+            Rows::Placed(rows) => (0..rows.len() / HALF_ROW).collect(),
+        };
         // An up job reads the latent row of its token, a down job the line that its own position wrote.
         let latents: Vec<_> = list
             .iter()
@@ -288,29 +367,41 @@ impl Pass {
             .enumerate()
             .map(|(line, job)| (job.local_expert, line))
             .collect();
-        let payload = 4 * EXPERT_WIDTH * tokens.len();
+        let [value, activated] = up.values();
+        let payload = value * EXPERT_WIDTH * tokens.len();
         let header = up.header(&latents);
-        let split = header + payload;
+        let split = match latent {
+            Rows::Packed(_) => header + payload,
+            Rows::Placed(_) => header,
+        };
         let mut packet = vec![0; split + down.header(&lines)];
-        let activation = 4 * list.len() * INNER;
+        let activation = activated * list.len() * INNER;
         let out = 4 * list.len() * EXPERT_WIDTH;
         let (own, lines_at) = take(&mut room.input, packet.len() + activation)
             .zip(take(&mut room.lines, out))
             .ok_or("expert packet overflow")?;
+        let (at, reach) = match &latent {
+            Rows::Packed(_) => (header, own.start + split),
+            Rows::Placed(rows) => (rows.start - own.start, rows.end),
+        };
         let u = up
-            .address(&latents, [payload, activation], &mut packet[..header])
+            .address(&latents, at, [payload, activation], &mut packet[..header])
             .ok_or("invalid block up")?;
-        let rows = latent.as_chunks::<EXPERT_WIDTH>().0;
-        let values = tokens.iter().flat_map(|&token| &rows[token]);
-        let words = packet[header..split].as_chunks_mut::<4>().0;
-        for (word, value) in words.iter_mut().zip(values) {
-            *word = value.to_le_bytes();
+        if let Rows::Packed(latent) = latent {
+            let rows = latent.as_chunks::<EXPERT_WIDTH>().0;
+            let values = tokens.iter().flat_map(|&token| &rows[token]);
+            let words = packet[header..split].as_chunks_mut::<4>().0;
+            for (word, value) in words.iter_mut().zip(values) {
+                *word = value.to_le_bytes();
+            }
         }
+        let below = packet.len() - split;
         let d = down
-            .address(&lines, [activation, out], &mut packet[split..])
+            .address(&lines, below, [activation, out], &mut packet[split..])
             .ok_or("invalid block down")?;
         Ok(Self {
             start: own.start,
+            reach,
             packet,
             split,
             activation,
@@ -332,7 +423,7 @@ impl Pass {
         let split = self.start + self.split;
         let filled = self.start + self.packet.len();
         let activations = work.view(filled, self.activation)?;
-        let packet = work.view(self.start, self.split)?;
+        let packet = work.view(self.start, self.reach - self.start)?;
         up.launch(&self.up, indexed, [packet, activations], stream)?;
         let packet = work.view(split, filled + self.activation - split)?;
         let lines = work.view(self.lines.start, self.lines.len())?;
@@ -387,7 +478,8 @@ impl NanoExperts {
         let registry = NumericRegistry::with_standard_formats().map_err(super::error)?;
         let modules = ModuleMap::new();
         let cuts = floor_partition(512, left.len()).map_err(super::error)?;
-        let most = arenas.prompt().rows;
+        let prompt = arenas.prompt();
+        let most = prompt.rows;
         for (rank, cut) in cuts.iter().enumerate() {
             let card = arenas.buffers[rank].card();
             let target = target_of(card)?;
@@ -398,18 +490,25 @@ impl NanoExperts {
                 if nemochonk_branches(layer).ok_or("missing Nano layer")?.1 != 2 {
                     continue;
                 }
+                let tensor = |direction: &str| {
+                    let name = format!("blk.{layer}.ffn_{direction}_exps.weight");
+                    let mut tensors = manifest.tensors.iter();
+                    tensors
+                        .find(|t| t.name == name)
+                        .ok_or("missing Nano expert tensor")
+                };
+                // The activations between the banks have one format, so both read FP16 rows or neither does.
+                let mut half = prompt.half;
+                for t in [tensor("up")?, tensor("down")?] {
+                    half &= t.nano_row_geometry().map_err(super::error)?.ggml_type == MXFP4;
+                }
                 let mut bank = |up: bool| -> Result<Bank, EngineError> {
                     let (direction, rows, cols) = if up {
                         ("up", INNER, EXPERT_WIDTH)
                     } else {
                         ("down", EXPERT_WIDTH, INNER)
                     };
-                    let name = format!("blk.{layer}.ffn_{direction}_exps.weight");
-                    let t = manifest
-                        .tensors
-                        .iter()
-                        .find(|t| t.name == name)
-                        .ok_or("missing Nano expert tensor")?;
+                    let t = tensor(direction)?;
                     let shape = arenas
                         .layout
                         .geometry(t.span, t.offset)
@@ -455,7 +554,20 @@ impl NanoExperts {
                     let function = modules
                         .load(card, &image.descriptor, &image.image)
                         .map_err(super::error)?;
-                    let tiles = if shares_tiles(code) {
+                    let out = if up {
+                        HalfOut::Activated
+                    } else {
+                        HalfOut::Plain
+                    };
+                    let half = if half {
+                        let image = half_product(target, HalfForm::Routed, cols as u32, out)
+                            .map_err(|e| EngineError(format!("{e:?}")))?;
+                        let loaded = modules.load(card, &image.descriptor, &image.image);
+                        Some((loaded.map_err(super::error)?, out))
+                    } else {
+                        None
+                    };
+                    let tiles = if half.is_none() && shares_tiles(code) {
                         let image = expert_tiles(target, code, cols as u32, up)
                             .map_err(|e| EngineError(format!("{e:?}")))?;
                         let loaded = modules.load(card, &image.descriptor, &image.image);
@@ -481,6 +593,7 @@ impl NanoExperts {
                         None
                     };
                     Ok(Bank {
+                        target,
                         code,
                         columns: cols as u32,
                         rows: rows as u32,
@@ -489,6 +602,7 @@ impl NanoExperts {
                         source,
                         function,
                         tiles,
+                        half,
                         table,
                     })
                 };
@@ -553,14 +667,19 @@ impl NanoExperts {
         self.settle(result)
     }
 
-    /// `gather` for the rows of a prompt block. The latent rows are in token
-    /// order.
+    /// Whether the banks of a layer read FP16 latent rows in a prompt block.
+    pub(super) fn half(&self, layer: usize) -> bool {
+        let banks = self.ranks.first().and_then(|rank| rank.layers.get(&layer));
+        banks.is_some_and(|banks| banks.iter().all(|bank| bank.half.is_some()))
+    }
+
+    /// `gather` for the rows of a prompt block.
     pub(super) fn gather_block(
         &mut self,
         target: &DeviceView,
         layer: usize,
         routes: &[[usize; ROUTES]],
-        latent: &[f32],
+        latent: &Latents<'_>,
         weights: &[[f32; ROUTES]],
     ) -> Result<Vec<u8>, EngineError> {
         if weights.len() != routes.len() || !gates(weights) {
@@ -698,7 +817,7 @@ impl NanoExperts {
             let activation = 4 * n * INNER;
             let out = 4 * n * EXPERT_WIDTH;
             let u = pack_experts(
-                up.code,
+                (up.target, up.code),
                 EXPERT_WIDTH as u32,
                 up.bytes as u64,
                 &ids,
@@ -708,7 +827,7 @@ impl NanoExperts {
             )
             .ok_or("invalid Nano expert up packet")?;
             let d = down_descriptors(
-                down.code,
+                (down.target, down.code),
                 down.bytes as u64,
                 &ids,
                 activation,
@@ -794,8 +913,7 @@ impl NanoExperts {
         result
     }
 
-    /// `submit` for the rows of a prompt block. The latent rows are in token order, and the answer has each
-    /// rank's jobs in the order of the lines they write.
+    /// `submit` for the rows of a prompt block. The answer has each rank's jobs in the order of the lines they write.
     ///
     /// A cached target may lack the slots for every expert of the block. It then runs the jobs in turns, each
     /// behind its own copies. Turns change when a line is written and where it lies, never its bits, and the
@@ -804,12 +922,17 @@ impl NanoExperts {
         &mut self,
         layer: usize,
         routes: &[[usize; ROUTES]],
-        latent: &[f32],
+        latent: &Latents<'_>,
     ) -> Result<Vec<Vec<ExpertJob>>, EngineError> {
+        let values = routes.len() * EXPERT_WIDTH;
+        let fits = match latent {
+            Latents::Host(rows) => rows.len() == values && rows.iter().all(|v| v.is_finite()),
+            Latents::Card(rows, _) => rows.len() == 4 * values,
+        };
         if self.failed
+            || !fits
             || !(1..=self.rows).contains(&routes.len())
-            || latent.len() != routes.len() * EXPERT_WIDTH
-            || !latent.iter().all(|v| v.is_finite())
+            || self.half(layer) != matches!(latent, Latents::Card(..))
         {
             return Err("invalid Nano expert pass".into());
         }
@@ -834,9 +957,15 @@ impl NanoExperts {
             }
         };
         let mut packets = Vec::new();
+        // FP16 rows stand at the end of the inputs, in the same place on every rank.
+        let placed = results - routes.len() * HALF_ROW..results;
+        let (inputs, rows) = match latent {
+            Latents::Host(rows) => (0..results, Rows::Packed(rows)),
+            Latents::Card(..) => (0..placed.start, Rows::Placed(placed.clone())),
+        };
         for (rank, turns) in queues.iter_mut().enumerate() {
             let mut room = Room {
-                input: 0..results,
+                input: inputs.clone(),
                 lines: results..results + self.rows * ROW_RESULT,
             };
             let mut passes = Vec::with_capacity(turns.len());
@@ -845,12 +974,24 @@ impl NanoExperts {
                     .layers
                     .get(&layer)
                     .ok_or("no Nano expert bank for layer")?;
-                passes.push(Pass::pack(banks, list, latent, &mut room)?);
+                passes.push(JobPacket::pack(banks, list, rows.clone(), &mut room)?);
             }
             packets.push(passes);
         }
         self.failed = true;
         let result = (|| -> Result<(), EngineError> {
+            if let Latents::Card(plane, rounding) = latent {
+                let work = &self.ranks[0].work;
+                let own = work.view(placed.start, placed.len())?;
+                rounding.queue(plane, &own)?;
+                let own = work.alias(placed.start, placed.len())?;
+                for (peer, passes) in self.ranks.iter().zip(&packets).skip(1) {
+                    if !passes.is_empty() {
+                        let target = peer.work.view(placed.start, placed.len())?;
+                        target.write_peer(0, &own)?;
+                    }
+                }
+            }
             for (rank, passes) in packets.iter().enumerate().rev() {
                 let local = &self.ranks[rank];
                 // Every packet goes up first. A later write would wait for the turns queued before it.
@@ -961,7 +1102,7 @@ mod tests {
     /// and one more pick finds none. Every address in it keeps the 16 bytes that the descriptors ask for.
     #[test]
     fn the_smallest_turns_of_a_whole_block_fit_its_work() {
-        for rows in [1, 2, PromptShape::CACHED.rows] {
+        for rows in [1, 2, PromptShape::EXACT.rows] {
             let input = rows * ROW_INPUT;
             let mut room = Room {
                 input: 0..input,

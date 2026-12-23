@@ -10,7 +10,9 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 pub mod block;
+pub mod half;
 pub mod residual;
+pub mod sparse;
 
 /// One warp owns one complete state row. Each lane holds four contiguous keys.
 pub fn nano_delta_grid(heads: u32) -> Option<LaunchConfig> {
@@ -136,71 +138,6 @@ pub fn nano_delta_f32(target: Target, heads: u32) -> Result<PtxKernel, EmitError
         k.line(format!("st.global.f32 [{s}+{}], {c};", 4 * i));
     }
     k.line("ret;");
-    k.finish()
-}
-
-/// One causal query over the local, compacted index prefix. Empty ranks
-/// participate in selection without launching this program.
-pub fn nano_index_grid(visible: u32) -> Option<LaunchConfig> {
-    (1..=1 << 20).contains(&visible).then_some(LaunchConfig {
-        grid: [visible, 1, 1],
-        block: [32, 1, 1],
-        dynamic_shared_bytes: 0,
-    })
-}
-
-/// Score normalized, unit-scale E4M3 index rows. Bind the compact local
-/// prefix [visible,128], four FP32 queries [4,128], four signed FP32
-/// weights and a disjoint FP32 result [visible]. Reject nonfinite results
-/// before merging the local candidates.
-/// # Errors
-/// Invalid PTX program.
-pub fn nano_index_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_index_f32")?;
-    k.exact_block([32, 1, 1])?;
-    for name in ["index_rows", "queries", "weights", "scores"] {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    let base = k.ld_param("index_rows")?;
-    let q = k.ld_param("queries")?;
-    let w = k.ld_param("weights")?;
-    let out = k.ld_param("scores")?;
-    let [lane, row, off, code] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [value, weight, score] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let pred = k.reg(RegClass::Pred);
-    k.line(format!("mov.u32 {lane}, %tid.x;"));
-    k.line(format!("mov.u32 {row}, %ctaid.x;"));
-    k.line(format!("mad.lo.u32 {off}, {row}, 32, {lane};"));
-    k.line(format!("mad.wide.u32 {base}, {off}, 4, {base};"));
-    k.line(format!("mad.wide.u32 {q}, {lane}, 16, {q};"));
-    k.line(format!("mad.wide.u32 {out}, {row}, 4, {out};"));
-    k.line(format!("ld.global.u32 {code}, [{base}];"));
-    let keys = std::array::from_fn(|_| {
-        let v = k.reg(RegClass::F32);
-        super::kv_e4m3::emit_e4m3_decode(&mut k, v, code);
-        k.line(format!("shr.u32 {code}, {code}, 8;"));
-        v
-    });
-    k.line(format!("mov.f32 {score}, 0f00000000;"));
-    for head in 0..4 {
-        let query = std::array::from_fn(|i| {
-            let v = k.reg(RegClass::F32);
-            k.line(format!("ld.global.f32 {v}, [{q}+{}];", head * 512 + i * 4));
-            v
-        });
-        let s = dot(&mut k, query, keys);
-        k.line(format!("testp.finite.f32 {pred}, {s};"));
-        k.line(format!("max.f32 {value}, {s}, 0f00000000;"));
-        k.line(format!("@!{pred} mov.f32 {value}, 0f7fc00000;"));
-        k.line(format!("ld.global.f32 {weight}, [{w}+{}];", head * 4));
-        k.line(format!(
-            "mul.rn.f32 {weight}, {weight}, 0f{:08x};",
-            512f32.sqrt().recip().to_bits()
-        ));
-        k.line(format!("fma.rn.f32 {score}, {value}, {weight}, {score};"));
-    }
-    k.line(format!("setp.eq.u32 {pred}, {lane}, 0;"));
-    k.line(format!("@{pred} st.global.f32 [{out}], {score};"));
     k.finish()
 }
 
@@ -409,103 +346,6 @@ pub fn nano_partial(target: Target, half: bool) -> Result<PtxKernel, EmitError> 
     k.line(format!("setp.eq.u32 {first}, {lane}, 0;"));
     k.line(format!("@{first} st.global.f32 [{marks}], {peak};"));
     k.line(format!("@{first} st.global.f32 [{marks}+4], {mass};"));
-    k.finish()
-}
-
-/// One launch that folds the records of a group into its rows, from row `first` of the output on. Pass byte
-/// lengths in record, lane, head, weight and output order. Bind an output apart from the four sources.
-pub fn nano_fold_grid(lanes: &[[u32; 4]], first: u32, buffers: [usize; 5]) -> Option<LaunchConfig> {
-    let [_, records] = nano_group(lanes, first)?;
-    let needs = [
-        records.checked_mul(RECORD * 4)?,
-        lanes.len() * 16,
-        lanes.len() * 256,
-        records * 4,
-        (first as usize + lanes.len()).checked_mul(HEADS_BYTES)?,
-    ];
-    buffers
-        .into_iter()
-        .zip(needs)
-        .all(|(available, required)| available >= required)
-        .then_some(LaunchConfig {
-            grid: [16, u32::try_from(lanes.len()).ok()?, 1],
-            block: [32, 1, 1],
-            dynamic_shared_bytes: 0,
-        })
-}
-
-/// Fold the records of [`nano_partial`] in tile order. Lanes are the same, weights one FP32 a record, and heads
-/// [rows,16,4]: the sums' start, their last addend, the scale of a finished sum and an unused word. The host
-/// takes them from the marks, so no exponential or quotient has a second definition here. A row without records
-/// is left as it is.
-/// # Errors
-/// Invalid PTX program.
-pub fn nano_fold(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_fold")?;
-    k.exact_block([32, 1, 1])?;
-    for name in ["records", "lanes", "heads", "weights", "out"] {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    k.param("first", ArgKind::U32)?;
-    let records = k.ld_param("records")?;
-    let lanes = k.ld_param("lanes")?;
-    let heads = k.ld_param("heads")?;
-    let weights = k.ld_param("weights")?;
-    let out = k.ld_param("out")?;
-    let base = k.ld_param("first")?;
-    let [lane, head, row, off, tiles, cap, list, record] =
-        std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [start, end, scale, unused, weight] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let values: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let sums: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let test = k.reg(RegClass::Pred);
-    k.line(format!("mov.u32 {lane}, %tid.x;"));
-    k.line(format!("mov.u32 {head}, %ctaid.x;"));
-    k.line(format!("mov.u32 {row}, %ctaid.y;"));
-    k.line(format!("mad.wide.u32 {lanes}, {row}, 16, {lanes};"));
-    k.line(format!(
-        "ld.global.v4.b32 {{{tiles}, {cap}, {list}, {record}}}, [{lanes}];"
-    ));
-    k.line(format!("add.u32 {tiles}, {tiles}, 31;"));
-    k.line(format!("shr.u32 {tiles}, {tiles}, 5;"));
-    k.line(format!("setp.eq.u32 {test}, {tiles}, 0;"));
-    k.line(format!("@{test} ret;"));
-    k.line(format!("mad.lo.u32 {record}, {head}, {tiles}, {record};"));
-    k.line(format!("mad.wide.u32 {weights}, {record}, 4, {weights};"));
-    k.line(format!(
-        "mad.wide.u32 {records}, {record}, 1024, {records};"
-    ));
-    k.line(format!("mad.wide.u32 {records}, {lane}, 4, {records};"));
-    k.line(format!("mad.lo.u32 {off}, {row}, 16, {head};"));
-    k.line(format!("mad.wide.u32 {heads}, {off}, 16, {heads};"));
-    k.line(format!(
-        "ld.global.v4.f32 {{{start}, {end}, {scale}, {unused}}}, [{heads}];"
-    ));
-    k.line(format!("add.u32 {row}, {row}, {base};"));
-    k.line(format!("mad.lo.u32 {off}, {row}, 16, {head};"));
-    k.line(format!("mad.lo.u32 {off}, {off}, 256, {lane};"));
-    k.line(format!("mad.wide.u32 {out}, {off}, 4, {out};"));
-    for sum in sums {
-        k.line(format!("mov.f32 {sum}, {start};"));
-    }
-    k.line("next_tile:");
-    k.line(format!("ld.global.f32 {weight}, [{weights}];"));
-    for (i, value) in values.iter().enumerate() {
-        k.line(format!("ld.global.f32 {value}, [{records}+{}];", i * 128));
-    }
-    for (sum, value) in sums.iter().zip(values) {
-        k.line(format!("fma.rn.f32 {sum}, {weight}, {value}, {sum};"));
-    }
-    k.line(format!("add.u64 {records}, {records}, 1024;"));
-    k.line(format!("add.u64 {weights}, {weights}, 4;"));
-    k.line(format!("sub.u32 {tiles}, {tiles}, 1;"));
-    k.line(format!("setp.ne.u32 {test}, {tiles}, 0;"));
-    k.line(format!("@{test} bra next_tile;"));
-    for (i, sum) in sums.iter().enumerate() {
-        k.line(format!("add.rn.f32 {sum}, {sum}, {end};"));
-        k.line(format!("mul.rn.f32 {sum}, {scale}, {sum};"));
-        k.line(format!("st.global.f32 [{out}+{}], {sum};", i * 128));
-    }
     k.finish()
 }
 
@@ -887,7 +727,7 @@ mod tests {
         assert!(lanes.iter().map(|lane| lane[3]).eq([0, 16, 16, 32, 64]));
         let g = nano_partial_grid(&lanes, 7, false, room).unwrap();
         assert_eq!(g.grid, [3, 16, 5]);
-        let g = nano_fold_grid(&lanes, 7, [usize::MAX; 5]).unwrap();
+        let g = sparse::fold_grid(&lanes, 7, [usize::MAX; 5]).unwrap();
         assert_eq!((g.grid, g.block), ([16, 5, 1], [32, 1, 1]));
         for (start, fits) in [
             ((1 << 20) - 5, usize::BITS > 32),
@@ -899,7 +739,7 @@ mod tests {
                 fits
             );
             assert_eq!(
-                nano_fold_grid(&lanes, start, [usize::MAX; 5]).is_some(),
+                sparse::fold_grid(&lanes, start, [usize::MAX; 5]).is_some(),
                 fits
             );
         }
@@ -917,7 +757,7 @@ mod tests {
             vec![[33, 33, 0, 0], [1, 1, 0, 48]],
         ] {
             assert!(nano_partial_grid(&bad, 0, false, room).is_none(), "{bad:?}");
-            assert!(nano_fold_grid(&bad, 0, [usize::MAX; 5]).is_none());
+            assert!(sparse::fold_grid(&bad, 0, [usize::MAX; 5]).is_none());
         }
     }
 
@@ -945,13 +785,6 @@ mod tests {
                 assert!(nano_partial_grid(&lanes, 3, half, short).is_none());
             }
         }
-        let sizes = [records * 1024, 32, 512, records * 4, 5 * 16384];
-        assert!(nano_fold_grid(&lanes, 3, sizes).is_some());
-        for i in 0..sizes.len() {
-            let mut short = sizes;
-            short[i] -= 1;
-            assert!(nano_fold_grid(&lanes, 3, short).is_none());
-        }
     }
 
     #[test]
@@ -972,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn a_position_waits_once_and_a_fold_has_no_exponential() {
+    fn a_position_waits_once_for_its_planes() {
         for target in [Target::Sm86, Target::Sm121a] {
             for (half, kind) in [(false, "ld.global.s8"), (true, "ld.global.u16")] {
                 let module = nano_partial(target, half).unwrap();
@@ -986,11 +819,6 @@ mod tests {
                 assert_eq!(asked.matches("ld.global.u32").count(), 1);
                 assert!(!used.contains("ld.global"));
             }
-            let module = nano_fold(target).unwrap();
-            let text = module.image.text();
-            assert_eq!(text.matches("fma.rn.f32").count(), 8);
-            assert_eq!(text.matches("st.global.f32").count(), 8);
-            assert!(!text.contains("ex2") && !text.contains("rcp") && !text.contains("div"));
         }
     }
 
@@ -1008,25 +836,6 @@ mod tests {
             };
             let expected = if code & 0x80 == 0 { size } else { -size };
             assert_eq!(value.to_bits(), expected.to_bits(), "{code:#04x}");
-        }
-    }
-
-    #[test]
-    fn one_query_scores_only_the_compact_prefix() {
-        for visible in [1, 2048, 2049, 1 << 20] {
-            let plan = nano_index_grid(visible).unwrap();
-            assert_eq!(plan.grid, [visible, 1, 1]);
-            assert_eq!(plan.block, [32, 1, 1]);
-        }
-        for bad in [0, (1 << 20) + 1, u32::MAX] {
-            assert!(nano_index_grid(bad).is_none());
-        }
-        for target in [Target::Sm86, Target::Sm121a] {
-            let module = nano_index_f32(target).unwrap();
-            let text = module.image.text();
-            assert_eq!(text.matches("shfl.sync.bfly").count(), 20);
-            assert_eq!(text.matches("testp.finite.f32").count(), 4);
-            assert_eq!(text.matches("st.global.f32").count(), 1);
         }
     }
 

@@ -412,6 +412,8 @@ pub(crate) enum NvidiaResidentEngine {
     /// **VoxCPM2** (`voxcpm2`, ADR-0071): a seated speech model spoken a patch a step through group 51; its seats' keys and
     /// values are blocks of the pool, its stream state a record of `P`.
     VoxCpm2(Box<crate::voxcpm2::VoxEngine>),
+    /// **NemoChonk Nano** (`nemochonk-nano`, schedule class 7): one card, one seat whose cache and state it holds whole.
+    Nano(Box<crate::plugin::nano::CudaNanoEngine>),
     /// The gated-residual routed engine (`qwen4-exp` version 3 in llama.cpp's form, a `qwen4exp` GGUF): one card.
     Stream(Box<crate::stream::NvidiaStreamEngine>),
     /// The routed engine spanned by layers over several cards (group 23): a counted exception, outside the one
@@ -1746,6 +1748,7 @@ impl NvidiaResidentEngine {
             | Self::PostNorm(_)
             | Self::Whisper(_)
             | Self::VoxCpm2(_)
+            | Self::Nano(_)
             | Self::Stream(_)
             | Self::StreamSpan(_)
             | Self::Vision(_) => crate::plugin::composition::of_one_card(),
@@ -1806,6 +1809,7 @@ impl NvidiaResidentEngine {
             | Self::PostNorm(_)
             | Self::Whisper(_)
             | Self::VoxCpm2(_)
+            | Self::Nano(_)
             | Self::Stream(_)
             | Self::StreamSpan(_)
             | Self::Vision(_) => &[],
@@ -2016,6 +2020,8 @@ impl StepEngine for NvidiaResidentEngine {
     fn pool_block_bytes(&self) -> Option<u64> {
         match self {
             Self::Vision(engine) => StepEngine::pool_block_bytes(&**engine),
+            // the block holds each sparse layer's index row beside its keys and values
+            Self::Nano(engine) => StepEngine::pool_block_bytes(&**engine),
             // the stream engine's block holds each QSA layer's indexer lane beside its keys and values
             Self::Stream(engine) => StepEngine::pool_block_bytes(&**engine),
             Self::StreamSpan(engine) => StepEngine::pool_block_bytes(&**engine),
@@ -2084,6 +2090,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Whisper(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::VoxCpm2(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
+            Self::Nano(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Stream(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::StreamSpan(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::StreamGroup(engine) => StepEngine::set_table_row(&mut engine.engine, slot, row),
@@ -2410,6 +2417,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Whisper(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::VoxCpm2(engine) => StepEngine::reset_slot(&**engine, slot),
+            Self::Nano(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Stream(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::StreamSpan(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::StreamGroup(engine) => StepEngine::reset_slot(&engine.engine, slot),
@@ -2427,6 +2435,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Whisper(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::VoxCpm2(engine) => StepEngine::step(&mut **engine, rows, per_seat),
+            Self::Nano(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Stream(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::StreamSpan(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::StreamGroup(engine) => {
@@ -2453,6 +2462,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => {
                 StepEngine::step_prompt(&mut **engine, rows, per_seat, headless)
             }
+            Self::Nano(engine) => StepEngine::step_prompt(&mut **engine, rows, per_seat, headless),
             Self::StreamGroup(engine) => {
                 StepEngine::step_prompt(&mut engine.engine, rows, per_seat, headless)
             }
@@ -2515,6 +2525,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Whisper(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::VoxCpm2(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
+            Self::Nano(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Stream(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::StreamSpan(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::StreamGroup(engine) => {
@@ -2603,6 +2614,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::logits(&**engine, row),
             Self::Whisper(engine) => StepEngine::logits(&**engine, row),
             Self::VoxCpm2(engine) => StepEngine::logits(&**engine, row),
+            Self::Nano(engine) => StepEngine::logits(&**engine, row),
             Self::Stream(engine) => StepEngine::logits(&**engine, row),
             Self::StreamSpan(engine) => StepEngine::logits(&**engine, row),
             Self::StreamGroup(engine) => StepEngine::logits(&engine.engine, row),
@@ -2618,6 +2630,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::Whisper(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::VoxCpm2(engine) => StepEngine::step_picks(&mut **engine, rows),
+            Self::Nano(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::Stream(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::StreamSpan(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::StreamGroup(engine) => StepEngine::step_picks(&mut engine.engine, rows),
@@ -2637,6 +2650,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::Whisper(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::VoxCpm2(engine) => StepEngine::greedy_picks(&mut **engine, rows),
+            Self::Nano(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::Stream(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::StreamSpan(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::StreamGroup(engine) => StepEngine::greedy_picks(&mut engine.engine, rows),
@@ -2677,6 +2691,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::Whisper(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::VoxCpm2(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
+            Self::Nano(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::Stream(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::StreamSpan(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::StreamGroup(engine) => {
@@ -2848,6 +2863,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Whisper(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::VoxCpm2(engine) => StepEngine::logits_into(&mut **engine, into),
+            Self::Nano(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Stream(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::StreamSpan(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::StreamGroup(engine) => StepEngine::logits_into(&mut engine.engine, into),
@@ -2865,6 +2881,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::Whisper(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::VoxCpm2(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
+            Self::Nano(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::Stream(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::StreamSpan(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::StreamGroup(engine) => StepEngine::record_decode_graphs(&mut engine.engine, rows),
@@ -2884,6 +2901,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::Whisper(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::VoxCpm2(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
+            Self::Nano(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::Stream(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::StreamSpan(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::StreamGroup(engine) => StepEngine::kv_image_bytes(&engine.engine, blocks),
@@ -2923,6 +2941,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Whisper(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::VoxCpm2(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
+            Self::Nano(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Stream(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::StreamSpan(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::StreamGroup(engine) => {
@@ -3105,6 +3124,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => engine.shape.kv_e4m3,
             Self::StreamSpan(span) => span.kv_e4m3(),
             Self::StreamGroup(group) => group.kv_e4m3,
+            Self::Nano(engine) => StepEngine::kv_e4m3(&**engine),
             _ => false,
         }
     }
@@ -3117,6 +3137,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Whisper(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::VoxCpm2(engine) => StepEngine::snapshot_page_bytes(&**engine),
+            Self::Nano(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Stream(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::StreamSpan(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::StreamGroup(engine) => StepEngine::snapshot_page_bytes(&engine.engine),
@@ -3244,6 +3265,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Whisper(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::VoxCpm2(engine) => StepEngine::snapshot_slot(&**engine, slot),
+            Self::Nano(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Stream(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::StreamSpan(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::StreamGroup(engine) => StepEngine::snapshot_slot(&engine.engine, slot),
@@ -3276,6 +3298,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::VoxCpm2(engine) => {
                 StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
             }
+            Self::Nano(engine) => StepEngine::snapshot_slot_window(&**engine, slot, offset, window),
             Self::Stream(engine) => {
                 StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
             }
@@ -3304,6 +3327,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Whisper(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::VoxCpm2(engine) => StepEngine::restore_slot(&**engine, slot, page),
+            Self::Nano(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Stream(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::StreamSpan(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::StreamGroup(engine) => StepEngine::restore_slot(&engine.engine, slot, page),
@@ -3343,6 +3367,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Whisper(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::VoxCpm2(engine) => StepEngine::enable_verify(&mut **engine, lanes),
+            Self::Nano(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Stream(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::StreamSpan(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::StreamGroup(engine) => StepEngine::enable_verify(&mut engine.engine, lanes),
@@ -3361,6 +3386,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Whisper(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::VoxCpm2(engine) => StepEngine::verify_step(&mut **engine, runs),
+            Self::Nano(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Stream(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::StreamSpan(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::StreamGroup(engine) => StepEngine::verify_step(&mut engine.engine, runs),
@@ -3379,6 +3405,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Whisper(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::VoxCpm2(engine) => StepEngine::commit_verified(&mut **engine, commits),
+            Self::Nano(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Stream(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::StreamSpan(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::StreamGroup(engine) => StepEngine::commit_verified(&mut engine.engine, commits),
@@ -3401,6 +3428,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Whisper(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::VoxCpm2(engine) => StepEngine::cancel_verify(&mut **engine, slot),
+            Self::Nano(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Stream(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::StreamSpan(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::StreamGroup(engine) => StepEngine::cancel_verify(&mut engine.engine, slot),
@@ -3426,6 +3454,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
             Self::Whisper(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
             Self::VoxCpm2(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
+            Self::Nano(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
             Self::Stream(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
             Self::StreamSpan(engine) => StepEngine::attach_dflash(&mut **engine, shape, p, image),
             Self::StreamGroup(engine) => {
@@ -3464,6 +3493,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Whisper(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::VoxCpm2(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
+            Self::Nano(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Stream(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::StreamSpan(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::StreamGroup(engine) => {
@@ -3485,6 +3515,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::dflash_block(&**engine),
             Self::Whisper(engine) => StepEngine::dflash_block(&**engine),
             Self::VoxCpm2(engine) => StepEngine::dflash_block(&**engine),
+            Self::Nano(engine) => StepEngine::dflash_block(&**engine),
             Self::Stream(engine) => StepEngine::dflash_block(&**engine),
             Self::StreamSpan(engine) => StepEngine::dflash_block(&**engine),
             Self::StreamGroup(engine) => StepEngine::dflash_block(&engine.engine),
@@ -3777,6 +3808,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::VoxCpm2(engine) => {
                 StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
             }
+            Self::Nano(engine) => StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held),
             Self::Stream(engine) => {
                 StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
             }
@@ -3802,6 +3834,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn speech_patches(&self) -> Option<tenta_device::plugin::repr::SpeechPatchesInfoRepr> {
         match self {
             Self::VoxCpm2(engine) => StepEngine::speech_patches(&**engine),
+            Self::Nano(engine) => StepEngine::speech_patches(&**engine),
             _ => None,
         }
     }
@@ -3809,6 +3842,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn encode_reference(&self, samples: &[f32]) -> Result<Vec<f32>, EngineError> {
         match self {
             Self::VoxCpm2(engine) => StepEngine::encode_reference(&**engine, samples),
+            Self::Nano(engine) => StepEngine::encode_reference(&**engine, samples),
             _ => Err(EngineError(
                 "a reference encoder is not built for this engine".into(),
             )),
@@ -3818,6 +3852,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn speech_seat(&self, slot: usize) -> Option<crate::plugin::SpeechSeat> {
         match self {
             Self::VoxCpm2(engine) => StepEngine::speech_seat(&**engine, slot),
+            Self::Nano(engine) => StepEngine::speech_seat(&**engine, slot),
             _ => None,
         }
     }
@@ -3828,6 +3863,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> Result<(), EngineError> {
         match self {
             Self::VoxCpm2(engine) => StepEngine::prefill_speech(&mut **engine, rows),
+            Self::Nano(engine) => StepEngine::prefill_speech(&mut **engine, rows),
             _ => Err(EngineError(
                 "a speech prompt is not built for this engine".into(),
             )),
@@ -3840,6 +3876,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> Result<Vec<Result<(Vec<f32>, u32), EngineError>>, EngineError> {
         match self {
             Self::VoxCpm2(engine) => StepEngine::step_speech(&mut **engine, rows),
+            Self::Nano(engine) => StepEngine::step_speech(&mut **engine, rows),
             _ => Err(EngineError(
                 "a speech step is not built for this engine".into(),
             )),
@@ -3943,6 +3980,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => StepEngine::acquire_state(&engine.engine, slot),
             Self::Group(group) => group.engine.acquire_state_page(slot),
             Self::VoxCpm2(engine) => StepEngine::acquire_state(&**engine, slot),
+            Self::Nano(engine) => StepEngine::acquire_state(&**engine, slot),
             _ => Ok(()),
         }
     }
@@ -3955,6 +3993,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => StepEngine::state_pages_missing(&engine.engine, seats),
             Self::Group(group) => group.engine.state_pages_missing(seats),
             Self::VoxCpm2(engine) => StepEngine::state_pages_missing(&**engine, seats),
+            Self::Nano(engine) => StepEngine::state_pages_missing(&**engine, seats),
             _ => 0,
         }
     }
@@ -3967,6 +4006,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => StepEngine::state_pages_free(&engine.engine),
             Self::Group(group) => group.engine.state_pages_free().1,
             Self::VoxCpm2(engine) => StepEngine::state_pages_free(&**engine),
+            Self::Nano(engine) => StepEngine::state_pages_free(&**engine),
             _ => usize::MAX,
         }
     }
@@ -3979,6 +4019,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::state_pages_spare(&**engine),
             Self::StreamGroup(engine) => StepEngine::state_pages_spare(&engine.engine),
             Self::VoxCpm2(engine) => StepEngine::state_pages_spare(&**engine),
+            Self::Nano(engine) => StepEngine::state_pages_spare(&**engine),
             _ => 0,
         }
     }
@@ -3991,6 +4032,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => StepEngine::state_page_bytes(&engine.engine),
             Self::Group(group) => group.engine.state_page_bytes(),
             Self::VoxCpm2(engine) => StepEngine::state_page_bytes(&**engine),
+            Self::Nano(engine) => StepEngine::state_page_bytes(&**engine),
             _ => 0,
         }
     }
@@ -4019,6 +4061,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::one_budget_state_mapped(&**engine),
             Self::StreamGroup(engine) => StepEngine::one_budget_state_mapped(&engine.engine),
             Self::VoxCpm2(engine) => StepEngine::one_budget_state_mapped(&**engine),
+            Self::Nano(engine) => StepEngine::one_budget_state_mapped(&**engine),
             _ => 0,
         }
     }
@@ -4055,6 +4098,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::pool_mapped_blocks(&**engine),
             Self::StreamGroup(engine) => StepEngine::pool_mapped_blocks(&engine.engine),
             Self::VoxCpm2(engine) => StepEngine::pool_mapped_blocks(&**engine),
+            Self::Nano(engine) => StepEngine::pool_mapped_blocks(&**engine),
             _ => 0,
         }
     }
@@ -4086,6 +4130,7 @@ impl StepEngine for NvidiaResidentEngine {
             | Self::PostNorm(_)
             | Self::Whisper(_)
             | Self::VoxCpm2(_)
+            | Self::Nano(_)
             | Self::Stream(_)
             | Self::StreamSpan(_)
             | Self::StreamGroup(_)
@@ -4146,6 +4191,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Encoder(engine) => engine.region_mapped_bytes(),
             // the speech engine's reservations, each mapped in whole granules
             Self::VoxCpm2(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
+            Self::Nano(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
             _ => u64::try_from(self.pool_mapped_blocks())
                 .unwrap_or(u64::MAX)
                 .saturating_mul(block_bytes),
@@ -4159,6 +4205,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::trim_state_pages(&**engine),
             Self::StreamGroup(engine) => StepEngine::trim_state_pages(&engine.engine),
             Self::VoxCpm2(engine) => StepEngine::trim_state_pages(&**engine),
+            Self::Nano(engine) => StepEngine::trim_state_pages(&**engine),
             _ => Ok(0),
         }
     }
@@ -4185,6 +4232,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::one_budget_fixed_slack(&**engine),
             Self::StreamGroup(engine) => StepEngine::one_budget_fixed_slack(&engine.engine),
             Self::VoxCpm2(engine) => StepEngine::one_budget_fixed_slack(&**engine),
+            Self::Nano(engine) => StepEngine::one_budget_fixed_slack(&**engine),
             _ => 0,
         }
     }
@@ -4204,6 +4252,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::seat_record_bytes(&**engine, slot),
             Self::StreamGroup(engine) => StepEngine::seat_record_bytes(&engine.engine, slot),
             Self::VoxCpm2(engine) => StepEngine::seat_record_bytes(&**engine, slot),
+            Self::Nano(engine) => StepEngine::seat_record_bytes(&**engine, slot),
             _ => 0,
         }
     }
@@ -4215,6 +4264,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::next_state_page_map_bytes(&**engine),
             Self::StreamGroup(engine) => StepEngine::next_state_page_map_bytes(&engine.engine),
             Self::VoxCpm2(engine) => StepEngine::next_state_page_map_bytes(&**engine),
+            Self::Nano(engine) => StepEngine::next_state_page_map_bytes(&**engine),
             _ => 0,
         }
     }
@@ -4236,6 +4286,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamSpan(engine) => StepEngine::state_takes_map_bytes(&**engine, takes),
             Self::StreamGroup(engine) => StepEngine::state_takes_map_bytes(&engine.engine, takes),
             Self::VoxCpm2(engine) => StepEngine::state_takes_map_bytes(&**engine, takes),
+            Self::Nano(engine) => StepEngine::state_takes_map_bytes(&**engine, takes),
             _ => 0,
         }
     }
@@ -4330,6 +4381,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Whisper(engine) => StepEngine::release_slot(&mut **engine, slot),
             Self::VoxCpm2(engine) => StepEngine::release_slot(&mut **engine, slot),
+            Self::Nano(engine) => StepEngine::release_slot(&mut **engine, slot),
             Self::Stream(engine) => StepEngine::release_slot(&mut **engine, slot),
             Self::StreamSpan(engine) => StepEngine::release_slot(&mut **engine, slot),
             Self::StreamGroup(engine) => StepEngine::release_slot(&mut engine.engine, slot),

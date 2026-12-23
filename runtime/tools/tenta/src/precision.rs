@@ -41,6 +41,11 @@ pub(crate) enum Prompt {
     /// until the road holds oMLX's own bar against the oracle. Required in the plan, so a backend or a model that does not
     /// compute it refuses it by name.
     Bf16,
+    /// A prompt's linear projections read their activations in `f16`, one term an operand, with `f32` sums
+    /// (`--prompt-precision fp16`, ADR-0050 amendment of 2026-12-22): NemoChonk Nano on NVIDIA. Lossy. Written, it is
+    /// required in the plan, so a backend or a model that does not compute it refuses it by name; as the default of a row
+    /// of `backend::NANO_PROMPT_ROWS` it is preferred.
+    Fp16,
     /// **The release's per-token INT8 activations** (`tenta_quant::token_int8`, Meta's recipe for Muse Glimmer's INT4
     /// release): every product of a prompt pass, the head's included, reads each token's row as int8 codes under one
     /// `f16` scale. The default of a profile kind a row of `backend::INT8_ACTIVATION_ROWS` lists (the owner's decision
@@ -261,7 +266,8 @@ impl Options {
                     "q8" => Prompt::Q8,
                     "w8a8" => Prompt::W8a8,
                     "bf16" => Prompt::Bf16,
-                    _ => return Err(unknown("exact, fp8, q8, w8a8, bf16")),
+                    "fp16" => Prompt::Fp16,
+                    _ => return Err(unknown("exact, fp8, q8, w8a8, bf16, fp16")),
                 });
             }
             "--decode-precision" => {
@@ -780,6 +786,8 @@ pub(crate) fn plan_of(
         INT8
     } else if resolved.prompt.0 == Prompt::Bf16 {
         tenta_serving::plugin::PLAN_BF16
+    } else if resolved.prompt.0 == Prompt::Fp16 {
+        FP16
     } else if exact_is_f32 && resolved.prompt.1 == Chooser::Option {
         // an operator's `exact` on a backend whose native products are not the exact ones (the CPU encoders): `f32` activations
         F32_ACTIVATION
@@ -803,7 +811,8 @@ pub(crate) fn plan_of(
         role::PROMPT_ACTIVATION,
         requirement(resolved.prompt.1),
         prompt,
-        [0; 4],
+        // one binary16 term an operand
+        [u64::from(resolved.prompt.0 == Prompt::Fp16), 0, 0, 0],
     )];
     if let Some(decode_activation) = resolved.decode_activation {
         // an operator's option: required, one scale a token (`parameters[0]` zero)
@@ -1458,6 +1467,11 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
         // bf16 operands in the prompt products (the Apple GPU Stream program's expert tiles by default, as MLX; ADR-0050
         // amendment of 2026-12-10): not the exact path, and the line says so
         "bf16"
+    } else if prompt_entry
+        .is_some_and(|entry| entry.honoured() && (entry.encoding, entry.parameters[0]) == (FP16, 1))
+    {
+        // binary16 operands in a prompt's linear projections (NemoChonk Nano on NVIDIA; ADR-0050 amendment of 2026-12-22)
+        "fp16"
     } else {
         "exact"
     };
@@ -1720,6 +1734,7 @@ impl Prompt {
             Self::Q8 => "q8",
             Self::W8a8 => "w8a8",
             Self::Bf16 => "bf16",
+            Self::Fp16 => "fp16",
             Self::Int8Token => "int8-token",
         }
     }
@@ -1838,7 +1853,7 @@ pub(crate) fn declared_cache_goes_with_prompt(models: &[ModelClass]) -> bool {
 
 /// **Resolves the options against the models a process serves.**
 ///
-/// `takes_precision` is false for every command but `serve` and `run` (and for a backend that
+/// `takes_precision` is false for every command but `serve`, `run` and a `quality` with a precision word (and for a backend that
 /// computes only the exact path): those resolve to the exact path, and an option written for them
 /// is refused rather than ignored. `--activation-storage` is the exception: it is a graph model's option, judged at each graph's
 /// load (a `half` no backend computes there is refused by name), and a command or a model that loads no graph has nothing it
@@ -1884,7 +1899,7 @@ pub(crate) fn resolve(
         if others.any() {
             return Err(
                 "--precision, --prompt-precision, --decode-precision and --kv-cache are options of \
-                 `tenta serve` and `tenta run` on the amd, apple-gpu, cpu and nvidia backends"
+                 `tenta serve`, `tenta run` and `tenta quality` on the amd, apple-gpu, cpu and nvidia backends"
                     .to_owned(),
             );
         }
@@ -2033,8 +2048,10 @@ pub(crate) fn resolve(
     }
     // the written `Q8_0` copy is no FP8 part: a backend whose FP8 is the cache alone (NVIDIA) is the one that computes it
     if cache_alone
-        && (!matches!(resolved.prompt.0, Prompt::Exact | Prompt::Bf16)
-            || !matches!(resolved.decode.0, Decode::Exact | Decode::Q8Copy))
+        && (!matches!(
+            resolved.prompt.0,
+            Prompt::Exact | Prompt::Bf16 | Prompt::Fp16
+        ) || !matches!(resolved.decode.0, Decode::Exact | Decode::Q8Copy))
     {
         return Err("this backend computes the FP8 (E4M3) key/value cache alone: \
              --prompt-precision and --decode-precision fp8 are options of the amd and apple-gpu backends; \
@@ -5740,6 +5757,71 @@ mod tests {
             plan.iter()
                 .all(|entry| entry.encoding != tenta_serving::plugin::PLAN_BF16)
         );
+    }
+
+    /// **`--prompt-precision fp16` is FP16 activations of one term an operand, required** (ADR-0050 amendment of 2026-12-22):
+    /// a backend whose FP8 is the cache alone takes it, the precision line names it, and nothing asks it unwritten.
+    #[test]
+    fn fp16_is_a_required_prompt_activation_of_one_term() {
+        for cache_alone in [false, true] {
+            let words = options(&[("--prompt-precision", "fp16")]).unwrap();
+            let fp16 = resolve(&words, &[Q4], true, cache_alone).expect("fp16");
+            assert_eq!(fp16.prompt, (Prompt::Fp16, Chooser::Option));
+            let plan = plan_of(&fp16, pass_of(&fp16, None), false, false);
+            let function = tenta_serving::plugin::GroupFunction::SetPrecisionPlan;
+            tenta_serving::plugin::admit_precision_plan(&plan, function).expect("admitted");
+            let asked = |plan: &[Role]| {
+                let mut entries = plan.iter();
+                *entries
+                    .find(|it| it.role == role::PROMPT_ACTIVATION)
+                    .expect("role")
+            };
+            let entry = asked(&plan);
+            assert_eq!((entry.encoding, entry.requirement), (FP16, Role::REQUIRED));
+            assert_eq!(entry.parameters, [1, 0, 0, 0]);
+            let answer = Role::answer(&entry, FP16, entry.parameters, Role::REASON_HONOURED);
+            assert_eq!(effective_of(&[answer]).prompt.0, "fp16");
+            let plain = resolve(&Options::default(), &[Q4], true, cache_alone).expect("auto");
+            let plan = plan_of(&plain, pass_of(&plain, None), false, false);
+            assert_ne!(asked(&plan).encoding, FP16);
+        }
+    }
+
+    /// **Nano's row is a preferred entry that every written word replaces** (`backend::NANO_PROMPT_ROWS`, ADR-0050
+    /// amendment of 2026-12-23): a load of the model alone takes its backend's row, a load of another model or a backend
+    /// without a row takes none, and `--prompt-precision exact` and `--precision exact` keep the exact products.
+    #[test]
+    fn nanos_matrix_unit_prompt_is_preferred_and_an_option_replaces_it() {
+        use crate::backend::{NANO_PROMPT_ROWS, nano_prompt};
+        let nano = tenta_serving::ModelClass {
+            family: tenta_serving::ModelFamily::NemoChonkNano,
+            ..DENSE
+        };
+        for (name, prompt) in NANO_PROMPT_ROWS {
+            assert_eq!(nano_prompt(name, &[nano]), Some(*prompt));
+            assert_eq!(nano_prompt(name, &[nano, Q4]), None);
+            assert_eq!(nano_prompt(name, &[]), None);
+            for (words, replaced) in [
+                (&[][..], true),
+                (&[("--kv-cache", "fp8")][..], true),
+                (&[("--prompt-precision", "exact")][..], false),
+                (&[("--precision", "exact")][..], false),
+            ] {
+                let mut resolved = resolve(&options(words).unwrap(), &[nano], true, true).unwrap();
+                assert_eq!(a_listed_default_may_replace(resolved.prompt), replaced);
+                if replaced {
+                    resolved.prompt = (*prompt, Chooser::Model);
+                }
+                let plan = plan_of(&resolved, pass_of(&resolved, None), false, false);
+                let asked = plan.iter().find(|it| it.role == role::PROMPT_ACTIVATION);
+                let asked = asked.expect("role");
+                assert_eq!(asked.encoding != Role::NATIVE, replaced, "{words:?}");
+                if replaced {
+                    assert_eq!(asked.requirement, Role::PREFERRED);
+                }
+            }
+        }
+        assert_eq!(nano_prompt("cpu", &[nano]), None);
     }
 
     /// **The load-time `Q8_0` copy is asked by default where the backend's table names the release, and not under the

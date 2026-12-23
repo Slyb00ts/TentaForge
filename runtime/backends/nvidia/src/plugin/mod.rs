@@ -36,6 +36,7 @@ mod model_load;
 
 pub(crate) mod model_tables;
 mod models;
+mod nano;
 pub(crate) use models::kernel_block_indices;
 pub use models::workspace_pool_blocks;
 mod pass_cost;

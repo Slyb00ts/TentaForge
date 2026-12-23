@@ -659,7 +659,7 @@ mod card {
                 };
                 let mut packet = vec![0; 16 * case.jobs.len()];
                 let launch = block_descriptors(
-                    ggml,
+                    (target, ggml),
                     (columns, rows),
                     bytes,
                     &case.jobs,

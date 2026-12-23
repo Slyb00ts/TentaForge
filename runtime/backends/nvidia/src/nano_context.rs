@@ -4,14 +4,14 @@
 // Example: let update = context.attend(&mut operators, layer, position)?;
 // =============================================================================
 
-use super::super::{Projection, error};
-use super::{MODEL, NanoOperators, Update, debit};
+use super::super::{Projection, error, products::NanoTurn};
+use super::{MODEL, NanoOperators, Update, debit, vector};
 
 use crate::engine::EngineError;
 pub(super) use crate::nano_sparse::prediction::scratch;
 use crate::nano_sparse::{
-    NanoSparse,
-    prediction::{SparseQuery, SparseWork},
+    NanoSparse, normalize,
+    prediction::{AttendedRows, SparseQuery, SparseWork},
 };
 use std::slice::from_ref;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
@@ -34,28 +34,12 @@ pub(super) struct SparseContext {
     capacity: usize,
     ranks: Vec<NanoSparse>,
     work: SparseWork<false>,
+    /// The rows of the pass in progress, where one card holds every position.
+    staged: Option<AttendedRows>,
 }
 fn invalid() -> EngineError {
     EngineError::from("invalid Nano sparse input")
 }
-fn normalize(x: &[f32], gain: &[f32], bias: &[f32]) -> Result<Vec<f32>, EngineError> {
-    if x.is_empty() || x.len() != gain.len() || x.len() != bias.len() {
-        return Err(invalid());
-    }
-    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / x.len() as f64;
-    let var = x
-        .iter()
-        .map(|&v| (f64::from(v) - mean).powi(2))
-        .sum::<f64>()
-        / x.len() as f64;
-    let denom = (var + 1e-6).sqrt();
-    Ok(x.iter()
-        .zip(gain)
-        .zip(bias)
-        .map(|((&a, &g), &b)| ((f64::from(a) - mean) / denom * f64::from(g) + f64::from(b)) as f32)
-        .collect())
-}
-
 type IndexInput = ([f32; 512], [f32; 4]);
 
 impl SparseContext {
@@ -94,7 +78,63 @@ impl SparseContext {
             capacity,
             ranks,
             work,
+            staged: None,
         })
+    }
+
+    /// Prepare the pass of `rows` rows at `first`, before it queues anything.
+    pub(super) fn open(&mut self, first: usize, rows: usize) -> Result<(), EngineError> {
+        self.staged = match self.ranks.as_slice() {
+            [_] => Some(self.work.stage(first, rows)?),
+            _ => None,
+        };
+        Ok(())
+    }
+
+    /// Wait for the pass and refuse one that met a value which is not finite.
+    pub(super) fn close(&self) -> Result<(), EngineError> {
+        self.work.check()
+    }
+
+    /// Attend with the rows of a pass on a card that holds every position. The rows, their cache planes and their
+    /// selections stay there, and nothing waits for them. Every row is stored before the first read, and each then reads
+    /// only its own prefix.
+    fn attend_alone(
+        &self,
+        ops: &mut NanoOperators,
+        id: usize,
+        first: usize,
+        pass: NanoTurn,
+    ) -> Result<(), EngineError> {
+        let rows = pass.tokens();
+        let staged = self.staged.as_ref().filter(|s| s.covers(first, rows));
+        let staged = staged.ok_or_else(invalid)?;
+        let end = first + rows;
+        // A pass is cut where the selection starts, so its rows select or none does.
+        let selects = end > PICKS;
+        let raised = self.work.raised(0)?;
+        ops.products.queue_sparse(id, pass, selects, &raised)?;
+        let prefix = self.ranks[0].visible(id, end)?.ok_or_else(invalid)?;
+        let [k, v, index] = &prefix;
+        let places = [
+            k.part(first * 256, rows * 256)?,
+            v.part(first * 256, rows * 256)?,
+            index.part(first * 128, rows * 128)?,
+        ];
+        self.work
+            .store(staged, &ops.products.cache_planes(pass)?, &places)?;
+        if selects {
+            let gains = ["weight", "bias"].map(|part| format!("indexer.q_norm.{part}"));
+            let [gain, bias] = &gains;
+            let gains = [vector(&ops.gains, id, gain)?, vector(&ops.gains, id, bias)?];
+            ops.products.queue_index_queries(id, pass, gains, &raised)?;
+        }
+        let [queries, merged] = ops.products.sparse_places(pass)?;
+        let index = selects
+            .then(|| ops.products.index_places(pass))
+            .transpose()?;
+        let index = index.as_ref().map(|places| places.each_ref());
+        self.work.run(staged, [&queries, &merged], index, &prefix)
     }
 
     /// The four index queries of one row. The coordinator's scratch start is
@@ -123,9 +163,10 @@ impl SparseContext {
         &self,
         ops: &NanoOperators,
         id: usize,
+        pass: NanoTurn,
         rows: &[SparseQuery<'_>],
     ) -> Result<(), EngineError> {
-        let [queries, merged] = ops.products.sparse_places(rows.len())?;
+        let [queries, merged] = ops.products.sparse_places(pass)?;
         self.work.execute(rows, [&queries, &merged], |rank, n| {
             self.ranks[rank].visible(id, n)
         })
@@ -140,6 +181,11 @@ impl SparseContext {
         pos: usize,
     ) -> Result<Update, EngineError> {
         let count = self.ranks.len();
+        if count == 1 {
+            self.attend_alone(ops, id, pos, NanoTurn::Row)?;
+            let at = ops.products.output(id)?;
+            return Ok(Update { at, extra: None });
+        }
         let (owner, _) = target_sparse_row(id, pos, self.capacity, count).map_err(error)?;
         let n = pos + 1;
         let row = ops.products.sparse(id, n > PICKS)?;
@@ -162,7 +208,7 @@ impl SparseContext {
             index: &index,
             weights: &weights,
         };
-        self.merge(ops, id, from_ref(&query))?;
+        self.merge(ops, id, NanoTurn::Row, from_ref(&query))?;
         let at = ops.products.output(id)?;
         Ok(Update { at, extra: None })
     }
@@ -218,6 +264,11 @@ impl SparseContext {
         tokens: usize,
     ) -> Result<Update, EngineError> {
         let end = first.checked_add(tokens).ok_or_else(invalid)?;
+        if self.ranks.len() == 1 {
+            self.attend_alone(ops, id, first, NanoTurn::Block(tokens))?;
+            let at = ops.products.output_rows(id, tokens)?;
+            return Ok(Update { at, extra: None });
+        }
         let block = ops.products.sparse_rows(id, tokens, end > PICKS)?;
         let [k, v, index]: [Vec<f32>; 3] = block.planes.try_into().map_err(|_| invalid())?;
         if [k.len(), v.len(), index.len()] != [256, 256, 128].map(|n| n * tokens) {
@@ -246,7 +297,7 @@ impl SparseContext {
                 weights,
             })
             .collect();
-        self.merge(ops, id, &queries)?;
+        self.merge(ops, id, NanoTurn::Block(tokens), &queries)?;
         let at = ops.products.output_rows(id, tokens)?;
         Ok(Update { at, extra: None })
     }

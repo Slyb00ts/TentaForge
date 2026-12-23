@@ -1365,6 +1365,12 @@ extern "C" fn get_placement_ledger(
             let report = crate::plugin::placement::report(
                 &crate::plugin::card::CardFacts::of_card(&dev.card),
             )?;
+            if let Some(held) = state.nano_holding(&dev, &seat)? {
+                return crate::plugin::nano::ledger(
+                    &held,
+                    (report.device_total, report.device_free),
+                );
+            }
             if tower {
                 return crate::plugin::seats::tower_placement_ledger(
                     &shape,
@@ -2351,12 +2357,21 @@ extern "C" fn plan_working_set_bytes(
                 ),
                 Err(refusal) => return refusal.cross(),
             };
-        let Ok((state, _)) = crate::plugin::precision::resolve(
-            &plan,
-            flash_attention,
-            crate::plugin::precision::ActivationChoice::Priced,
-        ) else {
-            return Status::UNSUPPORTED;
+        // NemoChonk Nano answers a plan by its own rule
+        let state = if crate::plugin::nano::is_nano(&shape) {
+            crate::plugin::nano::resolve_plan(&plan)
+                .map(|_| crate::emitter::kernels::recurrence::StateFormat::F32)
+        } else {
+            crate::plugin::precision::resolve(
+                &plan,
+                flash_attention,
+                crate::plugin::precision::ActivationChoice::Priced,
+            )
+            .map(|(state, _)| state)
+        };
+        let state = match state {
+            Ok(state) => state,
+            Err(why) => return crate::plugin::error::NvidiaRefusal::NotComputed(why).cross(),
         };
         // the lanes the plan names (`verify-lanes`), else the default (a lane a seat, at most 32)
         let lanes = crate::plugin::precision::verify_lanes(&plan);

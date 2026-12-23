@@ -2502,6 +2502,14 @@ impl DeviceView<'_> {
         self.buffer.pointer + self.offset as u64
     }
 
+    /// The range `offset..offset + len` of this view, refused when it leaves the view.
+    pub fn part(&self, offset: usize, len: usize) -> Result<DeviceView<'_>, DriverError> {
+        match offset.checked_add(len) {
+            Some(end) if end <= self.len => self.buffer.view(self.offset + offset, len),
+            _ => Err(refusal("part", "the range leaves the view")),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

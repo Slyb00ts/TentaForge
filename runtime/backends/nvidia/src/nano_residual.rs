@@ -5,8 +5,8 @@
 // =============================================================================
 
 use super::super::error;
-use super::super::products::{ROW_AT, shortcut_at};
-use super::{Gains, MODEL, NanoOperators, Projection, Update, WIDTH};
+use super::super::products::{NanoTurn, ROW_AT, shortcut_at};
+use super::{Gains, MODEL, NanoOperators, Update, WIDTH};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH as LATENT, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES, nano_latent,
@@ -237,43 +237,42 @@ impl Residual {
 /// A target row or a prompt block whose streams stay on the coordinator.
 /// Everything between open and close is queued on default streams, and the
 /// operators wait only where the host decides something. A nonfinite value
-/// stays in its row's streams and is refused at the next host read, at the
-/// latest in close. An error leaves the operators failed. The caller must
-/// invalidate the seat then.
+/// stays in its row's streams until a host read refuses it or the scores carry
+/// it. An error leaves the operators failed. The caller must invalidate the
+/// seat then.
 impl NanoOperators {
     /// Start one row from its token and queue the first operator inputs.
     pub(super) fn open(&mut self, token: usize) -> Result<(), EngineError> {
         self.look_up(token)?;
         let source = self.lookup.output.view(0, ROW)?;
-        self.queue_turn(0, 1, [&source; 2], 0)?;
-        self.turn = Some((0, 1));
+        self.queue_turn(0, NanoTurn::Row, [&source; 2], 0)?;
+        self.turn = Some((0, NanoTurn::Row));
         Ok(())
     }
 
     /// `open` for the consecutive tokens of a prompt block.
     pub(super) fn open_rows(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
         self.look_up_rows(tokens)?;
-        let source = self.products.rows(ROW_AT, tokens.len())?;
-        self.queue_turn(0, tokens.len(), [&source; 2], 0)?;
-        self.turn = Some((0, tokens.len()));
+        let pass = NanoTurn::Block(tokens.len());
+        let source = self.products.rows(ROW_AT, pass)?;
+        self.queue_turn(0, pass, [&source; 2], 0)?;
+        self.turn = Some((0, pass));
         Ok(())
     }
 
-    /// Queue one turn of a pass of `tokens` rows. The next operator inputs go to
-    /// the scratch of a pass of that size.
+    /// Queue one turn of a pass. The next operator inputs go to its scratch.
     fn queue_turn(
         &self,
         index: usize,
-        tokens: usize,
+        pass: NanoTurn,
         updates: [&DeviceView<'_>; 2],
         terms: u32,
     ) -> Result<(), EngineError> {
-        let row = self.products.rows(ROW_AT, tokens)?;
-        let kept = self.products.rows(shortcut_at(tokens), tokens)?;
-        let streams = if tokens == 1 {
-            self.residual.streams()?
-        } else {
-            self.products.streams(tokens)?
+        let row = self.products.rows(ROW_AT, pass)?;
+        let kept = self.products.rows(shortcut_at(pass), pass)?;
+        let streams = match pass {
+            NanoTurn::Row => self.residual.streams()?,
+            NanoTurn::Block(tokens) => self.products.streams(tokens)?,
         };
         self.residual
             .queue(index, &streams, updates, [&row, &kept], terms)
@@ -287,62 +286,55 @@ impl NanoOperators {
         source: ResidualSource,
         operator: impl FnOnce(&mut Self) -> Result<Update, EngineError>,
     ) -> Result<(), EngineError> {
-        let (last, tokens) = self.turn.take().ok_or_else(invalid)?;
+        let (last, pass) = self.turn.take().ok_or_else(invalid)?;
         let next = last + 1;
         if self.residual.steps.get(next).and_then(|s| s.source) != Some(source) {
             return Err(invalid());
         }
         let update = operator(self)?;
-        let first = self.products.rows(update.at, tokens)?;
+        let first = self.products.rows(update.at, pass)?;
         let second = self
             .products
-            .rows(update.extra.unwrap_or(update.at), tokens)?;
+            .rows(update.extra.unwrap_or(update.at), pass)?;
         let terms = 1 + u32::from(update.extra.is_some());
-        self.queue_turn(next, tokens, [&first, &second], terms)?;
-        self.turn = Some((next, tokens));
+        self.queue_turn(next, pass, [&first, &second], terms)?;
+        self.turn = Some((next, pass));
         Ok(())
     }
 
-    /// Wait for the row. The logits come first and the hidden row, which
-    /// carries every earlier nonfinite value, is checked last.
-    pub(super) fn close(
-        &mut self,
-        logits: bool,
-    ) -> Result<([f32; WIDTH], Option<Vec<f32>>), EngineError> {
-        if self.turn.take() != Some((TURNS - 1, 1)) {
+    /// End the row. Its scores stay on the coordinator for the picks, unwaited, and carry every earlier nonfinite value.
+    /// A row without scores is waited for and checked.
+    pub(super) fn close(&mut self, scores: bool) -> Result<(), EngineError> {
+        if self.turn.take() != Some((TURNS - 1, NanoTurn::Row)) {
             return Err(invalid());
         }
-        let scores = if logits {
-            Some(self.products.logits()?)
+        if scores {
+            self.score()?;
         } else {
-            None
-        };
-        let hidden = self.products.fetch(ROW_AT)?;
+            self.products.fetch(ROW_AT)?;
+        }
         self.failed = false;
-        Ok((hidden, scores))
+        Ok(())
     }
 
-    /// Wait for a prompt block. Every hidden row is checked, because each one
-    /// carries only its own earlier nonfinite values. The last one is scored.
-    pub(super) fn close_rows(&mut self, logits: bool) -> Result<Option<Vec<f32>>, EngineError> {
+    /// Wait for a prompt block, check its last row and leave the scores of that row as `close` does.
+    pub(super) fn close_rows(&mut self, scores: bool) -> Result<(), EngineError> {
         let tokens = match self.turn.take() {
-            Some((turn, tokens)) if turn == TURNS - 1 => tokens,
+            Some((turn, NanoTurn::Block(tokens))) if turn == TURNS - 1 => tokens,
             _ => return Err(invalid()),
         };
-        let hidden = self.products.fetch_rows(tokens)?;
-        let scores = if logits {
-            let last = hidden.last_chunk::<WIDTH>().ok_or_else(invalid)?;
-            let scores = self
-                .products
-                .project(MODEL.layers, Projection::Logits, last)?
-                .pop()
-                .filter(|scores| scores.len() == MODEL.vocabulary);
-            Some(scores.ok_or_else(invalid)?)
-        } else {
-            None
-        };
+        let last = self.products.fetch_last(tokens)?;
+        if scores {
+            self.products.load(ROW_AT, &last)?;
+            self.score()?;
+        }
         self.failed = false;
-        Ok(scores)
+        Ok(())
+    }
+
+    fn score(&mut self) -> Result<(), EngineError> {
+        self.products.queue_scores()?;
+        self.picks.mask()
     }
 }
 
@@ -644,9 +636,9 @@ mod tests {
         let gains = vectors(&mut noise);
         let residual = Residual::bind(card.alloc(WORK).unwrap(), &gains).unwrap();
         let streams = residual.streams().unwrap();
-        let scratch = card.alloc(shortcut_at(1) + ROW).unwrap();
+        let scratch = card.alloc(shortcut_at(NanoTurn::Row) + ROW).unwrap();
         let row = scratch.view(ROW_AT, ROW).unwrap();
-        let kept = scratch.view(shortcut_at(1), ROW).unwrap();
+        let kept = scratch.view(shortcut_at(NanoTurn::Row), ROW).unwrap();
         let turn = |index: usize, terms: u32| {
             residual
                 .queue(index, &streams, [&row; 2], [&row, &kept], terms)

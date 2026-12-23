@@ -7,14 +7,15 @@
 use super::NanoArenas;
 use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
-use crate::emitter::kernels::nano_product::coordinator_product;
+use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
+use crate::nano_sparse::normalize;
 use std::collections::BTreeMap;
-use std::slice::from_ref;
 use std::sync::Arc;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
 use tenta_quant::NumericRegistry;
+use tenta_schedule::nemochonk::expert_route;
 
 const WIDTH: usize = tenta_core_types::ModelShape::nemochonk_nano().hidden;
 const WIDEST: usize = tenta_core_types::ModelShape::nemochonk_nano().feed_forward;
@@ -23,7 +24,14 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
-pub(super) use block::{PromptShape, work as block_work};
+pub(super) use block::{PromptShape, Rounding, work as block_work};
+#[path = "nano_handoff.rs"]
+mod handoff;
+use handoff::RouterHandoff;
+pub(super) use handoff::handoff_bytes;
+#[path = "nano_norms.rs"]
+mod norms;
+use norms::IndexSide;
 
 struct Product {
     function: Arc<LoadedKernel>,
@@ -34,8 +42,77 @@ struct Product {
     bytes: usize,
     columns: u32,
     code: u32,
-    /// The prompt-block programs. The logits have none.
+    /// Whether it is an up projection, whose activation is stored.
+    up: bool,
+    /// The prompt-block programs. The logits have none, nor has a matrix with FP16 ones.
     block: Option<block::Programs>,
+    /// The prompt-block programs over FP16 rows, where the plan asks for them and the matrix has them.
+    half: Option<block::Halves>,
+}
+
+/// Matrices that read one input and write one behind another.
+struct Matrices {
+    list: Vec<Product>,
+    /// The launches that a decode row takes several of them in. Every other matrix has its own.
+    merged: Vec<Merged>,
+}
+
+/// The rows of several matrices of one encoding in one launch.
+struct Merged {
+    function: Arc<LoadedKernel>,
+    grid: LaunchConfig,
+    members: Vec<Member>,
+}
+
+/// A matrix of the list, the launch row that it starts at and the output row that it writes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Member {
+    matrix: usize,
+    first: u32,
+    row: u32,
+}
+
+/// The matrices of each encoding, from the encodings and the row counts of a list.
+fn alike(matrices: &[(u32, u32)]) -> Vec<Vec<Member>> {
+    let mut kinds: Vec<(u32, u32, Vec<Member>)> = Vec::new();
+    let mut row = 0;
+    for (matrix, &(code, rows)) in matrices.iter().enumerate() {
+        let known = kinds
+            .iter()
+            .position(|(of, _, members)| *of == code && members.len() < MOST_PARTS);
+        let at = known.unwrap_or_else(|| {
+            kinds.push((code, 0, Vec::new()));
+            kinds.len() - 1
+        });
+        let (_, first, members) = &mut kinds[at];
+        members.push(Member {
+            matrix,
+            first: *first,
+            row,
+        });
+        *first += rows;
+        row += rows;
+    }
+    kinds.into_iter().map(|(_, _, members)| members).collect()
+}
+
+/// The experts of one token in gate order, and their weights.
+pub(super) type GateRoute = ([usize; 10], [f32; 10]);
+
+/// A decode row or a prompt block. Each has scratch of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NanoTurn {
+    Row,
+    Block(usize),
+}
+
+impl NanoTurn {
+    pub(super) const fn tokens(self) -> usize {
+        match self {
+            Self::Row => 1,
+            Self::Block(tokens) => tokens,
+        }
+    }
 }
 
 /// Rows that the residual streams leave for the next operators: its input at
@@ -44,12 +121,11 @@ struct Product {
 pub(super) const ROW_AT: usize = 0;
 pub(super) const SHORTCUT_AT: usize = 96 * 1024;
 
-/// Where the expert input of a pass of `tokens` rows lies in its scratch.
-pub(super) const fn shortcut_at(tokens: usize) -> usize {
-    if tokens == 1 {
-        SHORTCUT_AT
-    } else {
-        block::kept_at(tokens)
+/// Where the expert input of a pass lies in its scratch.
+pub(super) const fn shortcut_at(pass: NanoTurn) -> usize {
+    match pass {
+        NanoTurn::Row => SHORTCUT_AT,
+        NanoTurn::Block(tokens) => block::kept_at(tokens),
     }
 }
 
@@ -85,7 +161,8 @@ const INDEX_QUERIES: u32 = 512;
 const QUERY_BYTES: usize = 4 * SPARSE_ROWS[0] as usize;
 const QUERY_AT: usize = ROW_BYTES + 4 * INDEX_QUERIES as usize;
 const KEY_AT: usize = QUERY_AT + QUERY_BYTES;
-const WEIGHTS_AT: usize = KEY_AT + 4 * (SPARSE_ROWS[1] + SPARSE_ROWS[2] + SPARSE_ROWS[3]) as usize;
+const INDEX_AT: usize = KEY_AT + 4 * (SPARSE_ROWS[1] + SPARSE_ROWS[2]) as usize;
+const WEIGHTS_AT: usize = INDEX_AT + 4 * SPARSE_ROWS[3] as usize;
 const MERGED_AT: usize = WEIGHTS_AT + 4 * INDEX_WEIGHTS as usize;
 const SPARSE_AT: usize = MERGED_AT + QUERY_BYTES;
 const _: () = assert!(
@@ -110,9 +187,22 @@ pub(super) struct GdpRow<'a> {
     pub(super) gated: DeviceView<'a>,
 }
 
+/// One launch of a [`Group`].
+struct Job<'a> {
+    function: &'a LoadedKernel,
+    grid: &'a LaunchConfig,
+    weights: DeviceView<'a>,
+    output: DeviceView<'a>,
+    table: Option<&'a DeviceBuffer>,
+    /// The weights of each further matrix, the launch row that it starts at and the output rows between the launch's rows
+    /// and its own.
+    further: Vec<(DeviceView<'a>, u32, u32)>,
+}
+
 /// Matrices that read one scratch row and write consecutive outputs.
 struct Group<'a> {
-    jobs: Vec<(&'a Product, DeviceView<'a>, DeviceView<'a>)>,
+    jobs: Vec<Job<'a>>,
+    matrices: &'a [Product],
     input: DeviceView<'a>,
     output: DeviceView<'a>,
     scratch: &'a DeviceBuffer,
@@ -121,25 +211,60 @@ struct Group<'a> {
 impl<'a> Group<'a> {
     /// Resolve every view before the first launch. Offsets are scratch bytes.
     fn resolve(
-        matrices: &'a [Product],
+        matrices: &'a Matrices,
         arena: &'a DeviceBuffer,
         scratch: &'a DeviceBuffer,
         input: usize,
         start: usize,
     ) -> Result<Self, EngineError> {
-        let columns = matrices.first().ok_or("missing Nano products")?.columns;
-        let mut end = start;
-        let mut jobs = Vec::with_capacity(matrices.len());
-        for matrix in matrices {
-            let weights = arena.view(matrix.start, matrix.bytes)?;
-            let len = 4 * matrix.rows as usize;
-            jobs.push((matrix, weights, scratch.view(end, len)?));
-            end += len;
+        let list = &matrices.list;
+        let columns = list.first().ok_or("missing Nano products")?.columns;
+        let place = |rows: u32| start + 4 * rows as usize;
+        let mut jobs = Vec::with_capacity(list.len());
+        let mut row = 0;
+        for (i, matrix) in list.iter().enumerate() {
+            let end = row + matrix.rows;
+            let merged = matrices.merged.iter().find_map(|launch| {
+                let at = launch.members.iter().position(|m| m.matrix == i)?;
+                Some((launch, at))
+            });
+            let weights = |m: &Product| arena.view(m.start, m.bytes);
+            match merged {
+                Some((launch, 0)) => {
+                    let mut last = end;
+                    let mut further = Vec::with_capacity(launch.members.len() - 1);
+                    for member in &launch.members[1..] {
+                        let matrix = &list[member.matrix];
+                        last = member.row + matrix.rows;
+                        let skip = member.row - row - member.first;
+                        further.push((weights(matrix)?, member.first, skip));
+                    }
+                    jobs.push(Job {
+                        function: &launch.function,
+                        grid: &launch.grid,
+                        weights: weights(matrix)?,
+                        output: scratch.view(place(row), place(last) - place(row))?,
+                        table: matrix.table.as_deref(),
+                        further,
+                    });
+                }
+                Some(_) => {}
+                None => jobs.push(Job {
+                    function: &matrix.function,
+                    grid: &matrix.grid,
+                    weights: weights(matrix)?,
+                    output: scratch.view(place(row), place(end) - place(row))?,
+                    table: matrix.table.as_deref(),
+                    further: Vec::new(),
+                }),
+            }
+            row = end;
         }
         Ok(Self {
             jobs,
+            matrices: list,
             input: scratch.view(input, 4 * columns as usize)?,
-            output: scratch.view(start, end - start)?,
+            output: scratch.view(start, place(row) - start)?,
             scratch,
         })
     }
@@ -147,17 +272,19 @@ impl<'a> Group<'a> {
     /// Queue every matrix on the default stream. A refused launch waits for
     /// the work already queued.
     fn submit(&self) -> Result<(), EngineError> {
-        for (matrix, weights, output) in &self.jobs {
+        let columns = (self.input.len() / 4) as u32;
+        for job in &self.jobs {
             let mut args = vec![
-                Arg::View(weights),
+                Arg::View(&job.weights),
                 Arg::View(&self.input),
-                Arg::View(output),
-                Arg::U32(matrix.columns),
+                Arg::View(&job.output),
+                Arg::U32(columns),
             ];
-            if let Some(map) = &matrix.table {
-                args.push(Arg::Ptr(map));
+            args.extend(job.table.map(Arg::Ptr));
+            for (weights, first, skip) in &job.further {
+                args.extend([Arg::View(weights), Arg::U32(*first), Arg::U32(*skip)]);
             }
-            if let Err(e) = matrix.function.launch(&matrix.grid, &args, None) {
+            if let Err(e) = job.function.launch(job.grid, &args, None) {
                 self.scratch.card().synchronize()?;
                 return Err(EngineError(e.to_string()));
             }
@@ -175,8 +302,8 @@ impl<'a> Group<'a> {
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b));
-        let mut outputs = Vec::with_capacity(self.jobs.len());
-        for (matrix, _, _) in &self.jobs {
+        let mut outputs = Vec::with_capacity(self.matrices.len());
+        for matrix in self.matrices {
             let values: Vec<_> = words.by_ref().take(matrix.rows as usize).collect();
             if !values.iter().all(|v| v.is_finite()) {
                 return Err("nonfinite Nano projection".into());
@@ -187,17 +314,25 @@ impl<'a> Group<'a> {
     }
 }
 
-fn fits(matrices: &[Product], row: &[f32]) -> bool {
+fn fits(matrices: &Matrices, row: &[f32]) -> bool {
     matrices
+        .list
         .first()
         .is_some_and(|m| m.columns as usize == row.len())
         && row.iter().all(|v| v.is_finite())
 }
 
 /// Whether every matrix of a group reads `columns` values and they return `rows`.
-fn shaped(matrices: &[Product], columns: usize, rows: &[u32]) -> bool {
-    matrices.iter().all(|m| m.columns as usize == columns)
-        && matrices.iter().map(|m| &m.rows).eq(rows)
+fn shaped(matrices: &Matrices, columns: usize, rows: &[u32]) -> bool {
+    let list = &matrices.list;
+    list.iter().all(|m| m.columns as usize == columns) && list.iter().map(|m| &m.rows).eq(rows)
+}
+
+/// The finite values of host bytes.
+fn finite(bytes: &[u8]) -> Option<Vec<f32>> {
+    let words = bytes.as_chunks::<4>().0.iter();
+    let values: Vec<_> = words.map(|b| f32::from_le_bytes(*b)).collect();
+    values.iter().all(|v| v.is_finite()).then_some(values)
 }
 
 fn row_bytes(row: &[f32]) -> Vec<u8> {
@@ -221,13 +356,25 @@ pub enum Projection {
 /// indexed lane table once. The lane retains the sealed arenas. A staged
 /// group is queued and unread, and only its own second call may follow.
 pub struct NanoFeedForward {
-    projections: BTreeMap<(usize, Projection), Vec<Product>>,
-    blocks: BTreeMap<usize, (Product, Product)>,
+    projections: BTreeMap<(usize, Projection), Matrices>,
+    /// The up and down projections of a dense or shared branch.
+    blocks: BTreeMap<usize, [Matrices; 2]>,
     scratch: DeviceBuffer,
     block: block::Block,
+    norms: norms::Norms,
+    handoff: RouterHandoff,
     arenas: Arc<NanoArenas>,
     staged: Option<(usize, Projection)>,
     failed: bool,
+}
+
+/// The encodings of a float matrix, as ggml numbers them.
+const FLOAT32: u32 = 0;
+const BF16: u32 = 30;
+
+/// Whether the FP16 programs read a matrix of this encoding: `Q8_0`.
+const fn reads_halves(code: u32) -> bool {
+    code == 8
 }
 
 fn host_size(n: u64) -> Result<usize, EngineError> {
@@ -262,7 +409,7 @@ impl NanoFeedForward {
         let mut left = allowance
             .checked_sub((WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE))
             .and_then(|left| {
-                left.checked_sub((block_work(prompt.rows) as u64).next_multiple_of(CLASS_GRANULE))
+                left.checked_sub((block_work(prompt) as u64).next_multiple_of(CLASS_GRANULE))
             })
             .ok_or("insufficient Nano scratch room")?;
         let modules = ModuleMap::new();
@@ -271,10 +418,12 @@ impl NanoFeedForward {
         let arena_bytes = arenas.buffers[0].len();
         let mut tables = BTreeMap::new();
         let mut programs = BTreeMap::new();
+        let mut halves = BTreeMap::new();
         let mut blocks = BTreeMap::new();
         let mut projections = BTreeMap::new();
         let mut largest = SHORTCUT_AT + ROW_BYTES;
-        let mut product = |name: String, up: bool| -> Result<Product, EngineError> {
+        // `half` is whether the plan lets the matrix read FP16 rows in a prompt block.
+        let mut product = |name: String, up: bool, half: bool| -> Result<Product, EngineError> {
             let t = manifest
                 .tensors
                 .iter()
@@ -302,7 +451,12 @@ impl NanoFeedForward {
             {
                 return Err("invalid Nano projection placement".into());
             }
-            let code = g.ggml_type;
+            // A release's F32 matrix may hold BF16 values, and then half of its bytes say everything.
+            let (code, bytes) = if g.ggml_type == FLOAT32 && arenas.narrow(start, bytes)? {
+                (BF16, bytes / 2)
+            } else {
+                (g.ggml_type, bytes)
+            };
             let (kernel, grid) =
                 coordinator_product(target, code, cols as u32, rows as u32, bytes, up)
                     .map_err(|e| EngineError(format!("{e:?}")))?;
@@ -327,7 +481,16 @@ impl NanoFeedForward {
                 None
             };
             let shape = [code, cols as u32, rows as u32];
-            let block = if name == "output.weight" {
+            let half = if half && reads_halves(code) {
+                let class = (cols, up);
+                if let std::collections::btree_map::Entry::Vacant(slot) = halves.entry(class) {
+                    slot.insert(block::halves(card, target, &modules, cols as u32, up)?);
+                }
+                halves.get(&class).cloned()
+            } else {
+                None
+            };
+            let block = if name == "output.weight" || half.is_some() {
                 None
             } else {
                 // A program's text depends on the row count only below eight rows.
@@ -346,10 +509,34 @@ impl NanoFeedForward {
                 bytes: host_size(bytes)?,
                 columns: cols as u32,
                 code,
+                up,
                 block,
+                half,
             })
         };
 
+        let merge = |list: Vec<Product>| -> Result<Matrices, EngineError> {
+            let kinds: Vec<_> = list.iter().map(|m| (m.code, m.rows)).collect();
+            let mut merged = Vec::new();
+            for members in alike(&kinds).into_iter().filter(|kind| kind.len() > 1) {
+                let of = &list[members[0].matrix];
+                let parts: Vec<_> = members
+                    .iter()
+                    .map(|m| (list[m.matrix].rows, list[m.matrix].bytes as u64))
+                    .collect();
+                let (kernel, grid) = coordinator_group(target, of.code, of.columns, &parts)
+                    .map_err(|e| EngineError(format!("{e:?}")))?;
+                let function = modules
+                    .load(card, &kernel.descriptor, &kernel.image)
+                    .map_err(|e| EngineError(e.to_string()))?;
+                merged.push(Merged {
+                    function,
+                    grid,
+                    members,
+                });
+            }
+            Ok(Matrices { list, merged })
+        };
         let layers = tenta_core_types::ModelShape::nemochonk_nano().layers;
         for id in 0..=layers {
             let mut add = |role: Projection, names: &[&str]| -> Result<(), EngineError> {
@@ -361,7 +548,7 @@ impl NanoFeedForward {
                     } else {
                         format!("blk.{id}.{name}.weight")
                     };
-                    let m = product(key, false)?;
+                    let m = product(key, false, prompt.half && block::rounds(name))?;
                     count = count
                         .checked_add(m.rows as usize)
                         .ok_or("Nano output overflow")?;
@@ -377,7 +564,7 @@ impl NanoFeedForward {
                         .and_then(|n| n.checked_mul(4))
                         .ok_or("Nano work overflow")?,
                 );
-                projections.insert((id, role), matrices);
+                projections.insert((id, role), merge(matrices)?);
                 Ok(())
             };
             if id == layers {
@@ -416,14 +603,23 @@ impl NanoFeedForward {
                 }
                 _ => return Err("unknown Nano feed-forward kind".into()),
             };
-            let up = product(format!("blk.{id}.ffn_up{suffix}.weight"), true)?;
-            let down = product(format!("blk.{id}.ffn_down{suffix}.weight"), false)?;
+            let names = ["up", "down"].map(|way| format!("blk.{id}.ffn_{way}{suffix}.weight"));
+            // The activation between them has one format, so both read FP16 rows or neither does.
+            let half = prompt.half
+                && names.iter().all(|name| {
+                    let tensor = manifest.tensors.iter().find(|t| &t.name == name);
+                    let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
+                    shape.is_some_and(|g| reads_halves(g.ggml_type))
+                });
+            let [up, down] = names;
+            let up = product(up, true, half)?;
+            let down = product(down, false, half)?;
             if [up.columns, up.rows, down.columns, down.rows]
                 != [WIDTH as u32, mid, mid, WIDTH as u32]
             {
                 return Err("invalid Nano product shapes".into());
             }
-            blocks.insert(id, (up, down));
+            blocks.insert(id, [merge(vec![up])?, merge(vec![down])?]);
         }
         let extra = (largest as u64).next_multiple_of(CLASS_GRANULE)
             - (WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE);
@@ -431,13 +627,17 @@ impl NanoFeedForward {
             .checked_sub(extra)
             .ok_or("insufficient Nano projection room")?;
         let scratch = card.alloc(largest)?;
-        let block = block::Block::new(card, prompt.rows)?;
+        let block = block::Block::new(card, prompt)?;
+        let norms = norms::Norms::bind(&arenas, manifest, card, &modules)?;
+        let handoff = RouterHandoff::bind(card, prompt.rows)?;
         Ok((
             Self {
                 projections,
                 blocks,
                 scratch,
                 block,
+                norms,
+                handoff,
                 arenas,
                 staged: None,
                 failed: false,
@@ -473,15 +673,16 @@ impl NanoFeedForward {
         Ok(outputs)
     }
 
-    /// The full rows of a pass at one offset of its scratch. A decode row and
-    /// a prompt block have separate ones.
-    pub(super) fn rows(&self, at: usize, tokens: usize) -> Result<DeviceView<'_>, EngineError> {
-        let scratch = if tokens == 1 {
-            &self.scratch
-        } else {
-            &self.block.scratch
-        };
-        Ok(scratch.view(at, tokens * ROW_BYTES)?)
+    fn scratch(&self, pass: NanoTurn) -> &DeviceBuffer {
+        match pass {
+            NanoTurn::Row => &self.scratch,
+            NanoTurn::Block(_) => &self.block.scratch,
+        }
+    }
+
+    /// The full rows of a pass at one offset of its scratch.
+    pub(super) fn rows(&self, at: usize, pass: NanoTurn) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.scratch(pass).view(at, pass.tokens() * ROW_BYTES)?)
     }
 
     /// Upload one full row to a scratch offset.
@@ -623,14 +824,123 @@ impl NanoFeedForward {
         Ok(row)
     }
 
+    /// Queue the products of a pass's sparse layer and leave them on the device: the queries, the planes of the cache with
+    /// their index rows normalized, and where the index `selects` the index weights. A value that is not finite raises the
+    /// word there or where the caller stores the planes.
+    pub(super) fn queue_sparse(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+        selects: bool,
+        raised: &DeviceView<'_>,
+    ) -> Result<(), EngineError> {
+        let sparse = self
+            .projections
+            .get(&(layer, Projection::Attention))
+            .filter(|m| shaped(m, WIDTH, &SPARSE_ROWS))
+            .ok_or("missing Nano product group")?;
+        let weights = self
+            .projections
+            .get(&(layer, Projection::IndexWeights))
+            .filter(|m| shaped(m, WIDTH, &[INDEX_WEIGHTS]))
+            .ok_or("missing Nano product group")?;
+        if self.failed {
+            return Err("invalid Nano product input".into());
+        }
+        self.failed = true;
+        let arena = &self.arenas.buffers[0];
+        let weights = selects.then_some(weights);
+        match pass {
+            NanoTurn::Row => {
+                Group::resolve(sparse, arena, &self.scratch, ROW_AT, QUERY_AT)?.submit()?;
+                if let Some(weights) = weights {
+                    Group::resolve(weights, arena, &self.scratch, ROW_AT, WEIGHTS_AT)?.submit()?;
+                }
+            }
+            NanoTurn::Block(tokens) => {
+                let weights = weights.map(|weights| weights.list.as_slice());
+                self.block
+                    .queue_sparse(arena, &sparse.list, weights, tokens)?;
+            }
+        }
+        let (scratch, tokens) = (self.scratch(pass), pass.tokens());
+        let place = |at: usize, bytes: usize| scratch.view(tokens * at, tokens * bytes);
+        let index = place(INDEX_AT, WEIGHTS_AT - INDEX_AT)?;
+        // Nothing lies in the room of the index queries yet.
+        let spread = place(ROW_BYTES, QUERY_AT - ROW_BYTES)?;
+        self.norms
+            .queue(arena, (layer, IndexSide::Key), &index, &spread, raised)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// The planes of the last queued sparse call, `[tokens, 256]`, `[tokens, 256]` and `[tokens, 128]`.
+    pub(super) fn cache_planes(&self, pass: NanoTurn) -> Result<DeviceView<'_>, EngineError> {
+        let (scratch, tokens) = (self.scratch(pass), pass.tokens());
+        Ok(scratch.view(tokens * KEY_AT, tokens * (WEIGHTS_AT - KEY_AT))?)
+    }
+
+    /// Queue the index queries of the pass that [`Self::queue_sparse`] left, from the rows at its scratch start, which they
+    /// consume. The mean of a row is one long sum, which a card does no faster for one row than for a thousand, so a row
+    /// alone takes `gains` on the host.
+    pub(super) fn queue_index_queries(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+        gains: [&[f32]; 2],
+        raised: &DeviceView<'_>,
+    ) -> Result<(), EngineError> {
+        let matrices = self
+            .projections
+            .get(&(layer, Projection::IndexQuery))
+            .filter(|m| shaped(m, WIDTH, &[INDEX_QUERIES]))
+            .ok_or("missing Nano product group")?;
+        let arena = &self.arenas.buffers[0];
+        match pass {
+            NanoTurn::Row => {
+                let group = Group::resolve(matrices, arena, &self.scratch, ROW_AT, ROW_BYTES)?;
+                let mut row = [0; ROW_BYTES];
+                self.failed = true;
+                group.input.read(&mut row)?;
+                let row: Vec<_> = row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                let row = normalize(&row, gains[0], gains[1])?;
+                if !row.iter().all(|v| v.is_finite()) {
+                    return Err("nonfinite Nano index query".into());
+                }
+                group.input.write(&row_bytes(&row))?;
+                group.submit()?;
+            }
+            NanoTurn::Block(tokens) => {
+                self.failed = true;
+                let rows = self.block.scratch.view(ROW_AT, tokens * ROW_BYTES)?;
+                let room = tokens * (QUERY_AT - ROW_BYTES);
+                let spread = self.block.scratch.view(tokens * ROW_BYTES, room)?;
+                self.norms
+                    .queue(arena, (layer, IndexSide::Query), &rows, &spread, raised)?;
+                self.block
+                    .queue_index_queries(arena, &matrices.list, tokens)?;
+            }
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    /// The index queries of a pass, `[tokens, 4, 128]`, and their weights, `[tokens, 4]`, unread and unchecked.
+    pub(super) fn index_places(&self, pass: NanoTurn) -> Result<[DeviceView<'_>; 2], EngineError> {
+        let (scratch, tokens) = (self.scratch(pass), pass.tokens());
+        let place = |from: usize, to: usize| scratch.view(tokens * from, tokens * (to - from));
+        Ok([place(ROW_BYTES, QUERY_AT)?, place(WEIGHTS_AT, MERGED_AT)?])
+    }
+
     /// The query rows of the last sparse call of a pass, unread and unchecked,
     /// and the place of their merged rows, `[tokens, 4096]` each.
-    pub(super) fn sparse_places(&self, tokens: usize) -> Result<[DeviceView<'_>; 2], EngineError> {
-        let scratch = if tokens == 1 {
-            &self.scratch
-        } else {
-            &self.block.scratch
-        };
+    pub(super) fn sparse_places(&self, pass: NanoTurn) -> Result<[DeviceView<'_>; 2], EngineError> {
+        let (scratch, tokens) = (self.scratch(pass), pass.tokens());
         let place = |at: usize| scratch.view(tokens * at, tokens * QUERY_BYTES);
         Ok([place(QUERY_AT)?, place(MERGED_AT)?])
     }
@@ -654,37 +964,47 @@ impl NanoFeedForward {
         Ok(SPARSE_AT)
     }
 
-    /// Score the shortcut row and start the shared branch of the row at the
-    /// scratch start before the host routes, so the coordinator computes
-    /// while the experts are packed. The scores are read and checked before
-    /// the shared branch is queued. Only expand for the same layer may
-    /// follow. Every other product refuses until that call succeeds.
-    pub(super) fn route(&mut self, layer: usize) -> Result<Vec<Vec<f32>>, EngineError> {
+    /// Score the shortcut row and queue the shared branch of the row at the
+    /// scratch start behind it. The coordinator computes that branch while the
+    /// scores cross and the host picks the experts under `bias`. Return the
+    /// route and the latent row. Only expand for the same layer may follow.
+    /// Every other product refuses until that call succeeds.
+    pub(super) fn route(
+        &mut self,
+        layer: usize,
+        bias: &[f32],
+    ) -> Result<(GateRoute, Vec<f32>), EngineError> {
         let router = self
             .projections
             .get(&(layer, Projection::Router))
             .filter(|m| shaped(m, WIDTH, &ROUTER_ROWS))
             .ok_or("missing Nano product group")?;
-        let (up, down) = self
+        let [up, down] = self
             .blocks
             .get(&layer)
-            .filter(|(up, _)| up.rows == SHARED_ROWS)
+            .filter(|[up, _]| shaped(up, WIDTH, &[SHARED_ROWS]))
             .ok_or("no Nano projection for layer")?;
         if self.failed {
             return Err("invalid Nano product input".into());
         }
-        let (up, down) = (from_ref(up), from_ref(down));
         let arena = &self.arenas.buffers[0];
         let scores = Group::resolve(router, arena, &self.scratch, SHORTCUT_AT, ROUTER_AT)?;
         let up = Group::resolve(up, arena, &self.scratch, ROW_AT, SHARED_MID)?;
         let down = Group::resolve(down, arena, &self.scratch, SHARED_MID, SHARED_OUT)?;
         self.failed = true;
         scores.submit()?;
-        let outputs = scores.read()?;
+        self.handoff.send(&scores.output)?;
         up.submit()?;
         down.submit()?;
+        let words = finite(self.handoff.take(scores.output.len())?);
+        let words = words.ok_or("nonfinite Nano projection")?;
+        let (scores, latent) = words
+            .split_at_checked(ROUTER_ROWS[0] as usize)
+            .ok_or("missing Nano scores")?;
+        let route = expert_route(scores, bias).ok_or("invalid Nano route")?;
+        let latent = latent.to_vec();
         self.staged = Some((layer, Projection::Router));
-        Ok(outputs)
+        Ok((route, latent))
     }
 
     /// Where the reduced latent row goes between route and expand. The shared
@@ -710,9 +1030,15 @@ impl NanoFeedForward {
         Ok([SHARED_OUT, EXPANDED_AT])
     }
 
-    /// Project the row at the scratch start to the vocabulary and wait for
-    /// the scores. The row stays in place.
-    pub(super) fn logits(&mut self) -> Result<Vec<f32>, EngineError> {
+    /// Where [`Self::queue_scores`] leaves its row, as a buffer that must not outlive this one.
+    pub(super) fn scores(&self) -> Result<DeviceBuffer, EngineError> {
+        let bytes = 4 * tenta_core_types::ModelShape::nemochonk_nano().vocabulary;
+        Ok(self.scratch.alias(ROW_BYTES, bytes)?)
+    }
+
+    /// Project the row at the scratch start to the vocabulary and leave the
+    /// scores there. A nonfinite value of the row reaches every score.
+    pub(super) fn queue_scores(&mut self) -> Result<(), EngineError> {
         let model = tenta_core_types::ModelShape::nemochonk_nano();
         let matrices = self
             .projections
@@ -726,19 +1052,17 @@ impl NanoFeedForward {
         let group = Group::resolve(matrices, arena, &self.scratch, ROW_AT, ROW_BYTES)?;
         self.failed = true;
         group.submit()?;
-        let scores = group.read()?.pop().ok_or("missing Nano products")?;
         self.failed = false;
-        Ok(scores)
+        Ok(())
     }
 
     /// Queue both products of the row at the scratch start and return the
     /// scratch offset of the result.
     pub(super) fn dense(&mut self, layer: usize) -> Result<usize, EngineError> {
-        let (up, down) = self
+        let [up, down] = self
             .blocks
             .get(&layer)
             .ok_or("no Nano projection for layer")?;
-        let (up, down) = (from_ref(up), from_ref(down));
         let arena = &self.arenas.buffers[0];
         if self.failed || !Arc::ptr_eq(arena.card(), self.scratch.card()) {
             return Err("invalid Nano feed-forward input".into());
@@ -769,5 +1093,39 @@ impl Drop for NanoFeedForward {
         if self.failed {
             let _ = self.scratch.card().synchronize();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_launch_takes_the_matrices_of_one_encoding() {
+        let member = |matrix, first, row| Member { matrix, first, row };
+        let gdp =
+            |codes: [u32; 6]| alike(&std::array::from_fn::<_, 6, _>(|i| (codes[i], GDP_ROWS[i])));
+        let one = [
+            member(0, 0, 0),
+            member(1, 3072, 3072),
+            member(2, 12288, 12288),
+            member(3, 16896, 16896),
+            member(4, 16968, 16968),
+            member(5, 16992, 16992),
+        ];
+        assert_eq!(gdp([8; 6]), [one.to_vec()]);
+        assert_eq!(
+            gdp([14, 14, 8, 14, 0, 8]),
+            [
+                vec![
+                    member(0, 0, 0),
+                    member(1, 3072, 3072),
+                    member(3, 12288, 16896)
+                ],
+                vec![member(2, 0, 12288), member(5, 4608, 16992)],
+                vec![member(4, 0, 16968)],
+            ]
+        );
+        assert_eq!(alike(&[(8, 4); MOST_PARTS + 1]).len(), 2);
     }
 }

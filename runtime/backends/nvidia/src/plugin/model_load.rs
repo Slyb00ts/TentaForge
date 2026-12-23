@@ -52,7 +52,7 @@ use tenta_execution_artifact::{
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
 /// recurrence-and-attention schedule.
-pub(crate) const PROFILE_NAMES: [&str; 16] = [
+pub(crate) const PROFILE_NAMES: [&str; 17] = [
     "amd-qwen38-mxfp4",
     "amd-qwen36-nvfp4",
     "amd-qwen38-mixed",
@@ -69,6 +69,7 @@ pub(crate) const PROFILE_NAMES: [&str; 16] = [
     NVIDIA_STREAM_PROFILE,
     NVIDIA_VOXCPM2_PROFILE,
     NVIDIA_MUSE_GLIMMER_PROFILE,
+    NVIDIA_NANO_PROFILE,
 ];
 
 /// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
@@ -129,6 +130,14 @@ pub(crate) const NVIDIA_STREAM_PROFILE: &str = tenta_execution_artifact::ROUTED_
 /// placement rule's places (the `F32` vectors and convolutions, the `F16` planes, the Q8 step products and the release's own
 /// `Q8_0` blocks), run by `crate::voxcpm2`'s engine under schedule class 6 and spoken through group 51.
 pub(crate) const NVIDIA_VOXCPM2_PROFILE: &str = tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
+
+/// **NemoChonk Nano's resident profile**: its matrices as their file stores them, run by the engine of `plugin::nano` under
+/// schedule class 7.
+pub(crate) const NVIDIA_NANO_PROFILE: &str = tenta_execution_artifact::NEMOCHONK_PROFILE_NAME;
+
+/// The destinations [`NVIDIA_NANO_PROFILE`] stores, each read by `emitter::kernels::nano_product`: `F32`, `BF16`, `Q8_0`,
+/// `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS` and MXFP4.
+const NANO_DESTINATIONS: [u32; 14] = [0, 1, 9, 3, 120, 4, 148, 150, 154, 158, 156, 152, 132, 180];
 
 /// The one version of [`NVIDIA_STREAM_PROFILE`] the stream engine runs.
 pub(crate) const NVIDIA_STREAM_PROFILE_VERSION: u32 = 3;
@@ -203,6 +212,9 @@ pub(crate) const COMPUTED_DESTINATIONS: [(u32, &str); 13] = [
 /// The schedule class the mixed engine is cut for: the recurrence-and-attention model.
 pub(crate) const MIXED_SCHEDULE_CLASS: u32 = 1;
 
+/// The schedule class of NemoChonk Nano, which only its own profile carries.
+pub(crate) const NANO_SCHEDULE_CLASS: u32 = 7;
+
 /// The schedule class of the dense engine.
 pub(crate) const NVIDIA_DENSE_SCHEDULE_CLASS: u32 = 0;
 
@@ -218,6 +230,8 @@ pub(crate) fn schedule_class_of(profile: &ResidentProfile) -> u32 {
         tenta_execution_artifact::STREAM_SCHEDULE_CLASS
     } else if profile.name == NVIDIA_VOXCPM2_PROFILE {
         tenta_execution_artifact::VOX_SCHEDULE_CLASS
+    } else if profile.name == NVIDIA_NANO_PROFILE {
+        NANO_SCHEDULE_CLASS
     } else {
         MIXED_SCHEDULE_CLASS
     }
@@ -254,6 +268,7 @@ pub(crate) fn computes_in(name: &str, code: u32) -> bool {
         || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
         || (name == NVIDIA_STREAM_PROFILE && code == tenta_execution_artifact::STREAM_GGUF_Q8_0)
+        || (name == NVIDIA_NANO_PROFILE && NANO_DESTINATIONS.contains(&code))
         || (name == NVIDIA_VOXCPM2_PROFILE
             && (code == tenta_execution_artifact::VOX_Q8_0
                 || code == tenta_execution_artifact::VOX_Q4_0))
@@ -485,6 +500,7 @@ pub(crate) fn admit_manifest(
             || (tensor.encoding == tenta_execution_artifact::VISION_PLANE_ENCODING
                 && profile.name != NVIDIA_VISION_PROFILE
                 && profile.name != NVIDIA_GEMMA4_PROFILE
+                && profile.name != NVIDIA_NANO_PROFILE
                 && profile.name != NVIDIA_STREAM_PROFILE)
     }) {
         return Err(NvidiaRefusal::NotComputed(format!(
@@ -498,8 +514,12 @@ pub(crate) fn admit_manifest(
             "a voice's nominal shape declares no recurrence".to_owned(),
         ));
     }
-    let engine = engine_shape(&snapshot.shape)
-        .map_err(|refusal| NvidiaRefusal::NotComputed(refusal.to_string()))?;
+    let engine = if profile.name == NVIDIA_NANO_PROFILE {
+        crate::plugin::nano::engine_shape(&snapshot.shape)
+    } else {
+        engine_shape(&snapshot.shape)
+    }
+    .map_err(|refusal| NvidiaRefusal::NotComputed(refusal.to_string()))?;
     let recurrence_free = voice
         || profile.name == NVIDIA_DENSE_PROFILE_NAME
         || profile.name == NVIDIA_GEMMA4_PROFILE
@@ -941,6 +961,12 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             .is_some_and(|profile| profile.name == NVIDIA_VOXCPM2_PROFILE)
     }
 
+    /// Whether the load's profile is NemoChonk Nano's ([`NVIDIA_NANO_PROFILE`]).
+    pub(crate) fn runs_nano(&self) -> bool {
+        self.profile
+            .is_some_and(|profile| profile.name == NVIDIA_NANO_PROFILE)
+    }
+
     /// Whether the load's profile is the gated-residual routed family's ([`NVIDIA_STREAM_PROFILE`]), the `Stream` engine's.
     pub(crate) fn runs_stream(&self) -> bool {
         self.profile
@@ -1281,8 +1307,15 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
         Ok(())
     }
 
-    /// The metadata, decoded against the manifest and the load's own snapshot.
-    fn decode_metadata(&self) -> NvidiaResult<ResidentMetadata> {
+    /// **The written metadata and the context that authenticates it**: the load's profile, its manifest and the source and
+    /// binding its snapshot and manifest name.
+    ///
+    /// # Errors
+    /// Metadata that is not all written, or as `read`.
+    pub(crate) fn with_metadata<T>(
+        &self,
+        read: impl FnOnce(&ResidentMetadataContext<'_>, &[u8]) -> NvidiaResult<T>,
+    ) -> NvidiaResult<T> {
         if self.metadata.is_empty() || !self.metadata_written.covers(0, self.metadata.len() as u64)
         {
             return Err(NvidiaRefusal::ModelManifest(format!(
@@ -1306,19 +1339,24 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             version: self.manifest.binding_schema_version,
             hash: self.manifest.binding_schema_hash.clone(),
         };
-        let metadata = ResidentMetadata::decode(
-            &self.metadata,
-            &ResidentMetadataContext {
-                profile: self.profile.ok_or_else(|| {
-                    NvidiaRefusal::NotComputed("a drafter image has no resident profile".to_owned())
-                })?,
-                manifest: Some(&self.manifest),
-                admitted_source: &admitted_source,
-                expected_model_snapshot: &expected_snapshot,
-                expected_binding_schema: &expected_binding_schema,
-            },
-        )
-        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+        let context = ResidentMetadataContext {
+            profile: self.profile.ok_or_else(|| {
+                NvidiaRefusal::NotComputed("a drafter image has no resident profile".to_owned())
+            })?,
+            manifest: Some(&self.manifest),
+            admitted_source: &admitted_source,
+            expected_model_snapshot: &expected_snapshot,
+            expected_binding_schema: &expected_binding_schema,
+        };
+        read(&context, &self.metadata)
+    }
+
+    /// The metadata, decoded against the manifest and the load's own snapshot.
+    fn decode_metadata(&self) -> NvidiaResult<ResidentMetadata> {
+        let metadata = self.with_metadata(|context, metadata| {
+            ResidentMetadata::decode(metadata, context)
+                .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))
+        })?;
         // the resident metadata states no suppressed tokens (ABI 85): they are the load snapshot's alone
         let mut decoded = shape_repr(&metadata.shape);
         decoded.suppressed = self.snapshot.shape.suppressed;

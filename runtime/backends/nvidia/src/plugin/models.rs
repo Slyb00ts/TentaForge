@@ -170,6 +170,30 @@ struct LoadRecord {
     streams: bool,
     /// The engine cut at the load's first weights write, and the placing of its writes; `None` before it.
     streamed: Option<Streamed>,
+    /// NemoChonk Nano's load, whose upload takes every chunk past the metadata; `None` for every other model.
+    nano: Option<crate::plugin::nano::CudaNanoLoad>,
+}
+
+impl LoadRecord {
+    /// One chunk past the metadata of NemoChonk Nano's load.
+    fn put_nano(
+        &mut self,
+        workspace: &WorkspaceRecord,
+        (component, offset, bytes, hash): (u32, u64, &[u8], ContentHashRepr),
+    ) -> NvidiaResult<()> {
+        let hash = hash
+            .to_hash()
+            .map_err(|_| NvidiaRefusal::ArtifactHashMismatch)?;
+        let (Some(session), Some(nano)) = (self.session.as_ref(), self.nano.as_mut()) else {
+            return Err(NvidiaRefusal::ModelLoadPoisoned);
+        };
+        nano.put(
+            session,
+            &self.card,
+            &workspace.limits,
+            (component, offset, bytes, &hash),
+        )
+    }
 }
 
 /// **A load's engine cut at its first weights write**, its writes placed into it as they arrive.
@@ -245,6 +269,8 @@ struct ModelRecord {
     /// prefix may end on (ADR-0052 amendment), the engine's [`StepEngine::prompt_cut_grid`], zero (none) for every model but
     /// Gemma 4's program.
     prompt_pass: crate::plugin::precision::PromptPassAnswer,
+    /// What NemoChonk Nano holds, for its ledger; `None` for every other model.
+    nano: Option<crate::plugin::nano::NanoHolding>,
 }
 
 /// A sealed DFlash drafter: its shape and its whole image, read out of the arena (which is given back) into host
@@ -1490,6 +1516,9 @@ impl Models {
         let integrated = device.card.info().integrated;
         // every one-card engine (Gemma 4's program included) places its weights as they arrive, its arena its constants
         // alone; a drafter, a voice and a load spanned over cards keep a whole arena
+        let nano = admitted
+            .profile
+            .is_some_and(|profile| profile.name == crate::plugin::model_load::NVIDIA_NANO_PROFILE);
         let streams = !drafter
             && !voice
             && admitted
@@ -1513,6 +1542,12 @@ impl Models {
                     attention_accumulate: None,
                 },
                 0,
+                false,
+            )
+        } else if nano {
+            (
+                crate::plugin::nano::limits(policy)?,
+                policy.selected_context,
                 false,
             )
         } else if drafter {
@@ -1553,7 +1588,14 @@ impl Models {
         };
         let arena_len =
             usize::try_from(admitted.arena_bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
-        let arena = if streams {
+        let arena = if nano {
+            // its upload holds every span: the session keeps the metadata alone
+            DeviceArena::Constants(SpanBytes {
+                base: 0,
+                bytes: Vec::new(),
+                arena_len: admitted.arena_bytes,
+            })
+        } else if streams {
             let (base, length) = span_of(&admitted.manifest, CONSTANTS_SPAN_ORDINAL)?;
             DeviceArena::Constants(SpanBytes {
                 base,
@@ -1631,6 +1673,7 @@ impl Models {
                 activation,
                 streams,
                 streamed: None,
+                nano: nano.then(crate::plugin::nano::CudaNanoLoad::default),
             },
         );
         self.workspaces.insert(
@@ -1698,6 +1741,19 @@ impl Models {
             .get_mut(&load.0.raw)
             .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
         let weights = component == tenta_execution_artifact::COMPONENT_WEIGHTS;
+        if component != tenta_execution_artifact::COMPONENT_METADATA && record.nano.is_some() {
+            let taken = workspaces
+                .get(&workspace_raw)
+                .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))
+                .and_then(|workspace| record.put_nano(workspace, chunk));
+            record.chunked = true;
+            if taken.is_err() {
+                record.session = None;
+                record.nano = None;
+                record.state = LoadState::Poisoned;
+            }
+            return taken;
+        }
         // a load that places its weights as they arrive cuts its engine at its first weights write
         let cut = if weights && record.streams && record.streamed.is_none() {
             workspaces
@@ -1784,6 +1840,9 @@ impl Models {
             .take()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
         record.state = LoadState::Poisoned;
+        if let Some(nano) = record.nano.take() {
+            return self.seal_nano(device, load, session, nano);
+        }
         let streamed = record.streamed.take();
         let streams = record.streams;
         let tensor = record.tensor.take();
@@ -2053,6 +2112,8 @@ impl Models {
                 | Resident::PostNorm(_)
                 | Resident::Whisper(_)
                 | Resident::VoxCpm2(_)
+                // its engine masks them itself
+                | Resident::Nano(_)
                 | Resident::Vision(_) => Ok(()),
             };
             set.map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
@@ -2252,6 +2313,7 @@ impl Models {
                     reuse_grid,
                     offered: planned_offered.unwrap_or(0),
                 },
+                nano: None,
             },
         );
         if let Some(record) = self.loads.get_mut(&load.0.raw) {
@@ -2261,6 +2323,92 @@ impl Models {
             };
         }
         Ok(ModelHandle::new(model_raw, generation))
+    }
+
+    /// [`Self::seal_model`] of NemoChonk Nano: its upload binds the engine, whose one seat holds its cache whole.
+    fn seal_nano(
+        &mut self,
+        device: &ModelDevice,
+        load: ModelLoadHandle,
+        session: NvidiaModelLoad<DeviceArena>,
+        nano: crate::plugin::nano::CudaNanoLoad,
+    ) -> NvidiaResult<ModelHandle> {
+        let record = self
+            .loads
+            .get(&load.0.raw)
+            .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
+        let (workspace_raw, security) = (record.workspace, record.security);
+        let (one_budget, account_cap) = (record.one_budget, record.account_cap);
+        let workspace = self
+            .workspaces
+            .get(&workspace_raw)
+            .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
+        let (limits, policy) = (workspace.limits, workspace.policy);
+        // the pool kind and the plan's accounting are one statement (ABI 50)
+        if one_budget != (policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET) {
+            return Err(NvidiaRefusal::NotComputed(
+                "the plan's pool-accounting (role 18) and the workspace's pool kind name different accountings"
+                    .to_owned(),
+            ));
+        }
+        let shape = crate::plugin::nano::engine_shape(&session.snapshot().shape)?;
+        let suppressed = session.snapshot().shape.suppressed;
+        let engine = nano.finish(session.manifest(), &limits, suppressed.ids())?;
+        let held = *engine.held();
+        let (served, _) = crate::plugin::span::served_for_seal(
+            NvidiaResidentEngine::Nano(Box::new(engine)),
+            &shape,
+            (&limits, (policy.prefill_chunk_tokens, None)),
+            one_budget.then_some(policy.pool_value),
+            None,
+            account_cap,
+            None,
+        )?;
+        let model_raw = self.raw();
+        if let Some(workspace) = self.workspaces.get_mut(&workspace_raw) {
+            workspace.model = Some(model_raw);
+        }
+        self.models.insert(
+            model_raw,
+            ModelRecord {
+                dev: device.clone(),
+                shape,
+                limits,
+                weights: held.weights,
+                served: ServedCell::new(served),
+                workspace: workspace_raw,
+                security,
+                state: crate::emitter::kernels::recurrence::StateFormat::F32,
+                half_prompt: false,
+                kv_e4m3: true,
+                weight_copy: 0,
+                one_budget,
+                kv_host_store: None,
+                kv_disk_store: None,
+                names_verify_lanes: true,
+                move_pool: None,
+                account_cap,
+                exchange_wire: None,
+                tower: false,
+                activation: None,
+                activations: crate::plugin::precision::ActivationChoice::Fixed,
+                bf16_activations: false,
+                accumulate: None,
+                prompt_pass: crate::plugin::precision::PromptPassAnswer {
+                    pass: policy.prefill_chunk_tokens,
+                    reuse_grid: 0,
+                    offered: 0,
+                },
+                nano: Some(held),
+            },
+        );
+        if let Some(record) = self.loads.get_mut(&load.0.raw) {
+            record.state = LoadState::Sealed {
+                model: model_raw,
+                released: false,
+            };
+        }
+        Ok(ModelHandle::new(model_raw, device.generation))
     }
 
     /// `span_tensor` (group 25): the load runs as a tensor group over the ranks' cards, declared once, before its
@@ -2287,6 +2435,12 @@ impl Models {
             .session
             .as_ref()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+        if session.runs_nano() {
+            return Err(NvidiaRefusal::NotComputed(
+                "NemoChonk Nano runs whole on one card: a tensor group of it has no road here"
+                    .to_owned(),
+            ));
+        }
         // Gemma 4's and Muse Glimmer's programs are the dense engine's: their groups cut their ranks by the same residency
         // model of the manifest
         let dense = session.runs_dense() || session.runs_gemma4() || session.runs_muse_glimmer();
@@ -2436,6 +2590,16 @@ impl Models {
         let record = self.load_record(device, load, context, GroupFunction::SetPrecisionPlan)?;
         if record.chunked || !matches!(record.state, LoadState::Loading) {
             return Err(NvidiaRefusal::LifecycleOutOfOrder);
+        }
+        if let Some(nano) = record.nano.as_mut() {
+            let answers = match crate::plugin::nano::resolve_plan(plan) {
+                Ok(answers) => answers,
+                Err(why) => return Ok(Err(why)),
+            };
+            nano.plan(plan, &answers);
+            record.one_budget = crate::plugin::precision::one_budget(plan);
+            record.account_cap = crate::plugin::precision::account_cap(plan);
+            return Ok(Ok(answers));
         }
         // **Gemma 4's program takes no disk tier below the card, and an E4M3 cache on a card the backend builds** (ADR-0016
         // amendment of 2026-12-02; the coordinator's ruling of 2026-12-03 on role 21; the host store, role 19, taken since
@@ -3042,6 +3206,17 @@ impl Models {
             record.tower,
             record.state.bytes(),
         ))
+    }
+
+    /// What the model a seat names holds where it is NemoChonk Nano.
+    pub(crate) fn nano_holding(
+        &mut self,
+        device: &ModelDevice,
+        seat: &SeatContextRepr,
+    ) -> NvidiaResult<Option<crate::plugin::nano::NanoHolding>> {
+        Ok(self
+            .seat_model(device, seat, GroupFunction::GetPlacementLedger)?
+            .nano)
     }
 
     /// The cell of the served model a seat names.
