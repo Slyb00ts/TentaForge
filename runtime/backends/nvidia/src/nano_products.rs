@@ -8,6 +8,7 @@ use super::NanoArenas;
 use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
+use crate::emitter::kernels::nemochonk::int8::Int8Weights;
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
 use crate::nano_sparse::normalize;
@@ -359,10 +360,11 @@ pub struct NanoFeedForward {
     projections: BTreeMap<(usize, Projection), Matrices>,
     /// The up and down projections of a dense or shared branch.
     blocks: BTreeMap<usize, [Matrices; 2]>,
+    /// Dropped before the two buffers below: it waits for its copy, which reads them.
+    handoff: RouterHandoff,
     scratch: DeviceBuffer,
     block: block::Block,
     norms: norms::Norms,
-    handoff: RouterHandoff,
     arenas: Arc<NanoArenas>,
     staged: Option<(usize, Projection)>,
     failed: bool,
@@ -371,11 +373,6 @@ pub struct NanoFeedForward {
 /// The encodings of a float matrix, as ggml numbers them.
 const FLOAT32: u32 = 0;
 const BF16: u32 = 30;
-
-/// Whether the INT8 programs read a matrix of this encoding: `Q8_0`.
-const fn reads_codes(code: u32) -> bool {
-    code == 8
-}
 
 fn host_size(n: u64) -> Result<usize, EngineError> {
     usize::try_from(n).map_err(|_| EngineError::from("Nano size exceeds the host address space"))
@@ -481,11 +478,11 @@ impl NanoFeedForward {
                 None
             };
             let shape = [code, cols as u32, rows as u32];
-            let coded = if codes && reads_codes(code) {
-                let class = (cols, up);
+            let coded = if let Some(weights) = Int8Weights::of(code).filter(|_| codes) {
+                let class = (weights, cols, up);
                 if let std::collections::btree_map::Entry::Vacant(slot) = coded.entry(class) {
-                    let columns = cols as u32;
-                    slot.insert(block::coded_programs(card, target, &modules, columns, up)?);
+                    let shape = (weights, cols as u32);
+                    slot.insert(block::coded_programs(card, target, &modules, shape, up)?);
                 }
                 coded.get(&class).cloned()
             } else {
@@ -610,7 +607,7 @@ impl NanoFeedForward {
                 && names.iter().all(|name| {
                     let tensor = manifest.tensors.iter().find(|t| &t.name == name);
                     let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
-                    shape.is_some_and(|g| reads_codes(g.ggml_type))
+                    shape.is_some_and(|g| Int8Weights::of(g.ggml_type).is_some())
                 });
             let [up, down] = names;
             let up = product(up, true, codes)?;

@@ -1,18 +1,135 @@
 // =============================================================================
 // File: tests.rs
-// Description: The INT8 prompt products as text, and on a card against their definition, in every tile and a row alone.
+// Description: The INT8 prompt products as text and against their definition, block by block on the host.
 // Example: cargo test -p tenta-backend-nvidia --features nvidia nemochonk::int8
 // =============================================================================
 
 use super::*;
+use definition::{Group, answer, blocks, coded, groups, table};
+use interpreter::{Memory, run};
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod card;
+mod definition;
+mod interpreter;
 
 const TARGETS: [Target; 3] = [Target::Sm86, Target::Sm89, Target::Sm121a];
-const DENSE: [Int8Form; 4] = [
-    Int8Form::Dense { tiles: 2 },
-    Int8Form::Dense { tiles: 4 },
-    Int8Form::Dense { tiles: 8 },
-    Int8Form::Dense { tiles: 16 },
+const TILES: [u32; 4] = [2, 4, 8, 16];
+const ALL: [Int8Weights; 12] = [
+    Int8Weights::Q8_0,
+    Int8Weights::Mxfp4,
+    Int8Weights::Q6K,
+    Int8Weights::Q5K,
+    Int8Weights::Q4K,
+    Int8Weights::Iq4Xs,
+    Int8Weights::Iq3S,
+    Int8Weights::Iq3Xxs,
+    Int8Weights::Iq2S,
+    Int8Weights::Iq2Xs,
+    Int8Weights::Iq2Xxs,
+    Int8Weights::Iq1S,
 ];
+
+fn dense(weights: Int8Weights, tiles: u32) -> Int8Matrix {
+    let form = Int8Form::Dense { tiles };
+    Int8Matrix { weights, form }
+}
+
+fn routed(weights: Int8Weights) -> Int8Matrix {
+    let form = Int8Form::Routed;
+    Int8Matrix { weights, form }
+}
+
+/// Reproducible noise.
+struct Noise(u64);
+
+impl Noise {
+    fn new() -> Self {
+        Self(0x9e37_79b9_7f4a_7c15)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Activations of several magnitudes.
+    fn row(&mut self, values: usize) -> Vec<f32> {
+        let mut value = || {
+            let bits = self.next();
+            let unit = (bits >> 40) as f32 / (1 << 24) as f32 - 0.5;
+            unit * [0.01, 1.0, 1.0, 8.0][(bits & 3) as usize]
+        };
+        (0..values).map(|_| value()).collect()
+    }
+
+    /// Stored rows of `columns`: any bits for codes, signs and scale levels, and factors of a weight's magnitude. The
+    /// first unit holds the largest codes and scales, the second zeros.
+    fn matrix(&mut self, weights: Int8Weights, [rows, columns]: [usize; 2]) -> Vec<u8> {
+        // where a unit's own factor lies, and its length
+        let (factor, length) = match weights {
+            Int8Weights::Q8_0 => (0, 34),
+            Int8Weights::Mxfp4 => (0, 17),
+            Int8Weights::Q6K => (208, 210),
+            _ => (0, weights.unit()[1] as usize),
+        };
+        let bytes = rows * weights.stride(columns as u32).unwrap() as usize;
+        let mut bank: Vec<u8> = (0..bytes).map(|_| self.next() as u8).collect();
+        bank[..length].fill(0xff);
+        bank[length..2 * length].fill(0);
+        for unit in bank.chunks_exact_mut(length) {
+            let bits = self.next();
+            if weights == Int8Weights::Mxfp4 {
+                unit[0] = 118 + (bits % 9) as u8;
+                continue;
+            }
+            let value = 1e-4 + (bits % 977) as f32 * 1e-5;
+            let value = if bits >> 63 == 1 { -value } else { value };
+            let half = tenta_quant::f32_to_fp16(value).to_le_bytes();
+            unit[factor..factor + 2].copy_from_slice(&half);
+            if matches!(weights, Int8Weights::Q4K | Int8Weights::Q5K) {
+                // the factor of the minimums
+                let least = 1e-4 + (bits >> 20 & 1023) as f32 * 1e-5;
+                let half = tenta_quant::f32_to_fp16(least).to_le_bytes();
+                unit[2..4].copy_from_slice(&half);
+            }
+        }
+        bank
+    }
+}
+
+/// The codes of every row of a bank of `columns`.
+fn all_groups(weights: Int8Weights, bank: &[u8], columns: usize) -> Vec<Vec<Group>> {
+    let grid = weights.tabled().then(|| table(weights).split_off(4224));
+    bank.chunks_exact(weights.stride(columns as u32).unwrap() as usize)
+        .map(|row| groups(weights, row, grid.as_deref().unwrap_or_default()))
+        .collect()
+}
+
+/// Hold a line to the definition: every plain output to its bits, any NaN for a NaN, and a stored activation to a code
+/// and the device's exponential around the activation of the definition's sum.
+fn holds(line: &[u8], out: Int8Out, rows: &[Vec<Group>], token: &[f32], case: &str) {
+    let (token, n) = (blocks(token), rows.len());
+    for (r, row) in rows.iter().enumerate() {
+        let sum = answer(row, &token);
+        if out == Int8Out::Plain {
+            let own = f32::from_le_bytes(line.as_chunks::<4>().0[r]);
+            let same = own.to_bits() == sum.to_bits() || own.is_nan() && sum.is_nan();
+            assert!(same, "{case} row {r}: {own} for {sum}");
+            continue;
+        }
+        let scale = f32::from_le_bytes(line[n..].as_chunks::<4>().0[r / 32]);
+        let own = f32::from(line[int8_place(r)].cast_signed()) * scale;
+        let up = (16. * (sum.max(0.) / 16.).tanh()).powi(2);
+        let slack = 0.51 * scale + 1e-5 + 1e-4 * up;
+        assert!(
+            (own - up).abs() <= slack,
+            "{case} row {r}: {own} {up} {scale}"
+        );
+    }
+}
 
 #[test]
 fn a_lane_finds_its_columns_side_by_side() {
@@ -28,49 +145,98 @@ fn a_lane_finds_its_columns_side_by_side() {
     assert!(places.into_iter().eq(0..128));
 }
 
+/// The definition's codes times its scales are the values that the registry decodes.
+#[test]
+fn the_codes_and_scales_are_the_files_own_values() {
+    use tenta_quant::{
+        BlockDecodeBudget, BlockDecodeLimits, BlockInput, NumericRegistry, RegisteredSemanticRef,
+        ScalarByteOrder, decode_block, standard_alias,
+    };
+    let registry = NumericRegistry::with_standard_formats().unwrap();
+    for (weights, name) in [
+        (Int8Weights::Q6K, "gguf-q6-k"),
+        (Int8Weights::Q5K, "gguf-q5-k"),
+        (Int8Weights::Q4K, "gguf-q4-k"),
+        (Int8Weights::Iq4Xs, "gguf-iq4-xs"),
+        (Int8Weights::Iq3S, "gguf-iq3-s"),
+        (Int8Weights::Iq3Xxs, "gguf-iq3-xxs"),
+        (Int8Weights::Iq2S, "gguf-iq2-s"),
+        (Int8Weights::Iq2Xs, "gguf-iq2-xs"),
+        (Int8Weights::Iq2Xxs, "gguf-iq2-xxs"),
+        (Int8Weights::Iq1S, "gguf-iq1-s"),
+    ] {
+        let id = standard_alias(&registry, name).unwrap();
+        let storage = RegisteredSemanticRef::of(registry.resolve(&id).unwrap()).unwrap();
+        let bank = Noise::new().matrix(weights, [16, 256]);
+        let size = weights.unit()[1] as usize;
+        for (unit, own) in bank.chunks_exact(size).zip(all_groups(weights, &bank, 256)) {
+            let mut values = [0; 256];
+            let mut budget = BlockDecodeBudget::new(BlockDecodeLimits {
+                blocks: 1,
+                input_bytes: size as u64,
+                output_elements: 256,
+            });
+            let input = BlockInput {
+                bytes: unit,
+                offset: 0,
+                order: ScalarByteOrder::Little,
+            };
+            decode_block(&registry, &storage, input, &mut values, &mut budget).unwrap();
+            let own = own.iter().flat_map(|(codes, scale, least)| {
+                codes.iter().map(move |&code| code as f32 * scale - least)
+            });
+            for (i, (own, value)) in own.zip(values.map(f32::from_bits)).enumerate() {
+                assert!(own == value, "{name} column {i}: {own} for {value}");
+            }
+        }
+    }
+}
+
 #[test]
 fn every_program_runs_on_the_matrix_unit_without_local_memory() {
     for target in TARGETS {
-        for (matrix, columns) in [
-            (DENSE[0], 3072),
-            (DENSE[1], 1536),
-            (DENSE[2], 12288),
-            (DENSE[3], 3072),
-            (Int8Form::Routed, 768),
-            (Int8Form::Routed, 4096),
-        ] {
-            for out in [Int8Out::Plain, Int8Out::Activated] {
-                let kernel = int8_product(target, matrix, columns, out).unwrap();
-                let bounds = kernel.descriptor.bounds;
-                assert_eq!(bounds.max_local_bytes, 0);
-                let shared = [bounds.static_shared_bytes, bounds.max_dynamic_shared_bytes];
-                assert_eq!(shared, matrix.shared());
-                assert!(
-                    kernel
-                        .image
-                        .text()
-                        .contains("m16n8k32.row.col.s32.s8.s8.s32")
-                );
+        for weights in ALL {
+            let matrices = TILES.map(|tiles| (dense(weights, tiles), 3072));
+            let banks = [768, 4096].map(|columns| (routed(weights), columns));
+            for (matrix, columns) in matrices.into_iter().chain(banks) {
+                if matrix.form.tiles() > weights.widest(target) {
+                    assert!(int8_product(target, matrix, columns, Int8Out::Plain).is_err());
+                    continue;
+                }
+                for out in [Int8Out::Plain, Int8Out::Activated] {
+                    let kernel = int8_product(target, matrix, columns, out).unwrap();
+                    let bounds = kernel.descriptor.bounds;
+                    assert_eq!(bounds.max_local_bytes, 0);
+                    let shared = [bounds.static_shared_bytes, bounds.max_dynamic_shared_bytes];
+                    assert_eq!(shared, matrix.shared());
+                    assert!(shared[0] + shared[1] <= 96 << 10, "{matrix:?} {shared:?}");
+                    let text = kernel.image.text();
+                    assert!(text.contains(".row.col.s32.s8.s8.s32"));
+                }
             }
         }
         int8_rows(target).unwrap();
     }
     for columns in [0, 128, 260, 1 << 17] {
-        assert!(int8_product(Target::Sm121a, DENSE[0], columns, Int8Out::Plain).is_err());
+        for weights in ALL {
+            let program = int8_product(Target::Sm121a, dense(weights, 2), columns, Int8Out::Plain);
+            assert!(program.is_err());
+        }
     }
 }
 
 #[test]
 fn a_launch_covers_every_row_and_token_once() {
-    for tiles in [2, 4, 8, 16] {
+    let weights = Int8Weights::Q6K;
+    for tiles in TILES {
         for (rows, tokens) in [(16, 1), (72, 17), (4608, 1024), (3072, 65)] {
-            let grid = int8_dense_grid(tiles, Int8Out::Plain, [rows, tokens]);
+            let grid = int8_dense_grid(weights, tiles, Int8Out::Plain, [rows, tokens]);
             let grid = grid.unwrap().grid;
             assert_eq!(grid, [tokens.div_ceil(8 * tiles), rows.div_ceil(64), 1]);
         }
-        assert!(int8_dense_grid(tiles, Int8Out::Plain, [15, 4]).is_none());
-        assert!(int8_dense_grid(tiles, Int8Out::Plain, [16, 0]).is_none());
-        assert!(int8_dense_grid(tiles, Int8Out::Activated, [72, 4]).is_none());
+        assert!(int8_dense_grid(weights, tiles, Int8Out::Plain, [15, 4]).is_none());
+        assert!(int8_dense_grid(weights, tiles, Int8Out::Plain, [16, 0]).is_none());
+        assert!(int8_dense_grid(weights, tiles, Int8Out::Activated, [72, 4]).is_none());
         let wide = 8 * tiles as usize;
         assert_eq!(
             [1, wide, wide + 1].map(|n| int8_dense_tokens(tiles, n)),
@@ -86,6 +252,7 @@ fn a_launch_covers_every_row_and_token_once() {
 
 #[test]
 fn a_tile_names_its_matrix_its_rows_and_its_lines() {
+    let weights = Int8Weights::Mxfp4;
     let (shape, matrix) = ([768, 4096], 768 / 32 * 17 * 4096);
     let jobs: Vec<_> = (0..40).map(|i| (3, i)).chain([(1, 7)]).collect();
     let header = int8_header(&jobs);
@@ -95,7 +262,8 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
     let at = header + 4096;
     let bank = 4 * matrix as u64;
     let up = Int8Out::Activated;
-    let launch = int8_descriptors(shape, bank, &jobs, up, at, [input, output], &mut bytes);
+    let sizes = [input, output];
+    let launch = int8_descriptors((weights, shape), bank, &jobs, up, at, sizes, &mut bytes);
     assert_eq!(launch.unwrap().grid, [8, 3, 1]);
     let words: Vec<_> = bytes
         .as_chunks::<4>()
@@ -116,7 +284,7 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
     // A lane past the last token reads the last one.
     assert!(tiles[2][4..].iter().all(|&row| row == at + 7 * 864));
     let mut refuse = |jobs: &[(usize, usize)], at, sizes| {
-        int8_descriptors(shape, bank, jobs, up, at, sizes, &mut bytes).is_none()
+        int8_descriptors((weights, shape), bank, jobs, up, at, sizes, &mut bytes).is_none()
     };
     assert!(refuse(&jobs, header - 16, [input, output]));
     assert!(refuse(&jobs, at + 8, [input, output]));
@@ -127,357 +295,130 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
     assert!(refuse(&far, at, [input, output]));
 }
 
-/// Hardware runs. Every other GPU process of the card must be stopped first.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-mod card {
-    use super::*;
-    use crate::driver::{Arg, Card, DeviceBuffer, Driver, LoadedKernel, ModuleMap};
-    use std::sync::Arc;
-    use tenta_quant::{f32_to_fp16, fp16_to_f32};
-
-    /// A stored matrix: its bytes and, for every block, its integer codes and its scale.
-    struct Matrix {
-        bytes: Vec<u8>,
-        codes: Vec<[i32; 32]>,
-        scales: Vec<f32>,
+/// A dense launch on the host. The rows behind the last token hold no number.
+fn dense_answer(
+    matrix: Int8Matrix,
+    out: Int8Out,
+    bank: &[u8],
+    [rows, columns]: [usize; 2],
+    x: &[f32],
+) -> Vec<u8> {
+    let Int8Form::Dense { tiles } = matrix.form else {
+        unreachable!()
+    };
+    let weights = matrix.weights;
+    let target = if tiles > weights.widest(Target::Sm121a) {
+        Target::Sm86
+    } else {
+        Target::Sm121a
+    };
+    let kernel = int8_product(target, matrix, columns as u32, out).unwrap();
+    let tokens = x.len() / columns;
+    let mut input = coded(x, columns);
+    let reads = int8_dense_tokens(tiles, tokens);
+    input.resize(reads * int8_row_bytes(columns), 0xff);
+    let mut memory = Memory::default();
+    let to = [bank.to_vec(), input, vec![0xa5; tokens * out.line(rows)]];
+    let [bank, input, to] = to.map(|data| memory.add(data));
+    let mut args = vec![bank, input, to, rows as u64, tokens as u64];
+    if weights.tabled() {
+        args.push(memory.add(table(weights)));
     }
+    let grid = int8_dense_grid(weights, tiles, out, [rows as u32, tokens as u32]);
+    run(&kernel, &grid.unwrap(), &args, &mut memory);
+    memory.bytes(to).to_vec()
+}
 
-    struct Bench {
-        card: Arc<Card>,
-        modules: ModuleMap,
-        target: Target,
-        seed: u64,
-    }
-
-    impl Bench {
-        fn open() -> Self {
-            let card = Driver::load().unwrap().open(0).unwrap();
-            let target = crate::engine::target_of(&card).unwrap();
-            Self {
-                card,
-                modules: ModuleMap::new(),
-                target,
-                seed: 0x9e37_79b9_7f4a_7c15,
-            }
-        }
-
-        fn next(&mut self) -> u64 {
-            self.seed ^= self.seed << 13;
-            self.seed ^= self.seed >> 7;
-            self.seed ^= self.seed << 17;
-            self.seed
-        }
-
-        fn row(&mut self, values: usize) -> Vec<f32> {
-            let mut value = || {
-                let bits = self.next();
-                let unit = (bits >> 40) as f32 / (1 << 24) as f32 - 0.5;
-                unit * [0.01, 1.0, 1.0, 8.0][(bits & 3) as usize]
-            };
-            (0..values).map(|_| value()).collect()
-        }
-
-        fn load(&self, kernel: &PtxKernel) -> Arc<LoadedKernel> {
-            let loaded = self
-                .modules
-                .load(&self.card, &kernel.descriptor, &kernel.image);
-            loaded.unwrap()
-        }
-
-        fn buffer(&self, bytes: &[u8]) -> DeviceBuffer {
-            let buffer = self.card.alloc(bytes.len()).unwrap();
-            buffer.write(bytes).unwrap();
-            buffer
-        }
-
-        /// Run with guard words around the output, which show a store outside it.
-        fn answer(
-            &self,
-            bytes: usize,
-            run: impl FnOnce(&crate::driver::DeviceView<'_>),
-        ) -> Vec<u8> {
-            let buffer = self.card.alloc(bytes + 512).unwrap();
-            buffer.fill(0xa5).unwrap();
-            run(&buffer.view(256, bytes).unwrap());
-            let mut read = vec![0; bytes + 512];
-            buffer.read(&mut read).unwrap();
-            assert!(
-                read[..256]
-                    .iter()
-                    .chain(&read[256 + bytes..])
-                    .all(|&b| b == 0xa5)
-            );
-            read[256..256 + bytes].to_vec()
-        }
-    }
-
-    /// A row's blocks as the definition has them: each one's codes and its scale.
-    fn blocks(row: &[f32]) -> Vec<([i32; 32], f32)> {
-        let block = |values: &[f32; 32]| {
-            let most = values.iter().fold(0f32, |most, v| most.max(v.abs()));
-            if most < 2f32.powi(-100) {
-                return ([0; 32], 0.);
-            }
-            let by = f64::from(127. / most);
-            let code = |v: f32| (f64::from(v) * by).round_ties_even() as i32;
-            (values.map(code), most / 127.)
-        };
-        row.as_chunks::<32>().0.iter().map(block).collect()
-    }
-
-    /// FP32 rows of `columns` as rows of codes.
-    fn coded(rows: &[f32], columns: usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for row in rows.chunks_exact(columns) {
-            let blocks = blocks(row);
-            let at = bytes.len();
-            bytes.resize(at + columns, 0);
-            for (i, code) in blocks.iter().flat_map(|block| block.0).enumerate() {
-                bytes[at + int8_place(i)] = (code as i8).cast_unsigned();
-            }
-            bytes.extend(blocks.iter().flat_map(|block| block.1.to_le_bytes()));
-        }
-        bytes
-    }
-
-    fn matrix(bench: &mut Bench, matrix: Int8Form, values: usize) -> Matrix {
-        let (mut bytes, mut codes, mut scales) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..values / 32 {
-            let bits = bench.next();
-            if let Int8Form::Dense { .. } = matrix {
-                let scale = f32_to_fp16(1e-4 + (bits % 977) as f32 * 1e-5);
-                let own: [i8; 32] = std::array::from_fn(|_| bench.next() as i8);
-                bytes.extend(scale.to_le_bytes());
-                bytes.extend(own.map(i8::cast_unsigned));
-                codes.push(own.map(i32::from));
-                scales.push(fp16_to_f32(scale));
-            } else {
-                let scale = 118 + (bits % 9) as u8;
-                let own: [u8; 16] = std::array::from_fn(|_| bench.next() as u8);
-                bytes.push(scale);
-                bytes.extend(own);
-                codes.push(std::array::from_fn(|i| {
-                    let code = usize::from(own[i % 16] >> (4 * (i / 16)));
-                    let value = [0, 1, 2, 3, 4, 6, 8, 12][code & 7];
-                    if code & 8 == 0 { value } else { -value }
-                }));
-                scales.push(2f32.powi(i32::from(scale) - 128));
-            }
-        }
-        Matrix {
-            bytes,
-            codes,
-            scales,
-        }
-    }
-
-    /// The definition's sum of row `r` of a matrix of `k` columns over one token.
-    fn sum(matrix: &Matrix, first: usize, token: &[([i32; 32], f32)]) -> f32 {
-        let own = matrix.codes[first..].iter().zip(&matrix.scales[first..]);
-        own.zip(token).fold(0f32, |sum, ((codes, w), (x, d))| {
-            let dot: i32 = codes.iter().zip(x).map(|(w, x)| w * x).sum();
-            (dot as f32).mul_add(w * d, sum)
-        })
-    }
-
-    /// Every plain output with the definition's bits, and a stored activation within a code and the device's exponential
-    /// of the activation of the definition's sum.
-    fn holds(
-        bytes: &[u8],
-        out: Int8Out,
-        x: &[f32],
-        (matrix, first): (&Matrix, usize),
-        [k, n]: [usize; 2],
-        case: &str,
-    ) {
-        for (t, line) in bytes.chunks_exact(out.line(n)).enumerate() {
-            let token = blocks(&x[t * k..][..k]);
-            for r in [0, 1, n / 2, n - 9, n - 1] {
-                let sum = sum(matrix, first + r * k / 32, &token);
-                if out == Int8Out::Plain {
-                    let own = f32::from_le_bytes(line.as_chunks::<4>().0[r]);
-                    assert_eq!(own.to_bits(), sum.to_bits(), "{case} token {t} row {r}");
-                    continue;
-                }
-                let scale = f32::from_le_bytes(line[n..].as_chunks::<4>().0[r / 32]);
-                let own = f32::from(line[int8_place(r)].cast_signed()) * scale;
-                let up = (16. * (sum.max(0.) / 16.).tanh()).powi(2);
-                let slack = 0.51 * scale + 1e-5 + 1e-4 * up;
-                assert!(
-                    (own - up).abs() <= slack,
-                    "{case} token {t} row {r}: {own} {up} {scale}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "opens card 0"]
-    fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
-        let mut bench = Bench::open();
-        for (k, n) in [
-            (768, 3072),
-            (1536, 72),
-            (3072, 224),
-            (4096, 16),
-            (12288, 130),
+#[test]
+fn a_dense_program_answers_the_definition_in_every_tile() {
+    for weights in ALL {
+        let mut noise = Noise::new();
+        // the last tile of rows begins inside the one before, and each row of eight starts elsewhere in a piece
+        for ([rows, columns], out) in [
+            ([72, 256], Int8Out::Plain),
+            ([30, 768], Int8Out::Plain),
+            ([128, 512], Int8Out::Activated),
         ] {
-            let weights = matrix(&mut bench, DENSE[0], n * k);
-            let bank = bench.buffer(&weights.bytes);
-            for (tokens, out) in [
-                (1, Int8Out::Plain),
-                (17, Int8Out::Plain),
-                (130, Int8Out::Plain),
-                (39, Int8Out::Activated),
-                (200, Int8Out::Activated),
-            ] {
-                if out == Int8Out::Activated && n % 128 != 0 {
-                    continue;
-                }
-                let x = bench.row(tokens * k);
-                // A tile may read behind the last token, where nothing is a number.
-                let mut rows = coded(&x, k);
-                let step = int8_row_bytes(k);
-                rows.resize(rows.len() + 128 * step, 0xff);
-                let input = bench.buffer(&rows);
-                let line = out.line(n);
-                let run = |matrix: Int8Form, first: usize, count: usize| {
-                    let Int8Form::Dense { tiles } = matrix else {
-                        unreachable!()
-                    };
-                    let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
-                    let module = bench.load(&kernel);
-                    let grid = int8_dense_grid(tiles, out, [n as u32, count as u32]).unwrap();
-                    let reads = int8_dense_tokens(tiles, count);
-                    let rows = input.view(first * step, reads * step).unwrap();
-                    bench.answer(count * line, |to| {
-                        assert!(int8_views(
-                            out,
-                            [bank.address(), rows.address(), to.address()]
-                        ));
-                        let args = [
-                            Arg::Ptr(&bank),
-                            Arg::View(&rows),
-                            Arg::View(to),
-                            Arg::U32(n as u32),
-                            Arg::U32(count as u32),
-                        ];
-                        module.launch(&grid, &args, None).unwrap();
-                    })
-                };
-                let case = format!("[{n}, {k}] over {tokens} {out:?}");
-                let answers = DENSE.map(|matrix| run(matrix, 0, tokens));
-                holds(&answers[0], out, &x, (&weights, 0), [k, n], &case);
-                for (answer, matrix) in answers.iter().zip(DENSE) {
-                    assert!(answer == &answers[0], "{case} {matrix:?}");
-                }
-                for t in [0, tokens / 2, tokens - 1] {
-                    let alone = run(DENSE[0], t, 1);
-                    assert!(
-                        alone == answers[0][t * line..][..line],
-                        "{case} token {t} alone"
-                    );
-                }
+            let bank = noise.matrix(weights, [rows, columns]);
+            let own = all_groups(weights, &bank, columns);
+            let tokens = 19;
+            let mut x = noise.row(tokens * columns);
+            x[..32].fill(0.);
+            x[columns + 32..columns + 64].fill(1e-38);
+            if out == Int8Out::Plain {
+                x[2 * columns + 40] = f32::NAN;
+                x[3 * columns + 100] = f32::NEG_INFINITY;
             }
+            let run = |tiles, x: &[f32]| {
+                dense_answer(dense(weights, tiles), out, &bank, [rows, columns], x)
+            };
+            let case = format!("{weights:?} [{rows}, {columns}]");
+            let first = run(2, &x);
+            for (t, line) in first.chunks_exact(out.line(rows)).enumerate() {
+                let token = &x[t * columns..][..columns];
+                holds(line, out, &own, token, &format!("{case} token {t}"));
+            }
+            for tiles in [4, weights.widest(Target::Sm86)] {
+                assert!(run(tiles, &x) == first, "{case} in tiles of {tiles}");
+            }
+            let last = (tokens - 1) * columns;
+            let alone = run(2, &x[last..]);
+            assert!(first.ends_with(&alone), "{case} alone");
         }
     }
+}
 
-    #[test]
-    #[ignore = "opens card 0"]
-    fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
-        let mut bench = Bench::open();
-        for (k, n, out) in [(768, 4096, Int8Out::Activated), (4096, 768, Int8Out::Plain)] {
-            let experts = 5;
-            let weights = matrix(&mut bench, Int8Form::Routed, experts * n * k);
-            let bank = bench.buffer(&weights.bytes);
-            let tokens = 37;
-            let x = bench.row(tokens * k);
-            let rows = coded(&x, k);
-            let line = out.line(n);
-            let kernel = int8_product(bench.target, Int8Form::Routed, k as u32, out).unwrap();
-            let module = bench.load(&kernel);
-            let run = |jobs: &[(usize, usize)], gap: usize| {
+#[test]
+fn a_routed_program_answers_the_definition_in_every_tile() {
+    for weights in ALL {
+        let mut noise = Noise::new();
+        for (columns, rows, out) in [(768, 512, Int8Out::Activated), (4096, 128, Int8Out::Plain)] {
+            let experts = 3;
+            let bank = noise.matrix(weights, [experts * rows, columns]);
+            let own = all_groups(weights, &bank, columns);
+            let x = noise.row(11 * columns);
+            let input = coded(&x, columns);
+            let kernel = int8_product(Target::Sm121a, routed(weights), columns as u32, out);
+            let kernel = kernel.unwrap();
+            let run = |jobs: &[(usize, usize)]| {
                 let header = int8_header(jobs);
-                let mut packet = vec![0; header + gap];
-                let shape = [k as u32, n as u32];
-                let sizes = [rows.len(), jobs.len() * line];
-                let at = header + gap;
-                let bytes = bank.len() as u64;
-                let grid =
-                    int8_descriptors(shape, bytes, jobs, out, at, sizes, &mut packet[..header]);
-                packet.extend(&rows);
-                let packet = bench.buffer(&packet);
-                bench.answer(sizes[1], |to| {
-                    let args = [
-                        Arg::Ptr(&bank),
-                        Arg::Ptr(&packet),
-                        Arg::View(to),
-                        Arg::U32(n as u32),
-                    ];
-                    module.launch(&grid.unwrap(), &args, None).unwrap();
-                })
-            };
-            // Tiles of 32, 5, 9, 1 and 17 tokens, so every token count of the loop runs.
-            let picks = [(4, 0..37), (0, 3..12), (2, 36..37), (1, 11..28)];
-            let jobs: Vec<_> = picks
-                .into_iter()
-                .flat_map(|(id, tokens)| tokens.map(move |t| (id, t)))
-                .collect();
-            let together = run(&jobs, 0);
-            assert!(together == run(&jobs, 4096), "rows behind a gap");
-            for (i, &(id, t)) in jobs.iter().enumerate() {
-                let own = &together[i * line..][..line];
-                let case = format!("expert {id} token {t}");
-                let own_weights = (&weights, id * n * k / 32);
-                holds(own, out, &x[t * k..][..k], own_weights, [k, n], &case);
-                if i % 7 == 0 {
-                    assert!(own == run(&[(id, t)], 0), "{case} alone");
+                let mut packet = vec![0; header];
+                let shape = [columns, rows].map(|n| n as u32);
+                let sizes = [input.len(), jobs.len() * out.line(rows)];
+                let size = bank.len() as u64;
+                let grid = int8_descriptors(
+                    (weights, shape),
+                    size,
+                    jobs,
+                    out,
+                    header,
+                    sizes,
+                    &mut packet,
+                );
+                packet.extend(&input);
+                let mut memory = Memory::default();
+                let data = [bank.clone(), packet, vec![0xa5; sizes[1]]];
+                let [bank, packet, to] = data.map(|data| memory.add(data));
+                let mut args = vec![bank, packet, to, rows as u64];
+                if weights.tabled() {
+                    args.push(memory.add(table(weights)));
                 }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "opens card 0"]
-    fn rows_are_coded_as_the_host_codes_them_and_no_number_is_raised() {
-        let mut bench = Bench::open();
-        let module = bench.load(&int8_rows(bench.target).unwrap());
-        for [columns, tokens] in [[256, 1], [768, 3], [3072, 5]] {
-            let mut x = bench.row(columns * tokens);
-            // a block of zeros, one of the least magnitudes, one with ties and one of the largest numbers
-            x[..32].fill(-0.0);
-            x[32..64].fill(1e-38);
-            for (i, value) in x[64..96].iter_mut().enumerate() {
-                *value = i as f32 / 2. - 4.;
-            }
-            x[70] = 127.;
-            x[100] = f32::MAX;
-            let run = |x: &[f32]| {
-                let input =
-                    bench.buffer(&x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
-                let raised = bench.buffer(&[0; 16]);
-                let answer = bench.answer(tokens * int8_row_bytes(columns), |to| {
-                    let args = [
-                        Arg::Ptr(&input),
-                        Arg::View(to),
-                        Arg::Ptr(&raised),
-                        Arg::U32(columns as u32),
-                    ];
-                    let grid = int8_rows_grid([columns as u32, tokens as u32]).unwrap();
-                    module.launch(&grid, &args, None).unwrap();
-                });
-                let mut word = [0; 16];
-                raised.read(&mut word).unwrap();
-                (answer, word != [0; 16])
+                run(&kernel, &grid.unwrap(), &args, &mut memory);
+                memory.bytes(to).to_vec()
             };
-            let (answer, raised) = run(&x);
-            assert!(answer == coded(&x, columns) && !raised, "{columns}");
-            for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-                let mut x = x.clone();
-                let last = x.len() - 3;
-                x[last] = bad;
-                assert!(run(&x).1, "{bad} at the end of {columns}");
+            let jobs: Vec<_> = (0..11).map(|t| (2, t)).chain([(0, 4)]).collect();
+            let together = run(&jobs);
+            let lines = together.chunks_exact(out.line(rows));
+            for (&(id, t), line) in jobs.iter().zip(lines) {
+                let case = format!("{weights:?} of {columns}, expert {id} token {t}");
+                let token = &x[t * columns..][..columns];
+                holds(line, out, &own[id * rows..][..rows], token, &case);
             }
+            let line = out.line(rows);
+            assert!(
+                run(&[(2, 9)]) == together[9 * line..][..line],
+                "{weights:?} alone"
+            );
         }
     }
 }

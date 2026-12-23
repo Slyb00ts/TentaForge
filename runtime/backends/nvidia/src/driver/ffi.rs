@@ -2827,6 +2827,10 @@ impl Function {
 /// keeps one bounded piece in the driver at a time, and a step's copy, a buffer's drop or a trim waits for at most
 /// that piece. The census `only_the_driver_names_a_non_blocking_stream` keeps the rule.
 ///
+/// **NemoChonk Nano's transfer stream** (`nano_handoff.rs`) carries the router's rows to the host while the default
+/// stream goes on. The copy waits for an event of the default stream, and the host waits for this stream alone. The
+/// card's wait leaves the copy out, so the owner drops this stream, which waits, before the memory that it reads.
+///
 /// **The compiler holds the rule past this crate**: the non-blocking kind is made only by
 /// [`StreamKind::non_blocking`], which is `pub(crate)`, so no example, integration test or other crate can ask for
 /// one; inside the crate the census is the second line.
@@ -4981,11 +4985,11 @@ mod stream_kind_tests {
 
     /// **Only the driver names a non-blocking stream** ([`StreamKind`]'s rule): the engines order their
     /// legacy-stream launches, copies and fills against their own streams by the legacy stream's implicit
-    /// synchronization, which a non-blocking stream is outside of. So no source file of the backend but this one and the
+    /// synchronization, which a non-blocking stream is outside of. So no source file of the backend but this one, the
     /// transfer queue's (`engine/copy_queue.rs`, whose stream orders against the compute stream by its own events and
-    /// is waited by nothing else) asks for the non-blocking kind, and nothing but [`Card::create_stream`] creates a
-    /// stream. Past this crate the compiler holds the rule (the
-    /// non-blocking constructor is `pub(crate)`); this is the line inside it. Two limits, said: a doc comment in
+    /// is waited by nothing else) and those that the rule names asks for the non-blocking kind, and nothing but
+    /// [`Card::create_stream`] creates a stream. Past this crate the compiler holds the rule (the non-blocking
+    /// constructor is `pub(crate)`); this is the line inside it. Two limits, said: a doc comment in
     /// another file that spells the constructor's path fails it (write the name without its path there), and it
     /// reads the source tree at run time, so it needs the checkout it was built from.
     #[test]
@@ -4998,7 +5002,9 @@ mod stream_kind_tests {
         let kind = ["StreamKind::", "non_blocking"].concat();
         let creator = ["stream", "_create_with_priority)("].concat();
         let driver = root.join("driver").join("ffi.rs");
-        let transfer = root.join("engine").join("copy_queue.rs");
+        let named = ["engine/copy_queue.rs", "nano_handoff.rs"].map(|file| root.join(file));
+        // Every file that breaks the rule is named at once.
+        let mut broken = Vec::new();
         for (path, text) in &files {
             if *path == driver {
                 assert_eq!(
@@ -5008,17 +5014,17 @@ mod stream_kind_tests {
                 );
                 continue;
             }
-            assert!(
-                *path == transfer || !text.contains(&kind),
-                "{} asks for a non-blocking stream",
-                path.display()
-            );
-            assert!(
-                !text.contains(&creator),
-                "{} creates a stream past Card::create_stream",
-                path.display()
-            );
+            if text.contains(&kind) && !named.contains(path) {
+                broken.push(format!("{} asks for a non-blocking stream", path.display()));
+            }
+            if text.contains(&creator) {
+                broken.push(format!(
+                    "{} creates a stream past Card::create_stream",
+                    path.display()
+                ));
+            }
         }
+        assert!(broken.is_empty(), "{broken:#?}");
     }
 
     /// **The card's copy stream waits on a word the host writes** (what the disk tier is listed on): the open-time known answer

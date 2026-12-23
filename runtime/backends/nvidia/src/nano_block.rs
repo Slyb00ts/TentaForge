@@ -8,11 +8,11 @@
 //! several rows. Under the exact plan every row has the bits of its own one-row call, a block holds two rows up
 //! to those of the target's [`PromptShape`], and one row stays with the one-row calls and their scratch.
 //!
-//! Under the plan's INT8 prompt activations the `Q8_0` matrices that [`codes`] names read their input as blocks of
-//! INT8 codes on the matrix units (`int8`), and the others keep the exact products. A prompt row then has the same
-//! bits alone and in any block, but not those of a decode row, so a block may hold one row. The input is coded on the
-//! card once for all the matrices that read it. A block of values with no finite magnitude raises a word that the end
-//! of the block reads, so none of them is taken for a finite result.
+//! Under the plan's INT8 prompt activations the matrices that [`codes`] names, if [`Int8Weights`] has their encoding,
+//! read their input as blocks of INT8 codes on the matrix units (`int8`), and the others keep the exact products. A
+//! prompt row then has the same bits alone and in any block, but not those of a decode row, so a block may hold one
+//! row. The input is coded on the card once for all the matrices that read it. A block of values with no finite
+//! magnitude raises a word that the end of the block reads, so none of them is taken for a finite result.
 //!
 //! The scratch here is one allocation of [`work`] bytes, apart from the one-row scratch. The residual streams
 //! of the block stay at its end, and the rows that they leave for the next operator at its start. An operator
@@ -29,8 +29,8 @@ use crate::driver::{Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKe
 use crate::emitter::kernels::nano_prefill::{prefill_grid, prefill_product, prefill_views};
 use crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
 use crate::emitter::kernels::nemochonk::int8::{
-    Int8Form, Int8Out, int8_dense_grid, int8_dense_tokens, int8_product, int8_row_bytes, int8_rows,
-    int8_rows_grid, int8_views,
+    Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_dense_grid, int8_dense_tokens, int8_product,
+    int8_row_bytes, int8_rows, int8_rows_grid, int8_views,
 };
 use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_BYTES;
 use crate::engine::EngineError;
@@ -89,8 +89,13 @@ impl PromptShape {
     }
 }
 
-/// The block programs of a matrix that reads rows of codes, for each entry of [`WIDE`].
-pub(super) type CodedPrograms = [Arc<LoadedKernel>; WIDE.len()];
+/// The block programs of a matrix that reads rows of codes.
+#[derive(Clone)]
+pub(super) struct CodedPrograms {
+    weights: Int8Weights,
+    /// For each entry of [`WIDE`] the program and the eights of tokens of its tile, which may be fewer.
+    tiles: [(Arc<LoadedKernel>, u32); WIDE.len()],
+}
 /// Eights of tokens of those programs' tiles.
 const WIDE: [u32; 4] = [16, 8, 4, 2];
 
@@ -219,27 +224,36 @@ pub(super) fn programs(
     Ok([load(eight)?, load(four)?, load(two)?])
 }
 
-/// Load the block programs of a `Q8_0` matrix of `columns` that reads rows of codes. `up` stores its activation in
-/// codes, where the down projection reads it.
+/// Load the block programs of a matrix of these weights and columns that reads rows of codes. `up` stores its activation
+/// in codes, where the down projection reads it.
 pub(super) fn coded_programs(
     card: &Arc<Card>,
     target: Target,
     modules: &ModuleMap,
-    columns: u32,
+    (weights, columns): (Int8Weights, u32),
     up: bool,
 ) -> Result<CodedPrograms, EngineError> {
     let out = coded_out(up);
     let load = |tiles: u32| {
-        let named =
-            |e: String| EngineError(format!("Nano INT8 product [{columns}] over {tiles}: {e}"));
-        let kernel = int8_product(target, Int8Form::Dense { tiles }, columns, out)
+        let tiles = tiles.min(weights.widest(target));
+        let named = |e: String| {
+            EngineError(format!(
+                "Nano INT8 product {weights:?} [{columns}] over {tiles}: {e}"
+            ))
+        };
+        let form = Int8Form::Dense { tiles };
+        let kernel = int8_product(target, Int8Matrix { weights, form }, columns, out)
             .map_err(|e| named(format!("{e:?}")))?;
         modules
             .load(card, &kernel.descriptor, &kernel.image)
+            .map(|program| (program, tiles))
             .map_err(|e| named(e.to_string()))
     };
     let [a, b, c, d] = WIDE;
-    Ok([load(a)?, load(b)?, load(c)?, load(d)?])
+    Ok(CodedPrograms {
+        weights,
+        tiles: [load(a)?, load(b)?, load(c)?, load(d)?],
+    })
 }
 
 const fn coded_out(up: bool) -> Int8Out {
@@ -511,13 +525,15 @@ impl<'a> Planes<'a> {
                 words: vec![matrix.rows, count],
                 table: None,
             };
-            if let Some(programs) = &matrix.coded {
+            if let Some(CodedPrograms { weights, tiles }) = &matrix.coded {
                 let from = codes.as_ref().ok_or_else(invalid)?;
                 let views = [&job.weights, from, &job.output].map(|v| v.address());
-                job.launch = int8_dense_grid(WIDE[tile], out, [matrix.rows, count])
+                let (program, wide) = &tiles[tile];
+                job.launch = int8_dense_grid(*weights, *wide, out, [matrix.rows, count])
                     .filter(|_| int8_views(out, views))
                     .ok_or_else(invalid)?;
-                job.program = &programs[tile];
+                job.program = program;
+                job.table = matrix.table.as_deref().filter(|_| weights.tabled());
                 job.coded = true;
             } else if tokens == 1 {
                 // The decode program, whose bits the block programs repeat.

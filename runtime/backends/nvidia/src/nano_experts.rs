@@ -19,8 +19,8 @@ use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
 };
 use crate::emitter::kernels::nemochonk::int8::{
-    INT8_TILE, Int8Form, Int8Out, int8_descriptors, int8_header, int8_product, int8_row_bytes,
-    int8_views,
+    INT8_TILE, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_descriptors, int8_header,
+    int8_product, int8_row_bytes, int8_views,
 };
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
@@ -42,8 +42,6 @@ use tenta_tensor_parallel::partition::floor_partition;
 
 const INNER: usize = 4096;
 
-/// The encoding whose banks read rows of codes.
-const MXFP4: u32 = 39;
 const HEADER: usize = 16;
 /// Most packet and activation bytes of one pick: its two descriptors, of which
 /// a tile's is the longest, its latent row and its activations. The picks of a
@@ -91,9 +89,16 @@ struct Bank {
     function: Arc<LoadedKernel>,
     /// The prompt block's program, for an encoding that has one. It reads a matrix once for several tokens.
     tiles: Option<Arc<LoadedKernel>>,
-    /// The prompt block's program over rows of codes, in both banks of a layer or in none, and what it stores.
-    coded: Option<(Arc<LoadedKernel>, Int8Out)>,
+    /// The prompt block's program over rows of codes, in both banks of a layer or in none.
+    coded: Option<Coded>,
     table: Option<Arc<DeviceBuffer>>,
+}
+
+/// A program over rows of codes, the weights that it reads and what it stores.
+struct Coded {
+    program: Arc<LoadedKernel>,
+    weights: Int8Weights,
+    out: Int8Out,
 }
 
 impl Bank {
@@ -101,7 +106,7 @@ impl Bank {
     fn lines(&self) -> [usize; 2] {
         let [columns, rows] = [self.columns, self.rows].map(|n| n as usize);
         match &self.coded {
-            Some((_, out)) => [int8_row_bytes(columns), out.line(rows)],
+            Some(coded) => [int8_row_bytes(columns), coded.out.line(rows)],
             None => [4 * columns, 4 * rows],
         }
     }
@@ -128,12 +133,12 @@ impl Bank {
     ) -> Option<LaunchConfig> {
         let (ggml, columns, rows) = (self.code, self.columns, self.rows);
         let bytes = self.bytes as u64;
-        if let Some((_, out)) = &self.coded {
+        if let Some(coded) = &self.coded {
             int8_descriptors(
-                [columns, rows],
+                (coded.weights, [columns, rows]),
                 bytes,
                 jobs,
-                *out,
+                coded.out,
                 at,
                 [input, output],
                 descriptors,
@@ -174,7 +179,7 @@ impl Bank {
         let views = [weights.address(), input.address(), output.address()];
         // A tile takes the rows of a matrix, a grouped job its columns.
         let (function, extent) = match (&self.coded, &self.tiles) {
-            (Some((coded, out)), _) if int8_views(*out, views) => (coded, self.rows),
+            (Some(coded), _) if int8_views(coded.out, views) => (&coded.program, self.rows),
             (None, Some(tiles)) if tile_views(self.code, views) => (tiles, self.rows),
             (None, None) => (&self.function, self.columns),
             _ => return Err("unaligned Nano expert tile".into()),
@@ -185,7 +190,8 @@ impl Bank {
             Arg::View(&output),
             Arg::U32(extent),
         ];
-        if let Some(table) = self.table.as_ref().filter(|_| self.coded.is_none()) {
+        let tabled = self.coded.as_ref().is_none_or(|c| c.weights.tabled());
+        if let Some(table) = self.table.as_ref().filter(|_| tabled) {
             args.push(Arg::Ptr(table));
         }
         function.launch(grid, &args, stream).map_err(super::error)
@@ -533,7 +539,8 @@ impl NanoExperts {
                 // The activations between the banks have one format, so both read codes or neither does.
                 let mut codes = prompt.coded;
                 for t in [tensor("up")?, tensor("down")?] {
-                    codes &= t.nano_row_geometry().map_err(super::error)?.ggml_type == MXFP4;
+                    let code = t.nano_row_geometry().map_err(super::error)?.ggml_type;
+                    codes &= Int8Weights::of(code).is_some();
                 }
                 let mut bank = |up: bool| -> Result<Bank, EngineError> {
                     let (direction, rows, cols) = if up {
@@ -592,13 +599,20 @@ impl NanoExperts {
                     } else {
                         Int8Out::Plain
                     };
-                    let coded = if codes {
-                        let image = int8_product(target, Int8Form::Routed, cols as u32, out)
-                            .map_err(|e| EngineError(format!("{e:?}")))?;
-                        let loaded = modules.load(card, &image.descriptor, &image.image);
-                        Some((loaded.map_err(super::error)?, out))
-                    } else {
-                        None
+                    let coded = match Int8Weights::of(code).filter(|_| codes) {
+                        Some(weights) => {
+                            let form = Int8Form::Routed;
+                            let matrix = Int8Matrix { weights, form };
+                            let image = int8_product(target, matrix, cols as u32, out)
+                                .map_err(|e| EngineError(format!("{e:?}")))?;
+                            let loaded = modules.load(card, &image.descriptor, &image.image);
+                            Some(Coded {
+                                program: loaded.map_err(super::error)?,
+                                weights,
+                                out,
+                            })
+                        }
+                        None => None,
                     };
                     let tiles = if coded.is_none() && shares_tiles(code) {
                         let image = expert_tiles(target, code, cols as u32, up)

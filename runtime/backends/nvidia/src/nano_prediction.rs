@@ -229,25 +229,29 @@ fn together(
 
 /// How many of the rows that see `visible` positions a card alone answers in one group, whose lists and scores take at
 /// most `room` bytes. One row always fits. The groups of a pass share its work evenly, and one of many rows is a multiple
-/// of the `blocks` that run side by side. The cut never moves a row's bits.
+/// of the `blocks` that run side by side. The last group keeps all of its rows, even if they are no such multiple. The cut
+/// never moves a row's bits.
 fn gathered(visible: std::ops::Range<usize>, room: usize, blocks: usize) -> usize {
     let list = |n: usize| if n > PICKS { LIST } else { 0 };
     let work = |n| most_tiles(n) * (TILE_SCORES + TILE_PEAKS) + list(n);
     let rest = visible.clone().map(work).sum::<usize>();
     let share = rest.div_ceil(rest.div_ceil(room).max(1));
+    let left = visible.len();
     let [mut used, mut lists, mut count] = [0; 3];
     for n in visible {
         // The index scores of the group lie behind its lists too.
         let scored = if n > PICKS { 4 * n * (count + 1) } else { 0 };
         let needs = (used + work(n)).max(lists + list(n) + scored);
-        if count > 0 && (used >= share || needs > room) {
+        // A group stops at its share on a full launch, so that no rows of the share are cut off again.
+        let shared = used >= share && (blocks == 0 || count.is_multiple_of(blocks));
+        if count > 0 && (shared || needs > room) {
             break;
         }
         used += work(n);
         lists += list(n);
         count += 1;
     }
-    if blocks > 0 && count > blocks {
+    if blocks > 0 && count > blocks && count < left {
         count -= count % blocks;
     }
     count
@@ -1296,7 +1300,8 @@ mod tests {
             assert_eq!(done, first + rows);
             groups
         };
-        assert_eq!(cut(0, 1024, 8192, 1), [599, 240, 185]);
+        // The later a row, the more tiles it has: these three hold 5,643, 5,643 and 5,610 of the 16,896.
+        assert_eq!(cut(0, 1024, 8192, 1), [585, 249, 190]);
         assert_eq!(cut(7168, 1024, 8192, 48), [vec![96; 10], vec![64]].concat());
         for capacity in [2, 17, 64, 1280, 2048, 2049, 8192, 300_000, 1 << 20] {
             for first in [0, 1, 40, 960, 1984, 2047, 2048, 8128, 262_000] {

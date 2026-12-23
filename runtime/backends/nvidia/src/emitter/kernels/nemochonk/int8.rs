@@ -1,7 +1,7 @@
 // =============================================================================
 // File: int8.rs
 // Description: Nano prompt products on the integer matrix unit, INT8 activation blocks over the GGUF rows as stored.
-// Example: let kernel = int8_product(target, Int8Form::Dense { tiles: 8 }, 3072, Int8Out::Plain)?;
+// Example: let kernel = int8_product(target, Int8Matrix { weights, form }, 3072, Int8Out::Plain)?;
 // =============================================================================
 
 //! `nano_prefill` keeps one FP32 chain a column and so runs on the scalar units. These programs run the same
@@ -10,11 +10,18 @@
 //! **Numerics** (ADR-0050 amendment of 2026-12-23). A block of 32 activations has the scale `d = m / 127`, `m` its
 //! largest magnitude, and the codes `x * (127 / m)`, each rounded once to the nearest integer, ties to even. A block
 //! whose `m` is below `2^-100` has the scale and the codes zero, and one that holds no finite `m` the scale NaN. The dot
-//! product of a block with the weights' own codes is an exact integer `s`: a `Q8_0` code as stored, an MXFP4 code
-//! doubled and its scale halved. It enters the output's running sum as `fma(f32(s), w * d, sum)`, `w` the weights' scale,
-//! blocks in ascending order from zero. So an output is a function of its row and its token alone, whatever the block,
-//! the tile or the launch holds. The up projections apply the instructions of `nano_up` to the finished sum and store
-//! the result as the blocks that the down projection reads.
+//! product of the codes with the weights' own over the columns that share a weight scale, 32 of them or for `Q6_K`,
+//! `IQ2_XS` and `IQ2_S` sixteen, is an exact integer `s`. It enters the output's running sum as
+//! `fma(f32(s), w * d, sum)`, `w` the weights' scale, in ascending order of the columns from zero. Behind it a block of
+//! `Q4_K` or `Q5_K`, which has a minimum `n`, enters `fma(f32(a) * d, -n, sum)`, `a` the exact sum of the activation
+//! codes. The weights' codes are those of the file: a `Q8_0` byte, a `Q4_K` or `Q5_K` number, an `IQ4_XS` level, twice an
+//! MXFP4 value, four times a `Q6_K` one, a signed grid level of the `IQ` types, eight times one of `IQ1_S` with its
+//! shift, with `w` the exact rest of the file's factors. So an output is a function of its row and its token alone,
+//! whatever the block, the tile or the launch holds. The up projections apply the instructions of `nano_up` to the
+//! finished sum and store the result as the blocks that the down projection reads.
+//!
+//! **The sum of the codes** is a product too: the `mma` of a block's codes with rows of ones answers each lane the sums
+//! of its own two tokens. A row of codes holds none, so it is the same for every encoding.
 //!
 //! **Fragments.** Lane `4 g + t` holds rows `g` and `g + 8` of its warp's sixteen and columns `4 t` to `4 t + 3` of each
 //! half block. The order of the columns inside an `mma` is that of an MXFP4 word's nibbles, alike for both operands. A
@@ -25,7 +32,8 @@
 //!
 //! **Packets.** Dense: `weights`, `input` (`[tokens]` rows of codes), `out` (a line a token), `rows`, `tokens`. Routed:
 //! `weights` (the bank), `input` (the descriptors of [`int8_descriptors`], then the rows of codes), `out` (a line a job)
-//! and `rows` of one matrix.
+//! and `rows` of one matrix. A program over weights with a grid takes last the encoding's lane table
+//! (`tenta_quant::packed_lanes`), a device allocation of its own, which starts at a multiple of 256.
 //!
 //! **Reading ahead.** A warp holds the bytes of the next blocks while it multiplies the current ones, so the wait for
 //! memory lies behind that work. The up projections pass the largest magnitudes between two warps in shared memory. No
@@ -38,23 +46,28 @@
 use super::super::mxfp4_gemm_s8::{decode_paired, int8_tables, mask_sources, scale_factor};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
+use grids::Grids;
+pub use weights::Int8Weights;
+
+mod grids;
+mod nibbles;
+mod six;
+mod weights;
 
 /// Rows of one warp, the height of an `mma`.
 const ROWS: u32 = 16;
 /// Tokens of one `mma`.
 const MMA_TOKENS: u32 = 8;
-/// Columns of a stage, what one loop turn multiplies.
-const STAGE: u32 = 128;
-/// Blocks of 32 columns of a stage: 136 bytes of a `Q8_0` row, 68 of an MXFP4 one, both whole words.
-const BLOCKS: usize = STAGE as usize / 32;
-/// Most stages that a block keeps in shared memory.
-const MOST_STAGES: u32 = 4;
-/// Token fragments that the assembler may overlap. Without a bound it loads a stage's whole input into registers.
-const FENCE: usize = 2;
-/// Stages that a routed block goes through at least, over as many blocks of rows as that takes. A matrix of 768 columns
+/// Columns whose codes lie together in shared memory. A stage, what one loop turn multiplies, is one or two of them.
+const SPAN: u32 = 128;
+/// Most spans that a block keeps in shared memory.
+const MOST_SPANS: u32 = 4;
+/// Pairs of products that the assembler may overlap. Without a bound it loads a stage's whole input into registers.
+const FENCE: usize = 4;
+/// Spans that a routed block goes through at least, over as many blocks of rows as that takes. A matrix of 768 columns
 /// has six, and a block that ends after them has waited for its first ones most of its time.
 const LONG: u32 = 48;
-/// Stages of a routed block's weights that it asks the second cache for together, so that neighbouring bytes of a row
+/// Spans of a routed block's weights that it asks the second cache for together, so that neighbouring bytes of a row
 /// leave the memory at once.
 const BURST: u32 = 8;
 /// Most static shared memory of a block. Two stages that pass it are dynamic.
@@ -74,10 +87,17 @@ const MOST_BLOCKS: u32 = 65_535;
 /// Which matrices a program reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Int8Form {
-    /// One `Q8_0` matrix over consecutive tokens, `8 tiles` of them a block.
+    /// One matrix over consecutive tokens, `8 tiles` of them a block.
     Dense { tiles: u32 },
-    /// Picked MXFP4 matrices of a bank, each over the tokens that picked it.
+    /// Picked matrices of a bank, each over the tokens that picked it.
     Routed,
+}
+
+/// The matrices of a program: how the file stores them and which it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Int8Matrix {
+    pub weights: Int8Weights,
+    pub form: Int8Form,
 }
 
 /// What a program stores of a finished sum.
@@ -106,14 +126,6 @@ impl Int8Out {
 }
 
 impl Int8Form {
-    /// Bytes of one block of 32 columns.
-    const fn block(self) -> u32 {
-        match self {
-            Self::Dense { .. } => 34,
-            Self::Routed => 17,
-        }
-    }
-
     /// `mma` widths of tokens of a block.
     const fn tiles(self) -> u32 {
         match self {
@@ -122,24 +134,26 @@ impl Int8Form {
         }
     }
 
-    /// Bytes of a row's part of a stage.
-    const fn part(self) -> u32 {
-        BLOCKS as u32 * self.block()
+    /// Blocks of rows that a block of a launch multiplies one after the other.
+    const fn rounds(self, columns: u32) -> u32 {
+        match self {
+            Self::Dense { .. } => 1,
+            Self::Routed => (LONG * SPAN).div_ceil(columns).next_power_of_two(),
+        }
     }
+}
 
-    /// Bytes between two rows of a stage in shared memory: the 16-byte pieces that hold a part wherever it starts.
-    const fn pitch(self) -> u32 {
-        (self.part() + 12) / 16 * 16
-    }
-
+impl Int8Matrix {
     /// Where a stage's token scales and its weights lie behind its codes, its size and the stages of a block.
     const fn ring(self) -> [u32; 4] {
-        let codes = MMA_TOKENS * self.tiles() * STAGE;
-        let scales = MMA_TOKENS * self.tiles() * 16;
-        let size = codes + scales + WARPS * ROWS * self.pitch();
-        let fits = SHARED / size;
-        let depth = if fits > MOST_STAGES {
-            MOST_STAGES
+        let stage = self.weights.stage();
+        let codes = MMA_TOKENS * self.form.tiles() * stage;
+        let scales = codes / 8;
+        let size = codes + scales + WARPS * ROWS * self.weights.pitch();
+        let fits = (SHARED - self.weights.grid()[1]) / size;
+        let most = MOST_SPANS * SPAN / stage;
+        let depth = if fits > most {
+            most
         } else if fits < 2 {
             2
         } else {
@@ -148,29 +162,20 @@ impl Int8Form {
         [codes, codes + scales, size, depth]
     }
 
-    /// Shared memory of a block, static and dynamic: the ring and the largest magnitude of each warp's tokens.
-    const fn shared(self) -> [u32; 2] {
+    /// Where a block's grid lies in shared memory: behind the ring and the largest magnitude of each warp's tokens.
+    const fn grid_at(self) -> u32 {
         let [_, _, size, depth] = self.ring();
-        let bytes = depth * size + 4 * WARPS * MMA_TOKENS * self.tiles();
+        depth * size + 4 * WARPS * MMA_TOKENS * self.form.tiles()
+    }
+
+    /// Shared memory of a block, static and dynamic.
+    const fn shared(self) -> [u32; 2] {
+        let bytes = self.grid_at() + self.weights.grid()[1];
         if bytes > SHARED {
             [0, bytes]
         } else {
             [bytes, 0]
         }
-    }
-
-    /// Blocks of rows that a block of a launch multiplies one after the other.
-    const fn rounds(self, columns: u32) -> u32 {
-        match self {
-            Self::Dense { .. } => 1,
-            Self::Routed => (LONG * STAGE).div_ceil(columns).next_power_of_two(),
-        }
-    }
-
-    /// Bytes of one row, for whole pairs of stages alone, so that eight rows are whole 16-byte pieces.
-    fn stride(self, columns: u32) -> Option<u32> {
-        (columns > 0 && columns.is_multiple_of(2 * STAGE) && columns <= 1 << 16)
-            .then(|| columns / 32 * self.block())
     }
 }
 
@@ -186,10 +191,15 @@ pub const fn int8_dense_tokens(tiles: u32, tokens: usize) -> usize {
     tokens.next_multiple_of((MMA_TOKENS * tiles) as usize)
 }
 
-/// The launch of a dense program of `tiles` over `rows` and `tokens`. `None` for a matrix of fewer than sixteen rows, or
-/// for one whose activations do not fill a row of codes.
+/// The launch of a dense program of `tiles` over `rows` of `weights` and `tokens`. `None` for a matrix of fewer than
+/// sixteen rows, or for one whose activations do not fill a row of codes.
 #[must_use]
-pub fn int8_dense_grid(tiles: u32, out: Int8Out, [rows, tokens]: [u32; 2]) -> Option<LaunchConfig> {
+pub fn int8_dense_grid(
+    weights: Int8Weights,
+    tiles: u32,
+    out: Int8Out,
+    [rows, tokens]: [u32; 2],
+) -> Option<LaunchConfig> {
     if !out.holds(rows) {
         return None;
     }
@@ -202,7 +212,11 @@ pub fn int8_dense_grid(tiles: u32, out: Int8Out, [rows, tokens]: [u32; 2]) -> Op
         LaunchConfig {
             grid,
             block: [32, WARPS, 1],
-            dynamic_shared_bytes: Int8Form::Dense { tiles }.shared()[1],
+            dynamic_shared_bytes: Int8Matrix {
+                weights,
+                form: Int8Form::Dense { tiles },
+            }
+            .shared()[1],
         },
     )
 }
@@ -220,11 +234,11 @@ pub fn int8_header(jobs: &[(usize, usize)]) -> usize {
 }
 
 /// Address every job of a prompt block. Job `i` multiplies its matrix by its input row into output line `i`. The bank
-/// holds whole matrices of `[columns, rows]`, the input rows start `at` bytes behind the first descriptor in the same
-/// view, and the lines are `out`'s. Every byte count must be exact. A refusal writes nothing.
+/// holds whole matrices of these weights and `[columns, rows]`, the input rows start `at` bytes behind the first
+/// descriptor in the same view, and the lines are `out`'s. Every byte count must be exact. A refusal writes nothing.
 #[must_use]
 pub fn int8_descriptors(
-    [columns, rows]: [u32; 2],
+    (weights, [columns, rows]): (Int8Weights, [u32; 2]),
     bank: u64,
     jobs: &[(usize, usize)],
     out: Int8Out,
@@ -232,7 +246,7 @@ pub fn int8_descriptors(
     [input_bytes, output_bytes]: [usize; 2],
     descriptors: &mut [u8],
 ) -> Option<LaunchConfig> {
-    let stride = Int8Form::Routed.stride(columns)?;
+    let stride = weights.stride(columns)?;
     let height = ROWS * WARPS * Int8Form::Routed.rounds(columns);
     if !rows.is_multiple_of(height) || rows == 0 || !out.holds(rows) {
         return None;
@@ -282,7 +296,11 @@ pub fn int8_descriptors(
     Some(LaunchConfig {
         grid: [rows / height, count as u32, 1],
         block: [32, WARPS, 1],
-        dynamic_shared_bytes: 0,
+        dynamic_shared_bytes: Int8Matrix {
+            weights,
+            form: Int8Form::Routed,
+        }
+        .shared()[1],
     })
 }
 
@@ -294,78 +312,28 @@ pub fn int8_views(out: Int8Out, [weights, input, to]: [u64; 3]) -> bool {
         && to.is_multiple_of(if matches!(out, Int8Out::Plain) { 4 } else { 16 })
 }
 
-/// A block of the weights as an `mma` takes it, with the scales of rows `g` and `g + 8`.
-type Fragment = ([Reg; 4], [Reg; 2]);
+/// A block of 32 columns as the `mma`s take it: the codes and the scales of rows `g` and `g + 8`. Under one pair of
+/// scales the codes lie as a row of codes has them ([`int8_place`]). Under a pair for each sixteen columns the first two
+/// words are the first sixteen columns' and each holds four neighbours.
+struct Block {
+    codes: [Reg; 4],
+    scales: Vec<[Reg; 2]>,
+    /// Where the block has a minimum: a word of ones, whose products are the sums of the activation codes, and what
+    /// those count for, the minimum's negation in either row.
+    least: Option<(Reg, [Reg; 2])>,
+}
+
+/// The lane's four neighbours of either half of a block as the two words of a row of codes.
+fn woven(k: &mut KernelBuilder, [low, high]: [Reg; 2]) -> [Reg; 2] {
+    [0x5140, 0x7362].map(|select: u32| {
+        let word = k.reg(RegClass::B32);
+        k.line(format!("prmt.b32 {word}, {low}, {high}, 0x{select:x};"));
+        word
+    })
+}
 
 /// The `prmt` sources of the MXFP4 codes doubled, their negations and the masks between them.
 type Tables = ([Reg; 4], [Reg; 2]);
-
-/// Block `b` of a stage out of shared memory: `row` is where the part of the lane's row `g` starts and `own` the lane's
-/// words of it.
-fn fragment(
-    k: &mut KernelBuilder,
-    matrix: Int8Form,
-    tables: Option<Tables>,
-    [row, own]: [Reg; 2],
-    b: u32,
-) -> Fragment {
-    let at = b * matrix.block();
-    let read = |k: &mut KernelBuilder, at: u32| {
-        let word = k.reg(RegClass::B32);
-        k.line(format!("ld.shared.b32 {word}, [{own}+{at}];"));
-        word
-    };
-    let [first, last] = [0, 8 * matrix.pitch()].map(|down| match tables {
-        None => {
-            // the codes lie two bytes behind a word in every other block
-            let odd = at % 4;
-            let words = [0, 4, 16, 20]
-                .map(|i| (odd == 0 || i % 8 == 0).then(|| read(k, down + at + odd + i)));
-            let [low, high] = [words[0], words[2]].map(Option::unwrap);
-            let behind = [words[1].unwrap_or(low), words[3].unwrap_or(high)];
-            [(0x7362, [low, high]), (0x5140, behind)].map(|(select, [low, high])| {
-                let select = if odd == 0 { select } else { select ^ 0x2222 };
-                let codes = k.reg(RegClass::B32);
-                k.line(format!("prmt.b32 {codes}, {low}, {high}, 0x{select:x};"));
-                codes
-            })
-        }
-        Some((tables, masks)) => {
-            // a block's codes begin a byte behind its scale, at byte `b + 1` of a word but the last block's
-            let word = down + (at + 1) / 4 * 4;
-            let codes = if b == 3 {
-                read(k, word)
-            } else {
-                let [low, high] = [word, word + 4].map(|at| read(k, at));
-                let codes = k.reg(RegClass::B32);
-                k.line(format!(
-                    "shf.r.wrap.b32 {codes}, {low}, {high}, {};",
-                    8 * (b + 1)
-                ));
-                codes
-            };
-            let (low, high) = decode_paired(k, codes, &tables, masks);
-            [low, high]
-        }
-    });
-    let scales = [0, 8 * matrix.pitch()].map(|down| match matrix {
-        Int8Form::Dense { .. } => {
-            let half = k.reg(RegClass::B16);
-            let scale = k.reg(RegClass::F32);
-            k.line(format!("ld.shared.b16 {half}, [{row}+{}];", down + at));
-            k.line(format!("cvt.f32.f16 {scale}, {half};"));
-            scale
-        }
-        Int8Form::Routed => {
-            let byte = k.reg(RegClass::B32);
-            k.line(format!("ld.shared.u8 {byte}, [{row}+{}];", down + at));
-            let scale = scale_factor(k, byte);
-            k.line(format!("mul.rn.f32 {scale}, {scale}, 0f3f000000;"));
-            scale
-        }
-    });
-    ([first[0], last[0], first[1], last[1]], scales)
-}
 
 /// Where the code of a column lies in a row of codes. An `ldmatrix` hands a token's sixteen neighbouring bytes to four
 /// lanes, a word each: columns `4 t` and `4 t + 1` of both halves of a block, or the two behind them. So 64 columns are
@@ -543,8 +511,8 @@ struct Lane {
 }
 
 impl Lane {
-    fn read(k: &mut KernelBuilder, matrix: Int8Form, rounds: u32) -> Result<Self, EmitError> {
-        let axis = match matrix {
+    fn read(k: &mut KernelBuilder, form: Int8Form, rounds: u32) -> Result<Self, EmitError> {
+        let axis = match form {
             Int8Form::Dense { .. } => "y",
             Int8Form::Routed => "x",
         };
@@ -644,6 +612,77 @@ fn coded(
         .collect()
 }
 
+/// Block `b` of a `Q8_0` stage out of shared memory, or of an MXFP4 one with its `tables`: `row` is where the part of the
+/// lane's row `g` starts, `own` the lane's words of it, and row `g + 8` lies `down` bytes behind.
+fn whole_words(
+    k: &mut KernelBuilder,
+    tables: Option<Tables>,
+    [row, own]: [Reg; 2],
+    down: u32,
+    b: u32,
+) -> Block {
+    let at = b * if tables.is_some() { 17 } else { 34 };
+    let read = |k: &mut KernelBuilder, at: u32| {
+        let word = k.reg(RegClass::B32);
+        k.line(format!("ld.shared.b32 {word}, [{own}+{at}];"));
+        word
+    };
+    let [first, last] = [0, down].map(|down| match tables {
+        None => {
+            // the codes lie two bytes behind a word in every other block
+            let odd = at % 4;
+            let words = [0, 4, 16, 20]
+                .map(|i| (odd == 0 || i % 8 == 0).then(|| read(k, down + at + odd + i)));
+            let [low, high] = [words[0], words[2]].map(Option::unwrap);
+            let behind = [words[1].unwrap_or(low), words[3].unwrap_or(high)];
+            [(0x7362, [low, high]), (0x5140, behind)].map(|(select, [low, high])| {
+                let select = if odd == 0 { select } else { select ^ 0x2222 };
+                let codes = k.reg(RegClass::B32);
+                k.line(format!("prmt.b32 {codes}, {low}, {high}, 0x{select:x};"));
+                codes
+            })
+        }
+        Some((tables, masks)) => {
+            // a block's codes begin a byte behind its scale, at byte `b + 1` of a word but the last block's
+            let word = down + (at + 1) / 4 * 4;
+            let codes = if b == 3 {
+                read(k, word)
+            } else {
+                let [low, high] = [word, word + 4].map(|at| read(k, at));
+                let codes = k.reg(RegClass::B32);
+                k.line(format!(
+                    "shf.r.wrap.b32 {codes}, {low}, {high}, {};",
+                    8 * (b + 1)
+                ));
+                codes
+            };
+            let (low, high) = decode_paired(k, codes, &tables, masks);
+            [low, high]
+        }
+    });
+    let scales = [0, down].map(|down| match tables {
+        None => {
+            let half = k.reg(RegClass::B16);
+            let scale = k.reg(RegClass::F32);
+            k.line(format!("ld.shared.b16 {half}, [{row}+{}];", down + at));
+            k.line(format!("cvt.f32.f16 {scale}, {half};"));
+            scale
+        }
+        Some(_) => {
+            let byte = k.reg(RegClass::B32);
+            k.line(format!("ld.shared.u8 {byte}, [{row}+{}];", down + at));
+            let scale = scale_factor(k, byte);
+            k.line(format!("mul.rn.f32 {scale}, {scale}, 0f3f000000;"));
+            scale
+        }
+    });
+    Block {
+        codes: [first[0], last[0], first[1], last[1]],
+        scales: vec![scales],
+        least: None,
+    }
+}
+
 /// Copies of sixteen bytes that a lane queues for every stage.
 struct Copy {
     /// The first byte's address, 16 bytes aligned but for the weights', which is rounded down.
@@ -652,25 +691,61 @@ struct Copy {
     to: Reg,
     /// Whether the lane copies at all, where some do not.
     asks: Option<Reg>,
+    /// For a piece that some stages do not reach: how many bytes behind a piece's start the others begin at least, less
+    /// one, and which lanes copy an earlier piece, where some do. It may lie behind the matrix.
+    spare: Option<(u32, Option<Reg>)>,
     /// How far each copy lies behind the first, there and here.
     behind: Vec<[u32; 2]>,
-    /// Bytes from one stage to the next.
-    step: u32,
+    /// Bytes from one stage to the next, behind a unit's first stage and behind its second.
+    step: [u32; 2],
     /// Bytes from behind the last stage to the first one of the next block of rows.
     back: i64,
 }
 
-/// A token fragment, its products with two blocks, the scales of the lane's two tokens and those of its two rows.
-type Products = (usize, Vec<[Reg; 4]>, [[Reg; 2]; 2], [[Reg; 2]; 2]);
+/// Integer sums of the lane's two rows over its two tokens.
+struct Product {
+    dot: [Reg; 4],
+    /// Which of a pair of blocks they are of.
+    block: usize,
+    /// The scales of the two rows, or the negated minimums that the sums of a token's codes count for.
+    by: [Reg; 2],
+    ones: bool,
+}
+
+/// A token fragment, the scales of the lane's two tokens in two blocks, and the products with those.
+type Products = (usize, [[Reg; 2]; 2], Vec<Product>);
+
+/// The part of a stage that one field of the lane's row `g` takes: its place behind a 16-byte piece's start, that start
+/// in shared memory, and the bytes to the next stage's.
+struct Part {
+    offset: Reg,
+    slot: Reg,
+    step: [u32; 2],
+}
+
+/// How the lanes turn a stage's bytes into blocks.
+enum Reader {
+    Words(Option<Tables>),
+    Six,
+    Nibbles,
+    Grids(Grids),
+}
+
+/// What a lane keeps of the stage that it multiplies.
+enum Held {
+    Six(six::Held),
+    Nibbles(nibbles::Held),
+}
 
 /// The lanes of a block and where they read a stage, behind its shared memory.
 struct Tile {
-    matrix: Int8Form,
-    tables: Option<Tables>,
+    matrix: Int8Matrix,
+    reader: Reader,
     copies: Vec<Copy>,
-    /// The part of the lane's row `g`: its place behind a 16-byte piece's start, and that start.
-    part: [Reg; 2],
-    /// A token row of the first pair of blocks and of the second, and the scales of token `2 t`.
+    parts: Vec<Part>,
+    /// Whether the next stage to copy and the next to multiply are the second of a unit, one or zero, where a unit is two.
+    odd: Option<[Reg; 2]>,
+    /// A token row of the first pair of a span's blocks and of the second, and the scales of token `2 t`.
     codes: [Reg; 2],
     scales: Reg,
     t: Reg,
@@ -686,18 +761,31 @@ impl Tile {
     /// Queue the next stage into the shared memory at `buffer`.
     fn ask(&self, k: &mut KernelBuilder, guard: Option<Reg>, buffer: Reg) {
         for copy in &self.copies {
-            let asks = match (guard, copy.asks) {
-                (Some(guard), Some(asks)) => {
+            let reached = copy.spare.map(|(least, earlier)| {
+                let skew = k.reg(RegClass::B32);
+                let reached = k.reg(RegClass::Pred);
+                k.line(format!("cvt.u32.u64 {skew}, {};", copy.from));
+                k.line(format!("and.b32 {skew}, {skew}, 15;"));
+                k.line(match earlier {
+                    Some(earlier) => {
+                        format!("setp.gt.or.u32 {reached}, {skew}, {least}, {earlier};")
+                    }
+                    None => format!("setp.gt.u32 {reached}, {skew}, {least};"),
+                });
+                reached
+            });
+            let asks = [guard, copy.asks, reached]
+                .into_iter()
+                .flatten()
+                .reduce(|a, b| {
                     let both = k.reg(RegClass::Pred);
-                    k.line(format!("and.pred {both}, {guard}, {asks};"));
-                    Some(both)
-                }
-                (guard, asks) => guard.or(asks),
-            };
+                    k.line(format!("and.pred {both}, {a}, {b};"));
+                    both
+                });
             let asks = asks.map_or(String::new(), |asks| format!("@{asks} "));
             let to = k.reg(RegClass::B32);
             k.line(format!("add.u32 {to}, {buffer}, {};", copy.to));
-            let from = if copy.step.is_multiple_of(16) {
+            let from = if copy.step.iter().all(|step| step.is_multiple_of(16)) {
                 copy.from
             } else {
                 let from = k.reg(RegClass::B64);
@@ -709,25 +797,58 @@ impl Tile {
                     "{asks}cp.async.cg.shared.global [{to}+{here}], [{from}+{there}], 16;"
                 ));
             }
-            k.line(format!("add.u64 {0}, {0}, {1};", copy.from, copy.step));
+            let [first, second] = copy.step;
+            if let Some([odd, _]) = self.odd.filter(|_| first != second) {
+                let more = second - first;
+                k.line(format!("mad.wide.u32 {0}, {odd}, {more}, {0};", copy.from));
+            }
+            if first > 0 {
+                k.line(format!("add.u64 {0}, {0}, {first};", copy.from));
+            }
+        }
+        if let Some([odd, _]) = self.odd {
+            k.line(format!("xor.b32 {odd}, {odd}, 1;"));
         }
         k.line("cp.async.commit_group;");
     }
 
-    /// Add two blocks' products to the sums, in block order.
+    /// Add two blocks' products to the sums, in the order of the columns.
     fn sum(&self, k: &mut KernelBuilder, products: Option<Products>) {
-        let Some((j, dots, steps, scales)) = products else {
+        let Some((j, steps, products)) = products else {
             return;
         };
-        for (b, dot) in dots.iter().enumerate() {
-            for (i, (dot, sum)) in dot.iter().zip(self.sums[j]).enumerate() {
-                let [value, scale] = [0; 2].map(|_| k.reg(RegClass::F32));
-                k.line(format!("mov.b32 {value}, {dot};"));
-                k.line(format!("sub.rn.f32 {value}, {value}, 0f4b400000;"));
+        let number = |k: &mut KernelBuilder, dot: Reg| {
+            let value = k.reg(RegClass::F32);
+            k.line(format!("mov.b32 {value}, {dot};"));
+            k.line(format!("sub.rn.f32 {value}, {value}, 0f4b400000;"));
+            value
+        };
+        for Product {
+            dot,
+            block,
+            by,
+            ones,
+        } in products
+        {
+            if ones {
+                // either row has the same sums of codes
+                for token in 0..2 {
+                    let value = number(k, dot[token]);
+                    let step = steps[token][block];
+                    k.line(format!("mul.rn.f32 {value}, {value}, {step};"));
+                    for (by, sum) in by.iter().zip([0, 2].map(|row| self.sums[j][row + token])) {
+                        k.line(format!("fma.rn.f32 {sum}, {value}, {by}, {sum};"));
+                    }
+                }
+                continue;
+            }
+            for (i, (&dot, sum)) in dot.iter().zip(self.sums[j]).enumerate() {
+                let value = number(k, dot);
+                let scale = k.reg(RegClass::F32);
                 k.line(format!(
                     "mul.rn.f32 {scale}, {}, {};",
-                    scales[b][i / 2],
-                    steps[i % 2][b]
+                    by[i / 2],
+                    steps[i % 2][block]
                 ));
                 k.line(format!("fma.rn.f32 {sum}, {value}, {scale}, {sum};"));
             }
@@ -742,12 +863,17 @@ impl Tile {
         bits: [Reg; 4],
         wide: usize,
     ) -> Result<(), EmitError> {
-        let [row, own, steps] = [0; 3].map(|_| k.reg(RegClass::B32));
+        let rows: Vec<Reg> = self.parts.iter().map(|_| k.reg(RegClass::B32)).collect();
+        let [own, steps] = [0; 2].map(|_| k.reg(RegClass::B32));
         let x = [0; 2].map(|_| k.reg(RegClass::B32));
-        k.line(format!("and.b32 {row}, {}, 15;", self.part[0]));
-        k.line(format!("add.u32 {row}, {row}, {};", self.part[1]));
-        k.line(format!("add.u32 {row}, {row}, {buffer};"));
-        k.line(format!("mad.lo.u32 {own}, {}, 4, {row};", self.t));
+        for (row, part) in rows.iter().zip(&self.parts) {
+            k.line(format!("and.b32 {row}, {}, 15;", part.offset));
+            k.line(format!("add.u32 {row}, {row}, {};", part.slot));
+            k.line(format!("add.u32 {row}, {row}, {buffer};"));
+        }
+        if let Reader::Words(_) = self.reader {
+            k.line(format!("mad.lo.u32 {own}, {}, 4, {};", self.t, rows[0]));
+        }
         for (to, at) in [
             (x[0], self.codes[0]),
             (x[1], self.codes[1]),
@@ -755,13 +881,40 @@ impl Tile {
         ] {
             k.line(format!("add.u32 {to}, {buffer}, {at};"));
         }
+        let weights = self.matrix.weights;
+        let down = 8 * weights.pitch();
+        let held = match (&self.reader, self.odd) {
+            (Reader::Six, Some([_, odd])) => {
+                Some(Held::Six(six::read(k, &rows, [self.t, odd], down)))
+            }
+            (Reader::Nibbles, Some([_, odd])) => {
+                let held = nibbles::read(k, weights, &rows, [self.t, odd], down);
+                Some(Held::Nibbles(held))
+            }
+            _ => None,
+        };
+        // the bytes of a span of the tile's tokens, codes and scales
+        let span = MMA_TOKENS * self.matrix.form.tiles() * SPAN;
         // each item's products are issued before the sums of the one ahead of it, so both units have work
         let mut ahead: Option<Products> = None;
-        for (pair, at) in x.into_iter().enumerate() {
-            let weights = [0, 1]
-                .map(|b| fragment(k, self.matrix, self.tables, [row, own], 2 * pair as u32 + b));
+        for pair in 0..weights.stage() / 64 {
+            let blocks = match (&self.reader, &held) {
+                (Reader::Words(tables), _) => {
+                    [0, 1].map(|b| whole_words(k, *tables, [rows[0], own], down, 2 * pair + b))
+                }
+                (Reader::Grids(grids), _) => {
+                    grids.blocks(k, weights, (rows[0], down), self.t, pair)
+                }
+                (_, Some(Held::Six(held))) => six::blocks(k, held, down, pair),
+                (_, Some(Held::Nibbles(held))) => nibbles::blocks(k, weights, held, pair),
+                (_, None) => {
+                    return Err(EmitError::BadOperand("a whole unit read as two halves"));
+                }
+            };
+            let (at, before) = (x[pair as usize % 2], pair / 2 * span);
+            let products = blocks[0].scales.len() * 2 + 2 * usize::from(blocks[0].least.is_some());
             for j in 0..wide {
-                if j % FENCE == 0 {
+                if (j * products).is_multiple_of(FENCE) {
                     k.line("bar.warp.sync 0xffffffff;");
                 }
                 let codes = [0; 4].map(|_| k.reg(RegClass::B32));
@@ -772,7 +925,7 @@ impl Tile {
                     codes[2],
                     codes[3],
                     at,
-                    j as u32 * MMA_TOKENS * STAGE
+                    before + j as u32 * MMA_TOKENS * SPAN
                 ));
                 let steps = [0, 16].map(|token| {
                     let two = [0; 2].map(|_| k.reg(RegClass::F32));
@@ -780,36 +933,74 @@ impl Tile {
                         "ld.shared.v2.f32 {{{}, {}}}, [{steps}+{}];",
                         two[0],
                         two[1],
-                        j as u32 * MMA_TOKENS * 16 + token + 8 * pair as u32
+                        before / 8 + j as u32 * MMA_TOKENS * 16 + token + 8 * (pair % 2)
                     ));
                     two
                 });
-                let mut dots = Vec::new();
-                for (b, (fragment, _)) in weights.iter().enumerate() {
-                    let dot = [0; 4].map(|_| k.reg(RegClass::B32));
-                    k.mma_s8_m16n8k32_to(dot, *fragment, [codes[2 * b], codes[2 * b + 1]], bits)?;
-                    dots.push(dot);
+                let mut products = Vec::new();
+                for (b, block) in blocks.iter().enumerate() {
+                    let codes = [codes[2 * b], codes[2 * b + 1]];
+                    let mut add = |dot, by, ones| {
+                        products.push(Product {
+                            dot,
+                            block: b,
+                            by,
+                            ones,
+                        });
+                    };
+                    if let [scales] = block.scales[..] {
+                        let dot = [0; 4].map(|_| k.reg(RegClass::B32));
+                        k.mma_s8_m16n8k32_to(dot, block.codes, codes, bits)?;
+                        add(dot, scales, false);
+                        if let Some((ones, least)) = block.least {
+                            let sums = [0; 4].map(|_| k.reg(RegClass::B32));
+                            k.mma_s8_m16n8k32_to(sums, [ones; 4], codes, bits)?;
+                            add(sums, least, true);
+                        }
+                        continue;
+                    }
+                    // a word of codes holds two columns of each half
+                    for (half, &scales) in block.scales.iter().enumerate() {
+                        let dot = [0; 4].map(|_| k.reg(RegClass::B32));
+                        let own = k.reg(RegClass::B32);
+                        let [low, high] = codes;
+                        let select = 0x6420 + 0x1111 * half;
+                        k.line(format!("prmt.b32 {own}, {low}, {high}, 0x{select:x};"));
+                        let rows = [block.codes[2 * half], block.codes[2 * half + 1]];
+                        k.mma_s8_m16n8k16_to(dot, rows, own, bits)?;
+                        add(dot, scales, false);
+                    }
                 }
-                self.sum(
-                    k,
-                    ahead.replace((j, dots, steps, weights.map(|(_, scales)| scales))),
-                );
+                self.sum(k, ahead.replace((j, steps, products)));
             }
         }
         self.sum(k, ahead);
-        k.line(format!(
-            "add.u32 {0}, {0}, {1};",
-            self.part[0],
-            self.matrix.part()
-        ));
+        for Part { offset, step, .. } in &self.parts {
+            let [first, second] = *step;
+            if let Some([_, odd]) = self.odd.filter(|_| first != second) {
+                let more = second - first;
+                k.line(format!("mad.lo.u32 {offset}, {odd}, {more}, {offset};"));
+            }
+            if first > 0 {
+                k.line(format!("add.u32 {offset}, {offset}, {first};"));
+            }
+        }
+        if let Some([_, odd]) = self.odd {
+            k.line(format!("xor.b32 {odd}, {odd}, 1;"));
+        }
         Ok(())
+    }
+
+    /// The stages of a burst over rows of `count`.
+    fn burst_stages(&self, count: u32) -> u32 {
+        (BURST * SPAN / self.matrix.weights.stage()).min(count)
     }
 
     /// Ask the second cache for the next burst of a routed matrix, if `more` holds. Rows follow each other, so the
     /// first sector of a row is the last of the row before.
     fn burst(&self, k: &mut KernelBuilder, more: Option<Reg>, count: u32) {
         let Some((far, even)) = self.far else { return };
-        let bytes = BURST.min(count) * self.matrix.part();
+        let bytes = self.burst_stages(count) * self.matrix.weights.part();
         let sectors = bytes.div_ceil(32);
         for part in 0..sectors.div_ceil(2) {
             let own = (2 * part + 1 >= sectors).then_some(even);
@@ -842,7 +1033,7 @@ impl Tile {
         }
         self.burst(k, None, count);
         if let Some((far, _)) = self.far
-            && BURST >= count
+            && self.burst_stages(count) == count
         {
             k.line(format!("add.u64 {far}, {far}, {};", self.down));
         }
@@ -886,7 +1077,7 @@ impl Tile {
         self.ask(k, Some(more), next);
         if let Some((far, _)) = self.far {
             // the burst behind the one that the copies have begun
-            let (burst, skip) = (BURST.min(count), format!("asked_{wide}"));
+            let (burst, skip) = (self.burst_stages(count), format!("asked_{wide}"));
             let behind = k.reg(RegClass::Pred);
             k.line(format!("rem.u32 {tmp}, {left}, {burst};"));
             k.line(format!("setp.ne.u32 {wrap}, {tmp}, 0;"));
@@ -928,7 +1119,9 @@ impl Tile {
             }
             k.line(format!("mov.u32 {own}, {count};"));
             k.line(format!("add.u32 {down}, {down}, {};", ROWS * WARPS));
-            k.line(format!("add.u32 {0}, {0}, {1};", self.part[0], self.down));
+            for Part { offset, .. } in &self.parts {
+                k.line(format!("add.u32 {offset}, {offset}, {};", self.down));
+            }
         }
         k.line(format!("setp.ne.u32 {more}, {left}, 0;"));
         k.line(format!("@{more} bra {name};"));
@@ -939,24 +1132,29 @@ impl Tile {
     }
 }
 
-/// The program of a matrix of `columns`. Launch [`int8_dense_grid`] or [`int8_descriptors`].
+/// The program of matrices of `columns`. Launch [`int8_dense_grid`] or [`int8_descriptors`].
 /// # Errors
-/// A width that is not whole pairs of stages, or invalid PTX.
+/// A width that is not whole pairs of stages, a tile past [`Int8Weights::widest`], or invalid PTX.
 #[allow(clippy::too_many_lines)]
 pub fn int8_product(
     target: Target,
-    matrix: Int8Form,
+    matrix: Int8Matrix,
     columns: u32,
     out: Int8Out,
 ) -> Result<PtxKernel, EmitError> {
-    let stride = matrix
+    let Int8Matrix { weights: own, form } = matrix;
+    let stride = own
         .stride(columns)
         .ok_or(EmitError::BadOperand("Nano integer product columns"))?;
-    let tiles = matrix.tiles();
-    let rounds = matrix.rounds(columns);
-    let family = match matrix {
-        Int8Form::Dense { .. } => format!("nano_int8_{}", 8 * tiles),
-        Int8Form::Routed => "nano_int8_routed".to_owned(),
+    let stage = own.stage();
+    let tiles = form.tiles();
+    if tiles > own.widest(target) {
+        return Err(EmitError::BadOperand("Nano integer product tile"));
+    }
+    let rounds = form.rounds(columns);
+    let family = match form {
+        Int8Form::Dense { .. } => format!("nano_int8_{}_{}", own.name(), 8 * tiles),
+        Int8Form::Routed => format!("nano_int8_{}_routed", own.name()),
     };
     let up = if out == Int8Out::Activated { "_up" } else { "" };
     let mut builder = KernelBuilder::new(target, &format!("{family}{up}_{columns}"))?;
@@ -970,16 +1168,19 @@ pub fn int8_product(
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("rows", ArgKind::U32)?;
-    let dense = matches!(matrix, Int8Form::Dense { .. });
+    let dense = matches!(form, Int8Form::Dense { .. });
     let read = int8_row_bytes(columns as usize) as u32;
     if dense {
         k.param("tokens", ArgKind::U32)?;
+    }
+    if own.tabled() {
+        k.param("table", ArgKind::Ptr)?;
     }
     let weights = k.ld_param("weights")?;
     let input = k.ld_param("input")?;
     let Lane {
         lane, g, t, first, ..
-    } = Lane::read(k, matrix, rounds)?;
+    } = Lane::read(k, form, rounds)?;
     let [tmp, warp, thread] = [0; 3].map(|_| k.reg(RegClass::B32));
     let p = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {warp}, %tid.y;"));
@@ -1017,8 +1218,9 @@ pub fn int8_product(
         from
     };
     let (threads, wide) = (32 * WARPS, MMA_TOKENS * tiles);
-    // a stage of a token's codes is eight pieces, swizzled so that the rows of an `ldmatrix` lie in banks of their own
-    let pieces = wide * STAGE / 16;
+    // a span of a token's codes is eight pieces, swizzled so that the rows of an `ldmatrix` lie in banks of their own
+    let pieces = wide * SPAN / 16;
+    let spans: Vec<u32> = (0..stage / SPAN).collect();
     let [token, piece, slot] = [0; 3].map(|_| k.reg(RegClass::B32));
     let turns = pieces.div_ceil(threads);
     for turn in 0..turns {
@@ -1039,11 +1241,19 @@ pub fn int8_product(
         let rows = threads / 8;
         let behind = if dense {
             (0..turns)
-                .map(|i| [i * rows * read, i * rows * STAGE])
+                .map(|i| [i * rows * read, i * rows * SPAN])
                 .collect()
         } else {
             vec![[0, 0]]
         };
+        let behind = spans
+            .iter()
+            .flat_map(|span| {
+                let further =
+                    |[there, here]: &[u32; 2]| [there + span * SPAN, here + span * wide * SPAN];
+                behind.iter().map(further).collect::<Vec<_>>()
+            })
+            .collect();
         let asks = (!dense).then(|| {
             let asks = k.reg(RegClass::Pred);
             k.line(format!("setp.lt.u32 {asks}, {token}, {tokens};"));
@@ -1053,8 +1263,9 @@ pub fn int8_product(
             from,
             to,
             asks,
+            spare: None,
             behind,
-            step: STAGE,
+            step: [stage; 2],
             back: -i64::from(columns),
         });
     }
@@ -1075,58 +1286,123 @@ pub fn int8_product(
         from,
         to,
         asks: Some(asks),
-        behind: vec![[0, 0]],
-        step: 16,
+        spare: None,
+        behind: spans
+            .iter()
+            .map(|span| [span * 16, span * wide * 16])
+            .collect(),
+        step: [stage / 8; 2],
         back: -i64::from(columns / 8),
     });
-    // a row's part is a power of two of pieces, which neighbouring lanes copy, and one more
-    let pitch = matrix.pitch();
-    let most = pitch / 16 - 1;
+    // a field of a row is powers of two of pieces, each copied by neighbouring lanes
+    let pitch = own.pitch();
     let down = i64::from((ROWS * WARPS - 1) * stride);
-    let rows = 32 / most;
     let tiled = k.reg(RegClass::B32);
     k.line(format!(
         "mad.lo.u32 {tiled}, {warp}, {}, {weights_at};",
         ROWS * pitch
     ));
-    for last in [false, true] {
-        let [row, to] = [0; 2].map(|_| k.reg(RegClass::B32));
-        let from = k.reg(RegClass::B64);
-        if last {
-            k.line(format!("and.b32 {row}, {lane}, {};", ROWS - 1));
-            k.line(format!("mov.u32 {piece}, {most};"));
-        } else {
-            k.line(format!("shr.u32 {row}, {lane}, {};", most.ilog2()));
-            k.line(format!("and.b32 {piece}, {lane}, {};", most - 1));
+    // the most pieces whose rows begin at one place of a piece
+    let widest = if (4 * stride).is_multiple_of(16) {
+        8
+    } else {
+        4
+    };
+    let mut slots = Vec::new();
+    let mut slot = 0;
+    for field in own.fields() {
+        let (mut done, count) = (0, own.pieces(field));
+        // whether a stage may lie in one piece fewer
+        let spare = (16 * (count - 1)).checked_sub(field.bytes);
+        while done < count {
+            let most = widest.min(1 << (count - done).ilog2());
+            let many = match (count - done) / most {
+                many if many > 1 && spare.is_some() && done + many * most == count => many - 1,
+                many => many,
+            };
+            let [row, to] = [0; 2].map(|_| k.reg(RegClass::B32));
+            let from = k.reg(RegClass::B64);
+            if most == 1 {
+                k.line(format!("and.b32 {row}, {lane}, {};", ROWS - 1));
+                k.line(format!("mov.u32 {piece}, {done};"));
+            } else {
+                k.line(format!("shr.u32 {row}, {lane}, {};", most.ilog2()));
+                k.line(format!("and.b32 {piece}, {lane}, {};", most - 1));
+                if done > 0 {
+                    k.line(format!("add.u32 {piece}, {piece}, {done};"));
+                }
+            }
+            k.line(format!("mad.lo.u32 {to}, {row}, {pitch}, {tiled};"));
+            k.line(format!("mad.lo.u32 {to}, {piece}, 16, {to};"));
+            if slot > 0 {
+                k.line(format!("add.u32 {to}, {to}, {slot};"));
+            }
+            k.line(format!("add.u32 {tmp}, {first}, {row};"));
+            k.line(format!("mad.wide.u32 {from}, {tmp}, {stride}, {weights};"));
+            k.line(format!("mad.wide.u32 {from}, {piece}, 16, {from};"));
+            if field.at[0] > 0 {
+                k.line(format!("add.u64 {from}, {from}, {};", field.at[0]));
+            }
+            let asks = (most == 1).then(|| {
+                let asks = k.reg(RegClass::Pred);
+                k.line(format!("setp.lt.u32 {asks}, {lane}, {ROWS};"));
+                asks
+            });
+            let spare = spare.filter(|_| done + many * most == count).map(|least| {
+                let earlier = (most > 1).then(|| {
+                    let earlier = k.reg(RegClass::Pred);
+                    k.line(format!("setp.ne.u32 {earlier}, {piece}, {};", count - 1));
+                    earlier
+                });
+                (least, earlier)
+            });
+            let rows = 32 / most;
+            let turns = (ROWS / rows).max(1);
+            copies.push(Copy {
+                from,
+                to,
+                asks,
+                spare,
+                behind: (0..turns)
+                    .flat_map(|i| {
+                        (0..many).map(move |j| {
+                            [
+                                i * rows * stride + 16 * j * most,
+                                i * rows * pitch + 16 * j * most,
+                            ]
+                        })
+                    })
+                    .collect(),
+                step: own.steps(field),
+                back: down,
+            });
+            done += many * most;
         }
-        k.line(format!("mad.lo.u32 {to}, {row}, {pitch}, {tiled};"));
-        k.line(format!("mad.lo.u32 {to}, {piece}, 16, {to};"));
-        k.line(format!("add.u32 {tmp}, {first}, {row};"));
-        k.line(format!("mad.wide.u32 {from}, {tmp}, {stride}, {weights};"));
-        k.line(format!("mad.wide.u32 {from}, {piece}, 16, {from};"));
-        let asks = last.then(|| {
-            let asks = k.reg(RegClass::Pred);
-            k.line(format!("setp.lt.u32 {asks}, {lane}, {ROWS};"));
-            asks
-        });
-        let turns = if last { 1 } else { ROWS / rows };
-        copies.push(Copy {
-            from,
-            to,
-            asks,
-            behind: (0..turns)
-                .map(|i| [i * rows * stride, i * rows * pitch])
-                .collect(),
-            step: matrix.part(),
-            back: down,
-        });
+        slots.push((field, slot));
+        slot += 16 * count;
     }
 
     // where the lane reads a stage
-    let part = [0; 2].map(|_| k.reg(RegClass::B32));
-    k.line(format!("add.u32 {tmp}, {first}, {g};"));
-    k.line(format!("mul.lo.u32 {}, {tmp}, {stride};", part[0]));
-    k.line(format!("mad.lo.u32 {}, {g}, {pitch}, {tiled};", part[1]));
+    let parts: Vec<Part> = slots
+        .into_iter()
+        .map(|(field, behind)| {
+            let [offset, slot] = [0; 2].map(|_| k.reg(RegClass::B32));
+            k.line(format!("add.u32 {tmp}, {first}, {g};"));
+            k.line(format!("mul.lo.u32 {offset}, {tmp}, {stride};"));
+            if field.at[0] > 0 {
+                k.line(format!("add.u32 {offset}, {offset}, {};", field.at[0]));
+            }
+            k.line(format!("mad.lo.u32 {slot}, {g}, {pitch}, {tiled};"));
+            if behind > 0 {
+                k.line(format!("add.u32 {slot}, {slot}, {behind};"));
+            }
+            Part {
+                offset,
+                slot,
+                step: own.steps(field),
+            }
+        })
+        .collect();
     let codes = [0; 2].map(|_| k.reg(RegClass::B32));
     let scales = k.reg(RegClass::B32);
     k.line(format!("and.b32 {token}, {lane}, 7;"));
@@ -1156,12 +1432,29 @@ pub fn int8_product(
         k.line(format!("setp.eq.u32 {even}, {tmp}, 0;"));
         (far, even)
     });
-    let tables = (!dense).then(|| (int8_tables(k), mask_sources(k)));
+    let reader = match own {
+        Int8Weights::Q8_0 => Reader::Words(None),
+        Int8Weights::Mxfp4 => Reader::Words(Some((int8_tables(k), mask_sources(k)))),
+        Int8Weights::Q6K => Reader::Six,
+        Int8Weights::Q5K | Int8Weights::Q4K | Int8Weights::Iq4Xs => Reader::Nibbles,
+        _ => {
+            let table = k.ld_param("table")?;
+            Reader::Grids(Grids::new(k, own, [table, thread, t], matrix.grid_at()))
+        }
+    };
+    let odd = own.halved().then(|| {
+        let odd = [0; 2].map(|_| k.reg(RegClass::B32));
+        for reg in odd {
+            k.line(format!("mov.b32 {reg}, 0;"));
+        }
+        odd
+    });
     let tile = Tile {
         matrix,
-        tables,
+        reader,
         copies,
-        part,
+        parts,
+        odd,
         codes,
         scales,
         t,
@@ -1169,13 +1462,13 @@ pub fn int8_product(
         far,
         down: (ROWS * WARPS - 1) * stride,
     };
-    let loops = [columns / STAGE, rounds];
+    let loops = [columns / stage, rounds];
     tile.start(k, loops[0]);
     let to = k.ld_param("out")?;
     // the lane's rows `g` and `g + 8` of its two tokens of every fragment: a dense block works its place out again, so
     // that the loop's registers hold none of it
     let finish = |k: &mut KernelBuilder, sums: &[[Reg; 4]], down: Option<Reg>| {
-        let place = Lane::read(k, matrix, rounds)?;
+        let place = Lane::read(k, form, rounds)?;
         let [tokens, line] = if dense {
             dense_tokens(k, tiles)?
         } else {
