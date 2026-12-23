@@ -14,15 +14,20 @@
 //! the sparse attention are `f32` ([`super::turns`]), where the exact pass adds a row's energy channel by channel and
 //! takes routes and attention on the host, the attention in binary64.
 //!
-//! Nobody reads what a prompt's rows but the last leave behind the last block, so its attention answers for that row
+//! Nobody reads what a seat's rows but the last leave behind the last block, so its attention answers for those rows
 //! alone, and for none where no logits are asked.
 //!
-//! **A decode pass holds one row of several seats, or a few of one.** What a row reads of the weights is the same work
-//! beside other rows, one dispatch for all of them. What reads or writes a seat is a dispatch a seat, over that seat's
-//! rows and records alone: its recurrence, and its attention over its own positions, where the index picks for one seat
-//! and another attends to all it holds. These run beside one another. So no sum of a row knows which rows are beside it.
+//! **A pass holds rows of one seat or of several.** What a row reads of the weights is the same work beside other rows,
+//! one dispatch for all of them. What reads or writes a seat is a dispatch a seat, over that seat's rows and records
+//! alone: its recurrence, and its attention over its own positions, where the index picks for one seat and another
+//! attends to all it holds. These run beside one another. So no sum of a row knows which rows are beside it.
+//!
+//! **A prompt pass may stop at a block's end and go on later.** Between two blocks it is its streams and nothing else:
+//! the next block's rows are read from them again, with the same bits. Decode passes that run in between have streams of
+//! their own; every other slot holds nothing a later block reads.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use crate::device::{
     BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalViewMut,
@@ -34,20 +39,22 @@ use crate::nano_price::{
 };
 use crate::refusal::AppleRefusal;
 
+use super::clock::{BlockTimes, Clock};
 use super::pass::{
-    ATTENTION_READ, ATTENTION_WRITE, EXPERT_READ, FEED_READ, FEED_WRITE, NanoHeld, Parts, named,
-    site, watched,
+    ATTENTION_READ, ATTENTION_WRITE, EXPERT_READ, FEED_READ, FEED_WRITE, NanoHeld, Parts, site,
+    watched,
 };
 use super::plan::{
-    NanoAttention, NanoBranch, NanoFeed, NanoPlace, NanoPlan, Recurrent, RoutedFeed, Sparse,
-    StreamsRead, StreamsWrite,
+    NanoAttention, NanoBranch, NanoFeed, NanoPlace, NanoPlan, PlannedBlock, Recurrent, RoutedFeed,
+    Sparse, StreamsRead, StreamsWrite,
 };
 use super::products::{Inputs, NanoTiles, Run};
 use super::rows::{rows_at, rows_at_mut};
 use super::turns::{Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, listed, shared_grid};
 use super::units::{NanoUnits, UnitAnswer, UnitMatrix, tiles_of};
 
-/// Blocks of a command buffer, but for the first: the device starts on that one while the host encodes the rest.
+/// Blocks of a command buffer, but for the first: the device starts on that one while the host encodes the rest. A pass
+/// that may stop gives every block its own.
 const COMMITTED: usize = 8;
 
 /// One dispatch, built as it is encoded.
@@ -59,6 +66,14 @@ where
     F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
 {
     Box::new(dispatch)
+}
+
+/// **What one seat has in a pass**: its rows, whether the last one's logits are asked for, and the records they are
+/// written to.
+pub(super) struct SeatPass<'a> {
+    pub(super) span: PassSpan,
+    pub(super) head: bool,
+    pub(super) held: NanoHeld<'a>,
 }
 
 /// **A seat of a pass**: its rows, and where its buffers stand in the pass's set, a matrix and a history for every
@@ -98,7 +113,31 @@ struct Rows {
     count: usize,
 }
 
+/// Consecutive rows whose logits are asked for, and the logits' row where theirs begin.
+#[derive(Clone, Copy)]
+struct Heads {
+    rows: Rows,
+    at: usize,
+}
+
+/// The rows whose logits are asked for: the last one of every seat of `asked`, in order.
+fn heads(asked: impl Iterator<Item = PassSpan>) -> Vec<Heads> {
+    let mut all = Vec::<Heads>::new();
+    for (at, span) in asked.enumerate() {
+        let first = span.first + span.rows - 1;
+        match all.last_mut() {
+            Some(last) if last.rows.first + last.rows.count == first => last.rows.count += 1,
+            _ => all.push(Heads {
+                rows: Rows { first, count: 1 },
+                at,
+            }),
+        }
+    }
+    all
+}
+
 /// An update of the streams, or two whose sum is one: their slots, and where their rows begin there.
+#[derive(Clone)]
 struct Wrote {
     residual: StreamsWrite,
     slots: Vec<usize>,
@@ -117,6 +156,14 @@ pub(super) const fn most_rows(kind: RowKind) -> usize {
     }
 }
 
+/// The slot of a pass's streams.
+const fn streams(kind: RowKind) -> usize {
+    match kind {
+        RowKind::Prompt => wide::STREAMS,
+        RowKind::Decode => wide::STEP_STREAMS,
+    }
+}
+
 struct Kernels {
     units: NanoUnits,
     turns: NanoTurns,
@@ -128,6 +175,25 @@ struct Kernels {
 pub(super) struct NanoOnDevice {
     kernels: Kernels,
     room: Vec<MetalBuffer>,
+    times: BlockTimes,
+}
+
+/// **The blocks of a pass that run in one call**: from `from` to the last one that ends by `until`, one at least, or to the
+/// pass's end where no time is named.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stretch {
+    pub(super) from: usize,
+    pub(super) until: Option<Instant>,
+}
+
+/// **What a pass that ran answers.**
+pub(super) struct StretchRan {
+    /// The device's seconds.
+    pub(super) seconds: f64,
+    /// The block it goes on from, past the last one where it is through.
+    pub(super) next: usize,
+    /// For each seat the first site where its rows left the finite numbers.
+    pub(super) lost: Vec<Option<u32>>,
 }
 
 /// One pass as its dispatches see it.
@@ -139,12 +205,16 @@ struct Pass<'s> {
     seats: &'s [SeatRows],
     count: usize,
     kind: RowKind,
-    /// The rows whose logits are asked for.
-    last: Option<Rows>,
+    heads: &'s [Heads],
 }
 
-/// A row an operation reads from the streams: its slot and its site.
-type Asking = (StreamsRead, usize, u32);
+/// Rows an operation reads from the streams, into `slot` from its row `at` on.
+struct Asking {
+    reading: StreamsRead,
+    slot: usize,
+    at: usize,
+    site: u32,
+}
 
 impl<'s> Pass<'s> {
     const fn rows(self) -> Rows {
@@ -152,6 +222,15 @@ impl<'s> Pass<'s> {
             first: 0,
             count: self.count,
         }
+    }
+
+    /// The rows the last block answers for: from the first whose logits are asked for to the last.
+    fn deciding(self) -> Option<Rows> {
+        let (first, last) = (self.heads.first()?.rows, self.heads.last()?.rows);
+        Some(Rows {
+            first: first.first,
+            count: last.first + last.count - first.first,
+        })
     }
 
     /// One dispatch a seat, beside one another.
@@ -221,8 +300,7 @@ impl<'s> Pass<'s> {
         })
     }
 
-    /// Some rows of the streams advanced, where an update is given, and what is `asked` read from them, from the start of
-    /// its slot on.
+    /// Some rows of the streams advanced, where an update is given, and what is `asked` read from them.
     fn advance(
         self,
         rows: Rows,
@@ -233,24 +311,22 @@ impl<'s> Pass<'s> {
         build(move |set| {
             let updates = wrote.iter().flat_map(|own| own.slots.iter().copied());
             let updates = updates.collect::<Vec<_>>();
-            let written = [wide::STREAMS, wide::STATUS].into_iter();
-            let written = written.chain(asked.iter().map(|own| own.1));
+            let written = [streams(self.kind), wide::STATUS].into_iter();
+            let written = written.chain(asked.iter().map(|own| own.slot));
             let (updates, written) = set.slots_listed(&updates, &written.collect::<Vec<_>>())?;
             let mut written = written.into_iter();
             let (Some(streams), Some(status)) = (written.next(), written.next()) else {
                 unreachable!("a slot a name");
             };
-            let readings = asked
-                .into_iter()
-                .zip(written)
-                .map(|((reading, _, site), out)| {
-                    Ok::<_, MetalError>(ResidualReading {
-                        mix: reading.mix,
-                        gain: reading.gain.view(self.arena)?,
-                        out,
-                        site,
-                    })
-                });
+            let readings = asked.into_iter().zip(written).map(|(own, out)| {
+                Ok::<_, MetalError>(ResidualReading {
+                    mix: own.reading.mix,
+                    gain: own.reading.gain.view(self.arena)?,
+                    out,
+                    at: own.at,
+                    site: own.site,
+                })
+            });
             let advanced = wrote.map(|own| Advanced {
                 residual: own.residual,
                 updates,
@@ -268,18 +344,41 @@ impl<'s> Pass<'s> {
         })
     }
 
-    /// What `block` reads before its two lanes, or behind the last block the head's one row, as `f32`.
-    fn asks(self, plan: &NanoPlan, block: usize) -> (Vec<Asking>, RowKind) {
-        let Some(own) = plan.blocks.get(block) else {
-            let head = (plan.head, wide::INPUT_HALF, site(BLOCKS, 0));
-            return (vec![head], RowKind::Decode);
+    /// What a block reads before its two lanes.
+    fn asks(own: &PlannedBlock, block: usize) -> Vec<Asking> {
+        let reads = |reading, slot, operation| Asking {
+            reading,
+            slot,
+            at: 0,
+            site: site(block, operation),
         };
-        let mut asked = vec![(own.read, wide::INPUT_HALF, site(block, ATTENTION_READ))];
+        let mut asked = vec![reads(own.read, wide::INPUT_HALF, ATTENTION_READ)];
         if let Some(routed) = own.routed() {
             // the experts read the streams before the attention's update reaches them
-            asked.push((routed.read, wide::SHORTCUT_HALF, site(block, EXPERT_READ)));
+            asked.push(reads(routed.read, wide::SHORTCUT_HALF, EXPERT_READ));
         }
-        (asked, self.kind)
+        asked
+    }
+
+    /// The last write of `block`, of the rows `asked` for: it reads the next block's rows, or behind the last block those the
+    /// head multiplies, as `f32`.
+    fn leaves(self, plan: &NanoPlan, block: usize, asked: Rows, wrote: Wrote) -> Vec<Build<'s>> {
+        if let Some(next) = plan.blocks.get(block + 1) {
+            let behind = Self::asks(next, block + 1);
+            return vec![self.advance(asked, Some(wrote), behind, self.kind)];
+        }
+        let own = |&Heads { rows, at }: &Heads| {
+            let mut wrote = wrote.clone();
+            wrote.first += rows.first - asked.first;
+            let head = Asking {
+                reading: plan.head,
+                slot: wide::INPUT_HALF,
+                at,
+                site: site(BLOCKS, 0),
+            };
+            self.advance(rows, Some(wrote), vec![head], RowKind::Decode)
+        };
+        self.heads.iter().map(own).collect()
     }
 
     /// From INPUT_HALF to UPDATE through the recurrence, whose matrix and history are a seat's `at`th; `asked` are the
@@ -615,11 +714,11 @@ impl<'s> Pass<'s> {
         plan: &'s NanoPlan,
         block: usize,
         (recurrent, sparse): (usize, usize),
-    ) -> ([Lane<'s>; 2], Option<Build<'s>>) {
+    ) -> ([Lane<'s>; 2], Vec<Build<'s>>) {
         let own = &plan.blocks[block];
         let (mut lane, mut beside) = (Lane::new(), Lane::new());
         let asked = if block + 1 == BLOCKS {
-            self.last
+            self.deciding()
         } else {
             Some(self.rows())
         };
@@ -634,7 +733,7 @@ impl<'s> Pass<'s> {
             NanoAttention::Sparse(own) => self.sparse(&mut lane, own, sparse, reading),
         }
         let Some(asked) = asked else {
-            return ([lane, beside], None);
+            return ([lane, beside], Vec::new());
         };
         let wrote = Wrote {
             residual: own.write,
@@ -642,12 +741,16 @@ impl<'s> Pass<'s> {
             first: asked.first,
             site: site(block, ATTENTION_WRITE),
         };
-        let (behind, kind) = self.asks(plan, block + 1);
         let Some(feed) = &own.feed else {
-            lane.push_back(vec![self.advance(asked, Some(wrote), behind, kind)]);
-            return ([lane, beside], None);
+            lane.push_back(self.leaves(plan, block, asked, wrote));
+            return ([lane, beside], Vec::new());
         };
-        let reading = (feed.read, wide::FEED_HALF, site(block, FEED_READ));
+        let reading = Asking {
+            reading: feed.read,
+            slot: wide::FEED_HALF,
+            at: 0,
+            site: site(block, FEED_READ),
+        };
         lane.push_back(vec![self.advance(
             asked,
             Some(wrote),
@@ -661,8 +764,7 @@ impl<'s> Pass<'s> {
             first: 0,
             site: site(block, FEED_WRITE),
         };
-        let last = self.advance(asked, Some(wrote), behind, kind);
-        ([lane, beside], Some(last))
+        ([lane, beside], self.leaves(plan, block, asked, wrote))
     }
 
     /// The first `count` rows of FEED_HALF through a block's branch, and the slots whose sum is its update.
@@ -729,12 +831,13 @@ impl NanoOnDevice {
             room: (0..wide::COUNT)
                 .map(|slot| device.allocate(wide_bytes(slot)))
                 .collect::<Result<_, _>>()?,
+            times: BlockTimes::default(),
         })
     }
 
-    /// Where a pass's rows begin: their three streams.
-    pub(super) fn streams(&mut self) -> &mut [u8] {
-        self.room[wide::STREAMS].as_bytes_mut()
+    /// Where the rows of a pass of `kind` begin: their three streams.
+    pub(super) fn streams(&mut self, kind: RowKind) -> &mut [u8] {
+        self.room[streams(kind)].as_bytes_mut()
     }
 
     /// The logits the last pass left, a row of them for each it was asked for.
@@ -742,58 +845,58 @@ impl NanoOnDevice {
         self.room[wide::LOGITS].as_bytes()
     }
 
-    /// **Runs one pass** whose rows' streams lie in [`Self::streams`] already, over rows of one seat or a decode row each
-    /// of several. The seats' records advance by their rows. With `head` the logits lie in [`Self::logits`]: those of a
-    /// seat's last row, or of every seat's one in the order of `held`. Answers the device's seconds, and for each seat the
-    /// first place where its rows left the finite numbers.
+    /// **Runs a `stretch` of one pass** whose rows' streams lie in [`Self::streams`] as the block before left them, or as the
+    /// rows began. The records of `held` advance by their rows. Behind the last block the logits lie in [`Self::logits`],
+    /// those of every seat that asks for its last row's, in order.
     ///
     /// # Errors
     ///
-    /// Rows a pass does not hold, with nothing run; or a refusal of the device, which leaves every seat holding part of
-    /// its rows. No command buffer is running when this returns.
+    /// Rows a pass does not hold, with nothing run; or a refusal of the device, which leaves every seat's records holding
+    /// part of its rows. No command buffer is running when this returns.
     pub(super) fn run(
         &mut self,
         device: &MetalDevice,
         parts: &Parts,
         arena: &MetalBuffer,
-        held: &mut [(NanoHeld<'_>, PassSpan)],
-        head: bool,
+        held: &mut [SeatPass<'_>],
         kind: RowKind,
-    ) -> Result<(f64, Vec<Option<String>>), AppleRefusal> {
-        let alone = held.len() == 1;
+        stretch: Stretch,
+    ) -> Result<StretchRan, AppleRefusal> {
         let mut count = 0;
-        for (own, span) in held.iter() {
+        for SeatPass { span, held, .. } in held.iter() {
             // a seat's rows lie in one window of a prompt pass, so in one extent, on one side of the index's limit
             if span.rows == 0
-                || span.first != count
+                || (span.kind, span.first) != (kind, count)
                 || span.base / PROMPT_ROWS != (span.end() - 1) / PROMPT_ROWS
-                || !(alone || kind == RowKind::Decode && span.rows == 1)
-                || own.state.len() != RECURRENT_BLOCKS
-                || own.extents.len() < extents(span.end())
+                || held.state.len() != RECURRENT_BLOCKS
+                || held.extents.len() < extents(span.end())
             {
                 return Err(AppleRefusal::OutOfRange);
             }
             count += span.rows;
         }
-        if count == 0 || count > most_rows(kind) {
+        let heads = heads(held.iter().filter(|own| own.head).map(|own| own.span));
+        if count == 0 || count > most_rows(kind) || held.len() > STEP_ROWS || stretch.from >= BLOCKS
+        {
             return Err(AppleRefusal::OutOfRange);
         }
-        let last = if alone {
-            let first = count - 1;
-            Rows { first, count: 1 }
-        } else {
-            Rows { first: 0, count }
-        };
-        let Self { kernels, room } = self;
+        let Self {
+            kernels,
+            room,
+            times,
+        } = self;
+        let clock = stretch
+            .until
+            .map(|until| Clock::begins(until, count, times, Instant::now()));
         // the seats' buffers stand in the pass's set while it runs
         let mut seats = Vec::with_capacity(held.len());
-        for (own, span) in held.iter_mut() {
+        for own in held.iter_mut() {
             seats.push(SeatRows {
-                span: *span,
+                span: own.span,
                 set: room.len(),
             });
-            room.extend(own.state.drain(..).flatten());
-            room.append(own.extents);
+            room.extend(own.held.state.drain(..).flatten());
+            room.append(own.held.extents);
         }
         let (ended, sites) = watched(room, wide::STATUS, |room| {
             room[wide::COUNTS].as_bytes_mut().fill(0);
@@ -804,22 +907,27 @@ impl NanoOnDevice {
                 seats: &seats,
                 count,
                 kind,
-                last: head.then_some(last),
+                heads: &heads,
             };
-            walk(device, pass, room)
+            walk(device, pass, room, stretch.from, clock)
         });
-        for ((own, _), seat) in held.iter_mut().zip(&seats).rev() {
-            own.extents.extend(room.drain(seat.extent(0)..));
+        for (own, seat) in held.iter_mut().zip(&seats).rev() {
+            own.held.extents.extend(room.drain(seat.extent(0)..));
             let mut state = room.drain(seat.set..);
             while let (Some(matrix), Some(history)) = (state.next(), state.next()) {
-                own.state.push([matrix, history]);
+                own.held.state.push([matrix, history]);
             }
         }
-        let places = held.iter().map(|(_, span)| {
-            let words = sites.iter().skip(span.first).take(span.rows);
-            words.flatten().min().map(|&site| named(site))
+        let sites = held.iter().map(|own| {
+            let words = sites.get(own.span.placed())?;
+            words.iter().flatten().min().copied()
         });
-        Ok((ended?, places.collect()))
+        let (seconds, next) = ended?;
+        Ok(StretchRan {
+            seconds,
+            next,
+            lost: sites.collect(),
+        })
     }
 }
 
@@ -835,22 +943,44 @@ fn encode<'s>(
         .try_for_each(|(at, dispatch)| batch.encode_beside(at > 0 && !apart, dispatch))
 }
 
-/// The pass itself. An early return drops the batch, which commits and waits.
+/// The blocks of a pass from `from` on, and its logits behind the last one. Answers the device's seconds and the block the
+/// pass goes on from. An early return drops the batch, which commits and waits.
 fn walk<'s>(
     device: &'s MetalDevice,
     pass: Pass<'s>,
     room: &'s mut [MetalBuffer],
-) -> Result<f64, MetalError> {
+    from: usize,
+    mut clock: Option<Clock<'_>>,
+) -> Result<(f64, usize), MetalError> {
     let plan = &pass.parts.plan;
     let mut batch = device.batch_with(room, true)?;
-    let (asked, kind) = pass.asks(plan, 0);
-    encode(&mut batch, [pass.advance(pass.rows(), None, asked, kind)])?;
-    let (mut recurrent, mut sparse) = (0, 0);
-    for (block, own) in plan.blocks.iter().enumerate() {
+    let asked = Pass::asks(&plan.blocks[from], from);
+    let asked = asked.into_iter();
+    encode(
+        &mut batch,
+        asked.map(|own| pass.advance(pass.rows(), None, vec![own], pass.kind)),
+    )?;
+    let is_recurrent = |own: &PlannedBlock| matches!(own.attention, NanoAttention::Recurrent(_));
+    let before = &plan.blocks[..from];
+    let mut recurrent = before.iter().filter(|own| is_recurrent(own)).count();
+    let mut sparse = from - recurrent;
+    let mut next = BLOCKS;
+    for block in from..BLOCKS {
+        if let Some(clock) = &mut clock {
+            while let Some(buffer) = clock.awaited() {
+                batch.wait_committed(buffer)?;
+                clock.ends(Instant::now());
+            }
+            if !clock.holds(block, block == from) {
+                next = block;
+                break;
+            }
+        }
         let ([mut lane, mut beside], last) = pass.block(plan, block, (recurrent, sparse));
-        match own.attention {
-            NanoAttention::Recurrent(_) => recurrent += 1,
-            NanoAttention::Sparse(_) => sparse += 1,
+        if is_recurrent(&plan.blocks[block]) {
+            recurrent += 1;
+        } else {
+            sparse += 1;
         }
         while !lane.is_empty() || !beside.is_empty() {
             let mut step = lane.pop_front().unwrap_or_default();
@@ -858,15 +988,25 @@ fn walk<'s>(
             encode(&mut batch, step)?;
         }
         encode(&mut batch, last)?;
-        if block % COMMITTED == 0 {
+        if let Some(clock) = &mut clock {
+            clock.runs(block, batch.committed());
+        }
+        if clock.is_some() || (block - from).is_multiple_of(COMMITTED) {
             batch.flush()?;
         }
     }
-    if let Some(last) = pass.last {
-        encode(&mut batch, [pass.logits(plan, last.count)])?;
+    if let Some(clock) = &mut clock {
+        while let Some(buffer) = clock.oldest() {
+            batch.wait_committed(buffer)?;
+            clock.ends(Instant::now());
+        }
+    }
+    let asked = pass.heads.iter().map(|own| own.rows.count).sum();
+    if next == BLOCKS && asked > 0 {
+        encode(&mut batch, [pass.logits(plan, asked)])?;
     }
     let (_, spans) = batch.finish_spans()?;
-    Ok(spans.iter().sum())
+    Ok((spans.iter().sum(), next))
 }
 
 const _: () =

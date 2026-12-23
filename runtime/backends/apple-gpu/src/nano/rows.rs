@@ -54,6 +54,14 @@ pub(super) fn rows_at_mut(
     MetalViewMut::new(slot, rows.start * bytes, rows.len() * bytes)
 }
 
+/// The words rows report to, one each.
+pub(super) fn fault_words(
+    status: &mut MetalBuffer,
+    rows: Range<usize>,
+) -> Result<MetalBinding<'_>, MetalError> {
+    rows_at_mut(status, rows, 4).map(MetalBinding::WriteAt)
+}
+
 /// The rows of a pass a kernel is asked for.
 pub(super) fn admit_rows(kernel: &'static str, rows: usize) -> Result<(), MetalError> {
     if (1..=PROMPT_ROWS).contains(&rows) {
@@ -301,7 +309,7 @@ impl NanoRows {
             MetalBinding::Write(out),
         ];
         if let Some((status, site)) = watch {
-            bindings.push(MetalBinding::Write(status));
+            bindings.push(fault_words(status, 0..rows)?);
             bindings.push(MetalBinding::Inline(words([site])));
         }
         Ok(MetalDispatch::checked(

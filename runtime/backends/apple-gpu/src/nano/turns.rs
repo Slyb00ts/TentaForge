@@ -23,7 +23,7 @@ use crate::nano_price::{
 
 use super::plan::{NanoPlace, StreamsWrite};
 use super::products::Run;
-use super::rows::{admit_rows, hold, rows_at, rows_at_mut};
+use super::rows::{admit_rows, fault_words, hold, rows_at, rows_at_mut};
 use super::units::{across, crossed};
 use super::words;
 
@@ -85,18 +85,12 @@ impl RowKind {
         }
     }
 
-    /// Whether `status` has the words `rows` rows report to: one each where they are decode rows.
-    fn watch(
-        self,
-        kernel: &'static str,
-        rows: usize,
-        status: &MetalBuffer,
-    ) -> Result<(), MetalError> {
-        let words = match self {
-            Self::Prompt => 1,
-            Self::Decode => rows,
-        };
-        hold(kernel, &[("status", status.byte_len(), words * 4)])
+    /// The bytes a row's index scores have to themselves.
+    const fn scored(self) -> usize {
+        match self {
+            Self::Prompt => SCORED_ROW,
+            Self::Decode => TURNED,
+        }
     }
 }
 
@@ -108,11 +102,12 @@ pub(super) struct Advanced<'a> {
     pub(super) site: u32,
 }
 
-/// A row read from the streams, into `out` from its start on.
+/// Rows read from the streams, into `out` from its row `at` on.
 pub(super) struct ResidualReading<'a> {
     pub(super) mix: [f32; STREAMS],
     pub(super) gain: MetalView<'a>,
     pub(super) out: &'a mut MetalBuffer,
+    pub(super) at: usize,
     pub(super) site: u32,
 }
 
@@ -141,6 +136,7 @@ pub(super) struct NanoTurns {
 /// **One seat's rows of a pass**: they lie there from row `first` on, behind `base` positions of the seat.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PassSpan {
+    pub(super) kind: RowKind,
     pub(super) first: usize,
     pub(super) base: usize,
     pub(super) rows: usize,
@@ -162,13 +158,13 @@ impl PassSpan {
 
     /// The word its rows report to. A kernel of one seat knows no other.
     fn word(self, status: &mut MetalBuffer) -> Result<MetalBinding<'_>, MetalError> {
-        MetalViewMut::new(status, self.first * 4, 4).map(MetalBinding::WriteAt)
+        fault_words(status, self.first..self.first + 1)
     }
 
-    /// Its rows' index scores, in the room the scores of their positions take afterwards ([`Self::turned`]).
+    /// Its rows' index scores: a decode row's in the room the scores of its positions take afterwards ([`Self::turned`]).
     fn scored(self, scores: &mut MetalBuffer) -> Result<MetalBinding<'_>, MetalError> {
-        let view = MetalViewMut::new(scores, self.first * TURNED, self.rows * SCORED_ROW)?;
-        Ok(MetalBinding::WriteAt(view))
+        let first = self.first * self.kind.scored();
+        MetalViewMut::new(scores, first, self.rows * SCORED_ROW).map(MetalBinding::WriteAt)
     }
 
     /// Its room in a slot of scores or sums, `bytes` a turn of a row. Every seat's begins at a multiple of [`TURNED`], for
@@ -292,7 +288,6 @@ impl NanoTurns {
                 reason: format!("{} rows read behind {updates} updates", readings.len()),
             });
         };
-        kind.watch(NAME, rows, status)?;
         let mut words = [0u32; 21];
         let mut bindings = vec![
             MetalBinding::WriteAt(MetalViewMut::new(
@@ -300,7 +295,7 @@ impl NanoTurns {
                 first * STREAMS * ROW,
                 rows * STREAMS * ROW,
             )?),
-            MetalBinding::Write(status),
+            fault_words(status, first..first + rows)?,
         ];
         let mut own = Vec::with_capacity(6);
         if let Some(advanced) = advanced {
@@ -318,24 +313,16 @@ impl NanoTurns {
             }
         }
         for (at, reading) in readings.into_iter().enumerate() {
-            hold(
-                NAME,
-                &[
-                    ("gain", reading.gain.byte_len(), ROW),
-                    (
-                        "out",
-                        reading.out.byte_len(),
-                        rows * MODEL_WIDTH * kind.bytes(),
-                    ),
-                ],
-            )?;
+            hold(NAME, &[("gain", reading.gain.byte_len(), ROW)])?;
+            let read = MODEL_WIDTH * kind.bytes();
+            let out = MetalViewMut::new(reading.out, reading.at * read, rows * read)?;
             for (word, value) in words[12 + STREAMS * at..].iter_mut().zip(reading.mix) {
                 *word = value.to_bits();
             }
             words[19 + at] = reading.site;
             let sides = [
                 MetalBinding::ReadAt(reading.gain),
-                MetalBinding::Write(reading.out),
+                MetalBinding::WriteAt(out),
             ];
             // the first read's come before the updates
             let place = if at == 0 { 0 } else { own.len() };
@@ -365,7 +352,6 @@ impl NanoTurns {
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_route_rows";
         admit_rows(NAME, rows)?;
-        kind.watch(NAME, rows, status)?;
         let words_a_pick = match kind {
             RowKind::Prompt => 1,
             RowKind::Decode => TILE_WORDS,
@@ -392,7 +378,7 @@ impl NanoTurns {
                 MetalBinding::Write(order),
                 MetalBinding::Write(weights),
                 MetalBinding::Write(counts),
-                MetalBinding::Write(status),
+                fault_words(status, 0..rows)?,
                 MetalBinding::Inline(words(bias.chain([SCALE.to_bits(), site]))),
             ],
             [rows, 1, 1],
@@ -502,7 +488,7 @@ impl NanoTurns {
                 MetalBinding::Read(latent),
                 MetalBinding::Write(inputs),
                 MetalBinding::Write(places),
-                MetalBinding::Write(status),
+                fault_words(status, 0..rows)?,
                 MetalBinding::Inline(words([site])),
             ],
             [jobs, 1, 1],
@@ -525,7 +511,6 @@ impl NanoTurns {
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_merge_rows";
         admit_rows(NAME, rows)?;
-        kind.watch(NAME, rows, status)?;
         let jobs = rows * ROUTE_PICKS;
         hold(
             NAME,
@@ -545,7 +530,7 @@ impl NanoTurns {
             MetalBinding::Read(weights),
             MetalBinding::ReadAt(gain),
             MetalBinding::Write(merged),
-            MetalBinding::Write(status),
+            fault_words(status, 0..rows)?,
             MetalBinding::Inline(words([site])),
         ];
         if kind == RowKind::Prompt {

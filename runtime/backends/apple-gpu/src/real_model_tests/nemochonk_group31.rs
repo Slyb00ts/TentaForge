@@ -19,9 +19,12 @@ use super::*;
 use crate::nano::NanoEngine;
 use crate::platform::PlatformEngine;
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 use std::time::Instant;
 use tenta_device::plugin::error::PluginRefusal;
-use tenta_device::plugin::repr::{GreedyPickRepr, SeatAcquireRepr, precision_role};
+use tenta_device::plugin::repr::{
+    GreedyPickRepr, PROMPT_PASS_CUT, PrefillChunkInput, SeatAcquireRepr, precision_role,
+};
 
 /// A file of the model beside five rows the external CPU oracle answered over it.
 #[derive(Debug)]
@@ -834,6 +837,11 @@ pub(super) fn prompts_on_the_matrix_units(release: &Release) {
         &mut report,
         &[short, middle, long, &crossing],
     );
+    several_prompts_a_pass(
+        &mut stepping,
+        &mut report,
+        &[short, middle, long, &crossing],
+    );
     drop(stepping);
     executor::reset();
     report.end(release.file);
@@ -952,6 +960,268 @@ fn several_seats_a_pass(stepping: &mut Stepping, report: &mut Report, asked: &[&
         });
     }
     step_all(stepping, report, 2, None);
+}
+
+/// A part of a prompt in a call of several: its seat, the request, and the positions of its prompt.
+type Portion<'a> = (u32, &'a Alone, Range<usize>);
+
+/// One group 31 call of `portions`, whose pass may stop at a block's end after `cut_ms` milliseconds, never for zero. A
+/// portion that ends its prompt decides.
+fn portions_call(
+    stepping: &mut Stepping,
+    portions: &[Portion<'_>],
+    cut_ms: u16,
+) -> PluginResult<Vec<Vec<u8>>> {
+    let inputs = portions
+        .iter()
+        .map(|(slot, one, positions)| PrefillChunkInput {
+            slot: *slot,
+            decides: positions.end == one.prompt.len(),
+            decode_row: false,
+            first_position: positions.start as u64,
+            tokens: &one.prompt[positions.clone()],
+            prompt_end: one.prompt.len() as u64,
+        });
+    let inputs = inputs.collect::<Vec<_>>();
+    let deciding = inputs.iter().filter(|input| input.decides).count();
+    let mut rows = vec![vec![0_f32; VOCABULARY]; deciding];
+    let seat = stepping.seat(portions[0].0);
+    let mut lent = rows.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>();
+    let written = stepping.adapter.prefill_rows_cut(
+        stepping.executable,
+        &seat,
+        &inputs,
+        &mut lent,
+        cut_ms,
+    )?;
+    assert_eq!(written as usize, deciding, "a row a deciding portion");
+    let bytes = |row: &Vec<f32>| row.iter().flat_map(|logit| logit.to_le_bytes()).collect();
+    Ok(rows.iter().map(bytes).collect())
+}
+
+/// Whether a word was answered with a pass that stopped at a block's end.
+fn stopped<T>(answer: &PluginResult<T>) -> bool {
+    let busy = matches!(
+        answer,
+        Err(PluginRefusal::PluginRefused {
+            status: Status::BUSY,
+            ..
+        })
+    );
+    busy && last_reason() == PROMPT_PASS_CUT
+}
+
+/// [`portions_call`] stopped at every block's end and made again until its pass is through, `between` run at each stop
+/// with its number. Answers the rows and the stops.
+fn portions_by_blocks(
+    stepping: &mut Stepping,
+    portions: &[Portion<'_>],
+    mut between: impl FnMut(&mut Stepping, usize),
+) -> (Vec<Vec<u8>>, usize) {
+    let mut stops = 0;
+    loop {
+        let answer = portions_call(stepping, portions, 1);
+        if !stopped(&answer) {
+            return (ran("a prompt pass by its blocks", answer), stops);
+        }
+        between(stepping, stops);
+        stops += 1;
+    }
+}
+
+/// **A prompt's row and what it leaves in its seat are its own beside other prompts and wherever its pass stops**: four
+/// prompts of other lengths, two of them past the index's limit, share passes of up to 2,048 rows, whole and stopped at
+/// every block's end while four other seats decode. Each row and each seat's matrices, histories and codes are held to
+/// those of the prompt alone. Then a pass is given up at a stop, by the release of one of its seats and by a call for
+/// another seat, and moved nobody; and a seat whose matrix has no number answers none while the other prompt of its pass
+/// goes on.
+///
+/// **Mutation:** let the walked copies be the seats' own matrices: the pass given up moves its seats. Read a stopped
+/// pass's rows of the next block from another place than its streams: every stopped prompt differs.
+fn several_prompts_a_pass(stepping: &mut Stepping, report: &mut Report, asked: &[&Alone; 4]) {
+    /// Seats that decode, and seats whose prompts are written.
+    const DECODERS: [u32; 4] = [0, 1, 2, 3];
+    const WRITTEN: [u32; 4] = [7, 4, 6, 5];
+    /// The prompts of the fullest pass.
+    const MOST: u32 = 32;
+    let wanted = asked.map(|one| {
+        prompt(stepping, 0, &one.prompt, CHUNK);
+        records(stepping, 0)
+    });
+    let calls = |portion: usize| {
+        let longest = asked.iter().map(|one| one.prompt.len()).max();
+        let firsts = (0..longest.unwrap_or(0)).step_by(portion);
+        let of = move |first: usize| {
+            let left = WRITTEN.iter().zip(asked).map(move |(&slot, &one)| {
+                let end = one.prompt.len().min(first + portion);
+                (slot, one, first..end)
+            });
+            left.filter(|own| !own.2.is_empty()).collect::<Vec<_>>()
+        };
+        firsts.map(of).collect::<Vec<Vec<Portion<'_>>>>()
+    };
+    let hold = |stepping: &mut Stepping,
+                report: &mut Report,
+                portions: &[Portion<'_>],
+                rows: Vec<Vec<u8>>,
+                what: &str| {
+        let through = portions
+            .iter()
+            .filter(|own| own.2.end == own.1.prompt.len());
+        for ((slot, one, positions), row) in through.zip(rows) {
+            let of = asked
+                .iter()
+                .position(|own| std::ptr::eq(*own, *one))
+                .expect("one of the asked");
+            let name = || format!("{what}: seat {slot}, positions {positions:?}");
+            report.same_row(&row, &one.rows[0], name);
+            let own = records(stepping, *slot);
+            report.holds(own == wanted[of], || {
+                format!("{} leaves other records than alone", name())
+            });
+        }
+    };
+
+    for portion in [CHUNK, 77] {
+        for portions in calls(portion) {
+            let rows = ran(
+                "several prompts a pass",
+                portions_call(stepping, &portions, 0),
+            );
+            hold(stepping, report, &portions, rows, "several prompts a pass");
+        }
+    }
+
+    // as many seats as a pass takes, every one another part of a prompt than its neighbours
+    let of = |slot: u32| asked[slot as usize % asked.len()];
+    let part = |slot: u32| (of(slot).prompt.len()).min(37 + slot as usize);
+    let seats = (0..MOST).map(|slot| (slot, of(slot), 0..part(slot)));
+    let seats = seats.collect::<Vec<Portion<'_>>>();
+    let behind = seats.iter().map(|(slot, one, first)| {
+        let end = one.prompt.len().min(first.end + 29);
+        (*slot, *one, first.end..end)
+    });
+    let behind = behind.filter(|own| !own.2.is_empty());
+    let behind = behind.collect::<Vec<Portion<'_>>>();
+    let alone = (0..MOST).map(|slot| {
+        let parts = seats.iter().chain(&behind).filter(|own| own.0 == slot);
+        for own in parts {
+            ran(
+                "a part alone",
+                portions_call(stepping, std::slice::from_ref(own), 0),
+            );
+        }
+        records(stepping, slot)
+    });
+    let alone = alone.collect::<Vec<_>>();
+    for portions in [&seats, &behind] {
+        let rows = ran("a pass of every seat", portions_call(stepping, portions, 0));
+        let ends = portions
+            .iter()
+            .filter(|own| own.2.end == own.1.prompt.len());
+        for ((slot, one, _), row) in ends.zip(rows) {
+            report.same_row(&row, &one.rows[0], || {
+                format!("seat {slot} of {MOST} prompts")
+            });
+        }
+    }
+    for (slot, alone) in (0..MOST).zip(alone) {
+        report.holds(records(stepping, slot) == alone, || {
+            format!("seat {slot} of {MOST} prompts holds other records than alone")
+        });
+    }
+
+    for (slot, one) in DECODERS.into_iter().zip(asked) {
+        prompt(stepping, slot, &one.prompt, CHUNK);
+    }
+    // a pass that begins over what its seat holds runs whole
+    for slot in WRITTEN {
+        reset(stepping, slot, Reset::Release);
+    }
+    let (mut stops, mut stepped) = (0, 0);
+    for portions in calls(CHUNK) {
+        let (rows, own) = portions_by_blocks(stepping, &portions, |stepping, at| {
+            if at % 8 != 3 || stepped == STEPS {
+                return;
+            }
+            let steps = DECODERS.iter().zip(asked);
+            let steps = steps.map(|(&slot, one)| one.step(slot, stepped));
+            let steps = steps.collect::<Vec<_>>();
+            let rows = ran("steps between two blocks", stepping.rows_of(&steps));
+            for (row, one) in rows.iter().zip(asked) {
+                report.same_row(row, &one.rows[stepped + 1], || {
+                    format!("step {stepped} between two blocks of a prompt pass")
+                });
+            }
+            stepped += 1;
+        });
+        hold(stepping, report, &portions, rows, "a pass by its blocks");
+        stops += own;
+    }
+    eprintln!("nano prompt passes stopped {stops} times, {stepped} steps between");
+    report.holds(stops >= 5 * 24 && stepped == STEPS, || {
+        format!("{stops} stops and {stepped} steps between them")
+    });
+
+    let (short, middle) = (asked[0], asked[1]);
+    let begun: [Portion<'_>; 2] = [(4, middle, 0..CHUNK), (5, asked[2], 0..CHUNK)];
+    let behind: [Portion<'_>; 2] = [
+        (4, middle, CHUNK..middle.prompt.len()),
+        (5, asked[2], CHUNK..2 * CHUNK),
+    ];
+    for by_release in [true, false] {
+        ran("two prompts begin", portions_call(stepping, &begun, 0));
+        let before = [4, 5].map(|slot| records(stepping, slot));
+        for _ in 0..3 {
+            let answer = portions_call(stepping, &behind, 1);
+            report.holds(stopped(&answer), || {
+                format!("a pass of a millisecond answered {:?}", answer.map(|_| ()))
+            });
+        }
+        if by_release {
+            reset(stepping, 5, Reset::Release);
+        } else {
+            let row = prompt(stepping, 6, &short.prompt, CHUNK);
+            report.same_row(&row, &short.rows[0], || {
+                "a prompt that gives another's pass up".to_owned()
+            });
+            report.holds(records(stepping, 5) == before[1], || {
+                "a pass given up moved seat 5".to_owned()
+            });
+        }
+        report.holds(records(stepping, 4) == before[0], || {
+            "a pass given up moved seat 4".to_owned()
+        });
+        let rows = ran("the rest alone", portions_call(stepping, &behind[..1], 0));
+        hold(
+            stepping,
+            report,
+            &behind[..1],
+            rows,
+            "behind a pass given up",
+        );
+    }
+
+    for by_blocks in [false, true] {
+        ran(
+            "a prompt begins",
+            portions_call(stepping, &[(5, middle, 0..CHUNK)], 0),
+        );
+        ran("a prompt begins", portions_call(stepping, &begun[..1], 0));
+        with_nano(stepping, |engine| engine.spoil(5));
+        let rest = CHUNK..middle.prompt.len();
+        let both: [Portion<'_>; 2] = [(5, middle, rest.clone()), (4, middle, rest)];
+        let mut rows = if by_blocks {
+            portions_by_blocks(stepping, &both, |_, _| {}).0
+        } else {
+            ran("a lost seat's pass", portions_call(stepping, &both, 0))
+        };
+        let lost = row_floats(&rows.remove(0));
+        report.holds(lost.iter().all(|logit| logit.is_nan()), || {
+            "a lost seat's prompt answers numbers".to_owned()
+        });
+        hold(stepping, report, &both[1..], rows, "beside a lost seat");
+    }
 }
 
 /// What a clock's command buffers hold.

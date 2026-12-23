@@ -642,6 +642,24 @@ mod footprint_tests {
     }
 }
 
+/// **The rows of NemoChonk Nano's longest prompt pass on the matrix units.** The chunks of several seats share one, and a
+/// row's bits do not depend on the pass that holds it.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_PROMPT_ROWS: usize = crate::nano_price::PROMPT_ROWS;
+
+/// **The most prompt chunks of NemoChonk Nano one pass holds that can stop at a block's end** (ABI 80 and 82): each walks a
+/// copy of its seat's state. A pass of more runs whole.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_CUT_CHUNKS: usize = crate::nano_price::CUT_SEATS;
+
 /// **The packed prompt calls the Stream program cuts at its layers' ends** (ABI 82, the ADR-0013 amendment of 2026-12-11
 /// on a packed call's cut): `(runs, least)`, at most `runs` chunks, the records its cut pass walks
 /// (`stream_program::cut_walked_records` of the prompt pass `chunk` and the widest pass the load runs, `widest`, never

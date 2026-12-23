@@ -1007,6 +1007,61 @@ fn a_packed_call_beside_a_decoder_carries_every_seats_chunk_where_the_backend_cu
     );
 }
 
+/// **Rounds a little longer than their price starve no prompt** (ADR-0013 amendment of 2026-12-23 on a gap's one round): a
+/// round of 78 ms beside a gap of 125 ms leaves a call just over its share, and 3 ms of the loop's own work between two
+/// turns, which no round's price holds, leave it just under. So the call yields after a round; it goes after the next one,
+/// and the prompt is written while the decoder still runs.
+///
+/// **Mutation caught.** Clearing the yield at a round that ran (`note_round_turn`): the call yields after every round, and
+/// the prompt's first chunk waits for the decoder's end.
+#[test]
+fn a_call_that_yielded_goes_after_the_round() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 600], vec![1, 0, 1, 0]])
+        .pausing_prefill_per_token(Duration::from_micros(150))
+        .pausing_decode(Duration::from_millis(78))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(3)
+        .cutting_packed_passes();
+    let mut world = ConcurrentWorld::over(steps).expect("a two-seat world");
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(125)),
+        prefill_call_rows: 512,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    // the driver's figure of a round's cost settles
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    world.seat(&prompt_of(60)).expect("the prompt, seat 1");
+    for _ in 0..100_000 {
+        world.steps.borrow().spend(Duration::from_millis(3));
+        if world.advance().expect("a turn") == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    let last =
+        |slot: u32, kind: StepKind| steps.order.iter().rposition(|step| *step == (slot, kind));
+    let (written, decoded) = (last(1, StepKind::Prefill), last(0, StepKind::Decode));
+    assert!(written.is_some(), "the prompt was written");
+    assert!(
+        written < decoded,
+        "the prompt waited for the decoder's end: {written:?} of {decoded:?}"
+    );
+}
+
 /// **A held packed cut is re-issued exactly, and nothing joins it** (ABI 82): a shorter prompt seated while the first
 /// packed call's cut is held (the host's order names it first) waits for the held call's last segment; every segment of
 /// a cut call is the same chunks in the same order, so the backend never gives a held cut up, and the late prompt is

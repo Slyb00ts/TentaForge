@@ -541,6 +541,53 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
         plan.decide_nano_units(&manifest)
             .map(|()| (plan.nano_units(), plan.answers[0]))
     };
+    // the wide word a seat is offered goes with the units, and an entry that offered none keeps its answer
+    let offered = |swapped: (usize, u32), word: u64| {
+        let mut manifest = a_manifest("nemochonk-nano", &[], &[]);
+        let tensors = read.iter().enumerate().map(|(at, &(name, encoding))| {
+            of(name, if swapped.0 == at { swapped.1 } else { encoding })
+        });
+        manifest.tensors = tensors.collect();
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let asked = [
+            Role::request(
+                role::PROMPT_PASS,
+                Role::PREFERRED,
+                Role::NATIVE,
+                [256, 0, word, 0],
+            ),
+            Role::request(role::PROMPT_ACTIVATION, Role::PREFERRED, fp16, [1, 0, 0, 0]),
+        ];
+        let mut plan = resolve_plan(&asked, Some(&shape)).expect("an entry the kernels have");
+        plan.decide_nano_units(&manifest)
+            .expect("a preferred entry");
+        let class = crate::model_load::NANO_SCHEDULE_CLASS;
+        let pass = plan.answers[0];
+        (
+            plan.offered,
+            plan.runs_offered(class),
+            pass.parameters,
+            pass.reason,
+        )
+    };
+    let (units, exact) = ((1, BF16), (0, F32));
+    let word = crate::nano_price::PROMPT_ROWS as u64;
+    let kept = Role::REASON_HONOURED;
+    assert_eq!(
+        offered(units, word),
+        (Some(word), true, [256, 0, word, 0], kept)
+    );
+    assert_eq!(
+        offered(units, 2 * word),
+        (Some(2 * word), false, [256, 0, 2 * word, 0], kept)
+    );
+    assert_eq!(
+        offered(exact, word),
+        (None, true, [256, 0, 0, 0], Role::REASON_NOT_COMPUTED)
+    );
+    for own in [units, exact] {
+        assert_eq!(offered(own, 0), (None, true, [256, 0, 0, 0], kept));
+    }
     let read_too = [(0, Q6_K), (1, BF16), (3, IQ3_XXS), (4, Q5_K), (6, Q8_0)];
     for swapped in read_too.map(Some).into_iter().chain([None]) {
         for (requirement, required) in [(Role::PREFERRED, false), (Role::REQUIRED, true)] {

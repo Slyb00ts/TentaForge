@@ -3299,29 +3299,41 @@ mod imp {
             }
         }
 
-        /// **The cut budget of the prompt word about to run** (ABI 80), `None` after it: the hybrid engine's Stream program
-        /// and the dense engine's Gemma 4 program may stop a lone prompt pass at a layer's end; every other engine runs its
-        /// passes whole.
+        /// **The cut budget of the prompt word about to run** (ABI 80), `None` after it: the hybrid engine's Stream program,
+        /// the dense engine's Gemma 4 program and NemoChonk Nano on the matrix units may stop a prompt pass at a layer's end;
+        /// every other engine runs its passes whole.
         pub(crate) fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
             match self {
                 Self::Hybrid(engine) => engine.set_prompt_cut(budget),
                 Self::Dense(engine) => engine.set_prompt_cut(budget),
+                Self::Nano(engine) => engine.set_prompt_cut(budget),
                 _ => {}
             }
         }
 
-        /// **Sets the Stream program's wide word** (`prompt-pass` `parameters[2]`) before the scratch is cut: the hybrid
-        /// engine's Stream program alone runs one; offered to any other engine it is refused by name.
+        /// **Sets the wide word a seat is offered** (`prompt-pass` `parameters[2]`): the hybrid engine's Stream program,
+        /// before its scratch is cut, and NemoChonk Nano on the matrix units run one; offered to any other engine it is
+        /// refused by name.
         pub(crate) fn set_wide_pass(
             &mut self,
             rows: Option<u64>,
         ) -> crate::refusal::AppleResult<()> {
             match (self, rows) {
                 (Self::Hybrid(engine), rows) => engine.set_wide_pass(rows),
+                (Self::Nano(engine), rows) => engine.set_prompt_word(rows),
                 (_, None) => Ok(()),
                 (_, Some(rows)) => Err(crate::refusal::AppleRefusal::PrecisionRefused(format!(
-                    "a seat's widest prompt word of {rows} rows: only the Metal Stream program runs one"
+                    "a seat's widest prompt word of {rows} rows: only the Metal Stream program and NemoChonk Nano run one"
                 ))),
+            }
+        }
+
+        /// **The rows a promised seat's prompt is cut at** (ABI 77, `SeatReservationRepr::prompt_word`), zero where the
+        /// plan's own pass cuts it: NemoChonk Nano's offered word.
+        pub(crate) const fn seat_prompt_word(&self) -> usize {
+            match self {
+                Self::Nano(engine) => engine.prompt_word(),
+                _ => 0,
             }
         }
 
@@ -3335,10 +3347,12 @@ mod imp {
         }
 
         /// **What a packed prompt pass of several seats carries**
-        /// ([`crate::hybrid::HybridEngine::prompt_packing`]); `None` where none runs.
+        /// ([`crate::hybrid::HybridEngine::prompt_packing`], [`crate::nano::NanoEngine::prompt_packing`]); `None` where none
+        /// runs.
         pub(crate) fn prompt_packing(&self) -> Option<crate::stream_program::PromptPacking> {
             match self {
                 Self::Hybrid(engine) => engine.prompt_packing(),
+                Self::Nano(engine) => engine.prompt_packing(),
                 _ => None,
             }
         }
@@ -3378,8 +3392,9 @@ mod imp {
             let view = view_of(arena)?;
             match self {
                 Self::Hybrid(engine) => engine.step_prompts(device.metal(), &view, runs),
+                Self::Nano(engine) => engine.step_prompts(device.metal(), view.resident, runs),
                 _ => Err(crate::refusal::AppleRefusal::NoEngine(
-                    "only the Metal Stream program packs prompt chunks",
+                    "this Metal engine packs no prompt chunks",
                 )),
             }
         }
@@ -4947,6 +4962,10 @@ mod imp {
             &mut self,
             _rows: Option<u64>,
         ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) const fn seat_prompt_word(&self) -> usize {
             match *self {}
         }
 

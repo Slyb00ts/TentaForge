@@ -5,7 +5,8 @@
 // Example: compiled behind nano_math.metal by NanoTurns::compile in nano/turns.rs.
 // =============================================================================
 // nano/turns.rs states every definition for the host. No kernel here reads another row's numbers, so a row's bits are
-// its own beside any other rows.
+// its own beside any other rows. A row reports to a word of its own, for beside it may lie another seat's; a kernel that runs
+// over one seat's rows to that seat's first.
 
 // Whether a row attends to the positions picked for it, or to every one it sees.
 constant uint nano_choice [[function_constant(0)]];
@@ -22,11 +23,6 @@ constant bool nano_second = nano_reads > 1;
 // Whether the experts read a job's channels as MXFP4 codes lie.
 constant uint nano_order [[function_constant(4)]];
 constant bool nano_crossed = nano_order != 0;
-
-// The word a row reports to: a decode row's its own, for beside it lie other seats', and a prompt pass's one.
-inline device atomic_uint *nano_fault_word(device atomic_uint *status, uint row) {
-    return status + (nano_exact ? row : 0);
-}
 
 constant uint NANO_EXPERTS = 512;
 constant uint NANO_PICKS = 10;
@@ -134,7 +130,7 @@ kernel void nano_advance_rows(device packed_float4 *streams [[buffer(0)]],
             squares[r] = fma(sum, sum, squares[r]);
         }
     }
-    if (!written) nano_report(nano_fault_word(status, row), args.sites[0]);
+    if (!written) nano_report(status + row, args.sites[0]);
     NANO_EVERY for (uint r = 0; r < 2; ++r) {
         if (r >= nano_reads) continue;
         const float4 four = squares[r];
@@ -161,7 +157,7 @@ kernel void nano_advance_rows(device packed_float4 *streams [[buffer(0)]],
                 finite = finite && all(isfinite(rounded));
             }
         }
-        if (!finite) nano_report(nano_fault_word(status, row), args.sites[1 + r]);
+        if (!finite) nano_report(status + row, args.sites[1 + r]);
     }
 }
 
@@ -225,7 +221,7 @@ kernel void nano_route_rows(device const float *scores [[buffer(0)]],
             atomic_fetch_add_explicit(&counts[picked[lane]], 1, memory_order_relaxed);
         }
     }
-    if (!finite) nano_report(nano_fault_word(status, row), args.site);
+    if (!finite) nano_report(status + row, args.site);
 }
 
 struct NanoShare {
@@ -352,7 +348,7 @@ kernel void nano_lay_jobs(device const uint *order [[buffer(0)]],
         inputs[NANO_LATENT * at + (nano_crossed ? nano_nibble(i) : i)] = value;
         finite = finite && isfinite(value);
     }
-    if (!finite) nano_report(status, site);
+    if (!finite) nano_report(status + job / NANO_PICKS, site);
 }
 
 // Each row's ten answers summed in its pick order by their weights, normalized and gained, in FP16 for the expansion
@@ -398,7 +394,7 @@ kernel void nano_merge_rows(device const float *reduced [[buffer(0)]],
             finite = finite && all(isfinite(rounded));
         }
     }
-    if (!finite) nano_report(nano_fault_word(status, row), site);
+    if (!finite) nano_report(status + row, site);
 }
 
 // ---- the sparse blocks --------------------------------------------------------------------

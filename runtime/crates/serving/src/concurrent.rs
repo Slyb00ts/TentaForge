@@ -413,18 +413,18 @@ impl GapClock {
 
     /// **Whether a packed call yields to a decode round first at `now`** (ABI 82, a backend that states a packed cut):
     /// where the gap leaves it no more than the share it gets whatever is left ([`tenta_schedule::planner::cut_share`]),
-    /// and only where a round would leave the call more. The gap is counted from the round's offer, so right after a round
-    /// the call is left the gap less two rounds' cost: where that is the share or less (a round of 68 ms beside a gap of
-    /// 125 ms, Muse Glimmer's one decoder on the GB10, TF-P02-141), every turn yielded, each round cleared the yield, and
-    /// no prompt was written until the decoders ended (seven 1K clients waited 22 s beside an eighth's 256 tokens). There
-    /// the call goes now, as a call that cannot be cut goes.
+    /// and only where a round would leave the call more. The gap runs from offer to offer, so right after a round the call
+    /// is left the gap less that round's cost: where that is the share or less (a round of 80 ms beside a gap of 125 ms) no
+    /// round helps, and the call goes now, as a call that cannot be cut goes. Yielding there, with a yield cleared by every
+    /// round, wrote no prompt until the decoders ended (Muse Glimmer on the GB10, TF-P02-141: seven 1K clients waited 22 s
+    /// beside an eighth's 256 tokens). Near that line the time since the offer decides, which holds the host's work between
+    /// the round's turns where `round_cost` does not, so a call yields once and then goes ([`ConcurrentServing::gap_yielded`]).
     fn yields_a_round(&self, now: Instant) -> bool {
         let share = tenta_schedule::planner::cut_share(self.gap, self.round_cost);
         let left = self
             .gap
-            .saturating_sub(now.saturating_duration_since(self.offer))
-            .saturating_sub(self.round_cost);
-        left <= share && self.gap.saturating_sub(self.round_cost.saturating_mul(2)) > share
+            .saturating_sub(now.saturating_duration_since(self.offer));
+        left <= share && self.gap.saturating_sub(self.round_cost) > share
     }
 }
 
@@ -672,8 +672,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// **The offer before [`Self::last_offer`]**, which the gap is measured from again where the round that offer opened
     /// ran no device pass ([`Self::note_round_turn`]).
     offer_before: Option<Instant>,
-    /// **A packed slice gave its boundary to a decode round** ([`Self::prefill_turn_packed`]), not again until a round
-    /// that ran a device pass ends: a decoder that cannot step never starves the prompts.
+    /// **A packed slice gave its boundary to a decode round** ([`Self::prefill_turn_packed`]), not again until one of its
+    /// calls has gone: neither a decoder that cannot step nor rounds a little longer than their price starve the prompts.
     gap_yielded: bool,
     /// **The seats of the burst the last lead was written ahead of** ([`Self::leads_the_burst`]): while one of them is
     /// seated with its prompt left, no decode gap is kept ([`Self::gap_clock`]), so the burst's packed calls run whole
@@ -2869,8 +2869,6 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // offer before it (a runtime that counts no passes, zero, says nothing of it)
             if passes > 0 && passes == self.round_passes {
                 self.last_offer = self.offer_before;
-            } else {
-                self.gap_yielded = false;
             }
             if round_was_walked(passes.wrapping_sub(self.round_passes)) {
                 return;
@@ -3025,6 +3023,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if call.is_empty() {
                 break;
             }
+            // the call goes, so the next one may give its boundary to a round again
+            self.gap_yielded = false;
             // **a held cut goes on alone** (ABI 80, ABI 82): the call is the held call, never a run's first nor beside
             // another chunk
             let held = self.held_cut.is_some() && self.held_call().as_ref() == Some(&call);
@@ -5213,10 +5213,11 @@ mod gap_yield_tests {
 
     /// **A packed call yields to a decode round only where the round leaves it more than its share** (TF-P02-141): a
     /// 125 ms gap beside rounds of 30 ms yields once the gap is spent (the Apple GPU's served burst of 2026-12-11), and
-    /// not before; beside rounds of 68 ms (the GB10's Muse Glimmer decoder), where a round leaves the next call 125 - 2 x
-    /// 68 ms, it never yields, so the burst's prompts are written.
+    /// not before; beside rounds of 68 ms (the GB10's Muse Glimmer decoder) a round leaves 57 ms and the share is 41, so
+    /// it yields late in the gap and not right after a round; beside rounds of 79 ms it never yields.
     ///
-    /// **Mutation.** Drop the second clause: the 68 ms case yields on every turn and fails.
+    /// **Mutation.** Drop the second clause: the 79 ms case yields and fails. Take the round off what is left again: the
+    /// 68 ms case yields right after a round.
     #[test]
     fn a_packed_call_yields_only_where_a_round_leaves_it_room() {
         let offer = Instant::now();
@@ -5227,13 +5228,14 @@ mod gap_yield_tests {
             round_cost: Duration::from_millis(round_ms),
         };
         let at = |ms| offer + Duration::from_millis(ms);
-        assert!(!clock(30).yields_a_round(at(30)), "the gap leaves 65 ms");
-        assert!(clock(30).yields_a_round(at(80)), "the gap leaves 15 ms");
-        assert!(!clock(68).yields_a_round(at(68)), "a round leaves -11 ms");
-        assert!(!clock(68).yields_a_round(at(100)));
-        // a round of 45 ms leaves the call 35 ms and its share is 27; one of 49 ms leaves 27 and the share is 29
-        assert!(clock(45).yields_a_round(at(60)), "the gap leaves 20 ms");
-        assert!(!clock(49).yields_a_round(at(60)), "the share is more");
+        assert!(!clock(30).yields_a_round(at(30)), "the gap leaves 95 ms");
+        assert!(!clock(30).yields_a_round(at(80)), "the gap leaves 45 ms");
+        assert!(clock(30).yields_a_round(at(105)), "the gap leaves 20 ms");
+        assert!(!clock(68).yields_a_round(at(68)), "the gap leaves 57 ms");
+        assert!(clock(68).yields_a_round(at(90)), "the gap leaves 35 ms");
+        // a round of 78 ms leaves the call 47 ms and its share is 46.8; one of 79 ms leaves 46 and the share is 47.4
+        assert!(clock(78).yields_a_round(at(81)), "the gap leaves 44 ms");
+        assert!(!clock(79).yields_a_round(at(82)), "the share is more");
     }
 }
 

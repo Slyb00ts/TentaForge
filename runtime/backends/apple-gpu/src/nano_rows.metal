@@ -248,7 +248,7 @@ kernel void nano_gate_rows(device const float *row [[buffer(0)]],
             out[base + i * 32] = value;
         }
     }
-    if (nano_narrows && !finite) nano_report(status, site);
+    if (nano_narrows && !finite) nano_report(status + group / 24, site);
 }
 
 // ---- experts ----------------------------------------------------------------------

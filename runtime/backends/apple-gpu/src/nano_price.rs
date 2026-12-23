@@ -43,8 +43,13 @@ pub(crate) const ROWS: usize = 256;
 /// all attend to every position or all to the index's best.
 pub(crate) const PROMPT_ROWS: usize = 2048;
 
-/// Rows of a pass of decode rows beside such prompts: one seat's, or one of every seat.
+/// Rows of a pass of decode rows beside such prompts: one seat's, or one of every seat. No pass answers more rows, so none
+/// holds more seats.
 pub(crate) const STEP_ROWS: usize = 32;
+/// **The seats of a prompt pass that may stop at a block's end.** Until its last block has run, each one's recurrent state is
+/// written in a copy, so that a pass given up has moved no seat.
+pub(crate) const CUT_SEATS: usize = 4;
+
 /// **How a load's prompts are multiplied** (plan role `prompt-activation`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PromptUnits {
@@ -218,10 +223,14 @@ pub(crate) mod wide {
     pub(crate) const TILES: usize = 32;
     /// The grids of the dispatches that answer the tiles, the up bank's and then the down bank's.
     pub(crate) const GRIDS: usize = 33;
-    /// A row and a fault word for every row of a decode pass; a prompt pass has one of each.
+    /// [`super::STEP_ROWS`] rows: those a pass is asked for.
     pub(crate) const LOGITS: usize = 34;
+    /// A fault word for every row.
     pub(crate) const STATUS: usize = 35;
-    pub(crate) const COUNT: usize = 36;
+    /// A decode pass's streams, apart from a prompt's, which wait in theirs while decode passes run between two segments of
+    /// its pass.
+    pub(crate) const STEP_STREAMS: usize = 36;
+    pub(crate) const COUNT: usize = 37;
 }
 
 /// Extents whose index scores a row holds at once, beside the best of those before.
@@ -238,7 +247,8 @@ pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS
 pub(crate) const fn wide_bytes(slot: usize) -> usize {
     let row = match slot {
         wide::LOGITS => return STEP_ROWS * VOCABULARY * 4,
-        wide::STATUS => return STEP_ROWS * 4,
+        wide::STATUS => return PROMPT_ROWS * 4,
+        wide::STEP_STREAMS => return STEP_ROWS * STREAMS * MODEL_WIDTH * 4,
         wide::COUNTS | wide::STARTS => return EXPERTS * 4,
         wide::TILES => return TILE_JOBS.len() * LISTED * 12,
         wide::GRIDS => return 2 * SHARED_JOBS.len() * 12,
@@ -408,11 +418,14 @@ pub(crate) fn kv_block_bytes(
     })
 }
 
-/// **The buffers a load's passes hold.**
+/// **The buffers a load's passes hold**, the copies of a cut pass's states among them.
 pub(crate) fn pass_buffers(prompt: PromptUnits) -> Vec<usize> {
     match prompt {
         PromptUnits::Exact => (0..slot::COUNT).map(|slot| slot_words(slot) * 4).collect(),
-        PromptUnits::Half => (0..wide::COUNT).map(wide_bytes).collect(),
+        PromptUnits::Half => {
+            let walked = [MATRIX_BYTES, HISTORY_BYTES].repeat(CUT_SEATS * RECURRENT_BLOCKS);
+            (0..wide::COUNT).map(wide_bytes).chain(walked).collect()
+        }
     }
 }
 
@@ -530,7 +543,7 @@ mod tests {
         let exact = scratch(PromptUnits::Exact);
         assert!(exact < 136 << 20, "{exact}");
         let half = scratch(PromptUnits::Half);
-        assert!((760 << 20..830 << 20).contains(&half), "{half}");
+        assert!((900 << 20..960 << 20).contains(&half), "{half}");
     }
 
     #[test]

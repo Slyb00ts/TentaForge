@@ -430,11 +430,13 @@ impl AppleBackend {
         self.admit_unmoved(model, index)?;
         let (device, engine) = self.device_and_engine(model)?;
         let shortfall = engine.reserve_seat(device, index, positions)?;
+        let prompt_word =
+            u32::try_from(engine.seat_prompt_word()).map_err(|_| AppleRefusal::OutOfRange)?;
         Ok(match shortfall {
             None => SeatReservationRepr {
                 struct_size: std::mem::size_of::<SeatReservationRepr>(),
                 granted: 1,
-                prompt_word: 0,
+                prompt_word,
                 blocks_wanted: 0,
                 blocks_available: 0,
             },

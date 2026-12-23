@@ -247,7 +247,13 @@ impl LoadPrecision {
             return Ok(());
         }
         self.prompt_fp16 = false;
+        // the exact passes hold a seat's own chunk, so the wide word goes with the units
+        let offered = self.offered.take().is_some();
         for answer in &mut self.answers {
+            if offered && answer.role == role::PROMPT_PASS {
+                answer.parameters[2] = 0;
+                answer.reason = Role::REASON_NOT_COMPUTED;
+            }
             if answer.role != role::PROMPT_ACTIVATION {
                 continue;
             }
@@ -262,6 +268,17 @@ impl LoadPrecision {
             *answer = Role::answer(answer, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
         }
         Ok(())
+    }
+
+    /// **Whether a load of `schedule_class` runs the word this plan offers a seat**, where it offers one: the Stream program
+    /// any of its words, NemoChonk Nano the longest pass of its prompt on the units.
+    #[must_use]
+    pub(crate) fn runs_offered(&self, schedule_class: u32) -> bool {
+        let nano = schedule_class == crate::model_load::NANO_SCHEDULE_CLASS && self.prompt_fp16;
+        self.offered.is_none_or(|word| {
+            schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+                || (nano && word == crate::nano_price::PROMPT_ROWS as u64)
+        })
     }
 
     /// NemoChonk Nano's prompt on the units, where the plan asks it, and whether it is required.

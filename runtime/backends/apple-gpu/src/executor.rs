@@ -1072,14 +1072,14 @@ impl AppleBackend {
                 policy.prefill_chunk_tokens
             )));
         }
-        // **A wide word is the Stream program's** (`prompt-pass` `parameters[2]`): offered to any other schedule class it
-        // is refused by name, nothing changed
+        // **A wide word is the Stream program's or NemoChonk Nano's** (`prompt-pass` `parameters[2]`): offered to any other
+        // schedule class it is refused by name, nothing changed
         if let Some(offered) = precision.offered
-            && schedule_class != tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+            && !precision.runs_offered(schedule_class)
         {
             return Err(AppleRefusal::PrecisionRefused(format!(
                 "the plan offers a seat a prompt word of {offered} rows, which only the Metal Stream program (schedule \
-                 class {}) runs; this model's class is {schedule_class}",
+                 class {}) and NemoChonk Nano's prompt on the matrix units run; this model's class is {schedule_class}",
                 tenta_execution_artifact::STREAM_SCHEDULE_CLASS
             )));
         }
@@ -1135,20 +1135,17 @@ impl AppleBackend {
             return Ok(Err(why));
         }
         let chunk = precision.pass.unwrap_or(placement::METAL_PROMPT_PASS);
-        // **A wide word is the Stream program's** (`prompt-pass` `parameters[2]`): asked beside a manifest of any other
-        // schedule class, or beside none (nothing to price it for), it is refused by name
+        // **A wide word is the Stream program's or NemoChonk Nano's** (`prompt-pass` `parameters[2]`): asked beside a
+        // manifest of any other schedule class, or beside none (nothing to price it for), it is refused by name
         if let Some(offered) = precision.offered
             && !model.is_some_and(|(manifest, _)| {
-                tenta_execution_artifact::ExecutionManifest::decode(manifest).is_ok_and(
-                    |manifest| {
-                        manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
-                    },
-                )
+                tenta_execution_artifact::ExecutionManifest::decode(manifest)
+                    .is_ok_and(|manifest| precision.runs_offered(manifest.schedule_class))
             })
         {
             return Ok(Err(format!(
                 "the plan offers a seat a prompt word of {offered} rows, which only the Metal Stream program (schedule \
-                 class {}) runs, priced beside its manifest",
+                 class {}) and NemoChonk Nano's prompt on the matrix units run, priced beside their manifest",
                 tenta_execution_artifact::STREAM_SCHEDULE_CLASS
             )));
         }
@@ -3795,6 +3792,7 @@ fn cut_engine(
             seats,
             units,
         )?;
+        engine.set_wide_pass(model.precision.offered)?;
         engine.set_suppressed(device, &model.suppressed)?;
         return Ok(EngineRecord {
             engine: with_prompt_int8(engine, model)?,

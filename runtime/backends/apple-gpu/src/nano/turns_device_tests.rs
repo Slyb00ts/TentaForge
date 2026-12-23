@@ -769,8 +769,12 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
     let mut draw = Draw::new();
     // over a turn of positions, before and behind the limit, and past a wave of extents
     for (base, rows) in [(120, 20), (LIMIT, 5), (LIMIT * (WAVE + 1) + 300, 5)] {
-        let first = 0;
-        let span = PassSpan { first, base, rows };
+        let span = PassSpan {
+            kind: RowKind::Prompt,
+            first: 0,
+            base,
+            rows,
+        };
         let held_extents = span.end().div_ceil(LIMIT);
         let (home, position) = (base / LIMIT, base % LIMIT);
         // small keys, so many positions weigh in every share
@@ -868,9 +872,14 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
         // a seat's rows from the pass's start on, and one behind other seats' rows, which are no numbers here
         for (from, count, first) in [(0, rows, 0), (rows - 1, 1, 0), (0, 1, 0), (0, 1, 2)] {
             let own = PassSpan {
+                kind: RowKind::Prompt,
                 first,
                 base: base + from,
                 rows: count,
+            };
+            let decoded = PassSpan {
+                kind: RowKind::Decode,
+                ..own
             };
             let all = first + count + 1;
             let cut = |values: &[f32], width: usize| {
@@ -889,23 +898,24 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             let mut status = silent(device, all);
             let asked = cut(&asked, INDEX_SIDES * INDEX);
             let gate = cut(&gate, INDEX_SIDES);
-            let mut scores = empty(device, all * TURNED);
             let mut picked = empty(device, all * LIMIT * 4);
-            for wave in own.waves().filter(|_| listed) {
-                for (place, at) in wave.clone().enumerate() {
-                    let from = (&extents[at], BLOCK);
+            for own in [own, decoded].into_iter().filter(|_| listed) {
+                let mut scores = empty(device, all * TURNED);
+                picked = empty(device, all * LIMIT * 4);
+                for wave in own.waves() {
+                    for (place, at) in wave.clone().enumerate() {
+                        let from = (&extents[at], BLOCK);
+                        run(
+                            device,
+                            turns.score(own, from, [&asked, &gate], &mut scores, at, place),
+                        );
+                    }
                     run(
                         device,
-                        turns.score(own, from, [&asked, &gate], &mut scores, at, place),
+                        turns.pick(own, &wave, [&mut scores, &mut picked, &mut status], 9),
                     );
                 }
-                run(
-                    device,
-                    turns.pick(own, &wave, [&mut scores, &mut picked, &mut status], 9),
-                );
-            }
-            clean(&status);
-            if listed {
+                clean(&status);
                 let own = alone(&picked, LIMIT * 4);
                 for (own, wanted) in own.chunks(LIMIT * 4).zip(&positions[from..]) {
                     let wanted = super::words(wanted.iter().map(|&at| at as u32));
@@ -932,11 +942,20 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             let mut scores = empty(device, all * TURNED);
             let mut sums = empty(device, all * TURNED);
             let places = (extents.iter_mut().collect(), BLOCK);
-            run(device, turns.weigh(own, sides, places, listed, &mut scores));
+            run(
+                device,
+                turns.weigh(decoded, sides, places, listed, &mut scores),
+            );
             let places = (extents.iter_mut().collect(), BLOCK);
             let sides = [&scores, &picked];
-            run(device, turns.gather(own, sides, places, listed, &mut sums));
-            run(device, turns.join(own, &sums, [&mut out, &mut status], 9));
+            run(
+                device,
+                turns.gather(decoded, sides, places, listed, &mut sums),
+            );
+            run(
+                device,
+                turns.join(decoded, &sums, [&mut out, &mut status], 9),
+            );
             clean(&status);
             let wanted = &in_turns[from * SIDES * SIDE_WIDTH..][..count * SIDES * SIDE_WIDTH];
             assert_eq!(
@@ -1029,7 +1048,8 @@ fn the_streams_advance_and_are_read_as_defined() {
         let advanced = advanced.collect::<Vec<_>>();
         for kind in [RowKind::Prompt, RowKind::Decode] {
             let mut own = floats_of(device, &streams);
-            let mut out = [(); 2].map(|()| empty(device, some * ROW));
+            // the rows read lie behind one that is another's
+            let mut out = [(); 2].map(|()| empty(device, (some + 1) * ROW));
             let readings = out.iter_mut().zip(&held_gains).zip(mixes).take(reads);
             let readings = readings
                 .enumerate()
@@ -1037,6 +1057,7 @@ fn the_streams_advance_and_are_read_as_defined() {
                     mix,
                     gain: MetalView::new(gain, 0, ROW).expect("a view"),
                     out,
+                    at: 1,
                     site: 5 + at as u32,
                 });
             let readings = readings.collect();
@@ -1057,9 +1078,10 @@ fn the_streams_advance_and_are_read_as_defined() {
                 let wanted = advanced.iter().flat_map(|own| reading(own, mix, gain));
                 let wanted = wanted.collect::<Vec<_>>();
                 let missed = if kind == RowKind::Decode {
-                    apart(&words_of(out), &bits(&wanted))
+                    apart(&words_of(out)[MODEL_WIDTH..], &bits(&wanted))
                 } else {
-                    apart(&halves_of(out)[..wanted.len()], &halves(&wanted))
+                    let own = &halves_of(out)[MODEL_WIDTH..];
+                    apart(&own[..wanted.len()], &halves(&wanted))
                 };
                 assert_eq!(
                     missed, 0,
@@ -1068,7 +1090,7 @@ fn the_streams_advance_and_are_read_as_defined() {
             }
         }
     }
-    // a row the read alone overflows is reported by the read: a prompt's to the pass's one word, a decode row's to its own
+    // a row the read alone overflows is reported by the read, to its own word
     for kind in [RowKind::Prompt, RowKind::Decode] {
         let mut large = vec![1.; 3 * STREAMS * MODEL_WIDTH];
         large[STREAMS * MODEL_WIDTH..][..STREAMS * MODEL_WIDTH].fill(f32::MAX);
@@ -1079,12 +1101,11 @@ fn the_streams_advance_and_are_read_as_defined() {
             mix: [1., 0., 0.],
             gain: MetalView::new(&held_gains[0], 0, ROW).expect("a view"),
             out: &mut out,
+            at: 0,
             site: 5,
         };
         let job = turns.advance((0, 3), &mut own, &mut status, None, vec![reading], kind);
         run(device, job);
-        let mut wanted = [u32::MAX; 3];
-        wanted[usize::from(kind == RowKind::Decode)] = 5;
-        assert_eq!(words_of(&status), wanted, "{kind:?}");
+        assert_eq!(words_of(&status), [u32::MAX, 5, u32::MAX], "{kind:?}");
     }
 }

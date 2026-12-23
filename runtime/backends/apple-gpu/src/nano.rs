@@ -13,10 +13,15 @@
 //! chain's bits in every form, the recurrence advances a row at a time, and the sparse attention runs on the host in
 //! binary64. Where the plan asks for FP16 prompts and the matrix units read the file, **no pass has a turn of the host**
 //! ([`on_device`]): a prompt row's matrices are the units' answers, a decode row's stay the chain's, and both route and
-//! attend in `f32` on the device, so the decode rows of up to [`STEP_ROWS`] seats are one pass there. Either way a row's
-//! bits follow from its seat's tokens and which of them are a prompt's, wherever a run is cut and whatever stands beside
-//! it; the plan's `lone-decode-row` orders nothing here.
+//! attend in `f32` on the device, so the decode rows of up to [`STEP_ROWS`] seats are one pass there, and so are their
+//! prompts' chunks. Either way a row's bits follow from its seat's tokens and which of them are a prompt's, wherever a run
+//! is cut and whatever stands beside it; the plan's `lone-decode-row` orders nothing here.
+//!
+//! **A prompt pass on the units may stop at a block's end** (ABI 80, ABI 82), so that seats which wait for a decode row
+//! need not wait for all of it. Its rows wait in the streams, and the state it has written so far is a copy ([`CutPass`]):
+//! until its last block has run, its seats stand where they stood.
 
+mod clock;
 mod embed;
 mod on_device;
 mod pass;
@@ -30,7 +35,9 @@ mod turns;
 mod turns_device_tests;
 mod units;
 
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use tenta_device::plugin::refusal::RefusalClass;
 use tenta_device::plugin::repr::{RefusalReasonRepr, SeatAcquireRepr};
@@ -42,19 +49,20 @@ use crate::device::{MetalBuffer, MetalDevice};
 use crate::error::MetalError;
 use crate::kernels::NanoDelta;
 use crate::nano_price::{
-    EXTENT_BYTES, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, RECURRENT_BLOCKS, ROWS,
-    STEP_ROWS, STREAMS, VOCABULARY, extent_record_bytes, extents, slot, slot_words,
-    state_record_bytes,
+    BLOCKS, CUT_SEATS, EXTENT_BYTES, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, PROMPT_ROWS,
+    RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, extent_record_bytes, extents, slot,
+    slot_words, state_record_bytes,
 };
 use crate::placement::{BatchRoom, CacheKind, METAL_BLOCK_POSITIONS, SeatFigures, SeatPlan};
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::seats::{RecordRoom, SeatPool};
+use crate::stream_program::PromptPacking;
 
 use embed::Embedding;
 pub(crate) use embed::Starts;
-use on_device::NanoOnDevice;
-use pass::{Asked, NanoHeld, Parts, Stop};
+use on_device::{NanoOnDevice, SeatPass, Stretch};
+use pass::{Asked, NanoHeld, Parts, Stop, named};
 use plan::NanoPlan;
 use products::NanoTiles;
 use rows::NanoRows;
@@ -116,33 +124,84 @@ struct Seat {
 }
 
 impl Seat {
-    /// What a pass takes of it.
-    const fn held(&mut self) -> NanoHeld<'_> {
-        NanoHeld {
-            state: &mut self.state,
-            extents: &mut self.extents,
-        }
-    }
-
-    /// Its rows left the finite numbers at `place`.
-    fn lose(&mut self, run: &SeatRun<'_>, place: &str) {
-        eprintln!(
-            "tenta-backend-apple-gpu: NemoChonk Nano: seat {} has no finite number at {place} in its positions {}..{}: \
-             its rows answer no token until it starts again",
-            run.seat,
-            run.base,
-            run.base + run.span.len()
-        );
-        self.standing = Standing::NoNumber;
+    /// It holds no position, whatever its records hold.
+    fn forget(&mut self) {
+        self.standing = Standing::Whole;
+        self.images = ImageCursor::default();
     }
 }
 
-/// The rows of one seat in a pass, behind `base` positions: those of a step that start from `span` of it.
-struct SeatRun<'a> {
+/// **One seat's part of a step**: its rows from position `first` on, and what the last one answers.
+#[derive(Clone, Copy)]
+struct Call<'a> {
     seat: usize,
-    base: usize,
+    first: usize,
     starts: Starts<'a>,
-    span: Range<usize>,
+    pick: Pick,
+}
+
+impl Call<'_> {
+    const fn end(&self) -> usize {
+        self.first + self.starts.tokens.len()
+    }
+
+    /// Whether its last row's logits are asked for.
+    fn heads(&self) -> bool {
+        !Pick::none_answered(&[self.pick])
+    }
+}
+
+/// The rows of a call in one pass: the `call`th of the step, and its positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Part {
+    call: usize,
+    positions: Range<usize>,
+}
+
+/// **How the rows of a [`Part`] stand in their pass.**
+struct Laid {
+    /// Where they lie, or none where their seat has no number.
+    span: Option<PassSpan>,
+    /// The first place where they left the finite numbers.
+    lost: Option<String>,
+}
+
+/// A call as a cut pass knows it again.
+struct Awaited {
+    seat: usize,
+    first: usize,
+    tokens: Vec<u32>,
+    pick: Pick,
+}
+
+/// **A prompt pass that stopped at a block's end.** Its streams lie in the prompt's slot, the state of its calls' seats as
+/// far as it has come in the engine's copies, in order. The same calls go on with it; any other word that names one of its
+/// seats, and any other prompt pass, gives it up. Then nothing is given back, for no seat has moved: the codes it wrote
+/// lie behind what a seat holds.
+struct CutPass {
+    calls: Vec<Awaited>,
+    laid: Vec<Laid>,
+    next: usize,
+    seconds: f64,
+}
+
+/// How a pass is walked.
+#[derive(Clone, Copy)]
+enum Way {
+    /// From its first block to its last, on the seats' own state.
+    Whole,
+    /// A stretch of it, on the copies.
+    Copied(Stretch),
+}
+
+impl CutPass {
+    fn is_of(&self, calls: &[Call<'_>]) -> bool {
+        self.calls.len() == calls.len()
+            && self.calls.iter().zip(calls).all(|(own, call)| {
+                (own.seat, own.first, own.pick) == (call.seat, call.first, call.pick)
+                    && own.tokens == call.starts.tokens
+            })
+    }
 }
 
 /// Row `row` of `logits` as every pick reads it, or the row of a seat with no number.
@@ -159,12 +218,43 @@ fn answered(logits: &[u8], suppressed: &[u32], row: Option<usize>) -> Vec<f32> {
     row
 }
 
+/// What a step's calls answer, one behind another.
+fn in_order(answers: Vec<PassAnswers>) -> PassAnswers {
+    let mut all = PassAnswers::default();
+    answers.into_iter().for_each(|own| all.extend(own));
+    all
+}
+
 /// The passes `first..end` runs in, each up to the next multiple of `rows`.
 fn cuts(first: usize, end: usize, rows: usize) -> Vec<Range<usize>> {
     prompt_cuts(first..end, rows)
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// **The passes of a step whose calls have `(first position, rows)`.** A call's rows are cut at every multiple of `most`
+/// positions, and a pass holds the next cut of every call in order, up to `most` rows and `seats` calls.
+fn passes(calls: &[(usize, usize)], most: usize, seats: usize) -> Vec<Vec<Part>> {
+    let left = calls.iter();
+    let left = left.map(|&(first, rows)| VecDeque::from(cuts(first, first + rows, most)));
+    let mut left = left.collect::<Vec<_>>();
+    let mut passes = Vec::new();
+    while left.iter().any(|own| !own.is_empty()) {
+        let (mut pass, mut rows) = (Vec::new(), 0);
+        for (call, own) in left.iter_mut().enumerate() {
+            let fits = own.front().is_some_and(|cut| rows + cut.len() <= most);
+            if fits
+                && pass.len() < seats
+                && let Some(positions) = own.pop_front()
+            {
+                rows += positions.len();
+                pass.push(Part { call, positions });
+            }
+        }
+        passes.push(pass);
+    }
+    passes
 }
 
 /// Undo the packing in `fitted_blocks`. Each complete window needs its own final extent.
@@ -247,6 +337,13 @@ pub(crate) struct NanoEngine {
     passes: Passes,
     /// Whether the rows that follow are a prompt's.
     prompt_rows: bool,
+    /// The rows a seat's prompt is cut at where the plan offers it a word, or zero.
+    prompt_word: usize,
+    /// How long a prompt pass may run before it stops at a block's end, where it may.
+    cut_after: Option<Duration>,
+    cut: Option<CutPass>,
+    /// The state a cut pass writes, a record for each of up to [`CUT_SEATS`] seats; none under the exact plan.
+    walked: Vec<Vec<[MetalBuffer; 2]>>,
     seats: Vec<Seat>,
     /// The seats' ids, held positions and step times, and the budget their records are charged to.
     pool: SeatPool,
@@ -314,6 +411,23 @@ impl NanoEngine {
                     .collect::<Result<_, MetalError>>()?,
             ),
         };
+        let walked = if matches!(passes, Passes::OnDevice(_)) {
+            CUT_SEATS
+        } else {
+            0
+        };
+        let copy = |_| {
+            let block = |_| {
+                Ok([
+                    device.allocate(MATRIX_BYTES)?,
+                    device.allocate(HISTORY_BYTES)?,
+                ])
+            };
+            (0..RECURRENT_BLOCKS).map(block).collect()
+        };
+        let walked = (0..walked)
+            .map(copy)
+            .collect::<Result<Vec<_>, MetalError>>()?;
         // the pool keeps ids and the budget alone: a seat's positions lie in its records
         let mut pool = SeatPool::new(
             device,
@@ -334,6 +448,10 @@ impl NanoEngine {
             embedding,
             passes,
             prompt_rows: false,
+            prompt_word: 0,
+            cut_after: None,
+            cut: None,
+            walked,
             seats: (0..seats.seats).map(|_| Seat::default()).collect(),
             pool,
             window: seats.window,
@@ -355,6 +473,39 @@ impl NanoEngine {
     /// Marks the rows that follow as a prompt's, or as decode rows.
     pub(crate) fn set_prompt_rows(&mut self, prompt: bool) {
         self.prompt_rows = prompt;
+    }
+
+    /// Offers every seat a prompt word of `rows`, the longest pass of a prompt on the matrix units, or none.
+    pub(crate) fn set_prompt_word(&mut self, rows: Option<u64>) -> AppleResult<()> {
+        self.prompt_word = match rows {
+            None => 0,
+            Some(rows) if self.prompts_on_units() && rows == PROMPT_ROWS as u64 => PROMPT_ROWS,
+            Some(rows) => {
+                return Err(AppleRefusal::PrecisionRefused(format!(
+                    "a prompt word of {rows} rows: NemoChonk Nano offers a seat {PROMPT_ROWS}, on the matrix units alone"
+                )));
+            }
+        };
+        Ok(())
+    }
+
+    pub(crate) const fn prompt_word(&self) -> usize {
+        self.prompt_word
+    }
+
+    /// Lets the prompt passes that follow stop at a block's end once `budget` is spent, or runs them whole.
+    pub(crate) const fn set_prompt_cut(&mut self, budget: Option<Duration>) {
+        self.cut_after = budget;
+    }
+
+    /// What a prompt pass of several seats holds.
+    pub(crate) fn prompt_packing(&self) -> Option<PromptPacking> {
+        self.prompts_on_units().then_some(PromptPacking {
+            rows: PROMPT_ROWS,
+            runs: STEP_ROWS,
+            least: 1,
+            most: PROMPT_ROWS,
+        })
     }
 
     /// Whether the load's prompts run on the matrix units.
@@ -468,6 +619,7 @@ impl NanoEngine {
     /// **Starts `seat` again**: it holds no position, and its state is zero. No pass is running, for each ends inside its
     /// call.
     fn restart(&mut self, seat: usize) {
+        self.give_up(seat);
         let own = &mut self.seats[seat];
         if own.written {
             for buffer in own.state.as_flattened_mut() {
@@ -475,9 +627,14 @@ impl NanoEngine {
             }
         }
         own.written = false;
-        own.standing = Standing::Whole;
-        own.images = ImageCursor::default();
+        own.forget();
         self.pool.set_held(seat, 0);
+    }
+
+    /// Gives up the cut pass that holds rows of `seat`, if one does.
+    fn give_up(&mut self, seat: usize) {
+        let own = |cut: &CutPass| cut.calls.iter().any(|call| call.seat == seat);
+        self.cut = self.cut.take().filter(|cut| !own(cut));
     }
 
     // ---- the seat words --------------------------------------------------------------------------
@@ -572,6 +729,7 @@ impl NanoEngine {
     /// or one that still holds positions.
     pub(crate) fn retire(&mut self, seat: usize) -> AppleResult<()> {
         self.pool.retire(seat)?;
+        self.give_up(seat);
         self.keep(seat, 0)?;
         let own = std::mem::take(&mut self.seats[seat]);
         if own.state.is_empty() {
@@ -669,157 +827,12 @@ impl NanoEngine {
         self.grow(device, seat, end)
     }
 
-    /// **Runs an admitted run** and answers its last row's logits where `head` asks for them. The seat's positions
-    /// advance once every pass ended; a refusal in between leaves it [`Standing::Broken`] where it stood.
-    fn run(
-        &mut self,
-        device: &MetalDevice,
-        arena: &MetalBuffer,
-        seat: usize,
-        first: usize,
-        starts: Starts<'_>,
-        head: bool,
-    ) -> AppleResult<Option<Vec<f32>>> {
-        if first == 0 {
-            self.restart(seat);
-        }
-        let end = first + starts.tokens.len();
-        let most = match &self.passes {
-            Passes::Exact(_) => ROWS,
-            Passes::OnDevice(_) => on_device::most_rows(self.kind()),
-        };
-        let (mut seconds, mut row) = (0., None);
-        for cut in cuts(first, end, most) {
-            let asked = SeatRun {
-                seat,
-                base: cut.start,
-                starts,
-                span: cut.start - first..cut.end - first,
-            };
-            let (spent, rows) = self.pass(device, arena, &[asked], head && cut.end == end)?;
-            seconds += spent;
-            row = rows.first().copied().flatten();
-        }
-        if let Some(images) = starts.images {
-            self.seats[seat].images = images.plan.after;
-        }
-        self.pool.set_held(seat, end);
-        self.pool.set_occupancy(seat, seconds);
-        Ok(head.then(|| answered(self.passes.logits(), &self.suppressed, row)))
-    }
-
     const fn kind(&self) -> RowKind {
         if self.prompt_rows {
             RowKind::Prompt
         } else {
             RowKind::Decode
         }
-    }
-
-    /// **Runs one pass over `asked`**: rows of one seat, or a decode row each of several. Answers the device's seconds and,
-    /// for each seat, which row of the pass's logits its last one has where `head` asks for them: none for a seat with no
-    /// number, which stands still while the others go on. What the seats hold is the caller's to advance; a refusal leaves
-    /// every one of them [`Standing::Broken`].
-    fn pass(
-        &mut self,
-        device: &MetalDevice,
-        arena: &MetalBuffer,
-        asked: &[SeatRun<'_>],
-        head: bool,
-    ) -> AppleResult<(f64, Vec<Option<usize>>)> {
-        const ROW: usize = STREAMS * MODEL_WIDTH * 4;
-        let kind = self.kind();
-        let Self {
-            parts,
-            embedding,
-            passes,
-            seats,
-            ..
-        } = self;
-        let mut seats = seats.iter_mut().map(Some).collect::<Vec<_>>();
-        let mut running = Vec::with_capacity(asked.len());
-        let mut first = 0;
-        for (at, run) in asked.iter().enumerate() {
-            let own = seats.get_mut(run.seat).and_then(Option::take);
-            let own = own.ok_or(AppleRefusal::OutOfRange)?;
-            if own.standing == Standing::NoNumber {
-                continue;
-            }
-            own.written = true;
-            own.standing = Standing::Broken;
-            let streams = match passes {
-                Passes::Exact(room) => room[slot::STREAMS].as_bytes_mut(),
-                Passes::OnDevice(own) => own.streams(),
-            };
-            let streams = streams
-                .get_mut(first * ROW..)
-                .ok_or(AppleRefusal::OutOfRange)?;
-            let rows = run.span.clone();
-            match embedding.start_streams(arena.as_bytes(), run.starts, rows, streams, &Workers) {
-                Ok(()) => {
-                    let span = PassSpan {
-                        first,
-                        base: run.base,
-                        rows: run.span.len(),
-                    };
-                    first += span.rows;
-                    running.push((at, own, span));
-                }
-                Err(Stop::NoNumber(place)) => own.lose(run, &place),
-                Err(Stop::Refused(refusal)) => return Err(refusal),
-            }
-        }
-        let (seconds, lost) = match passes {
-            _ if running.is_empty() => (0., Vec::new()),
-            Passes::Exact(room) => {
-                let [(_, own, span)] = &mut running[..] else {
-                    return Err(AppleRefusal::OutOfRange);
-                };
-                let asked = Asked {
-                    base: span.base,
-                    rows: span.rows,
-                    head,
-                };
-                match pass::run(device, parts, arena, room, own.held(), asked, &Workers) {
-                    Ok(seconds) => (seconds, vec![None]),
-                    Err(Stop::NoNumber(place)) => (0., vec![Some(place)]),
-                    Err(Stop::Refused(refusal)) => return Err(refusal),
-                }
-            }
-            Passes::OnDevice(passes) => {
-                let held = running.iter_mut().map(|(_, own, span)| (own.held(), *span));
-                let mut held = held.collect::<Vec<_>>();
-                passes.run(device, parts, arena, &mut held, head, kind)?
-            }
-        };
-        let mut rows = vec![None; asked.len()];
-        for (row, ((at, own, _), lost)) in running.into_iter().zip(lost).enumerate() {
-            if let Some(place) = lost {
-                own.lose(&asked[at], &place);
-            } else {
-                own.standing = Standing::Whole;
-                rows[at] = Some(row);
-            }
-        }
-        Ok((seconds, rows))
-    }
-
-    /// **What the last pass answers its seats**, a pick for each of `rows`, on the host's workers: `rows` says which row of
-    /// the logits is a seat's.
-    fn answers(&self, rows: &[Option<usize>], picks: &[Pick]) -> AppleResult<PassAnswers> {
-        let (logits, suppressed) = (self.passes.logits(), &self.suppressed[..]);
-        let mut own = Vec::new();
-        own.resize_with(rows.len(), PassAnswers::default);
-        let seats = own.iter_mut().zip(rows).zip(picks);
-        hand_out(&Workers, seats, |_, ((own, &row), &pick)| {
-            let row = answered(logits, suppressed, row);
-            *own = PassAnswers::picked_on_the_host(&row, VOCABULARY, &[pick]);
-            Some(())
-        })
-        .ok_or(AppleRefusal::OutOfRange)?;
-        let mut all = PassAnswers::default();
-        own.into_iter().for_each(|own| all.extend(own));
-        Ok(all)
     }
 
     /// **One step of `seat` from `first`**: a prompt chunk's rows, image rows among them, or decode rows, and the answer
@@ -833,23 +846,35 @@ impl NanoEngine {
         starts: Starts<'_>,
         pick: Pick,
     ) -> AppleResult<PassAnswers> {
-        if !starts.whole() {
-            return Err(AppleRefusal::OutOfRange);
-        }
-        self.admit_run(device, seat, first, starts.tokens)?;
-        let head = !Pick::none_answered(&[pick]);
-        crate::platform::count_headless(!head);
-        let row = self.run(device, arena, seat, first, starts, head)?;
-        Ok(PassAnswers::picked_on_the_host(
-            &row.unwrap_or_default(),
-            VOCABULARY,
-            &[pick],
-        ))
+        let call = Call {
+            seat,
+            first,
+            starts,
+            pick,
+        };
+        self.step(device, arena, &[call])
     }
 
-    /// **A decode row for each of several seats**, `(seat, position, token)` a step, up to [`STEP_ROWS`] of them a pass
-    /// that reads the weights once; the exact plan, whose sparse attention is the host's, runs a pass a row. Every row's
-    /// bits are its own either way. Every step is admitted before the first one runs.
+    /// **A prompt chunk of each of several seats**, `(seat, first, tokens, pick)` a run.
+    pub(crate) fn step_prompts(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        runs: &[(usize, usize, &[u32], Pick)],
+    ) -> AppleResult<PassAnswers> {
+        let runs = runs.iter().map(|&(seat, first, tokens, pick)| Call {
+            seat,
+            first,
+            starts: Starts {
+                tokens,
+                images: None,
+            },
+            pick,
+        });
+        self.step(device, arena, &runs.collect::<Vec<_>>())
+    }
+
+    /// **A decode row for each of several seats**, `(seat, position, token)` a step.
     pub(crate) fn step_batch(
         &mut self,
         device: &MetalDevice,
@@ -857,58 +882,367 @@ impl NanoEngine {
         steps: &[(usize, usize, u32)],
         picked: &[Pick],
     ) -> AppleResult<PassAnswers> {
-        for (at, &(seat, first, token)) in steps.iter().enumerate() {
-            if steps[..at].iter().any(|own| own.0 == seat) {
-                return Err(AppleRefusal::MalformedStepPayload(
-                    "two steps of one seat in a call",
-                ));
-            }
-            self.admit_run(device, seat, first, &[token])?;
-        }
-        for &(seat, ..) in steps.iter().filter(|step| step.1 == 0) {
-            self.restart(seat);
-        }
-        let most = match (&self.passes, self.kind()) {
-            (Passes::OnDevice(_), RowKind::Decode) => STEP_ROWS,
-            _ => 1,
-        };
-        let picks = picked
+        let picked = picked.iter().copied();
+        let picked = picked.chain(std::iter::repeat(Pick::default()));
+        let calls = steps
             .iter()
-            .copied()
-            .chain(std::iter::repeat(Pick::default()));
-        let picks = picks.take(steps.len()).collect::<Vec<_>>();
-        let mut answers = PassAnswers::default();
-        for (at, (together, picks)) in steps.chunks(most).zip(picks.chunks(most)).enumerate() {
-            let asked = together.iter().map(|(seat, first, token)| SeatRun {
+            .zip(picked)
+            .map(|((seat, first, token), pick)| Call {
                 seat: *seat,
-                base: *first,
+                first: *first,
                 starts: Starts {
                     tokens: std::slice::from_ref(token),
                     images: None,
                 },
-                span: 0..1,
+                pick,
             });
-            let ran = self.pass(device, arena, &asked.collect::<Vec<_>>(), true);
-            let ran = ran.and_then(|(seconds, rows)| Ok((seconds, self.answers(&rows, picks)?)));
-            let (seconds, own) = match ran {
-                Ok(ran) => ran,
+        self.step(device, arena, &calls.collect::<Vec<_>>())
+    }
+
+    /// **Runs `calls`, each of a seat of its own**, and answers their last rows in order. Every one is admitted before the
+    /// first pass runs, and their seats advance together behind the last one. On the units a pass holds rows of up to
+    /// [`STEP_ROWS`] seats and reads the weights once for all of them; the exact plan, whose sparse attention is the
+    /// host's, runs a pass a seat. Every row's bits are its own either way.
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::PromptPassCut`] where the one pass of a prompt stopped at a block's end: the same calls go on with
+    /// it. A refusal of the device commits nothing, and leaves the seats whose records a pass was writing
+    /// [`Standing::Broken`].
+    fn step(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        calls: &[Call<'_>],
+    ) -> AppleResult<PassAnswers> {
+        let on_units = self.prompts_on_units() && self.kind() == RowKind::Prompt;
+        let until = self.cut_after.map(|budget| Instant::now() + budget);
+        if on_units && let Some(cut) = self.cut.take_if(|cut| cut.is_of(calls)) {
+            return self.go_on(device, arena, calls, cut, until);
+        }
+        for (at, call) in calls.iter().enumerate() {
+            if calls[..at].iter().any(|own| own.seat == call.seat) {
+                return Err(AppleRefusal::MalformedStepPayload(
+                    "two steps of one seat in a call",
+                ));
+            }
+            if !call.starts.whole() {
+                return Err(AppleRefusal::OutOfRange);
+            }
+            self.give_up(call.seat);
+            self.admit_run(device, call.seat, call.first, call.starts.tokens)?;
+        }
+        let (most, seats) = match &self.passes {
+            Passes::Exact(_) => (ROWS, 1),
+            Passes::OnDevice(_) => (on_device::most_rows(self.kind()), STEP_ROWS),
+        };
+        let spans = calls.iter().map(|own| (own.first, own.starts.tokens.len()));
+        let passes = passes(&spans.collect::<Vec<_>>(), most, seats);
+        if on_units {
+            // a cut pass's streams lie where these rows go
+            self.cut = None;
+            // a seat that starts again over what it holds would lose it to a pass given up
+            let stand = |own: &Call<'_>| self.pool.held(own.seat) == own.first;
+            if until.is_some()
+                && passes.len() == 1
+                && calls.len() <= CUT_SEATS
+                && calls.iter().all(stand)
+            {
+                let cut = self.begin_cut(arena, calls, &passes[0])?;
+                return self.go_on(device, arena, calls, cut, until);
+            }
+        }
+        for call in calls.iter().filter(|call| call.first == 0) {
+            self.restart(call.seat);
+        }
+        let mut answers = Vec::new();
+        answers.resize_with(calls.len(), PassAnswers::default);
+        let mut seconds = vec![0.; calls.len()];
+        for (at, parts) in passes.iter().enumerate() {
+            let ran = self.whole_pass(device, arena, calls, parts, &mut answers);
+            match ran {
+                Ok(spent) => parts.iter().for_each(|part| seconds[part.call] += spent),
                 Err(refusal) => {
-                    // the call commits nothing, and the seats of its passes have moved
-                    for &(seat, ..) in steps.iter().take((at + 1) * most) {
-                        self.seats[seat].standing = Standing::Broken;
+                    for part in passes[..=at].iter().flatten() {
+                        self.seats[calls[part.call].seat].standing = Standing::Broken;
                     }
                     return Err(refusal);
                 }
-            };
-            answers.extend(own);
-            for &(seat, ..) in together {
-                self.pool.set_occupancy(seat, seconds);
             }
         }
-        for &(seat, first, _) in steps {
-            self.pool.set_held(seat, first + 1);
+        for (call, seconds) in calls.iter().zip(seconds) {
+            self.commit(call, seconds);
         }
-        Ok(answers)
+        Ok(in_order(answers))
+    }
+
+    /// `call` has run: its seat holds its rows.
+    fn commit(&mut self, call: &Call<'_>, seconds: f64) {
+        crate::platform::count_headless(!call.heads());
+        if let Some(images) = call.starts.images {
+            self.seats[call.seat].images = images.plan.after;
+        }
+        self.pool.set_held(call.seat, call.end());
+        self.pool.set_occupancy(call.seat, seconds);
+    }
+
+    /// Runs one pass from its first block to its last, on the records of its seats, and answers the calls that end in it.
+    fn whole_pass(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        calls: &[Call<'_>],
+        parts: &[Part],
+        answers: &mut [PassAnswers],
+    ) -> AppleResult<f64> {
+        let mut laid = self.lay(arena, calls, parts)?;
+        for (part, _) in parts.iter().zip(&laid).filter(|own| own.1.span.is_some()) {
+            self.seats[calls[part.call].seat].written = true;
+        }
+        let (seconds, _) = self.walk(device, arena, calls, parts, &mut laid, Way::Whole)?;
+        self.answer(calls, parts, &laid, answers)?;
+        Ok(seconds)
+    }
+
+    /// Lays the rows of `parts` into the pass's streams, one behind another, but for those of a seat with no number.
+    fn lay(
+        &mut self,
+        arena: &MetalBuffer,
+        calls: &[Call<'_>],
+        parts: &[Part],
+    ) -> AppleResult<Vec<Laid>> {
+        const ROW: usize = STREAMS * MODEL_WIDTH * 4;
+        let kind = self.kind();
+        let streams = match &mut self.passes {
+            Passes::Exact(room) => room[slot::STREAMS].as_bytes_mut(),
+            Passes::OnDevice(own) => own.streams(kind),
+        };
+        let mut laid = Vec::with_capacity(parts.len());
+        let mut first = 0;
+        for Part { call, positions } in parts {
+            let call = &calls[*call];
+            // a seat that starts again has numbers, whatever became of the rows it held
+            let silent = self.seats[call.seat].standing == Standing::NoNumber;
+            let mut own = Laid {
+                span: None,
+                lost: None,
+            };
+            if !silent || positions.start == 0 {
+                let streams = streams.get_mut(first * ROW..);
+                let streams = streams.ok_or(AppleRefusal::OutOfRange)?;
+                let rows = positions.start - call.first..positions.end - call.first;
+                let (starts, count) = (call.starts, rows.len());
+                let embedding = &self.embedding;
+                match embedding.start_streams(arena.as_bytes(), starts, rows, streams, &Workers) {
+                    Ok(()) => {
+                        own.span = Some(PassSpan {
+                            kind,
+                            first,
+                            base: positions.start,
+                            rows: count,
+                        });
+                        first += count;
+                    }
+                    Err(Stop::NoNumber(place)) => own.lost = Some(place),
+                    Err(Stop::Refused(refusal)) => return Err(refusal),
+                }
+            }
+            laid.push(own);
+        }
+        Ok(laid)
+    }
+
+    /// **Runs a pass over the rows `laid`, in its `way`.** Answers the device's seconds and the block the pass goes on from.
+    fn walk(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        calls: &[Call<'_>],
+        parts: &[Part],
+        laid: &mut [Laid],
+        way: Way,
+    ) -> AppleResult<(f64, usize)> {
+        let (stretch, copied) = match way {
+            Way::Whole => (Stretch::default(), false),
+            Way::Copied(stretch) => (stretch, true),
+        };
+        let kind = self.kind();
+        let mut seats = self.seats.iter_mut().map(Some).collect::<Vec<_>>();
+        let mut walked = self.walked.iter_mut();
+        let mut running = Vec::with_capacity(parts.len());
+        for (part, laid) in parts.iter().zip(laid) {
+            let call = &calls[part.call];
+            let own = seats.get_mut(call.seat).and_then(Option::take);
+            let own = own.ok_or(AppleRefusal::OutOfRange)?;
+            let copy = if copied { walked.next() } else { None };
+            let Some(span) = laid.span else { continue };
+            let held = NanoHeld {
+                state: copy.unwrap_or(&mut own.state),
+                extents: &mut own.extents,
+            };
+            let head = call.heads() && call.end() == part.positions.end;
+            running.push((SeatPass { span, head, held }, &mut laid.lost));
+        }
+        if running.is_empty() {
+            return Ok((0., BLOCKS));
+        }
+        let (mut held, lost): (Vec<_>, Vec<_>) = running.into_iter().unzip();
+        let (seconds, next, places) = match &mut self.passes {
+            Passes::Exact(room) => {
+                let [SeatPass { span, head, held }] = &mut held[..] else {
+                    return Err(AppleRefusal::OutOfRange);
+                };
+                let asked = Asked {
+                    base: span.base,
+                    rows: span.rows,
+                    head: *head,
+                };
+                let held = NanoHeld {
+                    state: held.state,
+                    extents: held.extents,
+                };
+                match pass::run(device, &self.parts, arena, room, held, asked, &Workers) {
+                    Ok(seconds) => (seconds, BLOCKS, vec![None]),
+                    Err(Stop::NoNumber(place)) => (0., BLOCKS, vec![Some(place)]),
+                    Err(Stop::Refused(refusal)) => return Err(refusal),
+                }
+            }
+            Passes::OnDevice(passes) => {
+                let ran = passes.run(device, &self.parts, arena, &mut held, kind, stretch)?;
+                let places = ran.lost.into_iter().map(|site| site.map(named));
+                (ran.seconds, ran.next, places.collect())
+            }
+        };
+        for (lost, place) in lost.into_iter().zip(places) {
+            // a block that ran before was the first
+            *lost = lost.take().or(place);
+        }
+        Ok((seconds, next))
+    }
+
+    /// **What the pass that ended answers the calls that end in it**, picked on the host's workers. A seat whose rows left
+    /// the finite numbers stands with none from here on, and every pick of it is the one that names no token.
+    fn answer(
+        &mut self,
+        calls: &[Call<'_>],
+        parts: &[Part],
+        laid: &[Laid],
+        answers: &mut [PassAnswers],
+    ) -> AppleResult<()> {
+        let mut logits_row = 0;
+        let mut rows = vec![None; calls.len()];
+        for (
+            Part {
+                call: at,
+                positions,
+            },
+            own,
+        ) in parts.iter().zip(laid)
+        {
+            let call = &calls[*at];
+            let head = call.heads() && call.end() == positions.end;
+            if let Some(place) = &own.lost {
+                eprintln!(
+                    "tenta-backend-apple-gpu: NemoChonk Nano: seat {} has no finite number at {place} in its positions \
+                     {positions:?}: its rows answer no token until it starts again",
+                    call.seat
+                );
+                self.seats[call.seat].standing = Standing::NoNumber;
+            }
+            if head {
+                rows[*at] = Some((own.span.is_some() && own.lost.is_none()).then_some(logits_row));
+                logits_row += usize::from(own.span.is_some());
+            }
+        }
+        let (logits, suppressed) = (self.passes.logits(), &self.suppressed[..]);
+        let asked = calls.iter().zip(rows).zip(answers);
+        let asked = asked.filter_map(|((call, row), own)| Some((call.pick, row?, own)));
+        hand_out(&Workers, asked, |_, (pick, row, own)| {
+            let row = answered(logits, suppressed, row);
+            *own = PassAnswers::picked_on_the_host(&row, VOCABULARY, &[pick]);
+            Some(())
+        })
+        .ok_or(AppleRefusal::OutOfRange)
+    }
+
+    // ---- a prompt pass in several parts ----------------------------------------------------------
+
+    /// Begins the one pass of `calls`, its rows in the streams and its seats' state in the copies.
+    fn begin_cut(
+        &mut self,
+        arena: &MetalBuffer,
+        calls: &[Call<'_>],
+        parts: &[Part],
+    ) -> AppleResult<CutPass> {
+        let laid = self.lay(arena, calls, parts)?;
+        for (call, copy) in calls.iter().zip(&mut self.walked) {
+            let state = self.seats[call.seat].state.as_flattened();
+            for (to, from) in copy.as_flattened_mut().iter_mut().zip(state) {
+                if call.first == 0 {
+                    to.as_bytes_mut().fill(0);
+                } else {
+                    to.as_bytes_mut().copy_from_slice(from.as_bytes());
+                }
+            }
+        }
+        let awaited = calls.iter().map(|call| Awaited {
+            seat: call.seat,
+            first: call.first,
+            tokens: call.starts.tokens.to_vec(),
+            pick: call.pick,
+        });
+        Ok(CutPass {
+            calls: awaited.collect(),
+            laid,
+            next: 0,
+            seconds: 0.,
+        })
+    }
+
+    /// **Runs `cut` on, for the blocks that end by `until`**, or to its end without one. Behind the last block its
+    /// seats take the state it has written.
+    fn go_on(
+        &mut self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        calls: &[Call<'_>],
+        mut cut: CutPass,
+        until: Option<Instant>,
+    ) -> AppleResult<PassAnswers> {
+        let parts = calls.iter().enumerate().map(|(call, own)| Part {
+            call,
+            positions: own.first..own.end(),
+        });
+        let parts = parts.collect::<Vec<_>>();
+        let from = cut.next;
+        let way = Way::Copied(Stretch { from, until });
+        let (seconds, next) = self.walk(device, arena, calls, &parts, &mut cut.laid, way)?;
+        cut.seconds += seconds;
+        cut.next = next;
+        if cut.next < BLOCKS {
+            self.cut = Some(cut);
+            return Err(AppleRefusal::PromptPassCut);
+        }
+        for ((call, copy), laid) in calls.iter().zip(&self.walked).zip(&cut.laid) {
+            let own = &mut self.seats[call.seat];
+            if call.first == 0 {
+                own.forget();
+            }
+            if laid.span.is_some() {
+                own.written = true;
+                let state = own.state.as_flattened_mut().iter_mut();
+                for (to, from) in state.zip(copy.as_flattened()) {
+                    to.as_bytes_mut().copy_from_slice(from.as_bytes());
+                }
+            }
+        }
+        let mut answers = Vec::new();
+        answers.resize_with(calls.len(), PassAnswers::default);
+        self.answer(calls, &parts, &cut.laid, &mut answers)?;
+        for call in calls {
+            self.commit(call, cut.seconds);
+        }
+        Ok(in_order(answers))
     }
 
     /// What `seat` holds of its rows: every matrix and history, and the codes of its positions.
@@ -942,6 +1276,48 @@ impl NanoEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_calls_share_passes_and_keep_their_own_cuts() {
+        let laid = |calls: &[(usize, usize)], most, seats| {
+            let passes = passes(calls, most, seats).into_iter();
+            let pass = |parts: Vec<Part>| {
+                let parts = parts.into_iter();
+                parts.map(|own| (own.call, own.positions)).collect()
+            };
+            passes.map(pass).collect::<Vec<Vec<_>>>()
+        };
+        // a call alone is cut where a run is
+        assert_eq!(
+            laid(&[(100, 500)], 256, 32),
+            [
+                vec![(0, 100..256)],
+                vec![(0, 256..512)],
+                vec![(0, 512..600)]
+            ]
+        );
+        // what others bring moves no cut of a call, and a call has at most one part a pass
+        assert_eq!(
+            laid(&[(0, 200), (240, 60), (512, 40)], 256, 32),
+            [
+                vec![(0, 0..200), (1, 240..256), (2, 512..552)],
+                vec![(1, 256..300)]
+            ]
+        );
+        // a part that does not fit waits, and a smaller one behind it goes on
+        assert_eq!(
+            laid(&[(0, 200), (0, 100), (0, 56)], 256, 32),
+            [vec![(0, 0..200), (2, 0..56)], vec![(1, 0..100)]]
+        );
+        assert_eq!(
+            laid(&[(5, 1), (6, 1), (7, 1)], 32, 2),
+            [vec![(0, 5..6), (1, 6..7)], vec![(2, 7..8)]]
+        );
+        assert_eq!(
+            laid(&[(5, 1), (6, 1)], 256, 1),
+            [vec![(0, 5..6)], vec![(1, 6..7)]]
+        );
+    }
 
     #[test]
     fn a_run_is_cut_at_positions() {

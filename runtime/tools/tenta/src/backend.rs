@@ -2929,7 +2929,9 @@ pub(crate) fn compose_pass_rules(
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
         run_word: run_word(backend, facts.plan.offered_word, facts.shape),
         decode_gap: decode_gap(backend),
-        prompt_cut: prompt_cut(backend),
+        prompt_cut: prompt_cut(backend).filter(|_| {
+            !a_long_prompt_takes_the_gap(backend, facts.shape, facts.plan.offered_word)
+        }),
         // (a packed call only where calls pack; on AMD a drafter attached is fed too: the shared DFlash 2 drafter captures a
         // cut pass's taps on its own lane and appends them at the last segment, `schedule::shared_drafter`)
         packed_cut: packed_cut(
@@ -3221,6 +3223,24 @@ pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
     }
 }
 
+/// **Whether a long prompt's lone chunk beside decoders is offered what the gap leaves, as a packed call is, and not a
+/// share of the last round** ([`prompt_cut`]): NemoChonk Nano on the Apple GPU's matrix units, whose every prompt pass
+/// stops at a block's end (`evidence/TF-P02-142/apple-matrix-units-20261223.md`, section 5).
+pub(crate) fn a_long_prompt_takes_the_gap(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    offered: usize,
+) -> bool {
+    match backend {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => shape.gdp[0] != 0 && offered > 0,
+        _ => {
+            let _ = (shape, offered);
+            false
+        }
+    }
+}
+
 /// **The most seats one packed call beside decoders carries on AMD's mixed engine** (ABI 82,
 /// [`tenta_serving::concurrent::PackedCut::seats`]): its packed pass of Qwen4-35B-A3B costs a 256-row chunk about what a
 /// pass of eight does from two seats on (R9700, no decoder waiting: 110 ms for two chunks, 374 ms for seven, 395 ms for
@@ -3304,6 +3324,17 @@ pub(crate) fn packed_cut(
                     led_whole: usize::MAX,
                 },
             )
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu if shape.gdp[0] != 0 && offered > 0 => {
+            let chunks = tenta_backend_apple_gpu::capability::NANO_CUT_CHUNKS;
+            Some(tenta_serving::concurrent::PackedCut {
+                runs: chunks,
+                least: 1,
+                seats: chunks,
+                burst_lead: 0,
+                led_whole: 0,
+            })
         }
         Backend::Amd if shape.stream.stream_present == 1 && chunk > 0 && cards <= 1 => {
             // (the smallest card present: the engine's pass is halved with its card)
@@ -3633,6 +3664,25 @@ pub(crate) fn apple_wide_pass_word(
             .map(|(_, word)| *word);
     }
     let _ = (backend, one_card, classes, pass);
+    None
+}
+
+/// **The word NemoChonk Nano's seats are offered on the Apple GPU**: the longest pass of a prompt on the matrix units, where
+/// `on_units` says the plan asks them. A row's bits do not depend on the pass that holds it
+/// (`real_model_tests::nemochonk_nano_mxfp4_prompts_on_the_matrix_units_have_one_rows_bits`).
+pub(crate) fn apple_nano_word(
+    backend: Backend,
+    on_units: bool,
+    classes: &[tenta_serving::ModelClass],
+) -> Option<usize> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu)
+        && on_units
+        && matches!(classes, [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano)
+    {
+        return Some(tenta_backend_apple_gpu::capability::NANO_PROMPT_ROWS);
+    }
+    let _ = (backend, on_units, classes);
     None
 }
 
@@ -6700,8 +6750,8 @@ mod tests {
             let apple = bare.matches("tenta_backend_apple_gpu").count();
             if name == "backend.rs" {
                 assert_eq!(
-                    apple, 15,
-                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); fifteen is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
+                    apple, 17,
+                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); seventeen is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
                      registration, its device, its attestation, its kernel release, the graph \
                      group it declares (TF-P02-080 S6-A), the host memory a graph account \
                      reads where there is no `/proc/meminfo`, the instruments \
@@ -6710,7 +6760,8 @@ mod tests {
                      physical footprint, what the device has allocated and the host memory its \
                      device price charges (the RAM \
                      line's remainder), the runs its Stream program's cut of a packed prompt call walks \
-                     (ABI 82), and the read rates it states for the device it opened (the \
+                     (ABI 82), the chunks of NemoChonk Nano's cut pass and the rows of its longest \
+                     one, and the read rates it states for the device it opened (the \
                      plan's estimate of a streamed order); a voice \
                      is a model, not a name"
                 );

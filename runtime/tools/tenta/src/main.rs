@@ -22593,14 +22593,18 @@ fn precision_of(
         );
         // the widest word a seat is offered, where the class's wide and packed passes are tested (the Apple GPU's Stream
         // program)
-        if pass_rule == "apple-tested-pass"
-            && let Some(word) = backend::apple_wide_pass_word(
+        let word = if pass_rule == "apple-tested-pass" {
+            backend::apple_wide_pass_word(
                 arguments.backend,
                 arguments.member.is_none() && arguments.devices.len() <= 1,
                 &classes,
                 chunk,
             )
-        {
+        } else {
+            let on_units = resolved.prompt.0 == precision::Prompt::Fp16;
+            backend::apple_nano_word(arguments.backend, on_units, &classes)
+        };
+        if let Some(word) = word {
             for entry in plan
                 .iter_mut()
                 .filter(|entry| entry.role == tenta_serving::plugin::precision_role::PROMPT_PASS)
