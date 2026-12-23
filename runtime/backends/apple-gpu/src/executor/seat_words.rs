@@ -1313,12 +1313,13 @@ impl AppleBackend {
     /// stopped short, the failure that stopped it.
     ///
     /// **Joined** where every chunk but the last is a whole number of the engine's prompt passes and no chunk carries
-    /// image rows: the run is one `prefill_rows` chunk of all its tokens, so its passes are cut at exactly the chunks'
-    /// own pass boundaries and run behind one another on the device where the engine pipelines them
-    /// ([`crate::engine::DenseEngine::prompt_pipelines`]). Bit for bit the chunks one a word: the same passes in the same
-    /// order (`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`). A refusal before the seat moved answers
-    /// zero chunks and its own code; a fault after a pass began answers `PARTIAL` (where the seat stands is the passes
-    /// that completed, which the host does not read: it abandons the seat), the count zero.
+    /// image rows, or the engine takes those in any pass (NemoChonk Nano): the run is one `prefill_rows` chunk of all
+    /// its tokens, so its passes are cut at exactly the chunks' own pass boundaries and run behind one another on the
+    /// device where the engine pipelines them ([`crate::engine::DenseEngine::prompt_pipelines`]). Bit for bit the chunks
+    /// one a word: the same passes in the same order
+    /// (`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`). A refusal before the seat moved answers zero
+    /// chunks and its own code; a fault after a pass began answers `PARTIAL` (where the seat stands is the passes that
+    /// completed, which the host does not read: it abandons the seat), the count zero.
     ///
     /// **Otherwise one chunk after another**, each a `prefill_rows` call of that chunk: the first that fails stops the
     /// run with its own failure, the chunks before it written whole and the seat at their end.
@@ -1388,13 +1389,18 @@ impl AppleBackend {
     }
 
     /// **Whether a prompt chunk run is joined into one chunk** ([`Self::prefill_chunk_run`]): every chunk but the last
-    /// a whole number of the engine's prompt passes, and no chunk carrying image rows. Anything this cannot read
-    /// answers `false`, and the run goes one chunk after another, which refuses it by its own rules.
+    /// a whole number of the engine's prompt passes, and no chunk carrying image rows that the engine takes in passes of
+    /// their own. Anything this cannot read answers `false`, and the run goes one chunk after another, which refuses it
+    /// by its own rules.
     fn chunk_run_joins(&mut self, seat: &SeatContextRepr, chunks: &[PlannedChunk]) -> bool {
         let Ok(model) = self.admit_seat(seat, GroupFunction::PrefillChunkRun) else {
             return false;
         };
-        let Some(pass) = self.engines.get(&model).map(|record| record.chunk) else {
+        let Some((pass, any_pass)) = self
+            .engines
+            .get(&model)
+            .map(|record| (record.chunk, record.engine.images_ride_any_pass()))
+        else {
             return false;
         };
         let Some((_, ahead)) = chunks.split_last() else {
@@ -1407,10 +1413,12 @@ impl AppleBackend {
             let (Ok(index), Ok(first)) = (slot(chunk.slot), usize::try_from(chunk.first)) else {
                 return false;
             };
-            matches!(
-                self.image_call(model, index, &chunk.tokens, first),
-                Ok(None)
-            )
+            // the joined chunk's own plan reads its image rows, from where the seat stands
+            any_pass
+                || matches!(
+                    self.image_call(model, index, &chunk.tokens, first),
+                    Ok(None)
+                )
         })
     }
 

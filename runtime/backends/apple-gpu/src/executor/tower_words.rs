@@ -1,6 +1,6 @@
 // =============================================================================
 // File: tower_words.rs
-// Description: ABI 38 group 36 on Metal (ADR-0013 amendment of 2026-11-01, ADR-0065): `attach_tower` pairs a Qwen 3.8 hybrid text model with a vision tower model, and a prompt call's image pads take the rows the tower left in the same slot.
+// Description: ABI 38 group 36 on Metal (ADR-0013 amendment of 2026-11-01, ADR-0065): `attach_tower` pairs a Qwen 3.8 hybrid text model or NemoChonk Nano with its vision tower model, and a prompt call's image pads take the rows the tower left in the same slot.
 // Example: backend.attach_tower(&text_seat, &tower_seat)?; let call = backend.image_call(model, 0, &tokens, 0)?;
 // =============================================================================
 
@@ -13,9 +13,7 @@
 use super::{AppleBackend, AppleRefusal, AppleResult};
 use tenta_device::plugin::groups::GroupFunction;
 use tenta_device::plugin::repr::SeatContextRepr;
-use tenta_schedule::image_rows::{
-    CallPlan, ImageCursor, QWEN35_IMAGE_PAD_TOKEN, admit_step, plan_call,
-};
+use tenta_schedule::image_rows::{CallPlan, ImageCursor, admit_step, plan_call};
 
 /// A refusal of the pairing, named as the amendment names it (`INVALID`, no effect).
 fn refused(name: &str, why: &str) -> AppleRefusal {
@@ -39,7 +37,7 @@ impl AppleBackend {
         self.engine_of_mut(model)?.stage_side_rows(rows)
     }
 
-    /// **`attach_tower`** (ABI 38 group 36): slot `s` of the hybrid text model the first context
+    /// **`attach_tower`** (ABI 38 group 36): slot `s` of the text model the first context
     /// names takes image rows from slot `s` of the vision tower the second names; a second context
     /// whose model is null detaches. Both name slot zero. Refused by name, with no effect, in the
     /// amendment's order: `tower-not-a-tower`, `text-without-images`, `tower-mismatch`,
@@ -93,10 +91,11 @@ impl AppleBackend {
                 "the second model is not a vision tower",
             ));
         };
-        let Some(hidden) = text_engine.image_width() else {
+        let Some((hidden, _)) = text_engine.image_side() else {
             return Err(refused(
                 "text-without-images",
-                "the first model is not a qwen35-hybrid whose vocabulary holds the image placeholder",
+                "the first model is neither NemoChonk Nano nor a qwen35-hybrid whose vocabulary holds the image \
+                 placeholder",
             ));
         };
         if row_width != hidden {
@@ -154,16 +153,20 @@ impl AppleBackend {
         let Some(tower) = self.tower_links.get(&model) else {
             return Ok(None);
         };
+        let text = self.engine_of(model)?;
+        let (_, pad) = text
+            .image_side()
+            .ok_or(AppleRefusal::NoEngine("the model takes no image rows"))?;
         let held = if first == 0 {
             ImageCursor::default()
         } else {
-            self.engine_of(model)?.image_cursor(index)
+            text.image_cursor(index)
         };
         let tower_engine = self.engine_of(*tower)?;
         let (_, windows) = tower_engine
             .tower_windows(index)
             .ok_or(AppleRefusal::NoEngine("the paired model is not a tower"))?;
-        let plan = plan_call(tokens, QWEN35_IMAGE_PAD_TOKEN, first, held, &windows)
+        let plan = plan_call(tokens, pad, first, held, &windows)
             .map_err(|refusal| AppleRefusal::NotComputed(refusal.to_string()))?;
         let rows = match plan.segments.first() {
             Some(first_segment) => tower_engine

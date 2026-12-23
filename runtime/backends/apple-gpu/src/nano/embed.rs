@@ -1,17 +1,20 @@
 // =============================================================================
 // File: nano/embed.rs
-// Description: The token embedding rows of a NemoChonk Nano pass, decoded on the host from the sealed arena into the
-//              three residual streams, each row from its own stored bytes alone.
-// Example: embedding.start_streams(arena.as_bytes(), &tokens, streams, &crew)?;
+// Description: The rows a NemoChonk Nano pass starts from, laid into the three residual streams on the host: a token's
+//              embedding, decoded from its own stored bytes in the sealed arena, or an image row of the paired tower.
+// Example: embedding.start_streams(arena.as_bytes(), starts, 0..tokens.len(), streams, &crew)?;
 // =============================================================================
 
+use std::ops::Range;
 use tenta_quant::{
     BlockDecodeBudget, BlockDecodeLimits, BlockInput, K_QUANT_ELEMENTS, NumericRegistry,
     RegisteredSemanticRef, ScalarByteOrder, decode_block, fp16_to_f32, standard_alias,
 };
+
 use tenta_schedule::nemochonk::{Crew, hand_out};
 
 use crate::nano_price::{MODEL_WIDTH, STREAMS};
+use crate::platform::ImageCall;
 use crate::refusal::{AppleRefusal, AppleResult};
 
 use super::pass::Stop;
@@ -36,6 +39,38 @@ enum Rows {
 pub(super) struct Embedding {
     place: NanoPlace,
     rows: Rows,
+}
+
+/// **What the rows of a step start from**: its tokens, and the image rows that stand in for some of them.
+#[derive(Clone, Copy)]
+pub(crate) struct Starts<'t> {
+    pub(crate) tokens: &'t [u32],
+    pub(crate) images: Option<&'t ImageCall<'t>>,
+}
+
+impl<'t> Starts<'t> {
+    /// Whether the image rows are as many as the plan of the call takes, each as wide as the model.
+    pub(super) fn whole(&self) -> bool {
+        self.images
+            .is_none_or(|own| own.rows.len() == own.plan.rows() * MODEL_WIDTH * 2)
+    }
+
+    /// The image row in FP16 that stands in for token `at`, or none for a token of its own.
+    fn image(&self, at: usize) -> Option<&'t [u8]> {
+        let own = self.images?;
+        let segments = &own.plan.segments;
+        let segment = segments.partition_point(|segment| segment.offset <= at);
+        let segment = segments.get(segment.checked_sub(1)?)?;
+        let within = at - segment.offset;
+        if within >= segment.count {
+            return None;
+        }
+        // the rows handed over begin at the call's first
+        let row = segment.row - segments[0].row + within;
+        own.rows
+            .get(row * MODEL_WIDTH * 2..)?
+            .get(..MODEL_WIDTH * 2)
+    }
 }
 
 /// `bf16` values as `f32`: the upper half of each.
@@ -131,22 +166,29 @@ impl Embedding {
         Some(())
     }
 
-    /// **Starts the streams of a pass**: row `i` of all three is the embedding of token `i`.
+    /// **Starts the streams of a pass** over the tokens `span` of a step: a row of all three is its token's embedding, or
+    /// the image row that stands in for it.
     ///
     /// # Errors
     ///
-    /// A token past the vocabulary or a slot shorter than the rows, refused; a stored row that is not finite, which has
-    /// no number to start from. Nothing of the seat is touched.
+    /// A token past the vocabulary or a slot shorter than the rows, refused; a stored row or an image row that is not
+    /// finite, which has no number to start from. Nothing of the seat is touched.
     pub(super) fn start_streams(
         &self,
         arena: &[u8],
-        tokens: &[u32],
+        starts: Starts<'_>,
+        span: Range<usize>,
         streams: &mut [u8],
         crew: &impl Crew,
     ) -> Result<(), Stop> {
         const PLANE: usize = MODEL_WIDTH * 4;
         let stored = arena
             .get(self.place.at..self.place.at + self.place.bytes())
+            .ok_or(Stop::Refused(AppleRefusal::OutOfRange))?;
+        let from = span.start;
+        let tokens = starts
+            .tokens
+            .get(span)
             .ok_or(Stop::Refused(AppleRefusal::OutOfRange))?;
         if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.place.rows) {
             return Err(Stop::Refused(AppleRefusal::InputRefused(format!(
@@ -162,10 +204,16 @@ impl Embedding {
             .0
             .iter_mut()
             .zip(tokens);
-        hand_out(crew, parts, |_, (planes, &token)| {
-            let bytes = &stored[token as usize * self.place.stride..][..self.place.stride];
+        hand_out(crew, parts, |at, (planes, &token)| {
             let mut row = [0f32; MODEL_WIDTH];
-            self.decode(bytes, &mut row)?;
+            if let Some(image) = starts.image(from + at) {
+                for (value, &bytes) in row.iter_mut().zip(image.as_chunks::<2>().0) {
+                    *value = fp16_to_f32(u16::from_le_bytes(bytes));
+                }
+            } else {
+                let bytes = &stored[token as usize * self.place.stride..][..self.place.stride];
+                self.decode(bytes, &mut row)?;
+            }
             if !row.iter().all(|v| v.is_finite()) {
                 return None;
             }
@@ -178,7 +226,7 @@ impl Embedding {
             }
             Some(())
         })
-        .ok_or_else(|| Stop::NoNumber("a token's embedding".to_owned()))
+        .ok_or_else(|| Stop::NoNumber("a token's embedding or an image row".to_owned()))
     }
 }
 
@@ -252,16 +300,83 @@ mod tests {
             .collect::<Vec<u8>>();
         let own = Embedding::new(place(0, MODEL_WIDTH * 4, 3)).expect("f32");
         let mut streams = vec![0xff; 2 * STREAMS * MODEL_WIDTH * 4];
-        own.start_streams(&bytes, &[1, 0], &mut streams, &Alone)
+        let of = |tokens: &'static [u32]| Starts {
+            tokens,
+            images: None,
+        };
+        own.start_streams(&bytes, of(&[1, 0]), 0..2, &mut streams, &Alone)
             .expect("two rows");
         let (first, second) = streams.split_at(STREAMS * MODEL_WIDTH * 4);
         assert!(super::super::floats(first).iter().all(|&v| v == -2.));
         assert!(super::super::floats(second).iter().all(|&v| v == 1.));
-        for tokens in [[0, 3], [0, 2]] {
+        for tokens in [&[0, 3], &[0, 2]] {
             assert!(
-                own.start_streams(&bytes, &tokens, &mut streams, &Alone)
+                own.start_streams(&bytes, of(tokens), 0..2, &mut streams, &Alone)
                     .is_err()
             );
         }
+    }
+
+    /// Two images in one call, the first begun in the call before: a pass cut anywhere starts each pad from its own row
+    /// of the tower and every other token from its embedding.
+    #[test]
+    fn a_pad_starts_as_its_image_row_wherever_the_pass_is_cut() {
+        use tenta_schedule::image_rows::{ImageCursor, WindowGrid, plan_call};
+        const PAD: u32 = 2;
+        let table = [1f32, -2., f32::NAN];
+        let bytes = table
+            .iter()
+            .flat_map(|v| v.to_le_bytes().repeat(MODEL_WIDTH))
+            .collect::<Vec<u8>>();
+        let own = Embedding::new(place(0, MODEL_WIDTH * 4, 3)).expect("f32");
+        let tokens = [PAD, PAD, 0, 1, PAD, PAD, PAD, 0];
+        let held = ImageCursor {
+            consumed: 1,
+            after_pad: true,
+        };
+        let windows = [WindowGrid { nx: 3, ny: 1 }; 2];
+        let plan = plan_call(&tokens, PAD, 5, held, &windows).expect("two runs");
+        let rows = (1..6)
+            .flat_map(|row| {
+                tenta_quant::f32_to_fp16(10. * row as f32)
+                    .to_le_bytes()
+                    .repeat(MODEL_WIDTH)
+            })
+            .collect::<Vec<u8>>();
+        let call = ImageCall {
+            plan: &plan,
+            rows: &rows,
+        };
+        let starts = Starts {
+            tokens: &tokens,
+            images: Some(&call),
+        };
+        assert!(starts.whole());
+        let wanted = [10., 20., 1., -2., 30., 40., 50., 1.];
+        for cut in 0..=tokens.len() {
+            for span in [0..cut, cut..tokens.len()] {
+                let mut streams = vec![0xff; span.len() * STREAMS * MODEL_WIDTH * 4];
+                own.start_streams(&bytes, starts, span.clone(), &mut streams, &Alone)
+                    .expect("rows");
+                let streams = super::super::floats(&streams);
+                for (row, &wanted) in streams
+                    .chunks(STREAMS * MODEL_WIDTH)
+                    .zip(&wanted[span.clone()])
+                {
+                    assert!(row.iter().all(|&value| value == wanted), "{span:?}");
+                }
+            }
+        }
+        let short = ImageCall {
+            plan: &plan,
+            rows: &rows[2..],
+        };
+        assert!(
+            !Starts {
+                images: Some(&short),
+                ..starts
+            }
+            .whole()
+        );
     }
 }

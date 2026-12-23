@@ -11,7 +11,7 @@ use crate::error::MetalError;
 use crate::nano_price::{
     DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES, LATENT_CHANNELS, LIMIT, LISTED,
     MODEL_WIDTH, ROUTE_PICKS, SIDE_WIDTH, SIDES, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, WIDE,
-    index_at, plane_at,
+    index_at, plane_at, unit_types,
 };
 
 use super::floats;
@@ -256,7 +256,7 @@ fn attended_in_turns(query: &[f32], rows: &[&[u8]]) -> Vec<f32> {
 
 /// A matrix of `rows` rows of [`LATENT_CHANNELS`] in GGUF type `code`.
 fn matrix_of(code: u32, rows: usize) -> NanoPlace {
-    let own = DECODED.iter().find(|own| own.0 == code);
+    let own = unit_types().find(|own| own.0 == code);
     NanoPlace {
         at: 0,
         code,
@@ -371,12 +371,20 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
     // the compile holds the sums of every form in each of its tile heights to the definition: a router's, the blocks', the
     // rates', the index's and the experts'
     let packed = [8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23];
-    let dense = packed.into_iter().chain([0, 30]);
+    let dense = packed.into_iter().chain([0, 1, 30]);
     let forms = dense
         .map(|code| (matrix_of(code, tall), false))
         .chain(
-            [(8, 72), (30, 72), (30, 24), (30, 4), (0, 4)]
-                .map(|(code, rows)| (matrix_of(code, rows), false)),
+            [
+                (8, 72),
+                (1, 72),
+                (1, 24),
+                (30, 72),
+                (30, 24),
+                (30, 4),
+                (0, 4),
+            ]
+            .map(|(code, rows)| (matrix_of(code, rows), false)),
         )
         .chain(
             packed
@@ -384,14 +392,18 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
                 .chain([39])
                 .map(|code| (matrix_of(code, EXPERTS * tall), true)),
         );
-    let units = NanoUnits::compile(device, forms, &books).expect("the units");
+    let units = NanoUnits::compile(device, forms, &UnitAnswer::TEXT, &books).expect("the units");
+    // a picture's answers of every type a vision tower may store: its rows in two parts, a pair on one thread
+    let pictured = packed.into_iter().chain([0, 1, 30]);
+    let pictured = pictured.map(|code| (matrix_of(code, tall), false));
+    NanoUnits::compile(device, pictured, &UnitAnswer::PICTURE, &books).expect("a picture's units");
     // too few rows for a tile that decodes, and a type no unit reads where it is asked
     for part in [
         (matrix_of(14, 24), false),
         (matrix_of(39, tall), false),
         (matrix_of(30, EXPERTS * tall), true),
     ] {
-        assert!(NanoUnits::compile(device, [part], &books).is_err());
+        assert!(NanoUnits::compile(device, [part], &UnitAnswer::TEXT, &books).is_err());
     }
     let activation = |sum: &f32| tenta_quant::f32_to_fp16(clipped(*sum));
     for code in [8, 14] {
@@ -415,7 +427,8 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
                     let own = held(device, &half_bytes(&inputs[cut[0] * width..])).expect("rows");
                     let mut out = empty(device, (cut[1] - cut[0]) * tall * 2);
                     let tile = (first, count, wide);
-                    let sides = (&own, &mut out);
+                    let whole = MetalView::new(&own, 0, own.byte_len()).expect("rows");
+                    let sides = (whole, &mut out);
                     run(
                         device,
                         units.rows(from, sides, tile, UnitAnswer::Activations),

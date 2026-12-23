@@ -13,10 +13,19 @@ using namespace mpp::tensor_ops;
 // in FP32, into a sum of its own, and the answer takes that sum times the run's scale in one fma, runs ascending.
 
 // What an answer is: a sum, or an activation, clipped, squared and FP16, where the product behind it reads its channel: in
-// order, or as MXFP4 codes lie.
+// order, or as MXFP4 codes lie. The vision tower's: a sum added to what stands in its place, a sum in FP16, the same
+// turned with its neighbour by the row's place in the picture, a sum gated by the SiLU of another matrix's, and a sum.
+// Those read two rows a row, the values rounded to FP16 and 2048 times what the rounding left, and a gated sum leaves
+// two: a tile reads its weights once for both, and the sum holds to a few bits of FP32's.
 constant uint nano_answer [[function_constant(0)]];
-constant bool nano_square = nano_answer != 0;
-constant bool nano_crossed = nano_answer > 1;
+constant bool nano_square = nano_answer == 1 || nano_answer == 2;
+constant bool nano_crossed = nano_answer == 2;
+constant bool nano_added = nano_answer == 3;
+constant bool nano_halved = nano_answer == 4;
+constant bool nano_turned = nano_answer == 5;
+constant bool nano_gated = nano_answer == 6;
+constant bool nano_paired = nano_turned || nano_gated;
+constant bool nano_two = nano_answer > 2;
 // Whether the type has a book: its literals and signs, as tenta_quant::packed_lanes lays them.
 constant uint nano_books [[function_constant(1)]];
 constant bool nano_booked = nano_books != 0;
@@ -59,7 +68,8 @@ inline float nano_clip(float sum) {
     return a * a;
 }
 
-// Codes the units read where they lie: the columns of a run and its bytes, where its codes begin and its scale.
+// Codes the units read where they lie: the columns of a run and its bytes, where its codes begin and its scale. Where
+// `near` holds a thread reads the scales of its own answers beside the codes, which spares a run two barriers.
 struct NanoQ8 {
     using code = int8_t;
     using held = uchar;
@@ -67,6 +77,7 @@ struct NanoQ8 {
     static constant constexpr uint columns = 32;
     static constant constexpr uint bytes = 34;
     static constant constexpr uint at = 2;
+    static constant constexpr bool near = true;
     static uint codes(uint bytes) { return bytes; }
     static float scale(device const uchar *run) { return float(*(device const half *)run); }
 };
@@ -78,6 +89,7 @@ struct NanoFp4 {
     static constant constexpr uint columns = 32;
     static constant constexpr uint bytes = 17;
     static constant constexpr uint at = 1;
+    static constant constexpr bool near = false;
     static uint codes(uint bytes) { return 2 * bytes; }
     static float scale(device const uchar *run) {
         const uint e = run[0];
@@ -92,6 +104,19 @@ struct NanoBf16 {
     static constant constexpr uint columns = 128;
     static constant constexpr uint bytes = 256;
     static constant constexpr uint at = 0;
+    static constant constexpr bool near = true;
+    static uint codes(uint bytes) { return bytes / 2; }
+    static float scale(device const uchar *) { return 1.0f; }
+};
+
+struct NanoF16 {
+    using code = half;
+    using held = uchar;
+    static constant constexpr bool decoded = false;
+    static constant constexpr uint columns = 128;
+    static constant constexpr uint bytes = 256;
+    static constant constexpr uint at = 0;
+    static constant constexpr bool near = true;
     static uint codes(uint bytes) { return bytes / 2; }
     static float scale(device const uchar *) { return 1.0f; }
 };
@@ -369,24 +394,60 @@ inline void nano_unit(device const uchar *base,
             token[e] = valid ? ushort(at[1]) : 0xffff;
         }
         for (uint b = 0; b < width / W::columns; ++b) {
-            for (uint i = tid; i < BN; i += THREADS) scales[i] = W::scale(base + i * stride + b * W::bytes);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            Codes codes((Handle)(base + b * W::bytes + W::at), extent, steps);
+            device const uchar *run = base + b * W::bytes;
+            if (!W::near) {
+                for (uint i = tid; i < BN; i += THREADS) scales[i] = W::scale(run + i * stride);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            Codes codes((Handle)(run + W::at), extent, steps);
             auto block = inputs.slice(int(W::columns * b), 0);
             unit.run(block, codes, sums);
-            NANO_EVERY for (uint e = 0; e < OWN; ++e) acc[e] = fma(sums[e], scales[row[e]], acc[e]);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            NANO_EVERY for (uint e = 0; e < OWN; ++e) {
+                acc[e] = fma(sums[e], W::near ? W::scale(run + row[e] * stride) : scales[row[e]], acc[e]);
+            }
+            if (!W::near) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
 
-// Consecutive input rows from `first` on, `count` of them answered.
+// Where a row's patch lies in the picture: patches across, sides of the table of turns, pairs of a head, and the patch of
+// row zero.
+struct NanoPicture {
+    uint across;
+    uint sides;
+    uint pairs;
+    uint first;
+};
+
+// A sum over a row's values and one over what their rounding left, made one: the second kind, of the odd rows, comes
+// to the threads of the first through `lows`.
+template <uint BM, uint BN, uint OWN>
+inline void nano_join(threadgroup float *lows,
+                      thread float (&acc)[OWN],
+                      thread const ushort (&token)[OWN],
+                      thread const ushort (&row)[OWN]) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    NANO_EVERY for (uint e = 0; e < OWN; ++e) {
+        if (token[e] < BM && (token[e] & 1) != 0) lows[token[e] / 2 * BN + row[e]] = acc[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    NANO_EVERY for (uint e = 0; e < OWN; ++e) {
+        if ((token[e] & 1) == 0) acc[e] = fma(lows[token[e] / 2 * BN + row[e]], 1.0f / 2048.0f, acc[e]);
+    }
+}
+
+// Consecutive input rows from `first` on, `count` of them answered. `beside` is what a gated or a turned answer reads
+// besides: the gate's matrix, or (cos, sin) of the first half of a head's pairs for every row of patches, then of the
+// second half for every column. A pair is two answers beside one another, 2j and 2j + 1, which one thread holds: the
+// load's known question asks that of the device.
 template <typename W, uint BM, uint BN, uint G>
 kernel void nano_unit_rows(device const uchar *matrix [[buffer(0)]],
                            device const half *x [[buffer(1)]],
                            device uchar *y [[buffer(2)]],
                            constant NanoUnit &args [[buffer(3)]],
                            device const uchar *book [[buffer(4), function_constant(nano_booked)]],
+                           device const uchar *beside [[buffer(5), function_constant(nano_paired)]],
+                           constant NanoPicture &picture [[buffer(6), function_constant(nano_turned)]],
                            uint2 group [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
     constexpr uint OWN = nano_own<BM, BN, G>;
@@ -396,18 +457,54 @@ kernel void nano_unit_rows(device const uchar *matrix [[buffer(0)]],
     ushort token[OWN], row[OWN];
     const uint t0 = args.first + group.y * BM;
     const uint r0 = group.x * BN;
-    device const uchar *base = matrix + r0 * (args.width / W::columns * W::bytes);
+    const uint start = r0 * (args.width / W::columns * W::bytes);
+    device const uchar *base = matrix + start;
     nano_unit<W, BM, BN, G>(base, args.rows - 1 - r0, nano_booked ? book : base, x + t0 * args.width, args.width, tid,
                             scales, held, acc, token, row);
+    threadgroup float lows[BM / 2 * BN];
+    if (nano_two) nano_join<BM, BN, OWN>(lows, acc, token, row);
+    if (nano_turned) {
+        device const float2 *turns = (device const float2 *)beside;
+        const uint section = picture.pairs / 2;
+        NANO_EVERY for (uint e = 0; e < OWN; e += 2) {
+            const uint t = t0 + token[e];
+            const uint r = r0 + row[e];
+            if (t >= args.first + args.count || r >= args.rows || (t & 1) != 0) continue;
+            const uint patch = picture.first + t / 2;
+            const uint pair = r / 2 % picture.pairs;
+            const float2 turn = turns[pair < section
+                                          ? patch / picture.across * section + pair
+                                          : (picture.sides + patch % picture.across) * section + pair - section];
+            const float2 own = float2(acc[e], acc[e + 1]);
+            device packed_half2 *out = (device packed_half2 *)((device half *)y + t / 2 * args.rows + r);
+            *out = packed_half2(half2(own.x * turn.x - own.y * turn.y, own.x * turn.y + own.y * turn.x));
+        }
+        return;
+    }
+    float open[OWN];
+    if (nano_gated) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        nano_unit<W, BM, BN, G>(beside + start, args.rows - 1 - r0, nano_booked ? book : base, x + t0 * args.width,
+                                args.width, tid, scales, held, open, token, row);
+        nano_join<BM, BN, OWN>(lows, open, token, row);
+    }
     NANO_EVERY for (uint e = 0; e < OWN; ++e) {
         const uint t = t0 + token[e];
         const uint r = r0 + row[e];
         if (t >= args.first + args.count || r >= args.rows) continue;
-        const uint at = t * args.rows + r;
-        if (nano_square) {
+        if (nano_two && (t & 1) != 0) continue;
+        const uint at = (nano_two ? t / 2 : t) * args.rows + r;
+        if (nano_gated) {
+            const float own = acc[e] * open[e] / (1.0f + exp(-open[e]));
+            const half near = half(own);
+            ((device half *)y)[t * args.rows + r] = near;
+            ((device half *)y)[(t + 1) * args.rows + r] = half((own - float(near)) * 2048.0f);
+        } else if (nano_square) {
             ((device half *)y)[at] = half(nano_clip(acc[e]));
+        } else if (nano_halved) {
+            ((device half *)y)[at] = half(acc[e]);
         } else {
-            ((device float *)y)[at] = acc[e];
+            ((device float *)y)[at] = nano_added ? ((device float *)y)[at] + acc[e] : acc[e];
         }
     }
 }
@@ -447,8 +544,8 @@ kernel void nano_unit_jobs(device const uchar *matrices [[buffer(0)]],
 
 #define NANO_ROWS(W, code, bm, bn, g)                                                                               \
     template [[host_name("nano_unit_rows_" #code "_" #bm "_" #bn)]] kernel void nano_unit_rows<W, bm, bn, g>(       \
-        device const uchar *, device const half *, device uchar *, constant NanoUnit &, device const uchar *, uint2, \
-        uint);
+        device const uchar *, device const half *, device uchar *, constant NanoUnit &, device const uchar *,        \
+        device const uchar *, constant NanoPicture &, uint2, uint);
 #define NANO_JOBS(W, code, bm, bn, g)                                                                               \
     template [[host_name("nano_unit_jobs_" #code "_" #bm "_" #bn)]] kernel void nano_unit_jobs<W, bm, bn, g>(       \
         device const uchar *, device const half *, device uchar *, constant NanoUnit &, device const NanoTile *,    \

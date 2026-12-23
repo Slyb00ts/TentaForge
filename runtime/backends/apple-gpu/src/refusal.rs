@@ -212,7 +212,7 @@ pub enum AppleRefusal {
     /// may say "space", never a room the host waits for.
     DiskDirectory(String),
     /// **A streamed arena or run handed to an engine that holds every layer in memory** (one of
-    /// [`STREAMED_HYBRID_ARENA`], [`STREAMED_HYBRID_RUN`], [`STREAMED_ENCODER`], [`STREAMED_SPEECH`], [`STREAMED_PATCHES`], [`STREAMED_NANO`], [`STREAMED_GEMMA4`]). `INVALID`, the disk tier's sentence,
+    /// [`STREAMED_HYBRID_ARENA`], [`STREAMED_HYBRID_RUN`], [`STREAMED_ENCODER`], [`STREAMED_SPEECH`], [`STREAMED_PATCHES`], [`STREAMED_NANO`], [`STREAMED_TOWER`], [`STREAMED_GEMMA4`]). `INVALID`, the disk tier's sentence,
     /// and its group 39 code is `OTHER` by [`ReasonRule::Fixed`]: the sentence says "memory", which the word rules
     /// would read as the room a `BUSY` waits for, and this refusal is the same at every call.
     StreamedEngine(&'static str),
@@ -252,6 +252,9 @@ pub(crate) const STREAMED_PATCHES: &str =
 /// NemoChonk Nano's engine handed a streamed arena ([`AppleRefusal::StreamedEngine`]): it reads its planes in place.
 pub(crate) const STREAMED_NANO: &str =
     "the Metal NemoChonk Nano engine reads every plane in place from memory";
+/// A vision tower handed a streamed arena ([`AppleRefusal::StreamedEngine`]): it reads its planes in place.
+pub(crate) const STREAMED_TOWER: &str =
+    "a Metal vision tower reads every plane in place from memory";
 /// Gemma 4's program of the dense engine cut for a streamed run ([`AppleRefusal::StreamedEngine`]): its walk reads no
 /// staging slot yet.
 pub(crate) const STREAMED_GEMMA4: &str =
@@ -493,6 +496,7 @@ impl AppleRefusal {
         shapes.push(Self::StreamedEngine(STREAMED_SPEECH));
         shapes.push(Self::StreamedEngine(STREAMED_PATCHES));
         shapes.push(Self::StreamedEngine(STREAMED_NANO));
+        shapes.push(Self::StreamedEngine(STREAMED_TOWER));
         shapes.push(Self::PastReportedFree {
             charged: 2,
             free: 1,

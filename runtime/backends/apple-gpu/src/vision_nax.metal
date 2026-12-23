@@ -1,32 +1,31 @@
 // =============================================================================
 // File: vision_nax.metal
-// Description: The Qwen3-VL vision tower's bidirectional attention on the matrix units (ADR-0065, TF-P02-104): head slot 96 (72 real channels), hand-mapped like whisper_nax.metal, so compiled only where the device's cooperative tensors have that layout.
+// Description: The vision towers' bidirectional attention on the matrix units (ADR-0065, TF-P02-104 and TF-P02-142): Qwen3-VL's heads in slots of 96 (72 real channels), NemoChonk Nano's of 128, hand-mapped like whisper_nax.metal, so compiled only where the device's cooperative tensors have that layout.
 // Example: compiled after whisper.metal, whisper_nax.metal and vision.metal by `vision::Pipelines::compile`.
 // =============================================================================
 
-// Bidirectional attention over a window, head slot 96 (72 real channels, the rest zero), on the
-// matrix units: `ws_nax_attention` with the head width 96 and an input row stride in p[3] (queries,
-// keys and values are half, bound at their column blocks of one fused row). Output half rows of
-// heads * 96. p = {queries, keys, heads, row stride in floats, scale bits}.
+// Bidirectional attention over a window, heads of D channels, on the matrix units: `ws_nax_attention` with an input
+// row stride in p[3] (queries, keys and values are half, each bound at its first row). Output half rows of heads * D.
+// p = {queries, keys, heads, row stride in halves, scale bits, whether a row leaves two}: the values, and behind them
+// 2048 times what their rounding left. D is 96 for Qwen3-VL's tower (72 real channels, the rest zero) and 128 for
+// NemoChonk Nano's. The units take their operands from registers, so every thread reads its own part of the keys and
+// values where they lie: staged in threadgroup memory first, between two barriers a tile, the same bits took 1.4 to 1.6
+// times as long on an M5 Max.
+template <uint D>
 kernel void vt_nax_attention(device const half *query [[buffer(0)]],
                              device const half *keys [[buffer(1)]],
                              device const half *values [[buffer(2)]],
                              device half *output [[buffer(3)]], constant P8 &args [[buffer(4)]],
                              uint2 group [[threadgroup_position_in_grid]],
                              uint lane [[thread_index_in_simdgroup]],
-                             uint simd_group [[simdgroup_index_in_threadgroup]],
-                             uint thread_in_group [[thread_index_in_threadgroup]]) {
-    constexpr uint D = 96;
-    threadgroup half tile_k[32 * 96];
-    threadgroup half tile_v[32 * 96];
+                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
     constant uint *p = args.w;
     const uint queries = p[0], total_positions = p[1], heads = p[2];
     const float scale = as_type<float>(p[4]);
     const uint head = group.x;
     const uint first_token = (group.y * WSN_SIMD_GROUPS + simd_group) * 16;
-    // A group whose queries are all past the end still loads tiles and meets the barriers.
-    const bool idle = first_token >= queries;
-    const uint last_token = idle ? 0 : min(first_token + 16, queries) - 1;
+    if (first_token >= queries) return;
+    const uint last_token = min(first_token + 16, queries) - 1;
     const uint qid = lane >> 2;
     const uint fm = (qid & 4) | ((lane >> 1) & 3);
     const uint fn = ((qid & 2) | (lane & 1)) * 4;
@@ -73,21 +72,13 @@ kernel void vt_nax_attention(device const half *query [[buffer(0)]],
     const float scale2 = scale * 1.44269504089f;
 
     for (uint first_position = 0; first_position < total_positions; first_position += 32) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = thread_in_group; i < 32 * (D / 4); i += WSN_SIMD_GROUPS * 32) {
-            const uint row = i / (D / 4), col = (i % (D / 4)) * 4;
-            const ulong source = ulong(min(first_position + row, total_positions - 1)) * stride + head * D + col;
-            *(threadgroup half4 *)(tile_k + row * D + col) = *(device const half4 *)(keys + source);
-            *(threadgroup half4 *)(tile_v + row * D + col) = *(device const half4 *)(values + source);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint base[4];
+        ulong base[4];
         #pragma unroll
         for (uint nn = 0; nn < 2; ++nn) {
             #pragma unroll
             for (uint ri = 0; ri < 2; ++ri) {
                 uint local = min(nn * 16 + fm + 8 * ri, total_positions - 1 - first_position);
-                base[nn * 2 + ri] = local * D;
+                base[nn * 2 + ri] = ulong(first_position + local) * stride + head * D;
             }
         }
         auto ct_a = op_s.get_left_input_cooperative_tensor<half, half, float>();
@@ -107,7 +98,7 @@ kernel void vt_nax_attention(device const half *query [[buffer(0)]],
             for (uint nn = 0; nn < 2; ++nn) {
                 #pragma unroll
                 for (uint ri = 0; ri < 2; ++ri) {
-                    half4 k = *(threadgroup const half4 *)(tile_k + base[nn * 2 + ri] + id * 16 + fn);
+                    half4 k = *(device const half4 *)(keys + base[nn * 2 + ri] + id * 16 + fn);
                     ct_b[nn * 8 + ri * 4 + 0] = k.x;
                     ct_b[nn * 8 + ri * 4 + 1] = k.y;
                     ct_b[nn * 8 + ri * 4 + 2] = k.z;
@@ -192,7 +183,7 @@ kernel void vt_nax_attention(device const half *query [[buffer(0)]],
                 for (uint nn = 0; nn < 2; ++nn) {
                     #pragma unroll
                     for (uint ri = 0; ri < 2; ++ri) {
-                        half4 v = *(threadgroup const half4 *)(tile_v + base[ik * 2 + ri] + c * 32 + nn * 16 + fn);
+                        half4 v = *(device const half4 *)(values + base[ik * 2 + ri] + c * 32 + nn * 16 + fn);
                         vb[nn * 8 + ri * 4 + 0] = v.x;
                         vb[nn * 8 + ri * 4 + 1] = v.y;
                         vb[nn * 8 + ri * 4 + 2] = v.z;
@@ -221,17 +212,27 @@ kernel void vt_nax_attention(device const half *query [[buffer(0)]],
     }
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
-        if (!idle && row_valid[ri]) {
-            device half *destination = output + ulong(row_token[ri]) * out_stride + head * D;
+        if (row_valid[ri]) {
+            device half *destination = output + ulong(row_token[ri]) * (p[5] != 0 ? 2 : 1) * out_stride + head * D;
             #pragma unroll
             for (uint c = 0; c < D / 32; ++c) {
                 #pragma unroll
                 for (uint nn = 0; nn < 2; ++nn) {
                     float4 v = float4(o[c][nn * 8 + ri * 4 + 0], o[c][nn * 8 + ri * 4 + 1],
                                       o[c][nn * 8 + ri * 4 + 2], o[c][nn * 8 + ri * 4 + 3]);
-                    *(device half4 *)(destination + c * 32 + nn * 16 + fn) = half4(v * inverse[ri]);
+                    device half *own = destination + c * 32 + nn * 16 + fn;
+                    v *= inverse[ri];
+                    const half4 near = half4(v);
+                    *(device half4 *)own = near;
+                    if (p[5] != 0) *(device half4 *)(own + out_stride) = half4((v - float4(near)) * 2048.0f);
                 }
             }
         }
     }
 }
+
+#define VT_NAX_ATTENTION(name, d)                                                                                      \
+    template [[host_name(name)]] kernel void vt_nax_attention<d>(                                                      \
+        device const half *, device const half *, device const half *, device half *, constant P8 &, uint2, uint, uint);
+VT_NAX_ATTENTION("vt_nax_attention", 96)
+VT_NAX_ATTENTION("vt_nax_attention_128", 128)

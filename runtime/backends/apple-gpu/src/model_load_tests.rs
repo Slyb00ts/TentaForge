@@ -311,16 +311,12 @@ fn the_muse_glimmer_text_profile_is_computed() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
+    const NOT_YET_ON_METAL: [(&str, &str); 2] = [
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
         ),
         ("qwen3-asr", "no Metal engine for the Qwen3-ASR audio tower"),
-        (
-            "nemochonk-vision-tower",
-            "no Metal engine for NemoChonk Nano's vision tower",
-        ),
     ];
     for profile in resident_profiles().expect("the registry") {
         let run = model_load::RUN_PROFILES

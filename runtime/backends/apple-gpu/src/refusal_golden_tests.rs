@@ -344,6 +344,7 @@ shape	1	other	"the disk tier: the Metal encoder holds every layer in memory"	"th
 shape	1	other	"the disk tier: the Metal speech engine holds every layer in memory"	"the disk tier: the Metal speech engine holds every layer in memory"
 shape	1	other	"the disk tier: the Metal VoxCPM2 engine reads every plane in place from memory"	"the disk tier: the Metal VoxCPM2 engine reads every plane in place from memory"
 shape	1	other	"the disk tier: the Metal NemoChonk Nano engine reads every plane in place from memory"	"the disk tier: the Metal NemoChonk Nano engine reads every plane in place from memory"
+shape	1	other	"the disk tier: a Metal vision tower reads every plane in place from memory"	"the disk tier: a Metal vision tower reads every plane in place from memory"
 shape	3	memory	"an allocation charged 2 bytes exceeds the 1 bytes the device's report leaves free (the device could give more now; the host planned from the report)"	"an allocation charged 2 bytes exceeds the 1 bytes the device's report leaves free (the device could give more now; the host planned from the report)"
 shape	3	other	"a transfer in flight: probe"	"a transfer in flight: probe"
 shape	3	other	"a step is in flight: probe"	"a step is in flight: probe"

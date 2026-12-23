@@ -157,6 +157,7 @@ impl<'s> Pass<'s> {
                 build(move |set| {
                     let ([x], [y]) = set.slots([x], [y])?;
                     let own = self.stored(part);
+                    let x = MetalView::new(x, 0, x.byte_len())?;
                     self.own.units.rows(own, (x, y), run, answer)
                 })
             })
@@ -630,7 +631,7 @@ impl NanoOnDevice {
         // the head's product is the exact one
         let parts = plan.matrices().into_iter();
         let parts = parts.filter(|(part, _)| *part != plan.output);
-        let units = NanoUnits::compile(device, parts, tiles)?;
+        let units = NanoUnits::compile(device, parts, &UnitAnswer::TEXT, tiles)?;
         let mut norms = device.allocate(NORM_BYTES)?;
         let sparse = plan
             .blocks

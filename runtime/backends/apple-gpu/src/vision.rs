@@ -37,12 +37,13 @@ use tenta_device::plugin::repr::{
 };
 use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING};
 use tenta_quant::f32_to_fp16;
+use tenta_schedule::image_rows::WindowGrid;
 use tenta_vision_tower::{BlockWeights, MERGE, StoredMatrix, TowerParts, TowerShape, position};
 
 /// The Metal source of the tower's own kernels.
 pub(crate) const VISION_SOURCE: &str = include_str!("vision.metal");
 /// The tower's attention on the matrix units, compiled only where the device has the layout it is hand-mapped for.
-const VISION_NAX_SOURCE: &str = include_str!("vision_nax.metal");
+pub(crate) const VISION_NAX_SOURCE: &str = include_str!("vision_nax.metal");
 
 /// The head slot the kernels run at and the depth every product is a multiple of.
 const SLOT: usize = 96;
@@ -922,50 +923,122 @@ fn parts_of(
     })
 }
 
+/// **The engine of a sealed tower**, by its profile.
+enum TowerEngine {
+    /// Qwen3-VL's, its weights padded and rounded into an arena of its own.
+    Qwen(Box<VisionEngine>),
+    /// NemoChonk Nano's, whose matrices are read where they lie in the sealed arena.
+    Nano(Box<crate::nano::NanoTower>),
+}
+
+impl TowerEngine {
+    fn patch_values(&self) -> usize {
+        match self {
+            Self::Qwen(engine) => engine.shape.patch_values(),
+            Self::Nano(engine) => engine.patch_values(),
+        }
+    }
+
+    /// The width of an image row.
+    fn row_width(&self) -> usize {
+        match self {
+            Self::Qwen(engine) => engine.shape.output_width,
+            Self::Nano(engine) => engine.row_width(),
+        }
+    }
+
+    /// The most patches of a window.
+    fn most_patches(&self) -> usize {
+        match self {
+            Self::Qwen(_) => WINDOW_PATCH_CEILING,
+            Self::Nano(engine) => engine.most_patches(),
+        }
+    }
+
+    /// The rows a window of this patch grid leaves, as the text model's prompt meets them.
+    fn grid(&self, (width, height): (u16, u16)) -> WindowGrid {
+        match self {
+            Self::Qwen(_) => WindowGrid::of_patches(width, height),
+            Self::Nano(_) => WindowGrid::with_breaks(width, height),
+        }
+    }
+
+    /// One window's rows in half, in a buffer of their own.
+    fn encode(
+        &self,
+        device: &MetalDevice,
+        arena: &MetalBuffer,
+        (width, height): (usize, usize),
+        values: &[f32],
+    ) -> Result<MetalBuffer, MetalError> {
+        let (rows, _) = match self {
+            Self::Qwen(engine) => engine.encode(device, width, height, values),
+            Self::Nano(engine) => engine.encode(device, arena, (width, height), values),
+        }?;
+        Ok(rows)
+    }
+}
+
+/// The images a request may carry (`tenta_serving::image_input::MAX_IMAGES_PER_REQUEST`), each of which may be the
+/// largest a NemoChonk Nano tower takes.
+const MOST_IMAGES: usize = 16;
+
 /// What a seat holds: its region of half rows (made at the first window, released with the rows) and
-/// each window's patch grid in call order.
+/// each window's rows in call order.
 #[derive(Default)]
 struct VisionSeat {
     region: Option<MetalBuffer>,
     rows: usize,
-    windows: Vec<(u16, u16)>,
+    windows: Vec<WindowGrid>,
 }
 
 /// **A sealed vision tower and its seats** (ABI 31 group 32 with image windows).
 pub(crate) struct VisionTowerModel {
-    engine: VisionEngine,
+    engine: TowerEngine,
+    /// The most rows of a window.
     max_rows: usize,
+    /// The most rows a seat holds over its windows.
+    seat_rows: usize,
     seats: Vec<VisionSeat>,
-    /// **Whether each seat's region is charged to the pool's budget** (`OneBudget(P)`, ABI 50): a
-    /// record of [`Self::seat_record_bytes`] taken at the window that makes the seat's region, after the
-    /// device's room held the region, and given back with the region (`drop_cross`, `release_seat`,
-    /// `retire_seat`), so a seat is charged exactly while it holds its region.
-    charged: Vec<bool>,
+    /// **What each seat's region is charged to the pool's budget** (`OneBudget(P)`, ABI 50), in whole pages:
+    /// taken at the window that makes or widens the seat's region, after the device's room held the region, and
+    /// given back with the region (`drop_cross`, `release_seat`, `retire_seat`), so a seat is charged exactly
+    /// while it holds its region.
+    charged: Vec<u64>,
     /// The seats' bookkeeping; under `OneBudget(P)` it holds the budget the seats' records are
     /// charged to ([`crate::seats::SeatPool::hold_records_under`]).
     pool: crate::seats::SeatPool,
 }
 
 impl VisionTowerModel {
-    /// Cuts the tower from the sealed image's spans.
+    /// Cuts the tower from the sealed image's spans, which begin at `bases` in `arena`.
     ///
     /// # Errors
-    /// An image that is not a Qwen3-VL tower this engine runs, or a device refusal.
+    /// An image of a tower no engine here runs, or a device refusal.
     pub(crate) fn from_resident(
         device: &MetalDevice,
         metadata: &ResidentMetadata,
-        weights: &[u8],
-        constants: &[u8],
-        seats: usize,
+        (weights, constants): (&[u8], &[u8]),
+        (arena, bases): (&MetalBuffer, (usize, usize)),
+        (seats, exact): (usize, bool),
         budget: Option<u64>,
         (account_cap, owner): (u64, u64),
     ) -> AppleResult<Self> {
-        let parts = parts_of(metadata, weights, constants)?;
         let max_rows = metadata
             .vision
             .as_ref()
             .map_or(0, |vision| vision.max_rows as usize);
-        let engine = VisionEngine::new(device, &parts)?;
+        let (engine, seat_rows) = if metadata.architecture_name
+            == tenta_execution_artifact::NEMOCHONK_VISION_ARCHITECTURE
+        {
+            let engine =
+                crate::nano::NanoTower::of_resident(device, metadata, bases, arena, exact)?;
+            (TowerEngine::Nano(Box::new(engine)), max_rows * MOST_IMAGES)
+        } else {
+            let parts = parts_of(metadata, weights, constants)?;
+            let engine = VisionEngine::new(device, &parts)?;
+            (TowerEngine::Qwen(Box::new(engine)), max_rows)
+        };
         let mut pool = crate::seats::SeatPool::new(
             device,
             1,
@@ -988,32 +1061,50 @@ impl VisionTowerModel {
         Ok(Self {
             engine,
             max_rows,
+            seat_rows,
             seats: (0..seats).map(|_| VisionSeat::default()).collect(),
-            charged: vec![false; seats],
+            charged: vec![0; seats],
             pool,
         })
     }
 
-    /// **The bytes a seat's region is charged** under the pool's budget, in whole pages of it.
+    /// **The bytes the region of a seat's one largest window is charged** under the pool's budget.
     pub(crate) fn seat_record_bytes(&self) -> u64 {
+        self.record_bytes(self.region_bytes())
+    }
+
+    /// What a region of `bytes` is charged, in whole pages of the budget.
+    fn record_bytes(&self, bytes: usize) -> u64 {
         let page = self
             .pool
             .budget()
             .map_or(1, crate::seats::PoolBudget::granule);
-        crate::seats::paged(self.region_bytes().max(16), page)
+        crate::seats::paged(bytes.max(16), page)
     }
 
-    /// **Charges `seat`'s record** to the pool's budget, once (`OneBudget(P)`): `false`, with nothing
+    /// **Charges `seat` up to `record`** to the pool's budget (`OneBudget(P)`): `false`, with nothing
     /// taken, when it does not fit. Without a budget nothing is charged and the answer is `true`.
-    fn charge(&mut self, seat: usize) -> bool {
-        if self.pool.budget().is_none() || self.charged.get(seat).copied().unwrap_or(true) {
+    fn charge(&mut self, seat: usize, record: u64) -> bool {
+        let Some(charged) = self.charged.get_mut(seat) else {
+            return true;
+        };
+        if self.pool.budget().is_none() || *charged >= record {
             return true;
         }
-        if self.pool.hold_record(self.seat_record_bytes()).is_err() {
+        if self.pool.hold_record(record - *charged).is_err() {
             return false;
         }
-        self.charged[seat] = true;
+        *charged = record;
         true
+    }
+
+    /// Gives back what `seat` is charged past `record`.
+    fn release_to(&mut self, seat: usize, record: u64) -> AppleResult<()> {
+        let Some(charged) = self.charged.get_mut(seat).filter(|own| **own > record) else {
+            return Ok(());
+        };
+        let given = std::mem::replace(charged, record) - record;
+        self.pool.release_record(given)
     }
 
     /// **`acquire_seat`**: the lowest id nobody took; `Err(pool)` (the ABI's pool code,
@@ -1034,11 +1125,7 @@ impl VisionTowerModel {
 
     /// **Gives a seat's record back** to the budget (`drop_cross`, and `retire_seat` after it).
     pub(crate) fn release_record(&mut self, seat: usize) -> AppleResult<()> {
-        if self.charged.get(seat).copied().unwrap_or(false) {
-            self.charged[seat] = false;
-            self.pool.release_record(self.seat_record_bytes())?;
-        }
-        Ok(())
+        self.release_to(seat, 0)
     }
 
     /// Tests: the pool's budget figures under `OneBudget(P)`.
@@ -1069,25 +1156,33 @@ impl VisionTowerModel {
         self.seats.len()
     }
 
-    /// The bytes one seat's region holds: `max_rows` rows of half values.
-    pub(crate) const fn region_bytes(&self) -> usize {
-        self.max_rows * self.engine.shape.output_width * 2
+    /// The bytes a window's most rows take: `max_rows` rows of half values.
+    pub(crate) fn region_bytes(&self) -> usize {
+        self.max_rows * self.engine.row_width() * 2
+    }
+
+    /// **The bytes of the region a seat of `rows` rows is given**: Qwen3-VL's its whole region at the first window,
+    /// NemoChonk Nano's what its windows left, for sixteen of them may be the largest.
+    fn region_of(&self, rows: usize) -> usize {
+        match self.engine {
+            TowerEngine::Qwen(_) => self.region_bytes(),
+            TowerEngine::Nano(_) => rows * self.engine.row_width() * 2,
+        }
     }
 
     /// **`get_cross_region`**: rows of the projection's width, several image windows to a region.
     pub(crate) fn cross_region(&self) -> CrossRegionRepr {
-        let shape = &self.engine.shape;
         CrossRegionRepr {
             struct_size: std::mem::size_of::<CrossRegionRepr>(),
             needs_cross: 1,
-            bins: shape.patch_values() as u32,
-            frames: WINDOW_PATCH_CEILING as u32,
+            bins: self.engine.patch_values() as u32,
+            frames: self.engine.most_patches() as u32,
             cross_positions: self.max_rows as u32,
             bytes: self.region_bytes() as u64,
             flags: CROSS_REGION_FLAG_EMBEDDING_ROWS
                 | CROSS_REGION_FLAG_MULTI_WINDOW
                 | CROSS_REGION_FLAG_IMAGE_WINDOWS,
-            row_width: shape.output_width as u32,
+            row_width: self.engine.row_width() as u32,
         }
     }
 
@@ -1109,8 +1204,8 @@ impl VisionTowerModel {
     }
 
     /// The width of a row, which a paired text model's hidden width must equal.
-    pub(crate) const fn row_width(&self) -> usize {
-        self.engine.shape.output_width
+    pub(crate) fn row_width(&self) -> usize {
+        self.engine.row_width()
     }
 
     /// The rows `seat` holds.
@@ -1118,17 +1213,16 @@ impl VisionTowerModel {
         self.seats.get(seat).map_or(0, |held| held.rows)
     }
 
-    /// The patch grid of each window `seat` holds, in call order.
-    pub(crate) fn windows(&self, seat: usize) -> &[(u16, u16)] {
-        self.seats
-            .get(seat)
-            .map_or(&[][..], |held| held.windows.as_slice())
+    /// The rows of each window `seat` holds, in call order.
+    pub(crate) fn windows(&self, seat: usize) -> Vec<WindowGrid> {
+        let held = self.seats.get(seat).into_iter();
+        held.flat_map(|held| held.windows.iter().copied()).collect()
     }
 
     /// The half rows `start..start + count` of `seat`'s region as bytes, `None` past the rows it holds.
     pub(crate) fn row_bytes(&self, seat: usize, start: usize, count: usize) -> Option<&[u8]> {
         let held = self.seats.get(seat)?;
-        let width = self.engine.shape.output_width * 2;
+        let width = self.engine.row_width() * 2;
         if start.checked_add(count)? > held.rows {
             return None;
         }
@@ -1150,11 +1244,12 @@ impl VisionTowerModel {
     pub(crate) fn encode_features(
         &mut self,
         device: &MetalDevice,
+        arena: &MetalBuffer,
         seat: usize,
         window: &FeatureWindowInput<'_>,
     ) -> AppleResult<usize> {
         self.pool.admit(seat)?;
-        let shape = self.engine.shape;
+        let patch_values = self.engine.patch_values();
         if window.flags != FEATURE_WINDOW_FLAG_IMAGE_PATCHES {
             return Err(AppleRefusal::NotComputed(
                 "a vision tower takes image windows only (FLAG_IMAGE_PATCHES): a mel window is \
@@ -1166,9 +1261,9 @@ impl VisionTowerModel {
             usize::from(window.grid_width),
             usize::from(window.grid_height),
         );
-        if window.bins as usize != shape.patch_values()
+        if window.bins as usize != patch_values
             || grid_w * grid_h != window.frames as usize
-            || window.values.len() != grid_w * grid_h * shape.patch_values()
+            || window.values.len() != grid_w * grid_h * patch_values
         {
             return Err(AppleRefusal::NotComputed(format!(
                 "a window of {} patches of {} values on a {grid_w} x {grid_h} grid is not this \
@@ -1177,14 +1272,21 @@ impl VisionTowerModel {
             )));
         }
         let held = self.seats.get(seat).ok_or(AppleRefusal::OutOfRange)?;
-        let added = grid_w * grid_h / (MERGE * MERGE);
-        if held.rows + added > self.max_rows {
+        let grid = self.engine.grid((window.grid_width, window.grid_height));
+        let added = grid.rows();
+        if held.rows + added > self.seat_rows {
             return Err(AppleRefusal::InputRefused(format!(
                 "image-rows-past-the-region: {} rows held and {added} more exceed the {} a seat \
                  holds",
-                held.rows, self.max_rows
+                held.rows, self.seat_rows
             )));
         }
+        let region_bytes = self.region_of(held.rows + added);
+        // a region this window makes, or widens
+        let fresh = held
+            .region
+            .as_ref()
+            .is_none_or(|region| region.byte_len() < region_bytes);
         // **A seat is charged at the window that makes its region** (`OneBudget(P)`): the window is
         // what its region is made for. The device's room is asked first, before the record is charged
         // (the room counts what the ledger backs, so a record charged first was counted twice): a region
@@ -1193,50 +1295,49 @@ impl VisionTowerModel {
         // nothing taken.
         self.pool.recover(|| crate::seats::device_can_give(device));
         let free = || crate::seats::device_can_give(device);
-        let record = self.seat_record_bytes();
-        let fresh = self
-            .seats
-            .get(seat)
-            .is_some_and(|held| held.region.is_none());
+        let before = self.charged.get(seat).copied().unwrap_or(0);
+        let whole = self.record_bytes(region_bytes);
+        let record = whole.saturating_sub(before);
         if fresh
-            && !self.charged.get(seat).copied().unwrap_or(false)
+            && record > 0
             && let Some(can_give) = self.pool.past_device(record, free)
         {
             return Err(self.pool.refuse_map(record, can_give));
         }
-        if !self.charge(seat) {
+        if fresh && !self.charge(seat, whole) {
             return Err(AppleRefusal::BudgetShort {
-                asked: self.seat_record_bytes(),
+                asked: record,
                 free: self.pool.budget().map_or(0, crate::seats::PoolBudget::free),
             });
         }
         self.pool.mark_live(seat);
         let encoded = self
             .engine
-            .encode(device, grid_w, grid_h, window.values)
+            .encode(device, arena, (grid_w, grid_h), window.values)
             .map_err(AppleRefusal::from);
         // a window that made no region keeps no record: a seat is charged while it holds its region
         if encoded.is_err() && fresh {
-            self.release_record(seat)?;
+            self.release_to(seat, before)?;
         }
-        let (rows, _) = encoded?;
-        let width_bytes = shape.output_width * 2;
-        let region_bytes = self.region_bytes();
+        let rows = encoded?;
+        let width_bytes = self.engine.row_width() * 2;
         // **the region a seat's record was charged for, made before anything is written**: when the
         // device refuses it, the record goes back and the budget shrinks (plan 3.5)
-        if self
-            .seats
-            .get(seat)
-            .is_some_and(|held| held.region.is_none())
-        {
+        if fresh {
             match device.allocate_as(self.pool.holding(), region_bytes.max(16)) {
-                Ok(region) => {
+                Ok(mut region) => {
                     if let Some(held) = self.seats.get_mut(seat) {
+                        // the windows before this one stay in front
+                        let stand = held.rows * width_bytes;
+                        if let Some(old) = &held.region {
+                            region.as_bytes_mut()[..stand]
+                                .copy_from_slice(&old.as_bytes()[..stand]);
+                        }
                         held.region = Some(region);
                     }
                 }
                 Err(error) => {
-                    self.release_record(seat)?;
+                    self.release_to(seat, before)?;
                     return self
                         .pool
                         .backed(record, free, Err(AppleRefusal::from(error)));
@@ -1256,7 +1357,7 @@ impl VisionTowerModel {
                     .ok_or(AppleRefusal::OutOfRange)?,
             );
         held.rows += added;
-        held.windows.push((window.grid_width, window.grid_height));
+        held.windows.push(grid);
         Ok(added)
     }
 

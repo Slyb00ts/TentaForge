@@ -11210,6 +11210,8 @@ mod tests {
                 assert!(said.contains(part), "{part}: {said}");
             }
         }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        assert!(runs_tower(Backend::AppleGpu, nano));
     }
 
     /// **Group 26 is asked only of a declaration that makes it present** (S24-12b-i review L4): the

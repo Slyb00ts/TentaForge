@@ -1,6 +1,6 @@
 // =============================================================================
 // File: vision_group32.rs
-// Description: The Qwen3-VL vision tower loaded through the one resident path as a sealed model and run through group 32 on Metal: the cross region it declares, image windows appended to a seat, the rows against the reference tower, the refusals.
+// Description: The Qwen3-VL and the NemoChonk Nano vision tower loaded through the one resident path as sealed models and run through group 32 on Metal: the cross region it declares, image windows appended to a seat, the rows against the reference tower, the refusals.
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu a_sealed_vision_tower -- --ignored --nocapture
 // =============================================================================
 
@@ -12,7 +12,7 @@
 use super::*;
 use tenta_device::plugin::repr::{
     CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
-    CROSS_REGION_FLAG_MULTI_WINDOW, FeatureWindowInput,
+    CROSS_REGION_FLAG_MULTI_WINDOW, FeatureWindowInput, precision_role,
 };
 use tenta_serving::vision_artifact::{VisionArtifact, vision_artifact_from_path};
 use tenta_vision_tower::VisionTower;
@@ -65,12 +65,13 @@ impl Stepping {
     /// **Loads an mmproj as a resident vision tower over `seats` seats** and binds an executable to
     /// it, as the host will.
     /// `budget`: a `POOL_ONE_BUDGET` workspace of `seats` ids under that many bytes, its plan naming
-    /// the one-budget accounting (ABI 50); `None` the whole pool.
+    /// the one-budget accounting (ABI 50); `None` the whole pool. `exact`: the plan `--prompt-precision exact` writes.
     fn open_vision(
         artifact: &VisionArtifact,
         file: &[u8],
         seats: u32,
         budget: Option<u64>,
+        exact: bool,
     ) -> Self {
         let snapshot = artifact.load_snapshot().expect("the snapshot");
         let manifest_bytes = artifact.manifest.encode().expect("encoded");
@@ -145,17 +146,27 @@ impl Stepping {
                 &mut reply,
             )
             .expect("begun");
-        if budget.is_some() {
-            let plan = [tenta_device::plugin::repr::PrecisionRoleRepr::request(
-                tenta_device::plugin::repr::precision_role::POOL_ACCOUNTING,
-                tenta_device::plugin::repr::PrecisionRoleRepr::REQUIRED,
-                tenta_device::plugin::repr::PrecisionRoleRepr::NATIVE,
+        let asked = [
+            (
+                budget.is_some(),
+                precision_role::POOL_ACCOUNTING,
                 [1, 0, 0, 0],
-            )];
-            let mut answers = [tenta_device::plugin::repr::PrecisionRoleRepr::UNWRITTEN];
+            ),
+            (exact, precision_role::PROMPT_ACTIVATION, [0; 4]),
+        ];
+        let plan: Vec<_> = asked
+            .into_iter()
+            .filter(|asked| asked.0)
+            .map(|(_, role, words)| {
+                let [required, native] = [PrecisionRoleRepr::REQUIRED, PrecisionRoleRepr::NATIVE];
+                PrecisionRoleRepr::request(role, required, native, words)
+            })
+            .collect();
+        if !plan.is_empty() {
+            let mut answers = vec![PrecisionRoleRepr::UNWRITTEN; plan.len()];
             adapter
                 .set_precision_plan(pair.load, &context, &plan, &mut answers)
-                .expect("the one-budget accounting");
+                .expect("the plan");
         }
         upload(&mut adapter, pair.load, &context, artifact, file);
         let sealed = adapter
@@ -212,13 +223,24 @@ impl Stepping {
         stepping
     }
 
-    /// One image window appended to `slot`'s region.
+    /// One image window of the Qwen3-VL tower's patches appended to `slot`'s region.
     fn encode_image(&mut self, slot: u32, grid: (u16, u16), patches: &[f32]) -> PluginResult<u64> {
+        self.encode_patches(slot, grid, 768, patches)
+    }
+
+    /// The same of patches of `values`.
+    fn encode_patches(
+        &mut self,
+        slot: u32,
+        grid: (u16, u16),
+        values: u32,
+        patches: &[f32],
+    ) -> PluginResult<u64> {
         let seat = self.seat(slot);
         self.adapter.encode_features(
             self.executable,
             &seat,
-            &FeatureWindowInput::image(grid.0, grid.1, 768, patches),
+            &FeatureWindowInput::image(grid.0, grid.1, values, patches),
         )
     }
 
@@ -235,9 +257,14 @@ impl Stepping {
     }
 }
 
+/// The least of [`cosines`].
 fn cosine(a: &[f32], b: &[f32], width: usize) -> f64 {
-    let mut worst = 1.0_f64;
-    for (x, y) in a.chunks(width).zip(b.chunks(width)) {
+    cosines(a, b, width).into_iter().fold(1.0, f64::min)
+}
+
+/// The cosine of each row of `width` values of `a` with `b`'s.
+fn cosines(a: &[f32], b: &[f32], width: usize) -> Vec<f64> {
+    let row = |(x, y): (&[f32], &[f32])| {
         let (mut dot, mut nx, mut ny) = (0.0_f64, 0.0_f64, 0.0_f64);
         for (p, q) in x.iter().zip(y) {
             let (p, q) = (f64::from(*p), f64::from(*q));
@@ -245,9 +272,9 @@ fn cosine(a: &[f32], b: &[f32], width: usize) -> f64 {
             nx += p * p;
             ny += q * q;
         }
-        worst = worst.min(dot / (nx.sqrt() * ny.sqrt()));
-    }
-    worst
+        dot / (nx.sqrt() * ny.sqrt())
+    };
+    a.chunks(width).zip(b.chunks(width)).map(row).collect()
 }
 
 /// **A sealed vision tower leaves the reference tower's rows through group 32.** Two seats; a seat
@@ -265,7 +292,7 @@ fn a_sealed_vision_tower_leaves_the_rows_of_the_reference_through_group_32() {
     let (artifact, file) = vision_artifact_from_path(&mmproj()).expect("the mmproj artifact");
     let tower = VisionTower::load(mmproj()).expect("the reference tower");
     let width = tower.shape().output_width;
-    let mut stepping = Stepping::open_vision(&artifact, &file, 2, None);
+    let mut stepping = Stepping::open_vision(&artifact, &file, 2, None, false);
     drop(file);
 
     let region = stepping
@@ -368,7 +395,7 @@ fn the_vision_towers_seats_are_records_of_one_budget() {
     let page = crate::platform::page_bytes().expect("a page");
     let record = (4096_u64 * 5120 * 2).next_multiple_of(page);
     let p = 2 * record + record / 2;
-    let mut stepping = Stepping::open_vision(&artifact, &file, 1024, Some(p));
+    let mut stepping = Stepping::open_vision(&artifact, &file, 1024, Some(p), false);
     drop(file);
     let small = reference_patches("patches-128x96.f32");
     records_under_one_budget(&mut stepping, record, p, &mut |stepping, seat| {
@@ -437,4 +464,156 @@ fn the_vision_towers_seats_are_records_of_one_budget() {
         .expect("seat 1 retired");
     assert_eq!(budget_within(model, "everything given back").records, 0);
     assert_eq!(allocated(), 0);
+}
+
+/// The patches of a made-up picture of `across` x `down` patches of 14 pixels: slow waves of colour with a dark frame
+/// across them, normalised as a picture's are.
+fn painted(across: u16, down: u16, phase: f32) -> Vec<f32> {
+    const SIDE: usize = 14;
+    let value = |x: usize, y: usize, channel: usize| {
+        if x % 97 < 6 || y % 61 < 4 {
+            return -1.7;
+        }
+        let (x, y) = (x as f32, y as f32);
+        let wave = (x * 0.021 + phase + channel as f32).sin() * (y * 0.034 - phase).cos();
+        1.6 * wave + 0.2 * ((x * 1.3).sin() + (y * 0.9).cos())
+    };
+    let cells =
+        (0..usize::from(down)).flat_map(|row| (0..usize::from(across)).map(move |at| (at, row)));
+    cells
+        .flat_map(|(at, row)| {
+            (0..3 * SIDE * SIDE).map(move |own| {
+                let (channel, y, x) = (own / (SIDE * SIDE), own / SIDE % SIDE, own % SIDE);
+                value(at * SIDE + x, row * SIDE + y, channel)
+            })
+        })
+        .collect()
+}
+
+/// **NemoChonk Nano's sealed tower leaves the CPU oracle's rows through group 32**, break rows among them. The tower
+/// of a plan with `--prompt-precision exact` (every product in `f32`) answers the oracle's rows; the default, whose
+/// matrix units read a row as two of `FP16`, stands by the exact tower: the median row of every window at cosine 0.99999
+/// or better, none under 0.95 and at most 1 % of a window's under 0.999. The limits of ADR-0016's amendment of
+/// 2026-12-23 are read on real pictures, which the repository does not hold.
+///
+/// Windows run one behind another on one seat. A window's bits are its own on another seat and behind other windows, a
+/// seat gives its region back, and a window of another patch or grid is refused with the seat as it was. This is the
+/// run `model_load::RUN_PROFILES` names for the profile.
+///
+/// **Mutation.** Turn by the column where the row belongs, merge the four patches one behind another, leave out the
+/// break row or read a slice's attention rows from the window's start: a cosine falls or a length is another. Write
+/// zeros for the second part of a row: the least row of 50 x 42 falls to 0.909.
+#[test]
+#[ignore = "reads the Q8_0 mmproj"]
+fn nemochonk_nanos_tower_leaves_the_oracles_rows_through_group_32() {
+    const VALUES: u32 = 588;
+    const WIDTH: usize = 3_072;
+    /// Patches across and down, the rows they leave and whether the oracle reads the window too (the others take it
+    /// minutes).
+    const WINDOWS: [((u16, u16), u64, bool); 5] = [
+        ((6, 2), 3, true),
+        ((10, 6), 17, true),
+        ((20, 20), 109, true),
+        ((40, 30), 314, false),
+        ((50, 42), 545, false),
+    ];
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
+    executor::reset();
+    let path = PathBuf::from(tenta_test_models::path(
+        "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    ));
+    let (artifact, file) = vision_artifact_from_path(&path).expect("the mmproj artifact");
+    let pictures = WINDOWS.map(|((across, down), ..)| painted(across, down, f32::from(across)));
+
+    let mut stepping = Stepping::open_vision(&artifact, &file, 2, None, true);
+    let exact: Vec<Vec<f32>> = WINDOWS
+        .iter()
+        .zip(&pictures)
+        .map(|((grid, rows, _), picture)| {
+            let made = stepping.encode_patches(1, *grid, VALUES, picture);
+            assert_eq!(made.expect("a window"), *rows);
+            let own = stepping.held_rows(1);
+            let dropped = stepping.adapter.drop_cross(&stepping.seat(1));
+            dropped.expect("the region given back");
+            own
+        })
+        .collect();
+    drop(stepping);
+    executor::reset();
+    let read = WINDOWS.iter().zip(&pictures).filter(|(window, _)| window.2);
+    let read: Vec<_> = read
+        .map(|(((across, down), ..), own)| {
+            (usize::from(*across), usize::from(*down), own.as_slice())
+        })
+        .collect();
+    let oracle = tenta_vision_tower::nemochonk_rows(&path, &read).expect("the oracle");
+    for ((own, wanted), (across, down, _)) in exact.iter().zip(&oracle).zip(&read) {
+        let near = cosine(own, wanted, WIDTH);
+        eprintln!("{across} x {down}: the exact tower's least cosine with the oracle {near:.8}");
+        assert!(
+            own.len() == wanted.len() && near > 0.999_99,
+            "{across} x {down}: {near}"
+        );
+    }
+
+    let mut stepping = Stepping::open_vision(&artifact, &file, 2, None, false);
+    drop(file);
+    let region = stepping.adapter.get_cross_region(&stepping.seat(0));
+    let region = region.expect("the region");
+    let told = [
+        region.needs_cross,
+        region.bins,
+        region.frames,
+        region.cross_positions,
+        region.row_width,
+    ];
+    assert_eq!(told, [1, VALUES, 12_100, 3_079, WIDTH as u32]);
+    // refused, and the seat holds nothing
+    assert!(stepping.encode_image(0, (8, 6), &[0.; 48 * 768]).is_err());
+    for (grid, count) in [((7, 6), 42), ((112, 2), 224), ((6, 2), 10)] {
+        let patches = vec![0.; count * VALUES as usize];
+        assert!(stepping.encode_patches(0, grid, VALUES, &patches).is_err());
+    }
+
+    let mut first = 0;
+    for ((window, picture), wanted) in WINDOWS.iter().zip(&pictures).zip(&exact) {
+        let (grid, rows, _) = window;
+        for (slot, place) in [(1, "alone"), (0, "behind others")] {
+            let started = std::time::Instant::now();
+            let made = stepping.encode_patches(slot, *grid, VALUES, picture);
+            assert_eq!(made.expect(place), *rows);
+            eprintln!("{grid:?} {place}: {:?}", started.elapsed());
+        }
+        let (alone, held) = (stepping.held_rows(1), stepping.held_rows(0));
+        assert_eq!(alone.len(), *rows as usize * WIDTH);
+        assert_eq!(wanted.len(), alone.len());
+        let behind = &held[first..];
+        assert_eq!(behind.len(), alone.len());
+        assert!(
+            alone
+                .iter()
+                .zip(behind)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "a window's rows depend on its seat"
+        );
+        first = held.len();
+        let mut near = cosines(&alone, wanted, WIDTH);
+        near.sort_by(f64::total_cmp);
+        let under = near.partition_point(|near| *near < 0.999);
+        let (least, median) = (near[0], near[near.len() / 2]);
+        eprintln!("{grid:?}: least {least:.7}, median {median:.8}, {under} of {rows} under 0.999");
+        assert!(
+            least >= 0.95 && median >= 0.999_99,
+            "{grid:?}: {least} {median}"
+        );
+        assert!(
+            under * 100 <= near.len(),
+            "{grid:?}: {under} rows under 0.999"
+        );
+        let dropped = stepping.adapter.drop_cross(&stepping.seat(1));
+        dropped.expect("the region given back");
+        let left = executor::backend().tower_rows_for_test(&stepping.seat(1));
+        assert!(left.is_none(), "the region is still held");
+    }
 }

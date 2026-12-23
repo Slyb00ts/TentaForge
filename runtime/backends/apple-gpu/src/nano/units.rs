@@ -12,9 +12,11 @@
 //! multipliers, in FP16, the scale apart ([`UnitWeights`]). An MXFP4 block's products stand in the order of its bytes' nibbles
 //! ([`nibble`]). Nothing of it names another row, so a row's bits are its own in every tile.
 
-use crate::device::{MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline};
+use crate::device::{
+    MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
+};
 use crate::error::MetalError;
-use crate::nano_price::{DECODED, EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, WIDE};
+use crate::nano_price::{EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, WIDE, unit_types};
 
 use super::plan::NanoPlace;
 use super::products::NanoTiles;
@@ -65,6 +67,7 @@ impl UnitForm {
     const fn kernel(self) -> Option<&'static str> {
         Some(match (self.code, self.tall, self.listed) {
             (0, 64 | 8, false) => "NanoF32",
+            (1, 64 | 24, false) => "NanoF16",
             (8, 64, _) | (8, 24, false) => "NanoQ8",
             (30, 64 | 24, false) => "NanoBf16",
             (30, 8, false) => "NanoFewBf16",
@@ -132,13 +135,56 @@ pub(super) enum UnitAnswer {
     Activations,
     /// The same, a row's in the order an MXFP4 product reads them.
     Crossed,
+    /// The first of the vision tower's, whose rows are two of FP16 each, the values and 2048 times what their rounding
+    /// left: its sums added to what stands in their place, in `f32`.
+    Added,
+    /// Its sums in FP16.
+    Halves,
+    /// The same, two neighbours turned by their row's place in a picture ([`Beside::Turns`]).
+    Turned,
+    /// Its sums times the SiLU of another matrix's ([`Beside::Gate`]), as two rows of FP16.
+    Gated,
+    /// Its sums, in `f32`.
+    Joined,
+}
+
+/// What an answer of the vision tower's reads besides its matrix and its rows.
+#[derive(Clone, Copy)]
+pub(super) enum Beside<'a> {
+    Nothing,
+    /// (cos, sin) of the first half of a head's pairs at every row of patches, then of the second half at every column;
+    /// and the patches across, the sides of that table, the pairs of a head and the patch of row zero.
+    Turns(&'a MetalBuffer, [usize; 4]),
+    /// The gate's matrix, of the shape and the type of the product's own.
+    Gate(NanoPlace),
 }
 
 impl UnitAnswer {
-    const fn bytes(self) -> usize {
+    /// What a text model's products write.
+    pub(super) const TEXT: [Self; 3] = [Self::Sums, Self::Activations, Self::Crossed];
+    /// What the vision tower's do, and the sums the known question asks for.
+    pub(super) const PICTURE: [Self; 6] = [
+        Self::Sums,
+        Self::Added,
+        Self::Halves,
+        Self::Turned,
+        Self::Gated,
+        Self::Joined,
+    ];
+
+    /// The FP16 rows that hold a row.
+    const fn parts(self) -> usize {
         match self {
-            Self::Sums => 4,
-            Self::Activations | Self::Crossed => 2,
+            Self::Sums | Self::Activations | Self::Crossed => 1,
+            Self::Added | Self::Halves | Self::Turned | Self::Gated | Self::Joined => 2,
+        }
+    }
+
+    /// The bytes of an answer.
+    pub(super) const fn bytes(self) -> usize {
+        match self {
+            Self::Sums | Self::Added | Self::Joined | Self::Gated => 4,
+            Self::Activations | Self::Crossed | Self::Halves | Self::Turned => 2,
         }
     }
 
@@ -160,7 +206,7 @@ pub(super) const fn crossed(part: NanoPlace) -> bool {
 /// One form at its tile heights, the tallest first, by what it writes.
 struct Unit {
     form: UnitForm,
-    tiles: Vec<[MetalPipeline; 3]>,
+    tiles: Vec<Vec<(UnitAnswer, MetalPipeline)>>,
 }
 
 /// The compiled products of one load.
@@ -190,8 +236,8 @@ pub(super) fn tiles_of(rows: usize) -> impl Iterator<Item = (usize, usize, bool)
 }
 
 impl NanoUnits {
-    /// **Compiles the products of `parts`**, each with whether its inputs are listed, **and holds the units to the
-    /// definition** on a known question.
+    /// **Compiles the products of `parts`**, each with whether its inputs are listed, for the `answers` named, **and holds
+    /// the units to the definition** on a known question.
     ///
     /// # Errors
     ///
@@ -199,6 +245,7 @@ impl NanoUnits {
     pub(super) fn compile(
         device: &MetalDevice,
         parts: impl IntoIterator<Item = (NanoPlace, bool)>,
+        answers: &[UnitAnswer],
         books: &NanoTiles,
     ) -> Result<Self, MetalError> {
         let mut forms = Vec::new();
@@ -220,7 +267,7 @@ impl NanoUnits {
             let booked = u32::from(books.book(form.code).is_some());
             let kernel = |&(inputs, threads): &(usize, usize)| {
                 let name = form.function(inputs);
-                let made = |answer: UnitAnswer| {
+                let made = |&answer: &UnitAnswer| {
                     let pipeline =
                         device.pipeline_with(&library, &name, &[answer as u32, booked])?;
                     let maximum = pipeline.max_threads_per_threadgroup();
@@ -230,13 +277,9 @@ impl NanoUnits {
                             maximum,
                         });
                     }
-                    Ok(pipeline)
+                    Ok((answer, pipeline))
                 };
-                Ok::<_, MetalError>([
-                    made(UnitAnswer::Sums)?,
-                    made(UnitAnswer::Activations)?,
-                    made(UnitAnswer::Crossed)?,
-                ])
+                answers.iter().map(made).collect::<Result<_, MetalError>>()
             };
             let tiles = form.tiles().iter().map(kernel).collect::<Result<_, _>>()?;
             Ok::<_, MetalError>(Unit { form, tiles })
@@ -273,9 +316,15 @@ impl NanoUnits {
         let form = Self::admit(part, listed)?;
         let own = self.units.iter().find(|unit| unit.form == form);
         let own = own.and_then(|unit| unit.tiles.get(at).zip(form.tiles().get(at)));
-        let (kernels, &tile) =
-            own.ok_or_else(|| refused(format!("tile {at} of {form:?} was not compiled")))?;
-        Ok((&kernels[answer as usize], form, tile))
+        own.and_then(|(kernels, &tile)| {
+            let kernel = kernels.iter().find(|kernel| kernel.0 == answer)?;
+            Some((&kernel.1, form, tile))
+        })
+        .ok_or_else(|| {
+            refused(format!(
+                "{answer:?} of tile {at} of {form:?} was not compiled"
+            ))
+        })
     }
 
     /// **`part` times `count` of the FP16 rows of `x` from `first` on**, as [`tiles_of`] cuts them, answers behind one
@@ -287,17 +336,36 @@ impl NanoUnits {
     pub(super) fn rows<'a>(
         &'a self,
         stored: UnitMatrix<'a>,
-        (x, y): (&'a MetalBuffer, &'a mut MetalBuffer),
-        (first, count, wide): (usize, usize, bool),
+        (x, y): (MetalView<'a>, &'a mut MetalBuffer),
+        run: (usize, usize, bool),
         answer: UnitAnswer,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let part = stored.part;
+        let whole = y.byte_len();
+        let sides = (x, MetalViewMut::new(y, 0, whole)?);
+        self.pictured(stored, sides, run, answer, Beside::Nothing)
+    }
+
+    /// **The same into a part of a buffer**, an answer that reads something `beside` its matrix and its rows among them.
+    /// The run counts rows of FP16, two of them a row for a picture's answers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rows`], or an answer without what it reads.
+    pub(super) fn pictured<'a>(
+        &'a self,
+        stored: UnitMatrix<'a>,
+        (x, y): (MetalView<'a>, MetalViewMut<'a>),
+        (first, count, wide): (usize, usize, bool),
+        answer: UnitAnswer,
+        beside: Beside<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (part, parts) = (stored.part, answer.parts());
         let (kernel, form, (tall, threads)) = self.unit(part, false, usize::from(!wide), answer)?;
         let tiles = count.div_ceil(tall);
         // a tile reads its whole height
         if count == 0
             || x.byte_len() < (first + tiles * tall) * part.width * 2
-            || y.byte_len() < (first + count) * part.rows * answer.bytes()
+            || y.byte_len() < (first + count) / parts * part.rows * answer.bytes()
             || u32::try_from((first + tiles * tall) * part.width.max(part.rows)).is_err()
         {
             return Err(refused(format!(
@@ -306,17 +374,61 @@ impl NanoUnits {
                 y.byte_len()
             )));
         }
+        if !first.is_multiple_of(parts) || !count.is_multiple_of(parts) {
+            return Err(refused(format!(
+                "{answer:?} of {count} rows from {first} on"
+            )));
+        }
         let words = [part.width, part.rows, first, count].map(|word| word as u32);
-        let bindings = [
+        let mut bindings = vec![
             MetalBinding::ReadAt(part.view(stored.arena)?),
-            MetalBinding::Read(x),
-            MetalBinding::Write(y),
+            MetalBinding::ReadAt(x),
+            MetalBinding::WriteAt(y),
             MetalBinding::Inline(super::words(words)),
         ];
-        let book = stored.book.map(MetalBinding::Read);
+        bindings.extend(stored.book.map(MetalBinding::Read));
+        if !matches!(beside, Beside::Nothing) && stored.book.is_none() {
+            // what stands beside is bound behind the book, and this type has none: nothing reads the place
+            bindings.push(MetalBinding::ReadAt(part.view(stored.arena)?));
+        }
+        match (answer, beside) {
+            (UnitAnswer::Turned, Beside::Turns(table, picture)) => {
+                let [across, sides, pairs, from] = picture;
+                // a head's pairs are whole in a row, and every patch the tiles reach has a place in the table
+                if across == 0
+                    || pairs == 0
+                    || !part.rows.is_multiple_of(2 * pairs)
+                    || across > sides
+                    || (from + (first + count) / parts).div_ceil(across) > sides
+                    || table.byte_len() < sides * pairs * 8
+                {
+                    return Err(refused(format!(
+                        "turns by {picture:?} of {} rows",
+                        part.rows
+                    )));
+                }
+                bindings.push(MetalBinding::Read(table));
+                bindings.push(MetalBinding::Inline(super::words(
+                    picture.map(|word| word as u32),
+                )));
+            }
+            (UnitAnswer::Gated, Beside::Gate(gate)) => {
+                let same = |own: NanoPlace| (own.code, own.width, own.rows, own.stride);
+                super::products::admit(gate).map_err(refused)?;
+                if same(gate) != same(part) {
+                    return Err(refused("a gate of another shape or type".to_owned()));
+                }
+                bindings.push(MetalBinding::ReadAt(gate.view(stored.arena)?));
+            }
+            (UnitAnswer::Turned | UnitAnswer::Gated, _)
+            | (_, Beside::Turns(..) | Beside::Gate(_)) => {
+                return Err(refused(format!("{answer:?} beside something else")));
+            }
+            _ => {}
+        }
         Ok(MetalDispatch::checked(
             kernel,
-            bindings.into_iter().chain(book).collect(),
+            bindings,
             [part.rows.div_ceil(form.tall), tiles, 1],
             [threads, 1, 1],
         ))
@@ -408,8 +520,12 @@ impl NanoUnits {
                 for wide in [true, false] {
                     let mut y = device.allocate(INPUTS * tall * 4)?;
                     let run = (0, INPUTS, wide);
-                    device.run(&[self.rows(own, (&x, &mut y), run, UnitAnswer::Sums)?])?;
+                    let sides = (MetalView::new(&x, 0, x.byte_len())?, &mut y);
+                    device.run(&[self.rows(own, sides, run, UnitAnswer::Sums)?])?;
                     Self::compare(device, &y, &wanted, (form, usize::from(!wide)))?;
+                }
+                if form.tall == 64 && unit.tiles[0].iter().any(|own| own.0 == UnitAnswer::Turned) {
+                    self.answers_a_picture(device, own, &x, &wanted)?;
                 }
                 continue;
             }
@@ -439,6 +555,69 @@ impl NanoUnits {
                     UnitAnswer::Sums,
                 )?])?;
                 Self::compare(device, &y, &wanted, (form, height))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// **The known question as a picture's rows**, two behind one another a row, the units' `sums` over each known: the
+    /// second's over 2048 is added to the first's in one step, to the bit; and one thread holds both answers of a pair,
+    /// which Metal leaves to the device: a pair turned by a right angle is the pair changed about, one of them with its
+    /// sign.
+    fn answers_a_picture(
+        &self,
+        device: &MetalDevice,
+        stored: UnitMatrix<'_>,
+        x: &MetalBuffer,
+        sums: &[f32],
+    ) -> Result<(), MetalError> {
+        let width = stored.part.rows;
+        let pairs = sums.chunks_exact(2 * width);
+        let rows = pairs.len();
+        let wanted: Vec<f32> = pairs
+            .flat_map(|own| (0..width).map(|at| own[width + at].mul_add(1. / 2048., own[at])))
+            .collect();
+        let turns = [0f32, 1.].map(f32::to_le_bytes).concat();
+        let turns = held(device, &turns.repeat(rows * width / 2))?;
+        let picture = Beside::Turns(&turns, [rows, rows, width / 2, 0]);
+        let asked = [
+            (UnitAnswer::Joined, Beside::Nothing),
+            (UnitAnswer::Turned, picture),
+        ];
+        for (at, wide) in [true, false].into_iter().enumerate() {
+            let [joined, turned] = asked.map(|(answer, beside)| {
+                let mut y = device.allocate(rows * width * answer.bytes())?;
+                let whole = y.byte_len();
+                let sides = (
+                    MetalView::new(x, 0, x.byte_len())?,
+                    MetalViewMut::new(&mut y, 0, whole)?,
+                );
+                let run = (0, 2 * rows, wide);
+                device.run(&[self.pictured(stored, sides, run, answer, beside)?])?;
+                Ok::<_, MetalError>(y)
+            });
+            let form = Self::admit(stored.part, false)?;
+            Self::compare(device, &joined?, &wanted, (form, at))?;
+            let turned = turned?;
+            let own = turned.as_bytes().as_chunks::<2>().0.iter();
+            let own = own.map(|&bytes| tenta_quant::fp16_to_f32(u16::from_le_bytes(bytes)));
+            let about = wanted.as_chunks::<2>().0.iter().flat_map(|&[a, b]| [-b, a]);
+            // a half is a sum rounded once
+            let apart = own.zip(about).filter(|(own, wanted)| {
+                let least = f32::from_bits(0x3380_0000);
+                let near = (own - wanted).abs() <= wanted.abs() / 1024. + least;
+                !near && wanted.abs() < 65504.
+            });
+            let count = apart.count();
+            if count > 0 {
+                return Err(MetalError::KernelSelfTest {
+                    device: device.identity().name.clone(),
+                    kernel: NAME,
+                    detail: format!(
+                        "{count} answers of GGUF type {} are not turned with their neighbour",
+                        stored.part.code
+                    ),
+                });
             }
         }
         Ok(())
@@ -524,8 +703,8 @@ impl Draw {
             // an FP16 of one size, either sign's where the format has one
             let half = |word: u32| (0x1400 + (word & 0x0fff) as u16).to_le_bytes();
             match part.code {
-                // values of one size, a BF16's
-                0 | 30 => {
+                // values of one size, a BF16's or an FP16's
+                0 | 1 | 30 => {
                     let size = if part.code == 0 { 4 } else { 2 };
                     for value in own.chunks_exact_mut(size) {
                         let top = &mut value[size - 2..];
@@ -568,7 +747,7 @@ fn run_sum(products: &[f32]) -> f32 {
 
 /// The bytes of `width` columns of a type.
 fn stride(code: u32, width: usize) -> usize {
-    let own = DECODED.iter().find(|own| own.0 == code);
+    let own = unit_types().find(|own| own.0 == code);
     own.map_or(0, |own| width / 256 * own.1)
 }
 
@@ -576,7 +755,7 @@ fn stride(code: u32, width: usize) -> usize {
 const fn unit_of(code: u32) -> (usize, usize) {
     match code {
         8 | 39 => (32, 32),
-        30 => (128, 128),
+        1 | 30 => (128, 128),
         _ => (256, 128),
     }
 }
@@ -591,7 +770,7 @@ pub(super) struct UnitWeights {
 impl UnitWeights {
     pub(super) fn of(code: u32) -> Result<Self, MetalError> {
         let lanes = match code {
-            0 | 8 | 30 | 39 => Vec::new(),
+            0 | 1 | 8 | 30 | 39 => Vec::new(),
             _ => {
                 let registry = tenta_quant::NumericRegistry::with_standard_formats()
                     .map_err(|error| refused(format!("the numeric registry: {error}")))?;
@@ -642,6 +821,7 @@ impl UnitWeights {
                 };
                 (1., super::floats(unit).into_iter().map(narrow).collect())
             }
+            1 => (1., (0..unit.len()).step_by(2).map(half).collect()),
             30 => (1., super::embed::widened(unit)),
             8 => {
                 let codes = unit[2..].iter().map(|&code| f32::from(code as i8));

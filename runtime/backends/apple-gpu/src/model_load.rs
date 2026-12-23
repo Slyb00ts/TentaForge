@@ -137,6 +137,16 @@ pub(crate) const VOICE_PROFILE: &str = "piper-vits";
 /// schedule class: BF16 row-major planes (destination code 1) and F32 constants.
 pub(crate) const TOWER_PROFILE: &str = "qwen3vl-vision-tower";
 
+/// NemoChonk Nano's vision tower (ADR-0016 amendment of 2026-12-23), kind 20, on the speech schedule class: every
+/// matrix in its file's encoding and F32 constants.
+use tenta_execution_artifact::NEMOCHONK_VISION_PROFILE_NAME as NANO_TOWER_PROFILE;
+
+/// Whether `code` is an encoding NemoChonk Nano's tower keeps a tensor in whose GGUF type its products read.
+fn nano_tower_reads(code: u32) -> bool {
+    crate::nano_price::unit_types()
+        .any(|own| tenta_execution_artifact::nemochonk_vision_encoding(own.0) == Some(code))
+}
+
 /// The destination code of a half-precision row-major plane.
 const HALF_DESTINATION: u32 = 2;
 
@@ -174,6 +184,7 @@ fn kernel_for_profile(profile: &str, code: u32) -> bool {
         || (profile == QWEN3_DENSE_PROFILE
             && code == tenta_core_types::encoding_code::BF16_RESIDENT)
         || (profile == TOWER_PROFILE && code == tenta_execution_artifact::VISION_PLANE_ENCODING)
+        || (profile == NANO_TOWER_PROFILE && nano_tower_reads(code))
         || (profile == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
             && VOX_DESTINATIONS.contains(&code))
         || computes(code)
@@ -211,7 +222,7 @@ fn fp_profile_bits(
 /// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
 /// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
 /// a profile of that kind is refused by name until a run of it is recorded here.
-pub(crate) const RUN_PROFILES: [(&str, &str); 17] = [
+pub(crate) const RUN_PROFILES: [(&str, &str); 18] = [
     (
         tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME,
         "device_tests::stream_engine::qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program",
@@ -259,6 +270,10 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 17] = [
     (
         TOWER_PROFILE,
         "real_model_tests::a_sealed_vision_tower_leaves_the_rows_of_the_reference_through_group_32",
+    ),
+    (
+        NANO_TOWER_PROFILE,
+        "real_model_tests::vision_group32::nemochonk_nanos_tower_leaves_the_oracles_rows_through_group_32",
     ),
     (
         tenta_execution_artifact::POST_NORM_PROFILE_NAME,
@@ -443,6 +458,8 @@ pub(crate) fn computed_profile(
                 && !(profile.name == TOWER_PROFILE
                     && format.destination_encoding
                         == tenta_execution_artifact::VISION_PLANE_ENCODING)
+                && !(profile.name == NANO_TOWER_PROFILE
+                    && nano_tower_reads(format.destination_encoding))
                 && !(profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME
                     && VOX_DESTINATIONS.contains(&format.destination_encoding))
             {
@@ -456,7 +473,7 @@ pub(crate) fn computed_profile(
     }
     let speech = profile.name == SPEECH_PROFILE;
     let voice = profile.name == VOICE_PROFILE;
-    let vision = profile.name == TOWER_PROFILE;
+    let vision = matches!(profile.name, TOWER_PROFILE | NANO_TOWER_PROFILE);
     let patches = profile.name == tenta_execution_artifact::VOXCPM2_PROFILE_NAME;
     if !speech
         && !voice
@@ -497,7 +514,9 @@ pub(crate) fn capability_row(
     let qwen3 = profile.name == QWEN3_DENSE_PROFILE;
     let fp4_profile = FP_PROFILES.contains(&profile.name);
     let vision = profile.name == TOWER_PROFILE;
-    let speech = profile.name == SPEECH_PROFILE || vision;
+    // NemoChonk Nano's tower keeps each matrix in its file's encoding: its row names every one its files store
+    let nano_tower = profile.name == NANO_TOWER_PROFILE;
+    let speech = profile.name == SPEECH_PROFILE || vision || nano_tower;
     let voice = profile.name == VOICE_PROFILE;
     // the post-norm cross-encoder (kind 15) stores every value F32 and runs the mixed class
     let post_norm = profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME;
@@ -522,6 +541,8 @@ pub(crate) fn capability_row(
             1 << 0
         } else if vision {
             (1 << 0) | (1 << tenta_execution_artifact::VISION_PLANE_ENCODING)
+        } else if nano_tower {
+            fp_profile_bits(profile)?.0
         } else if speech {
             (1 << 0) | (1 << HALF_DESTINATION)
         } else if encoder {
@@ -563,6 +584,8 @@ pub(crate) fn capability_row(
                 - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
             words[code as usize / 64] |= 1 << (code % 64);
             words
+        } else if nano_tower {
+            fp_profile_bits(profile)?.1
         } else if encoder || speech || voice || post_norm {
             [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
         } else if fp4_profile || gemma4 || glimmer || stream || patches || nano {

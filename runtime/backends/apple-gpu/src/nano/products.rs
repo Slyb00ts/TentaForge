@@ -15,7 +15,7 @@ use crate::device::{
     MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
 };
 use crate::error::MetalError;
-use crate::nano_price::{BOOKED, DECODED, EXPERTS, ROUTE_PICKS, TILE_WORDS};
+use crate::nano_price::{BOOKED, EXPERTS, ROUTE_PICKS, TILE_WORDS, unit_types};
 
 use super::plan::NanoPlace;
 
@@ -42,8 +42,7 @@ fn refused(reason: String) -> MetalError {
 
 /// Whether a product can read `part` where it lies.
 pub(super) fn admit(part: NanoPlace) -> Result<(), String> {
-    let &(_, unit, align) = DECODED
-        .iter()
+    let &(_, unit, align) = unit_types()
         .find(|(code, ..)| *code == part.code)
         .ok_or_else(|| format!("no product decodes GGUF type {}", part.code))?;
     if part.width == 0 || !part.width.is_multiple_of(256) {

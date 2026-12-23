@@ -23,6 +23,7 @@ mod plan;
 mod products;
 mod rows;
 mod sparse;
+mod tower;
 mod turns;
 #[cfg(test)]
 mod turns_device_tests;
@@ -33,6 +34,7 @@ use std::ops::Range;
 use tenta_device::plugin::refusal::RefusalClass;
 use tenta_device::plugin::repr::{RefusalReasonRepr, SeatAcquireRepr};
 use tenta_execution_artifact::ResidentMetadata;
+use tenta_schedule::image_rows::ImageCursor;
 use tenta_schedule::nemochonk::{Crew, prompt_cuts};
 
 use crate::device::{MetalBuffer, MetalDevice};
@@ -48,12 +50,14 @@ use crate::refusal::{AppleRefusal, AppleResult};
 use crate::seats::{RecordRoom, SeatPool};
 
 use embed::Embedding;
+pub(crate) use embed::Starts;
 use on_device::NanoOnDevice;
 use pass::{Asked, NanoHeld, Parts, Stop};
 use plan::NanoPlan;
 use products::NanoTiles;
 use rows::NanoRows;
 use sparse::Codes;
+pub(crate) use tower::NanoTower;
 use turns::RowKind;
 
 /// The blocks of sixteen positions the host counts, in an extent.
@@ -105,6 +109,8 @@ struct Seat {
     /// Positions whose extents stay through a cut.
     promised: usize,
     standing: Standing,
+    /// What its prompt took of its tower seat's rows.
+    images: ImageCursor,
 }
 
 /// The passes `first..end` runs in, each up to the next multiple of `rows`.
@@ -424,6 +430,7 @@ impl NanoEngine {
         }
         own.written = false;
         own.standing = Standing::Whole;
+        own.images = ImageCursor::default();
         self.pool.set_held(seat, 0);
     }
 
@@ -572,6 +579,13 @@ impl NanoEngine {
 
     // ---- steps -----------------------------------------------------------------------------------
 
+    /// What `seat`'s prompt has taken of its tower seat's rows.
+    pub(crate) fn image_cursor(&self, seat: usize) -> ImageCursor {
+        self.seats
+            .get(seat)
+            .map_or_else(ImageCursor::default, |own| own.images)
+    }
+
     /// **Admits `tokens` on `seat` from `first` on** and holds the records they are written to. A refusal leaves the
     /// seat's rows as they were.
     fn admit_run(
@@ -617,13 +631,13 @@ impl NanoEngine {
         arena: &MetalBuffer,
         seat: usize,
         first: usize,
-        tokens: &[u32],
+        starts: Starts<'_>,
         head: bool,
     ) -> AppleResult<Option<Vec<f32>>> {
         if first == 0 {
             self.restart(seat);
         }
-        let end = first + tokens.len();
+        let end = first + starts.tokens.len();
         let mut seconds = 0.;
         let kind = if self.prompt_rows {
             RowKind::Prompt
@@ -653,12 +667,13 @@ impl NanoEngine {
                 rows: cut.len(),
                 head: head && cut.end == end,
             };
-            let rows = &tokens[cut.start - first..cut.end - first];
+            let span = cut.start - first..cut.end - first;
             let streams = match passes {
                 Passes::Exact(room) => room[slot::STREAMS].as_bytes_mut(),
                 Passes::OnDevice(own) => own.streams(),
             };
-            let started = embedding.start_streams(arena.as_bytes(), rows, streams, &Workers);
+            let started =
+                embedding.start_streams(arena.as_bytes(), starts, span, streams, &Workers);
             let held = NanoHeld {
                 state: &mut own.state,
                 extents: &mut own.extents,
@@ -683,6 +698,9 @@ impl NanoEngine {
                 Err(Stop::Refused(refusal)) => return Err(refusal),
             }
         }
+        if let Some(images) = starts.images {
+            self.seats[seat].images = images.plan.after;
+        }
         self.pool.set_held(seat, end);
         self.pool.set_occupancy(seat, seconds);
         Ok(head.then(|| self.answered(seat)))
@@ -702,20 +720,24 @@ impl NanoEngine {
         row
     }
 
-    /// **One step of `seat` from `first`**: a prompt chunk's rows or decode rows, and the answer of the last one.
+    /// **One step of `seat` from `first`**: a prompt chunk's rows, image rows among them, or decode rows, and the answer
+    /// of the last one. An image's rows are cut into passes as any others.
     pub(crate) fn step_from(
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
         seat: usize,
         first: usize,
-        tokens: &[u32],
+        starts: Starts<'_>,
         pick: Pick,
     ) -> AppleResult<PassAnswers> {
-        self.admit_run(device, seat, first, tokens)?;
+        if !starts.whole() {
+            return Err(AppleRefusal::OutOfRange);
+        }
+        self.admit_run(device, seat, first, starts.tokens)?;
         let head = !Pick::none_answered(&[pick]);
         crate::platform::count_headless(!head);
-        let row = self.run(device, arena, seat, first, tokens, head)?;
+        let row = self.run(device, arena, seat, first, starts, head)?;
         Ok(PassAnswers::picked_on_the_host(
             &row.unwrap_or_default(),
             VOCABULARY,
@@ -737,7 +759,11 @@ impl NanoEngine {
         }
         let mut rows = Vec::new();
         for (at, &(seat, first, token)) in steps.iter().enumerate() {
-            match self.run(device, arena, seat, first, &[token], true) {
+            let starts = Starts {
+                tokens: &[token],
+                images: None,
+            };
+            match self.run(device, arena, seat, first, starts, true) {
                 Ok(row) => rows.extend(row.unwrap_or_default()),
                 Err(refusal) => {
                     // the call commits nothing, and the seats before this one have moved

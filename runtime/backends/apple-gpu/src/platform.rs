@@ -821,23 +821,34 @@ mod imp {
                 .map_err(Into::into)
         }
 
-        /// **Cuts the engine of a resident vision tower** (ADR-0016 amendment of 2026-11-01): the
-        /// planes are read from the weights span and the vectors from the constants.
+        /// **Cuts the engine of a resident vision tower** (ADR-0016 amendments of 2026-11-01 and 2026-12-23): its
+        /// matrices are read from the weights span and its vectors from the constants, each `(offset, length)` in the
+        /// sealed arena. `seats_exact` are its seats and whether the operator asked the exact products.
         pub(crate) fn cut_vision(
             device: &PlatformDevice,
             metadata: &tenta_execution_artifact::ResidentMetadata,
-            weights: &[u8],
-            constants: &[u8],
-            seats: usize,
+            [weights, constants]: [(usize, usize); 2],
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seats_exact: (usize, bool),
             budget: Option<u64>,
             account: (u64, u64),
         ) -> crate::refusal::AppleResult<Self> {
+            if arena.stream().is_some() {
+                return Err(crate::refusal::AppleRefusal::StreamedEngine(
+                    crate::refusal::STREAMED_TOWER,
+                ));
+            }
+            let bytes = |(offset, length): (usize, usize)| {
+                arena
+                    .bytes(offset as u64, length as u64)
+                    .ok_or(crate::refusal::AppleRefusal::OutOfRange)
+            };
             crate::vision::VisionTowerModel::from_resident(
                 device.metal(),
                 metadata,
-                weights,
-                constants,
-                seats,
+                (bytes(weights)?, bytes(constants)?),
+                (arena.resident().metal(), (weights.0, constants.0)),
+                seats_exact,
                 budget,
                 account,
             )
@@ -1183,7 +1194,11 @@ mod imp {
                         super::PassAnswers::picked_on_the_host(&row, vocabulary, &[pick])
                     }),
                 Self::Nano(engine) => {
-                    engine.step_from(device.metal(), view.resident, seat, first, tokens, pick)
+                    let starts = crate::nano::Starts {
+                        tokens,
+                        images: None,
+                    };
+                    engine.step_from(device.metal(), view.resident, seat, first, starts, pick)
                 }
                 Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
@@ -1717,7 +1732,9 @@ mod imp {
                         window.values,
                     )
                 }
-                Self::Vision(engine) => engine.encode_features(device.metal(), seat, window),
+                Self::Vision(engine) => {
+                    engine.encode_features(device.metal(), view.resident, seat, window)
+                }
                 Self::Dense(_)
                 | Self::Hybrid(_)
                 | Self::Encoder(_)
@@ -1752,23 +1769,30 @@ mod imp {
         }
 
         /// **The image side of a text model** (ABI 38): what a prompt call takes of its tower seat.
-        /// The hidden width of a hybrid model whose vocabulary holds the image placeholder.
-        pub(crate) fn image_width(&self) -> Option<usize> {
+        /// The hidden width, and the token a prompt writes for a row, of a hybrid model whose vocabulary holds that
+        /// token, or of NemoChonk Nano.
+        pub(crate) fn image_side(&self) -> Option<(usize, u32)> {
+            use tenta_schedule::image_rows::{NEMOCHONK_IMAGE_PAD_TOKEN, QWEN35_IMAGE_PAD_TOKEN};
             match self {
-                Self::Hybrid(engine)
-                    if (tenta_schedule::image_rows::QWEN35_IMAGE_PAD_TOKEN as usize)
-                        < engine.vocabulary() =>
-                {
-                    Some(engine.hidden_width())
+                Self::Hybrid(engine) if (QWEN35_IMAGE_PAD_TOKEN as usize) < engine.vocabulary() => {
+                    Some((engine.hidden_width(), QWEN35_IMAGE_PAD_TOKEN))
                 }
+                Self::Nano(_) => Some((crate::nano_price::MODEL_WIDTH, NEMOCHONK_IMAGE_PAD_TOKEN)),
                 _ => None,
             }
+        }
+
+        /// **Whether an image row goes through any pass a text row does**, so a prompt that carries some is cut into
+        /// passes as one that carries none.
+        pub(crate) const fn images_ride_any_pass(&self) -> bool {
+            matches!(self, Self::Nano(_))
         }
 
         /// What `seat`'s prompt has taken of its tower seat's rows.
         pub(crate) fn image_cursor(&self, seat: usize) -> tenta_schedule::image_rows::ImageCursor {
             match self {
                 Self::Hybrid(engine) => engine.image_cursor(seat),
+                Self::Nano(engine) => engine.image_cursor(seat),
                 _ => tenta_schedule::image_rows::ImageCursor::default(),
             }
         }
@@ -1781,21 +1805,13 @@ mod imp {
             }
         }
 
-        /// The rows `seat` of a tower holds and the grid of each window (merged), `None` for a
-        /// model that is not a tower.
+        /// The rows `seat` of a tower holds and those of each window, `None` for a model that is not a tower.
         pub(crate) fn tower_windows(
             &self,
             seat: usize,
         ) -> Option<(usize, Vec<tenta_schedule::image_rows::WindowGrid>)> {
             match self {
-                Self::Vision(engine) => Some((
-                    engine.rows_held(seat),
-                    engine
-                        .windows(seat)
-                        .iter()
-                        .map(|(w, h)| tenta_schedule::image_rows::WindowGrid::of_patches(*w, *h))
-                        .collect(),
-                )),
+                Self::Vision(engine) => Some((engine.rows_held(seat), engine.windows(seat))),
                 _ => None,
             }
         }
@@ -1859,7 +1875,7 @@ mod imp {
             Ok(())
         }
 
-        /// [`Self::step_from`] with the image rows of a prompt call (a hybrid model only).
+        /// [`Self::step_from`] with the image rows of a prompt call (a hybrid model or NemoChonk Nano).
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn step_from_images(
             &mut self,
@@ -1884,6 +1900,13 @@ mod imp {
                     Some(images),
                     pick,
                 ),
+                Self::Nano(engine) => {
+                    let starts = crate::nano::Starts {
+                        tokens,
+                        images: Some(images),
+                    };
+                    engine.step_from(device.metal(), view.resident, seat, first, starts, pick)
+                }
                 _ => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this model takes no image rows",
                 )),
@@ -4210,9 +4233,9 @@ mod imp {
         pub(crate) fn cut_vision(
             device: &PlatformDevice,
             _metadata: &tenta_execution_artifact::ResidentMetadata,
-            _weights: &[u8],
-            _constants: &[u8],
-            _seats: usize,
+            _spans: [(usize, usize); 2],
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seats_exact: (usize, bool),
             _budget: Option<u64>,
             _account: (u64, u64),
         ) -> crate::refusal::AppleResult<Self> {
@@ -4311,7 +4334,10 @@ mod imp {
             match *self {}
         }
 
-        pub(crate) fn image_width(&self) -> Option<usize> {
+        pub(crate) fn image_side(&self) -> Option<(usize, u32)> {
+            match *self {}
+        }
+        pub(crate) const fn images_ride_any_pass(&self) -> bool {
             match *self {}
         }
         pub(crate) fn image_cursor(&self, _seat: usize) -> tenta_schedule::image_rows::ImageCursor {

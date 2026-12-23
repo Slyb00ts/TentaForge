@@ -3630,22 +3630,21 @@ fn cut_engine(
             chained: chained_words::ModelChains::default(),
         });
     }
-    // **A vision tower** (kind 10) is cut from its planes and vectors by source name; its seats are
+    // **A vision tower** (kinds 10 and 20) is cut from its planes and vectors by source name; its seats are
     // the policy's and carry no window of positions.
     if model.metadata.vision.is_some() {
-        let weights = model
-            .arena
-            .bytes(weights_base as u64, weights_length as u64)
-            .ok_or(AppleRefusal::OutOfRange)?;
         let seats = usize::try_from(policy.seats).map_err(|_| AppleRefusal::OutOfRange)?;
         return Ok(EngineRecord {
             engine: with_prompt_int8(
                 PlatformEngine::cut_vision(
                     device,
                     &model.metadata,
-                    weights,
-                    constants,
-                    seats,
+                    [
+                        (weights_base, weights_length),
+                        (constants_base, constants_length),
+                    ],
+                    &model.arena,
+                    (seats, model.precision.prompt_exact),
                     (placement::pool_mode(policy) == placement::PoolMode::OneBudget)
                         .then_some(policy.pool_value),
                     (model.precision.account_cap, owner),

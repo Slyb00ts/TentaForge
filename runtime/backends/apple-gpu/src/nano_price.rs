@@ -305,6 +305,15 @@ pub(crate) const DECODED: [(u32, usize, usize); 14] = [
     (23, 136, 2),
 ];
 
+/// The types that a matrix unit alone reads, as [`DECODED`] states a row: `F16`, which the vision tower's files have
+/// and a text model's never.
+const UNIT_ALONE: [(u32, usize, usize); 1] = [(1, 512, 2)];
+
+/// The rows of [`DECODED`] and [`UNIT_ALONE`]: every type a product of the tower reads.
+pub(crate) fn unit_types() -> impl Iterator<Item = &'static (u32, usize, usize)> {
+    DECODED.iter().chain(&UNIT_ALONE)
+}
+
 /// Lane descriptions, sign masks and literal bytes for each IQ format.
 /// The loader and the placement ledger reserve identical independent buffers.
 pub(crate) const BOOKED: [(u32, usize); 7] = [
