@@ -1118,24 +1118,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
         let vision = sealed.metadata.vision.as_ref().ok_or_else(|| {
             NvidiaRefusal::NotComputed("a vision tower model carries the vision block".to_owned())
         })?;
-        if vision.spatial_merge != 2 || vision.channels != 3 {
-            return Err(NvidiaRefusal::NotComputed(
-                "the NVIDIA tower merges 2 x 2 patches of 3 channels".to_owned(),
-            ));
-        }
-        let width = |value: u32| value as usize;
-        let shape = crate::vision::NvidiaVisionShape {
-            hidden: width(vision.hidden),
-            heads: width(vision.heads),
-            ffn: width(vision.feed_forward),
-            blocks: width(vision.blocks),
-            patch_values: width(vision.patch_values()),
-            position_side: width(vision.position_side),
-            projection: width(vision.projection),
-            epsilon: f32::from_bits(vision.epsilon_bits),
-            rope_theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
-            max_rows: width(vision.max_rows),
-        };
+        let shape = crate::vision::NvidiaVisionShape::of(vision).map_err(not_computed)?;
         let max_patches = usize::try_from(vision.max_patches()).map_err(|_| {
             NvidiaRefusal::NotComputed("the tower's window is past the host".into())
         })?;

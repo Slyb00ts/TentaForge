@@ -78,6 +78,61 @@ pub struct NvidiaVisionShape {
 }
 
 impl NvidiaVisionShape {
+    /// The geometry a tower's resident metadata names.
+    ///
+    /// # Errors
+    /// A merge or a patch this tower does not read.
+    pub(crate) fn of(vision: &tenta_execution_artifact::VisionMetadata) -> R<Self> {
+        if vision.spatial_merge as usize != PATCH_MERGE || vision.channels != 3 {
+            return Err(EngineError(
+                "the NVIDIA tower merges 2 x 2 patches of 3 channels".into(),
+            ));
+        }
+        let width = |value: u32| value as usize;
+        Ok(Self {
+            hidden: width(vision.hidden),
+            heads: width(vision.heads),
+            ffn: width(vision.feed_forward),
+            blocks: width(vision.blocks),
+            patch_values: width(vision.patch_values()),
+            position_side: width(vision.position_side),
+            projection: width(vision.projection),
+            epsilon: f32::from_bits(vision.epsilon_bits),
+            rope_theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
+            max_rows: width(vision.max_rows),
+        })
+    }
+
+    /// **The bytes of every weight buffer the cut allocates**, each as it is asked for: what the pricing word answers
+    /// before a load, and the build's own count holds it to (`engine::held`).
+    pub(crate) fn weight_sizes(&self) -> Vec<u64> {
+        let (hidden, merged) = (self.hidden, PATCH_MERGE * PATCH_MERGE * self.hidden);
+        let product = |rows: usize, columns: usize| {
+            [
+                f16_gemm::f16_tile_major_bytes(rows, columns) as u64,
+                rows as u64 * 4,
+            ]
+        };
+        let norm = [hidden as u64 * 4; 2];
+        let block = [
+            norm,
+            product(3 * hidden, hidden),
+            product(hidden, hidden),
+            norm,
+            product(self.ffn_padded(), hidden),
+            product(hidden, self.ffn_padded()),
+        ];
+        let table = (self.position_side * self.position_side * hidden) as u64 * 4;
+        product(hidden, self.patch_values)
+            .into_iter()
+            .chain([table])
+            .chain((0..self.blocks).flat_map(|_| block.into_iter().flatten()))
+            .chain(norm)
+            .chain(product(merged, merged))
+            .chain(product(self.projection, merged))
+            .collect()
+    }
+
     /// The channels of one head.
     #[must_use]
     pub const fn head_dim(&self) -> usize {
@@ -150,7 +205,11 @@ impl NvidiaVisionShape {
     /// The device bytes the window buffers take for windows of up to `max_patches` patches.
     #[must_use]
     pub fn scratch_bytes(&self, max_patches: usize) -> u64 {
-        scratch_bytes_for(
+        self.window_sizes(max_patches).into_iter().sum()
+    }
+
+    fn window_sizes(&self, max_patches: usize) -> [u64; WINDOW_BUFFERS] {
+        window_buffer_sizes(
             self.hidden,
             self.heads,
             self.ffn,
@@ -158,11 +217,55 @@ impl NvidiaVisionShape {
             max_patches,
         )
     }
+
+    /// **The bytes of every step buffer the cut allocates but the region pool**: a window's buffers and its block table.
+    pub(crate) fn step_sizes(&self, max_patches: usize) -> Vec<u64> {
+        self.window_sizes(max_patches)
+            .into_iter()
+            .chain([self.table_bytes()])
+            .collect()
+    }
+
+    /// The bytes of one window's block table.
+    const fn table_bytes(&self) -> u64 {
+        4 * (self.region_blocks_per_seat() as u64 + 2)
+    }
 }
 
-/// The device bytes the window buffers of a tower of this geometry take for windows of up to `max_patches` patches: the
-/// residual stream, the wide `f32` products, a product's half input, the three attention planes and their output, and the
-/// per-patch position and rotary records.
+/// The buffers of a window ([`Scratch`]).
+const WINDOW_BUFFERS: usize = 11;
+
+/// **The device bytes of each window buffer of a tower of this geometry**, for windows of up to `max_patches` patches, in
+/// [`Scratch`]'s order: the residual stream, the wide `f32` products, a product's half input, the activation's half
+/// output, the query, key and value planes, their attention's output, and the per-patch position, grid and rotary records.
+fn window_buffer_sizes(
+    hidden: usize,
+    heads: usize,
+    ffn: usize,
+    patch_values: usize,
+    max_patches: usize,
+) -> [u64; WINDOW_BUFFERS] {
+    let n = max_patches as u64;
+    let ffn_padded = ffn.div_ceil(32) * 32;
+    let tile = n.min(WINDOW_TILE_CAPACITY as u64);
+    let plane = n * (heads * HEAD_PADDED) as u64 * 2;
+    let pairs = hidden.checked_div(heads).unwrap_or(0) / 4;
+    [
+        n * hidden as u64 * 4,
+        tile * ffn_padded.max(3 * hidden).max(patch_values) as u64 * 4,
+        tile * hidden.max(patch_values) as u64 * 2,
+        tile * ffn_padded.max(hidden) as u64 * 2,
+        plane,
+        plane,
+        plane,
+        2 * plane,
+        n * 24,
+        n * 8,
+        n * pairs as u64 * 8,
+    ]
+}
+
+/// The device bytes [`window_buffer_sizes`] names together.
 #[must_use]
 pub fn scratch_bytes_for(
     hidden: usize,
@@ -171,17 +274,9 @@ pub fn scratch_bytes_for(
     patch_values: usize,
     max_patches: usize,
 ) -> u64 {
-    let n = max_patches as u64;
-    let ffn_padded = ffn.div_ceil(32) * 32;
-    let tile = n.min(WINDOW_TILE_CAPACITY as u64);
-    let big = tile * ffn_padded.max(3 * hidden).max(patch_values) as u64 * 4;
-    let half = tile * hidden.max(patch_values) as u64 * 2;
-    let activated = tile * ffn_padded.max(hidden) as u64 * 2;
-    let planes = 3 * n * (heads * HEAD_PADDED) as u64 * 2;
-    let attended = n * (heads * HEAD_PADDED) as u64 * 4;
-    let stream = n * hidden as u64 * 4;
-    let records = n * (24 + 8) + n * (hidden / heads / 4) as u64 * 8;
-    big + half + activated + planes + attended + stream + records
+    window_buffer_sizes(hidden, heads, ffn, patch_values, max_patches)
+        .into_iter()
+        .sum()
 }
 
 /// The rows of a window each row-independent stage takes at a time.
@@ -788,23 +883,33 @@ impl NvidiaVisionEngine {
             merged,
         )?;
 
-        let n = max_patches;
-        let big_columns = ffn_padded.max(3 * hidden).max(shape.patch_values);
-        let half_columns = hidden.max(shape.patch_values);
-        let tile = n.min(WINDOW_TILE_CAPACITY);
-        let pair_count = shape.head_dim() / 4;
+        // (the list the pricing word answers from)
+        let [
+            x,
+            big,
+            half,
+            activated,
+            q,
+            k,
+            v,
+            attended,
+            pos_coords,
+            grid_coords,
+            cs,
+        ] = shape.window_sizes(max_patches);
+        let zeros = |bytes: u64| held::step_zeros(card, usize::try_from(bytes).map_err(fail)?);
         let scratch = Scratch {
-            x: held::step_zeros(card, n * hidden * 4)?,
-            big: held::step_zeros(card, tile * big_columns * 4)?,
-            half: held::step_zeros(card, tile * half_columns * 2)?,
-            activated: held::step_zeros(card, tile * ffn_padded.max(hidden) * 2)?,
-            q: held::step_zeros(card, n * shape.heads * HEAD_PADDED * 2)?,
-            k: held::step_zeros(card, n * shape.heads * HEAD_PADDED * 2)?,
-            v: held::step_zeros(card, n * shape.heads * HEAD_PADDED * 2)?,
-            attended: held::step_zeros(card, n * shape.heads * HEAD_PADDED * 4)?,
-            pos_coords: held::step_zeros(card, n * 24)?,
-            grid_coords: held::step_zeros(card, n * 8)?,
-            cs: held::step_zeros(card, n * pair_count * 8)?,
+            x: zeros(x)?,
+            big: zeros(big)?,
+            half: zeros(half)?,
+            activated: zeros(activated)?,
+            q: zeros(q)?,
+            k: zeros(k)?,
+            v: zeros(v)?,
+            attended: zeros(attended)?,
+            pos_coords: zeros(pos_coords)?,
+            grid_coords: zeros(grid_coords)?,
+            cs: zeros(cs)?,
         };
         let before_seat_caches = steps_held.taken();
         let region = held::step_zeros(
@@ -813,7 +918,7 @@ impl NvidiaVisionEngine {
         )?;
         let seat_caches_held = steps_held.taken() - before_seat_caches;
         // one window's block table, rewritten a window: scratch, not a seat's
-        let table_d = held::step_zeros(card, 4 * (shape.region_blocks_per_seat() + 2))?;
+        let table_d = zeros(shape.table_bytes())?;
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);

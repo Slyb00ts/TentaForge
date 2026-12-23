@@ -18851,6 +18851,7 @@ fn seal_served(
     {
         let without_the_pool = ledger
             .on_card_total
+            .saturating_add(memory_ceiling::tower_held_on(card))
             .saturating_sub(memory_ceiling::pool_held_on(card));
         println!("{}", parts.line(card, without_the_pool));
     }
@@ -18865,8 +18866,10 @@ fn seal_served(
         // of 078bcfdc6, its second High): printed beside the figure, inside it
         let prepared = memory_ceiling::memory_parts_on(card)
             .map_or(0, |parts| ledger.weights.saturating_sub(parts.weights));
+        // (and the vision tower's own ledger beside it: one text model takes a tower, `--mmproj`)
         let held = ledger
             .on_card_total
+            .saturating_add(memory_ceiling::tower_held_on(card))
             .saturating_sub(memory_ceiling::model_pool_held(&declared.name));
         println!(
             "tenta {} vram_held card={card} held={held} ceiling={bytes} under_ceiling={} read=ledger prepared_tiles={prepared} prepared_tiles_held_to=--vram",
@@ -36237,18 +36240,15 @@ mod ",
         assert_eq!(card.pool_rows, 8192);
     }
 
-    /// **The tower's window is the backend's answer where it gives one** (TF-P02-136): the
-    /// NVIDIA backend answers its tiled window (407.3 MB at the 16,384-patch ceiling) through group
-    /// 18 and that replaces the host's five-row estimate (659 MB); the CPU answers its whole
-    /// workspace (the one pool and the one working window its begin reserves) through group 24
-    /// beside the tower's manifest and metadata (ABI 57 and 58), which replaces the host's pool and
-    /// estimate together; AMD answers its tower through the same word beside the manifest and
-    /// metadata (the coordinator's item of 2026-11-18): its card bytes replace the estimate and its
-    /// host bytes are held beside its row pool of two half regions; with no answer the estimate
-    /// stands.
+    /// **The tower's window is the backend's answer where it gives one** (TF-P02-136), through group
+    /// 24 beside the tower's manifest and metadata (ABI 57 and 58): the CPU answers its whole
+    /// workspace (the one pool and the one working window its begin reserves), which replaces the
+    /// host's pool and estimate together; AMD's card bytes replace the estimate and its host bytes
+    /// are held beside its row pool of two half regions (the coordinator's item of 2026-11-18); with
+    /// no answer the estimate stands.
     ///
     /// **Mutation.** Ignore `window` in `tower_sizing`, count the CPU's pool beside its answer, drop
-    /// AMD's host bytes, or stop asking AMD in `tower_question`: this fails.
+    /// AMD's host bytes, or stop asking AMD in `prices_a_tower`: this fails.
     #[test]
     fn a_towers_window_is_the_backends_answer_where_it_gives_one() {
         let block = (4096, 5120, 1152, 4304, 2);
@@ -36257,15 +36257,8 @@ mod ",
             device: window,
             host: 0,
         };
-        assert_eq!(
-            backend::tower_question(backend::Backend::Amd),
-            backend::TowerQuestion::Manifest
-        );
-        assert_eq!(
-            backend::tower_question(backend::Backend::Cpu),
-            backend::TowerQuestion::Manifest
-        );
         for chosen in [backend::Backend::Amd, backend::Backend::Cpu] {
+            assert!(backend::prices_a_tower(chosen));
             let estimated = backend::tower_sizing(chosen, 900, block, None);
             let answered = backend::tower_sizing(chosen, 900, block, Some(answer));
             assert_eq!(answered.pool_rows, estimated.pool_rows);
@@ -36299,8 +36292,9 @@ mod ",
     }
 
     /// **On NVIDIA the backend's window replaces the estimate, and only the window does**
-    /// (TF-P02-136): weights, the answered window and the pool of two maximal half-precision
-    /// images, nothing a seat; 251.6 MB less than the estimate for the Qwen 3.8 mmproj.
+    /// (TF-P02-136): weights, the answered window (407.3 MB at the 16,384-patch ceiling) and the
+    /// pool of two maximal half-precision images, nothing a seat; 251.6 MB less than the estimate
+    /// for the Qwen 3.8 mmproj.
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn an_nvidia_towers_window_is_the_backends_answer() {
@@ -36308,10 +36302,7 @@ mod ",
         let estimate = 16_384 * (5 * 1152 + 4304) * 4;
         let window = 407_300_000;
         let pool = 2 * 4096 * 5120 * 2;
-        assert_eq!(
-            backend::tower_question(backend::Backend::Nvidia),
-            backend::TowerQuestion::Shape
-        );
+        assert!(backend::prices_a_tower(backend::Backend::Nvidia));
         let card = backend::tower_sizing(
             backend::Backend::Nvidia,
             900,

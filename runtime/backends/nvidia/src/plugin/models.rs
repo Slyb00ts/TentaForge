@@ -883,12 +883,11 @@ fn plan_workspace(
         return Err(NvidiaRefusal::PlacementUnanswered("no seat or no context"));
     }
     let block = u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS);
-    let post_norm = snapshot
-        .profile
-        .name()
-        .is_ok_and(crate::plugin::post_norm_profile);
-    // the profile first: a post-norm shape whose feed-forward is not four times its width reads as the tower's
-    let vision = !post_norm && placement::is_vision(&snapshot.shape);
+    let profile = snapshot.profile.name();
+    let post_norm = profile
+        .as_ref()
+        .is_ok_and(|name| crate::plugin::post_norm_profile(name));
+    let vision = profile.is_ok_and(crate::plugin::model_load::is_tower);
     // A tower's pool is its region: blocks of image rows, at the most `max_rows` rows (a merge group of patches a row) a seat.
     let (per_seat, block_bytes) = if vision {
         (

@@ -311,11 +311,14 @@ pub mod plugin {
     /// own tests. Off by default, like [`crate::fixture`].
     #[cfg(any(test, feature = "fixture"))]
     pub mod fixture {
+        pub use tenta_device::plugin::conformance::{
+            CONFORMANCE_METADATA, conformance_metadata_hash, conformance_metadata_manifest,
+        };
         pub use tenta_device::plugin::fixture::{
-            Behaviour, behaviour_lock, canonical_fixture_chunk_hash, canonical_fixture_hash,
-            canonical_fixture_manifest, canonical_fixture_payload, canonical_fixture_policy,
-            canonical_fixture_snapshot, configure, conforming_tables, model_resource_snapshot,
-            refuse_after, refuse_only, refuse_only_with,
+            Behaviour, FIXTURE_WORKING_SET_BYTES, behaviour_lock, canonical_fixture_chunk_hash,
+            canonical_fixture_hash, canonical_fixture_manifest, canonical_fixture_payload,
+            canonical_fixture_policy, canonical_fixture_snapshot, configure, conforming_tables,
+            model_resource_snapshot, refuse_after, refuse_only, refuse_only_with,
         };
         pub use tenta_device::plugin::hosting::InProcessAdapter;
         pub use tenta_device::plugin::session::TrustedExecutionHost;

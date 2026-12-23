@@ -104,6 +104,12 @@ pub(crate) const WHISPER_SCHEDULE_CLASS: u32 = 2;
 /// (destination code 1) and F32 constants, on the encoder-decoder schedule's class.
 pub(crate) const NVIDIA_VISION_PROFILE: &str = "qwen3vl-vision-tower";
 
+/// **Whether `profile` is a vision tower's.** The profile decides, never the shape: a tower's feed-forward may be four
+/// times its width, as Whisper's is (the 0.8B's 3,072 beside 768).
+pub(crate) fn is_tower(profile: &str) -> bool {
+    profile == NVIDIA_VISION_PROFILE
+}
+
 /// The resident profile of the post-norm cross-encoder (ADR-0043 amendment of 2026-12-01, the Polish reranker): `F32`
 /// matrices and constants as released, on the text encoders' schedule (class 1), answered by the `encode` word.
 pub(crate) const NVIDIA_POST_NORM_PROFILE: &str = tenta_execution_artifact::POST_NORM_PROFILE_NAME;

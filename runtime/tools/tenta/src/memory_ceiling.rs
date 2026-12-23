@@ -1821,6 +1821,9 @@ pub(crate) struct MemoryParts {
     pub weights: u64,
     pub weights_prepared: u64,
     pub drafter_fixed: u64,
+    /// The vision tower beside the text model (`--mmproj`): its weights, its largest window's working set and its rows'
+    /// pool, on the one card that holds it ([`note_tower_part`]).
+    pub tower: u64,
     pub pass_scratch: u64,
     pub graphs: u64,
     pub code: u64,
@@ -1845,6 +1848,8 @@ impl MemoryParts {
             weights,
             weights_prepared: working.weights_prepared_bytes,
             drafter_fixed,
+            // (noted by the tower's own load, which every road runs once the plan's parts stand)
+            tower: 0,
             pass_scratch: working.pass_scratch_bytes,
             graphs: working.graph_bytes,
             code: working.code_bytes,
@@ -1871,6 +1876,7 @@ impl MemoryParts {
             weights: self.weights.saturating_add(other.weights),
             weights_prepared: self.weights_prepared.saturating_add(other.weights_prepared),
             drafter_fixed: self.drafter_fixed.saturating_add(other.drafter_fixed),
+            tower: self.tower.saturating_add(other.tower),
             pass_scratch: self.pass_scratch.saturating_add(other.pass_scratch),
             graphs: self.graphs.saturating_add(other.graphs),
             code: self.code.saturating_add(other.code),
@@ -1886,6 +1892,7 @@ impl MemoryParts {
         self.weights
             .saturating_add(self.weights_prepared)
             .saturating_add(self.drafter_fixed)
+            .saturating_add(self.tower)
             .saturating_add(self.pass_scratch)
             .saturating_add(self.graphs)
             .saturating_add(self.code)
@@ -1899,11 +1906,12 @@ impl fmt::Display for MemoryParts {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             out,
-            "weights={} weights_prepared={} drafter_fixed={} pass_scratch={} graphs={} code={} exchange={} unattributed={} \
-             driver_overhead={} p={}",
+            "weights={} weights_prepared={} drafter_fixed={} tower={} pass_scratch={} graphs={} code={} exchange={} \
+             unattributed={} driver_overhead={} p={}",
             self.weights,
             self.weights_prepared,
             self.drafter_fixed,
+            self.tower,
             self.pass_scratch,
             self.graphs,
             self.code,
@@ -1928,6 +1936,21 @@ pub(crate) fn note_memory_parts(card: u64, parts: MemoryParts) {
     }
 }
 
+/// **Notes the vision tower's planned bytes as a part of card `card`** ([`MemoryParts::tower`]), once it is loaded there:
+/// the plan's other parts stand by then on every road a tower is served on. A card with no parts noted prints no line and
+/// takes none.
+pub(crate) fn note_tower_part(card: u64, bytes: u64) {
+    if let Some(parts) = memory_parts_on(card) {
+        note_memory_parts(
+            card,
+            MemoryParts {
+                tower: bytes,
+                ..parts
+            },
+        );
+    }
+}
+
 /// What [`note_memory_parts`] kept for card `card`.
 pub(crate) fn memory_parts_on(card: u64) -> Option<MemoryParts> {
     MEMORY_PARTS.lock().ok().and_then(|noted| {
@@ -1935,6 +1958,29 @@ pub(crate) fn memory_parts_on(card: u64) -> Option<MemoryParts> {
             .iter()
             .find(|(known, _)| *known == card)
             .map(|(_, parts)| *parts)
+    })
+}
+
+/// What the vision tower's own ledger holds on each device whose holding is read from ledgers ([`note_tower_held`]).
+static TOWER_HELD: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// **Notes what the vision tower loaded on device `card` holds, from its own ledger**: a device that is host memory is
+/// not read again after the load, so its line adds the ledgers of the models on it, the text model's and this one.
+pub(crate) fn note_tower_held(card: u64, bytes: u64) {
+    if let Ok(mut held) = TOWER_HELD.lock() {
+        match held.iter_mut().find(|(known, _)| *known == card) {
+            Some((_, kept)) => *kept = bytes,
+            None => held.push((card, bytes)),
+        }
+    }
+}
+
+/// What [`note_tower_held`] kept for `card`, zero for none.
+pub(crate) fn tower_held_on(card: u64) -> u64 {
+    TOWER_HELD.lock().map_or(0, |held| {
+        held.iter()
+            .find(|(known, _)| *known == card)
+            .map_or(0, |(_, bytes)| *bytes)
     })
 }
 
@@ -2661,6 +2707,7 @@ mod tests {
             "weights=10000 ",
             "weights_prepared=7 ",
             "drafter_fixed=2000 ",
+            "tower=0 ",
             "pass_scratch=500 ",
             "unattributed=550 ",
             "driver_overhead=300 ",
@@ -2679,6 +2726,45 @@ mod tests {
             )
         );
         assert!(parts.line(0, fixed + 4).ends_with(" gap=4"));
+    }
+
+    /// **A vision tower is a part of its own card's line and of no other's**, in the fixed sum with the rest: noted by its
+    /// load over the parts the plan kept, which stand as they were.
+    ///
+    /// **Mutation.** Leave the tower out of the fixed sum: a start with `--mmproj` prints its bytes as the gap, and this
+    /// fails.
+    #[test]
+    fn a_loaded_tower_is_a_part_of_its_own_card() {
+        // (cards no other test of this process notes)
+        let (card, beside, unnoted) = (9_142_001, 9_142_002, 9_142_003);
+        let planned = MemoryParts {
+            weights: 10_000,
+            pass_scratch: 500,
+            p: 4 * GIB,
+            ..MemoryParts::default()
+        };
+        note_memory_parts(card, planned);
+        note_memory_parts(beside, planned);
+        note_tower_part(card, 1_900);
+        note_tower_part(unnoted, 1_900);
+        assert_eq!(
+            memory_parts_on(card),
+            Some(MemoryParts {
+                tower: 1_900,
+                ..planned
+            })
+        );
+        assert_eq!(memory_parts_on(beside), Some(planned));
+        assert_eq!(memory_parts_on(unnoted), None);
+        let noted = memory_parts_on(card).expect("noted above");
+        assert_eq!(noted.fixed(), 12_400);
+        let line = noted.line(card, 12_400);
+        assert!(line.contains(" tower=1900 "), "{line}");
+        assert!(line.ends_with(" gap=0"), "{line}");
+        // what a tower's own ledger holds is one figure a device, the last read
+        note_tower_held(card, 1_800);
+        note_tower_held(card, 1_900);
+        assert_eq!((tower_held_on(card), tower_held_on(beside)), (1_900, 0));
     }
 
     #[test]
@@ -3884,6 +3970,7 @@ mod tests {
         let other = MemoryParts {
             weights: 5,
             drafter_fixed: 7,
+            tower: 6,
             graphs: 2,
             p: 100,
             ..MemoryParts::default()
@@ -3904,7 +3991,8 @@ mod tests {
             (15, 7, 3, 2)
         );
         assert_eq!((total.driver_overhead, total.p), (4, 100));
-        assert_eq!(total.fixed(), 15 + 7 + 3 + 2 + 1 + 4);
+        assert_eq!(total.tower, 6);
+        assert_eq!(total.fixed(), 15 + 7 + 6 + 3 + 2 + 1 + 4);
     }
 
     #[test]

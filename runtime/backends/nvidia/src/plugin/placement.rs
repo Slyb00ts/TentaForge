@@ -467,12 +467,6 @@ pub(crate) const VISION_PATCHES_PER_ROW: u64 = 4;
 /// and `POOL_FIT_DEVICE` name another size.
 pub(crate) const VISION_DEFAULT_POOL_BLOCKS: u64 = 512;
 
-/// Whether a shape is the vision tower's: a speech shape (no rotary, no recurrence) whose feed-forward is not four times
-/// its width, which Whisper's always is (`SpeechMetadata::model_shape`); the tower's is 4,304 beside 1,152.
-pub(crate) const fn is_vision(shape: &ModelShapeRepr) -> bool {
-    is_speech(shape) && shape.feed_forward != 4 * shape.hidden
-}
-
 /// The device memory a vision tower holds beyond its weights: the window buffers for the most patches a window holds
 /// (`shape.context`). A tower has no decode step, no cache and no pool; the seats' regions are the host's ledger
 /// (`get_cross_region`).
@@ -505,12 +499,30 @@ pub(crate) fn post_norm_working_bytes(shape: &ModelShapeRepr, integrated: bool) 
         .sum()
 }
 
+/// **A vision tower's card memory by part**, from the vision block of its resident metadata: the buffers of its largest
+/// window ([`crate::vision::NvidiaVisionShape::step_sizes`]) and its weights as the cut lays them out in half precision,
+/// whatever the file stores them in. Its region pool is the host's to size; it has no cache, no graph and no page-locked
+/// memory, and the text model's working set holds the context they share.
+fn tower_working_parts(
+    vision: &tenta_execution_artifact::VisionMetadata,
+    integrated: bool,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    let shape = crate::vision::NvidiaVisionShape::of(vision)
+        .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+    let patches = usize::try_from(vision.max_patches()).map_err(|_| NvidiaRefusal::TooLarge)?;
+    Ok(tenta_pool_runtime::WorkingParts {
+        pass_scratch: crate::engine::held_allocations(shape.step_sizes(patches), integrated),
+        device_weights: crate::engine::held_bytes(shape.weight_sizes(), integrated),
+        ..tenta_pool_runtime::WorkingParts::default()
+    })
+}
+
 /// The memory a speech model's engine holds beyond the dense engine's working set: the encoder's buffers for one 30 s
 /// window (the widest mel taken as 128 bins), the decoder's rows and the logits of every row, and the token embedding's
 /// second copy (row-major beside the tile-major head). Zero for any other model. The seats' cross regions and self
 /// caches are the host's ledger (`SpeechMetadata::seat_bytes`), not this figure.
 pub(crate) fn speech_extra_bytes(shape: &ModelShapeRepr, limits: &EngineLimits) -> u64 {
-    if !is_speech(shape) || is_vision(shape) {
+    if !is_speech(shape) {
         return 0;
     }
     let (d, rows, vocabulary) = (shape.hidden, limits.max_rows as u64, shape.vocabulary);
@@ -921,29 +933,6 @@ pub(crate) fn kv_block_bytes(
                 &[side],
                 2 * side * rows.lanes().width() as u64,
             ),
-        });
-    }
-    if is_vision(shape) {
-        // A tower's pool holds the rows of its images, not a key/value cache: a block is `CUDA_POOL_BLOCK_POSITIONS` rows
-        // of `projection` (the shape's vocabulary) half-precision values, answered as a key half and a value half of one
-        // layer.
-        if e4m3 {
-            return Err(NvidiaRefusal::PlacementUnanswered(
-                "a vision tower's region pool holds half-precision rows only",
-            ));
-        }
-        let half = u64::from(CUDA_POOL_BLOCK_POSITIONS) * shape.vocabulary;
-        return Ok(KvBlockBytesRepr {
-            struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
-            key_encoding,
-            value_encoding,
-            block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
-            cache_layers: 1,
-            key_bytes_per_block: half,
-            value_bytes_per_block: half,
-            key_slack_bytes: 0,
-            value_slack_bytes: 0,
-            most_pool_bytes: 0,
         });
     }
     let engine = engine_shape(shape)?;
@@ -1845,6 +1834,19 @@ fn card_working_parts(
         integrated,
         ref beside,
     } = *query;
+    // **a vision tower prices itself** from the block its metadata carries, by its profile
+    if let Some(beside) = beside
+        && super::model_load::is_tower(&beside.manifest.profile.name)
+    {
+        let vision = beside
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.vision.as_ref())
+            .ok_or(NvidiaRefusal::PlacementUnanswered(
+                "a vision tower asked without the metadata that carries its vision block",
+            ))?;
+        return tower_working_parts(vision, integrated);
+    }
     if crate::plugin::nano::is_nano(shape) {
         return crate::plugin::nano::working_parts(query);
     }
@@ -1899,37 +1901,29 @@ fn card_working_parts(
     };
     let target = compute_capability
         .and_then(|capability| crate::engine::target_of_capability(capability).ok());
-    let mut parts = if is_vision(shape) {
-        tenta_pool_runtime::WorkingParts {
-            pass_scratch: vec![vision_working_bytes(shape)],
-            ..tenta_pool_runtime::WorkingParts::default()
-        }
-    } else {
-        // the graphs' row is the weights' the manifest's profile names (none beside the word: the K-quant row, the larger)
-        let weights = crate::engine::GraphWeights::of_profile(
-            beside
-                .as_ref()
-                .map(|beside| beside.manifest.profile.name.as_str()),
-        );
-        let mut parts = engine.working_parts(
-            &limits,
-            state_value_bytes,
-            (mode, target, weights),
-            integrated,
-        );
-        parts.pass_scratch.extend(
-            [speech_extra_bytes(shape, &limits), streamed_card]
-                .into_iter()
-                .filter(|bytes| *bytes > 0),
-        );
-        parts.code.extend(
-            Some(super::runtime_overhead::runtime_overhead_bytes(
-                compute_capability,
-            ))
+    // the graphs' row is the weights' the manifest's profile names (none beside the word: the K-quant row, the larger)
+    let weights = crate::engine::GraphWeights::of_profile(
+        beside
+            .as_ref()
+            .map(|beside| beside.manifest.profile.name.as_str()),
+    );
+    let mut parts = engine.working_parts(
+        &limits,
+        state_value_bytes,
+        (mode, target, weights),
+        integrated,
+    );
+    parts.pass_scratch.extend(
+        [speech_extra_bytes(shape, &limits), streamed_card]
+            .into_iter()
             .filter(|bytes| *bytes > 0),
-        );
-        parts
-    };
+    );
+    parts.code.extend(
+        Some(super::runtime_overhead::runtime_overhead_bytes(
+            compute_capability,
+        ))
+        .filter(|bytes| *bytes > 0),
+    );
     parts.host_resident_weights = host_resident_embedding_bytes(shape, host_embedding_requested());
     let pinned = page_locked_pieces(
         shape,
@@ -1941,11 +1935,7 @@ fn card_working_parts(
     );
     // the ids' block tables and the engine's page-locked buffers are host memory beside a streamed cut's store
     parts.host_held = host_held_bytes(&engine, streamed)
-        + if is_vision(shape) {
-            0
-        } else {
-            engine.id_table_bytes(&limits)
-        }
+        + engine.id_table_bytes(&limits)
         + pinned.iter().sum::<u64>();
     if let Some(beside) = beside {
         let manifest = &beside.manifest;
@@ -3601,61 +3591,84 @@ mod tests {
         }
     }
 
-    /// **A tower's pool block is a block of image rows**: 16 rows of the projection's width in half precision (163,840 B for the
-    /// Qwen 3.8 tower), answered as a key half and a value half of one layer, not the decoder formula; the E4M3 pair is refused.
-    ///
-    /// **Mutation.** Drop the `is_vision` branch of `kv_block_bytes`: the tower is priced as a 27-block decoder.
-    #[test]
-    fn a_towers_pool_block_is_a_block_of_image_rows() {
-        let tower = vision_tower();
-        let block = kv_block_bytes(&tower, 1, 1, true).expect("an answer");
-        assert_eq!(block.cache_layers, 1);
-        assert_eq!(block.block_positions, 16);
-        assert_eq!(
-            block.key_bytes_per_block + block.value_bytes_per_block,
-            16 * 5120 * 2
-        );
-        assert!(kv_block_bytes(&tower, 3, 3, true).is_err());
-        // a decoder is still priced as one
-        let decoder = kv_block_bytes(&qwen38(), 1, 1, true).expect("an answer");
-        assert!(
-            decoder.cache_layers > 1 && decoder.key_bytes_per_block != block.key_bytes_per_block
-        );
+    /// The vision block of a tower of `hidden` wide rows, `heads` heads and `feed_forward`, 27 blocks deep, over windows of
+    /// up to 16,384 patches.
+    fn tower_block(
+        (hidden, heads, feed_forward): (u32, u32, u32),
+        (blocks, projection): (u32, u32),
+    ) -> tenta_execution_artifact::VisionMetadata {
+        tenta_execution_artifact::VisionMetadata {
+            hidden,
+            heads,
+            feed_forward,
+            blocks,
+            channels: 3,
+            patch_size: 16,
+            position_side: 48,
+            spatial_merge: 2,
+            projection,
+            min_rows: 8,
+            max_rows: 4096,
+            epsilon_bits: 1e-6_f32.to_bits(),
+            rope_theta_bits: 10_000_f32.to_bits(),
+            image_mean_bits: [0.5_f32.to_bits(); 3],
+            image_std_bits: [0.5_f32.to_bits(); 3],
+        }
     }
 
-    /// **The tower is told from Whisper by its feed-forward width, and sized by its window buffers alone**: no decode
-    /// step, no cache, no logits rows.
+    /// **A tower is priced by its own block, whatever its widths resemble**: the buffers of its largest window as step
+    /// buffers and its half-precision weights, no graph, no code and no host memory. The 0.8B's feed-forward is four times
+    /// its width, as Whisper's is, and a shape rule took it for Whisper: a start's price was 63 MB short of what the card
+    /// held. The figures are what two starts on the GB10 measured (`measured_device_bytes`), their region pools among them.
     ///
-    /// **Mutation.** Drop the `is_vision` branch of `working_set_in`: the tower is charged the dense engine's decode
-    /// buffers and loses its window buffers; widen `is_vision` to every speech shape: Whisper is charged as a tower.
+    /// **Mutation.** Leave a buffer out of either list, or keep the stored length of a matrix: this fails.
     #[test]
-    fn the_vision_tower_is_sized_by_its_window_buffers() {
-        let tower = vision_tower();
-        assert!(is_speech(&tower) && is_vision(&tower));
-        assert!(!is_vision(&whisper_base()));
-        assert!(!is_vision(&qwen38()));
+    fn a_vision_tower_is_priced_by_its_own_block() {
+        let priced = |block: &tenta_execution_artifact::VisionMetadata, integrated| {
+            let parts = tower_working_parts(block, integrated).expect("a price");
+            assert!(parts.graphs.is_empty() && parts.code.is_empty() && parts.host_held == 0);
+            (parts.device_weights, parts.pass_scratch.iter().sum::<u64>())
+        };
+        // the 27B's: 931 MB of `BF16` in the file, and the 0.8B's
+        let large = tower_block((1152, 16, 4304), (27, 5120));
+        let small = tower_block((768, 12, 3072), (12, 1024));
+        let window = |block: &tenta_execution_artifact::VisionMetadata| {
+            crate::vision::NvidiaVisionShape::of(block)
+                .expect("a geometry")
+                .scratch_bytes(16_384)
+        };
+        for block in [&large, &small] {
+            for integrated in [false, true] {
+                let (weights, steps) = priced(block, integrated);
+                let own = window(block);
+                assert!(
+                    steps >= own && steps < own + (12 << 21),
+                    "{steps} beside {own}"
+                );
+                assert!(weights > 0);
+            }
+        }
+        let pool = |projection: u64| (2 * 4096 * projection * 2).next_multiple_of(64 << 10);
         assert_eq!(
-            speech_extra_bytes(
-                &tower,
-                &engine_limits_rows(1, 16_384, 64, PACKED_PROMPT_ROWS, None).unwrap()
-            ),
-            0
+            priced(&large, true).0 + priced(&large, true).1 + pool(5120),
+            1_423_638_528
         );
-        let set = working_set(&tower, 1, 16_384, 64, None, None, false).unwrap();
         assert_eq!(
-            set.bytes,
-            vision_working_bytes(&tower).next_multiple_of(GRANULE)
+            priced(&small, true).0 + priced(&small, true).1 + pool(1024),
+            517_668_864
         );
-        // 16,384 patches: the residual stream alone is 75 MB, the products are cut into tiles of 4,096 patches
-        assert!(
-            set.bytes > 350_000_000 && set.bytes < 450_000_000,
-            "{}",
-            set.bytes
-        );
-        // a smaller window costs less
-        let mut small = tower;
-        small.context = 1024;
-        assert!(vision_working_bytes(&small) < vision_working_bytes(&tower) / 8);
+        // a merge this tower does not read is refused by name
+        let mut other = large;
+        other.spatial_merge = 4;
+        assert!(tower_working_parts(&other, true).is_err());
+    }
+
+    /// **The profile says what a tower is, never the shape**: Whisper's profile and a decoder's are none.
+    #[test]
+    fn a_tower_is_recognised_by_its_profile() {
+        use crate::plugin::model_load::{NVIDIA_VISION_PROFILE, NVIDIA_WHISPER_PROFILE, is_tower};
+        assert!(is_tower(NVIDIA_VISION_PROFILE));
+        assert!(!is_tower(NVIDIA_WHISPER_PROFILE) && !is_tower("amd-qwen38-mixed"));
     }
 
     /// **A speech shape is sized as a dense model plus its encoder and rows**, and only a speech shape is.
@@ -4350,7 +4363,7 @@ mod tests {
         );
     }
 
-    /// **NVIDIA's lists priced by the shared model** (ADR-0069 step 7): the answer of four representative working sets
+    /// **NVIDIA's lists priced by the shared model** (ADR-0069 step 7): the answer of three representative working sets
     /// to the byte, every part adding up to the budget, against what NVIDIA's own arithmetic answered before it (one
     /// figure rounded once to the page, a fixed allocation count of 30 and two a recurrent layer, the seats' state
     /// pages and every engine but the hybrid one unattributed). **The 27B under one budget on the 3090** (1 x 2,048, a
@@ -4360,11 +4373,10 @@ mod tests {
     /// 8 lanes): 128 allocations (126), 3,750,076,416 B (3,750,072,320), the eight seats' state and window pages now
     /// the pass scratch's (3,193,446,400, 1,922,569,216 before) and the runtime overhead the code's. **Whisper base on
     /// the 3090** (8 x 4,096, 8 lanes): the dense engine's buffers and the encoder's, two allocations, 643,907,584 B
-    /// (643,903,488), every byte the pass scratch's (none attributed before). **The vision tower on the 4090**: its
-    /// window buffers, one allocation, 407,314,432 B as before, and no code (it had answered the 4090's 419,430,400 B
-    /// of runtime overhead as code beside a budget that never held it, parts past the budget). Host figures unchanged.
+    /// (643,903,488), every byte the pass scratch's (none attributed before). Host figures unchanged. A
+    /// vision tower has a list of its own (`a_vision_tower_is_priced_by_its_own_block`).
     /// **Mutation.** Price an allocation past the page, drop the image rows, the seats' pages, a part or the runtime
-    /// overhead from its list, or charge the tower the overhead: a figure here moves.
+    /// overhead from its list: a figure here moves.
     #[test]
     fn nvidias_lists_are_priced_by_the_shared_model() {
         let at = |mode, shape: &ModelShapeRepr, ask, lanes, capability| {
@@ -4415,16 +4427,6 @@ mod tests {
                 // the dense decoder's step buffers as its build allocates them (the logits of the logit rows alone), each
                 // its own allocation, beside the speech engine's windows (`speech_extra_bytes`)
                 (14, 462_233_600, 462_233_600, 0, 0, 0),
-            ),
-            (
-                at(
-                    PoolMode::Seats,
-                    &vision_tower(),
-                    (1, 16_384, 64),
-                    None,
-                    (8, 9),
-                ),
-                (1, 407_314_432, 407_314_432, 0, 0, 0),
             ),
         ];
         for (working, (allocations, bytes, pass_scratch, graphs, code, host_held)) in cases {

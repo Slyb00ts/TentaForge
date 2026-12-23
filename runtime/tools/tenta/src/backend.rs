@@ -5495,29 +5495,6 @@ impl TowerSizing {
     }
 }
 
-/// **How the host asks `backend` for a vision tower's working set before the load** (TF-P02-136): the NVIDIA backend
-/// tells a tower's shape from a decoder's and answers its tiled window buffers through group 18's `working_set_bytes`
-/// (`placement::vision_working_bytes`); the CPU and AMD price a tower from its manifest through group 24's
-/// `plan_working_set_bytes` beside the manifest and its resident metadata (ABI 57 and 58: the CPU the one pool of image
-/// rows and the one working window its begin reserves, AMD its runner and window on the card and its patches and rows in
-/// host memory, `host_held_bytes`, its row pool apart; each the weights its sealed load holds); the Apple GPU answers the
-/// decoder engine's working set for the same shape, not the tower's, so it is not asked and [`tower_sizing`]'s own
-/// estimate stands for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TowerQuestion {
-    /// Group 18 over the tower's shape: the answer is its window buffers.
-    #[cfg_attr(
-        not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
-        allow(dead_code)
-    )]
-    Shape,
-    /// Group 24 beside the tower's manifest and resident metadata: the answer is its whole workspace, the pool among it,
-    /// and the weights it holds.
-    Manifest,
-    /// Not asked: the host's estimate stands.
-    Estimate,
-}
-
 /// **The backends whose engine runs NemoChonk Nano's vision tower**, by their CLI names (profile
 /// `nemochonk-vision-tower`, ADR-0016 amendment of 2026-12-23). A backend is written here with the engine that computes
 /// the graph and its run against the CPU oracle. The load capability is not enough to ask: a backend may answer a
@@ -5530,14 +5507,18 @@ pub(crate) fn runs_tower(backend: Backend, profile: &str) -> bool {
         || NANO_TOWER_BACKENDS.contains(&backend.as_str())
 }
 
-/// [`TowerQuestion`] of `backend`.
-pub(crate) const fn tower_question(backend: Backend) -> TowerQuestion {
+/// **Whether `backend` prices a vision tower before its load** (TF-P02-136): group 24's `plan_working_set_bytes` beside
+/// the tower's manifest and resident metadata (ABI 57 and 58), which answers its largest window's buffers and the weights
+/// it uploads (the CPU's answer holds its pool of image rows too; AMD's names the host bytes beside its row pool). The
+/// Apple GPU answers its decoders' working set for the same shape, so it is not asked and [`tower_sizing`]'s estimate
+/// stands for it.
+pub(crate) const fn prices_a_tower(backend: Backend) -> bool {
     match backend {
-        Backend::Amd | Backend::Cpu => TowerQuestion::Manifest,
+        Backend::Amd | Backend::Cpu => true,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => TowerQuestion::Estimate,
+        Backend::AppleGpu => false,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia => TowerQuestion::Shape,
+        Backend::Nvidia => true,
     }
 }
 
@@ -5550,7 +5531,7 @@ pub(crate) struct TowerWindow {
 }
 
 impl TowerWindow {
-    /// The answer of the pricing word (group 18 or 24) as a window.
+    /// The answer of the pricing word (group 24) as a window.
     pub(crate) const fn of(working: &tenta_serving::plugin::WorkingSetRepr) -> Self {
         Self {
             device: working.bytes,
@@ -5560,12 +5541,11 @@ impl TowerWindow {
 }
 
 /// **A vision tower's planned bytes on `backend`** (TF-P02-136), from the vision block and, where
-/// the backend answers it ([`tower_question`]), the backend's own working set for the tower
+/// the backend answers it ([`prices_a_tower`]), the backend's own working set for the tower
 /// (`window`, read before the load by `PluginHost::plan_tower`):
 ///
-/// - the weights: what the backend answered it holds (the CPU's sealed model charge), else the
-///   manifest's arena (`weights`, the file's BF16 and F32 payloads; the backends' half-precision
-///   copies are no larger);
+/// - the weights: what the backend answered it holds (the CPU's sealed model charge, NVIDIA's
+///   half-precision tiles whatever the file stores), else the manifest's arena (`weights`);
 /// - the working set of the largest window (`max_rows x merge²` patches): the backend's answer
 ///   `window` where there is one, its card bytes and its host bytes (NVIDIA's window buffers; the
 ///   CPU's whole workspace, its one pool of two maximal `f32` images among it; AMD's runner and

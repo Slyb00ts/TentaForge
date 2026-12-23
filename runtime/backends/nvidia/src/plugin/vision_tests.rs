@@ -126,7 +126,6 @@ fn a_tower_load_is_admitted_written_sealed_and_its_arena_encodes_the_oracle_rows
     let driver = Driver::load().expect("the driver");
     let card = driver.open(0).expect("a card");
     let repr_shape = shape_repr(&artifact.metadata.shape);
-    assert!(placement::is_vision(&repr_shape));
     let engine_shape = placement::engine_shape(&repr_shape).expect("a placement shape");
     let mut limits: EngineLimits =
         placement::engine_limits_rows(2, 16_384, 64, placement::PACKED_PROMPT_ROWS, None)

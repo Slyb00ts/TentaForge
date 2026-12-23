@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-apple-gpu = []
+apple-gpu = ["dep:tenta-vision-tower"]
 
 [dependencies]
 tenta-core-types = { path = "../../crates/core-types" }
@@ -44,8 +44,8 @@ tenta-ngram = { path = "../../crates/ngram" }
 # in the graph through `tenta-execution-artifact`.
 sha2 = { workspace = true }
 # The vision tower's parts and the order of its patches and positions (ADR-0065); the Metal tower is
-# held to this crate's rows.
-tenta-vision-tower = { path = "../../crates/vision-tower" }
+# held to this crate's rows. Only the feature's modules read it.
+tenta-vision-tower = { path = "../../crates/vision-tower", optional = true }
 # VoxCPM2's shared served load (`tenta_voxcpm2::served`, ADR-0071): the shape, the planes by name, the host's folds and
 # the wire's request every backend's group 51 reads; its device tests hold the engine to the crate's CPU oracle.
 tenta-voxcpm2 = { path = "../../crates/voxcpm2" }

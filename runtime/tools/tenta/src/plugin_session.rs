@@ -7700,33 +7700,25 @@ impl PluginHost {
             .spans
             .iter()
             .fold(0_u64, |sum, span| sum.saturating_add(span.length));
-        // **The working set the backend answers for the tower** (before any load), where its answer is the tower's
-        // ([`crate::backend::tower_question`]): group 18's over the shape, or group 24's beside the manifest and the
-        // resident metadata it names (ABI 57 and 58: the CPU's and AMD's, AMD's card and host bytes and the weights it
-        // uploads); the host's estimate wherever the backend answers nothing (zero weights keep the manifest's arena). The
-        // pool and the regions stay the host's policy.
-        let question = crate::backend::tower_question(self.chosen);
-        let answered = if question == crate::backend::TowerQuestion::Estimate {
-            None
-        } else {
+        // **The working set the backend answers for the tower** (before any load), where it prices one
+        // ([`crate::backend::prices_a_tower`]): group 24's beside the manifest and the resident metadata it names (ABI 57 and
+        // 58), the bytes it holds on the card and in host memory and the weights it uploads; the host's estimate where the
+        // backend answers nothing (zero weights keep the manifest's arena). The pool and the regions stay the host's policy.
+        let answered = if crate::backend::prices_a_tower(self.chosen) {
             let shape = artifact
                 .load_snapshot()
                 .map_err(|refusal| io::Error::other(format!("--mmproj {name}: {refusal}")))?
                 .shape;
-            let beside =
-                if question == crate::backend::TowerQuestion::Manifest {
-                    Some(resident_artifacts!(&artifact).map_err(|refusal| {
-                        io::Error::other(format!("--mmproj {name}: {refusal}"))
-                    })?)
-                } else {
-                    None
-                };
+            let beside = resident_artifacts!(&artifact)
+                .map_err(|refusal| io::Error::other(format!("--mmproj {name}: {refusal}")))?;
             self.tower_window(
                 self.tower_card_or_loading(),
                 (&shape, artifact.profile()),
-                beside.as_ref().map(ResidentArtifacts::borrowed),
+                beside.borrowed(),
             )
             .map_err(|error| io::Error::new(error.kind(), format!("--mmproj {name}: {error}")))?
+        } else {
+            None
         };
         // the weights the backend answered it holds, else the manifest's arena
         let weights = answered
@@ -7773,9 +7765,8 @@ impl PluginHost {
 
     /// **The working set the backend answers for a vision tower's `shape` on the card `ordinal`
     /// names, before the tower is loaded** (TF-P02-136): for one seat over the shape's window (its
-    /// most patches), group 18's `working_set_bytes` in the 64-position chunks the tower's load
-    /// declares, or, `beside` the tower's encoded manifest and resident metadata under their
-    /// addresses, group 24's `plan_working_set_bytes` under the load plan (ABI 57 and 58; no plan
+    /// most patches), group 24's `plan_working_set_bytes` under the load plan `beside` the tower's
+    /// encoded manifest and resident metadata under their addresses (ABI 57 and 58; no plan
     /// kept, a test, asks nothing). `None` where the backend does not answer the question
     /// ([`no_disk_tier`]'s refusals: an absent word, `INVALID`, `UNSUPPORTED`), so the host's
     /// estimate stands; any other failure (a busy, draining or lost device) stops the plan with
@@ -7784,12 +7775,13 @@ impl PluginHost {
         &self,
         ordinal: u64,
         (shape, profile): (&ModelShapeRepr, &str),
-        beside: Option<ResidentArtifactsRef<'_>>,
+        beside: ResidentArtifactsRef<'_>,
     ) -> io::Result<Option<tenta_serving::plugin::WorkingSetRepr>> {
         self.side_working_set(
             ordinal,
             (shape, 1),
             beside,
+            crate::precision::load_plan(),
             (profile, "sizing the vision tower's working set", true),
         )
     }
@@ -7814,7 +7806,8 @@ impl PluginHost {
         self.side_working_set(
             self.loading_card(),
             (&shape, u64::from(seats)),
-            Some(artifacts.borrowed()),
+            artifacts.borrowed(),
+            crate::precision::load_plan(),
             (
                 tenta_serving::whisper_artifact::WHISPER_PROFILE,
                 "sizing the speech model's working set",
@@ -7842,7 +7835,8 @@ impl PluginHost {
         self.side_working_set(
             self.loading_card(),
             (&shape, u64::from(seats)),
-            Some(artifacts.borrowed()),
+            artifacts.borrowed(),
+            crate::precision::load_plan(),
             (
                 tenta_serving::voxcpm2_artifact::VOXCPM2_PROFILE_NAME,
                 "sizing VoxCPM2's working set",
@@ -7852,39 +7846,33 @@ impl PluginHost {
     }
 
     /// [`Self::tower_window`]'s, [`Self::whisper_working_set`]'s and [`Self::voxcpm2_working_set`]'s
-    /// question: for `seats` seats over the shape's window, group 18's `working_set_bytes` in
-    /// 64-position chunks, or `beside` a side model's manifest and metadata group 24's under the load
-    /// plan ([`crate::precision::side_load_plan`]), in the side model's own pool where `own_pool`
-    /// says so; `None` where the backend does not answer it.
+    /// question: for `seats` seats over the shape's window, group 24's `plan_working_set_bytes`
+    /// beside the side model's manifest and metadata under the served model's load `plan`
+    /// ([`crate::precision::side_load_plan`]), in the side model's own pool where `own_pool`
+    /// says so; `None` where no plan is kept or the backend does not answer it.
     fn side_working_set(
         &self,
         ordinal: u64,
         (shape, seats): (&ModelShapeRepr, u64),
-        beside: Option<ResidentArtifactsRef<'_>>,
+        (manifest, metadata): ResidentArtifactsRef<'_>,
+        plan: Option<&[tenta_serving::plugin::PrecisionRoleRepr]>,
         (profile, doing, own_pool): (&str, &str, bool),
     ) -> io::Result<Option<tenta_serving::plugin::WorkingSetRepr>> {
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
         self.on_card(ordinal, |device| {
-            let asked = match beside {
-                None => self
-                    .execution
-                    .working_set(device, shape, seats, shape.context, 64),
-                Some((manifest, metadata)) => {
-                    let Some(plan) = crate::precision::load_plan() else {
-                        return Ok(None);
-                    };
-                    // priced under the plan its load asks for, in its own pool where it keeps one
-                    let plan = crate::precision::side_load_plan(plan, profile, own_pool);
-                    self.execution.plan_working_set(
-                        device,
-                        shape,
-                        Some(manifest),
-                        Some(metadata),
-                        seats,
-                        shape.context,
-                        &plan,
-                    )
-                }
-            };
+            // priced under the plan its load asks for, in its own pool where it keeps one
+            let plan = crate::precision::side_load_plan(plan, profile, own_pool);
+            let asked = self.execution.plan_working_set(
+                device,
+                shape,
+                Some(manifest),
+                Some(metadata),
+                seats,
+                shape.context,
+                &plan,
+            );
             match asked {
                 Ok(working) => Ok(Some(working)),
                 Err(refusal) if no_disk_tier(&refusal) => Ok(None),
@@ -8161,11 +8149,18 @@ impl PluginHost {
                 .ok()
                 .map(|report| before.saturating_sub(report.device_free))
         });
+        // **a named part of its card's `vram_parts` line** (the memory contract's C6): the bytes the plan counted for it,
+        // beside what the card holds; the CPU's device is read from its models' ledgers, so the tower's own is noted
+        let card = self.tower_card_or_loading();
+        crate::memory_ceiling::note_tower_part(card, planned_bytes.0);
+        if self.chosen == crate::backend::Backend::Cpu {
+            crate::memory_ceiling::note_tower_held(card, session.placement_ledger()?.on_card_total);
+        }
         println!(
             "{}",
             tower_line(
                 (&name, artifact.profile()),
-                self.tower_card_or_loading(),
+                card,
                 seats,
                 (region.cross_positions, region.bytes),
                 planned_bytes,
@@ -11721,63 +11716,52 @@ mod tests {
         refuse_only(None);
     }
 
-    /// **The tower's window is the backend's answer where it gives one** (TF-P02-136): group 18's
-    /// `working_set_bytes` for the tower's shape on its card, read through a device opened for the
-    /// question; a backend that refuses the shape (`INVALID`) answers nothing, so the host's
-    /// estimate stands, and any other refusal (here `BUSY`) stops the plan.
+    /// **The tower's window is the backend's answer where it gives one** (TF-P02-136): group 24's
+    /// `plan_working_set_bytes` for the tower's shape on its card beside its manifest and resident
+    /// metadata, read through a device opened for the question; a backend that refuses it (`INVALID`)
+    /// answers nothing, so the host's estimate stands, and any other refusal (here `BUSY`) stops the
+    /// plan.
     ///
-    /// **Mutation.** Answer `None` for every refusal, or turn `INVALID` into an error, or return
-    /// the host's own figure instead of the report's bytes: this fails.
+    /// **Mutation.** Answer `None` for every refusal, or turn `INVALID` into an error, or ask without
+    /// the metadata's own address: this fails.
     #[test]
     fn the_towers_window_is_the_backends_answer_where_it_gives_one() {
-        use tenta_serving::plugin::KvBlockBytesRepr as Kv;
+        use tenta_serving::plugin::fixture::{
+            CONFORMANCE_METADATA, FIXTURE_WORKING_SET_BYTES, conformance_metadata_hash,
+            conformance_metadata_manifest,
+        };
         let _lock = behaviour_lock();
         refuse_only(None);
         let (_host, plugin) = fixture_host();
         let shape = canonical_fixture_snapshot().shape;
-        // the figure the same word answers a text model's placement reading
-        let manifest = tenta_serving::plugin::fixture::canonical_fixture_manifest();
-        let address = tenta_serving::plugin::fixture::canonical_fixture_hash(&manifest);
-        let answered = plugin
-            .placement_reports(
-                &[("a", shape, 1, 256, &manifest, address, None)],
-                (Kv::ENCODING_FP16, Kv::ENCODING_FP16),
-            )
-            .expect("the fixture answers")
-            .models[0]
-            .1
-            .bytes;
-        assert_ne!(answered, 0);
-        assert_eq!(
+        let (manifest, address) = conformance_metadata_manifest().expect("a manifest");
+        let plan = crate::precision::drafter_plan_of(512);
+        let ask = |named| {
             plugin
-                .tower_window(
+                .side_working_set(
                     0,
-                    (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
-                    None
+                    (&shape, 1),
+                    ((&manifest, address), (CONFORMANCE_METADATA, named)),
+                    Some(&plan),
+                    (
+                        tenta_serving::vision_artifact::VISION_PROFILE,
+                        "sizing the vision tower's working set",
+                        true,
+                    ),
                 )
-                .expect("the fixture answers")
-                .map(|working| working.bytes),
-            Some(answered)
-        );
-        refuse_only_with(GroupFunction::WorkingSetBytes, Status::INVALID);
+                .map(|answer| answer.map(|working| working.bytes))
+        };
+        let named = conformance_metadata_hash();
         assert_eq!(
-            plugin
-                .tower_window(
-                    0,
-                    (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
-                    None
-                )
-                .expect("no answer is no error"),
-            None
+            ask(named).expect("the fixture answers"),
+            Some(FIXTURE_WORKING_SET_BYTES)
         );
-        refuse_only(Some(GroupFunction::WorkingSetBytes));
-        let error = plugin
-            .tower_window(
-                0,
-                (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
-                None,
-            )
-            .expect_err("a busy device stops the plan");
+        // the metadata is the one the manifest names: under another address nothing is answered
+        assert_eq!(ask(address).ok().flatten(), None);
+        refuse_only_with(GroupFunction::PlanWorkingSetBytes, Status::INVALID);
+        assert_eq!(ask(named).expect("no answer is no error"), None);
+        refuse_only(Some(GroupFunction::PlanWorkingSetBytes));
+        let error = ask(named).expect_err("a busy device stops the plan");
         assert!(
             error
                 .to_string()
@@ -11786,16 +11770,7 @@ mod tests {
         );
         refuse_only(None);
         // the question gives its device and backend back: the next question is answered
-        assert!(
-            plugin
-                .tower_window(
-                    0,
-                    (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
-                    None
-                )
-                .expect("answered")
-                .is_some()
-        );
+        assert!(ask(named).expect("answered").is_some());
     }
 
     /// **A planned vision tower is held on its own card alone** (TF-P02-136): beside a tensor
