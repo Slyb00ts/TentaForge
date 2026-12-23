@@ -175,26 +175,37 @@ pub const fn prompt_is_cut(rules: &BackendRules, tokens: usize) -> bool {
     }
 }
 
-/// **The cut budget the driver offers a prompt call while decoders wait** (ABI 80): [`CUT_SHARE_PERCENT`] of the last
-/// decode round's cost (`round_cost`), at least [`CUT_FLOOR`] and at most `gap`, in whole milliseconds (the word's
-/// unit). A backend may run the pass whole; where it cuts, the call is offered again after the round.
+/// **What a cut prompt pass runs between two decode rounds at the least**: [`CUT_SHARE_PERCENT`] of the last round's cost
+/// (`round_cost`), at least [`CUT_FLOOR`] and at most `gap`.
+#[must_use]
+pub fn cut_share(gap: Duration, round_cost: Duration) -> Duration {
+    (round_cost * CUT_SHARE_PERCENT / 100)
+        .max(CUT_FLOOR)
+        .min(gap.max(CUT_FLOOR))
+}
+
+/// A budget in the word's unit, whole milliseconds.
+fn budget_ms(budget: Duration) -> u16 {
+    u16::try_from(budget.as_millis().max(1)).unwrap_or(u16::MAX)
+}
+
+/// **The cut budget the driver offers a prompt call while decoders wait** (ABI 80): [`cut_share`]. A backend may run the
+/// pass whole; where it cuts, the call is offered again after the round.
 #[must_use]
 pub fn cut_budget(gap: Duration, round_cost: Duration) -> u16 {
-    let budget = (round_cost * CUT_SHARE_PERCENT / 100)
-        .max(CUT_FLOOR)
-        .min(gap.max(CUT_FLOOR));
-    u16::try_from(budget.as_millis().max(1)).unwrap_or(u16::MAX)
+    budget_ms(cut_share(gap, round_cost))
 }
 
 /// **The cut budget the driver offers a packed call the backend cuts while decoders wait** (ABI 82, the ADR-0013
 /// amendment of 2026-12-11 on a packed call's cut): what the decode gap still leaves of `gap` after `since_offer` (the
 /// time since the decoders' last offer), the next round's `round_cost` and, for a call's first segment, `start`: what a
 /// first segment last ran past its budget (the pass's start, which no layer count prices: the first segment of a
-/// 2,048-row packed pass of Qwen4-35B-A3B ran 295 to 308 ms on a 220 to 230 ms budget); at least [`CUT_FLOOR`], in whole
-/// milliseconds.
-/// A burst of short prompts is written in a few such segments, the decoders served once a gap: [`cut_budget`]'s share of
-/// a round cut Qwen4-35B-A3B's packed 2,048-row passes into a layer each, a round between every two, and eight 1K prompts'
-/// last first token came at 7.3 s where whole passes took 3.6 s.
+/// 2,048-row packed pass of Qwen4-35B-A3B ran 295 to 308 ms on a 220 to 230 ms budget); at least [`cut_share`].
+/// A burst of short prompts is written in a few such segments, the decoders served once a gap: [`cut_share`] alone cut
+/// Qwen4-35B-A3B's packed 2,048-row passes into a layer each, a round between every two, and eight 1K prompts' last first
+/// token came at 7.3 s where whole passes took 3.6 s. Where rounds are so long that the gap leaves nothing, the share is
+/// what a long prompt's chunk gets beside them: 24 ms there would starve the prompt and hardly help the decoders
+/// (the coordinator, 2026-12-23).
 #[must_use]
 pub fn packed_cut_budget(
     gap: Duration,
@@ -205,9 +216,8 @@ pub fn packed_cut_budget(
     let budget = gap
         .saturating_sub(since_offer)
         .saturating_sub(round_cost)
-        .saturating_sub(start)
-        .max(CUT_FLOOR);
-    u16::try_from(budget.as_millis().max(1)).unwrap_or(u16::MAX)
+        .saturating_sub(start);
+    budget_ms(budget.max(cut_share(gap, round_cost)))
 }
 
 /// **What the chunks a slice has run so far say a prompt costs** (moved from the serving driver's `SlicePrice`, ADR-0069
@@ -3491,7 +3501,7 @@ mod tests {
     /// **Mutation caught.** Ignoring `packed_cut` caps the cut call at 80 rows; packing past the cut's runs, or a chunk
     /// under its least rows beside others, offers a call the backend would run whole; ignoring its seats packs six.
     /// **A packed call the backend cuts is offered what the decode gap leaves** (ABI 82): 250 ms less the time since
-    /// the decoders' offer, a round's cost and a first segment's start, never under the floor.
+    /// the decoders' offer, a round's cost and a first segment's start, never under the floor while rounds are short.
     ///
     /// **Mutation caught.** The round-share budget (`cut_budget`) answers 24 ms here, a layer a segment.
     #[test]
@@ -3510,6 +3520,29 @@ mod tests {
             super::packed_cut_budget(ms(250), ms(240), ms(18), ms(0)),
             u16::try_from(CUT_FLOOR.as_millis()).expect("a floor in ms")
         );
+    }
+
+    /// **Beside long rounds a packed call gets no less than a long prompt's chunk** ([`super::cut_share`]), right after a
+    /// round, when the gap is counted from that round's offer: a round of 18 ms leaves the gap's rest, one of 68 ms beside
+    /// a gap of 125 ms leaves nothing and gets its share, and one past the gap gets its share up to the gap.
+    ///
+    /// **Mutation caught.** The floor of 24 ms in place of the share answers 50 at a round of 100 ms and 24 in the last
+    /// three lines; a share without its cap answers 150 in the last.
+    #[test]
+    fn a_packed_cut_beside_long_rounds_is_offered_a_rounds_share() {
+        let ms = Duration::from_millis;
+        let after = |gap, round| {
+            let budget = super::packed_cut_budget(ms(gap), ms(round), ms(round), ms(0));
+            assert!(budget >= super::cut_budget(ms(gap), ms(round)));
+            budget
+        };
+        assert_eq!(after(250, 18), 214);
+        assert_eq!(after(250, 80), 90);
+        assert_eq!(after(125, 40), 45);
+        assert_eq!(after(250, 100), 60);
+        assert_eq!(after(125, 68), 40);
+        assert_eq!(after(125, 205), 123);
+        assert_eq!(after(125, 250), 125);
     }
 
     /// [`super::burst_lead`]: only where two prompts or more wait, none has started (or the head is the lead's own, going
