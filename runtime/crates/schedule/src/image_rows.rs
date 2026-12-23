@@ -43,8 +43,14 @@ use crate::imrope::ImageRun;
 /// prompt with image runs: this is the backend's profile constant, not the tokenizer's answer.
 pub const QWEN35_IMAGE_PAD_TOKEN: u32 = 248_056;
 
+/// **`[IMG]`, the image placeholder of NemoChonk Nano** (tekken's id 10): a prompt writes it once a
+/// row its tower leaves, the break rows among them, and `[IMG_END]` (13) after the last. As above,
+/// the host checks both against its own tokenizer.
+pub const NEMOCHONK_IMAGE_PAD_TOKEN: u32 = 10;
+
 /// **One window's merged grid as the tower seat appended it**: `nx` columns by `ny` rows, half the
-/// patch grid's sides (the 2 x 2 spatial merge).
+/// patch grid's sides (the 2 x 2 spatial merge); one line of all its rows where the tower writes
+/// break rows ([`Self::with_breaks`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowGrid {
     pub nx: u32,
@@ -58,6 +64,18 @@ impl WindowGrid {
         Self {
             nx: grid_width as u32 / 2,
             ny: grid_height as u32 / 2,
+        }
+    }
+
+    /// **The window of a tower that writes a break row between its merged rows** (NemoChonk Nano's):
+    /// `nx · ny + ny − 1` rows, as one line. Its text model gives every row the next position and has
+    /// no image rotary, so no reader asks where in the grid a row stood.
+    #[must_use]
+    pub const fn with_breaks(grid_width: u16, grid_height: u16) -> Self {
+        let Self { nx, ny } = Self::of_patches(grid_width, grid_height);
+        Self {
+            nx: (nx * ny + ny).saturating_sub(1),
+            ny: 1,
         }
     }
 
@@ -279,6 +297,30 @@ mod tests {
 
     fn mismatched(result: Result<CallPlan, RowsRefusal>) -> bool {
         matches!(result, Err(RowsRefusal::Mismatch(_)))
+    }
+
+    /// **A window with break rows is one run of all its rows**: 4 x 3 merged cells leave 12 rows and
+    /// two breaks, two such images part at the token between them, and a prompt that leaves the
+    /// breaks out is refused.
+    #[test]
+    fn a_window_with_break_rows_is_one_run_as_long_as_the_tower_answers() {
+        assert_eq!(WindowGrid::with_breaks(2, 2).rows(), 1);
+        assert_eq!(WindowGrid::with_breaks(110, 110).rows(), 3_079);
+        let windows = [WindowGrid::with_breaks(8, 6); 2];
+        assert_eq!(windows[0].rows(), 14);
+        let tokens = joined(&[&[1], &pads(14), &[13], &pads(14), &[13]]);
+        let plan = plan_call(&tokens, PAD, 0, ImageCursor::default(), &windows).expect("two runs");
+        assert_eq!(plan.rows(), 28);
+        assert_eq!(plan.segments.len(), 2);
+        assert_eq!(plan.after.consumed, 28);
+        let short = joined(&[&[1], &pads(12), &[13]]);
+        assert!(mismatched(plan_call(
+            &short,
+            PAD,
+            0,
+            ImageCursor::default(),
+            &windows
+        )));
     }
 
     /// **One window in one call**: the 128 x 96 reference image's 4 x 3 grid, `<start> 12 x pad

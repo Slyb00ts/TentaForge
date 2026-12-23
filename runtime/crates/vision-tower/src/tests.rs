@@ -249,7 +249,7 @@ fn attention_of_two_tokens_matches_a_hand_computation() {
         /* q1 */ 0.0, 2.0, 0.0, 0.0, /* k1 */ 0.0, 1.0, 0.0, 0.0, /* v1 */ -1.0,
         0.0, 1.0, 0.0_f32,
     ];
-    let out = attention(&qkv, &shape, 2).expect("attention");
+    let out = attention(&qkv, (shape.hidden, shape.head_dim()), 2).expect("attention");
     // Scale 1/sqrt(4) = 1/2. Token 0: scores (1/2, 0); token 1: scores (0, 1).
     let mix = |s0: f64, s1: f64| {
         let (e0, e1) = (s0.exp(), s1.exp());

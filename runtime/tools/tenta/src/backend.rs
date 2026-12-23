@@ -5476,6 +5476,18 @@ pub(crate) enum TowerQuestion {
     Estimate,
 }
 
+/// **The backends whose engine runs NemoChonk Nano's vision tower**, by their CLI names (profile
+/// `nemochonk-vision-tower`, ADR-0016 amendment of 2026-12-23). A backend is written here with the engine that computes
+/// the graph and its run against the CPU oracle. The load capability is not enough to ask: a backend may answer a
+/// profile it does not know with its decoders' row.
+const NANO_TOWER_BACKENDS: &[&str] = &[];
+
+/// Whether an engine of `backend` runs the vision tower of `profile`. Qwen3-VL's runs wherever a tower attaches.
+pub(crate) fn runs_tower(backend: Backend, profile: &str) -> bool {
+    profile != tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME
+        || NANO_TOWER_BACKENDS.contains(&backend.as_str())
+}
+
 /// [`TowerQuestion`] of `backend`.
 pub(crate) const fn tower_question(backend: Backend) -> TowerQuestion {
     match backend {

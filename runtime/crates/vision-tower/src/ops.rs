@@ -201,17 +201,15 @@ pub(crate) fn rotate_qk(qkv: &mut [f32], shape: &TowerShape, coords: &[(usize, u
     }
 }
 
-/// Full (non-causal) attention over every token of the window, each head on its own: scores
+/// Full (non-causal) attention over every token of the window, each head of `head_dim` on its own: scores
 /// `q . k / sqrt(head_dim)`, softmax and the weighted sum of values in binary64, each output value
 /// rounded once. `qkv` holds `tokens` rows of `3 * hidden` (Q, K, V); the answer `tokens` rows of
 /// `hidden`, head `h` at `h * head_dim`.
 pub(crate) fn attention(
     qkv: &[f32],
-    shape: &TowerShape,
+    (hidden, head_dim): (usize, usize),
     tokens: usize,
 ) -> Result<Vec<f32>, VisionError> {
-    let hidden = shape.hidden;
-    let head_dim = shape.head_dim();
     let stride = 3 * hidden;
     if qkv.len() != tokens * stride || head_dim == 0 {
         return Err(VisionError::Parts("an attention input's length"));

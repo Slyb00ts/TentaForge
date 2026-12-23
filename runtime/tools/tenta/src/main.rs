@@ -686,12 +686,15 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      graph-symbols=<name=value[+name=value]>  `run --tensors` binds the graph's
                        free input symbols (a Supertonic length bucket)
   --mmproj <file>    for `serve` over one text model, on one card or an in-process tensor group
-                     (--devices .. --span tensor): the vision tower (a Qwen3-VL
-                     `qwen3vl_merger` mmproj GGUF, profile qwen3vl-vision-tower) loaded as a
+                     (--devices .. --span tensor): the model's vision tower, the mmproj GGUF
+                     released beside it, known by its projector (`qwen3vl_merger`: Qwen3-VL's,
+                     profile qwen3vl-vision-tower; `pixtral`: NemoChonk Nano's, profile
+                     nemochonk-vision-tower), loaded as a
                      second, one-card model beside it (on rank zero's card beside a group), with
                      a seat for every slot, and paired with it by
                      attach_tower (ABI 38), so a chat request may carry `image_url` parts. A
-                     backend that does not declare tower-attachment refuses the start by name,
+                     backend that does not declare tower-attachment, or has no engine for that
+                     tower, refuses the start by name,
                      as does any refused load or attach; one `tenta vision_tower=` line says
                      what was loaded. Without it the server serves text alone
   --requests <n>     how many requests `serve` answers before it stops; 0 is until it is killed
@@ -1083,7 +1086,7 @@ struct Arguments {
     /// each flag with its written value, handed to the CPU kernels before any device opens.
     cpu_settings: Vec<(String, String)>,
     /// **The vision tower a `serve` loads beside its text model** (`--mmproj <file>`, TF-P02-136,
-    /// ADR-0065): a `qwen3vl_merger` mmproj GGUF, loaded as a second model on a source row of its
+    /// ADR-0065): an mmproj GGUF, loaded as a second model on a source row of its
     /// own and paired with the text model by `attach_tower` (ABI 38), so a chat request may carry
     /// images. `None` serves text alone, exactly as before the flag existed.
     mmproj: Option<PathBuf>,

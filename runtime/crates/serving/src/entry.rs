@@ -787,6 +787,8 @@ pub struct ServingEntry {
     /// Declaring nothing is [`ReasoningSpan::none`], which is what every caller written before this
     /// existed gets, and it means the answer is one field — exactly what it was.
     reasoning: ReasoningSpan,
+    /// How a client's images are read ([`Self::reading_images`]); none for a server that loaded no vision tower.
+    images: Option<crate::image_input::ImageReader>,
     /// The models that have said their stable prefix could not be measured: once a model (one entry serves every
     /// model of a server).
     stable_prefix_unmeasured_said: std::collections::BTreeSet<String>,
@@ -821,6 +823,7 @@ impl ServingEntry {
             configuration,
             governor,
             reasoning: ReasoningSpan::none(),
+            images: None,
             stable_prefix_unmeasured_said: std::collections::BTreeSet::new(),
             stop_tokens: Vec::new(),
             rerank: crate::encoder_model::RerankScoring::PooledCosine,
@@ -848,6 +851,15 @@ impl ServingEntry {
     #[must_use]
     pub fn declaring_reasoning(mut self, span: ReasoningSpan) -> Self {
         self.reasoning = span;
+        self
+    }
+
+    /// The same entry reading a client's images for the vision tower its runtime was attached to
+    /// ([`crate::execute::ExecutorFlowRuntime::with_tower`]). An entry told of none refuses a request with an image
+    /// before it decodes one.
+    #[must_use]
+    pub const fn reading_images(mut self, reader: crate::image_input::ImageReader) -> Self {
+        self.images = Some(reader);
         self
     }
 
@@ -1759,6 +1771,39 @@ impl ServingEntry {
         })
     }
 
+    /// Every image of `request` in prompt order as the loaded tower reads it, and the reader, or neither where the
+    /// request carries no image.
+    ///
+    /// # Errors
+    ///
+    /// A request with an image to a server that loaded no tower, or an image the reader refuses.
+    fn prepare_images(
+        &self,
+        request: &ServingRequest,
+    ) -> ServingResult<(
+        Vec<crate::image_input::PreparedImage>,
+        Option<crate::image_input::ImageReader>,
+    )> {
+        let mut encoded = request
+            .turns()
+            .iter()
+            .flat_map(|turn| &turn.images)
+            .peekable();
+        if encoded.peek().is_none() {
+            return Ok((Vec::new(), None));
+        }
+        let reader = self
+            .images
+            .ok_or_else(|| ServingRefusal::ChatTemplateLacks {
+                field: "image_url".to_owned(),
+                reason: "this server loaded no vision tower for the model".to_owned(),
+            })?;
+        let images = encoded
+            .map(|image| reader.prepare(&image.bytes))
+            .collect::<ServingResult<_>>()?;
+        Ok((images, Some(reader)))
+    }
+
     /// Steps 1 to 6, plus the live re-check and the quota, for both flows.
     ///
     /// `measures_stable_prefix` answers, for the request's prefill chunk, whether the prompt's stable prefix is read
@@ -1904,11 +1949,7 @@ impl ServingEntry {
                     kept_wall = Some(kept.tokenize_wall);
                 }
                 // **the images are decoded again**, held by nothing between asks; the kept tokens carry their pads
-                for turn in request.turns() {
-                    for image in &turn.images {
-                        images.push(crate::image_input::prepare_image(&image.bytes)?);
-                    }
-                }
+                (images, _) = self.prepare_images(request)?;
             }
             // **the prompt its gatherer made**: rendered and tokenized off the loop by these very ports; the stable
             // prefix is taken where this preparation reads it
@@ -1974,22 +2015,25 @@ impl ServingEntry {
                 // the one placeholder the template wrote for each becomes one pad per row the
                 // tower will answer. Done here, before the flow plan and the admission, so the
                 // promise and the reservation count the rows.
-                for turn in request.turns() {
-                    for image in &turn.images {
-                        images.push(crate::image_input::prepare_image(&image.bytes)?);
-                    }
-                }
-                if !images.is_empty() {
-                    let Some(pad) =
-                        prompt_encoder.token_id_of(crate::image_input::IMAGE_PAD_SPELLING)
-                    else {
-                        return Err(ServingRefusal::ChatTemplateLacks {
-                            field: "image_url".to_owned(),
-                            reason: "the model's vocabulary has no image placeholder".to_owned(),
-                        });
+                let reader;
+                (images, reader) = self.prepare_images(request)?;
+                if let Some(reader) = reader {
+                    let id = |spelling| {
+                        prompt_encoder.token_id_of(spelling).ok_or_else(|| {
+                            ServingRefusal::ChatTemplateLacks {
+                                field: "image_url".to_owned(),
+                                reason: format!("the model's vocabulary has no {spelling}"),
+                            }
+                        })
                     };
+                    let closing = reader.closing().map(id).transpose()?;
                     let rows: Vec<usize> = images.iter().map(|image| image.rows).collect();
-                    tokens = crate::image_input::expand_image_pads(&tokens, pad, &rows)?;
+                    tokens = crate::image_input::expand_image_pads(
+                        &tokens,
+                        id(reader.pad())?,
+                        closing,
+                        &rows,
+                    )?;
                 }
                 request.keep_prompt(std::sync::Arc::new(crate::request::KeptPrompt {
                     preprocessing: preprocessing.clone(),

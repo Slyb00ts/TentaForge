@@ -119,6 +119,10 @@ pub use muse_glimmer::*;
 #[path = "nemochonk.rs"]
 mod nemochonk;
 pub use nemochonk::*;
+/// NemoChonk Nano's vision tower's metadata version 15 (ADR-0016 amendment of 2026-12-23).
+#[path = "nemochonk_vision.rs"]
+mod nemochonk_vision;
+pub use nemochonk_vision::*;
 
 /// The Qwen3-ASR profile's metadata version 7 (ADR-0016 amendment of 2026-11-05, TF-P02-104).
 #[path = "asr.rs"]
@@ -266,7 +270,8 @@ pub struct ResidentMetadata {
     pub speech: Option<SpeechMetadata>,
     /// Metadata version 4's voice block: present exactly under `piper-vits`.
     pub voice: Option<VoiceMetadata>,
-    /// Metadata version 5's vision block: present exactly under `qwen3vl-vision-tower`.
+    /// A vision tower's block: metadata version 5's under `qwen3vl-vision-tower`, version 15's under
+    /// `nemochonk-vision-tower`, and under no other profile. The profile says which graph runs.
     pub vision: Option<VisionMetadata>,
     /// Metadata version 7's audio block: present exactly under `qwen3-asr`.
     pub audio: Option<AsrMetadata>,
@@ -311,6 +316,7 @@ impl ResidentMetadata {
             VOX_METADATA_VERSION => VOX_METADATA_DOMAIN,
             MUSE_GLIMMER_METADATA_VERSION => MUSE_GLIMMER_METADATA_DOMAIN,
             NEMOCHONK_METADATA_VERSION => NEMOCHONK_METADATA_DOMAIN,
+            NEMOCHONK_VISION_METADATA_VERSION => NEMOCHONK_VISION_METADATA_DOMAIN,
             2 => GEMMA_METADATA_DOMAIN,
             3 => SPEECH_METADATA_DOMAIN,
             4 => VOICE_METADATA_DOMAIN,
@@ -366,10 +372,10 @@ impl ResidentMetadata {
                 .ok_or_else(|| refusal("metadata version 4 carries the voice block"))?
                 .encode(&mut writer)?;
         }
-        if self.metadata_version == 5 {
+        if matches!(self.metadata_version, 5 | NEMOCHONK_VISION_METADATA_VERSION) {
             self.vision
                 .as_ref()
-                .ok_or_else(|| refusal("metadata version 5 carries the vision block"))?
+                .ok_or_else(|| refusal("a tower's metadata carries the vision block"))?
                 .encode(&mut writer);
         }
         if self.metadata_version == 6 {
@@ -549,6 +555,13 @@ impl ResidentMetadata {
                 reader.take(1)?;
                 NEMOCHONK_METADATA_VERSION
             }
+            domain
+                if domain == RESIDENT_METADATA_DOMAIN
+                    && reader.bytes.get(reader.pos) == NEMOCHONK_VISION_METADATA_DOMAIN.last() =>
+            {
+                reader.take(1)?;
+                NEMOCHONK_VISION_METADATA_VERSION
+            }
             domain if domain == RESIDENT_METADATA_DOMAIN => 1,
             domain if domain == GEMMA_METADATA_DOMAIN => 2,
             domain if domain == SPEECH_METADATA_DOMAIN => 3,
@@ -621,7 +634,7 @@ impl ResidentMetadata {
         } else {
             None
         };
-        let vision = if metadata_version == 5 {
+        let vision = if matches!(metadata_version, 5 | NEMOCHONK_VISION_METADATA_VERSION) {
             Some(VisionMetadata::decode(&mut reader)?)
         } else {
             None
@@ -794,6 +807,9 @@ impl ResidentMetadata {
             || self.shape.recurrence.is_some_and(|r| r.gdp.is_some())
         {
             return Err(refusal("periodic metadata cannot encode GDP"));
+        }
+        if profile_kind == ResidentProfileKind::NemoChonkVision {
+            return nemochonk_vision::validate(self, context);
         }
         // The routed block (metadata version 6) belongs to `routed-experts` alone and a routed
         // shape to it and `qwen4-exp` (ADR-0016 amendments of 2026-11-05 and 2026-11-12).
@@ -1408,6 +1424,7 @@ fn validate_shape(
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::NemoChonkNano
+        | ResidentProfileKind::NemoChonkVision
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own shape rule"));
         }
@@ -1848,6 +1865,7 @@ fn expected_source(
             | ResidentProfileKind::VoxCpm2
             | ResidentProfileKind::MuseGlimmerText
             | ResidentProfileKind::NemoChonkNano
+            | ResidentProfileKind::NemoChonkVision
             | ResidentProfileKind::Qwen3Asr => false,
         } {
         4
@@ -1967,6 +1985,7 @@ fn expected_source(
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::NemoChonkNano
+        | ResidentProfileKind::NemoChonkVision
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own source rule"));
         }
@@ -2480,6 +2499,7 @@ fn expected_destination_encoding(
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::NemoChonkNano
+        | ResidentProfileKind::NemoChonkVision
         | ResidentProfileKind::Qwen3Asr => {
             Err(refusal("source encoding is invalid for the profile"))
         }
@@ -2591,6 +2611,7 @@ fn expected_layer_kind(profile: ResidentProfileKind, ordinal: u32) -> u32 {
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::NemoChonkNano
+        | ResidentProfileKind::NemoChonkVision
         | ResidentProfileKind::Qwen3Asr => u32::MAX,
     }
 }
@@ -2824,6 +2845,7 @@ fn validate_regions(
         | ResidentProfileKind::VoxCpm2
         | ResidentProfileKind::MuseGlimmerText
         | ResidentProfileKind::NemoChonkNano
+        | ResidentProfileKind::NemoChonkVision
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own region rule"));
         }
@@ -3386,6 +3408,7 @@ fn expected_roles(profile: ResidentProfileKind, kind: u32) -> (&'static [u32], &
             | ResidentProfileKind::VoxCpm2
             | ResidentProfileKind::MuseGlimmerText
             | ResidentProfileKind::NemoChonkNano
+            | ResidentProfileKind::NemoChonkVision
             | ResidentProfileKind::Qwen3Asr,
             _,
         ) => (&[], &[]),
@@ -3519,8 +3542,10 @@ fn encoded_metadata_len(metadata: &ResidentMetadata) -> ExecutionArtifactResult<
     {
         voice.encoded_len(&mut length)?;
     }
-    if metadata.vision.is_some() && metadata.metadata_version == 5 {
-        checked_add(&mut length, VisionMetadata::encoded_len())?;
+    if metadata.vision.is_some() {
+        // version 15's domain is one byte longer than version 5's
+        let longer = usize::from(metadata.metadata_version == NEMOCHONK_VISION_METADATA_VERSION);
+        checked_add(&mut length, longer + VisionMetadata::encoded_len())?;
     }
     if metadata.post_norm.is_some() && metadata.metadata_version == 9 {
         checked_add(&mut length, PostNormMetadata::encoded_len())?;
@@ -4199,7 +4224,9 @@ mod tests {
             ResidentProfileKind::VoxCpm2 => {
                 panic!("VoxCPM2 has its own fixture (voxcpm2_tests)")
             }
-            ResidentProfileKind::NemoChonkNano => panic!("Nano requires its own fixture"),
+            ResidentProfileKind::NemoChonkNano | ResidentProfileKind::NemoChonkVision => {
+                panic!("Nano and its tower require their own fixtures")
+            }
             ResidentProfileKind::MuseGlimmerText => {
                 panic!("Muse Glimmer text has its own fixture (muse_glimmer_tests)")
             }

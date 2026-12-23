@@ -17,7 +17,8 @@
 //! **What this crate is.** The development oracle of ADR-0065 §8: the vision tower of the Qwen 3.8
 //! mmproj (`clip.projector_type = qwen3vl_merger`), run on the CPU in the plainest form that is still
 //! fast enough for a 32 x 32 patch grid in a release build. Every backend's tower is compared with the
-//! rows it answers. It is not a serving path: nothing here is reached by `tenta serve`.
+//! rows it answers. It is not a serving path: nothing here is reached by `tenta serve`. NemoChonk Nano's
+//! tower, another graph over the same operators, answers through [`nemochonk_rows`].
 //!
 //! **What it computes.** The graph of llama.cpp's `tools/mtmd/models/qwen3vl.cpp` with the helpers
 //! it calls in `tools/mtmd/clip.cpp` and the CPU operators of `ggml/src/ggml-cpu/ops.cpp` (read at
@@ -47,6 +48,7 @@
 //! binary32 rotary tables built by repeated multiplication), so a comparison with llama.cpp is a
 //! tolerance, never bits.
 
+mod nemochonk;
 mod ops;
 pub mod position;
 mod weights;
@@ -57,6 +59,7 @@ mod tests;
 use std::fmt;
 use std::path::Path;
 
+pub use nemochonk::nemochonk_rows;
 pub use weights::{BlockWeights, StoredMatrix, TowerParts};
 
 /// The largest patch grid side [`VisionTower::forward`] admits (ADR-0065: an image window has at most
@@ -345,7 +348,7 @@ impl VisionTower {
             let mut qkv = ops::linear(&h, &block.qkv, &block.qkv_bias, ops::Finish::None)?;
             drop(h);
             ops::rotate_qk(&mut qkv, shape, &coords);
-            let attended = ops::attention(&qkv, shape, tokens)?;
+            let attended = ops::attention(&qkv, (shape.hidden, shape.head_dim()), tokens)?;
             drop(qkv);
             x = ops::linear(
                 &attended,

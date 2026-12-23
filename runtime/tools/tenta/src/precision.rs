@@ -2605,11 +2605,8 @@ pub(crate) fn set_pool_accounting() {
 /// **Whether a model of `profile` holds no key/value cache**: a vision tower (one forward over an image's patches) and a
 /// voice (no seat, no window, no pool). A Whisper decoder attends over a cache of its own and is not one.
 fn holds_no_cache(profile: &str) -> bool {
-    matches!(
-        profile,
-        tenta_serving::vision_artifact::VISION_PROFILE
-            | tenta_serving::piper_artifact::PIPER_PROFILE
-    )
+    tenta_serving::vision_artifact::is_tower(profile)
+        || profile == tenta_serving::piper_artifact::PIPER_PROFILE
 }
 
 /// **The plan a side load asks for, in a pool of its own** (`own_pool`) **or not**: `plan` without the entries that
@@ -2678,11 +2675,8 @@ pub(crate) fn plan_under<'a>(
     policy: &tenta_serving::plugin::WorkspacePolicyRepr,
     profile: &str,
 ) -> std::borrow::Cow<'a, [Role]> {
-    let side = matches!(
-        profile,
-        tenta_serving::vision_artifact::VISION_PROFILE
-            | tenta_serving::whisper_artifact::WHISPER_PROFILE
-    );
+    let side = tenta_serving::vision_artifact::is_tower(profile)
+        || profile == tenta_serving::whisper_artifact::WHISPER_PROFILE;
     let own_pool =
         side && policy.pool_kind != tenta_serving::plugin::WorkspacePolicyRepr::POOL_ONE_BUDGET;
     if side || holds_no_cache(profile) {

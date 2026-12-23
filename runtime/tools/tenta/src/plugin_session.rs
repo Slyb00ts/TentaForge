@@ -1527,7 +1527,7 @@ pub(crate) struct PlannedTower {
 }
 
 /// **A vision tower loaded on its own source row and device** (TF-P02-136, ADR-0065), sealed under
-/// `qwen3vl-vision-tower` with a seat for every slot of the text model it serves, and not yet an
+/// its file's profile with a seat for every slot of the text model it serves, and not yet an
 /// executor: the serving composition makes it one ([`Self::into_executor`]) and pairs it with the
 /// text model by `attach_tower`. Held by the text model's session, after every front of it, so it
 /// is given back after the text model; as an executor it gives back, in the ABI's order, its
@@ -1538,6 +1538,7 @@ pub(crate) struct HeldTower {
     versions: tenta_serving::PinnedVersions,
     seats: u32,
     name: String,
+    reader: tenta_serving::image_input::ImageReader,
 }
 
 impl HeldTower {
@@ -1551,6 +1552,7 @@ impl HeldTower {
             versions,
             seats,
             name: _,
+            reader: _,
         } = self;
         crate::serve::diagnostic_executor(*session, seats, versions)
     }
@@ -1558,6 +1560,11 @@ impl HeldTower {
     /// The tower file's name, as its lines say it.
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// How a client's images are read for this tower.
+    pub(crate) const fn reader(&self) -> tenta_serving::image_input::ImageReader {
+        self.reader
     }
 }
 
@@ -1578,13 +1585,22 @@ pub(crate) fn tower_held_on(
     }
 }
 
+/// Why `backend` refuses the tower file `name` of `profile`, before anything is placed.
+fn tower_not_run(name: &str, profile: &str, backend: crate::backend::Backend) -> String {
+    format!(
+        "--mmproj {name}: no engine of the `{}` backend runs a vision tower of profile {profile}; `tenta serve` refuses \
+         rather than serve without images",
+        backend.as_str()
+    )
+}
+
 /// **The start-up line of a loaded vision tower** (TF-P02-136), in the shape of `tenta drafter=`:
 /// what was loaded, the seats, the most rows one image may leave and the bytes a seat's region
 /// holds (the backend's `get_cross_region`), what the plan counted as held and what the card
 /// measured, and the time. `card` is the card the tower is on: the model's own, or rank zero's
 /// beside a tensor group.
 fn tower_line(
-    name: &str,
+    (name, profile): (&str, &str),
     card: u64,
     seats: u32,
     (rows, region_bytes): (u32, u64),
@@ -1593,10 +1609,9 @@ fn tower_line(
     loaded_s: f64,
 ) -> String {
     format!(
-        "tenta vision_tower={name} profile={} card={card} seats={seats} rows_per_image_max={rows} \
+        "tenta vision_tower={name} profile={profile} card={card} seats={seats} rows_per_image_max={rows} \
          region_bytes_per_seat={region_bytes} planned_device_bytes={planned_device} \
          planned_host_bytes={planned_host} measured_device_bytes={} loaded_s={loaded_s:.1}",
-        tenta_serving::vision_artifact::VISION_PROFILE,
         measured.map_or_else(|| "unread".to_owned(), |bytes| bytes.to_string()),
     )
 }
@@ -7639,8 +7654,9 @@ impl PluginHost {
     }
 
     /// **Plans the vision tower `--mmproj` names, before any placement is read** (TF-P02-136,
-    /// ADR-0065): the backend must declare `tower-attachment` (ABI 38), the file must be a
-    /// `qwen3vl_merger` mmproj the vision artifact admits, and from here every placement report of
+    /// ADR-0065): the backend must declare `tower-attachment` (ABI 38), the file must be an mmproj
+    /// the vision artifact admits, of a tower an engine of the backend runs
+    /// ([`crate::backend::runs_tower`]), and from here every placement report of
     /// the loading card counts the tower's bytes ([`crate::backend::tower_sizing`]) at the report's
     /// seats as held, so the slot count, the pool and the drafter leave it its room. **Every
     /// refusal stops the command**: an operator who wrote `--mmproj` wants images.
@@ -7670,6 +7686,12 @@ impl PluginHost {
                     format!("--mmproj {name} is not a vision tower this server loads: {refusal}"),
                 )
             })?;
+        if !crate::backend::runs_tower(self.chosen, artifact.profile()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                tower_not_run(&name, artifact.profile(), self.chosen),
+            ));
+        }
         let vision = artifact
             .vision()
             .map_err(|refusal| io::Error::other(format!("--mmproj {name}: {refusal}")))?;
@@ -7701,7 +7723,7 @@ impl PluginHost {
                 };
             self.tower_window(
                 self.tower_card_or_loading(),
-                &shape,
+                (&shape, artifact.profile()),
                 beside.as_ref().map(ResidentArtifacts::borrowed),
             )
             .map_err(|error| io::Error::new(error.kind(), format!("--mmproj {name}: {error}")))?
@@ -7761,18 +7783,14 @@ impl PluginHost {
     fn tower_window(
         &self,
         ordinal: u64,
-        shape: &ModelShapeRepr,
+        (shape, profile): (&ModelShapeRepr, &str),
         beside: Option<ResidentArtifactsRef<'_>>,
     ) -> io::Result<Option<tenta_serving::plugin::WorkingSetRepr>> {
         self.side_working_set(
             ordinal,
             (shape, 1),
             beside,
-            (
-                tenta_serving::vision_artifact::VISION_PROFILE,
-                "sizing the vision tower's working set",
-                true,
-            ),
+            (profile, "sizing the vision tower's working set", true),
         )
     }
 
@@ -7952,7 +7970,7 @@ impl PluginHost {
 
     /// **Loads the planned vision tower on its own source row, before the text model is sealed**
     /// (TF-P02-136, ADR-0065 §1): the artifact's chunks written through the same begin, write and
-    /// seal words every model takes, under `qwen3vl-vision-tower`, with `seats` seats — one a slot
+    /// seal words every model takes, under its file's profile, with `seats` seats — one a slot
     /// of the text model, `attach_tower` pairing seat `s` with seat `s` — each window up to the
     /// block's most patches (the shape's context), as the backends' own tower tests load it. The
     /// tower is then no longer counted as held: the card holds it. A refusal gives the row back
@@ -7970,6 +7988,8 @@ impl PluginHost {
         } = planned;
         let refusal = |what: String| io::Error::other(format!("--mmproj {name}: {what}"));
         let started = std::time::Instant::now();
+        let reader = tenta_serving::image_input::ImageReader::of_tower(&artifact)
+            .map_err(|error| refusal(error.to_string()))?;
         let slot = sources
             .tower_slot()
             .ok_or_else(|| refusal("the command reserved no source row for it".to_owned()))?;
@@ -8106,7 +8126,13 @@ impl PluginHost {
             None,
             Rc::clone(&self.registration),
         )
-        .map_err(|error| refusal(format!("the tower was not loaded: {error}")))?;
+        .map_err(|error| {
+            refusal(format!(
+                "the tower was not loaded under {} on the `{}` backend: {error}",
+                artifact.profile(),
+                self.chosen.as_str()
+            ))
+        })?;
         drop(body);
         drop(file);
         // **The region a seat holds, as the backend answers it** (ABI 31 `get_cross_region`): a
@@ -8138,7 +8164,7 @@ impl PluginHost {
         println!(
             "{}",
             tower_line(
-                &name,
+                (&name, artifact.profile()),
                 self.tower_card_or_loading(),
                 seats,
                 (region.cross_positions, region.bytes),
@@ -8152,6 +8178,7 @@ impl PluginHost {
             versions,
             seats,
             name,
+            reader,
         })
     }
 
@@ -11146,7 +11173,7 @@ mod tests {
     fn the_vision_tower_line_names_what_was_loaded() {
         assert_eq!(
             super::tower_line(
-                "mmproj-Qwen3.8-27B-BF16.gguf",
+                ("mmproj-Qwen3.8-27B-BF16.gguf", "qwen3vl-vision-tower"),
                 2,
                 8,
                 (4096, 41_943_040),
@@ -11160,9 +11187,29 @@ mod tests {
              measured_device_bytes=1234 loaded_s=2.0"
         );
         assert!(
-            super::tower_line("t", 0, 1, (1, 1), (0, 0), None, 0.0)
+            super::tower_line(("t", "p"), 0, 1, (1, 1), (0, 0), None, 0.0)
                 .contains("measured_device_bytes=unread")
         );
+    }
+
+    /// **A backend whose engine does not run a tower refuses it by profile and backend** (ADR-0016 amendment of
+    /// 2026-12-23), where its load capability may answer a profile it does not know; Qwen3-VL's tower stays every
+    /// backend's.
+    #[test]
+    fn a_tower_no_engine_runs_is_refused_by_name() {
+        use crate::backend::{Backend, runs_tower};
+        let nano = tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME;
+        for backend in [Backend::Amd, Backend::Cpu] {
+            assert!(runs_tower(
+                backend,
+                tenta_serving::vision_artifact::VISION_PROFILE
+            ));
+            assert!(!runs_tower(backend, nano), "{}", backend.as_str());
+            let said = super::tower_not_run("t.gguf", nano, backend);
+            for part in ["--mmproj t.gguf", nano, backend.as_str()] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+        }
     }
 
     /// **Group 26 is asked only of a declaration that makes it present** (S24-12b-i review L4): the
@@ -11701,7 +11748,11 @@ mod tests {
         assert_ne!(answered, 0);
         assert_eq!(
             plugin
-                .tower_window(0, &shape, None)
+                .tower_window(
+                    0,
+                    (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
+                    None
+                )
                 .expect("the fixture answers")
                 .map(|working| working.bytes),
             Some(answered)
@@ -11709,13 +11760,21 @@ mod tests {
         refuse_only_with(GroupFunction::WorkingSetBytes, Status::INVALID);
         assert_eq!(
             plugin
-                .tower_window(0, &shape, None)
+                .tower_window(
+                    0,
+                    (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
+                    None
+                )
                 .expect("no answer is no error"),
             None
         );
         refuse_only(Some(GroupFunction::WorkingSetBytes));
         let error = plugin
-            .tower_window(0, &shape, None)
+            .tower_window(
+                0,
+                (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
+                None,
+            )
             .expect_err("a busy device stops the plan");
         assert!(
             error
@@ -11727,7 +11786,11 @@ mod tests {
         // the question gives its device and backend back: the next question is answered
         assert!(
             plugin
-                .tower_window(0, &shape, None)
+                .tower_window(
+                    0,
+                    (&shape, tenta_serving::vision_artifact::VISION_PROFILE),
+                    None
+                )
                 .expect("answered")
                 .is_some()
         );

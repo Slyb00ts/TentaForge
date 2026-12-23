@@ -191,6 +191,8 @@ tenta-schedule = { path = "../schedule" }
 tenta-test-models = { path = "../test-models" }
 # Where a pinned release lies in the machine's Hugging Face hub cache (the one model storage scheme).
 tenta-fetch = { path = "../fetch" }
+# The CPU oracle of the vision towers, which reads an mmproj by itself: a test holds the artifact's reading to it.
+tenta-vision-tower = { path = "../vision-tower" }
 # The row oracle the pick decode is compared with in the tests.
 tenta-tensor-processors = { path = "../tensor-processors", features = ["row-oracle"] }
 tenta-device = { path = "../device", features = ["fixture"] }

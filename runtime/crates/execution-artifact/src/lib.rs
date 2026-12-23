@@ -1110,6 +1110,11 @@ pub enum ResidentProfileKind {
     MuseGlimmerText,
     /// Nano Preview target, GDP and sparse attention in explicit layer order.
     NemoChonkNano,
+    /// **NemoChonk Nano's vision tower** (ADR-0016 amendment of 2026-12-23): a `pixtral` mmproj's thirty blocks of
+    /// full attention under a two-axis rotary, a gated feed-forward, RMS norms, a merger that keeps the channel first
+    /// and a break row between the merged rows; every tensor kept in its file's encoding as stored. Metadata version 15
+    /// carries the vision block. No layer records and no regions. Schedule class 2, the other tower's. Kind 20.
+    NemoChonkVision,
 }
 
 impl ResidentProfileKind {
@@ -1134,6 +1139,7 @@ impl ResidentProfileKind {
             Self::VoxCpm2 => 17,
             Self::MuseGlimmerText => 18,
             Self::NemoChonkNano => 19,
+            Self::NemoChonkVision => 20,
         }
     }
 
@@ -1158,6 +1164,7 @@ impl ResidentProfileKind {
             17 => Ok(Self::VoxCpm2),
             18 => Ok(Self::MuseGlimmerText),
             19 => Ok(Self::NemoChonkNano),
+            20 => Ok(Self::NemoChonkVision),
             _ => Err(refusal("resident profile kind is unknown")),
         }
     }
@@ -1181,7 +1188,8 @@ impl ResidentProfileKind {
             | Self::Gemma4Text
             | Self::VoxCpm2
             | Self::MuseGlimmerText
-            | Self::NemoChonkNano => false,
+            | Self::NemoChonkNano
+            | Self::NemoChonkVision => false,
             Self::Qwen38Mixed | Self::Qwen36Nvfp4Mixed | Self::Qwen35Hybrid | Self::Qwen38Mxfp4 => {
                 true
             }
@@ -1206,6 +1214,7 @@ impl ResidentProfileKind {
                 | Self::VoxCpm2
                 | Self::MuseGlimmerText
                 | Self::NemoChonkNano
+                | Self::NemoChonkVision
         )
     }
 
@@ -1229,9 +1238,12 @@ impl ResidentProfileKind {
             // Muse Glimmer's causal decoder: Gemma 4's text schedule (ADR-0016 amendment of 2026-12-19)
             | Self::MuseGlimmerText => 1,
             Self::NemoChonkNano => 7,
-            // The encoder-decoder speech schedule (ADR-0060), which the vision tower shares
+            // The encoder-decoder speech schedule (ADR-0060), which the vision towers share
             // (ADR-0065 §1).
-            Self::WhisperEncoderDecoder | Self::QwenVisionTower | Self::Qwen3Asr => 2,
+            Self::WhisperEncoderDecoder
+            | Self::QwenVisionTower
+            | Self::Qwen3Asr
+            | Self::NemoChonkVision => 2,
             // The voice schedule (ADR-0016 amendment of 2026-11-01).
             Self::PiperVits => 3,
             // The routed-experts schedule (ADR-0016 amendment of 2026-11-05).
@@ -1489,8 +1501,26 @@ const NEMOCHONK_FORMATS: [(u32, u32, u32, u32); 14] = [
     (39, 180, 32, 17),
 ];
 
-pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 21]> {
-    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 21]>> =
+/// NemoChonk Nano's vision tower's profile (ADR-0016 amendment of 2026-12-23): kind 20, every tensor in its file's encoding.
+pub const NEMOCHONK_VISION_PROFILE_NAME: &str = "nemochonk-vision-tower";
+/// The SHA-256 of its body (`goldens/nemochonk-vision-tower-v1.bin`).
+const NEMOCHONK_VISION_PROFILE_HASH: &str =
+    "82f955b60a5a1f6cb6d1790e94b944d5677a055c51d567a7bbf3fe4182a720e9";
+/// The storage a Nano tower's tensors may have, as [`NEMOCHONK_FORMATS`] states a row: `F32`, `Q8_0`, `Q4_K`, `Q5_K`,
+/// `Q6_K`, `IQ4_XS`, `BF16`, and `F16`, which the text model's files never hold.
+const NEMOCHONK_VISION_FORMATS: [(u32, u32, u32, u32); 8] = [
+    (0, 0, 1, 4),
+    (1, 2, 1, 2),
+    (8, 9, 32, 34),
+    (12, 3, 256, 144),
+    (13, 120, 256, 176),
+    (14, 4, 256, 210),
+    (23, 132, 256, 136),
+    (30, 1, 1, 2),
+];
+
+pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 22]> {
+    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 22]>> =
         std::sync::OnceLock::new();
     PROFILES
         .get_or_init(|| {
@@ -1737,6 +1767,13 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     body_hash: profile_hash(NEMOCHONK_PROFILE_HASH)?,
                     schema_ref: profile_schema_ref()?,
                 },
+                ResidentProfile {
+                    name: NEMOCHONK_VISION_PROFILE_NAME,
+                    version: 1,
+                    body: fixed_profile_body(ResidentProfileKind::NemoChonkVision)?,
+                    body_hash: profile_hash(NEMOCHONK_VISION_PROFILE_HASH)?,
+                    schema_ref: profile_schema_ref()?,
+                },
             ])
         })
         .as_ref()
@@ -1764,25 +1801,30 @@ fn profile_recipe(profile_kind: ResidentProfileKind) -> (u32, Vec<ResidentFormat
         ResidentProfileKind::Gemma4Text => (16, gemma4_format_recipes()),
         ResidentProfileKind::VoxCpm2 => (17, vox_format_recipes()),
         ResidentProfileKind::MuseGlimmerText => (18, muse_glimmer_format_recipes()),
-        ResidentProfileKind::NemoChonkNano => (
-            19,
-            NEMOCHONK_FORMATS
-                .iter()
-                .map(|&(_, code, e, b)| ResidentFormatRecipe {
-                    source_encoding: code,
-                    destination_encoding: code,
-                    block_elements: e,
-                    block_bytes: b,
-                    interleave_rows: 1,
-                    row_padding_multiple: 1,
-                    scale_prefix_bytes: 0,
-                    value_bytes: b,
-                    padding_byte: 0,
-                    group_shift: 0,
-                })
-                .collect(),
-        ),
+        ResidentProfileKind::NemoChonkNano => (19, kept_format_recipes(&NEMOCHONK_FORMATS)),
+        ResidentProfileKind::NemoChonkVision => {
+            (20, kept_format_recipes(&NEMOCHONK_VISION_FORMATS))
+        }
     }
+}
+
+/// One row a storage of `formats`, each kept as its file stores it.
+fn kept_format_recipes(formats: &[(u32, u32, u32, u32)]) -> Vec<ResidentFormatRecipe> {
+    formats
+        .iter()
+        .map(|&(_, code, e, b)| ResidentFormatRecipe {
+            source_encoding: code,
+            destination_encoding: code,
+            block_elements: e,
+            block_bytes: b,
+            interleave_rows: 1,
+            row_padding_multiple: 1,
+            scale_prefix_bytes: 0,
+            value_bytes: b,
+            padding_byte: 0,
+            group_shift: 0,
+        })
+        .collect()
 }
 
 fn fixed_profile_body(profile_kind: ResidentProfileKind) -> ExecutionArtifactResult<&'static [u8]> {
@@ -2874,7 +2916,7 @@ mod tests {
     #[test]
     fn resident_profile_goldens_decode_with_all_fixed_fields() {
         let profiles = resident_profiles().expect("fixed profile registry");
-        assert_eq!(profiles.len(), 21);
+        assert_eq!(profiles.len(), 22);
         let expected = [
             (
                 "amd-dense-native",
@@ -2981,12 +3023,17 @@ mod tests {
                 include_bytes!("../goldens/nemochonk-nano-v1.bin").as_slice(),
                 NEMOCHONK_PROFILE_HASH,
             ),
+            (
+                "nemochonk-vision-tower",
+                include_bytes!("../goldens/nemochonk-vision-tower-v1.bin").as_slice(),
+                NEMOCHONK_VISION_PROFILE_HASH,
+            ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2,
         // the routed stream's its version 3 (a stored member, ADR-0068 amendment of 2026-12-09), VoxCPM2's its version 3
         // (the MLX int4 release); the rest at 1.
         let versions = [
-            1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 3, 1, 1,
+            1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 4, 3, 1, 1, 1,
         ];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: vision_artifact.rs
-// Description: The Qwen3-VL vision tower's resident artifact (ADR-0016 amendment of 2026-11-01, ADR-0065): the vision block, the sources and the manifest of `qwen3vl-vision-tower`, built from the workspace's one GGUF reader over a `qwen3vl_merger` mmproj file and the file's own payload bytes.
+// Description: A vision tower's resident artifact (ADR-0016 amendments of 2026-11-01 and 2026-12-23, ADR-0065): the vision block, the sources and the manifest of `qwen3vl-vision-tower` over a `qwen3vl_merger` mmproj, or of `nemochonk-vision-tower` over NemoChonk Nano's `pixtral` one, built from the workspace's one GGUF reader and the file's own payload bytes.
 // Example: let (artifact, bytes) = vision_artifact_from_path(path)?;
 // =============================================================================
 
@@ -13,6 +13,10 @@
 //! of each source's bytes to its destination, written by the same chunk order the Whisper artifact
 //! uses. The one exception is a raw `Q8_0` matrix (profile version 2), which the host widens to
 //! `F16` as it hashes and writes it.
+//!
+//! **Which tower a file holds is its own word**, `clip.projector_type`: the block, the profile and
+//! the reader of a client's image ([`crate::image_input::ImageReader`]) follow from it. A Nano tower
+//! keeps every tensor in its file's encoding, `Q8_0` too.
 
 use std::io::{Read, Seek};
 
@@ -21,8 +25,9 @@ use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, ExecutionManifest, ResidentMetadata,
     ResidentMetadataContext, ResidentProfile, VISION_HALF_ENCODING, VISION_PLANE_ENCODING,
-    VISION_Q8_ENCODING, VisionMetadata, VisionSourceSpan, resident_profiles, vision_manifest,
-    vision_resident_metadata,
+    VISION_Q8_ENCODING, VisionMetadata, VisionSourceSpan, admit_nemochonk_vision,
+    nemochonk_vision_encoding, nemochonk_vision_resident_metadata, resident_profiles,
+    vision_manifest, vision_resident_metadata,
 };
 use tenta_model_formats::{
     GgufByteOrder, GgufDocument, MetadataArray, MetadataValue, QuantizationType,
@@ -34,11 +39,15 @@ use crate::whisper_artifact::{resident_chunks, resident_leaves, resident_load_sn
 /// The profile every `qwen3vl_merger` mmproj is loaded under.
 pub const VISION_PROFILE: &str = "qwen3vl-vision-tower";
 
+/// The profile NemoChonk Nano's `pixtral` mmproj is loaded under.
+pub use tenta_execution_artifact::NEMOCHONK_VISION_PROFILE_NAME;
+
 /// The subject a vision tower artifact's refusals name.
 const SUBJECT: &str = "vision tower artifact";
 
-/// The projector this profile admits (`clip.projector_type`).
+/// The projectors this module admits (`clip.projector_type`): Qwen3-VL's and NemoChonk Nano's.
 const PROJECTOR: &str = "qwen3vl_merger";
+const NEMOCHONK_PROJECTOR: &str = "pixtral";
 
 /// The fewest and the most image rows (merged tokens) one image is resized to: llama.cpp's
 /// `set_limit_image_tokens(8, 4096)` for Qwen3-VL (`evidence/TF-P02-104/mmproj-qwen38-metadata.txt`),
@@ -89,11 +98,22 @@ pub fn vision_profile() -> ServingResult<&'static ResidentProfile> {
 ///
 /// When the registry does not hold that version.
 pub fn vision_profile_version(version: u32) -> ServingResult<&'static ResidentProfile> {
+    registered(VISION_PROFILE, version)
+}
+
+/// The registered profile `name` of `version`.
+fn registered(name: &str, version: u32) -> ServingResult<&'static ResidentProfile> {
     resident_profiles()
         .map_err(|error| refusal(error.to_string()))?
         .iter()
-        .find(|profile| profile.name == VISION_PROFILE && profile.version == version)
+        .find(|profile| profile.name == name && profile.version == version)
         .ok_or_else(|| refusal("the vision tower profile is not registered"))
+}
+
+/// Whether `profile` is a vision tower's.
+#[must_use]
+pub fn is_tower(profile: &str) -> bool {
+    matches!(profile, VISION_PROFILE | NEMOCHONK_VISION_PROFILE_NAME)
 }
 
 pub(crate) fn count(document: &GgufDocument, key: &str) -> ServingResult<u32> {
@@ -119,18 +139,89 @@ fn triple(document: &GgufDocument, key: &str) -> ServingResult<[u32; 3]> {
     }
 }
 
-/// **The vision block a `qwen3vl_merger` mmproj declares**: its geometry from the `clip.vision.*`
-/// keys and the position table's rows, its preprocessing constants, and the profile's row bounds
-/// and rotary base. A file of another projector, with a DeepStack layer, or of another merge than
-/// two is refused by name.
+/// Whether the file holds a NemoChonk Nano tower, by its projector; one of neither tower is refused.
+fn is_nemochonk(document: &GgufDocument) -> ServingResult<bool> {
+    match document.metadata("clip.projector_type") {
+        Some(MetadataValue::String(value)) if value == PROJECTOR => Ok(false),
+        Some(MetadataValue::String(value)) if value == NEMOCHONK_PROJECTOR => Ok(true),
+        _ => Err(refusal(
+            "clip.projector_type is neither qwen3vl_merger nor pixtral",
+        )),
+    }
+}
+
+/// A key that is a float, narrowed to the `f32` it was written as.
+fn float(document: &GgufDocument, key: &str) -> ServingResult<f32> {
+    document
+        .metadata(key)
+        .and_then(MetadataValue::as_f64)
+        .map(|value| value as f32)
+        .ok_or_else(|| refusal(format!("{key} is not a float")))
+}
+
+/// **The vision block a Nano mmproj declares**: every word its own key's, the rows an image may leave
+/// what its side gives. A file whose graph or image processing is another's (its feed-forward not
+/// gated by SiLU, another resize, an image held to another edge than the rotary's) is refused by the
+/// key that says so.
+fn nemochonk_vision_metadata(document: &GgufDocument) -> ServingResult<VisionMetadata> {
+    if document.metadata("clip.use_silu") != Some(&MetadataValue::Bool(true)) {
+        return Err(refusal("clip.use_silu is not true"));
+    }
+    if document.metadata("clip.vision.image_resize_algo")
+        != Some(&MetadataValue::String("bicubic_opencv".to_owned()))
+    {
+        return Err(refusal(
+            "clip.vision.image_resize_algo is not bicubic_opencv",
+        ));
+    }
+    let edge = count(document, "clip.vision.image_size")?;
+    if count(document, "clip.vision.preproc_image_size")? != edge {
+        return Err(refusal(
+            "clip.vision.preproc_image_size is not clip.vision.image_size",
+        ));
+    }
+    let patch_size = count(document, "clip.vision.patch_size")?;
+    let position_side = edge
+        .checked_div(patch_size)
+        .filter(|side| side.checked_mul(patch_size) == Some(edge))
+        .ok_or_else(|| refusal("clip.vision.image_size is not whole patches"))?;
+    let spatial_merge = count(document, "clip.vision.spatial_merge_size")?;
+    let side = position_side.checked_div(spatial_merge).unwrap_or(0);
+    let vision = VisionMetadata {
+        hidden: count(document, "clip.vision.embedding_length")?,
+        heads: count(document, "clip.vision.attention.head_count")?,
+        feed_forward: count(document, "clip.vision.feed_forward_length")?,
+        blocks: count(document, "clip.vision.block_count")?,
+        channels: 3,
+        patch_size,
+        position_side,
+        spatial_merge,
+        projection: count(document, "clip.vision.projection_dim")?,
+        min_rows: 1,
+        max_rows: side
+            .checked_mul(side)
+            .and_then(|rows| rows.checked_add(side.saturating_sub(1)))
+            .ok_or_else(|| refusal("clip.vision.image_size leaves too many rows"))?,
+        epsilon_bits: float(document, "clip.vision.attention.layer_norm_epsilon")?.to_bits(),
+        rope_theta_bits: float(document, "clip.rope.freq_base")?.to_bits(),
+        image_mean_bits: triple(document, "clip.vision.image_mean")?,
+        image_std_bits: triple(document, "clip.vision.image_std")?,
+    };
+    admit_nemochonk_vision(&vision).map_err(|error| refusal(error.to_string()))?;
+    Ok(vision)
+}
+
+/// **The vision block an mmproj declares**: its geometry from the `clip.vision.*` keys (and, for a
+/// `qwen3vl_merger`, the position table's rows), its preprocessing constants, and the profile's row
+/// bounds and rotary base. A file of another projector, with a DeepStack layer, or of another merge
+/// than two is refused by name.
 ///
 /// # Errors
 ///
 /// A key that is missing or of another type, or a geometry the profile does not admit.
 pub fn vision_metadata(document: &GgufDocument) -> ServingResult<VisionMetadata> {
-    match document.metadata("clip.projector_type") {
-        Some(MetadataValue::String(value)) if value == PROJECTOR => {}
-        _ => return Err(refusal("clip.projector_type is not qwen3vl_merger")),
+    if is_nemochonk(document)? {
+        return nemochonk_vision_metadata(document);
     }
     if let Some(MetadataArray::Bool(layers)) = document.array("clip.vision.is_deepstack_layers")
         && layers.iter().any(|deepstack| *deepstack)
@@ -139,11 +230,7 @@ pub fn vision_metadata(document: &GgufDocument) -> ServingResult<VisionMetadata>
             "a DeepStack layer is not admitted under qwen3vl-vision-tower version 1",
         ));
     }
-    let epsilon = document
-        .metadata("clip.vision.attention.layer_norm_epsilon")
-        .and_then(MetadataValue::as_f64)
-        .ok_or_else(|| refusal("clip.vision.attention.layer_norm_epsilon is not a float"))?
-        as f32;
+    let epsilon = float(document, "clip.vision.attention.layer_norm_epsilon")?;
     let hidden = count(document, "clip.vision.embedding_length")?;
     let positions = document
         .tensors()
@@ -183,15 +270,23 @@ pub fn vision_metadata(document: &GgufDocument) -> ServingResult<VisionMetadata>
 
 /// **Every tensor the file holds**, as the profile names them: its own name, its span, its
 /// dimensions (GGUF order), its encoding and the reader's SHA-256 of its payload. A tensor in a
-/// type the profile does not read (anything but `F32`, `BF16`, `F16` and `Q8_0`) is refused by name.
+/// type the profile does not read (for Qwen's anything but `F32`, `BF16`, `F16` and `Q8_0`, for a
+/// Nano tower what [`nemochonk_vision_encoding`] does not name) is refused by name.
 ///
 /// # Errors
 ///
 /// A tensor of another type, or a span past the file.
 pub fn source_spans(document: &GgufDocument) -> ServingResult<Vec<VisionSourceSpan>> {
+    let nemochonk = is_nemochonk(document)?;
     let mut spans = Vec::with_capacity(document.tensors().len());
     for (index, tensor) in document.tensors().iter().enumerate() {
         let encoding = match tensor.quantization {
+            stored if nemochonk => nemochonk_vision_encoding(stored as u32).ok_or_else(|| {
+                refusal(format!(
+                    "{} is stored as {stored:?}, which nemochonk-vision-tower does not keep",
+                    tensor.name
+                ))
+            })?,
             QuantizationType::F32 => 0,
             QuantizationType::Bf16 => VISION_PLANE_ENCODING,
             QuantizationType::F16 => VISION_HALF_ENCODING,
@@ -266,8 +361,8 @@ fn snapshot_hash(
 ///
 /// # Errors
 ///
-/// A document that is not a `qwen3vl-vision-tower` model, a read that fails, or bytes that are not
-/// the ones the reader admitted.
+/// A document that is no tower this module names, a read that fails, or bytes that are not the ones
+/// the reader admitted.
 pub fn vision_artifact<F: Read + Seek>(
     document: &GgufDocument,
     file: &mut F,
@@ -277,25 +372,34 @@ pub fn vision_artifact<F: Read + Seek>(
         return Err(refusal("the mmproj file is not little-endian"));
     }
     let spans = source_spans(document)?;
-    // version 1 for a tower of BF16 matrices (its manifests and identities unchanged), version 2 as soon as one is F16 or Q8_0
-    let profile = vision_profile_version(
-        if spans
-            .iter()
-            .any(|span| matches!(span.encoding, VISION_HALF_ENCODING | VISION_Q8_ENCODING))
-        {
-            2
-        } else {
-            1
-        },
-    )?;
+    let nemochonk = is_nemochonk(document)?;
+    let profile = if nemochonk {
+        registered(NEMOCHONK_VISION_PROFILE_NAME, 1)?
+    } else {
+        // version 1 for a tower of BF16 matrices (its manifests and identities unchanged), version 2 as soon as one is F16 or Q8_0
+        vision_profile_version(
+            if spans
+                .iter()
+                .any(|span| matches!(span.encoding, VISION_HALF_ENCODING | VISION_Q8_ENCODING))
+            {
+                2
+            } else {
+                1
+            },
+        )?
+    };
     let admitted = AdmittedSourceDescriptor {
         identity: content_hash("gguf-artifact", document.sha256())?,
         length: document.file_len(),
     };
     let vision = vision_metadata(document)?;
     let snapshot = snapshot_hash(&admitted, profile, &vision)?;
-    let metadata = vision_resident_metadata(vision, snapshot.clone(), &admitted.identity, &spans)
-        .map_err(|error| refusal(error.to_string()))?;
+    let metadata = if nemochonk {
+        nemochonk_vision_resident_metadata(vision, snapshot.clone(), &admitted.identity, &spans)
+    } else {
+        vision_resident_metadata(vision, snapshot.clone(), &admitted.identity, &spans)
+    }
+    .map_err(|error| refusal(error.to_string()))?;
     let context = ResidentMetadataContext {
         profile,
         manifest: None,
@@ -367,7 +471,7 @@ impl VisionArtifact {
             SUBJECT,
             &self.admitted,
             &self.metadata,
-            vision_profile_version(self.manifest.profile.version)?,
+            registered(self.profile(), self.manifest.profile.version)?,
             // a tower answers no pick
             &[],
         )
@@ -388,6 +492,12 @@ impl VisionArtifact {
             content_hash("configuration-pin", digest)?,
             self.metadata.shape.context,
         ))
+    }
+
+    /// The name of the profile it is loaded under.
+    #[must_use]
+    pub fn profile(&self) -> &str {
+        &self.manifest.profile.name
     }
 
     /// The vision block the artifact carries.

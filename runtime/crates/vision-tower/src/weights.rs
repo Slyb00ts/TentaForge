@@ -265,12 +265,12 @@ impl TowerParts {
 }
 
 /// The open file and the document read from it.
-struct Source<'a> {
+pub(crate) struct MmprojTensors<'a> {
     file: File,
     document: &'a GgufDocument,
 }
 
-fn as_count(document: &GgufDocument, key: &'static str) -> Result<usize, VisionError> {
+pub(crate) fn as_count(document: &GgufDocument, key: &'static str) -> Result<usize, VisionError> {
     match document.metadata(key) {
         Some(MetadataValue::Unsigned(value)) => {
             usize::try_from(*value).map_err(|_| VisionError::Metadata {
@@ -289,7 +289,27 @@ fn as_count(document: &GgufDocument, key: &'static str) -> Result<usize, VisionE
     }
 }
 
-impl Source<'_> {
+/// A float key, narrowed to the binary32 it was written as.
+pub(crate) fn float(document: &GgufDocument, key: &'static str) -> Result<f32, VisionError> {
+    document
+        .metadata(key)
+        .and_then(MetadataValue::as_f64)
+        .map(|value| value as f32)
+        .ok_or(VisionError::Metadata {
+            key,
+            reason: "is missing or not a float",
+        })
+}
+
+impl<'a> MmprojTensors<'a> {
+    /// The tensors of `document`, read from the file at `path`.
+    pub(crate) fn open(path: &Path, document: &'a GgufDocument) -> Result<Self, VisionError> {
+        Ok(Self {
+            file: File::open(path)?,
+            document,
+        })
+    }
+
     fn descriptor(&self, name: &str) -> Result<&TensorDescriptor, VisionError> {
         self.document
             .tensors()
@@ -351,7 +371,7 @@ impl Source<'_> {
         Ok((quantization, bytes))
     }
 
-    fn matrix(
+    pub(crate) fn matrix(
         &mut self,
         name: &str,
         inputs: usize,
@@ -378,7 +398,7 @@ impl Source<'_> {
     }
 
     /// Any tensor, widened to binary32 in stored order.
-    fn values(&mut self, name: &str, expected: &[u64]) -> Result<Vec<f32>, VisionError> {
+    pub(crate) fn values(&mut self, name: &str, expected: &[u64]) -> Result<Vec<f32>, VisionError> {
         let (quantization, bytes) = self.bytes(name, expected)?;
         match quantization {
             QuantizationType::F32 => f32_values(&bytes),
@@ -438,9 +458,13 @@ fn u16_values(bytes: &[u8]) -> Result<Vec<u16>, VisionError> {
     Ok(out)
 }
 
-/// Reads a `qwen3vl_merger` mmproj GGUF: the geometry from its metadata, every tensor with its shape
-/// checked. Returns the parts and the file's SHA-256.
-pub(crate) fn load(path: &Path) -> Result<(TowerParts, [u8; 32]), VisionError> {
+/// The admitted little-endian GGUF at `path`, whose `clip.projector_type` is `projector` (`otherwise` says that it is
+/// not).
+pub(crate) fn document(
+    path: &Path,
+    projector: &str,
+    otherwise: &'static str,
+) -> Result<GgufReadConstruction<io::Empty>, VisionError> {
     let mut read = GgufReadConstruction::<io::Empty>::holding(
         GgufReadInput::Path {
             path: path.to_path_buf(),
@@ -460,39 +484,34 @@ pub(crate) fn load(path: &Path) -> Result<(TowerParts, [u8; 32]), VisionError> {
         });
     }
     match document.metadata("clip.projector_type") {
-        Some(MetadataValue::String(value)) if value == PROJECTOR => {}
-        Some(_) => {
-            return Err(VisionError::Metadata {
-                key: "clip.projector_type",
-                reason: "is not qwen3vl_merger",
-            });
-        }
-        None => {
-            return Err(VisionError::Metadata {
-                key: "clip.projector_type",
-                reason: "is missing",
-            });
-        }
+        Some(MetadataValue::String(value)) if value == projector => Ok(read),
+        Some(_) => Err(VisionError::Metadata {
+            key: "clip.projector_type",
+            reason: otherwise,
+        }),
+        None => Err(VisionError::Metadata {
+            key: "clip.projector_type",
+            reason: "is missing",
+        }),
     }
+}
+
+/// Reads a `qwen3vl_merger` mmproj GGUF: the geometry from its metadata, every tensor with its shape
+/// checked. Returns the parts and the file's SHA-256.
+pub(crate) fn load(path: &Path) -> Result<(TowerParts, [u8; 32]), VisionError> {
+    let read = document(path, PROJECTOR, "is not qwen3vl_merger")?;
+    let Some(document) = read.document() else {
+        return Err(VisionError::Gguf(format!("{:?}", read.refusal())));
+    };
     if as_count(document, "clip.vision.spatial_merge_size")? != crate::MERGE {
         return Err(VisionError::Metadata {
             key: "clip.vision.spatial_merge_size",
             reason: "is not 2",
         });
     }
-    let eps_key = "clip.vision.attention.layer_norm_epsilon";
-    let layer_norm_eps = document
-        .metadata(eps_key)
-        .and_then(MetadataValue::as_f64)
-        .ok_or(VisionError::Metadata {
-            key: eps_key,
-            reason: "is missing or not a float",
-        })? as f32;
+    let layer_norm_eps = float(document, "clip.vision.attention.layer_norm_epsilon")?;
     let hidden = as_count(document, "clip.vision.embedding_length")?;
-    let mut source = Source {
-        file: File::open(path)?,
-        document,
-    };
+    let mut source = MmprojTensors::open(path, document)?;
     let positions = source.descriptor("v.position_embd.weight")?;
     let rows = positions.dimensions.get(1).copied().unwrap_or(0);
     let side = rows.isqrt();

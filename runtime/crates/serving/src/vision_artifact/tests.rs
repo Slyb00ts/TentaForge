@@ -294,3 +294,288 @@ fn the_qwen38_mmproj_becomes_a_vision_artifact() {
         artifact.metadata_bytes.len()
     );
 }
+
+/// Writes a two-block Nano tower of hidden 64 over two heads, patch 2, four patches a side and rows of 32, its matrices
+/// `Q8_0`, to `path`; `change` edits the metadata first.
+fn write_tiny_nano(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut Vec<(String, WrittenValue)>),
+) -> VisionMetadata {
+    let triple = [0.5_f32, 0.25, 0.75].map(f32::to_bits);
+    let block = VisionMetadata {
+        hidden: 64,
+        heads: 2,
+        feed_forward: 96,
+        blocks: 2,
+        channels: 3,
+        patch_size: 2,
+        position_side: 4,
+        spatial_merge: 2,
+        projection: 32,
+        min_rows: 1,
+        max_rows: 5,
+        epsilon_bits: 1e-5_f32.to_bits(),
+        rope_theta_bits: 10_000.0_f32.to_bits(),
+        image_mean_bits: triple,
+        image_std_bits: triple,
+    };
+    let (planned, payloads): (Vec<_>, Vec<_>) =
+        tenta_execution_artifact::nemochonk_vision_sources(&block)
+            .into_iter()
+            .enumerate()
+            .map(|(seed, (name, dimensions))| {
+                let count = dimensions.iter().product::<u64>() as usize;
+                let plain = dimensions.len() != 2 || name == "mm.patch_merger.weight";
+                let bytes: Vec<u8> = if plain {
+                    (0..count)
+                        .flat_map(|index| value(seed, index).to_le_bytes())
+                        .collect()
+                } else {
+                    (0..count / 32)
+                        .flat_map(|index| {
+                            // codes of either sign, under a scale that keeps a row's sums near one
+                            let mut block: [u8; 34] =
+                                std::array::from_fn(|at| (seed * 31 + index * 7 + at * 53) as u8);
+                            block[..2].copy_from_slice(&0x1800_u16.to_le_bytes());
+                            block
+                        })
+                        .collect()
+                };
+                let tensor = PlannedTensor {
+                    name,
+                    dimensions,
+                    quantization: if plain { Q::F32 } else { Q::Q8_0 },
+                };
+                (tensor, bytes)
+            })
+            .unzip();
+    let vision = |key: &str, value| (format!("clip.vision.{key}"), value);
+    let text = |value: &str| WrittenValue::String(value.to_owned());
+    let floats = || WrittenValue::Float32Array(triple.map(f32::from_bits).to_vec());
+    let mut metadata = vec![
+        ("general.architecture".to_owned(), text("clip")),
+        ("clip.projector_type".to_owned(), text("pixtral")),
+        ("clip.use_silu".to_owned(), WrittenValue::Bool(true)),
+        (
+            "clip.rope.freq_base".to_owned(),
+            WrittenValue::Float32(10_000.0),
+        ),
+        vision("image_resize_algo", text("bicubic_opencv")),
+        vision("attention.layer_norm_epsilon", WrittenValue::Float32(1e-5)),
+        vision("image_mean", floats()),
+        vision("image_std", floats()),
+    ];
+    metadata.extend(
+        [
+            ("projection_dim", 32),
+            ("image_size", 8),
+            ("preproc_image_size", 8),
+            ("patch_size", 2),
+            ("embedding_length", 64),
+            ("feed_forward_length", 96),
+            ("block_count", 2),
+            ("attention.head_count", 2),
+            ("spatial_merge_size", 2),
+        ]
+        .map(|(key, value)| vision(key, WrittenValue::Uint32(value))),
+    );
+    change(&mut metadata);
+    let file = std::fs::File::create(path).expect("create");
+    write_gguf(
+        std::io::BufWriter::new(file),
+        &metadata,
+        &planned,
+        |index, buffer| {
+            buffer.extend_from_slice(&payloads[index]);
+            Ok(())
+        },
+    )
+    .expect("write");
+    block
+}
+
+/// Where the test `tag` writes its tiny Nano tower.
+fn nano_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "tenta-nano-vision-artifact-{}-{tag}.gguf",
+        std::process::id()
+    ))
+}
+
+/// The tiny Nano tower whose metadata `change` edited, made an artifact (or refused).
+fn nano_of(
+    tag: &str,
+    change: impl FnOnce(&mut Vec<(String, WrittenValue)>),
+) -> (VisionMetadata, ServingResult<(VisionArtifact, Vec<u8>)>) {
+    let path = nano_path(tag);
+    let block = write_tiny_nano(&path, change);
+    let result = vision_artifact_from_path(&path);
+    let _ = std::fs::remove_file(&path);
+    (block, result)
+}
+
+/// **A Nano mmproj is known by its projector and becomes its own profile's artifact**: the block its keys say, every
+/// `Q8_0` matrix's own blocks in the weights span with none widened, and a reader of a client's images that spells
+/// them its way.
+#[test]
+fn a_tiny_nano_mmproj_keeps_its_files_blocks_and_names_its_reader() {
+    use crate::image_input::ImageReader;
+    let (block, made) = nano_of("plain", |_| {});
+    let (artifact, file) = made.expect("the artifact");
+    assert_eq!(*artifact.vision().expect("the block"), block);
+    assert_eq!(artifact.profile(), "nemochonk-vision-tower");
+    assert!(is_tower(artifact.profile()) && is_tower(VISION_PROFILE) && !is_tower("whisper"));
+    let snapshot = artifact.load_snapshot().expect("the snapshot");
+    assert_eq!(snapshot.profile.name().expect("a name"), artifact.profile());
+    assert_eq!(snapshot.shape.context, 16, "the most patches of an image");
+    let mut weights = Vec::new();
+    artifact
+        .for_each_chunk(&file, |component, offset, bytes, _| {
+            if component == COMPONENT_WEIGHTS {
+                weights.push((offset, bytes.to_vec()));
+            }
+            Ok(())
+        })
+        .expect("the chunks");
+    let matrices: Vec<_> = artifact
+        .metadata
+        .sources
+        .iter()
+        .filter(|source| source.destination_span == 0)
+        .collect();
+    // seven a block, the patch embedding and the merger's three
+    assert_eq!(matrices.len(), 2 * 7 + 4);
+    for matrix in matrices {
+        let (_, bytes) = weights
+            .iter()
+            .find(|(offset, _)| *offset == matrix.destination_offset)
+            .expect("a chunk at the matrix's offset");
+        let at = matrix.source_byte_offset as usize;
+        assert_eq!(matrix.source_encoding, matrix.destination_encoding);
+        assert_eq!(
+            bytes.as_slice(),
+            &file[at..at + matrix.source_byte_length as usize],
+            "{}",
+            matrix.name
+        );
+    }
+    let reader = ImageReader::of_tower(&artifact).expect("a reader");
+    assert_eq!(
+        (reader.pad(), reader.closing()),
+        ("[IMG]", Some("[IMG_END]"))
+    );
+    let ImageReader::LongestEdge(spec) = reader else {
+        panic!("a Nano tower reads by its longest edge")
+    };
+    assert_eq!((spec.patch, spec.merge, spec.longest_edge), (2, 2, 8));
+    assert_eq!(spec.std, [0.5, 0.25, 0.75]);
+    let (qwen, _) = artifact_of(PLAIN, "reader").expect("the other tower");
+    assert_eq!(
+        ImageReader::of_tower(&qwen).expect("a reader"),
+        ImageReader::QwenVl
+    );
+}
+
+/// **The CPU oracle, which reads the same file by itself, answers the rows the artifact declares**: as many for the
+/// largest image as its block says, the file's own break row between the two merged ones, and other rows for another
+/// image.
+#[test]
+fn the_oracle_answers_the_rows_a_nano_artifact_declares() {
+    let path = nano_path("oracle");
+    let block = write_tiny_nano(&path, |_| {});
+    let side = block.position_side as usize;
+    let width = block.projection as usize;
+    let image = |seed| -> Vec<f32> {
+        (0..side * side * 12)
+            .map(|index| value(seed, index))
+            .collect()
+    };
+    let (one, other) = (image(1), image(2));
+    let rows =
+        tenta_vision_tower::nemochonk_rows(&path, &[(side, side, &one), (side, side, &other)]);
+    let _ = std::fs::remove_file(&path);
+    let rows = rows.expect("two windows");
+    let break_row = tenta_execution_artifact::nemochonk_vision_sources(&block)
+        .iter()
+        .position(|source| source.0 == "v.token_embd.img_break")
+        .expect("the break row");
+    for rows in &rows {
+        assert_eq!(rows.len(), block.max_rows as usize * width);
+        assert!(rows.iter().all(|value| value.is_finite()));
+        let expected: Vec<f32> = (0..width).map(|index| value(break_row, index)).collect();
+        assert_eq!(rows[2 * width..3 * width], expected);
+    }
+    assert_ne!(rows[0][..width], rows[1][..width]);
+}
+
+/// **A `pixtral` file of another graph or another image processing is refused by the key that says so**: a Mistral or a
+/// Pixtral release shares the projector's name and the tensors' names.
+#[test]
+fn a_pixtral_mmproj_that_is_no_nano_tower_is_refused_by_its_key() {
+    let without = |key: &'static str| {
+        move |metadata: &mut Vec<(String, WrittenValue)>| metadata.retain(|entry| entry.0 != key)
+    };
+    let set = |key: &'static str, value: WrittenValue| {
+        move |metadata: &mut Vec<(String, WrittenValue)>| {
+            for entry in metadata.iter_mut().filter(|entry| entry.0 == key) {
+                entry.1 = value.clone();
+            }
+        }
+    };
+    let reason = |tag: &str, made: ServingResult<_>| match made {
+        Err(refusal) => refusal.to_string(),
+        Ok(_) => panic!("{tag} was admitted"),
+    };
+    for key in [
+        "clip.use_silu",
+        "clip.vision.image_resize_algo",
+        "clip.rope.freq_base",
+    ] {
+        let said = reason(key, nano_of("without", without(key)).1);
+        assert!(said.contains(key), "{key}: {said}");
+    }
+    for (key, value) in [
+        ("clip.vision.preproc_image_size", 12),
+        ("clip.vision.image_size", 12),
+        ("clip.vision.patch_size", 3),
+    ] {
+        let said = reason(key, nano_of("set", set(key, WrittenValue::Uint32(value))).1);
+        assert!(said.contains("clip.vision."), "{key}: {said}");
+    }
+    let said = reason(
+        "hidden",
+        nano_of(
+            "hidden",
+            set("clip.vision.embedding_length", WrittenValue::Uint32(32)),
+        )
+        .1,
+    );
+    assert!(said.contains("mm."), "the first tensor it is not: {said}");
+}
+
+/// **The Nano Preview's mmproj is an artifact of 277 sources** (run by hand).
+#[test]
+#[ignore = "reads the 1.8 GB Nano mmproj"]
+fn the_nano_mmproj_becomes_a_vision_artifact() {
+    let (artifact, _) = vision_artifact_from_path(std::path::Path::new(tenta_test_models::path(
+        "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    )))
+    .expect("the artifact");
+    assert_eq!(artifact.metadata.sources.len(), 277);
+    let vision = artifact.vision().expect("the block");
+    assert_eq!(
+        (
+            vision.hidden,
+            vision.blocks,
+            vision.position_side,
+            vision.max_rows
+        ),
+        (2048, 30, 110, 3079)
+    );
+    println!(
+        "nano tower artifact weights={} constants={} metadata={}",
+        artifact.manifest.spans[0].length,
+        artifact.manifest.spans[1].length,
+        artifact.metadata_bytes.len()
+    );
+}

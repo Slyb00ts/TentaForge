@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # File: pack_profile_bodies.py
-# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block, the post-norm encoder block, the Gemma 4 text block, the VoxCPM2 block and the Muse Glimmer text block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
+# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block, the post-norm encoder block, the Gemma 4 text block, the VoxCPM2 block, the Muse Glimmer text block and the NemoChonk Nano vision tower block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
 # Example: python3 pack_profile_bodies.py --write
 # =============================================================================
 
@@ -42,6 +42,7 @@ PROFILE_KINDS = {
     "gemma4-text": 16,
     "voxcpm2": 17,
     "muse-glimmer-text": 18,
+    "nemochonk-vision-tower": 20,
 }
 
 MASK64 = (1 << 64) - 1
@@ -349,6 +350,23 @@ def main() -> None:
     elif golden.read_bytes() != block:
         raise SystemExit("qwen-vision-v5.bin differs from the packed block")
     print(f"qwen-vision-v5 bytes={len(block)} sha256={digest}")
+    tower = data["nemochonk_vision_v15"]
+    block = struct.pack("<11I", *tower["fields"])
+    block += struct.pack("<8f", *tower["floats"])
+    digest = hashlib.sha256(block).hexdigest()
+    if "body_sha256" not in tower:
+        if not arguments.write:
+            raise SystemExit("the Nano vision tower block has no recorded digest; run with --write")
+        tower["body_bytes"] = len(block)
+        tower["body_sha256"] = digest
+    if len(block) != tower["body_bytes"] or digest != tower["body_sha256"]:
+        raise SystemExit("the Nano vision tower block differs from the recorded one")
+    golden = here / "nemochonk-vision-v15.bin"
+    if arguments.write:
+        golden.write_bytes(block)
+    elif golden.read_bytes() != block:
+        raise SystemExit("nemochonk-vision-v15.bin differs from the packed block")
+    print(f"nemochonk-vision-v15 bytes={len(block)} sha256={digest}")
     routed = data["routed_moe_v6"]
     block = struct.pack("<11I", *routed["words_before_scale"])
     block += struct.pack("<f", routed["routed_scale"])

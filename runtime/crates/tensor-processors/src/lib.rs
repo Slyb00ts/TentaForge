@@ -52,6 +52,7 @@
 //! - [`profile`]: the detector profiles, which compose them and check graph ports at load;
 //! - [`ctc`]: pinned dictionaries, CTC output admission and greedy decoding for recognition;
 //! - [`vision_patches`]: `qwen-vl-patches` v1, an `rgb8` frame to the Qwen vision tower's patch rows (ADR-0065).
+//! - [`longest_edge_patches`]: `longest-edge-patches` v1, an `rgb8` frame to NemoChonk Nano's vision tower's patch rows.
 
 pub mod answer;
 pub mod byte_graph;
@@ -67,6 +68,7 @@ pub mod graph_classes;
 pub mod hand;
 pub mod image;
 pub mod jpeg;
+pub mod longest_edge_patches;
 pub mod nms;
 pub mod normalise;
 pub mod ocr;

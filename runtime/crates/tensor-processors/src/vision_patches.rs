@@ -55,8 +55,9 @@ pub struct ImagePatches {
     pub grid_w: u32,
     /// Patch rows before the 2x2 merge (a multiple of `merge`).
     pub grid_h: u32,
-    /// `grid_w * grid_h` patches of [`patch_values`] values, in merge-group order: for each merged cell in
-    /// row-major order, its `merge x merge` patches row-major.
+    /// `grid_w * grid_h` patches of `3 x patch x patch` values, channel first, in the order their tower reads them:
+    /// [`qwen_vl_patches`]'s in merge-group order (for each merged cell in row-major order, its `merge x merge`
+    /// patches row-major), [`crate::longest_edge_patches`]'s row by row over the image.
     pub patches: Vec<f32>,
 }
 
@@ -70,7 +71,8 @@ impl ImagePatches {
     }
 }
 
-const MAX_FRAME_PIXELS: u64 = 1 << 24;
+/// The most pixels of a frame either processor takes: `image-decode` v1's bound.
+pub(crate) const MAX_FRAME_PIXELS: u64 = 1 << 24;
 
 /// mtmd's `calc_size_preserved_ratio(size, patch * merge, min_pixels, max_pixels)` (transformers' `smart_resize`),
 /// in the same binary32 steps: round each side to a multiple, then scale down by `beta` (floor) above the maximum or up

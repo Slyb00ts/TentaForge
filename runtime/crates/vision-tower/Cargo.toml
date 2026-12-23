@@ -20,3 +20,4 @@ tenta-quant = { path = "../quant" }
 # The patch rows the tower reads are `qwen-vl-patches` v1's; the tests check the merge order the
 # tower assumes against the order that crate writes.
 tenta-tensor-processors = { path = "../tensor-processors" }
+tenta-test-models = { path = "../test-models" }

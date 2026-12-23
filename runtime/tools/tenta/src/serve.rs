@@ -2827,9 +2827,11 @@ impl ResidentServing {
                 usize::try_from(chunk_tokens_per_prefill_chunk()).unwrap_or(usize::MAX),
             );
         }
+        let mut ports = ports.shaping_verify_passes_to(widest_verify_pass);
         let tower = match tower {
             Some(tower) => {
                 let name = tower.name().to_owned();
+                ports.images = Some(tower.reader());
                 let (tower, kept) = tower.into_executor().map_err(|error| {
                     io::Error::new(
                         error.kind(),
@@ -2842,7 +2844,7 @@ impl ResidentServing {
             None => None,
         };
         Ok(Self {
-            ports: ports.shaping_verify_passes_to(widest_verify_pass),
+            ports,
             executor,
             versions,
             context_window,
@@ -3274,6 +3276,8 @@ pub struct ServingPorts {
     /// The reasoning span this composition declares, and `ReasoningSpan::none()` when it declares
     /// none — which is what every path that never mentions it gets.
     reasoning: ReasoningSpan,
+    /// How a client's images are read, where the composition holds a vision tower.
+    images: Option<tenta_serving::image_input::ImageReader>,
     /// What this deployment permits a warm seat to be reused across.
     ///
     /// `PrefixSharing::Disabled` unless an operator declared otherwise, which is what every path
@@ -3660,6 +3664,7 @@ impl ServingPorts {
             clock,
             secure_time,
             reasoning,
+            images: None,
             sharing: PrefixSharing::Disabled,
             cache_tiers: tenta_serving::prefix_tiers::TierBudgets::default(),
             move_pool: MovePoolReserved::ByTheRuntime,
@@ -3800,6 +3805,7 @@ impl ServingPorts {
             clock,
             secure_time,
             reasoning: ReasoningSpan::none(),
+            images: None,
             sharing: PrefixSharing::Disabled,
             cache_tiers: tenta_serving::prefix_tiers::TierBudgets::default(),
             move_pool: MovePoolReserved::ByTheRuntime,
@@ -4059,6 +4065,9 @@ fn serving_entry(
     let mut entry = ServingEntry::new(gate, configuration, governor)
         .declaring_reasoning(ports_bag.reasoning.clone())
         .declaring_stop_tokens(ports_bag.stop_tokens.clone());
+    if let Some(reader) = ports_bag.images {
+        entry = entry.reading_images(reader);
+    }
     // An encoder model has no continuation: a generation request for it is refused by identity at
     // step 2 rather than after a prefill (review LOW-7).
     if ports_bag.encoder != EncoderDeclaration::None {

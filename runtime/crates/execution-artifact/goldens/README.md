@@ -32,6 +32,8 @@ generator kept beside it, not by the codec under test:
 | `voxcpm2-v12.bin` | `profile-bodies.json` (`voxcpm2_v12`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 12's VoxCPM2 block for `cstr/voxcpm2-GGUF`'s `Q8_0` release, its rotation's 64 short factors at the end (`config.json`'s of the MLX int4 release, the GGUF plane's bit for bit) |
 | `muse-glimmer-text-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-12-19 (Muse Glimmer's text decoder, kind 18, schedule class 1: `F32` and `Q4_K` kept row-major as stored) |
 | `muse-glimmer-text-v13.bin` | `profile-bodies.json` (`muse_glimmer_text_v13`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 13's Muse Glimmer text block for the 30B's `UD-Q4_K_XL` GGUF, its per-layer table derived by the packer from the layer pattern (a sliding layer rotates, a full one does not) |
+| `nemochonk-vision-tower-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-12-23 (NemoChonk Nano's vision tower, kind 20, schedule class 2: `F32`, `F16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and `BF16` kept row-major as stored) |
+| `nemochonk-vision-v15.bin` | `profile-bodies.json` (`nemochonk_vision_v15`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 15's vision block for the Preview's mmproj |
 
 They live here, not under `evidence/**/raw/`, because raw captures are not versioned and a fresh
 clone must build its own tests.

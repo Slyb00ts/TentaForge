@@ -1520,6 +1520,117 @@
       "body_bytes": 168,
       "body_sha256": "aa5bc5e2ce80d70bf54bfe65e7c51b30cf08e2ea2727795dc4612d450128c80e",
       "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000120000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000001200000002000000000000000000000001000000040000000100000001000000000000000400000000000000000300000003000000000100009000000001000000010000000000000090000000000000000000000000"
+    },
+    {
+      "name": "nemochonk-vision-tower",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          0,
+          0,
+          1,
+          4,
+          1,
+          1,
+          0,
+          4,
+          0,
+          0
+        ],
+        [
+          2,
+          2,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ],
+        [
+          9,
+          9,
+          32,
+          34,
+          1,
+          1,
+          0,
+          34,
+          0,
+          0
+        ],
+        [
+          3,
+          3,
+          256,
+          144,
+          1,
+          1,
+          0,
+          144,
+          0,
+          0
+        ],
+        [
+          120,
+          120,
+          256,
+          176,
+          1,
+          1,
+          0,
+          176,
+          0,
+          0
+        ],
+        [
+          4,
+          4,
+          256,
+          210,
+          1,
+          1,
+          0,
+          210,
+          0,
+          0
+        ],
+        [
+          132,
+          132,
+          256,
+          136,
+          1,
+          1,
+          0,
+          136,
+          0,
+          0
+        ],
+        [
+          1,
+          1,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ]
+      ],
+      "name_len": 22,
+      "body_bytes": 390,
+      "body_sha256": "82f955b60a5a1f6cb6d1790e94b944d5677a055c51d567a7bbf3fe4182a720e9",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000140000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c650100000001000000140000000800000000000000000000000100000004000000010000000100000000000000040000000000000000020000000200000001000000020000000100000001000000000000000200000000000000000900000009000000200000002200000001000000010000000000000022000000000000000003000000030000000001000090000000010000000100000000000000900000000000000000780000007800000000010000b0000000010000000100000000000000b00000000000000000040000000400000000010000d2000000010000000100000000000000d20000000000000000840000008400000000010000880000000100000001000000000000008800000000000000000100000001000000010000000200000001000000010000000000000002000000000000000000000000"
     }
   ],
   "gemma_attention_v2": {
@@ -1664,6 +1775,34 @@
     ],
     "body_bytes": 76,
     "body_sha256": "f93ded736e1d2dd71b4559056776d780c0843171bc267d780217008a859b19a4"
+  },
+  "nemochonk_vision_v15": {
+    "note": "the vision block of metadata version 15 for NemoChonk Nano's mmproj (ADR-0016 amendment of 2026-12-23): the words of version 5's block, position_side the most patches a side the rotary reaches and max_rows the merged rows of that side with their break rows",
+    "fields": [
+      2048,
+      16,
+      6144,
+      30,
+      3,
+      14,
+      110,
+      2,
+      3072,
+      1,
+      3079
+    ],
+    "floats": [
+      1e-05,
+      10000.0,
+      0.48145467042922974,
+      0.45782750844955444,
+      0.40821072459220886,
+      0.2686295509338379,
+      0.2613025903701782,
+      0.27577710151672363
+    ],
+    "body_bytes": 76,
+    "body_sha256": "4376a8ba37491534662aea87f5acdc459adfc07ae6c9bb6df42f543c2ba84cf9"
   },
   "routed_moe_v6": {
     "note": "the routed block of metadata version 6 for OLMoE-1B-7B (ADR-0016 amendment of 2026-11-05): expert_count, top_k, expert_width, shared_experts, shared_width, shared_gate, moe_layers, leading_dense_layers, scoring, softmax_scope, normalise_topk, then the f32 bits of routed_scale, then selection_bias, expert_groups, kept_groups, group_score, expert_form, qk_norm, rotary_form, tie_break",

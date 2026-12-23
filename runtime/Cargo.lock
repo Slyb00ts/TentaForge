@@ -1097,6 +1097,7 @@ dependencies = [
  "tenta-tokenizer",
  "tenta-transport",
  "tenta-tts",
+ "tenta-vision-tower",
  "tenta-voxcpm2",
  "tenta-w4a8",
  "tenta-whisper",
@@ -1243,6 +1244,7 @@ dependencies = [
  "tenta-model-formats",
  "tenta-quant",
  "tenta-tensor-processors",
+ "tenta-test-models",
 ]
 
 [[package]]
