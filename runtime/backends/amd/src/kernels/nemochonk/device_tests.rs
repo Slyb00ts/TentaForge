@@ -41,7 +41,12 @@ const SOURCES: usize = 16;
 
 /// Any code bits, with scales and values that keep every sum a number. The smallest scales of MXFP4 make sums that
 /// are no normal FP32 numbers.
-fn made_blocks(noise: &mut Noise, storage: TileStorage, bytes: usize, smallest: bool) -> Vec<u8> {
+pub(super) fn made_blocks(
+    noise: &mut Noise,
+    storage: TileStorage,
+    bytes: usize,
+    smallest: bool,
+) -> Vec<u8> {
     let mut stored = (0..bytes).map(|_| noise.next() as u8).collect::<Vec<_>>();
     let small = |byte: &mut u8, size: u8| *byte = (*byte & 0x80) | size;
     for block in stored.chunks_exact_mut(storage.bytes) {
@@ -244,7 +249,7 @@ fn weights_of(code: u32, stored: &[u8], out: &mut [f32]) {
 }
 
 /// A lane table on the card, where a program reads the type by one.
-fn table_of(runner: &mut DispatchRunner, storage: TileStorage) -> Option<MemoryBuffer> {
+pub(super) fn table_of(runner: &mut DispatchRunner, storage: TileStorage) -> Option<MemoryBuffer> {
     let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
     storage.indexed().then(|| {
         let table = lane_table(&registry, storage.code).unwrap();

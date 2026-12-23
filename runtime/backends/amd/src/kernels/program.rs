@@ -67,6 +67,11 @@ pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 4_480;
 /// Threads and workgroup-local bytes of `nano_sparse_select`: seven histograms, then what each of its waves keeps.
 pub const NANO_SPARSE_SELECT_THREADS: u16 = 512;
 pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 8_192;
+/// Threads of `nano_lone_visit` and `nano_lone_combine`, four columns each, and the local memory of either: the squares
+/// of two residual rows, then their scales.
+pub const NANO_LONE_VISIT_THREADS: u16 = 768;
+pub const NANO_LONE_COMBINE_THREADS: u16 = 192;
+pub const NANO_LONE_NORM_SEGMENT: u32 = 24_592;
 /// Bytes of the table of the `nano_int8` products of the `IQ1`, `IQ2` and `IQ3` types, which each of their waves keeps in
 /// local memory.
 pub const NANO_INT8_TABLE_BYTES: u32 = 4_096;
@@ -199,7 +204,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 213 * 65_536; // Includes the Nano programs, 378 slots.
+pub const CODE_BYTES: u64 = 216 * 65_536; // Includes the Nano programs, 383 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1169,6 +1174,11 @@ pub enum Program {
     NanoRowsMix,
     /// One head of an attention row folded over the cards.
     NanoRowsFold,
+    NanoLoneRoute,
+    NanoLoneRates,
+    NanoLoneStore,
+    NanoLoneVisit,
+    NanoLoneCombine,
     /// The norm of a residual row in front of the index's query matrix.
     NanoSparseNorm,
     /// Rows of query heads with the heads of a column together.
@@ -1189,7 +1199,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 378;
+    pub const COUNT: usize = 383;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1567,6 +1577,11 @@ impl Program {
         Self::NanoRowsCombine,
         Self::NanoRowsMix,
         Self::NanoRowsFold,
+        Self::NanoLoneRoute,
+        Self::NanoLoneRates,
+        Self::NanoLoneStore,
+        Self::NanoLoneVisit,
+        Self::NanoLoneCombine,
         Self::NanoSparseNorm,
         Self::NanoSparseTurn,
         Self::NanoSparseScores,
@@ -1773,6 +1788,11 @@ impl Program {
             Self::NanoRowsCombine => "emit_nano_rows_combine",
             Self::NanoRowsMix => "emit_nano_rows_mix",
             Self::NanoRowsFold => "emit_nano_rows_fold",
+            Self::NanoLoneRoute => "emit_nano_lone_route",
+            Self::NanoLoneRates => "emit_nano_lone_rates",
+            Self::NanoLoneStore => "emit_nano_lone_store",
+            Self::NanoLoneVisit => "emit_nano_lone_visit",
+            Self::NanoLoneCombine => "emit_nano_lone_combine",
             Self::NanoSparseNorm => "emit_nano_sparse_norm",
             Self::NanoSparseTurn => "emit_nano_sparse_turn",
             Self::NanoSparseScores => "emit_nano_sparse_scores",
@@ -2205,6 +2225,11 @@ impl Program {
             Self::NanoRowsCombine => emitter.emit_nano_rows_combine(),
             Self::NanoRowsMix => emitter.emit_nano_rows_mix(),
             Self::NanoRowsFold => emitter.emit_nano_rows_fold(),
+            Self::NanoLoneRoute => emitter.emit_nano_lone_route(),
+            Self::NanoLoneRates => emitter.emit_nano_lone_rates(),
+            Self::NanoLoneStore => emitter.emit_nano_lone_store(),
+            Self::NanoLoneVisit => emitter.emit_nano_lone_visit(),
+            Self::NanoLoneCombine => emitter.emit_nano_lone_combine(),
             Self::NanoSparseNorm => emitter.emit_nano_sparse_norm(),
             Self::NanoSparseTurn => emitter.emit_nano_sparse_turn(),
             Self::NanoSparseScores => emitter.emit_nano_sparse_scores(),
@@ -2647,6 +2672,11 @@ impl Program {
             Self::NanoRowsCombine => Some("nano_rows_combine_gfx1201_v1.s"),
             Self::NanoRowsMix => Some("nano_rows_mix_gfx1201_v1.s"),
             Self::NanoRowsFold => Some("nano_rows_fold_gfx1201_v1.s"),
+            Self::NanoLoneRoute => Some("nano_lone_route_gfx1201_v1.s"),
+            Self::NanoLoneRates => Some("nano_lone_rates_gfx1201_v1.s"),
+            Self::NanoLoneStore => Some("nano_lone_store_gfx1201_v1.s"),
+            Self::NanoLoneVisit => Some("nano_lone_visit_gfx1201_v1.s"),
+            Self::NanoLoneCombine => Some("nano_lone_combine_gfx1201_v1.s"),
             Self::NanoSparseNorm => Some("nano_sparse_norm_gfx1201_v1.s"),
             Self::NanoSparseTurn => Some("nano_sparse_turn_gfx1201_v1.s"),
             Self::NanoSparseScores => Some("nano_sparse_scores_gfx1201_v1.s"),
@@ -3089,6 +3119,11 @@ impl Program {
             Self::NanoRowsCombine => 32,
             Self::NanoRowsMix => 32,
             Self::NanoRowsFold => 32,
+            Self::NanoLoneRoute => 32,
+            Self::NanoLoneRates => 32,
+            Self::NanoLoneStore => 32,
+            Self::NanoLoneVisit => NANO_LONE_VISIT_THREADS,
+            Self::NanoLoneCombine => NANO_LONE_COMBINE_THREADS,
             Self::NanoSparseNorm => 32,
             Self::NanoSparseTurn => 32,
             Self::NanoSparseScores => 32,
@@ -3484,6 +3519,11 @@ impl Program {
             Self::NanoRowsCombine => 0,
             Self::NanoRowsMix => 0,
             Self::NanoRowsFold => 0,
+            Self::NanoLoneRoute => 0,
+            Self::NanoLoneRates => 0,
+            Self::NanoLoneStore => 0,
+            Self::NanoLoneVisit => NANO_LONE_NORM_SEGMENT,
+            Self::NanoLoneCombine => NANO_LONE_NORM_SEGMENT,
             Self::NanoSparseNorm => 0,
             Self::NanoSparseTurn => 0,
             Self::NanoSparseScores => 0,

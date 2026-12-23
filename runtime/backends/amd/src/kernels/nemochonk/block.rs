@@ -31,19 +31,17 @@ use super::plan::{
     Sheet, TILE_RECORD, copied_quads, over_rows, past,
 };
 use super::price::index_room;
-use super::rows::{
-    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, VISIT_WORDS, Visit, folded,
-    stream_bytes,
-};
+use super::rows::{Change, ExpertReduction, ExpertSums, POWERS, Read, Visit, folded, stream_bytes};
+use super::script::{Script, Shelf, signal_at};
 use super::sparse::{
     Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
     NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, normed, turned,
 };
+use super::tables::{CardTables, VisitPlace};
 use super::target::{ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer};
 use super::{
     GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS, refused,
 };
-use crate::kernels::group::SIGNAL_STRIDE;
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES};
 use std::io;
 use std::ops::Range;
@@ -71,16 +69,6 @@ const SHEET_WORDS: usize = LAYER_TILES * TILE_RECORD;
 pub(super) const POSITION_WORDS: [usize; 3] = [256, 256, 128];
 /// The most columns of an activated pair: the dense one.
 const DENSE_WORDS: usize = NANO.feed_forward;
-/// The most visits of the streams: one behind each branch, and the start.
-pub(super) const VISITS: usize = 2 * NANO.layers + 1;
-/// Bytes from the constants of one visit to those of the next.
-pub(super) const VISIT_STRIDE: usize = (VISIT_WORDS * 4).next_multiple_of(128);
-/// Bytes of the visits' constants and every gain they, the reductions and the norms of the index's queries read.
-const CONSTANT_BYTES: usize = VISITS * VISIT_STRIDE
-    + (3 * NANO.layers + 1) * STREAM_WORDS * 4
-    + NANO.layers * LATENT_WORDS * 4
-    + NANO.layers * 2 * STREAM_WORDS * 4;
-
 /// Rows of one launch of the attention, whose dots lie where the experts of the layer leave their activations later.
 const ATTENDED_ROWS: usize = 256;
 const _: () = assert!(ATTENDED_ROWS * DOT_BYTES <= EXPERT_TILES * tile_bytes(PAIR_WORDS));
@@ -88,17 +76,6 @@ const _: () = assert!(ATTENDED_ROWS * DOT_BYTES <= EXPERT_TILES * tile_bytes(PAI
 /// what a host is told of the model's window holds for a shorter seat too, and it leaves the second card with less than
 /// the first one opens: a host takes the busier card's figure off both cards' room.
 const SCORE_BYTES: usize = 128 << 20;
-
-/// Places in one buffer, one behind the other. A walk may read behind the last row of a plane.
-struct Shelf(u64);
-
-impl Shelf {
-    fn take(&mut self, bytes: usize) -> u64 {
-        let at = self.0;
-        self.0 = (at + (bytes + READ_BEHIND) as u64).next_multiple_of(4096);
-        at
-    }
-}
 
 /// What each card holds of a block.
 #[derive(Clone, Copy, Debug)]
@@ -170,7 +147,6 @@ pub(super) struct FirstPlanes {
     attended: u64,
     /// The records of the FP32 tiles, a table a layer.
     sheets: u64,
-    pub(super) constants: u64,
 }
 
 /// The planes of one card over its buffer.
@@ -225,7 +201,6 @@ impl CardPlanes {
             sums,
             attended: first(rows(QUERY_WORDS)),
             sheets: first(NANO.layers * SHEET_WORDS * 4),
-            constants: first(CONSTANT_BYTES),
         };
         let choice = (rank == 1 && window > NANO_CHOSEN_POSITIONS).then(|| {
             let stride = index_room(window);
@@ -323,56 +298,6 @@ impl BlockEvent {
 }
 /// Signals of a block.
 pub(super) const EVENTS: usize = NANO.layers * BlockEvent::COUNT;
-
-/// The packets of one card, with the turns between them.
-#[derive(Default)]
-pub(super) struct Script {
-    pub(super) plan: Vec<Dispatch>,
-    /// What the first packet waits for.
-    pub(super) gate: Option<u64>,
-    /// Behind a packet: the signal it lowers, and the one the next packet waits for. Zero is none.
-    pub(super) turns: Vec<(usize, u64, u64)>,
-    /// The packets that score positions, and the block's rows each scores them for. Their workgroups follow the block's
-    /// place in the seat.
-    scored: Vec<(usize, Range<usize>)>,
-}
-
-impl Script {
-    /// Sets the packets to a block that starts at position `first`.
-    pub(super) fn set(&mut self, first: usize) -> io::Result<()> {
-        for (packet, rows) in &self.scored {
-            let groups = Choice::groups(rows.len(), first + rows.end);
-            self.plan[*packet].workgroups = u32::try_from(groups).map_err(super::other)?;
-        }
-        Ok(())
-    }
-    /// Packets that may run beside each other, behind all before them.
-    fn stage(&mut self, stage: impl IntoIterator<Item = Dispatch>) {
-        for (i, mut packet) in stage.into_iter().enumerate() {
-            packet.barrier = i == 0;
-            self.plan.push(packet);
-        }
-    }
-    fn post(&mut self, signal: u64) -> io::Result<()> {
-        let after = self.plan.len().checked_sub(1);
-        let after = after.ok_or_else(|| refused("a card that has nothing to tell yet"))?;
-        self.turns.push((after, signal, 0));
-        Ok(())
-    }
-    fn wait(&mut self, signal: u64) -> io::Result<()> {
-        let Some(after) = self.plan.len().checked_sub(1) else {
-            return match self.gate.replace(signal) {
-                None => Ok(()),
-                Some(_) => Err(refused("a card that waits twice before it starts")),
-            };
-        };
-        match self.turns.last_mut() {
-            Some((last, _, wait)) if *last == after && *wait == 0 => *wait = signal,
-            _ => self.turns.push((after, 0, signal)),
-        }
-        Ok(())
-    }
-}
 
 /// The experts of one card, and the lowest address of each matrix of theirs.
 #[derive(Clone, Debug)]
@@ -514,28 +439,15 @@ pub(super) struct UnitLayer {
     pub(super) betas: Vec<Vec<ProductMatrix>>,
     /// The projection of the decays.
     pub(super) decays: Option<ProductMatrix>,
-    /// The gain and the bias of the norm in front of the index's query matrix.
-    pub(super) asking: [u64; 2],
-    /// The gain of the experts' sum, and each card's bank.
-    pub(super) gain: u64,
+    /// The experts of each card.
     pub(super) banks: Vec<ExpertBank>,
-}
-
-/// A visit's constants and the gains of its reads.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct VisitPlace {
-    pub(super) constants: u64,
-    pub(super) gain: u64,
-    /// The gain of the read of the experts and the router, where the next branch belongs to a routed layer.
-    pub(super) shortcut: Option<u64>,
 }
 
 /// Everything the packets of a block of `rows` rows are made from.
 pub(super) struct Bench<'a> {
     pub(super) layers: &'a [TargetLayer],
     pub(super) units: &'a [UnitLayer],
-    /// The visits in their order: the start, then one behind each branch.
-    pub(super) visits: &'a [VisitPlace],
+    pub(super) tables: &'a CardTables,
     pub(super) cards: [PromptPlanes; PAIR_CARDS],
     pub(super) first: FirstPlanes,
     /// The planes of the choice, where a row of the block sees more positions than it attends to.
@@ -643,7 +555,7 @@ const fn close(first: u64, stride: usize) -> Lines {
 
 impl Bench<'_> {
     fn signal(&self, layer: usize, event: BlockEvent) -> u64 {
-        self.signals + (event.slot(layer) * SIGNAL_STRIDE) as u64
+        signal_at(self.signals, event.slot(layer))
     }
     fn host(&self, plane: usize) -> u64 {
         self.host.1 + plane as u64
@@ -674,7 +586,11 @@ impl Bench<'_> {
     /// The script of each card.
     pub(super) fn scripts(&self) -> io::Result<[WrittenRows; PAIR_CARDS]> {
         if !(1..=UNIT_ROWS).contains(&self.rows)
-            || [self.layers.len(), self.units.len()] != [NANO.layers; 2]
+            || [
+                self.layers.len(),
+                self.units.len(),
+                self.tables.layers.len(),
+            ] != [NANO.layers; 3]
         {
             return Err(refused(
                 "a block of no or too many rows, or of other layers",
@@ -713,7 +629,7 @@ impl Bench<'_> {
     fn first_card(&self) -> io::Result<WrittenRows> {
         let mut desk = Desk::at(&self.cards[0]);
         let mut records = Vec::new();
-        let mut visits = self.visits.iter().copied();
+        let mut visits = self.tables.visits.iter().copied();
         let mut next = || visits.next().ok_or_else(|| refused("a branch of no visit"));
         desk.script.stage([self.visit(next()?, Change::Start)?]);
         for (id, (layer, unit)) in self.layers.iter().zip(self.units).enumerate() {
@@ -728,7 +644,7 @@ impl Bench<'_> {
                     self.recurrent(&mut desk, id, (layer, unit), routed, &mut sheet)?;
                 }
                 TokenMixer::Sparse(layer) => {
-                    self.sparse(&mut desk, id, (layer, unit), routed, &mut sheet)?;
+                    self.sparse(&mut desk, id, layer, routed, &mut sheet)?;
                 }
             }
             let bytes = sheet.bytes();
@@ -878,7 +794,7 @@ impl Bench<'_> {
         &self,
         desk: &mut Desk,
         id: usize,
-        (layer, unit): (&SparseLayer, &UnitLayer),
+        layer: &SparseLayer,
         routed: Option<&ExpertLayer>,
         sheet: &mut Sheet,
     ) -> io::Result<()> {
@@ -895,7 +811,12 @@ impl Bench<'_> {
         }
         if self.choice.is_some() {
             // The planes of the experts' sums and of the output are free until the attention is done.
-            stage.push(normed(first.read, unit.asking, first.wide, rows)?);
+            stage.push(normed(
+                first.read,
+                self.tables.layers[id].asking,
+                first.wide,
+                rows,
+            )?);
         }
         desk.script.stage(stage);
         let mut stage = Vec::with_capacity(9);
@@ -999,10 +920,7 @@ impl Bench<'_> {
                 fault: self.host(self.host.0.fault),
                 rows: rows.len(),
             };
-            desk.script.scored.push((desk.script.plan.len(), rows));
-            for packet in choice.packets(planes.stride)? {
-                desk.script.stage([packet]);
-            }
+            desk.script.choose(&choice, rows)?;
         }
         Ok(())
     }
@@ -1160,7 +1078,7 @@ impl Bench<'_> {
             places: past(own.table, RoutedTable::PLACES),
             weights: past(own.table, RoutedTable::WEIGHTS),
             output: first.latents,
-            gain: unit.gain,
+            gain: self.tables.layers[id].gain,
             fault: self.host(self.host.0.fault),
             rows,
         };

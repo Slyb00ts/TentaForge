@@ -8,7 +8,7 @@
 //! same field, and refuses a buffer that is larger than its price. What a card's runner holds since it was opened
 //! (its queue, its code and its argument blocks) belongs to the caller, and so do the file and the upload's chunks.
 
-use super::decode::PLAN_BYTES;
+use super::decode::{PLAN_BYTES, step_bytes};
 use super::lead::unit_bytes;
 use super::matrix::{lane_table, unit_programs};
 use super::plan::{
@@ -327,8 +327,9 @@ pub(crate) struct NemochonkWorking {
     pub(crate) exchange: [u64; 2],
     /// The records that name a launch's tiles.
     pub(crate) table: u64,
-    /// The rows between two products, the planes of a recurrent block, and those of a block on the matrix units.
-    pub(crate) scratch: [u64; 3],
+    /// The rows between two products, the planes of a recurrent block, those of a block on the matrix units, and those of
+    /// a one-token step, among which lie the tables of both.
+    pub(crate) scratch: [u64; 4],
 }
 
 impl NemochonkHolding {
@@ -366,6 +367,8 @@ pub(super) struct CardPrice {
     pub(super) recurrence: [u64; 3],
     /// The planes of a prompt block on the matrix units, or zero.
     pub(super) units: u64,
+    /// The planes of a one-token step.
+    pub(super) step: u64,
 }
 
 /// What the allocator maps for a buffer of `bytes`.
@@ -404,6 +407,7 @@ impl CardPrice {
                 mapped_bytes(self.hidden)?,
                 mapped_bytes(self.recurrence[0])?,
                 mapped_bytes(self.units)?,
+                mapped_bytes(self.step)?,
             ],
         })
     }
@@ -421,7 +425,7 @@ impl CardPrice {
         let NemochonkWorking {
             exchange: [input, staged],
             table,
-            scratch: [hidden, planes, units],
+            scratch: [hidden, planes, units, step],
         } = self.working()?;
         let held = NemochonkHolding {
             weights: mapped(&[self.arena, self.copies])?
@@ -434,7 +438,7 @@ impl CardPrice {
                 mapped_bytes(states)?,
                 mapped_bytes(history)?,
             ],
-            working: mapped(&[input, hidden, staged, table, planes, units])?,
+            working: mapped(&[input, hidden, staged, table, planes, units, step])?,
             tables: 0,
         };
         Ok(NemochonkHolding {
@@ -466,8 +470,8 @@ pub(super) struct Price {
     pub(super) cards: Vec<CardPrice>,
     /// The results of each card in host memory.
     pub(super) results: u64,
-    /// The results of all cards, the vectors, the decays, the experts' addresses, a bound on a block's rows and one on
-    /// the packets of a one-token step.
+    /// The results of all cards, the vectors, the decays, the experts' addresses, a bound on a block's rows, one on the
+    /// packets of a one-token step, and its signals.
     pub(super) host: u64,
     pub(super) workers: u64,
 }
@@ -565,6 +569,9 @@ impl Price {
         seat: &NemochonkSeat<'_>,
         stepping: usize,
     ) -> io::Result<Self> {
+        if arena.len() > PAIR_CARDS {
+            return Err(refused("a one-token step runs on one card or on a pair"));
+        }
         if !(1..=arena.len()).contains(&stepping) {
             return Err(refused("recurrent heads on no or too many cards"));
         }
@@ -604,9 +611,12 @@ impl Price {
             .recurrence
             .map_or(0, |schedule| schedule.attention_layers(NANO.layers));
         let index = (attending * index_room(seat.positions) * NANO_INDEX_COLUMNS) as u64;
+        let own = |rank: usize| shares.get(rank).map_or(0..0, |share| share.heads.clone());
+        let heads = (0..arena.len()).map(own).collect::<Vec<_>>();
+        let (steps, signals) = step_bytes(&heads, seat.positions);
         let mut cards = Vec::with_capacity(arena.len());
         for (rank, (&weights, (sparse, _))) in arena.iter().zip(planes).enumerate() {
-            let heads = shares.get(rank).map_or(0..0, |share| share.heads.clone());
+            let heads = own(rank);
             let recurrence = recurrent.get(rank).map_or([0; 3], |layout| {
                 let [states, history] = layout.lengths().map(|bytes| bytes as u64);
                 [single(HeadPlanes::of(&heads).words()), states, history]
@@ -635,6 +645,7 @@ impl Price {
                 ],
                 recurrence,
                 units: 0,
+                step: steps[rank],
             });
         }
         let results = single(LANDED_WORDS);
@@ -652,6 +663,7 @@ impl Price {
             + (routed * NEMOCHONK_EXPERTS * size_of::<ProductPair>()) as u64
             + single(BLOCK_ROWS * HOST_ROW_WORDS)
             + PLAN_BYTES * cards.len() as u64
+            + signals
             + workers
             // Bound both the fetched bytes and their contiguous copy while binding decay matrices.
             + 2 * single(DECAYS * STREAM_WORDS);

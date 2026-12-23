@@ -202,19 +202,20 @@ use super::{
     nano_int8_q4k_program, nano_int8_q4k_up_program, nano_int8_q5k_program,
     nano_int8_q5k_up_program, nano_int8_q6k_program, nano_int8_q6k_up_program,
     nano_int8_q8_program, nano_int8_q8_up_program, nano_int8_quantize_program,
-    nano_product_program, nano_product_tiles_program, nano_rows_combine_program,
-    nano_rows_fold_program, nano_rows_mix_program, nano_rows_visit_program,
-    nano_sparse_dots_program, nano_sparse_join_program, nano_sparse_norm_program,
-    nano_sparse_scores_program, nano_sparse_select_program, nano_sparse_shares_program,
-    nano_sparse_sums_program, nano_sparse_turn_program, nano_wide_tiles_program,
-    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
-    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
-    phase_bf16_gemm_f16_t1_program, phase_conv_causal_program, phase_elementwise_program,
-    phase_exchange_flags_program, phase_moe_route_e256_shared_program,
-    phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
-    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
-    phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
-    prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
+    nano_lone_combine_program, nano_lone_rates_program, nano_lone_route_program,
+    nano_lone_store_program, nano_lone_visit_program, nano_product_program,
+    nano_product_tiles_program, nano_rows_combine_program, nano_rows_fold_program,
+    nano_rows_mix_program, nano_rows_visit_program, nano_sparse_dots_program,
+    nano_sparse_join_program, nano_sparse_norm_program, nano_sparse_scores_program,
+    nano_sparse_select_program, nano_sparse_shares_program, nano_sparse_sums_program,
+    nano_sparse_turn_program, nano_wide_tiles_program, nucleus_sampling_program,
+    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
+    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
+    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
+    phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
+    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
+    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
+    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
     q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
@@ -2763,6 +2764,21 @@ pub(super) fn build_nano_rows_mix(emitter: Emitter) -> Result<NativeModule, Emit
 }
 pub(super) fn build_nano_rows_fold(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_rows_fold_spec())
+}
+pub(super) fn build_nano_lone_route(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_lone_route_spec())
+}
+pub(super) fn build_nano_lone_rates(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_lone_rates_spec())
+}
+pub(super) fn build_nano_lone_store(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_lone_store_spec())
+}
+pub(super) fn build_nano_lone_visit(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_lone_visit_spec())
+}
+pub(super) fn build_nano_lone_combine(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_lone_combine_spec())
 }
 pub(super) fn build_nano_sparse_norm(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_norm_spec())
@@ -7317,6 +7333,41 @@ fn nano_rows_fold_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-rows-fold-v1", b"gfx1201-nanorwfo")
     }
 }
+fn nano_lone_route_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0010,
+        program: nano_lone_route_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-lone-route-v1", b"gfx1201-nanolnro")
+    }
+}
+fn nano_lone_rates_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0010,
+        program: nano_lone_rates_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-lone-rates-v1", b"gfx1201-nanolnra")
+    }
+}
+fn nano_lone_store_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001a,
+        program: nano_lone_store_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-lone-store-v1", b"gfx1201-nanolnst")
+    }
+}
+fn nano_lone_visit_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0015,
+        program: nano_lone_visit_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-lone-visit-v1", b"gfx1201-nanolnvi")
+    }
+}
+fn nano_lone_combine_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0011,
+        program: nano_lone_combine_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-lone-combine-v1", b"gfx1201-nanolnco")
+    }
+}
 fn nano_sparse_norm_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001b,
@@ -9145,6 +9196,11 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-rows-combine-v1" => Ok(nano_rows_combine_spec()),
         "gfx1201-nano-rows-mix-v1" => Ok(nano_rows_mix_spec()),
         "gfx1201-nano-rows-fold-v1" => Ok(nano_rows_fold_spec()),
+        "gfx1201-nano-lone-route-v1" => Ok(nano_lone_route_spec()),
+        "gfx1201-nano-lone-rates-v1" => Ok(nano_lone_rates_spec()),
+        "gfx1201-nano-lone-store-v1" => Ok(nano_lone_store_spec()),
+        "gfx1201-nano-lone-visit-v1" => Ok(nano_lone_visit_spec()),
+        "gfx1201-nano-lone-combine-v1" => Ok(nano_lone_combine_spec()),
         "gfx1201-nano-sparse-norm-v1" => Ok(nano_sparse_norm_spec()),
         "gfx1201-nano-sparse-turn-v1" => Ok(nano_sparse_turn_spec()),
         "gfx1201-nano-sparse-scores-v1" => Ok(nano_sparse_scores_spec()),

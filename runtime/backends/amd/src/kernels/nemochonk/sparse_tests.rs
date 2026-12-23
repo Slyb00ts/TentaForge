@@ -302,39 +302,38 @@ fn the_hosts_rows_follow_the_definitions() {
             .each_ref()
             .map(|list| attended(&query, &planes[0], &planes[1], list));
         let want = folded(&whole);
-        // the marks and the sums of a card one behind the other, or apart
-        let words = whole
-            .each_ref()
-            .map(|(sums, marks)| [marks.as_slice(), sums].concat());
+        let left = |of: &[(Vec<f32>, Vec<f32>); 2], row: &mut [f32]| {
+            let parts = of
+                .each_ref()
+                .map(|(sums, marks)| Attended::of(marks, sums).unwrap());
+            fold_row(&parts, row)
+        };
         let mut row = vec![f32::NAN; QUERY_WORDS];
-        let parts = [0, 1].map(|card| Attended::of(&words[card]).unwrap());
-        fold_row(&parts, &mut row).unwrap();
-        assert!(same(&row, &want), "the words of {counts:?}");
-        row.fill(f32::NAN);
-        let parts = [0, 1].map(|card| Attended::apart(&whole[card].1, &whole[card].0).unwrap());
-        fold_row(&parts, &mut row).unwrap();
+        left(&whole, &mut row).unwrap();
         assert!(same(&row, &want), "the rows of {counts:?}");
         // a word that is no number, wherever it lies, and a row no card has a position of
-        for (word, value) in [
-            (0, f32::NAN),
-            (1, f32::NAN),
-            (2 * HEADS + 7, f32::INFINITY),
-            (2 * HEADS + QUERY_WORDS - 1, f32::NAN),
+        for (marks, word, value) in [
+            (true, 0, f32::NAN),
+            (true, 1, f32::NAN),
+            (false, 7, f32::INFINITY),
+            (false, QUERY_WORDS - 1, f32::NAN),
         ] {
             let card = usize::from(counts[0] == 0);
-            let mut bad = words.clone();
-            bad[card][word] = value;
-            let parts = [0, 1].map(|card| Attended::of(&bad[card]).unwrap());
-            assert!(fold_row(&parts, &mut row).is_none(), "{word}: {value}");
+            let mut bad = whole.clone();
+            let (sums, own) = &mut bad[card];
+            (if marks { own } else { sums })[word] = value;
+            assert!(left(&bad, &mut row).is_none(), "{word}: {value}");
         }
     }
     let none = [f32::NEG_INFINITY, 0.].repeat(HEADS);
-    let none = Attended::apart(&none, &[0.; QUERY_WORDS]).unwrap();
+    let sums = [0.; QUERY_WORDS];
+    let whole = Attended::of(&none, &sums).unwrap();
     let mut row = vec![0.; QUERY_WORDS];
-    assert!(fold_row(&[none, none], &mut row).is_none() && fold_row(&[], &mut row).is_none());
-    assert!(Attended::of(&[0.; 2 * HEADS]).is_none());
-    assert!(Attended::of(&[0.; 2 * HEADS + 1]).is_none());
-    assert!(Attended::of(&[0.; 2 * HEADS + 2 * QUERY_WORDS]).is_none());
+    assert!(fold_row(&[whole, whole], &mut row).is_none() && fold_row(&[], &mut row).is_none());
+    assert!(Attended::of(&none, &[]).is_none() && Attended::of(&none, &sums[1..]).is_none());
+    assert!(
+        Attended::of(&none, &sums.repeat(2)).is_none() && Attended::of(&none[1..], &sums).is_none()
+    );
 }
 
 /// The lists, the counts, what the index is asked with and the scores of the longest seat's row share the activations

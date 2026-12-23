@@ -1,7 +1,7 @@
 // =============================================================================
 // File: host.rs
 // Description: The host's arithmetic between two launches of a NemoChonk prompt block, on the shared worker pool.
-// Example: fold_row(&[Attended::of(words)?], &mut heads)?;
+// Example: fold_row(&[Attended::of(marks, sums)?], &mut heads)?;
 // =============================================================================
 
 //! Every function works on rows that do not touch each other, so the split over threads changes no bits. The threads
@@ -106,9 +106,9 @@ pub(super) fn finite_block(crew: &impl Crew, words: &[f32]) -> bool {
 /// multiplied by a decay of up to 2,550.
 #[derive(Debug)]
 pub(super) struct Decays {
-    alpha: Vec<f32>,
-    bias: Vec<f32>,
-    decay: Vec<f32>,
+    pub(super) alpha: Vec<f32>,
+    pub(super) bias: Vec<f32>,
+    pub(super) decay: Vec<f32>,
 }
 
 impl Decays {
@@ -164,8 +164,8 @@ impl Decays {
         let mut row = [0.; DECAYS];
         let scales = self.bias.iter().zip(&self.decay);
         for (out, (&dot, (&bias, &decay))) in row.iter_mut().zip(dots.iter().zip(scales)) {
-            let z = dot + f64::from(bias);
-            *out = (f64::from(decay) * (z.max(0.) + (-z.abs()).exp().ln_1p())) as f32;
+            let z = tenta_numerics::tenta_softplus(dot + f64::from(bias));
+            *out = (f64::from(decay) * z) as f32;
         }
         row
     }
@@ -178,8 +178,8 @@ impl Decays {
 /// The norm of a sparse layer's index row.
 #[derive(Debug)]
 pub(super) struct IndexNorm {
-    gain: Vec<f32>,
-    bias: Vec<f32>,
+    pub(super) gain: Vec<f32>,
+    pub(super) bias: Vec<f32>,
 }
 
 impl IndexNorm {
@@ -255,13 +255,7 @@ pub(super) struct Attended<'a> {
 }
 
 impl<'a> Attended<'a> {
-    /// The row in the words a card left of it alone.
-    pub(super) fn of(words: &'a [f32]) -> Option<Self> {
-        let (marks, sums) = words.split_first_chunk::<{ 2 * HEADS }>()?;
-        Self::apart(marks, sums)
-    }
-    /// The row whose marks and sums lie apart.
-    pub(super) fn apart(marks: &'a [f32], sums: &'a [f32]) -> Option<Self> {
+    pub(super) fn of(marks: &'a [f32], sums: &'a [f32]) -> Option<Self> {
         let (sums, rest) = sums.as_chunks();
         let marks = marks.try_into().ok()?;
         (sums.len() == HEADS && rest.is_empty()).then_some(Self { marks, sums })

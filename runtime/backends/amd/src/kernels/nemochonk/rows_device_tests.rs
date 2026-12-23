@@ -21,7 +21,7 @@ use crate::kernels::qwen::{DispatchRunner, conv_arguments, norm_arguments};
 use crate::memory::MemoryBuffer;
 use tenta_schedule::nemochonk::{normalized_latent, read_streams, write_streams};
 
-fn small(noise: &mut Noise, words: usize) -> Vec<f32> {
+pub(super) fn small(noise: &mut Noise, words: usize) -> Vec<f32> {
     (0..words)
         .map(|_| {
             let size = f32::from((noise.next() % 4001) as i16 - 2000) / 1000.;
@@ -30,20 +30,20 @@ fn small(noise: &mut Noise, words: usize) -> Vec<f32> {
         .collect()
 }
 
-fn on_card(runner: &DispatchRunner, words: &[f32]) -> MemoryBuffer {
+pub(super) fn on_card(runner: &DispatchRunner, words: &[f32]) -> MemoryBuffer {
     let bytes = words.len() * 4 + READ_BEHIND;
     let mut buffer = runner.allocate_device(bytes as u64).unwrap();
     buffer.write_f32(0, words).unwrap();
     buffer
 }
 
-fn plane(runner: &DispatchRunner, bytes: usize) -> MemoryBuffer {
+pub(super) fn plane(runner: &DispatchRunner, bytes: usize) -> MemoryBuffer {
     runner
         .allocate_device((bytes + READ_BEHIND) as u64)
         .unwrap()
 }
 
-fn same(what: &str, card: &[f32], host: &[f32]) {
+pub(super) fn same(what: &str, card: &[f32], host: &[f32]) {
     assert_eq!(card.len(), host.len(), "{what}");
     for (i, (a, b)) in card.iter().zip(host).enumerate() {
         assert_eq!(a.to_bits(), b.to_bits(), "{what}: word {i} is {a}, not {b}");
@@ -60,7 +60,8 @@ fn stream_word(row: usize, stream: usize, column: usize) -> usize {
 fn a_visit_has_the_bits_of_the_hosts_rows() {
     let mut runner = runner();
     let mut noise = Noise(0x51ab);
-    for rows in [1, 37, 64] {
+    for (rows, lone) in [(1, true), (1, false), (37, false), (64, false)] {
+        let packet = if lone { Visit::lone } else { Visit::packet };
         let first = small(&mut noise, rows * STREAM_WORDS);
         let updates = [(); 2].map(|()| small(&mut noise, rows * STREAM_WORDS));
         let words = small(&mut noise, VISIT_WORDS);
@@ -101,7 +102,7 @@ fn a_visit_has_the_bits_of_the_hosts_rows() {
             .map(|row| [&first[row * STREAM_WORDS..][..STREAM_WORDS]; 3].map(<[f32]>::to_vec))
             .collect::<Vec<_>>();
         for (step, (visit, update, both)) in steps.into_iter().enumerate() {
-            runner.submit(&[visit.packet().unwrap()]).unwrap();
+            runner.submit(&[packet(&visit).unwrap()]).unwrap();
             let bytes = rows * STREAM_WORDS * 4;
             let [x, y] = [0, 1].map(|i| floats(&read(&mut runner, &reads[i], bytes)));
             let kept = floats(&read(&mut runner, &streams, stream_bytes(rows)));
@@ -144,8 +145,8 @@ fn a_visit_has_the_bits_of_the_hosts_rows() {
         let mut poisoned = updates[0].clone();
         poisoned[rows * STREAM_WORDS - 1] = f32::INFINITY;
         let poisoned = on_card(&runner, &poisoned);
-        let packet = visit(&poisoned, Change::Update { second: None }, None).packet();
-        runner.submit(&[packet.unwrap()]).unwrap();
+        let visit = visit(&poisoned, Change::Update { second: None }, None);
+        runner.submit(&[packet(&visit).unwrap()]).unwrap();
         assert_eq!(read(&mut runner, &fault, 4), [1, 0, 0, 0]);
     }
 }
@@ -323,7 +324,7 @@ fn a_folded_row_has_the_bits_of_the_hosts_fold() {
         for (row, card) in card.chunks(QUERY_WORDS).enumerate() {
             let parts = left.iter().map(|(values, marks)| {
                 let marks = &marks[row * 2 * HEADS..][..2 * HEADS];
-                Attended::apart(marks, &values[row * QUERY_WORDS..][..QUERY_WORDS])
+                Attended::of(marks, &values[row * QUERY_WORDS..][..QUERY_WORDS])
             });
             let mut host = vec![0.; QUERY_WORDS];
             fold_row(&parts.collect::<Option<Vec<_>>>().unwrap(), &mut host).unwrap();

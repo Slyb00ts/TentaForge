@@ -110,27 +110,36 @@ pub(super) struct Visit {
 
 impl Visit {
     pub(super) fn packet(&self) -> io::Result<Dispatch> {
+        let groups = self.rows.div_ceil(WAVE_ROWS);
+        packet(Program::NanoRowsVisit, groups, self.arguments()?)
+    }
+
+    /// The visit of one row by many waves, with the bits of [`Self::packet`].
+    pub(super) fn lone(&self) -> io::Result<Dispatch> {
+        if self.rows != 1 {
+            return Err(refused("a lone visit of more rows"));
+        }
+        packet(Program::NanoLoneVisit, 1, self.arguments()?)
+    }
+
+    fn arguments(&self) -> io::Result<Vec<(usize, u64)>> {
         let (start, second) = match self.change {
             Change::Start => (1, 0),
             Change::Update { second } => (0, second.unwrap_or(0)),
         };
         let shortcut = self.shortcut.unwrap_or(Read { to: 0, gain: 0 });
-        packet(
-            Program::NanoRowsVisit,
-            self.rows.div_ceil(WAVE_ROWS),
-            vec![
-                (0x00, self.streams),
-                (0x08, self.update),
-                (0x10, second),
-                (0x18, self.read.to),
-                (0x20, shortcut.to),
-                (0x28, self.constants),
-                (0x30, self.read.gain),
-                (0x38, shortcut.gain),
-                (0x40, self.fault),
-                (0x48, low_high(self.rows, start)?),
-            ],
-        )
+        Ok(vec![
+            (0x00, self.streams),
+            (0x08, self.update),
+            (0x10, second),
+            (0x18, self.read.to),
+            (0x20, shortcut.to),
+            (0x28, self.constants),
+            (0x30, self.read.gain),
+            (0x38, shortcut.gain),
+            (0x40, self.fault),
+            (0x48, low_high(self.rows, start)?),
+        ])
     }
 }
 
@@ -150,19 +159,28 @@ pub(super) struct ExpertReduction {
 
 impl ExpertReduction {
     pub(super) fn packet(&self) -> io::Result<Dispatch> {
-        packet(
-            Program::NanoRowsCombine,
-            self.rows.div_ceil(WAVE_ROWS),
-            vec![
-                (0x00, self.picks),
-                (0x08, self.places),
-                (0x10, self.weights),
-                (0x18, self.output),
-                (0x20, self.gain),
-                (0x28, self.fault),
-                (0x30, self.rows as u64),
-            ],
-        )
+        let groups = self.rows.div_ceil(WAVE_ROWS);
+        packet(Program::NanoRowsCombine, groups, self.arguments())
+    }
+
+    /// The reduction of one row by many waves, with the bits of [`Self::packet`].
+    pub(super) fn lone(&self) -> io::Result<Dispatch> {
+        if self.rows != 1 {
+            return Err(refused("a lone reduction of more rows"));
+        }
+        packet(Program::NanoLoneCombine, 1, self.arguments())
+    }
+
+    fn arguments(&self) -> Vec<(usize, u64)> {
+        vec![
+            (0x00, self.picks),
+            (0x08, self.places),
+            (0x10, self.weights),
+            (0x18, self.output),
+            (0x20, self.gain),
+            (0x28, self.fault),
+            (0x30, self.rows as u64),
+        ]
     }
 }
 

@@ -3134,13 +3134,15 @@ pub(crate) mod tests {
         // (64 KiB more since a lone row's `IQ3` products and the join of its attention's runs, two programs, 2026-12-23)
         // (448 KiB more since the products of Nano's `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ2` and `IQ1` types, thirteen programs,
         // 2026-12-23)
+        // (192 KiB more since a Nano step decides on the cards: the route, the decays' exponents, the position's codes,
+        // the visit of the streams and the experts' reduction, five programs, 2026-12-23)
         assert_eq!(
             (card.bytes, card.allocations),
-            (1_886_625_792 + 1_638_400, 50)
+            (1_886_625_792 + 1_835_008, 50)
         );
         assert_eq!(
             (rank.bytes, rank.allocations),
-            (1_899_290_624 + 1_638_400, 54)
+            (1_899_290_624 + 1_835_008, 54)
         );
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
@@ -4418,7 +4420,9 @@ pub(crate) mod tests {
         // (64 KiB more since a lone row's `IQ3` products and the join of its attention's runs, two programs, 2026-12-23)
         // (448 KiB more since the products of Nano's `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ2` and `IQ1` types, thirteen programs,
         // 2026-12-23)
-        assert_eq!(qwen.bytes, 995_074_048 + 1_638_400);
+        // (192 KiB more since a Nano step decides on the cards: the route, the decays' exponents, the position's codes,
+        // the visit of the streams and the experts' reduction, five programs, 2026-12-23)
+        assert_eq!(qwen.bytes, 995_074_048 + 1_835_008);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4446,7 +4450,7 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(one.bytes, 681_279_488 + 1_638_400);
+        assert_eq!(one.bytes, 681_279_488 + 1_835_008);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4509,7 +4513,7 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(bielik.bytes, 158_052_352 + 1_638_400);
+        assert_eq!(bielik.bytes, 158_052_352 + 1_835_008);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4670,7 +4674,9 @@ pub(crate) mod tests {
         // (64 KiB more since a lone row's `IQ3` products and the join of its attention's runs, two programs, 2026-12-23)
         // (448 KiB more since the products of Nano's `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ2` and `IQ1` types, thirteen programs,
         // 2026-12-23)
-        assert_eq!(one_chunk, 88_330_240 + 1_638_400);
+        // (192 KiB more since a Nano step decides on the cards: the route, the decays' exponents, the position's codes,
+        // the visit of the streams and the experts' reduction, five programs, 2026-12-23)
+        assert_eq!(one_chunk, 88_330_240 + 1_835_008);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4739,7 +4745,7 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 593_121_280 + 1_638_400);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 593_121_280 + 1_835_008);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

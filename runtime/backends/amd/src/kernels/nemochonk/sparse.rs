@@ -298,10 +298,6 @@ pub(super) const fn attended_words(rows: usize) -> usize {
     rows * (2 * HEADS + QUERY_WORDS)
 }
 
-/// The words the attention of a lone row takes of a card's results while it runs.
-pub(super) const LONE_ATTENDED_WORDS: usize =
-    2 * HEADS + ListedAttention::parts(NANO_CHOSEN_POSITIONS) * QUERY_WORDS;
-
 /// Where the lists begin in the results of a choice for `rows` rows. How many positions each names lies before them.
 pub(super) const fn listed_at(rows: usize) -> usize {
     rows.next_multiple_of(16)

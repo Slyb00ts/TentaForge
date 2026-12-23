@@ -18,14 +18,16 @@
 //! copies of its heads' matrix rows and with their state, and the first card multiplies the joined rows by the
 //! output matrix. Where the other cards have no room for that, the first card keeps all heads.
 //!
-//! A one-token step gives the bits of a block of one row, over the same buffers and the same seat. Its packets are built
-//! at the load, the other cards start their experts beside the first card's attention, and the host polls for each
-//! completion. Two cards share its readout where the second one has room for half of the matrix.
+//! A one-token step gives the bits of a block of one row, over the same seat. Its packets are built at the load, and each
+//! card gets them as one submission: the cards pick the experts, compute the decays and store the position themselves, and
+//! wait for each other by signals. Two cards share its readout where the second one has room for half of the matrix.
 //!
 //! - `price` sizes every buffer before the first one is allocated, and refuses a start by the part that is short.
 //! - `plan` builds the packets. It opens no card, and its tests run them over a checked memory.
 //! - `host` is the host's arithmetic between two launches, on a lease of the process's worker pool.
-//! - `decode` is the one-token step.
+//! - `decode` is the one-token step, and `lone` what a card decides in it in the host's place.
+//! - `script` is one card's submission with the turns between its packets, and `tables` what the packets read beside the
+//!   matrices. Steps and prompt blocks share both.
 //! - `matrix`, `rows`, `block` and `lead` are the prompt on the integer matrix unit, where the plan asks for it and the
 //!   file's types allow it: blocks of up to 1,024 rows that stay on the two cards (ADR-0050 amendment of 2026-12-23 on
 //!   Nano's prompt units).
@@ -41,11 +43,14 @@ mod block;
 mod decode;
 mod host;
 mod lead;
+mod lone;
 mod matrix;
 mod plan;
 mod price;
 mod rows;
+mod script;
 mod sparse;
+mod tables;
 mod target;
 
 #[cfg(test)]
@@ -58,6 +63,8 @@ mod decode_tests;
 pub(crate) mod device_tests;
 #[cfg(test)]
 pub(crate) mod host_tests;
+#[cfg(test)]
+mod lone_device_tests;
 #[cfg(test)]
 mod matrix_device_tests;
 #[cfg(test)]

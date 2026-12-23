@@ -506,7 +506,7 @@ const SHIFT: u32 = 60;
 const CUBIC: u32 = 62;
 const POWERS: u32 = 68;
 
-fn exp2_constants(out: &mut Source) {
+pub(super) fn exp2_constants(out: &mut Source) {
     let words: [u64; 4] = [
         (6_755_399_441_055_744_f64 / 32.).to_bits(),
         0x3fac_6af8_4b91_2394,
@@ -524,35 +524,71 @@ fn exp2_constants(out: &mut Source) {
 /// them, rounded once. It takes twelve scratch registers from an even one on, and waits for every load.
 fn exp2(out: &mut Source, result: u32, x: u32, scratch: u32) {
     let [d, whole, r, square, high, word] = [0, 2, 4, 6, 8, 10].map(|at| scratch + at);
+    out.line(&format!("v_max_num_f32 v{result}, 0xc3200000, v{x}"));
+    out.line(&format!("v_cvt_f64_f32 v[{d}:{}], v{result}", d + 1));
+    split_exponent(out, (d, r), (word, result), whole);
+    powered(out, result, (r, d), (word, result), [high, square]);
+}
+
+/// Splits the binary64 exponent of two `of`: a 32nd of a whole number, whose power is asked for in the pair `power` and in
+/// `shift`, and the `rest`. `whole` is a scratch pair.
+pub(super) fn split_exponent(
+    out: &mut Source,
+    (of, rest): (u32, u32),
+    (power, shift): (u32, u32),
+    whole: u32,
+) {
     let pair = |v: u32| format!("v[{v}:{}]", v + 1);
-    let scalar = |s: u32| format!("s[{s}:{}]", s + 1);
-    let [d_, whole_, r_, square_, high_, word_] = [d, whole, r, square, high, word].map(pair);
     ops(
         out,
         &format!(
-            "v_max_num_f32 v{result}, 0xc3200000, v{x}
-v_cvt_f64_f32 {d_}, v{result}
-v_add_f64 {whole_}, {d_}, {shift}
-v_and_b32 v{word}, 31, v{whole}
-v_lshlrev_b32 v{word}, 3, v{word}
-global_load_dwordx2 {word_}, v{word}, {table}
-v_lshlrev_b32 v{result}, 15, v{whole}
-v_add_f64 {whole_}, {whole_}, -{shift}
-v_add_f64 {r_}, {d_}, -{whole_}
-v_fma_f64 {high_}, {r_}, {c3}, {c2}
-v_mul_f64 {square_}, {r_}, {r_}
-v_fma_f64 {d_}, {r_}, {c1}, 1.0
-v_fma_f64 {d_}, {high_}, {square_}, {d_}
+            "v_add_f64 {whole_}, {of}, {by}
+v_and_b32 v{power}, 31, v{whole}
+v_lshlrev_b32 v{power}, 3, v{power}
+global_load_dwordx2 {power_}, v{power}, s[{POWERS}:{}]
+v_lshlrev_b32 v{shift}, 15, v{whole}
+v_add_f64 {whole_}, {whole_}, -{by}
+v_add_f64 {rest}, {of}, -{whole_}",
+            POWERS + 1,
+            whole_ = pair(whole),
+            of = pair(of),
+            rest = pair(rest),
+            power_ = pair(power),
+            by = format!("s[{SHIFT}:{}]", SHIFT + 1),
+        ),
+    );
+}
+
+/// The FP32 power of two of an exponent that [`split_exponent`] took apart. It waits for every load and writes over the
+/// pairs `sum` and `power`.
+pub(super) fn powered(
+    out: &mut Source,
+    result: u32,
+    (rest, sum): (u32, u32),
+    (power, shift): (u32, u32),
+    scratch: [u32; 2],
+) {
+    let pair = |v: u32| format!("v[{v}:{}]", v + 1);
+    let scalar = |s: u32| format!("s[{s}:{}]", s + 1);
+    let [high, square] = scratch.map(pair);
+    ops(
+        out,
+        &format!(
+            "v_fma_f64 {high}, {rest}, {c3}, {c2}
+v_mul_f64 {square}, {rest}, {rest}
+v_fma_f64 {sum}, {rest}, {c1}, 1.0
+v_fma_f64 {sum}, {high}, {square}, {sum}
 s_waitcnt vmcnt(0)
-v_add_nc_u32 v{upper}, v{upper}, v{result}
-v_mul_f64 {d_}, {d_}, {word_}
-v_cvt_f32_f64 v{result}, {d_}",
-            shift = scalar(SHIFT),
+v_add_nc_u32 v{upper}, v{upper}, v{shift}
+v_mul_f64 {sum}, {sum}, {power}
+v_cvt_f32_f64 v{result}, {sum}",
             c3 = scalar(CUBIC),
             c2 = scalar(CUBIC + 2),
             c1 = scalar(CUBIC + 4),
-            table = scalar(POWERS),
-            upper = word + 1,
+            upper = power + 1,
+            rest = pair(rest),
+            sum = pair(sum),
+            power = pair(power),
         ),
     );
 }

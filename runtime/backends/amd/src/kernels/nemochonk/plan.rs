@@ -1133,6 +1133,32 @@ pub(super) fn fetch(ranges: &[(u64, usize)], results: u64) -> io::Result<Fetch> 
     Ok(fetch)
 }
 
+/// Bytes of a matrix in a list in card memory: the address of its weights, or zero for none, and that of its input.
+pub(super) const LISTED_BYTES: usize = 16;
+
+/// The products of the matrices that ten entries of a list in card memory name when the packet runs, each over its own
+/// row. They are alike but for their weights, of which `matrix` has any. The answers lie one behind the other in the order
+/// of the list, and an entry of none leaves its place as it was.
+pub(super) fn listed_products(
+    matrix: ProductMatrix,
+    list: u64,
+    output: u64,
+    activated: bool,
+) -> io::Result<Dispatch> {
+    let mut packet = lone_runs(&[matrix], 0, output, activated)?;
+    let waves = packet.workgroups;
+    packet.workgroups *= GATES as u32;
+    for (offset, value) in &mut packet.arguments {
+        match offset {
+            0 => *value = list,
+            // no skip a run can have: the program reads the list
+            40 => *value = u64::from(u32::MAX) | (u64::from(waves) << 32),
+            _ => {}
+        }
+    }
+    Ok(packet)
+}
+
 /// One matrix over one token row: a wave for every [`TILE_ROWS`] matrix rows, whatever the type.
 pub(super) fn lone_product(product: Product, activated: bool) -> io::Result<Dispatch> {
     lone_runs(&[product.matrix], product.input, product.output, activated)

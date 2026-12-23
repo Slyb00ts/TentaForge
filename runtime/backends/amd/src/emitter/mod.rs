@@ -358,6 +358,11 @@ mod nano_int8_q6k_up;
 mod nano_int8_q8;
 mod nano_int8_q8_up;
 mod nano_int8_quantize;
+mod nano_lone_combine;
+mod nano_lone_rates;
+mod nano_lone_route;
+mod nano_lone_store;
+mod nano_lone_visit;
 mod nano_product;
 mod nano_product_tiles;
 mod nano_rows_combine;
@@ -884,6 +889,11 @@ pub enum Instruction {
     NanoRowsCombineProgram,
     NanoRowsMixProgram,
     NanoRowsFoldProgram,
+    NanoLoneRouteProgram,
+    NanoLoneRatesProgram,
+    NanoLoneStoreProgram,
+    NanoLoneVisitProgram,
+    NanoLoneCombineProgram,
     NanoSparseNormProgram,
     NanoSparseTurnProgram,
     NanoSparseScoresProgram,
@@ -9502,6 +9512,26 @@ impl Emitter {
                 output.extend_from_slice(&nano_rows_fold::program());
                 return Ok(());
             }
+            Instruction::NanoLoneRouteProgram => {
+                output.extend_from_slice(&nano_lone_route::program());
+                return Ok(());
+            }
+            Instruction::NanoLoneRatesProgram => {
+                output.extend_from_slice(&nano_lone_rates::program());
+                return Ok(());
+            }
+            Instruction::NanoLoneStoreProgram => {
+                output.extend_from_slice(&nano_lone_store::program());
+                return Ok(());
+            }
+            Instruction::NanoLoneVisitProgram => {
+                output.extend_from_slice(&nano_lone_visit::program());
+                return Ok(());
+            }
+            Instruction::NanoLoneCombineProgram => {
+                output.extend_from_slice(&nano_lone_combine::program());
+                return Ok(());
+            }
             Instruction::NanoSparseNormProgram => {
                 output.extend_from_slice(&nano_sparse_norm::program());
                 return Ok(());
@@ -11859,6 +11889,21 @@ impl Emitter {
     pub fn emit_nano_rows_fold(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_fold(self)
     }
+    pub fn emit_nano_lone_route(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_lone_route(self)
+    }
+    pub fn emit_nano_lone_rates(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_lone_rates(self)
+    }
+    pub fn emit_nano_lone_store(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_lone_store(self)
+    }
+    pub fn emit_nano_lone_visit(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_lone_visit(self)
+    }
+    pub fn emit_nano_lone_combine(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_lone_combine(self)
+    }
     pub fn emit_nano_sparse_norm(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_norm(self)
     }
@@ -13845,6 +13890,21 @@ fn nano_rows_mix_program() -> [Instruction; 1] {
 }
 fn nano_rows_fold_program() -> [Instruction; 1] {
     [Instruction::NanoRowsFoldProgram]
+}
+fn nano_lone_route_program() -> [Instruction; 1] {
+    [Instruction::NanoLoneRouteProgram]
+}
+fn nano_lone_rates_program() -> [Instruction; 1] {
+    [Instruction::NanoLoneRatesProgram]
+}
+fn nano_lone_store_program() -> [Instruction; 1] {
+    [Instruction::NanoLoneStoreProgram]
+}
+fn nano_lone_visit_program() -> [Instruction; 1] {
+    [Instruction::NanoLoneVisitProgram]
+}
+fn nano_lone_combine_program() -> [Instruction; 1] {
+    [Instruction::NanoLoneCombineProgram]
 }
 fn nano_sparse_norm_program() -> [Instruction; 1] {
     [Instruction::NanoSparseNormProgram]

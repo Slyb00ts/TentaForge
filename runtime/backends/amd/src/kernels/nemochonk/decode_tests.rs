@@ -4,31 +4,33 @@
 // Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::decode_tests
 // =============================================================================
 
-use super::decode::{Cards, Desk, Lone, Model, PLAN_BYTES, STEP_INPUT, STEP_RESULTS, step};
-use super::host::{Decays, IndexNorm, QueryNorm, StoredRowDecoder};
+use super::decode::{
+    PLAN_BYTES, StepBench, StepEvent, StepPlanes, StepScript, constants, positioned,
+};
+use super::host::{Decays, IndexNorm, QueryNorm};
 use super::plan::{
-    BlockBuffers, DECAYS, DELTA_WORDS, FAULT, HIDDEN_WORDS, HeadPlanes, LANDED_WORDS, MIXED_WORDS,
-    NANO_TAPS, Product, ProductMatrix, ProductPair, RECURRENT_MATRICES, STORAGES, SparseHome,
-    TileStorage, lone_product, lone_runs, past,
+    DECAYS, DELTA_WORDS, FAULT, LANDED_WORDS, MIXED_WORDS, NANO_TAPS, Product, ProductMatrix,
+    ProductPair, RECURRENT_MATRICES, STORAGES, SparseHome, TileStorage, listed_products,
+    lone_product, lone_runs, past,
 };
 use super::plan_tests::{
     Memory, Noise, Recurrence, expert_pair, homes, made, made_pair, matrix, run_of, same,
     shared_pair,
 };
 use super::price::{DENSE_PAIR, ROUTED_MATRICES, SPARSE_MATRICES, residual_vectors};
+use super::script::signal_at;
 use super::sparse::{INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS};
 use super::sparse_tests::{self, COLUMNS};
+use super::tables::CardTables;
 use super::target::{
-    EmbeddingRows, ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer,
-    Vectors,
+    ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer, Vectors,
 };
-use super::{LATENT_WORDS, NANO, STREAM_WORDS, refused};
-use crate::kernels::program::Dispatch;
+use super::{LATENT_WORDS, NANO, STREAM_WORDS};
 use std::io;
 use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, nemochonk_branches};
 use tenta_schedule::nemochonk::{expert_route, read_streams, routed_output, write_streams};
-use tenta_tensor_parallel::nemochonk::target_sparse_row;
+use tenta_tensor_parallel::nemochonk::{seat_state, target_sparse_row};
 use tenta_tensor_parallel::partition::{block_slice, slice_compact_row, slice_positions};
 
 /// The address of a lane table. No program of the checked memory reads one.
@@ -36,144 +38,97 @@ const MAP: u64 = 1 << 20;
 /// Rows of the made-up embeddings.
 const TOKENS: usize = 4;
 
-struct Card {
-    desk: Desk,
-    /// The recurrent planes, where the card steps heads.
-    planes: u64,
-    /// The keys and the values of all sparse layers.
-    seat: [u64; 2],
-    flight: Option<Vec<Dispatch>>,
+/// Where the made-up signals start. No packet reads one.
+const SIGNALS: u64 = 1 << 60;
+
+/// How far a card is in its script.
+struct Walk<'a> {
+    script: &'a StepScript,
+    packet: usize,
+    turn: usize,
+    /// The signal the next packet waits for, or zero.
+    waits: u64,
 }
 
-/// Cards over one checked memory. A plan runs as soon as it is submitted or only once it is waited for, so a step that
-/// needs either is found out. The host may touch no input of a card with a plan in flight.
+impl Walk<'_> {
+    /// Runs the card to its next turn. False where it is at its end, or waits for a signal that still stands.
+    fn on(&mut self, memory: &mut Memory, lowered: &mut Vec<u64>) -> bool {
+        let plan = &self.script.script.plan;
+        if self.packet == plan.len() || self.waits != 0 && !lowered.contains(&self.waits) {
+            return false;
+        }
+        let turn = self.script.script.turns.get(self.turn).copied();
+        let (after, posted, waits) = turn.unwrap_or((plan.len() - 1, 0, 0));
+        if self.packet <= after {
+            assert!(plan[self.packet].barrier, "a turn within a stage");
+            memory.play(&plan[self.packet..=after]);
+            self.packet = after + 1;
+        }
+        if posted != 0 {
+            assert!(!lowered.contains(&posted), "a signal lowered twice");
+            lowered.push(posted);
+        }
+        self.waits = waits;
+        self.turn += 1;
+        true
+    }
+}
+
+/// Cards over one checked memory.
 struct Bench {
     memory: Memory,
-    cards: Vec<Card>,
-    late: bool,
-    /// The words the last call of [`Cards::results`] answered with.
-    left: Vec<Vec<f32>>,
-    /// How many submissions, and how many waits, succeed before one fails.
-    submits: usize,
-    waits: usize,
+    planes: Vec<StepPlanes>,
+    host: Vec<u64>,
+    heads: Vec<Range<usize>>,
+    /// The card that runs whenever it can. The other one moves only while that one waits, so of two packets that no
+    /// signal orders either one is the first for one choice of this.
+    ahead: usize,
 }
 
 impl Bench {
-    fn over(cards: usize) -> Self {
-        let mut memory = Memory::default();
-        let cards = (0..cards).map(|_| {
-            let input = memory.space("input", NANO_CHOSEN_POSITIONS + STEP_INPUT);
-            memory.host_bits(input, 0..NANO_CHOSEN_POSITIONS as u32);
-            let buffers = BlockBuffers {
-                input,
-                hidden: memory.space("hidden", HIDDEN_WORDS),
-                results: memory.space("staged", STEP_RESULTS),
-            };
-            let host = memory.space("host", LANDED_WORDS);
-            memory.host_bits(past(host, FAULT), [0]);
-            Card {
-                desk: Desk { buffers, host },
-                planes: 0,
-                seat: [0; 2],
-                flight: None,
-            }
+    /// Runs a step whose scripts are set, with the host's part of it: the embedding of the token.
+    fn run(&mut self, scripts: &[StepScript], row: &[f32]) {
+        let mut lowered = Vec::new();
+        let walks = scripts.iter().map(|script| Walk {
+            script,
+            packet: 0,
+            turn: 0,
+            waits: script.script.gate.unwrap_or(0),
         });
-        let cards = cards.collect();
-        Self {
-            memory,
-            cards,
-            late: false,
-            left: Vec::new(),
-            submits: usize::MAX,
-            waits: usize::MAX,
-        }
-    }
-    fn idle(&self) -> bool {
-        self.cards.iter().all(|card| card.flight.is_none())
-    }
-    /// A card the host may write to.
-    fn at_rest(&self, rank: usize) -> &Card {
-        let card = &self.cards[rank];
-        assert!(card.flight.is_none(), "card {rank} runs a plan");
-        card
-    }
-}
-
-/// Counts one call down. The call that finds nothing left fails.
-fn counted(left: &mut usize, what: &str) -> io::Result<()> {
-    *left = left.checked_sub(1).ok_or_else(|| refused(what))?;
-    Ok(())
-}
-
-impl Cards for Bench {
-    fn write(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()> {
-        let input = self.at_rest(rank).desk.buffers.input;
-        self.memory
-            .host(past(input, NANO_CHOSEN_POSITIONS + word), row);
-        Ok(())
-    }
-    fn plane(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()> {
-        let planes = self.at_rest(rank).planes;
-        self.memory.host(past(planes, word), row);
-        Ok(())
-    }
-    fn note(&mut self, rank: usize, word: usize, words: &[u32]) -> io::Result<()> {
-        let hidden = self.at_rest(rank).desk.buffers.hidden;
-        self.memory
-            .host_bits(past(hidden, word), words.iter().copied());
-        Ok(())
-    }
-    fn keep(
-        &mut self,
-        layer: &SparseLayer,
-        (position, window): (usize, usize),
-        codes: &[u8; 640],
-    ) -> io::Result<()> {
-        let (rank, row) = layer.place(position, window)?;
-        let planes = self.at_rest(rank).seat;
-        for (plane, codes) in planes.into_iter().zip(codes.chunks(COLUMNS)) {
-            self.memory
-                .host_codes(plane + (row * COLUMNS) as u64, codes);
-        }
-        self.at_rest(self.cards.len() - 1);
-        let row = layer.index + (position * NANO_INDEX_COLUMNS) as u64;
-        self.memory.host_codes(row, &codes[2 * COLUMNS..]);
-        Ok(())
-    }
-    fn faulted(&mut self, rank: usize) -> io::Result<bool> {
-        let fault = past(self.at_rest(rank).desk.host, FAULT);
-        Ok(self.memory.load(fault, 1)[0].to_bits() != 0)
-    }
-    fn submit(&mut self, rank: usize, plan: &[Dispatch]) -> io::Result<()> {
-        self.at_rest(rank);
-        counted(&mut self.submits, "a made-up refusal")?;
-        if !self.late {
-            self.memory.run(plan);
-        }
-        self.cards[rank].flight = Some(plan.to_vec());
-        Ok(())
-    }
-    fn land(&mut self, rank: usize, plan: &[Dispatch]) -> io::Result<()> {
-        let flight = self.cards[rank].flight.take();
-        assert_eq!(flight.map(|flight| flight.len()), Some(plan.len()));
-        if self.late {
-            self.memory.run(plan);
-        }
-        counted(&mut self.waits, "a made-up fault")
-    }
-    fn results(&mut self, spans: &[Range<usize>]) -> io::Result<Vec<&[f32]>> {
-        assert_eq!(spans.len(), self.cards.len());
-        self.left.clear();
-        for (card, span) in self.cards.iter().zip(spans) {
-            assert!(span.is_empty() || card.flight.is_none());
-            self.left.push(if span.is_empty() {
-                Vec::new()
-            } else {
-                self.memory
-                    .load(past(card.desk.host, span.start), span.len())
+        let mut walks = walks.collect::<Vec<_>>();
+        let [stored, embedded] =
+            [StepEvent::Stored, StepEvent::Embedded].map(|event| signal_at(SIGNALS, event.slot(0)));
+        loop {
+            let mut order = [self.ahead, 1 - self.ahead].into_iter();
+            let moved = order.any(|rank| {
+                let walk = walks.get_mut(rank);
+                walk.is_some_and(|walk| walk.on(&mut self.memory, &mut lowered))
             });
+            if moved {
+                continue;
+            }
+            if lowered.contains(&stored) && !lowered.contains(&embedded) {
+                let copy = self
+                    .memory
+                    .load(self.planes[0].stored(&self.host), STREAM_WORDS);
+                assert!(same(&copy, row), "the host has another embedding");
+                self.memory.host(self.planes[0].embedded(), row);
+                lowered.push(embedded);
+                continue;
+            }
+            break;
         }
-        Ok(self.left.iter().map(Vec::as_slice).collect())
+        for (rank, walk) in walks.iter().enumerate() {
+            let plan = &walk.script.script.plan;
+            assert_eq!(walk.packet, plan.len(), "card {rank} waits for ever");
+            assert!(plan.last().unwrap().barrier && walk.waits == 0);
+        }
+        let turns = scripts.iter().flat_map(|script| &script.script.turns);
+        let gates = scripts.iter().filter_map(|script| script.script.gate);
+        let mut awaited = turns.map(|turn| turn.2).chain(gates).collect::<Vec<_>>();
+        awaited.push(stored);
+        lowered.retain(|signal| !awaited.contains(signal));
+        assert!(lowered.is_empty(), "signals nobody waits for");
     }
 }
 
@@ -220,9 +175,11 @@ struct World {
     layers: Vec<TargetLayer>,
     vectors: Vec<Vectors>,
     embeddings: Vec<f32>,
-    embedding: EmbeddingRows,
+    /// Where they lie on the first card.
+    embedding: u64,
     output: ProductMatrix,
-    lone: Lone,
+    readout: Vec<ProductMatrix>,
+    tables: CardTables,
     known: Vec<Known>,
     /// The seat's window.
     window: usize,
@@ -261,11 +218,13 @@ impl World {
     /// seat of `window` holds made-up codes.
     fn of(ids: &[usize], spread: Spread, window: usize) -> Self {
         let mut noise = Noise(0x142);
-        let mut bench = Bench::over(spread.cards);
-        for (rank, card) in bench.cards.iter_mut().enumerate() {
+        let mut memory = Memory::default();
+        // The keys and the values of all sparse layers on each card.
+        let seats = (0..spread.cards).map(|rank| {
             let rows = 8 * slice_positions(window, rank, spread.cards);
-            card.seat = [(); 2].map(|()| bench.memory.space("seat", rows * COLUMNS / 4));
-        }
+            [(); 2].map(|()| memory.space("seat", rows * COLUMNS / 4))
+        });
+        let seats = seats.collect::<Vec<_>>();
         let mut key = 0;
         let mut whole = |rows: usize, columns: usize| {
             key += 7919;
@@ -292,21 +251,21 @@ impl World {
                     codes.map(|code| code & 0xbf).collect::<Vec<_>>()
                 };
                 let (mut homes, mut stored) = (Vec::new(), Vec::new());
-                for (rank, card) in bench.cards.iter().enumerate() {
+                for (rank, seat) in seats.iter().enumerate() {
                     let (owner, first) =
                         target_sparse_row(id, rank * 16, window, spread.cards).unwrap();
                     assert_eq!(owner, rank);
                     let own = [(); 2]
                         .map(|()| codes(slice_positions(window, rank, spread.cards) * COLUMNS));
-                    let [keys, values] = card.seat.map(|plane| plane + (first * COLUMNS) as u64);
-                    bench.memory.host_codes(keys, &own[0]);
-                    bench.memory.host_codes(values, &own[1]);
+                    let [keys, values] = seat.map(|plane| plane + (first * COLUMNS) as u64);
+                    memory.host_codes(keys, &own[0]);
+                    memory.host_codes(values, &own[1]);
                     homes.push(Some(SparseHome { keys, values }));
                     stored.push(own);
                 }
                 let own = codes(window.next_multiple_of(128) * NANO_INDEX_COLUMNS);
-                let address = bench.memory.space("index", own.len() / 4);
-                bench.memory.host_codes(address, &own);
+                let address = memory.space("index", own.len() / 4);
+                memory.host_codes(address, &own);
                 known.push(Known::Sparse(stored, own));
                 let asking =
                     QueryNorm::checked(noise.row(STREAM_WORDS, 1.), noise.row(STREAM_WORDS, 0.1));
@@ -329,12 +288,7 @@ impl World {
                 matrices[3] = stored_as(matrices[3], 0);
                 let taps = noise.row(NANO_TAPS * MIXED_WORDS, 0.6);
                 let gain = noise.row(DELTA_WORDS, 1.);
-                let homes = homes(
-                    &mut bench.memory,
-                    &matrices,
-                    (&taps, &gain),
-                    spread.stepping,
-                );
+                let homes = homes(&mut memory, &matrices, (&taps, &gain), spread.stepping);
                 let decay = noise.row(DECAYS, 0.5).into_iter().map(|v| -v.abs());
                 let decays = Decays::checked(
                     noise.row(DECAYS * STREAM_WORDS, 0.01),
@@ -378,28 +332,6 @@ impl World {
             };
             layers.push(TargetLayer { attention, forward });
         }
-        // The planes of a card serve all its layers.
-        let heads = layers.iter().find_map(|layer| match &layer.attention {
-            TokenMixer::Recurrent(layer) => {
-                let heads = layer.homes.iter().map(|home| home.heads.clone());
-                Some(heads.collect::<Vec<_>>())
-            }
-            TokenMixer::Sparse(_) => None,
-        });
-        for (card, heads) in bench.cards.iter_mut().zip(heads.unwrap_or_default()) {
-            let planes = HeadPlanes::of(&heads);
-            card.planes = bench.memory.space("planes", planes.words());
-            bench
-                .memory
-                .host(past(card.planes, planes.ones), &[1.; 256]);
-        }
-        for layer in &mut layers {
-            if let TokenMixer::Recurrent(layer) = &mut layer.attention {
-                for (home, card) in layer.homes.iter_mut().zip(&bench.cards) {
-                    home.planes = card.planes;
-                }
-            }
-        }
         let head = &mut vectors[NANO.layers];
         head.insert("hc_head_read.weight".to_owned(), noise.row(3, 1.));
         head.insert("output_norm.weight".to_owned(), noise.row(STREAM_WORDS, 1.));
@@ -421,45 +353,95 @@ impl World {
             vec![output]
         };
         let embeddings = noise.row(TOKENS * STREAM_WORDS, 2.);
-        let address = bench.memory.space("embeddings", embeddings.len());
-        bench.memory.host(address, &embeddings);
-        let desks = bench.cards.iter().map(|card| card.desk).collect();
-        let lone = Lone::of(&layers, desks, &readout).unwrap();
+        let embedding = memory.space("embeddings", embeddings.len());
+        memory.host(embedding, &embeddings);
+        let shares = seat_state(1, spread.stepping).unwrap().into_iter();
+        let mut heads = shares.map(|share| share.heads).collect::<Vec<_>>();
+        heads.resize(spread.cards, 0..0);
+        let mut planes = Vec::new();
+        for (rank, heads) in heads.iter().enumerate() {
+            let card = (rank, spread.cards);
+            let bytes = StepPlanes::at(0, card, heads, window).bytes as usize;
+            let own = StepPlanes::at(memory.space("planes", bytes / 4), card, heads, window);
+            for (address, bytes) in constants(&own, heads) {
+                memory.host_codes(address, &bytes);
+            }
+            planes.push(own);
+        }
+        let mut next = planes.iter().map(StepPlanes::tables).collect::<Vec<_>>();
+        let tables = CardTables::of(&layers, &vectors, &heads, &mut |rank, bytes| {
+            let Range { start, end } = next[rank].clone();
+            memory.host_codes(start, bytes);
+            next[rank].start = (start + bytes.len() as u64).next_multiple_of(256);
+            assert!(next[rank].start <= end, "tables past their room");
+            Ok(start)
+        });
+        let host = (0..spread.cards).map(|_| memory.space("host", LANDED_WORDS));
+        let host = host.collect::<Vec<_>>();
+        for &host in &host {
+            memory.host_bits(past(host, FAULT), [0]);
+        }
         Self {
-            bench,
+            bench: Bench {
+                memory,
+                planes,
+                host,
+                heads,
+                ahead: 0,
+            },
             layers,
             vectors,
             embeddings,
-            embedding: EmbeddingRows {
-                address,
-                stride: STREAM_WORDS * 4,
-                decoder: StoredRowDecoder::of(0).unwrap().unwrap(),
-            },
+            embedding,
             output,
-            lone,
+            readout,
+            tables: tables.unwrap(),
             known,
             window,
         }
     }
 
-    fn step(&mut self, token: usize, position: usize) -> io::Result<Vec<f32>> {
-        let model = Model {
+    fn scripts(&self, chosen: bool) -> io::Result<Vec<StepScript>> {
+        StepBench {
             layers: &self.layers,
-            vectors: &self.vectors,
-            embedding: &self.embedding,
-            lone: &self.lone,
-        };
-        step(
-            &mut self.bench,
-            model,
-            token as u32,
-            (position, self.window),
-        )
+            tables: &self.tables,
+            readout: &self.readout,
+            planes: &self.bench.planes,
+            heads: &self.bench.heads,
+            host: &self.bench.host,
+            signals: SIGNALS,
+            chosen,
+        }
+        .scripts()
+    }
+
+    /// A step over scripts that may have run before.
+    fn step(&mut self, scripts: &mut [StepScript], token: usize, position: usize) -> Vec<f32> {
+        let bench = &mut self.bench;
+        let from = self.embedding + (token * STREAM_WORDS * 4) as u64;
+        let stored = (from, STREAM_WORDS * 4, bench.planes[0].stored(&bench.host));
+        let seat = (position, self.window);
+        let words = positioned(scripts, &bench.planes, &self.layers, stored, seat).unwrap();
+        for (_, address, word) in words {
+            bench.memory.host_bits(address, [word]);
+        }
+        bench.run(
+            scripts,
+            &self.embeddings[token * STREAM_WORDS..][..STREAM_WORDS],
+        );
+        let mut row = Vec::with_capacity(NANO.vocabulary);
+        for (rank, &host) in bench.host.iter().enumerate() {
+            assert!(bench.memory.load(past(host, FAULT), 1)[0].to_bits() == 0);
+            if let Some(matrix) = self.readout.get(rank) {
+                row.extend(bench.memory.load(host, matrix.rows));
+            }
+        }
+        row
     }
 
     /// The same step from the definitions, one operator behind the other.
     fn defined(&mut self, token: usize, position: usize) -> Vec<f32> {
-        let ranks = self.bench.cards.len();
+        let ranks = self.bench.planes.len();
         let row = &self.embeddings[token * STREAM_WORDS..][..STREAM_WORDS];
         let mut streams = [Row::try_from(row).unwrap(); 3];
         for (place, layer) in self.layers.iter().enumerate() {
@@ -543,7 +525,6 @@ impl World {
 
     /// What the steps left behind: the states, the past rows and the stored positions.
     fn check(&mut self) {
-        assert!(self.bench.idle());
         for (layer, known) in self.layers.iter().zip(&self.known) {
             match (&layer.attention, known) {
                 (TokenMixer::Recurrent(layer), Known::Recurrent(known)) => {
@@ -573,17 +554,21 @@ impl World {
 /// ones and another sparse one.
 const LAYERS: [usize; 6] = [0, 2, 3, 4, 5, 7];
 
-/// Two steps from `first` on, the first over eager cards and the second over late ones.
+/// Two steps from `first` on: the first with the first card ahead of the other one, the second the other way round.
 fn steps(spread: Spread, first: usize) {
     let window = (first + 2).next_multiple_of(48);
     let mut world = World::of(&LAYERS, spread, window);
-    for (turn, late) in [false, true].into_iter().enumerate() {
-        world.bench.late = late;
+    let mut scripts = [None, None];
+    for turn in 0..2 {
         let (token, position) = (3 - turn, first + turn);
-        let row = world.step(token, position).unwrap();
+        let chosen = position + 1 > NANO_CHOSEN_POSITIONS;
+        let own = &mut scripts[usize::from(chosen)];
+        let scripts = own.get_or_insert_with(|| world.scripts(chosen).unwrap());
+        world.bench.ahead = turn;
+        let row = world.step(scripts, token, position);
         let want = world.defined(token, position);
         assert_eq!(row.len(), NANO.vocabulary);
-        assert!(same(&row, &want), "position {position}, late {late}");
+        assert!(same(&row, &want), "position {position}, card {turn} ahead");
         world.check();
     }
 }
@@ -593,130 +578,83 @@ fn a_step_on_one_card_follows_the_definition() {
     steps(ALONE, 0);
 }
 
-/// The engine's usual start: both cards have half of the experts, of the heads and of the readout. The first step still
-/// attends to every position, and the second asks the index for as many.
+/// The engine's usual start: both cards have half of the experts, of the heads and of the readout.
+const HALVED: Spread = Spread {
+    cards: 2,
+    stepping: 2,
+    owner: |expert| expert / 256,
+    halves: true,
+    code: 14,
+};
+
+/// The first step still attends to every position, and the second asks the index for as many.
 #[test]
 fn a_step_on_two_cards_follows_the_definition() {
-    let spread = Spread {
-        cards: 2,
-        stepping: 2,
-        owner: |expert| expert / 256,
-        halves: true,
-        code: 14,
-    };
-    steps(spread, NANO_CHOSEN_POSITIONS - 1);
+    steps(HALVED, NANO_CHOSEN_POSITIONS - 1);
+}
+
+/// Both steps choose their positions, or neither does and the second one's position is the other card's.
+#[test]
+fn steps_over_the_same_packets_follow_the_definition() {
+    steps(HALVED, NANO_CHOSEN_POSITIONS + 14);
+    steps(HALVED, 15);
 }
 
 /// The heads stay on the first card, which has no room for a second part of them either.
 #[test]
 fn a_step_with_the_heads_on_one_card_follows_the_definition() {
     let spread = Spread {
-        cards: 2,
         stepping: 1,
         owner: |expert| expert % 2,
-        halves: true,
         code: 0,
+        ..HALVED
     };
     steps(spread, 15);
 }
 
-/// Every pick lies on one card, which is not the first, and the heads lie on all three.
+/// One card has a single expert, so that the other one has every pick or nearly so, and the readout is the first one's.
 #[test]
-fn a_step_with_all_picks_on_the_last_card_follows_the_definition() {
-    let spread = Spread {
-        cards: 3,
-        stepping: 3,
-        owner: |_| 2,
-        halves: false,
-        code: 0,
-    };
-    steps(spread, 31);
-}
-
-/// The first card runs every pick, so another card takes the shared pair and has nothing else.
-#[test]
-fn a_step_with_all_picks_on_the_first_card_follows_the_definition() {
-    let spread = Spread {
-        cards: 3,
-        stepping: 1,
-        owner: |_| 0,
-        halves: true,
-        code: 14,
-    };
-    steps(spread, 47);
-}
-
-/// Whichever submission or wait fails, the step answers with that failure and leaves no plan in flight.
-#[test]
-fn a_failed_step_leaves_no_plan_in_flight() {
-    let spread = Spread {
-        cards: 2,
-        stepping: 2,
-        owner: |expert| expert % 2,
-        halves: true,
-        code: 0,
-    };
-    for left in [0, 1, 4, 8, 13] {
-        for fault in [false, true] {
-            let mut world = World::of(&[0, 3], spread, 48);
-            world.bench.late = fault;
-            let (failing, reason) = if fault {
-                (&mut world.bench.waits, "a made-up fault")
-            } else {
-                (&mut world.bench.submits, "a made-up refusal")
-            };
-            *failing = left;
-            let error = world.step(1, 16).unwrap_err().to_string();
-            assert!(error.contains(reason), "{left}: {error}");
-            assert!(world.bench.idle(), "{left}: {error}");
-        }
+fn a_step_with_the_picks_on_one_card_follows_the_definition() {
+    for owner in [
+        |expert| usize::from(expert == 7),
+        |expert| usize::from(expert != 7),
+    ] {
+        let spread = Spread {
+            owner,
+            halves: false,
+            code: 0,
+            ..HALVED
+        };
+        steps(spread, 31);
     }
 }
 
-/// A choice that met a score with no number answers no step, and off a pair of cards there is none.
+/// One card alone has no choice of positions.
 #[test]
-fn a_choice_of_no_number_is_refused() {
-    let spread = |cards: usize| Spread {
-        cards,
-        stepping: cards,
-        owner: |_| 0,
-        halves: true,
-        code: 0,
-    };
-    let mut world = World::of(&[3], spread(2), NANO_CHOSEN_POSITIONS + 16);
-    let far = world.bench.cards[1].desk;
-    world.bench.memory.host_bits(past(far.host, FAULT), [1]);
-    // A list is copied to the end of its room, and the engine's buffers start zeroed.
-    let zeros = vec![0.; STEP_RESULTS];
-    world.bench.memory.host(far.buffers.results, &zeros);
-    let error = world
-        .step(1, NANO_CHOSEN_POSITIONS)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("no number") && world.bench.idle(), "{error}");
-    let mut world = World::of(&[3], spread(3), NANO_CHOSEN_POSITIONS + 16);
-    let error = world
-        .step(1, NANO_CHOSEN_POSITIONS)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("pair of cards"), "{error}");
+fn a_choice_off_a_pair_is_refused() {
+    let world = World::of(&[3], ALONE, NANO_CHOSEN_POSITIONS + 16);
+    assert!(world.scripts(false).is_ok());
+    let error = world.scripts(true).err().unwrap().to_string();
+    assert!(error.contains("a choice of positions"), "{error}");
 }
 
-/// The packets of the whole target stay below the host memory they are priced at, on any cards.
+/// The packets of the whole target stay below the host memory they are priced at.
 #[test]
 fn the_packets_of_every_layer_stay_below_their_price() {
     let ids = (0..NANO.layers).collect::<Vec<_>>();
-    for cards in 1..=3 {
-        let spread = Spread {
-            cards,
-            stepping: cards,
-            owner: |_| 0,
-            halves: cards > 1,
-            code: 14,
-        };
-        let world = World::of(&ids, spread, 48);
-        let bytes = world.lone.bytes();
-        assert!((1..=PLAN_BYTES * cards as u64).contains(&bytes), "{bytes}");
+    for (spread, both) in [(ALONE, false), (HALVED, true)] {
+        let world = World::of(&ids, spread, NANO_CHOSEN_POSITIONS + 16);
+        let mut bytes = vec![0; spread.cards];
+        for chosen in [false, true].into_iter().filter(|chosen| both || !chosen) {
+            let scripts = world.scripts(chosen).unwrap();
+            for (bytes, script) in bytes.iter_mut().zip(&scripts) {
+                *bytes += script.bytes();
+            }
+        }
+        assert!(
+            bytes.iter().all(|bytes| (1..=PLAN_BYTES).contains(bytes)),
+            "{bytes:?}"
+        );
     }
 }
 
@@ -756,6 +694,20 @@ fn a_lone_row_is_one_packet() {
             assert_eq!(packet.workgroups, 3 * 64);
             let skip = (256 * matrix.stride()) as u64;
             assert_eq!(packet.arguments, places(skip | (64 << 32)));
+            let packet = listed_products(matrix, 1 << 20, 1 << 31, activated).unwrap();
+            assert_eq!((packet.program, packet.workgroups), (storage.lone(), 640));
+            let list = [
+                1 << 20,
+                0,
+                1 << 31,
+                kind,
+                map,
+                u64::from(u32::MAX) | (64 << 32),
+            ];
+            assert_eq!(
+                packet.arguments,
+                (0..).step_by(8).zip(list).collect::<Vec<_>>()
+            );
             for odd in [&[0, 512, 1025][..], &[0, 255], &[512, 0], &[]] {
                 assert!(runs(odd).is_err(), "{odd:?}");
             }

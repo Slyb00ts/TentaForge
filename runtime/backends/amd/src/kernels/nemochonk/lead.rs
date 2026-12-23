@@ -13,29 +13,23 @@
 
 use super::block::{
     Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, FirstPlanes, HostPlanes, POSITION_WORDS,
-    PromptPlanes, RoutedTable, Script, UNIT_ROWS, UnitLayer, VisitPlace,
+    PromptPlanes, RoutedTable, UNIT_ROWS, UnitLayer,
 };
 use super::host::{self, Team};
 use super::plan::{DECAYS, HeadPlanes};
 use super::rows::POWERS;
+use super::script::{Joint, Script, Signals, submitted};
 use super::sparse::{LIST_BYTES, NANO_CHOSEN_POSITIONS};
+use super::tables::CardTables;
 use super::target::{Forward, NO_NUMBER, PairCard, TargetLayer, TokenMixer, store};
 use super::{NANO, PAIR_CARDS, STREAM_WORDS, refused};
-use crate::kernels::group::{SIGNAL_KIND_USER, SIGNAL_STRIDE};
 use crate::kernels::qwen::DispatchRunner;
-use crate::memory::{MemoryBuffer, MemoryKind};
-use crate::submit::NativeContext;
 use std::io;
-use std::mem::ManuallyDrop;
 use std::ops::Range;
-use std::sync::atomic::{Ordering, fence};
-use std::time::{Duration, Instant};
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 use tenta_schedule::nemochonk::hand_out;
 use tenta_tensor_parallel::partition::slice_positions;
 
-/// The longest a card may be on its way to one event. A whole block takes a part of a second.
-const PATIENCE: Duration = Duration::from_secs(20);
 /// Rows whose embeddings one host thread sends at a time.
 const SENT_ROWS: usize = 8;
 
@@ -46,44 +40,13 @@ pub(super) fn unit_bytes(
     window: usize,
 ) -> ([u64; PAIR_CARDS], u64) {
     let cards = [0, 1].map(|rank| CardPlanes::at(0, rank, heads[rank], window).bytes);
-    (cards, HostPlanes::of().1 + signal_bytes())
-}
-
-fn signal_bytes() -> u64 {
-    (EVENTS * SIGNAL_STRIDE) as u64
-}
-
-/// A buffer both cards reach. It is given back only once the other card has let it go.
-struct Joint {
-    buffer: ManuallyDrop<MemoryBuffer>,
-    peer: NativeContext,
-}
-
-impl Joint {
-    fn of(buffer: MemoryBuffer, peer: &NativeContext) -> io::Result<Self> {
-        // A mapping that fails half way leaves the buffer with the process, which the wrapper sees to.
-        let buffer = ManuallyDrop::new(buffer);
-        buffer.map_into_peer(peer)?;
-        Ok(Self {
-            buffer,
-            peer: peer.clone(),
-        })
-    }
-}
-
-impl Drop for Joint {
-    fn drop(&mut self) {
-        if self.buffer.unmap_from_peer(&self.peer).is_ok() {
-            // SAFETY: dropped once, here, and never used behind it.
-            unsafe { ManuallyDrop::drop(&mut self.buffer) };
-        }
-    }
+    (cards, HostPlanes::of().1 + Signals::bytes(EVENTS))
 }
 
 /// The buffers of the blocks, before the layers are bound.
 pub(super) struct UnitRoom {
     cards: Vec<Joint>,
-    signals: Joint,
+    signals: Signals,
     host: Joint,
     planes: [PromptPlanes; PAIR_CARDS],
     first: FirstPlanes,
@@ -103,20 +66,15 @@ impl UnitRoom {
         let mut cards = Vec::with_capacity(PAIR_CARDS);
         for (rank, runner) in runners.iter().enumerate() {
             let buffer = runner.allocate_device(bytes[rank])?;
-            cards.push(Joint::of(buffer, contexts[1 - rank])?);
+            cards.push(Joint::of(buffer, Some(contexts[1 - rank]))?);
         }
-        let mut signals =
-            MemoryBuffer::allocate(contexts[0], signal_bytes(), MemoryKind::HostData)?;
-        signals.zero()?;
-        for slot in 0..EVENTS {
-            signals.write_u64_volatile(slot * SIGNAL_STRIDE, SIGNAL_KIND_USER)?;
-        }
+        let peer = Some(contexts[1]);
         let at = |rank: usize| CardPlanes::at(cards[rank].buffer.va(), rank, &heads[rank], window);
         let (near, far) = (at(0), at(1));
         let mut room = Self {
-            signals: Joint::of(signals, contexts[1])?,
+            signals: Signals::open(contexts[0], peer, EVENTS)?,
             // The second card names the scores there that are no number.
-            host: Joint::of(runners[0].allocate(HostPlanes::of().1)?, contexts[1])?,
+            host: Joint::of(runners[0].allocate(HostPlanes::of().1)?, peer)?,
             planes: [near.own, far.own],
             first: near.first,
             choice: far.choice,
@@ -140,19 +98,9 @@ impl UnitRoom {
         }
         Ok(room)
     }
-    /// The first card's place of a layer's decay weights.
-    pub(super) const fn first(&self) -> &FirstPlanes {
-        &self.first
-    }
-    fn offset(&self, rank: usize, address: u64) -> io::Result<usize> {
-        address
-            .checked_sub(self.cards[rank].buffer.va())
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or_else(|| refused("a write in front of the block's planes"))
-    }
     /// Writes bytes at an address of a card's planes, which no packet in flight reads.
     pub(super) fn write(&mut self, rank: usize, address: u64, bytes: &[u8]) -> io::Result<()> {
-        let offset = self.offset(rank, address)?;
+        let offset = self.cards[rank].offset(address)?;
         self.cards[rank].buffer.write(offset, bytes)
     }
     pub(super) fn write_words(
@@ -161,7 +109,7 @@ impl UnitRoom {
         address: u64,
         words: &[f32],
     ) -> io::Result<()> {
-        let offset = self.offset(rank, address)?;
+        let offset = self.cards[rank].offset(address)?;
         self.cards[rank].buffer.write_f32(offset, words)
     }
 }
@@ -170,7 +118,6 @@ impl UnitRoom {
 pub(super) struct Units {
     room: UnitRoom,
     layers: Vec<UnitLayer>,
-    visits: Vec<VisitPlace>,
     /// The scripts of the last block, by its rows and by whether positions are chosen for them.
     scripts: Option<((usize, bool), [Script; PAIR_CARDS])>,
     table: RoutedTable,
@@ -180,22 +127,25 @@ impl Units {
     pub(super) fn of(
         room: UnitRoom,
         layers: Vec<UnitLayer>,
-        visits: Vec<VisitPlace>,
-        bound: &[TargetLayer],
+        (bound, tables): (&[TargetLayer], &CardTables),
     ) -> io::Result<Self> {
         let mut units = Self {
             room,
             layers,
-            visits,
             scripts: None,
             table: RoutedTable::idle(),
         };
         // A file the blocks cannot take is refused here and not inside a prompt.
-        units.script((UNIT_ROWS, units.room.choice.is_some()), bound)?;
+        units.script((UNIT_ROWS, units.room.choice.is_some()), bound, tables)?;
         Ok(units)
     }
 
-    fn script(&mut self, kind: (usize, bool), bound: &[TargetLayer]) -> io::Result<()> {
+    fn script(
+        &mut self,
+        kind: (usize, bool),
+        bound: &[TargetLayer],
+        tables: &CardTables,
+    ) -> io::Result<()> {
         if self.scripts.as_ref().is_some_and(|(held, _)| *held == kind) {
             return Ok(());
         }
@@ -207,13 +157,13 @@ impl Units {
         let bench = Bench {
             layers: bound,
             units: &self.layers,
-            visits: &self.visits,
+            tables,
             cards: self.room.planes,
             first: self.room.first,
             choice: self.room.choice.filter(|_| chooses),
             heads: self.room.heads[0].clone(),
             host: (HostPlanes::of().0, self.room.host.buffer.va()),
-            signals: self.room.signals.buffer.va(),
+            signals: self.room.signals.va(),
             rows,
         };
         let written = bench.scripts()?;
@@ -233,10 +183,7 @@ impl Units {
     }
 
     fn lower(&mut self, layer: usize, event: BlockEvent) -> io::Result<()> {
-        // What was written for the cards goes first. Their memory is reached through write-combining buffers.
-        fence(Ordering::SeqCst);
-        let at = event.slot(layer) * SIGNAL_STRIDE + 8;
-        self.room.signals.buffer.write_u64_volatile(at, 0)
+        self.room.signals.lower(event.slot(layer))
     }
 
     fn lower_all(&mut self, events: &[BlockEvent]) -> io::Result<()> {
@@ -249,19 +196,9 @@ impl Units {
     }
 
     fn landed(&self, layer: usize) -> io::Result<()> {
-        let at = BlockEvent::Landed.slot(layer) * SIGNAL_STRIDE + 8;
-        let start = Instant::now();
-        while self.room.signals.buffer.read_u64_volatile(at)? != 0 {
-            if start.elapsed() > PATIENCE {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("NemoChonk: the first card did not reach layer {layer} of a block"),
-                ));
-            }
-            std::hint::spin_loop();
-        }
-        fence(Ordering::Acquire);
-        Ok(())
+        let slot = BlockEvent::Landed.slot(layer);
+        let what = || format!("layer {layer} of a block");
+        self.room.signals.await_lowered(slot, what)
     }
 
     /// Runs one block from its embeddings, and answers its last hidden row. `seat` is the block's first position and
@@ -274,7 +211,7 @@ impl Units {
         &mut self,
         cards: &mut [PairCard],
         team: &Team,
-        layers: &[TargetLayer],
+        (layers, tables): (&[TargetLayer], &CardTables),
         seat: (usize, usize),
         embeddings: &[f32],
     ) -> io::Result<Vec<f32>> {
@@ -283,7 +220,7 @@ impl Units {
             return Err(refused("a block of no whole rows or on no pair"));
         }
         let kind = (rows, seat.0 + rows > NANO_CHOSEN_POSITIONS);
-        self.script(kind, layers)?;
+        self.script(kind, layers, tables)?;
         self.ready(team, seat.0, embeddings)?;
         let Some((_, mut scripts)) = self.scripts.take() else {
             return Err(refused("a block without its scripts"));
@@ -351,7 +288,7 @@ impl Units {
                     .write(rank, self.room.planes[rank].counts, &counts)?;
             }
         }
-        let update = self.room.offset(0, self.room.first.update)?;
+        let update = self.room.cards[0].offset(self.room.first.update)?;
         let chunk = SENT_ROWS * STREAM_WORDS;
         let parts = self.room.cards[0]
             .buffer
@@ -363,12 +300,7 @@ impl Units {
             .host
             .buffer
             .write_u32_volatile(HostPlanes::of().0.fault, 0)?;
-        for slot in 0..EVENTS {
-            let at = slot * SIGNAL_STRIDE + 8;
-            self.room.signals.buffer.write_u64_volatile(at, 1)?;
-        }
-        fence(Ordering::SeqCst);
-        Ok(())
+        self.room.signals.raise()
     }
 
     /// The host's part of every layer, in order.
@@ -454,22 +386,4 @@ impl Units {
         }
         Ok(())
     }
-}
-
-fn submitted(
-    card: &mut PairCard,
-    script: &Script,
-) -> io::Result<crate::kernels::qwen::SubmittedPlan> {
-    if let Some(gate) = script.gate {
-        card.runner.gate_next(gate);
-    }
-    let turns = script.turns.iter();
-    let submitted = turns
-        .copied()
-        .try_for_each(|(after, posted, done)| card.runner.turn_to_host_after(after, posted, done))
-        .and_then(|()| card.runner.submit_deferred(&script.plan));
-    if submitted.is_err() {
-        card.runner.unlink();
-    }
-    submitted
 }

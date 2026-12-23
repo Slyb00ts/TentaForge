@@ -7,6 +7,7 @@
         .text
         // weights, input, output, turns of 256 columns, GGUF type, table of an indexed type
         // bytes between two runs of matrix rows, waves of a run or zero: the results lie side by side
+        // -1 for those bytes: the weights are a list of matrices of one run each, the address of its weights, or zero for none, and of its input
         // type bit 31 stores (16 * tanh(max(sum, 0) / 16))^2 instead of the row sum
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx4 s[28:31], s[0:1], 0x20
@@ -35,6 +36,9 @@
         s_addc_u32 s9, s9, 0
         s_cmp_eq_u32 s31, 0
         s_cbranch_scc1 .Lplaced
+        s_mov_b32 s13, 0
+        s_cmp_eq_u32 s30, -1
+        s_cbranch_scc1 .Lpart
         s_mov_b32 s13, s12
 .Lrun:
         s_cmp_lt_u32 s13, s31
@@ -43,6 +47,17 @@
         s_add_u32 s4, s4, s30
         s_addc_u32 s5, s5, 0
         s_branch .Lrun
+.Lnext:
+        s_add_u32 s13, s13, 16
+        s_sub_u32 s12, s12, s31
+.Lpart:
+        s_cmp_ge_u32 s12, s31
+        s_cbranch_scc1 .Lnext
+        s_load_dwordx4 s[4:7], s[4:5], s13
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Ldone
 .Lplaced:
         s_cmp_eq_u32 s11, 21
         s_cbranch_scc1 .Ltype21

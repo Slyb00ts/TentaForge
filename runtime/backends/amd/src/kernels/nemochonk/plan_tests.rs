@@ -4,8 +4,9 @@
 // Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::plan_tests
 // =============================================================================
 
-use super::host::Landed;
+use super::host::{Decays, IndexNorm, Landed};
 use super::plan::*;
+use super::rows::{POWERS, VISIT_WORDS};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS,
     NANO_SUM_RUN, SCORED_POSITIONS, listed_at,
@@ -14,8 +15,10 @@ use super::sparse_tests::{self, COLUMNS};
 use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS};
 use crate::kernels::program::{Dispatch, Program};
 use std::ops::Range;
-use tenta_execution_artifact::NEMOCHONK_EXPERTS;
-use tenta_schedule::nemochonk::{expert_route, route_rows};
+use tenta_execution_artifact::{NEMOCHONK_EXPERT_SCALE, NEMOCHONK_EXPERTS};
+use tenta_schedule::nemochonk::{
+    expert_route, normalized_latent, read_streams, route_rows, write_streams,
+};
 use tenta_schedule::routed::{RoutedOrder, routed_order};
 use tenta_tensor_parallel::nemochonk::seat_state;
 
@@ -187,6 +190,18 @@ impl Memory {
     fn row(&mut self, address: u64, words: usize) -> Vec<f32> {
         (0..words).map(|i| self.get(past(address, i))).collect()
     }
+    fn put_row(&mut self, address: u64, row: &[f32]) {
+        for (i, &value) in row.iter().enumerate() {
+            self.put(past(address, i), value);
+        }
+    }
+    /// Whether the table of the powers of two lies at an address.
+    fn table(&mut self, address: u64) -> bool {
+        let mut words = POWERS
+            .iter()
+            .flat_map(|&word| [word as u32, (word >> 32) as u32]);
+        (0..2 * POWERS.len()).all(|i| Some(self.bits(past(address, i))) == words.next())
+    }
     /// Stored codes, four a word.
     fn codes(&mut self, address: u64, count: usize) -> Vec<u8> {
         (0..count / 4)
@@ -273,6 +288,10 @@ impl Memory {
             plan.last().is_some_and(|packet| packet.barrier),
             "the completion does not wait for the launch"
         );
+        self.play(plan);
+    }
+    /// Packets behind all that ran before them: a launch, or a part of one between two turns.
+    pub(super) fn play(&mut self, plan: &[Dispatch]) {
         self.alone();
         for packet in plan {
             self.packet += 1;
@@ -325,6 +344,29 @@ impl Memory {
                         for r in 0..groups / tiles * 4 {
                             self.put(past(to, r), made_word(key, r, &row, activated));
                         }
+                    }
+                }
+            }
+            Program::NanoProduct if word(40) == u32::MAX as usize => {
+                let (list, out, turns) = (long(0), long(16), word(24));
+                let (code, activated) = (word(28) & 0x7fff_ffff, word(28) >> 31 == 1);
+                let storage = TileStorage::of(code as u32).unwrap();
+                assert!(storage.lone() == packet.program && storage.indexed() == (long(32) != 0));
+                let own = word(44);
+                assert!(groups.is_multiple_of(own));
+                for place in 0..groups / own {
+                    let [weights, x] = [0, 1].map(|i| {
+                        let half = |i: usize| past(list, place * LISTED_BYTES / 4 + i);
+                        let low = u64::from(self.bits(half(2 * i)));
+                        low | (u64::from(self.bits(half(2 * i + 1))) << 32)
+                    });
+                    if weights == 0 {
+                        continue;
+                    }
+                    let row = self.row(x, turns * 256);
+                    for r in 0..own * 4 {
+                        let value = made_word((weights / 4) as usize, r, &row, activated);
+                        self.put(past(out, place * own * 4 + r), value);
                     }
                 }
             }
@@ -554,6 +596,137 @@ impl Memory {
                 }
                 for (i, sum) in whole.into_iter().enumerate() {
                     self.put(past(sums, i), sum);
+                }
+            }
+            Program::NanoSparseNorm => {
+                let [from, gain, bias, to] = [0, 8, 16, 24].map(long);
+                assert!(groups == 1);
+                let [x, gain, bias] = [from, gain, bias].map(|at| self.row(at, STREAM_WORDS));
+                self.put_row(to, &sparse_tests::normed(&x, &gain, &bias));
+            }
+            Program::NanoSparseTurn => {
+                let (heads, columns) = (1usize << word(16), 1usize << word(20));
+                assert!(groups == (heads * columns).div_ceil(1024));
+                let row = self.row(long(0), heads * columns);
+                self.put_row(long(8), &sparse_tests::turned(&row, heads));
+            }
+            Program::NanoLoneVisit => {
+                let [streams, update, second, read, shortcut, constants] =
+                    [0, 8, 16, 24, 32, 40].map(long);
+                assert!(groups == 1 && word(72) == 1);
+                let place = |stream: usize, column: usize| {
+                    past(streams, (column / 16 * 3 + stream) * 16 + column % 16)
+                };
+                let mut row = self.row(update, STREAM_WORDS);
+                if second != 0 {
+                    let second = self.row(second, STREAM_WORDS);
+                    row.iter_mut().zip(second).for_each(|(a, b)| *a += b);
+                }
+                let words = self.row(constants, VISIT_WORDS);
+                let held: [Vec<f32>; 3] = if word(76) == 1 {
+                    std::array::from_fn(|_| row.clone())
+                } else {
+                    let old: [Vec<f32>; 3] = std::array::from_fn(|stream| {
+                        (0..STREAM_WORDS)
+                            .map(|i| self.get(place(stream, i)))
+                            .collect()
+                    });
+                    let old = old.each_ref().map(Vec::as_slice);
+                    write_streams(old, &words[..9], &words[9..12], &row)
+                        .unwrap()
+                        .map(Vec::from)
+                };
+                for (stream, row) in held.iter().enumerate() {
+                    for (i, &value) in row.iter().enumerate() {
+                        self.put(place(stream, i), value);
+                    }
+                }
+                let held = held.each_ref().map(Vec::as_slice);
+                for (to, mix, gain) in [(read, 12, 48), (shortcut, 15, 56)] {
+                    if to != 0 {
+                        let gain = self.row(long(gain), STREAM_WORDS);
+                        self.put_row(
+                            to,
+                            &read_streams(held, &words[mix..mix + 3], &gain).unwrap(),
+                        );
+                    }
+                }
+            }
+            Program::NanoLoneCombine => {
+                let [picks, places, weights, output, gain] = [0, 8, 16, 24, 32].map(long);
+                assert!(groups == 1 && word(48) == 1);
+                let rows: [Vec<f32>; GATES] = std::array::from_fn(|gate| {
+                    let place = self.bits(past(places, gate)) as usize;
+                    self.row(past(picks, place * LATENT_WORDS), LATENT_WORDS)
+                });
+                let weights = self.row(weights, GATES).try_into().unwrap();
+                let gain = self.row(gain, LATENT_WORDS);
+                let rows = rows.each_ref().map(Vec::as_slice);
+                self.put_row(output, &normalized_latent(&weights, &rows, &gain).unwrap());
+            }
+            Program::NanoRowsFold => {
+                let [first, marks, second, others, heads, powers] =
+                    [0, 8, 16, 24, 32, 40].map(long);
+                assert!(groups == HEADS && self.table(powers));
+                let mut parts = vec![(first, marks)];
+                parts.extend((second != 0).then_some((second, others)));
+                let parts = parts.into_iter().map(|(values, marks)| {
+                    (self.row(values, QUERY_WORDS), self.row(marks, 2 * HEADS))
+                });
+                let parts = parts.collect::<Vec<_>>();
+                self.put_row(heads, &sparse_tests::folded(&parts));
+            }
+            Program::NanoLoneRoute => {
+                let [scores, bias, places, near, far, weights, _, powers] =
+                    [0, 8, 16, 24, 32, 40, 48, 56].map(long);
+                assert!(groups == 1 && self.table(powers) && single(64) == NEMOCHONK_EXPERT_SCALE);
+                let [scores, bias] = [scores, bias].map(|at| self.row(at, NEMOCHONK_EXPERTS));
+                let (experts, shares) = expert_route(&scores, &bias).unwrap();
+                self.put_row(weights, &shares);
+                for (gate, expert) in experts.into_iter().enumerate() {
+                    for (rank, list) in [near, far].into_iter().enumerate() {
+                        for (half, first) in [0, GATES].into_iter().enumerate() {
+                            for i in (0..2).filter(|_| list != 0) {
+                                let word = expert * 8 + rank * 4 + half * 2 + i;
+                                let word = self.bits(past(places, word));
+                                let to = (first + gate) * LISTED_BYTES / 4 + i;
+                                self.put_bits(past(list, to), word);
+                            }
+                        }
+                    }
+                }
+            }
+            Program::NanoLoneRates => {
+                let [x, weights, bias, decay, to] = [0, 8, 16, 24, 32].map(long);
+                let heads = groups * HEAD_UNIT;
+                let x = self.row(x, STREAM_WORDS);
+                let mut own = |at: u64, words: usize| {
+                    let mut own = self.row(at, heads * words);
+                    own.resize(DECAYS * words, 0.);
+                    own
+                };
+                let decays =
+                    Decays::checked(own(weights, STREAM_WORDS), own(bias, 1), own(decay, 1));
+                self.put_row(to, &decays.unwrap().exponents(&x)[..heads]);
+            }
+            Program::NanoLoneStore => {
+                assert!(groups == 1);
+                let [key, value, index] = [0, 8, 16].map(long);
+                let rows = [
+                    (key, COLUMNS),
+                    (value, COLUMNS),
+                    (index, NANO_INDEX_COLUMNS),
+                ];
+                let rows = rows.map(|(at, words)| self.row(at, words));
+                let [gain, bias] = [24, 32].map(|at| self.row(long(at), NANO_INDEX_COLUMNS));
+                let norm = IndexNorm::checked(gain, bias).unwrap();
+                let codes = norm.stored_row(&rows[0], &rows[1], &rows[2]).unwrap();
+                let (cache, index) = codes.split_at(2 * COLUMNS);
+                let (keys, values) = cache.split_at(COLUMNS);
+                for (at, codes) in [(40, keys), (48, values), (56, index)] {
+                    for (i, &word) in codes.as_chunks::<4>().0.iter().enumerate() {
+                        self.put_bits(past(long(at), i), u32::from_le_bytes(word));
+                    }
                 }
             }
             Program::CopyFlat => {

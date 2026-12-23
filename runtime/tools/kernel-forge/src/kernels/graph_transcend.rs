@@ -13,7 +13,7 @@
 //! branches of a definition are computed side by side and one is selected, so every lane runs every
 //! path; a path a lane does not take may compute anything (an infinity, a NaN) and is discarded.
 //!
-//! **Constants.** The binary64 constants are written into a rotating set of SGPR pairs (two
+//! **TranscendConstants.** The binary64 constants are written into a rotating set of SGPR pairs (two
 //! `s_mov_b32` each) just before the instruction that reads them, because a VOP3 operand cannot carry a
 //! 64-bit literal. The coefficient arrays below are `tenta_numerics`' expressions transcribed; a test
 //! holds them to the crate bit for bit.
@@ -190,6 +190,9 @@ pub(crate) const SQRT_2: u64 = 0x3FF6_A09E_667F_3BCD;
 const X: u32 = 4;
 /// `v[6:7]`: the binary64 result before the rounding to binary32.
 const Y: u32 = 6;
+/// Where [`softplus`] finds its argument and leaves its value.
+pub(super) const SOFTPLUS_IN: u32 = X;
+pub(super) const SOFTPLUS_OUT: u32 = Y;
 /// `v[8:9]` the input of [`tenta_exp`], `v[10:11]` its result, `v[12:27]` its scratch.
 const EXP_IN: u32 = 8;
 const EXP_OUT: u32 = 10;
@@ -215,11 +218,12 @@ fn pair(base: u32) -> String {
 
 /// The binary64 constants, each written into the next SGPR pair of a rotating set just before it is
 /// read.
-struct Constants {
+#[derive(Default)]
+pub(super) struct TranscendConstants {
     next: u32,
 }
 
-impl Constants {
+impl TranscendConstants {
     fn get(&mut self, out: &mut Source, bits: u64) -> String {
         let at = CONSTANTS_AT + 2 * (self.next % CONSTANT_PAIRS);
         self.next += 1;
@@ -273,7 +277,13 @@ fn negate_where(out: &mut Source, dst: u32, scratch: u32, condition: &str) {
 /// **Horner's rule in binary64**, highest coefficient first: `acc = c_last`, then `acc = acc · var`,
 /// `acc = acc + c` for every lower coefficient, each rounded on its own. The definitions start from
 /// `0` and take `0 · var + c_last` first, which is `c_last` for the finite `var` every caller passes.
-fn horner(out: &mut Source, constants: &mut Constants, coefficients: &[f64], var: u32, acc: u32) {
+fn horner(
+    out: &mut Source,
+    constants: &mut TranscendConstants,
+    coefficients: &[f64],
+    var: u32,
+    acc: u32,
+) {
     let mut rest = coefficients.iter().rev();
     if let Some(last) = rest.next() {
         move_f64(out, acc, last.to_bits());
@@ -298,7 +308,7 @@ fn horner(out: &mut Source, constants: &mut Constants, coefficients: &[f64], var
 /// `v_div_scale_f64`, the reciprocal with two Newton steps, the scaled quotient with one correction,
 /// `v_div_fmas_f64` and `v_div_fixup_f64` — the IEEE division LLVM emits for an `fdiv double`. Its
 /// scratch is the twelve VGPRs from [`DIVIDE_SCRATCH`].
-fn divide_f64(out: &mut Source, result: u32, numerator: u32, denominator: u32) {
+pub(super) fn divide_f64(out: &mut Source, result: u32, numerator: u32, denominator: u32) {
     let s = DIVIDE_SCRATCH;
     let (scaled_den, reciprocal, error, scaled_num, quotient, residual) =
         (s, s + 2, s + 4, s + 6, s + 8, s + 10);
@@ -368,7 +378,7 @@ fn divide_f64(out: &mut Source, result: u32, numerator: u32, denominator: u32) {
 /// 4. the scaling `(p · 2ᵃ) · 2ᵇ` with `(a, b)` = `(1023, k − 1023)` for `k > 1023`,
 ///    `(k + 1000, −1000)` for `k < −1021`, otherwise `(k, 0)` (the multiplication by `2⁰` is exact);
 /// 5. NaN answers `x`, `x > ln(DBL_MAX)` answers `+∞`, `x < ln(2⁻¹⁰⁷⁵)` answers `+0`, as selects.
-fn tenta_exp(out: &mut Source, constants: &mut Constants) {
+fn tenta_exp(out: &mut Source, constants: &mut TranscendConstants) {
     let x = pair(EXP_IN);
     let t = EXP_SCRATCH;
     let (k, k_int, r, tmp, a, b, big, small, power_a, power_b) = (
@@ -510,7 +520,7 @@ pub(crate) fn erf_in_place(out: &mut Source, x: u32, work: u32, nan: u32) {
 }
 
 /// **Tanh-13, `tenta-tanh` v1** of `v[X]` into `v[Y]`.
-fn tanh(out: &mut Source, constants: &mut Constants) {
+fn tanh(out: &mut Source, constants: &mut TranscendConstants) {
     let (a, q, series, scratch) = (WORK, WORK + 2, WORK + 4, WORK + 6);
     let (one, denominator, quotient) = (WORK + 8, WORK + 10, WORK + 12);
     let x = pair(X);
@@ -553,7 +563,7 @@ fn tanh(out: &mut Source, constants: &mut Constants) {
 }
 
 /// **Sin-7 and Cos-7, `tenta-sin` and `tenta-cos` v1** of `v[X]` into `v[Y]`.
-fn trig(out: &mut Source, constants: &mut Constants, sine: bool) {
+fn trig(out: &mut Source, constants: &mut TranscendConstants, sine: bool) {
     let (a, k, r, tmp, q) = (WORK, WORK + 2, WORK + 4, WORK + 6, WORK + 8);
     let (sin_r, cos_r, quadrant, scratch) = (WORK + 10, WORK + 12, WORK + 14, WORK + 15);
     let x = pair(X);
@@ -639,7 +649,7 @@ fn trig(out: &mut Source, constants: &mut Constants, sine: bool) {
 }
 
 /// **Exp-13, `tenta-exp` v1** of `v[X]` into `v[Y]`.
-fn exp(out: &mut Source, constants: &mut Constants) {
+fn exp(out: &mut Source, constants: &mut TranscendConstants) {
     out.line(&format!("v_mov_b32 v{EXP_IN}, v{X}"));
     out.line(&format!("v_mov_b32 v{}, v{}", EXP_IN + 1, X + 1));
     tenta_exp(out, constants);
@@ -648,7 +658,7 @@ fn exp(out: &mut Source, constants: &mut Constants) {
 }
 
 /// **Softplus-1, `tenta-softplus` v1** of `v[X]` into `v[Y]`.
-fn softplus(out: &mut Source, constants: &mut Constants) {
+pub(super) fn softplus(out: &mut Source, constants: &mut TranscendConstants) {
     let (series, u, m, half, exponent, scratch) =
         (WORK, WORK + 2, WORK + 4, WORK + 6, WORK + 8, WORK + 9);
     let (numerator, denominator, s, q, p, ln_m) = (
@@ -750,7 +760,7 @@ fn softplus(out: &mut Source, constants: &mut Constants) {
 /// beside its own. The block clobbers `v4`–`v61`, `s30`–`s36`, `s40`–`s71` and `vcc`, and ends at the
 /// label `.L{prefix}end`.
 pub fn operators(out: &mut Source, selector: u32, prefix: &str) {
-    let mut constants = Constants { next: 0 };
+    let mut constants = TranscendConstants { next: 0 };
     out.line(&format!("s_cmp_eq_u32 s{selector}, {ERF}"));
     out.line(&format!("s_cbranch_scc1 .L{prefix}erf"));
     out.comment("the binary64 operators: x widened exactly");

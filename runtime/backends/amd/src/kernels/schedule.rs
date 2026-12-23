@@ -6759,6 +6759,11 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoRowsCombine
         | Program::NanoRowsMix
         | Program::NanoRowsFold
+        | Program::NanoLoneRoute
+        | Program::NanoLoneRates
+        | Program::NanoLoneStore
+        | Program::NanoLoneVisit
+        | Program::NanoLoneCombine
         | Program::NanoSparseNorm
         | Program::NanoSparseTurn
         | Program::NanoSparseScores
