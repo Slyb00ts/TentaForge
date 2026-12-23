@@ -165,32 +165,36 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     assert!(answers.iter().all(|it| it.reason == Role::REASON_HONOURED));
 }
 
-/// A prompt's FP16 activations are one term an operand: the plan says so, and the seat it is cut to computes them.
+/// A prompt's INT8 activations have a scale a block of 32: the plan names them, and the seat it is cut to computes them.
 #[test]
-fn a_prompt_reads_fp16_only_where_the_plan_requires_it() {
+fn a_prompt_reads_codes_only_where_the_plan_asks_for_them() {
     let asked = |requirement, parameters| {
-        let entry = Role::request(role::PROMPT_ACTIVATION, requirement, PLAN_FP16, parameters);
-        plan_with(&[entry])
+        plan_with(&[Role::request(
+            role::PROMPT_ACTIVATION,
+            requirement,
+            PLAN_Q8_BLOCKS,
+            parameters,
+        )])
     };
-    let half = |plan: &[Role]| {
+    let coded = |plan: &[Role]| {
         let answers = resolve_plan(plan).unwrap();
         (
             answers[2..].to_vec(),
-            seat_plan(BLOCK, (plan, &answers)).half_prompt,
+            seat_plan(BLOCK, (plan, &answers)).coded_prompt,
         )
     };
-    let plan = asked(Role::REQUIRED, [1, 0, 0, 0]);
-    let (answers, computed) = half(&plan);
+    let plan = asked(Role::REQUIRED, [0; 4]);
+    let (answers, computed) = coded(&plan);
     assert!(computed);
     assert_eq!(answers[0].reason, Role::REASON_HONOURED);
     assert_eq!(
         (answers[0].encoding, answers[0].parameters),
-        (PLAN_FP16, [1, 0, 0, 0])
+        (PLAN_Q8_BLOCKS, [0; 4])
     );
-    assert!(!half(&plan_with(&[])).1);
-    for parameters in [[0; 4], [2, 0, 0, 0], [1, 1, 0, 0]] {
+    assert!(!coded(&plan_with(&[])).1);
+    for parameters in [[1, 0, 0, 0], [0, 1, 0, 0]] {
         resolve_plan(&asked(Role::REQUIRED, parameters)).unwrap_err();
-        assert!(!half(&asked(Role::PREFERRED, parameters)).1);
+        assert!(!coded(&asked(Role::PREFERRED, parameters)).1);
     }
 }
 

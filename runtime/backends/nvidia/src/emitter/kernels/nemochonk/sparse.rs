@@ -16,6 +16,8 @@ use crate::emitter::kernels::kv_e4m3::emit_e4m3_encode;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+pub mod partial;
+
 /// Most positions that a row attends to.
 const PICKS: u32 = 2048;
 /// Index queries of a row, one for each of its four weights.

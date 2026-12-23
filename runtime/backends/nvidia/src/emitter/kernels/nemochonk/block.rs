@@ -6,24 +6,26 @@
 
 //! A coordinator product of a prompt block writes `[tokens, rows]`, so each projection is one plane of its
 //! own and a token's values are no longer one contiguous row. These programs read the planes. Each token has
-//! the instructions of `nano_convolution`, `nano_rates` or `nano_gate`, in their order, so its values have
-//! the bits of that many one-token launches. The bits of a NaN are not part of this.
+//! the products and sums of `nano_convolution`, `nano_delta_f32`, `nano_rates` or `nano_gate`, in their order,
+//! so its values have the bits of that many one-token launches. The bits of a NaN are not part of this. Only
+//! `nano_gate_single` has a definition of its own, and a row's values depend on that row alone there too.
 //!
-//! `nano_delta_rows` keeps every product and sum of `nano_delta_f32`, whose state is the same. There a row
-//! has 32 lanes that meet at distances 16, 8, 4, 2 and 1. Here it has eight, and a lane holds the cells of
+//! `nano_recurrence_rows` is the convolution and the delta rule in one program: the mixed rows of a block are
+//! larger than the second cache of a unified-memory card, so they stay in shared memory. In `nano_delta_f32` a
+//! row has 32 lanes that meet at distances 16, 8, 4, 2 and 1. Here it has eight, and a lane holds the cells of
 //! four of those lanes, so the first two meetings are additions inside it. IEEE addition commutes, so both
 //! ends of a meeting hold the same sum and either may keep it.
 //!
 //! **Waits.** A token's inputs are new to the card's caches, and a warp that asks for them token by token
-//! waits for memory at each one. The convolution asks for a whole tile of tokens at once. The delta rule
-//! needs its tokens in order, so it asks for the next tile before it starts on the one it holds.
+//! waits for memory at each one, so every program here asks for a whole tile of tokens at once.
 
 use super::{emit_exp, emit_sigmoid, emit_tenta_softplus};
+use crate::emitter::kernels::elementwise::{emit_exp_of_number, exp_reference};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Most consecutive tokens of one block.
-pub const MOST_TOKENS: usize = 1024;
+pub const MOST_TOKENS: usize = 2048;
 
 /// Consecutive tokens whose inputs a warp or a block asks for together.
 const TILE: u32 = 8;
@@ -39,12 +41,13 @@ const MIXED: u32 = 4 * COLUMNS;
 
 /// Each GDP query head has 128 columns.
 const HEADS: u32 = PLANES[0] / 128;
-/// Warps of one delta block, which hold half of a head's 64 state rows, four each.
-const DELTA_WARPS: u32 = 8;
-/// Shared bytes of one token in a delta block: the head's query and three keys, three values for each of
-/// the block's rows, and the head's four rates.
+/// Warps of a recurrence block that hold its 32 state rows, eight each, and those that mix its tokens, a plane each.
+const STEP_WARPS: u32 = 4;
+const PLANE_WARPS: u32 = 4;
+/// Shared bytes of one mixed token: the head's query and three keys, then four words for each of the block's rows, its
+/// three values, and last the head's decay and its three betas.
 const VALUES_AT: u32 = 4 * 512;
-const RATES_AT: u32 = VALUES_AT + 3 * 128;
+const RATES_AT: u32 = VALUES_AT + 16 * 32;
 const HELD: u32 = RATES_AT + 16;
 
 fn launch(tokens: usize, grid: [u32; 2]) -> Option<LaunchConfig> {
@@ -55,390 +58,743 @@ fn launch(tokens: usize, grid: [u32; 2]) -> Option<LaunchConfig> {
     })
 }
 
-/// Exact byte views of the projection planes, filters, layer history and mixed rows, in binding order.
-pub fn nano_convolution_rows_grid(tokens: usize, bytes: [usize; 4]) -> Option<LaunchConfig> {
-    let shape = launch(tokens, [COLUMNS / 128, (tokens as u32).div_ceil(TILE)])?;
-    (bytes == [67584 * tokens, 270336, 202752, 67584 * tokens]).then_some(shape)
+/// Exact byte views of the projection planes, filters, layer history, rates, the layer's state and the results, in
+/// binding order.
+pub fn nano_recurrence_rows_grid(tokens: usize, bytes: [usize; 6]) -> Option<LaunchConfig> {
+    let mut shape = launch(tokens, [2 * HEADS, 1])?;
+    shape.block[1] = STEP_WARPS + PLANE_WARPS;
+    let needs = [
+        67584 * tokens,
+        270336,
+        202752,
+        384 * tokens,
+        786432,
+        6144 * tokens,
+    ];
+    (bytes == needs).then_some(shape)
 }
 
-/// Prepare consecutive GDP tokens. Bind the FP32 planes Q [tokens,3072], K [tokens,9216] and V
-/// [tokens,4608] back to back, weights [16896,4] oldest first, mutable history [3,16896] newest first and
-/// mixed output [tokens,16896], then the token count. The planes must not overlap the other views.
+/// Tokens before a token that its convolution reads.
+const LAGS: usize = 3;
+/// Columns of a normalized plane that a lane of a mixing warp holds. Its fifth column is a value's.
+const STEPS: usize = 4;
+
+/// Mix the consecutive GDP tokens of a block and take them into the state of the 24 heads. Bind the FP32 planes Q
+/// [tokens,3072], K [tokens,9216] and V [tokens,4608] back to back, weights [16896,4] oldest first, the layer's
+/// history [3,16896] newest first, rates [tokens,96], mutable state [24,64,128] and results [tokens,24,64], then the
+/// token count. The state and the results must not overlap the other views, and the state starts at a multiple of 16
+/// bytes. The history stays as it is: [`nano_history_rows`] moves it on once this launch is queued.
 ///
-/// One warp owns 128 columns of eight tokens. A token needs only the three rows before it, which are inputs
-/// too, so the tiles do not wait for each other. It reads all its rows before the first sum. Only the first
-/// tile touches the history: it reads the old one and, after its own tokens, stores the block's last rows.
+/// A block owns 32 state rows of one head. Four of its warps mix a tile of tokens into shared memory while the other
+/// four take the tile before it into the state, so neither the mixed rows nor the wait for the planes cost the state
+/// rule a turn. Each side has a tile of its own, and they change places at one barrier.
 /// # Errors
 /// Invalid PTX or unsupported target.
-pub fn nano_convolution_rows(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_conv_rows")?;
+pub fn nano_recurrence_rows(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_recurrence_rows")?;
+    k.exact_block([32, STEP_WARPS + PLANE_WARPS, 1])?;
+    k.shared(2 * TILE * HELD, 0);
+    for name in ["planes", "weights", "history", "rates", "state", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("tokens", ArgKind::U32)?;
+    let [x, w, h, r, s, y] =
+        ["planes", "weights", "history", "rates", "state", "out"].map(|name| k.ld_param(name));
+    let [x, w, h, r, s, y] = [x?, w?, h?, r?, s?, y?];
+    let n = k.ld_param("tokens")?;
+    let [lane, warp, block, head, half] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [tiles, tile, base] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [test, steps] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    k.line(format!("setp.eq.u32 {test}, {n}, 0;"));
+    k.line(format!("@{test} ret;"));
+    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {warp}, %tid.y;"));
+    k.line(format!("mov.u32 {block}, %ctaid.x;"));
+    k.line(format!("shr.u32 {head}, {block}, 1;"));
+    k.line(format!("and.b32 {half}, {block}, 1;"));
+    k.line(format!("add.u32 {tiles}, {n}, {};", TILE - 1));
+    k.line(format!("div.u32 {tiles}, {tiles}, {TILE};"));
+    k.line(format!("mov.u32 {tile}, 0;"));
+    k.line(format!("mov.u32 {base}, smem;"));
+    k.line(format!("setp.lt.u32 {steps}, {warp}, {STEP_WARPS};"));
+    k.line(format!("@{steps} bra step_state;"));
+    k.line(format!("sub.u32 {warp}, {warp}, {STEP_WARPS};"));
+    let place = Place {
+        lane,
+        warp,
+        head,
+        half,
+        tiles,
+        tile,
+        base,
+        tokens: n,
+    };
+    mix_tiles(&mut k, &place, [x, w, h, r])?;
+    k.label("step_state")?;
+    step_tiles(&mut k, &place, [s, y])?;
+    k.finish()
+}
+
+/// Where a thread of [`nano_recurrence_rows`] stands: its lane, its warp among those of its side, the head and the
+/// half of its rows, the block's tiles, the next of them, the shared memory and the token count.
+struct Place {
+    lane: Reg,
+    warp: Reg,
+    head: Reg,
+    half: Reg,
+    tiles: Reg,
+    tile: Reg,
+    base: Reg,
+    tokens: Reg,
+}
+
+/// Between these a mixed value and its norm divide with quotients and remainders that binary32 holds: the smallest
+/// quotient is near `2^-87 / 2^34`.
+const LEAST_MIX: f32 = 1. / (1_u64 << 60) as f32;
+const LOWEST_MIX: f32 = -64.;
+const MOST_MIX: f32 = (1_u64 << 30) as f32;
+
+/// `1 / d` rounded to the nearest number, for `d` between `2^-20` and `2^100`. The square of the card's estimate is two
+/// units off, so it takes two steps of Newton's rule. They leave one mantissa wrong, that with every bit set, where a
+/// step meets a tie. Its reciprocal is the number behind a power of two.
+fn reciprocal(k: &mut KernelBuilder, d: Reg) -> Reg {
+    let [r, e, below] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let [bits, behind] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let full = k.reg(RegClass::Pred);
+    k.line(format!("rsqrt.approx.ftz.f32 {r}, {d};"));
+    k.line(format!("mul.rn.f32 {r}, {r}, {r};"));
+    k.line(format!("neg.f32 {below}, {d};"));
+    for _ in 0..2 {
+        k.line(format!("fma.rn.f32 {e}, {below}, {r}, 0f3F800000;"));
+        k.line(format!("fma.rn.f32 {r}, {r}, {e}, {r};"));
+    }
+    k.line(format!("mov.b32 {bits}, {d};"));
+    k.line(format!("sub.u32 {behind}, 0x7F000000, {bits};"));
+    k.line(format!("and.b32 {bits}, {bits}, 0x7FFFFF;"));
+    k.line(format!("setp.eq.u32 {full}, {bits}, 0x7FFFFF;"));
+    k.line(format!("@{full} mov.b32 {r}, {behind};"));
+    r
+}
+
+/// `x / d` rounded to the nearest number, from the [`reciprocal`] of `d`: the steps that `div.rn.f32` takes where no
+/// remainder leaves the range.
+fn quotient(k: &mut KernelBuilder, x: Reg, d: Reg, r: Reg) -> Reg {
+    let [q, rest] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    k.line(format!("mul.rn.f32 {q}, {x}, {r};"));
+    k.line(format!("neg.f32 {rest}, {q};"));
+    k.line(format!("fma.rn.f32 {rest}, {rest}, {d}, {x};"));
+    k.line(format!("fma.rn.f32 {q}, {r}, {rest}, {q};"));
+    q
+}
+
+/// The root of `x` rounded to the nearest number, in the steps of `sqrt.rn.f32` for a number well inside the range.
+fn root(k: &mut KernelBuilder, x: Reg) -> Reg {
+    let [turn, s, rest] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    k.line(format!("rsqrt.approx.ftz.f32 {turn}, {x};"));
+    k.line(format!("mul.rn.f32 {s}, {x}, {turn};"));
+    k.line(format!("mul.rn.f32 {turn}, {turn}, 0f3f000000;"));
+    k.line(format!("neg.f32 {rest}, {s};"));
+    k.line(format!("fma.rn.f32 {rest}, {rest}, {s}, {x};"));
+    k.line(format!("fma.rn.f32 {s}, {rest}, {turn}, {s};"));
+    s
+}
+
+/// The sums over a warp of eight values a lane, in lanes 16, 8, 4, 2 and 1 apart: at each of the first three distances
+/// both ends finish a sum of their own, so a lane ends with the one sum whose [`halved_lane`] opens its four.
+fn halved_sums(k: &mut KernelBuilder, lane: Reg, mut sums: Vec<Reg>) -> Reg {
+    let exchange = |k: &mut KernelBuilder, value: Reg, distance: u32| {
+        let other = k.reg(RegClass::F32);
+        k.line(format!(
+            "shfl.sync.bfly.b32 {other}, {value}, {distance}, 0x1f, 0xffffffff;"
+        ));
+        other
+    };
+    let bit = k.reg(RegClass::B32);
+    for distance in [16, 8, 4] {
+        let upper = k.reg(RegClass::Pred);
+        k.line(format!("and.b32 {bit}, {lane}, {distance};"));
+        k.line(format!("setp.ne.u32 {upper}, {bit}, 0;"));
+        sums = sums
+            .chunks(2)
+            .map(|pair| {
+                let [kept, given] = std::array::from_fn(|_| k.reg(RegClass::F32));
+                k.line(format!(
+                    "selp.f32 {kept}, {}, {}, {upper};",
+                    pair[1], pair[0]
+                ));
+                k.line(format!(
+                    "selp.f32 {given}, {}, {}, {upper};",
+                    pair[0], pair[1]
+                ));
+                let other = exchange(k, given, distance);
+                k.line(format!("add.rn.f32 {kept}, {kept}, {other};"));
+                kept
+            })
+            .collect();
+    }
+    for distance in [2, 1] {
+        let other = exchange(k, sums[0], distance);
+        k.line(format!("add.rn.f32 {0}, {0}, {other};", sums[0]));
+    }
+    sums[0]
+}
+
+/// The first of the four lanes that [`halved_sums`] leaves with sum `i`.
+const fn halved_lane(i: usize) -> usize {
+    (i & 1) << 4 | (i & 2) << 2 | (i & 4)
+}
+
+/// The shared tile that `tile` stands in.
+fn shared_tile(k: &mut KernelBuilder, base: Reg, tile: Reg) -> Reg {
+    let to = k.reg(RegClass::B32);
+    k.line(format!("and.b32 {to}, {tile}, 1;"));
+    k.line(format!("mad.lo.u32 {to}, {to}, {}, {base};", TILE * HELD));
+    to
+}
+
+/// The mixing side. A warp owns 128 columns of the query or of one key and 32 of one value. The last warp has no
+/// value and brings the rates instead.
+fn mix_tiles(k: &mut KernelBuilder, at: &Place, [x, w, h, r]: [Reg; 4]) -> Result<(), EmitError> {
+    let [column, first, end] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [query, valued, test, last] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    let (lane, warp, n) = (at.lane, at.warp, at.tokens);
+    let wide = |k: &mut KernelBuilder, index: Reg, bytes: u32, from: Reg| {
+        let to = k.reg(RegClass::B64);
+        k.line(format!("mad.wide.u32 {to}, {index}, {bytes}, {from};"));
+        to
+    };
+    // The plane of a column starts behind `tokens` rows of the columns before the plane.
+    let plane = |k: &mut KernelBuilder, column: Reg, start: Reg| {
+        let place = k.reg(RegClass::B32);
+        k.line(format!("sub.u32 {place}, {column}, {start};"));
+        k.line(format!("mad.lo.u32 {place}, {start}, {n}, {place};"));
+        wide(k, place, 4, x)
+    };
+    k.line(format!(
+        "mad.lo.u32 {column}, {warp}, {}, {lane};",
+        PLANES[0]
+    ));
+    k.line(format!("mad.lo.u32 {column}, {}, 128, {column};", at.head));
+    k.line(format!("setp.eq.u32 {query}, {warp}, 0;"));
+    let [start, pitch] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("selp.b32 {start}, 0, {}, {query};", PLANES[0]));
+    k.line(format!(
+        "selp.b32 {pitch}, {}, {}, {query};",
+        4 * PLANES[0],
+        4 * PLANES[1]
+    ));
+    let normal = plane(k, column, start);
+    let [normal_taps, normal_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
+    // The warp without a value of its own mixes the one before it again and stores nothing of it.
+    k.line(format!("setp.lt.u32 {valued}, {warp}, 3;"));
+    k.line(format!("min.u32 {column}, {warp}, 2;"));
+    k.line(format!(
+        "mad.lo.u32 {column}, {column}, {}, {lane};",
+        PLANES[2] / 3
+    ));
+    k.line(format!("mad.lo.u32 {column}, {}, 64, {column};", at.head));
+    k.line(format!("mad.lo.u32 {column}, {}, 32, {column};", at.half));
+    k.line(format!(
+        "add.u32 {column}, {column}, {};",
+        PLANES[0] + PLANES[1]
+    ));
+    k.line(format!("mov.u32 {start}, {};", PLANES[0] + PLANES[1]));
+    let value = plane(k, column, start);
+    let [value_taps, value_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
+
+    let four = |k: &mut KernelBuilder| -> [Reg; STEPS + 1] {
+        std::array::from_fn(|_| k.reg(RegClass::F32))
+    };
+    let read = |k: &mut KernelBuilder, [normal, value]: [Reg; 2], row: &[Reg; STEPS + 1]| {
+        for (step, cell) in row.iter().enumerate().take(STEPS) {
+            k.line(format!("ld.global.f32 {cell}, [{normal}+{}];", 128 * step));
+        }
+        k.line(format!("ld.global.f32 {}, [{value}];", row[STEPS]));
+    };
+    let taps: [[Reg; 4]; STEPS + 1] = std::array::from_fn(|step| {
+        let from = if step < STEPS {
+            normal_taps
+        } else {
+            value_taps
+        };
+        std::array::from_fn(|i| {
+            let tap = k.reg(RegClass::F32);
+            let at = step % STEPS * 512 + 12 - 4 * i;
+            k.line(format!("ld.global.f32 {tap}, [{from}+{at}];"));
+            tap
+        })
+    });
+    let lags: [[Reg; STEPS + 1]; LAGS] = std::array::from_fn(|_| four(k));
+    for (i, row) in lags.iter().rev().enumerate() {
+        let planes = [normal_lags, value_lags].map(|from| {
+            let to = k.reg(RegClass::B64);
+            k.line(format!("add.u64 {to}, {from}, {};", MIXED as usize * i));
+            to
+        });
+        read(k, planes, row);
+    }
+    let asked: [[Reg; STEPS + 1]; TILE as usize] = std::array::from_fn(|_| four(k));
+    let held: [[Reg; STEPS + 1]; TILE as usize] = std::array::from_fn(|_| four(k));
+    // A lane brings one rate of one token.
+    let [token, slot] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [asked_rate, rate, other] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    k.line(format!("sub.u32 {end}, {n}, 1;"));
+    k.line(format!("shr.u32 {token}, {lane}, 2;"));
+    k.line(format!("and.b32 {slot}, {lane}, 3;"));
+    let decays = k.reg(RegClass::Pred);
+    k.line(format!("setp.eq.u32 {decays}, {slot}, 0;"));
+    let rate_place = k.reg(RegClass::B32);
+    k.line(format!(
+        "mad.lo.u32 {rate_place}, {slot}, {HEADS}, {};",
+        at.head
+    ));
+    let rates_from = wide(k, rate_place, 4, r);
+    // A tile that passes the end reads the block's last token there, and no warp looks at it.
+    let ask = |k: &mut KernelBuilder| {
+        let row = k.reg(RegClass::B32);
+        for (i, cells) in asked.iter().enumerate() {
+            k.line(format!("add.u32 {row}, {first}, {i};"));
+            k.line(format!("min.u32 {row}, {row}, {end};"));
+            let to: [Reg; 2] = std::array::from_fn(|_| k.reg(RegClass::B64));
+            k.line(format!("mad.wide.u32 {}, {row}, {pitch}, {normal};", to[0]));
+            k.line(format!(
+                "mad.wide.u32 {}, {row}, {}, {value};",
+                to[1],
+                4 * PLANES[2]
+            ));
+            read(k, to, cells);
+        }
+        k.line(format!("add.u32 {row}, {first}, {token};"));
+        k.line(format!("min.u32 {row}, {row}, {end};"));
+        let from = wide(k, row, 384, rates_from);
+        k.line(format!("ld.global.f32 {asked_rate}, [{from}];"));
+    };
+    let [normal_to, value_to, rate_to] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    k.line(format!("mov.u32 {first}, 0;"));
+    ask(k);
+    k.label("mix_tile")?;
+    for (to, from) in held.iter().flatten().zip(asked.iter().flatten()) {
+        k.line(format!("mov.f32 {to}, {from};"));
+    }
+    k.line(format!("mov.f32 {rate}, {asked_rate};"));
+    let slot_at = shared_tile(k, at.base, at.tile);
+    k.line(format!("add.u32 {0}, {0}, 1;", at.tile));
+    k.line(format!("setp.ge.u32 {last}, {}, {};", at.tile, at.tiles));
+    k.line(format!("add.u32 {first}, {first}, {TILE};"));
+    k.line(format!("@{last} bra mix_asked;"));
+    ask(k);
+    k.label("mix_asked")?;
+    k.line(format!("mad.lo.u32 {normal_to}, {warp}, 512, {slot_at};"));
+    k.line(format!("mad.lo.u32 {normal_to}, {lane}, 4, {normal_to};"));
+    k.line(format!("mad.lo.u32 {value_to}, {warp}, 4, {slot_at};"));
+    k.line(format!("mad.lo.u32 {value_to}, {lane}, 16, {value_to};"));
+    let row = |t: usize| -> &[Reg; STEPS + 1] {
+        // `t` counts from the oldest lag.
+        if t < LAGS { &lags[t] } else { &held[t - LAGS] }
+    };
+    // The sums of the taps for the whole tile, and what the short road may not see: a value so far below zero or so
+    // small that a quotient's remainder leaves the range of a binary32 number.
+    let [least, lowest, most, size] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    k.line(format!("mov.f32 {least}, 0f7f800000;"));
+    k.line(format!("mov.f32 {lowest}, 0f7f800000;"));
+    k.line(format!("mov.f32 {most}, 0fff800000;"));
+    let mixed: Vec<[Reg; STEPS + 1]> = (0..TILE as usize)
+        .map(|t| {
+            let mixed = four(k);
+            for (step, dst) in mixed.iter().enumerate() {
+                k.line(format!("mov.f32 {dst}, 0f00000000;"));
+                for (i, tap) in taps[step].iter().enumerate() {
+                    let from = row(t + LAGS - i)[step];
+                    k.line(format!("fma.rn.f32 {dst}, {from}, {tap}, {dst};"));
+                }
+                k.line(format!("abs.f32 {size}, {dst};"));
+                k.line(format!("min.f32 {least}, {least}, {size};"));
+                k.line(format!("min.f32 {lowest}, {lowest}, {dst};"));
+                k.line(format!("max.f32 {most}, {most}, {dst};"));
+            }
+            mixed
+        })
+        .collect();
+    let long = k.reg(RegClass::Pred);
+    let bound = |v: f32| format!("0f{:08X}", v.to_bits());
+    k.line(format!(
+        "setp.lt.f32 {long}, {least}, {};",
+        bound(LEAST_MIX)
+    ));
+    k.line(format!(
+        "setp.lt.or.f32 {long}, {lowest}, {}, {long};",
+        bound(LOWEST_MIX)
+    ));
+    k.line(format!(
+        "setp.gt.or.f32 {long}, {most}, {}, {long};",
+        bound(MOST_MIX)
+    ));
+    k.line(format!("vote.sync.any.pred {long}, {long}, 0xffffffff;"));
+    let store = |k: &mut KernelBuilder, t: usize, step: usize, cell: Reg| {
+        let to = HELD as usize * t + 128 * step;
+        k.line(format!("st.shared.f32 [{normal_to}+{to}], {cell};"));
+    };
+    let store_value = |k: &mut KernelBuilder, t: usize, cell: Reg| {
+        let to = HELD as usize * t + VALUES_AT as usize;
+        k.line(format!(
+            "@{valued} st.shared.f32 [{value_to}+{to}], {cell};"
+        ));
+    };
+    k.line(format!("@{long} bra mix_long;"));
+    let mut sums = Vec::with_capacity(mixed.len());
+    let mut short = Vec::with_capacity(mixed.len());
+    for (t, mixed) in mixed.iter().enumerate() {
+        let total = k.reg(RegClass::F32);
+        let cells: [Reg; STEPS + 1] = std::array::from_fn(|step| {
+            k.line(format!("neg.f32 {other}, {};", mixed[step]));
+            let e = emit_exp_of_number(k, other);
+            k.line(format!("add.rn.f32 {e}, {e}, 0f3f800000;"));
+            let turn = reciprocal(k, e);
+            quotient(k, mixed[step], e, turn)
+        });
+        k.line(format!("mul.rn.f32 {total}, {0}, {0};", cells[0]));
+        for cell in &cells[1..STEPS] {
+            k.line(format!("fma.rn.f32 {total}, {cell}, {cell}, {total};"));
+        }
+        store_value(k, t, cells[STEPS]);
+        sums.push(total);
+        short.push(cells);
+    }
+    // Each lane finishes the sum of one token and hands its root to the others.
+    let total = halved_sums(k, lane, sums);
+    k.line(format!("add.rn.f32 {total}, {total}, 0f358637bd;"));
+    let root = root(k, total);
+    let turn = reciprocal(k, root);
+    for (t, cells) in short.iter().enumerate() {
+        let from = halved_lane(t);
+        let [root, turn] = [root, turn].map(|value| {
+            let all = k.reg(RegClass::F32);
+            k.line(format!(
+                "shfl.sync.idx.b32 {all}, {value}, {from}, 0x1f, 0xffffffff;"
+            ));
+            all
+        });
+        for (step, cell) in cells.iter().enumerate().take(STEPS) {
+            let cell = quotient(k, *cell, root, turn);
+            store(k, t, step, cell);
+        }
+    }
+    k.line("bra mix_held;");
+    k.label("mix_long")?;
+    for (t, mixed) in mixed.iter().enumerate() {
+        let [total, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
+        k.line(format!("mov.f32 {total}, 0f00000000;"));
+        for (step, dst) in mixed.iter().enumerate() {
+            k.line(format!("neg.f32 {other}, {dst};"));
+            let e = emit_exp(k, other);
+            k.line(format!("add.rn.f32 {e}, {e}, 0f3f800000;"));
+            k.line(format!("div.rn.f32 {dst}, {dst}, {e};"));
+            if step < STEPS {
+                k.line(format!("fma.rn.f32 {total}, {dst}, {dst}, {total};"));
+            }
+        }
+        for distance in [16, 8, 4, 2, 1] {
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other}, {total}, {distance}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("add.rn.f32 {total}, {total}, {other};"));
+        }
+        k.line(format!("add.rn.f32 {total}, {total}, 0f358637bd;"));
+        k.line(format!("sqrt.rn.f32 {scale}, {total};"));
+        for (step, cell) in mixed.iter().enumerate().take(STEPS) {
+            k.line(format!("div.rn.f32 {cell}, {cell}, {scale};"));
+            store(k, t, step, *cell);
+        }
+        store_value(k, t, mixed[STEPS]);
+    }
+    k.label("mix_held")?;
+    for (lag, from) in lags.iter().zip(&held[TILE as usize - LAGS..]) {
+        for (to, from) in lag.iter().zip(from) {
+            k.line(format!("mov.f32 {to}, {from};"));
+        }
+    }
+    k.line(format!("@{valued} bra mix_done;"));
+    // The decay of nano_delta_f32 with its halved tail, once for all rows of the head.
+    k.line(format!(
+        "setp.lt.f32 {test}, {rate}, 0f{:08X};",
+        (-87.0_f32).to_bits()
+    ));
+    k.line(format!("mov.f32 {other}, {rate};"));
+    k.line(format!("@{test} mul.rn.f32 {other}, {other}, 0f3F000000;"));
+    let decay = emit_exp(k, other);
+    k.line(format!("@{test} mul.rn.f32 {decay}, {decay}, {decay};"));
+    k.line(format!("@{decays} mov.f32 {rate}, {decay};"));
+    k.line(format!("mad.lo.u32 {rate_to}, {token}, {HELD}, {slot_at};"));
+    k.line(format!("mad.lo.u32 {rate_to}, {slot}, 4, {rate_to};"));
+    k.line(format!("st.shared.f32 [{rate_to}+{RATES_AT}], {rate};"));
+    k.label("mix_done")?;
+    k.line("bar.sync 0;");
+    k.line(format!("@!{last} bra mix_tile;"));
+    k.line("ret;");
+    Ok(())
+}
+
+/// The state side: `nano_delta_f32` for eight rows a warp. A lane holds sixteen cells of two rows, those of four lanes
+/// there, so the first two meetings are additions inside it. The result of a token is summed beside the first key of the
+/// next one, which spares a turn of three meetings.
+fn step_tiles(k: &mut KernelBuilder, at: &Place, [s, y]: [Reg; 2]) -> Result<(), EmitError> {
+    let [own, part, row, first, inside] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [left, count, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [leader, again, held] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    let lane = at.lane;
+    let result = k.reg(RegClass::B64);
+    k.line(format!("and.b32 {part}, {lane}, 7;"));
+    k.line(format!("and.b32 {tmp}, {lane}, 3;"));
+    k.line(format!("setp.eq.u32 {leader}, {tmp}, 0;"));
+    k.line(format!("shr.u32 {own}, {lane}, 2;"));
+    // The first of the warp's rows, within the block and within the state.
+    k.line(format!("shl.b32 {inside}, {}, 3;", at.warp));
+    k.line(format!("mad.lo.u32 {first}, {}, 2, {};", at.head, at.half));
+    k.line(format!("mad.lo.u32 {first}, {first}, 32, {inside};"));
+    k.line(format!("add.u32 {inside}, {inside}, {own};"));
+    k.line(format!("add.u32 {tmp}, {first}, {own};"));
+    k.line(format!("mad.wide.u32 {result}, {tmp}, 4, {y};"));
+    let quad = |k: &mut KernelBuilder| -> [[Reg; 4]; 4] {
+        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)))
+    };
+    let cells: [[[Reg; 4]; 4]; 2] = std::array::from_fn(|_| quad(k));
+    let places: [Reg; 2] = std::array::from_fn(|slot| {
+        let to = k.reg(RegClass::B64);
+        k.line(format!("xor.b32 {row}, {own}, {slot};"));
+        k.line(format!("add.u32 {row}, {row}, {first};"));
+        k.line(format!("mad.lo.u32 {row}, {row}, 32, {part};"));
+        k.line(format!("mad.wide.u32 {to}, {row}, 16, {s};"));
+        to
+    });
+    for (cells, from) in cells.iter().zip(places) {
+        for (i, [a, b, c, d]) in cells.iter().enumerate() {
+            k.line(format!(
+                "ld.global.v4.f32 {{{a}, {b}, {c}, {d}}}, [{from}+{}];",
+                128 * i
+            ));
+        }
+    }
+    k.line(format!("mov.u32 {left}, {};", at.tokens));
+    let query = quad(k);
+    for value in query.iter().flatten() {
+        k.line(format!("mov.f32 {value}, 0f00000000;"));
+    }
+    // No result waits before the first token.
+    k.line(format!("setp.ne.u32 {held}, {lane}, {lane};"));
+    let [keys_at, own_at, other_at, head_at] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let values_at = [own_at, other_at];
+    let load = |k: &mut KernelBuilder, guard: &str, [a, b, c, d]: [Reg; 4], from: Reg, at: u32| {
+        k.line(format!(
+            "{guard}ld.shared.v4.f32 {{{a}, {b}, {c}, {d}}}, [{from}+{at}];"
+        ));
+    };
+    let load_plane = |k: &mut KernelBuilder, guard: &str, to: &[[Reg; 4]; 4], at: u32| {
+        for (i, four) in (0..).zip(to) {
+            load(k, guard, *four, keys_at, at + 128 * i);
+        }
+    };
+    let exchange = |k: &mut KernelBuilder, value: Reg, distance: u32| {
+        let other = k.reg(RegClass::F32);
+        k.line(format!(
+            "shfl.sync.bfly.b32 {other}, {value}, {distance}, 0x1f, 0xffffffff;"
+        ));
+        other
+    };
+    // The lane's own part of both rows' products with a key.
+    let products = |k: &mut KernelBuilder, key: &[[Reg; 4]; 4]| -> [Reg; 2] {
+        cells.each_ref().map(|cells| {
+            let sums: [Reg; 4] = std::array::from_fn(|i| {
+                let sum = k.reg(RegClass::F32);
+                k.line(format!("mul.rn.f32 {sum}, {}, {};", cells[i][0], key[i][0]));
+                for j in 1..4 {
+                    k.line(format!(
+                        "fma.rn.f32 {sum}, {}, {}, {sum};",
+                        cells[i][j], key[i][j]
+                    ));
+                }
+                sum
+            });
+            for (to, from) in [(0, 2), (1, 3), (0, 1)] {
+                k.line(format!("add.rn.f32 {0}, {0}, {1};", sums[to], sums[from]));
+            }
+            sums[0]
+        })
+    };
+    // Partial sums meet over the warp side by side. Four lanes away each row stands in the other place, so the first
+    // meeting takes a sum's partner there.
+    let meet = |k: &mut KernelBuilder, sums: &[(Reg, Reg)]| {
+        for distance in [4, 2, 1] {
+            let others: Vec<_> = sums
+                .iter()
+                .map(|(sum, cross)| {
+                    exchange(k, if distance == 4 { *cross } else { *sum }, distance)
+                })
+                .collect();
+            for ((sum, _), other) in sums.iter().zip(others) {
+                k.line(format!("add.rn.f32 {sum}, {sum}, {other};"));
+            }
+        }
+    };
+    let answer = |k: &mut KernelBuilder, sum: Reg, held: Reg| {
+        k.line(format!(
+            "mul.rn.f32 {sum}, {sum}, 0f{:08X};",
+            (1.0_f32 / 128.0_f32.sqrt()).to_bits()
+        ));
+        k.line(format!("@{held} st.global.f32 [{result}], {sum};"));
+    };
+    k.label("step_tile")?;
+    k.line("bar.sync 0;");
+    let slot_at = shared_tile(k, at.base, at.tile);
+    k.line(format!("add.u32 {0}, {0}, 1;", at.tile));
+    k.line(format!("min.u32 {count}, {left}, {TILE};"));
+    k.line(format!("sub.u32 {left}, {left}, {count};"));
+    k.line(format!("mad.lo.u32 {keys_at}, {part}, 16, {slot_at};"));
+    for (slot, at) in values_at.iter().enumerate() {
+        k.line(format!("xor.b32 {tmp}, {inside}, {slot};"));
+        k.line(format!("mad.lo.u32 {at}, {tmp}, 16, {slot_at};"));
+    }
+    k.line(format!("mov.u32 {head_at}, {slot_at};"));
+    let keys: [[[Reg; 4]; 4]; 3] = std::array::from_fn(|_| quad(k));
+    let small = |k: &mut KernelBuilder| -> [[Reg; 4]; 3] {
+        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)))
+    };
+    // A token's rates and the values of both rows.
+    let [given, next] = [small(k), small(k)];
+    let load_given = |k: &mut KernelBuilder, guard: &str, at: u32| {
+        load(k, guard, next[0], head_at, at + RATES_AT);
+        for (four, from) in next[1..].iter().zip(values_at) {
+            load(k, guard, *four, from, at + VALUES_AT);
+        }
+    };
+    load_plane(k, "", &keys[0], 512);
+    load_plane(k, "", &keys[1], 2 * 512);
+    load_given(k, "", 0);
+    k.label("step_token")?;
+    let more = k.reg(RegClass::Pred);
+    k.line(format!("setp.gt.u32 {more}, {count}, 1;"));
+    let ahead = format!("@{more} ");
+    let [waiting, cross] = products(k, &query);
+    for (value, next) in given.iter().flatten().zip(next.iter().flatten()) {
+        k.line(format!("mov.f32 {value}, {next};"));
+    }
+    let [rates, values @ ..] = &given;
+    for c in cells.iter().flatten().flatten() {
+        k.line(format!("mul.rn.f32 {c}, {c}, {};", rates[0]));
+    }
+    for (plane, key) in keys.iter().enumerate() {
+        let sums = products(k, key);
+        let pairs = [(sums[0], sums[1]), (sums[1], sums[0]), (waiting, cross)];
+        meet(k, &pairs[..if plane == 0 { 3 } else { 2 }]);
+        // Shuffles queue behind loads, so the loads of a plane go out where arithmetic follows.
+        match plane {
+            0 => load_plane(k, "", &keys[2], 3 * 512),
+            1 => load_plane(k, "", &query, 0),
+            _ => {
+                load_plane(k, &ahead, &keys[0], HELD + 512);
+                load_plane(k, &ahead, &keys[1], HELD + 2 * 512);
+                load_given(k, &ahead, HELD);
+            }
+        }
+        if plane == 0 {
+            answer(k, waiting, held);
+            k.line(format!(
+                "@{held} add.u64 {result}, {result}, {};",
+                HEADS * 256
+            ));
+        }
+        for ((cells, sum), values) in cells.iter().zip(sums).zip(values) {
+            k.line(format!("sub.rn.f32 {sum}, {}, {sum};", values[plane]));
+            k.line(format!("mul.rn.f32 {sum}, {sum}, {};", rates[plane + 1]));
+            for (c, key) in cells.iter().flatten().zip(key.iter().flatten()) {
+                k.line(format!("fma.rn.f32 {c}, {key}, {sum}, {c};"));
+            }
+        }
+    }
+    k.line(format!("mov.pred {held}, {leader};"));
+    for at in [keys_at, own_at, other_at, head_at] {
+        k.line(format!("add.u32 {at}, {at}, {HELD};"));
+    }
+    k.line(format!("sub.u32 {count}, {count}, 1;"));
+    k.line(format!("setp.ne.u32 {again}, {count}, 0;"));
+    k.line(format!("@{again} bra step_token;"));
+    k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
+    k.line(format!("@{again} bra step_tile;"));
+    let [waiting, cross] = products(k, &query);
+    meet(k, &[(waiting, cross)]);
+    answer(k, waiting, leader);
+    for (cells, to) in cells.iter().zip(places) {
+        for (i, [a, b, c, d]) in cells.iter().enumerate() {
+            k.line(format!(
+                "st.global.v4.f32 [{to}+{}], {{{a}, {b}, {c}, {d}}};",
+                128 * i
+            ));
+        }
+    }
+    k.line("ret;");
+    Ok(())
+}
+
+/// Exact byte views of the projection planes and the layer history.
+pub fn nano_history_rows_grid(tokens: usize, bytes: [usize; 2]) -> Option<LaunchConfig> {
+    let shape = launch(tokens, [COLUMNS / 128, 1])?;
+    (bytes == [67584 * tokens, 202752]).then_some(shape)
+}
+
+/// Leave the last three rows of a block as the history of its layer, newest first. Bind the planes and the history of
+/// [`nano_recurrence_rows`], then the token count, and launch it behind that program.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_history_rows(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_history_rows")?;
     k.exact_block([32, 1, 1])?;
-    for name in ["planes", "weights", "history", "mixed"] {
+    for name in ["planes", "history"] {
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("tokens", ArgKind::U32)?;
     let x = k.ld_param("planes")?;
-    let w = k.ld_param("weights")?;
     let h = k.ld_param("history")?;
-    let y = k.ld_param("mixed")?;
     let n = k.ld_param("tokens")?;
-    let [lane, group, index, start, pitch, at, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [first, left] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let input = k.reg(RegClass::B64);
-    let [scale, total, other] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let values: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    // Four columns a lane, each with four taps. The three tokens before the tile come first.
-    let taps: [Reg; 16] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let rows: [[Reg; 4]; TILE as usize + 3] =
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
-    let [norm, key, end] = std::array::from_fn(|_| k.reg(RegClass::Pred));
-    k.line(format!("mov.u32 {first}, %ctaid.y;"));
-    k.line(format!("mul.lo.u32 {first}, {first}, {TILE};"));
-    k.line(format!("setp.ge.u32 {end}, {first}, {n};"));
-    k.line(format!("@{end} ret;"));
-    k.line(format!("sub.u32 {left}, {n}, {first};"));
-    k.line(format!("mov.u32 {lane}, %tid.x;"));
+    let [group, index, start, pitch, at, token] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let inside = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {group}, %ctaid.x;"));
-    k.line(format!("setp.lt.u32 {norm}, {group}, {KEY_WARPS};"));
-    k.line(format!("mad.lo.u32 {index}, {group}, 128, {lane};"));
+    k.line(format!("mov.u32 {index}, %tid.x;"));
+    k.line(format!("mad.lo.u32 {index}, {group}, 128, {index};"));
     // The first column of the warp's plane and the bytes of a token there.
     k.line(format!("mov.u32 {start}, {};", PLANES[0] + PLANES[1]));
     k.line(format!("mov.u32 {pitch}, {};", 4 * PLANES[2]));
-    k.line(format!("@{norm} mov.u32 {start}, {};", PLANES[0]));
-    k.line(format!("@{norm} mov.u32 {pitch}, {};", 4 * PLANES[1]));
-    k.line(format!("setp.lt.u32 {key}, {group}, {QUERY_WARPS};"));
-    k.line(format!("@{key} mov.u32 {start}, 0;"));
-    k.line(format!("@{key} mov.u32 {pitch}, {};", 4 * PLANES[0]));
+    for (warps, before, columns) in [
+        (KEY_WARPS, PLANES[0], PLANES[1]),
+        (QUERY_WARPS, 0, PLANES[0]),
+    ] {
+        k.line(format!("setp.lt.u32 {inside}, {group}, {warps};"));
+        k.line(format!("@{inside} mov.u32 {start}, {before};"));
+        k.line(format!("@{inside} mov.u32 {pitch}, {};", 4 * columns));
+    }
     k.line(format!("sub.u32 {at}, {index}, {start};"));
     k.line(format!("mad.lo.u32 {at}, {start}, {n}, {at};"));
     k.line(format!("mad.wide.u32 {x}, {at}, 4, {x};"));
-    for (p, bytes) in [(w, 16), (h, 4), (y, 4)] {
-        k.line(format!("mad.wide.u32 {p}, {index}, {bytes}, {p};"));
-    }
-    k.line(format!("mad.wide.u32 {y}, {first}, {MIXED}, {y};"));
-    let read = |k: &mut KernelBuilder, from: Reg, row: &[Reg; 4]| {
-        for (step, value) in row.iter().enumerate() {
-            k.line(format!("ld.global.f32 {value}, [{from}+{}];", 128 * step));
-        }
-    };
-    // The warp's columns of a token at most three before the block. Those are history planes.
-    let place = |k: &mut KernelBuilder, token: Reg| {
-        let inside = k.reg(RegClass::Pred);
+    k.line(format!("mad.wide.u32 {h}, {index}, 4, {h};"));
+    // A block of one or two tokens keeps some old planes, so every read comes before the first store.
+    let rows: [[Reg; 4]; LAGS] = std::array::from_fn(|i| {
         let back = k.reg(RegClass::B32);
         let [from, old] = std::array::from_fn(|_| k.reg(RegClass::B64));
+        k.line(format!("sub.u32 {token}, {n}, {};", i + 1));
         k.line(format!("setp.lt.u32 {inside}, {token}, {n};"));
         k.line(format!("not.b32 {back}, {token};"));
         k.line(format!("mad.wide.u32 {old}, {back}, {MIXED}, {h};"));
         k.line(format!("mad.wide.u32 {from}, {token}, {pitch}, {x};"));
         k.line(format!("selp.b64 {from}, {from}, {old}, {inside};"));
-        from
-    };
-    for (i, tap) in taps.iter().enumerate() {
-        let at = i / 4 * 512 + 12 - i % 4 * 4;
-        k.line(format!("ld.global.f32 {tap}, [{w}+{at}];"));
-    }
-    for (i, row) in rows.iter().take(3).enumerate() {
-        k.line(format!("sub.u32 {tmp}, {first}, {};", 3 - i));
-        let from = place(&mut k, tmp);
-        read(&mut k, from, row);
-    }
-    k.line(format!("mad.wide.u32 {input}, {first}, {pitch}, {x};"));
-    for t in 0..TILE as usize {
-        if t > 0 {
-            k.line(format!("setp.eq.u32 {end}, {left}, {t};"));
-            k.line(format!("@{end} bra loaded;"));
-            k.line(format!("mad.wide.u32 {input}, {pitch}, 1, {input};"));
-        }
-        read(&mut k, input, &rows[3 + t]);
-    }
-    k.label("loaded")?;
-    for t in 0..TILE as usize {
-        if t > 0 {
-            k.line(format!("setp.eq.u32 {end}, {left}, {t};"));
-            k.line(format!("@{end} bra mixed_rows;"));
-        }
-        k.line(format!("mov.f32 {total}, 0f00000000;"));
-        for (step, dst) in values.iter().enumerate() {
-            k.line(format!("mov.f32 {dst}, 0f00000000;"));
-            for i in 0..4 {
-                let (p, tap) = (rows[3 + t - i][step], taps[4 * step + i]);
-                k.line(format!("fma.rn.f32 {dst}, {p}, {tap}, {dst};"));
-            }
-            k.line(format!("neg.f32 {other}, {dst};"));
-            let e = emit_exp(&mut k, other);
-            k.line(format!("add.rn.f32 {e}, {e}, 0f3f800000;"));
-            k.line(format!("div.rn.f32 {dst}, {dst}, {e};"));
-            k.line(format!("fma.rn.f32 {total}, {dst}, {dst}, {total};"));
-        }
-        for distance in [16, 8, 4, 2, 1] {
-            k.line(format!("mov.b32 {tmp}, {total};"));
-            k.line(format!(
-                "shfl.sync.bfly.b32 {tmp}, {tmp}, {distance}, 0x1f, 0xffffffff;"
-            ));
-            k.line(format!("mov.b32 {other}, {tmp};"));
-            k.line(format!("add.rn.f32 {total}, {total}, {other};"));
-        }
-        k.line(format!("add.rn.f32 {total}, {total}, 0f358637bd;"));
-        k.line(format!("sqrt.rn.f32 {scale}, {total};"));
-        for (i, p) in values.iter().enumerate() {
-            let at = MIXED as usize * t + 128 * i;
-            k.line(format!("@{norm} div.rn.f32 {p}, {p}, {scale};"));
-            k.line(format!("st.global.f32 [{y}+{at}], {p};"));
-        }
-    }
-    k.label("mixed_rows")?;
-    k.line(format!("setp.ne.u32 {end}, {first}, 0;"));
-    k.line(format!("@{end} ret;"));
-    // A block of one or two tokens keeps some old planes, so every read comes before the first store.
-    let last: [[Reg; 4]; 3] =
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
-    for (i, row) in last.iter().enumerate() {
-        k.line(format!("sub.u32 {tmp}, {n}, {};", i + 1));
-        let from = place(&mut k, tmp);
-        read(&mut k, from, row);
-    }
-    for (i, row) in last.iter().enumerate() {
+        std::array::from_fn(|step| {
+            let value = k.reg(RegClass::F32);
+            k.line(format!("ld.global.f32 {value}, [{from}+{}];", 128 * step));
+            value
+        })
+    });
+    for (i, row) in rows.iter().enumerate() {
         for (step, value) in row.iter().enumerate() {
             let at = MIXED as usize * i + 128 * step;
             k.line(format!("st.global.f32 [{h}+{at}], {value};"));
         }
-    }
-    k.line("ret;");
-    k.finish()
-}
-
-/// Exact byte views of the mixed rows, the rates, the layer's state and the results.
-pub fn nano_delta_rows_grid(tokens: usize, bytes: [usize; 4]) -> Option<LaunchConfig> {
-    let mut shape = launch(tokens, [2 * HEADS, 1])?;
-    shape.block[1] = DELTA_WARPS;
-    (bytes == [67584 * tokens, 384 * tokens, 786432, 6144 * tokens]).then_some(shape)
-}
-
-/// `nano_delta_f32` for the 24 heads of a block. Bind disjoint FP32 mixed rows [tokens,16896], rates
-/// [tokens,96], mutable state [24,64,128] and results [tokens,24,64], then the token count. The mixed rows
-/// and the state start at multiples of 16 bytes.
-///
-/// A block owns 32 state rows of one head, a warp four and a lane 16 cells of one row. Its warps read a
-/// tile of tokens into registers together, each input once, and hand it over in shared memory. They ask for
-/// the next tile before they work on this one.
-/// # Errors
-/// Invalid PTX or unsupported target.
-pub fn nano_delta_rows(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_delta_rows")?;
-    k.exact_block([32, DELTA_WARPS, 1])?;
-    k.shared(TILE * HELD, 0);
-    for name in ["mixed", "rates", "state", "out"] {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    k.param("tokens", ArgKind::U32)?;
-    let x = k.ld_param("mixed")?;
-    let r = k.ld_param("rates")?;
-    let s = k.ld_param("state")?;
-    let y = k.ld_param("out")?;
-    let n = k.ld_param("tokens")?;
-    let [lane, warp, block, slot, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [first, left, count, last] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [leader, quarter, done, again] = std::array::from_fn(|_| k.reg(RegClass::Pred));
-    k.line(format!("setp.eq.u32 {again}, {n}, 0;"));
-    k.line(format!("@{again} ret;"));
-    k.line(format!("sub.u32 {last}, {n}, 1;"));
-    k.line(format!("mov.u32 {lane}, %tid.x;"));
-    k.line(format!("mov.u32 {warp}, %tid.y;"));
-    k.line(format!("mov.u32 {block}, %ctaid.x;"));
-
-    // What a thread brings in from a tile: a sixteenth of one plane of the head for four tokens, two apart,
-    // one state row's values for one token, and in the first four lanes one of that token's rates.
-    let [turn, plane] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    k.line(format!("shr.u32 {turn}, {warp}, 2;"));
-    k.line(format!("and.b32 {plane}, {warp}, 3;"));
-    let [keys_from, values_from, rates_from] = std::array::from_fn(|_| k.reg(RegClass::B64));
-    k.line(format!("shr.u32 {tmp}, {block}, 1;"));
-    k.line(format!("mad.lo.u32 {slot}, {plane}, {HEADS}, {tmp};"));
-    k.line(format!("mad.lo.u32 {slot}, {slot}, 32, {lane};"));
-    k.line(format!("mad.wide.u32 {keys_from}, {slot}, 16, {x};"));
-    k.line(format!("mad.lo.u32 {slot}, {block}, 32, {lane};"));
-    k.line(format!("mad.wide.u32 {values_from}, {slot}, 4, {x};"));
-    k.line(format!("and.b32 {slot}, {lane}, 3;"));
-    k.line(format!("mad.lo.u32 {slot}, {slot}, {HEADS}, {tmp};"));
-    k.line(format!("mad.wide.u32 {rates_from}, {slot}, 4, {r};"));
-    let [base, keys_to, own_to] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    k.line(format!("mov.u32 {base}, smem;"));
-    k.line(format!("mad.lo.u32 {keys_to}, {turn}, {HELD}, {base};"));
-    k.line(format!("mad.lo.u32 {keys_to}, {plane}, 512, {keys_to};"));
-    k.line(format!("mad.lo.u32 {keys_to}, {lane}, 16, {keys_to};"));
-    k.line(format!("mad.lo.u32 {own_to}, {warp}, {HELD}, {base};"));
-    k.line(format!("mad.lo.u32 {own_to}, {lane}, 4, {own_to};"));
-    k.line(format!("setp.lt.u32 {quarter}, {lane}, 4;"));
-    let held: [[Reg; 4]; 4] =
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
-    let own: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let own_rate = k.reg(RegClass::F32);
-    // A tile that passes the end reads the block's last token there, and no warp looks at it.
-    let fetch = |k: &mut KernelBuilder| {
-        let token = k.reg(RegClass::B32);
-        let from = k.reg(RegClass::B64);
-        for (i, [a, b, c, d]) in held.iter().enumerate() {
-            k.line(format!("add.u32 {token}, {first}, {turn};"));
-            k.line(format!("add.u32 {token}, {token}, {};", 2 * i));
-            k.line(format!("min.u32 {token}, {token}, {last};"));
-            k.line(format!(
-                "mad.wide.u32 {from}, {token}, {MIXED}, {keys_from};"
-            ));
-            k.line(format!(
-                "ld.global.v4.f32 {{{a}, {b}, {c}, {d}}}, [{from}];"
-            ));
-        }
-        k.line(format!("add.u32 {token}, {first}, {warp};"));
-        k.line(format!("min.u32 {token}, {token}, {last};"));
-        k.line(format!(
-            "mad.wide.u32 {from}, {token}, {MIXED}, {values_from};"
-        ));
-        for (i, value) in own.iter().enumerate() {
-            let at = HEADS as usize * (2048 + 256 * i);
-            k.line(format!("ld.global.f32 {value}, [{from}+{at}];"));
-        }
-        k.line(format!("mad.wide.u32 {from}, {token}, 384, {rates_from};"));
-        k.line(format!("ld.global.f32 {own_rate}, [{from}];"));
-    };
-
-    // What a lane works on: one state row and four groups of four cells, eight groups apart.
-    let [part, row] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    k.line(format!("and.b32 {part}, {lane}, 7;"));
-    k.line(format!("setp.eq.u32 {leader}, {part}, 0;"));
-    k.line(format!("shr.u32 {row}, {lane}, 3;"));
-    k.line(format!("mad.lo.u32 {row}, {warp}, 4, {row};"));
-    k.line(format!("mad.lo.u32 {slot}, {block}, 32, {row};"));
-    k.line(format!("mad.wide.u32 {y}, {slot}, 4, {y};"));
-    k.line(format!("mad.lo.u32 {slot}, {slot}, 32, {part};"));
-    k.line(format!("mad.wide.u32 {s}, {slot}, 16, {s};"));
-    let [part_at, row_at, head_at] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let cells: [[Reg; 4]; 4] =
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
-    let keys: [[[Reg; 4]; 4]; 4] = std::array::from_fn(|_| {
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)))
-    });
-    let values: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let rates: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let sums: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let other = k.reg(RegClass::F32);
-    let tail = k.reg(RegClass::Pred);
-    for (i, [a, b, c, d]) in cells.iter().enumerate() {
-        k.line(format!(
-            "ld.global.v4.f32 {{{a}, {b}, {c}, {d}}}, [{s}+{}];",
-            128 * i
-        ));
-    }
-    k.line(format!("mov.u32 {first}, 0;"));
-    fetch(&mut k);
-
-    k.label("tile")?;
-    for (i, [a, b, c, d]) in held.iter().enumerate() {
-        let at = 2 * HELD as usize * i;
-        k.line(format!(
-            "st.shared.v4.f32 [{keys_to}+{at}], {{{a}, {b}, {c}, {d}}};"
-        ));
-    }
-    for (i, value) in own.iter().enumerate() {
-        let at = VALUES_AT as usize + 128 * i;
-        k.line(format!("st.shared.f32 [{own_to}+{at}], {value};"));
-    }
-    k.line(format!(
-        "@{quarter} st.shared.f32 [{own_to}+{RATES_AT}], {own_rate};"
-    ));
-    k.line("bar.sync 0;");
-    k.line(format!("sub.u32 {left}, {n}, {first};"));
-    k.line(format!("min.u32 {count}, {left}, {TILE};"));
-    k.line(format!("add.u32 {first}, {first}, {TILE};"));
-    k.line(format!("setp.le.u32 {done}, {left}, {TILE};"));
-    k.line(format!("@{done} bra asked;"));
-    fetch(&mut k);
-    k.label("asked")?;
-    k.line(format!("mad.lo.u32 {part_at}, {part}, 16, {base};"));
-    k.line(format!("mad.lo.u32 {row_at}, {row}, 4, {base};"));
-    k.line(format!("mov.u32 {head_at}, {base};"));
-
-    k.label("token")?;
-    for (i, rate) in rates.iter().enumerate() {
-        let at = RATES_AT as usize + 4 * i;
-        k.line(format!("ld.shared.f32 {rate}, [{head_at}+{at}];"));
-    }
-    for (i, value) in values.iter().enumerate() {
-        let at = VALUES_AT as usize + 128 * i;
-        k.line(format!("ld.shared.f32 {value}, [{row_at}+{at}];"));
-    }
-    for (plane, parts) in keys.iter().enumerate() {
-        for (i, [a, b, c, d]) in parts.iter().enumerate() {
-            k.line(format!(
-                "ld.shared.v4.f32 {{{a}, {b}, {c}, {d}}}, [{part_at}+{}];",
-                512 * plane + 128 * i
-            ));
-        }
-    }
-    // The decay of nano_delta_f32 with its halved tail.
-    let rate = rates[0];
-    k.line(format!(
-        "setp.lt.f32 {tail}, {rate}, 0f{:08X};",
-        (-87.0_f32).to_bits()
-    ));
-    k.line(format!("@{tail} mul.rn.f32 {rate}, {rate}, 0f3F000000;"));
-    let decay = emit_exp(&mut k, rate);
-    k.line(format!("@{tail} mul.rn.f32 {decay}, {decay}, {decay};"));
-    for c in cells.iter().flatten() {
-        k.line(format!("mul.rn.f32 {c}, {c}, {decay};"));
-    }
-    for plane in [1, 2, 3, 0] {
-        for (i, sum) in sums.iter().enumerate() {
-            let (cell, key) = (&cells[i], &keys[plane][i]);
-            k.line(format!("mul.rn.f32 {sum}, {}, {};", cell[0], key[0]));
-            for j in 1..4 {
-                k.line(format!("fma.rn.f32 {sum}, {}, {}, {sum};", cell[j], key[j]));
-            }
-        }
-        // Lanes 16 and then 8 apart in nano_delta_f32.
-        let sum = sums[0];
-        k.line(format!("add.rn.f32 {sum}, {sum}, {};", sums[2]));
-        k.line(format!("add.rn.f32 {}, {}, {};", sums[1], sums[1], sums[3]));
-        k.line(format!("add.rn.f32 {sum}, {sum}, {};", sums[1]));
-        for distance in [4, 2, 1] {
-            k.line(format!("mov.b32 {tmp}, {sum};"));
-            k.line(format!(
-                "shfl.sync.bfly.b32 {tmp}, {tmp}, {distance}, 0x1f, 0xffffffff;"
-            ));
-            k.line(format!("mov.b32 {other}, {tmp};"));
-            k.line(format!("add.rn.f32 {sum}, {sum}, {other};"));
-        }
-        if plane == 0 {
-            k.line(format!(
-                "mul.rn.f32 {sum}, {sum}, 0f{:08X};",
-                (1.0_f32 / 128.0_f32.sqrt()).to_bits()
-            ));
-            k.line(format!("@{leader} st.global.f32 [{y}], {sum};"));
-        } else {
-            let (value, rate) = (values[plane - 1], rates[plane]);
-            k.line(format!("sub.rn.f32 {value}, {value}, {sum};"));
-            k.line(format!("mul.rn.f32 {value}, {value}, {rate};"));
-            for (c, key) in cells.iter().flatten().zip(keys[plane].iter().flatten()) {
-                k.line(format!("fma.rn.f32 {c}, {key}, {value}, {c};"));
-            }
-        }
-    }
-    for at in [part_at, row_at, head_at] {
-        k.line(format!("add.u32 {at}, {at}, {HELD};"));
-    }
-    k.line(format!("add.u64 {y}, {y}, {};", HEADS * 256));
-    k.line(format!("sub.u32 {count}, {count}, 1;"));
-    k.line(format!("setp.ne.u32 {again}, {count}, 0;"));
-    k.line(format!("@{again} bra token;"));
-    k.line(format!("@{done} bra stored;"));
-    // Every warp is done with this tile before the next one takes its place.
-    k.line("bar.sync 0;");
-    k.line("bra tile;");
-    k.label("stored")?;
-    for (i, [a, b, c, d]) in cells.iter().enumerate() {
-        k.line(format!(
-            "st.global.v4.f32 [{s}+{}], {{{a}, {b}, {c}, {d}}};",
-            128 * i
-        ));
     }
     k.line("ret;");
     k.finish()
@@ -578,6 +934,146 @@ pub fn nano_gate_rows(target: Target) -> Result<PtxKernel, EmitError> {
     }
     k.line("ret;");
     k.finish()
+}
+
+/// Warps of one block of the binary32 gate, a head each.
+const GATE_WARPS: u32 = 8;
+
+/// The launch of [`nano_gate_single`], with the byte views of [`nano_gate_rows_grid`].
+pub fn nano_gate_single_grid(tokens: usize, bytes: [usize; 4]) -> Option<LaunchConfig> {
+    let mut shape = nano_gate_rows_grid(tokens, bytes)?;
+    shape.grid = [HEADS / GATE_WARPS, (tokens as u32).div_ceil(TILE), 1];
+    shape.block[1] = GATE_WARPS;
+    Some(shape)
+}
+
+/// The gate of a block in binary32, under a plan that asked for coded prompt activations. The views are those of
+/// [`nano_gate_rows`], and [`nano_gate_single_reference`] is its definition.
+///
+/// A warp owns one head of eight tokens and asks for all their values before the first sum.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_gate_single(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "nano_gate_single")?;
+    k.exact_block([32, GATE_WARPS, 1])?;
+    for name in ["result", "gate", "gain", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("tokens", ArgKind::U32)?;
+    let src = k.ld_param("result")?;
+    let gate = k.ld_param("gate")?;
+    let gain = k.ld_param("gain")?;
+    let out = k.ld_param("out")?;
+    let n = k.ld_param("tokens")?;
+    let [slot, at, first, left, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let [end, bad] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    k.line(format!("mov.u32 {first}, %ctaid.y;"));
+    k.line(format!("mul.lo.u32 {first}, {first}, {TILE};"));
+    k.line(format!("setp.ge.u32 {end}, {first}, {n};"));
+    k.line(format!("@{end} ret;"));
+    k.line(format!("sub.u32 {left}, {n}, {first};"));
+    k.line(format!("mov.u32 {slot}, %ctaid.x;"));
+    k.line(format!("mov.u32 {tmp}, %tid.y;"));
+    k.line(format!("mad.lo.u32 {slot}, {slot}, {GATE_WARPS}, {tmp};"));
+    k.line(format!("mov.u32 {tmp}, %tid.x;"));
+    k.line(format!("mad.lo.u32 {slot}, {slot}, 64, {tmp};"));
+    k.line(format!("mad.wide.u32 {gain}, {slot}, 4, {gain};"));
+    k.line(format!("mad.lo.u32 {at}, {first}, {}, {slot};", HEADS * 64));
+    for p in [src, gate, out] {
+        k.line(format!("mad.wide.u32 {p}, {at}, 4, {p};"));
+    }
+    let two = |k: &mut KernelBuilder, from: Reg, at: usize| -> [Reg; 2] {
+        std::array::from_fn(|i| {
+            let value = k.reg(RegClass::F32);
+            k.line(format!("ld.global.f32 {value}, [{from}+{}];", at + 128 * i));
+            value
+        })
+    };
+    let gains = two(&mut k, gain, 0);
+    let row = |t: usize| HEADS as usize * 256 * t;
+    let rows: Vec<_> = (0..TILE as usize)
+        .map(|t| {
+            if t > 0 {
+                k.line(format!("setp.le.u32 {end}, {left}, {t};"));
+                k.line(format!("@{end} bra loaded;"));
+            }
+            [two(&mut k, src, row(t)), two(&mut k, gate, row(t))]
+        })
+        .collect();
+    k.label("loaded")?;
+    for (t, [values, gates]) in rows.into_iter().enumerate() {
+        if t > 0 {
+            k.line(format!("setp.le.u32 {end}, {left}, {t};"));
+            k.line(format!("@{end} bra gated;"));
+        }
+        let [total, other, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
+        for (value, gate) in values.into_iter().zip(gates) {
+            k.line(format!("neg.f32 {other}, {gate};"));
+            let e = emit_exp(&mut k, other);
+            k.line(format!("add.rn.f32 {e}, {e}, 0f3f800000;"));
+            k.line(format!("div.rn.f32 {gate}, {gate}, {e};"));
+            k.line(format!("mul.rn.f32 {value}, {value}, {gate};"));
+        }
+        let [low, high] = values;
+        k.line(format!("mul.rn.f32 {total}, {low}, {low};"));
+        k.line(format!("fma.rn.f32 {total}, {high}, {high}, {total};"));
+        for distance in [16, 8, 4, 2, 1] {
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other}, {total}, {distance}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("add.rn.f32 {total}, {total}, {other};"));
+        }
+        k.line(format!(
+            "fma.rn.f32 {total}, {total}, 0f3c800000, 0f{:08X};",
+            GATE_FLOOR.to_bits()
+        ));
+        k.line(format!("sqrt.rn.f32 {total}, {total};"));
+        k.line(format!("rcp.rn.f32 {scale}, {total};"));
+        // Without this an overflow of the energy would leave a row of zeros.
+        k.line(format!("testp.finite.f32 {bad}, {total};"));
+        k.line(format!("@!{bad} mov.f32 {scale}, 0f7fc00000;"));
+        for (i, (value, gain)) in values.into_iter().zip(gains).enumerate() {
+            k.line(format!("mul.rn.f32 {value}, {value}, {scale};"));
+            k.line(format!("mul.rn.f32 {value}, {value}, {gain};"));
+            k.line(format!(
+                "st.global.f32 [{out}+{}], {value};",
+                row(t) + 128 * i
+            ));
+        }
+    }
+    k.label("gated")?;
+    k.line("ret;");
+    k.finish()
+}
+
+/// What the binary32 gate adds to a head's mean square.
+const GATE_FLOOR: f32 = 1e-5;
+
+/// The definition of [`nano_gate_single`] for one head, every step rounded to the nearest binary32 value. Value `i`
+/// becomes `a = r * (g / (exp(-g) + 1))` with [`exp_reference`]. The energy is `a[i]^2 + a[i + 32]^2` in a lane, the
+/// first square rounded and the second fused, and then the sums of lanes 16, 8, 4, 2 and 1 apart. One reciprocal of
+/// `sqrt(energy / 64 + 1e-5)`, whose argument is fused, multiplies each `a`, and the gain the product. An energy that
+/// is not finite makes the whole head NaN.
+#[must_use]
+pub fn nano_gate_single_reference(
+    result: &[f32; 64],
+    gate: &[f32; 64],
+    gain: &[f32; 64],
+) -> [f32; 64] {
+    let cells: [f32; 64] =
+        std::array::from_fn(|i| result[i] * (gate[i] / (exp_reference(-gate[i]) + 1.)));
+    let mut lanes: [f32; 32] =
+        std::array::from_fn(|i| cells[32 + i].mul_add(cells[32 + i], cells[i] * cells[i]));
+    for d in [16, 8, 4, 2, 1] {
+        lanes = std::array::from_fn(|i| lanes[i] + lanes[i ^ d]);
+    }
+    let root = lanes[0].mul_add(1. / 64., GATE_FLOOR).sqrt();
+    let scale = if root.is_finite() {
+        root.recip()
+    } else {
+        f32::NAN
+    };
+    std::array::from_fn(|i| cells[i] * scale * gain[i])
 }
 
 #[cfg(test)]

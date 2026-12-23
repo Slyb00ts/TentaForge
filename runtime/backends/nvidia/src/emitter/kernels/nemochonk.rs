@@ -10,7 +10,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 pub mod block;
-pub mod half;
+pub mod int8;
 pub mod residual;
 pub mod sparse;
 

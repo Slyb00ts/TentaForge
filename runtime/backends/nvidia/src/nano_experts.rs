@@ -6,7 +6,7 @@
 
 use super::{
     NanoArenas,
-    products::{PromptShape, Rounding},
+    products::{PromptShape, RowCoding},
 };
 use crate::driver::{
     Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, Event, LoadedKernel, ModuleMap, Stream,
@@ -18,8 +18,9 @@ use crate::emitter::kernels::nano_prefill::experts::{
 use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
 };
-use crate::emitter::kernels::nemochonk::half::{
-    HALF_TILE, HalfForm, HalfOut, half_descriptors, half_header, half_product, half_views,
+use crate::emitter::kernels::nemochonk::int8::{
+    INT8_TILE, Int8Form, Int8Out, int8_descriptors, int8_header, int8_product, int8_row_bytes,
+    int8_views,
 };
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
@@ -37,7 +38,7 @@ use tenta_tensor_parallel::partition::floor_partition;
 
 const INNER: usize = 4096;
 
-/// The encoding whose banks read FP16 rows.
+/// The encoding whose banks read rows of codes.
 const MXFP4: u32 = 39;
 const HEADER: usize = 16;
 /// Most packet and activation bytes of one pick: its two descriptors, of which
@@ -55,13 +56,13 @@ pub(super) const fn work(rows: usize) -> usize {
     rows * (ROW_INPUT + ROW_RESULT)
 }
 const _: () = assert!(TILE >= HEADER);
-/// Bytes of one FP16 latent row. A pass over FP16 rows takes less than an exact one: its activations have half the
+/// Bytes of one latent row in codes. A pass over codes takes less than an exact one: its activations have a third of the
 /// bytes, and one copy of the latent rows, behind the packets, serves every turn.
-const HALF_ROW: usize = 2 * EXPERT_WIDTH;
-const _: () = assert!(ROUTES * (2 * HALF_TILE + 2 * INNER) + HALF_ROW <= ROW_INPUT);
+const CODED_ROW: usize = int8_row_bytes(EXPERT_WIDTH);
+const _: () = assert!(ROUTES * (2 * INT8_TILE + int8_row_bytes(INNER)) + CODED_ROW <= ROW_INPUT);
 /// The granules either form is charged as.
 const _: () = assert!(
-    (work(PromptShape::HALF.rows) as u64).div_ceil(CLASS_GRANULE) == 111
+    (work(PromptShape::CODED.rows) as u64).div_ceil(CLASS_GRANULE) == 221
         && (work(PromptShape::EXACT.rows) as u64).div_ceil(CLASS_GRANULE) == 28
 );
 
@@ -69,8 +70,8 @@ const _: () = assert!(
 pub(super) enum Latents<'a> {
     /// Read by the host, which packs those that a rank reads.
     Host(Vec<f32>),
-    /// Still on the coordinator, with what rounds them there, for a layer whose banks read FP16 rows.
-    Card(DeviceView<'a>, &'a Rounding),
+    /// Still on the coordinator, with what codes them there, for a layer whose banks read codes.
+    Card(DeviceView<'a>, &'a RowCoding),
 }
 
 /// `offset` and `bytes` name what a launch indexes: a rank's whole share of
@@ -86,24 +87,25 @@ struct Bank {
     function: Arc<LoadedKernel>,
     /// The prompt block's program, for an encoding that has one. It reads a matrix once for several tokens.
     tiles: Option<Arc<LoadedKernel>>,
-    /// The prompt block's program over FP16 rows, in both banks of a layer or in none, and what it stores.
-    half: Option<(Arc<LoadedKernel>, HalfOut)>,
+    /// The prompt block's program over rows of codes, in both banks of a layer or in none, and what it stores.
+    coded: Option<(Arc<LoadedKernel>, Int8Out)>,
     table: Option<Arc<DeviceBuffer>>,
 }
 
 impl Bank {
-    /// Bytes of one input and of one output value of a prompt block.
-    fn values(&self) -> [usize; 2] {
-        match &self.half {
-            Some((_, out)) => [2, out.bytes() as usize],
-            None => [4; 2],
+    /// Bytes of one input row and of one output line of a prompt block.
+    fn lines(&self) -> [usize; 2] {
+        let [columns, rows] = [self.columns, self.rows].map(|n| n as usize);
+        match &self.coded {
+            Some((_, out)) => [int8_row_bytes(columns), out.line(rows)],
+            None => [4 * columns, 4 * rows],
         }
     }
 
     /// Descriptor bytes of a prompt block's jobs, each a matrix and an input row.
     fn header(&self, jobs: &[(usize, usize)]) -> usize {
-        if self.half.is_some() {
-            half_header(jobs)
+        if self.coded.is_some() {
+            int8_header(jobs)
         } else if self.tiles.is_some() {
             tile_header(jobs)
         } else {
@@ -112,7 +114,7 @@ impl Bank {
     }
 
     /// Address a prompt block's jobs over `input` bytes of rows and `output` bytes of lines. The rows start `at` bytes
-    /// behind the descriptors' start, which is their end for all but the FP16 latent rows.
+    /// behind the descriptors' start, which is their end for all but the coded latent rows.
     fn address(
         &self,
         jobs: &[(usize, usize)],
@@ -122,8 +124,8 @@ impl Bank {
     ) -> Option<LaunchConfig> {
         let (ggml, columns, rows) = (self.code, self.columns, self.rows);
         let bytes = self.bytes as u64;
-        if let Some((_, out)) = &self.half {
-            half_descriptors(
+        if let Some((_, out)) = &self.coded {
+            int8_descriptors(
                 [columns, rows],
                 bytes,
                 jobs,
@@ -167,10 +169,8 @@ impl Bank {
         let weights = indexed.view(self.offset, self.bytes)?;
         let views = [weights.address(), input.address(), output.address()];
         // A tile takes the rows of a matrix, a grouped job its columns.
-        let (function, extent) = match (&self.half, &self.tiles) {
-            (Some((half, out)), _) if half_views(HalfForm::Routed, *out, views) => {
-                (half, self.rows)
-            }
+        let (function, extent) = match (&self.coded, &self.tiles) {
+            (Some((coded, out)), _) if int8_views(*out, views) => (coded, self.rows),
             (None, Some(tiles)) if tile_views(self.code, views) => (tiles, self.rows),
             (None, None) => (&self.function, self.columns),
             _ => return Err("unaligned Nano expert tile".into()),
@@ -181,7 +181,7 @@ impl Bank {
             Arg::View(&output),
             Arg::U32(extent),
         ];
-        if let Some(table) = self.table.as_ref().filter(|_| self.half.is_none()) {
+        if let Some(table) = self.table.as_ref().filter(|_| self.coded.is_none()) {
             args.push(Arg::Ptr(table));
         }
         function.launch(grid, &args, stream).map_err(super::error)
@@ -207,6 +207,32 @@ struct Cache {
     compute: std::sync::Mutex<Stream>,
     staged: Event,
     slots: crate::nano_cache::Bound<DeviceBuffer>,
+}
+
+/// Most bytes of the packet of one decode row: the descriptors of both launches and the latent row between them.
+const ROW_PACKET: usize = 2 * HEADER * ROUTES + 4 * EXPERT_WIDTH;
+
+/// The stream of a decode row's experts on one card. Its launches start while the shared branch still drains from the
+/// default stream, so no launch of either waits for memory alone. The default stream takes their results up behind
+/// `done`. The pages may be written again once the host has read anything that the default stream computed after that.
+/// The stream drops before the pages and waits for its work.
+/// The one page of host memory is below what the seat's host price counts.
+struct Beside {
+    done: Event,
+    stream: std::sync::Mutex<Stream>,
+    pages: crate::driver::PinnedBuffer,
+}
+
+impl Beside {
+    fn bind(card: &Arc<crate::driver::Card>) -> Result<Self, EngineError> {
+        Ok(Self {
+            done: card.create_event()?,
+            stream: std::sync::Mutex::new(
+                card.create_stream(crate::driver::StreamKind::non_blocking())?,
+            ),
+            pages: card.alloc_pinned(ROW_PACKET)?,
+        })
+    }
 }
 
 impl Cache {
@@ -308,13 +334,13 @@ fn take(from: &mut Range<usize>, bytes: usize) -> Option<Range<usize>> {
 enum Rows<'a> {
     /// Rows of the host, of which a pass packs its own.
     Packed(&'a [f32]),
-    /// The place of the whole block's FP16 rows in the rank's work.
+    /// The place of the whole block's rows of codes in the rank's work.
     Placed(Range<usize>),
 }
 
 /// One up and down launch over some jobs of a block. The up descriptors, the latent rows that the host packed, the
 /// down descriptors and the activations follow each other from `start` on. No other pass of the block touches them or
-/// the output lines. FP16 latent rows lie behind every pass of the block, which all read them.
+/// the output lines. Coded latent rows lie behind every pass of the block, which all read them.
 struct JobPacket {
     start: usize,
     /// Where the bytes that the up launch reads end.
@@ -341,7 +367,7 @@ impl JobPacket {
         // its slot or the expert itself, so they come together in token order.
         if [up, down]
             .iter()
-            .any(|b| b.tiles.is_some() || b.half.is_some())
+            .any(|b| b.tiles.is_some() || b.coded.is_some())
         {
             side_by_side(list, |job| job.local_expert);
         }
@@ -352,7 +378,7 @@ impl JobPacket {
                 tokens.dedup();
                 tokens
             }
-            Rows::Placed(rows) => (0..rows.len() / HALF_ROW).collect(),
+            Rows::Placed(rows) => (0..rows.len() / CODED_ROW).collect(),
         };
         // An up job reads the latent row of its token, a down job the line that its own position wrote.
         let latents: Vec<_> = list
@@ -367,15 +393,15 @@ impl JobPacket {
             .enumerate()
             .map(|(line, job)| (job.local_expert, line))
             .collect();
-        let [value, activated] = up.values();
-        let payload = value * EXPERT_WIDTH * tokens.len();
+        let [read, activated] = up.lines();
+        let payload = read * tokens.len();
         let header = up.header(&latents);
         let split = match latent {
             Rows::Packed(_) => header + payload,
             Rows::Placed(_) => header,
         };
         let mut packet = vec![0; split + down.header(&lines)];
-        let activation = activated * list.len() * INNER;
+        let activation = activated * list.len();
         let out = 4 * list.len() * EXPERT_WIDTH;
         let (own, lines_at) = take(&mut room.input, packet.len() + activation)
             .zip(take(&mut room.lines, out))
@@ -437,6 +463,8 @@ impl JobPacket {
 /// and only then may the arenas release the banks that those fills read.
 pub struct NanoExperts {
     cache: Option<Cache>,
+    /// A decode row's own stream, where one card holds every expert.
+    beside: Option<Beside>,
     arenas: Arc<NanoArenas>,
     ranks: Vec<Rank>,
     /// Most rows of one block, which every rank's work was allocated for.
@@ -497,10 +525,10 @@ impl NanoExperts {
                         .find(|t| t.name == name)
                         .ok_or("missing Nano expert tensor")
                 };
-                // The activations between the banks have one format, so both read FP16 rows or neither does.
-                let mut half = prompt.half;
+                // The activations between the banks have one format, so both read codes or neither does.
+                let mut codes = prompt.coded;
                 for t in [tensor("up")?, tensor("down")?] {
-                    half &= t.nano_row_geometry().map_err(super::error)?.ggml_type == MXFP4;
+                    codes &= t.nano_row_geometry().map_err(super::error)?.ggml_type == MXFP4;
                 }
                 let mut bank = |up: bool| -> Result<Bank, EngineError> {
                     let (direction, rows, cols) = if up {
@@ -555,19 +583,19 @@ impl NanoExperts {
                         .load(card, &image.descriptor, &image.image)
                         .map_err(super::error)?;
                     let out = if up {
-                        HalfOut::Activated
+                        Int8Out::Activated
                     } else {
-                        HalfOut::Plain
+                        Int8Out::Plain
                     };
-                    let half = if half {
-                        let image = half_product(target, HalfForm::Routed, cols as u32, out)
+                    let coded = if codes {
+                        let image = int8_product(target, Int8Form::Routed, cols as u32, out)
                             .map_err(|e| EngineError(format!("{e:?}")))?;
                         let loaded = modules.load(card, &image.descriptor, &image.image);
                         Some((loaded.map_err(super::error)?, out))
                     } else {
                         None
                     };
-                    let tiles = if half.is_none() && shares_tiles(code) {
+                    let tiles = if coded.is_none() && shares_tiles(code) {
                         let image = expert_tiles(target, code, cols as u32, up)
                             .map_err(|e| EngineError(format!("{e:?}")))?;
                         let loaded = modules.load(card, &image.descriptor, &image.image);
@@ -602,7 +630,7 @@ impl NanoExperts {
                         source,
                         function,
                         tiles,
-                        half,
+                        coded,
                         table,
                     })
                 };
@@ -613,9 +641,14 @@ impl NanoExperts {
                 work: card.alloc(work(most))?,
             });
         }
+        let beside = match (&cache, ranks.as_slice()) {
+            (None, [rank]) => Some(Beside::bind(rank.work.card())?),
+            _ => None,
+        };
         Ok((
             Self {
                 cache,
+                beside,
                 arenas,
                 ranks,
                 rows: most,
@@ -667,10 +700,10 @@ impl NanoExperts {
         self.settle(result)
     }
 
-    /// Whether the banks of a layer read FP16 latent rows in a prompt block.
-    pub(super) fn half(&self, layer: usize) -> bool {
+    /// Whether the banks of a layer read coded latent rows in a prompt block.
+    pub(super) fn coded(&self, layer: usize) -> bool {
         let banks = self.ranks.first().and_then(|rank| rank.layers.get(&layer));
-        banks.is_some_and(|banks| banks.iter().all(|bank| bank.half.is_some()))
+        banks.is_some_and(|banks| banks.iter().all(|bank| bank.coded.is_some()))
     }
 
     /// `gather` for the rows of a prompt block.
@@ -780,7 +813,8 @@ impl NanoExperts {
 
     /// Enqueue every expert pair. The coordinator's pair comes last. Its
     /// packet copy may wait for the work already queued there, and the peers
-    /// start meanwhile. The lane stays failed until settle.
+    /// start meanwhile. One card with every expert runs the pair beside the
+    /// work already queued. The lane stays failed until settle.
     fn submit(
         &mut self,
         layer: usize,
@@ -850,7 +884,25 @@ impl NanoExperts {
                     Some(cache) => cache.slots.memory(),
                     None => &self.arenas.buffers[*rank],
                 };
-                local.work.view(0, bytes.len())?.write(bytes)?;
+                let packet = local.work.view(0, bytes.len())?;
+                let own: Option<(&Stream, &Event)> = match &mut self.beside {
+                    Some(Beside {
+                        done,
+                        stream,
+                        pages,
+                    }) => {
+                        let stream = stream.get_mut();
+                        let stream = stream.map_err(|_| "poisoned Nano expert stream")?;
+                        pages.copy_in(0, bytes)?;
+                        packet.write_async(pages, 0, stream)?;
+                        Some((stream, done))
+                    }
+                    None => {
+                        packet.write(bytes)?;
+                        None
+                    }
+                };
+                let stream = own.map(|(stream, _)| stream);
                 let launch =
                     |bank: &Bank, grid: &LaunchConfig, x, y, n, m| -> Result<(), EngineError> {
                         let weights = indexed.view(bank.offset, bank.bytes)?;
@@ -867,11 +919,15 @@ impl NanoExperts {
                             args.push(Arg::Ptr(table));
                         }
                         bank.function
-                            .launch(grid, &args, None)
+                            .launch(grid, &args, stream)
                             .map_err(super::error)
                     };
                 launch(up, u, 0, bytes.len(), *split, *activation)?;
                 launch(down, d, *split, results, header + activation, *out)?;
+                if let Some((stream, done)) = own {
+                    done.record(Some(stream))?;
+                    done.hold_default()?;
+                }
             }
             Ok(())
         })();
@@ -932,7 +988,7 @@ impl NanoExperts {
         if self.failed
             || !fits
             || !(1..=self.rows).contains(&routes.len())
-            || self.half(layer) != matches!(latent, Latents::Card(..))
+            || self.coded(layer) != matches!(latent, Latents::Card(..))
         {
             return Err("invalid Nano expert pass".into());
         }
@@ -957,8 +1013,8 @@ impl NanoExperts {
             }
         };
         let mut packets = Vec::new();
-        // FP16 rows stand at the end of the inputs, in the same place on every rank.
-        let placed = results - routes.len() * HALF_ROW..results;
+        // Rows of codes stand at the end of the inputs, in the same place on every rank.
+        let placed = results - routes.len() * CODED_ROW..results;
         let (inputs, rows) = match latent {
             Latents::Host(rows) => (0..results, Rows::Packed(rows)),
             Latents::Card(..) => (0..placed.start, Rows::Placed(placed.clone())),
@@ -980,10 +1036,10 @@ impl NanoExperts {
         }
         self.failed = true;
         let result = (|| -> Result<(), EngineError> {
-            if let Latents::Card(plane, rounding) = latent {
+            if let Latents::Card(plane, coding) = latent {
                 let work = &self.ranks[0].work;
                 let own = work.view(placed.start, placed.len())?;
-                rounding.queue(plane, &own)?;
+                coding.queue(EXPERT_WIDTH, plane, &own)?;
                 let own = work.alias(placed.start, placed.len())?;
                 for (peer, passes) in self.ranks.iter().zip(&packets).skip(1) {
                     if !passes.is_empty() {

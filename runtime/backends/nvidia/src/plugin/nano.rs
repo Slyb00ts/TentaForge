@@ -22,7 +22,7 @@ use crate::plugin::placement;
 use crate::plugin::serving::StepEngine;
 use std::sync::Arc;
 use tenta_core_types::ContentHash;
-use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
+use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
     KvBlockBytesRepr, ModelShapeRepr, PlacementLedgerRepr, PrecisionRoleRepr as Role,
     SamplingParamsRepr, WorkspacePolicyRepr as Policy, precision_role as role,
@@ -35,6 +35,9 @@ use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, sparse_bac
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 /// Planes of the seat's cache on a card, each allocated in whole granules: keys, values and index rows.
 const CACHE_PLANES: u64 = 3;
+
+/// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
+pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
 
 /// Whether a placement word names the model.
 pub(crate) fn is_nano(shape: &ModelShapeRepr) -> bool {
@@ -178,7 +181,7 @@ fn block_bytes() -> NvidiaResult<u64> {
 /// What the engine computes of each entry of `plan`.
 ///
 /// The cache pair has to be asked for and required, since no other precision of it exists here and a reader of FP8 keys and
-/// values must not get them unasked. A prompt's linear projections read FP16 activations, one term an operand, where the
+/// values must not get them unasked. A prompt's linear projections read INT8 activations, a scale a block of 32, where the
 /// plan asks for it (ADR-0050 amendment of 2026-12-22). The rest of the arithmetic is the model's own. A preferred entry
 /// for anything else falls back to it and says so.
 ///
@@ -208,7 +211,7 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
                 role::KV_CACHE_KEY | role::KV_CACHE_VALUE => {
                     entry.encoding == PLAN_FP8_E4M3 && entry.parameters == [0; 4]
                 }
-                role::PROMPT_ACTIVATION => native || rounds_a_prompt(entry),
+                role::PROMPT_ACTIVATION => native || codes_a_prompt(entry),
                 role::POOL_ACCOUNTING => {
                     crate::plugin::precision::one_budget(std::slice::from_ref(entry))
                 }
@@ -253,10 +256,10 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
         .collect()
 }
 
-/// Whether an entry is the prompt's FP16 activations, one term an operand.
-fn rounds_a_prompt(entry: &Role) -> bool {
+/// Whether an entry is the prompt's INT8 activations, a scale a block of 32.
+fn codes_a_prompt(entry: &Role) -> bool {
     entry.role == role::PROMPT_ACTIVATION
-        && (entry.encoding, entry.parameters) == (PLAN_FP16, [1, 0, 0, 0])
+        && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
 }
 
 /// The cache entries of a plan and of its answers, which is what the engine's own planes are cut by.
@@ -270,7 +273,7 @@ fn seat_plan(capacity: usize, (plan, answers): (&[Role], &[Role])) -> NanoSeatPl
     NanoSeatPlan {
         capacity,
         verification: false,
-        half_prompt: answers.iter().any(rounds_a_prompt),
+        coded_prompt: answers.iter().any(codes_a_prompt),
         requested: cache_entries(plan),
         effective: cache_entries(answers),
     }
@@ -668,6 +671,27 @@ impl StepEngine for CudaNanoEngine {
 
     fn step_headless(&mut self, rows: &[StepRow], _per_seat: usize) -> Result<(), EngineError> {
         self.run(rows, false, true)
+    }
+
+    /// The rows of a block where they pass the host's chunk. A row's bits do not depend on the block it runs in, so the
+    /// pieces of a run need no cut of their own.
+    fn wide_pass_rows(&self) -> Option<usize> {
+        let rows = self.session.block_rows();
+        (rows > placement::NVIDIA_LONGEST_PROMPT_PASS as usize).then_some(rows)
+    }
+
+    /// The block's scratch is the seat's from the load on.
+    fn runs_wide_runs(&self) -> bool {
+        true
+    }
+
+    fn step_wide(
+        &mut self,
+        rows: &[StepRow],
+        _pieces: &[usize],
+        headless: bool,
+    ) -> Result<(), EngineError> {
+        self.run(rows, !headless, true)
     }
 
     fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {

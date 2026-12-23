@@ -24,7 +24,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
-pub(super) use block::{PromptShape, Rounding, work as block_work};
+pub(super) use block::{PromptShape, RowCoding, work as block_work};
 #[path = "nano_handoff.rs"]
 mod handoff;
 use handoff::RouterHandoff;
@@ -44,10 +44,10 @@ struct Product {
     code: u32,
     /// Whether it is an up projection, whose activation is stored.
     up: bool,
-    /// The prompt-block programs. The logits have none, nor has a matrix with FP16 ones.
+    /// The prompt-block programs. The logits have none, nor has a matrix with coded ones.
     block: Option<block::Programs>,
-    /// The prompt-block programs over FP16 rows, where the plan asks for them and the matrix has them.
-    half: Option<block::Halves>,
+    /// The prompt-block programs over rows of codes, where the plan asks for them and the matrix has them.
+    coded: Option<block::CodedPrograms>,
 }
 
 /// Matrices that read one input and write one behind another.
@@ -372,8 +372,8 @@ pub struct NanoFeedForward {
 const FLOAT32: u32 = 0;
 const BF16: u32 = 30;
 
-/// Whether the FP16 programs read a matrix of this encoding: `Q8_0`.
-const fn reads_halves(code: u32) -> bool {
+/// Whether the INT8 programs read a matrix of this encoding: `Q8_0`.
+const fn reads_codes(code: u32) -> bool {
     code == 8
 }
 
@@ -418,12 +418,12 @@ impl NanoFeedForward {
         let arena_bytes = arenas.buffers[0].len();
         let mut tables = BTreeMap::new();
         let mut programs = BTreeMap::new();
-        let mut halves = BTreeMap::new();
+        let mut coded = BTreeMap::new();
         let mut blocks = BTreeMap::new();
         let mut projections = BTreeMap::new();
         let mut largest = SHORTCUT_AT + ROW_BYTES;
-        // `half` is whether the plan lets the matrix read FP16 rows in a prompt block.
-        let mut product = |name: String, up: bool, half: bool| -> Result<Product, EngineError> {
+        // `codes` is whether the plan lets the matrix read rows of codes in a prompt block.
+        let mut product = |name: String, up: bool, codes: bool| -> Result<Product, EngineError> {
             let t = manifest
                 .tensors
                 .iter()
@@ -481,16 +481,17 @@ impl NanoFeedForward {
                 None
             };
             let shape = [code, cols as u32, rows as u32];
-            let half = if half && reads_halves(code) {
+            let coded = if codes && reads_codes(code) {
                 let class = (cols, up);
-                if let std::collections::btree_map::Entry::Vacant(slot) = halves.entry(class) {
-                    slot.insert(block::halves(card, target, &modules, cols as u32, up)?);
+                if let std::collections::btree_map::Entry::Vacant(slot) = coded.entry(class) {
+                    let columns = cols as u32;
+                    slot.insert(block::coded_programs(card, target, &modules, columns, up)?);
                 }
-                halves.get(&class).cloned()
+                coded.get(&class).cloned()
             } else {
                 None
             };
-            let block = if name == "output.weight" || half.is_some() {
+            let block = if name == "output.weight" || coded.is_some() {
                 None
             } else {
                 // A program's text depends on the row count only below eight rows.
@@ -511,7 +512,7 @@ impl NanoFeedForward {
                 code,
                 up,
                 block,
-                half,
+                coded,
             })
         };
 
@@ -548,7 +549,7 @@ impl NanoFeedForward {
                     } else {
                         format!("blk.{id}.{name}.weight")
                     };
-                    let m = product(key, false, prompt.half && block::rounds(name))?;
+                    let m = product(key, false, prompt.coded && block::codes(name))?;
                     count = count
                         .checked_add(m.rows as usize)
                         .ok_or("Nano output overflow")?;
@@ -604,16 +605,16 @@ impl NanoFeedForward {
                 _ => return Err("unknown Nano feed-forward kind".into()),
             };
             let names = ["up", "down"].map(|way| format!("blk.{id}.ffn_{way}{suffix}.weight"));
-            // The activation between them has one format, so both read FP16 rows or neither does.
-            let half = prompt.half
+            // The activation between them has one format, so both read codes or neither does.
+            let codes = prompt.coded
                 && names.iter().all(|name| {
                     let tensor = manifest.tensors.iter().find(|t| &t.name == name);
                     let shape = tensor.and_then(|t| t.nano_row_geometry().ok());
-                    shape.is_some_and(|g| reads_halves(g.ggml_type))
+                    shape.is_some_and(|g| reads_codes(g.ggml_type))
                 });
             let [up, down] = names;
-            let up = product(up, true, half)?;
-            let down = product(down, false, half)?;
+            let up = product(up, true, codes)?;
+            let down = product(down, false, codes)?;
             if [up.columns, up.rows, down.columns, down.rows]
                 != [WIDTH as u32, mid, mid, WIDTH as u32]
             {

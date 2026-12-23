@@ -4085,6 +4085,15 @@ impl Event {
         })
     }
 
+    /// Makes later work on the default stream wait for this event.
+    pub fn hold_default(&self) -> Result<(), DriverError> {
+        self.card.bind()?;
+        // SAFETY: a live event of this card's context, whose default stream the null handle names.
+        self.card.driver.check("cuStreamWaitEvent", unsafe {
+            (self.card.driver.entries.stream_wait_event)(std::ptr::null_mut(), self.handle, 0)
+        })
+    }
+
     pub fn synchronize(&self) -> Result<(), DriverError> {
         self.card.bind()?;
         // SAFETY: live event.

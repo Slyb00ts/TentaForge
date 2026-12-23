@@ -79,6 +79,36 @@ pub(crate) fn emit_exp(k: &mut KernelBuilder, t: crate::emitter::Reg) -> crate::
     e
 }
 
+/// [`emit_exp`] of a number, in plain additions and products: the turns come out of the sum with `3 * 2^22`, whose last
+/// bits they are, so no conversion runs. A number has the bits of [`exp_reference`]. A NaN does not stay one, so only a
+/// caller whose next product keeps it may ask here.
+pub(crate) fn emit_exp_of_number(
+    k: &mut KernelBuilder,
+    t: crate::emitter::Reg,
+) -> crate::emitter::Reg {
+    let [c, turns, r, p, e] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let bits = k.reg(RegClass::B32);
+    let shift = 12_582_912_f32.to_bits();
+    k.line(format!("min.f32 {c}, {t}, 0f{CLAMP_HIGH:08X};"));
+    k.line(format!("max.f32 {c}, {c}, 0f{CLAMP_LOW:08X};"));
+    k.line(format!("mul.rn.f32 {turns}, {c}, 0f{LOG2E:08X};"));
+    k.line(format!("add.rn.f32 {turns}, {turns}, 0f{shift:08X};"));
+    k.line(format!("mov.b32 {bits}, {turns};"));
+    k.line(format!("sub.rn.f32 {turns}, {turns}, 0f{shift:08X};"));
+    k.line(format!("neg.f32 {e}, {turns};"));
+    k.line(format!("fma.rn.f32 {r}, {e}, 0f{LN2_HI:08X}, {c};"));
+    k.line(format!("fma.rn.f32 {r}, {e}, 0f{LN2_LO:08X}, {r};"));
+    k.line(format!("mov.b32 {p}, 0f{:08X};", TAYLOR[0]));
+    for coefficient in &TAYLOR[1..] {
+        k.line(format!("fma.rn.f32 {p}, {p}, {r}, 0f{coefficient:08X};"));
+    }
+    k.line(format!("add.u32 {bits}, {bits}, 127;"));
+    k.line(format!("shl.b32 {bits}, {bits}, 23;"));
+    k.line(format!("mov.b32 {e}, {bits};"));
+    k.line(format!("mul.rn.f32 {e}, {p}, {e};"));
+    e
+}
+
 /// Taylor-like series coefficients of `ln(1 + f) = 2 s (1 + z/3 + z^2/5 + ...)`, `s = f / (2 + f)`, `z = s^2`,
 /// highest degree first: 1/11, 1/9, 1/7, 1/5, 1/3, 1.
 const LN_SERIES: [u32; 6] = [

@@ -407,8 +407,15 @@ impl NanoOperators {
         Ok(())
     }
 
-    /// `queue_feed_forward` for a prompt block. The coordinator runs the shared branch while the host picks
-    /// the experts of every row and packs them by matrix.
+    /// Queue the router of a routed layer's block, whose rows are there before its attention operator. The host then
+    /// chooses the experts while the coordinator runs that operator and the shared branch.
+    fn queue_router_rows(&mut self, id: usize, tokens: usize) -> Result<(), EngineError> {
+        self.products
+            .score_rows(id, tokens, !self.experts.coded(id))
+    }
+
+    /// `queue_feed_forward` for a prompt block whose router is queued. The coordinator runs the shared branch while the
+    /// host picks the experts of every row and packs them by matrix.
     fn queue_feed_forward_rows(&mut self, id: usize, tokens: usize) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano branch block");
         match nemochonk_branches(id).ok_or_else(invalid)?.1 {
@@ -420,13 +427,13 @@ impl NanoOperators {
             _ => return Err(invalid()),
         }
         let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
-        let half = self.experts.half(id);
-        let (routes, host) = self.products.route_rows(id, tokens, !half, bias)?;
+        let coded = self.experts.coded(id);
+        let (routes, host) = self.products.route_rows(id, tokens, bias)?;
         let (routes, weights): (Vec<_>, Vec<_>) = routes.into_iter().unzip();
         let [target, latents] = self.products.reduction(tokens)?;
-        let latent = if half {
-            let (plane, rounding) = self.products.latents(tokens)?.ok_or_else(invalid)?;
-            Latents::Card(plane, rounding)
+        let latent = if coded {
+            let (plane, coding) = self.products.latents(tokens)?.ok_or_else(invalid)?;
+            Latents::Card(plane, coding)
         } else {
             Latents::Host(host.ok_or_else(invalid)?)
         };

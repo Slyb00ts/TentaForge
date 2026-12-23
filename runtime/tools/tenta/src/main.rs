@@ -2602,7 +2602,11 @@ fn one_budget_seat_records(
     shape: &tenta_serving::plugin::ModelShapeRepr,
     granule: u64,
 ) -> io::Result<u64> {
-    if one_budget && nano_budget(backend, shape) && granule != 0 {
+    if nano_budget(backend, shape) && granule != 0 {
+        // a one-shot command cuts a pool of positions, beside which the engine prices the state in its working set
+        if !one_budget {
+            return Ok(0);
+        }
         return backend::stated_seat_records(backend, shape, verifies, granule)
             .ok_or_else(|| io::Error::other("the Nano state record price is missing"));
     }
@@ -22441,6 +22445,11 @@ fn precision_of(
             });
         }
     }
+    // `bench` and `gate` of a model that is served only over a cache the operator names take that word too
+    let takes = takes
+        || (matches!(arguments.command, Command::Bench | Command::GateServing)
+            && arguments.backend.takes_precision()
+            && precision::cache_must_be_named(&classes));
     let mut resolved = precision::resolve(
         &options_of(arguments, models),
         &classes,
@@ -32937,6 +32946,11 @@ mod ",
             price
         );
         assert!(one_budget_seat_records(true, false, backend, &shape, 0).is_err());
+        // a one-shot command's pool of positions, whose state is a part of the working set
+        assert_eq!(
+            one_budget_seat_records(false, false, backend, &shape, 16384).unwrap(),
+            0
+        );
         assert!(!offered_a_store_below(
             backend,
             true,

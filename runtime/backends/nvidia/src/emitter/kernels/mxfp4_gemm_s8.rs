@@ -219,7 +219,7 @@ pub fn decode_launch_config_pieces(
 }
 
 /// The four `s8` registers of the lookup tables: magnitudes 0..3, 4..7, and their negations, as `prmt` sources.
-fn int8_tables(k: &mut KernelBuilder) -> [Reg; 4] {
+pub(super) fn int8_tables(k: &mut KernelBuilder) -> [Reg; 4] {
     let tables = [
         k.reg(RegClass::B32),
         k.reg(RegClass::B32),
@@ -272,7 +272,7 @@ fn decode(
 }
 
 /// The two `prmt` sources of [`decode_paired`]'s sign masks: byte 0 of the pair is 0, byte 4 is 0xff.
-fn mask_sources(k: &mut KernelBuilder) -> [Reg; 2] {
+pub(super) fn mask_sources(k: &mut KernelBuilder) -> [Reg; 2] {
     let (zero, ones) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
     k.line(format!("mov.b32 {zero}, 0;"));
     k.line(format!("mov.b32 {ones}, 255;"));
@@ -282,7 +282,7 @@ fn mask_sources(k: &mut KernelBuilder) -> [Reg; 2] {
 /// The two `s8` registers of the eight E2M1 nibbles of `word` in nibble order (nibbles 0..3, then 4..7), each as
 /// twice its value: the magnitudes looked up with `prmt` straight from the nibbles, the sign of each selecting the
 /// negated table through a byte mask that a second `prmt` makes of the sign bits.
-fn decode_paired(
+pub(super) fn decode_paired(
     k: &mut KernelBuilder,
     word: Reg,
     tables: &[Reg; 4],
@@ -318,7 +318,7 @@ fn decode_paired(
 }
 
 /// The f32 `2^(e-127)` of an E8M0 byte in `byte`: 0 is `2^-127`, 255 is NaN.
-fn scale_factor(k: &mut KernelBuilder, byte: Reg) -> Reg {
+pub(super) fn scale_factor(k: &mut KernelBuilder, byte: Reg) -> Reg {
     let bits = k.reg(RegClass::B32);
     let (zero, nan) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
     let factor = k.reg(RegClass::F32);

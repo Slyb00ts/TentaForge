@@ -1851,10 +1851,17 @@ pub(crate) fn declared_cache_goes_with_prompt(models: &[ModelClass]) -> bool {
     declared_lineage(models).is_some_and(|lineage| lineage.cache_with_prompt)
 }
 
+/// **Whether a model is served only over the cache its operator names**: NemoChonk Nano's FP8 keys and values.
+pub(crate) fn cache_must_be_named(models: &[ModelClass]) -> bool {
+    models
+        .iter()
+        .any(|m| m.kind == tenta_serving::ResidentProfileKind::NemoChonkNano)
+}
+
 /// **Resolves the options against the models a process serves.**
 ///
-/// `takes_precision` is false for every command but `serve`, `run` and a `quality` with a precision word (and for a backend that
-/// computes only the exact path): those resolve to the exact path, and an option written for them
+/// `takes_precision` is false for every command but `serve`, `run`, a `quality` with a precision word and a `bench` or `gate` of a
+/// model whose cache must be named ([`cache_must_be_named`]), and for a backend that computes only the exact path: those resolve to the exact path, and an option written for them
 /// is refused rather than ignored. `--activation-storage` is the exception: it is a graph model's option, judged at each graph's
 /// load (a `half` no backend computes there is refused by name), and a command or a model that loads no graph has nothing it
 /// reaches, as `--help` says. A lossy prompt or decode part asked for a model whose products
@@ -2012,11 +2019,7 @@ pub(crate) fn resolve(
     }
     // ADR-0050 requires a matching explicit request for Nano. A preferred
     // release cache cannot pin the target's stored key and value codes.
-    if models
-        .iter()
-        .any(|m| m.kind == tenta_serving::ResidentProfileKind::NemoChonkNano)
-        && resolved.kv_cache != (KvCache::Fp8, Chooser::Option)
-    {
+    if cache_must_be_named(models) && resolved.kv_cache != (KvCache::Fp8, Chooser::Option) {
         return Err(
             "NemoChonk Nano requires an explicit FP8 E4M3 cache request. Use --kv-cache fp8"
                 .to_owned(),
@@ -2050,7 +2053,7 @@ pub(crate) fn resolve(
     if cache_alone
         && (!matches!(
             resolved.prompt.0,
-            Prompt::Exact | Prompt::Bf16 | Prompt::Fp16
+            Prompt::Exact | Prompt::Bf16 | Prompt::Fp16 | Prompt::Q8
         ) || !matches!(resolved.decode.0, Decode::Exact | Decode::Q8Copy))
     {
         return Err("this backend computes the FP8 (E4M3) key/value cache alone: \

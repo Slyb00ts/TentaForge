@@ -9,8 +9,9 @@ use super::super::{NanoArenas, error};
 use super::{Gains, MODEL, NanoOperators, Update, debit, residual, row_fits};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::block::{
-    nano_convolution_rows, nano_convolution_rows_grid, nano_delta_rows, nano_delta_rows_grid,
-    nano_gate_rows, nano_gate_rows_grid, nano_rates_rows, nano_rates_rows_grid,
+    nano_gate_rows, nano_gate_rows_grid, nano_gate_single, nano_gate_single_grid,
+    nano_history_rows, nano_history_rows_grid, nano_rates_rows, nano_rates_rows_grid,
+    nano_recurrence_rows, nano_recurrence_rows_grid,
 };
 use crate::emitter::kernels::nemochonk::{
     nano_convolution, nano_convolution_grid, nano_delta_f32, nano_delta_grid, nano_gate,
@@ -50,10 +51,12 @@ pub(super) struct Recurrence {
     rates: Arc<LoadedKernel>,
     delta: Arc<LoadedKernel>,
     gate: Arc<LoadedKernel>,
-    conv_rows: Arc<LoadedKernel>,
     rates_rows: Arc<LoadedKernel>,
-    delta_rows: Arc<LoadedKernel>,
+    state_rows: Arc<LoadedKernel>,
+    history_rows: Arc<LoadedKernel>,
+    /// The gate of a block, in binary32 where the plan coded the prompt.
     gate_rows: Arc<LoadedKernel>,
+    coded: bool,
     work: DeviceBuffer,
 }
 
@@ -122,10 +125,15 @@ impl Recurrence {
         let rates = load(nano_rates(target))?;
         let delta = load(nano_delta_f32(target, GDP_HEADS as u32))?;
         let gate = load(nano_gate(target))?;
-        let conv_rows = load(nano_convolution_rows(target))?;
         let rates_rows = load(nano_rates_rows(target))?;
-        let delta_rows = load(nano_delta_rows(target))?;
-        let gate_rows = load(nano_gate_rows(target))?;
+        let state_rows = load(nano_recurrence_rows(target))?;
+        let history_rows = load(nano_history_rows(target))?;
+        let coded = weights.prompt().coded;
+        let gate_rows = load(if coded {
+            nano_gate_single(target)
+        } else {
+            nano_gate_rows(target)
+        })?;
         let work = card.alloc(WORK)?;
         work.view(TOKEN, constants.len())?.write(&constants)?;
         Ok(Self {
@@ -134,10 +142,11 @@ impl Recurrence {
             rates,
             delta,
             gate,
-            conv_rows,
             rates_rows,
-            delta_rows,
+            state_rows,
+            history_rows,
             gate_rows,
+            coded,
             work,
         })
     }
@@ -286,29 +295,34 @@ impl NanoOperators {
         let norm = r.work.view(layer.gains + SCALES, RESULT)?;
         self.failed = true;
         let b = self.products.stage_gdp_rows(id, tokens)?;
+        // The planes are read until the last result is written, so the results take the place of the consumed input.
+        let result = b.mixed.part(0, b.result.len())?;
         let rate_grid =
             nano_rates_rows_grid(tokens, [b.projected.len(), scales.len(), b.rates.len()])
                 .ok_or_else(invalid)?;
-        let conv_grid = nano_convolution_rows_grid(
+        let state_grid = nano_recurrence_rows_grid(
             tokens,
-            [b.qkv.len(), w.len(), history.len(), b.mixed.len()],
+            [
+                b.qkv.len(),
+                w.len(),
+                history.len(),
+                b.rates.len(),
+                matrix.len(),
+                result.len(),
+            ],
         )
+        // Its loads and stores of four values need the state there.
+        .filter(|_| matrix.address().is_multiple_of(16))
         .ok_or_else(invalid)?;
-        let delta_grid = nano_delta_rows_grid(
-            tokens,
-            [b.mixed.len(), b.rates.len(), matrix.len(), b.result.len()],
-        )
-        .filter(|_| {
-            // Its loads and stores of four values need them there.
-            let views = [&b.mixed, &matrix];
-            views.iter().all(|v| v.address().is_multiple_of(16))
-        })
-        .ok_or_else(invalid)?;
-        let gate_grid = nano_gate_rows_grid(
-            tokens,
-            [b.result.len(), b.gate.len(), norm.len(), b.gated.len()],
-        )
-        .ok_or_else(invalid)?;
+        let history_grid =
+            nano_history_rows_grid(tokens, [b.qkv.len(), history.len()]).ok_or_else(invalid)?;
+        let gate_bytes = [result.len(), b.gate.len(), norm.len(), b.gated.len()];
+        let gate_grid = if r.coded {
+            nano_gate_single_grid(tokens, gate_bytes)
+        } else {
+            nano_gate_rows_grid(tokens, gate_bytes)
+        };
+        let gate_grid = gate_grid.ok_or_else(invalid)?;
         r.rates_rows
             .launch(
                 &rate_grid,
@@ -321,44 +335,31 @@ impl NanoOperators {
                 None,
             )
             .map_err(error)?;
-        r.conv_rows
+        r.state_rows
             .launch(
-                &conv_grid,
+                &state_grid,
                 &[
                     Arg::View(&b.qkv),
                     Arg::View(&w),
                     Arg::View(&history),
-                    Arg::View(&b.mixed),
-                    count,
-                ],
-                None,
-            )
-            .map_err(error)?;
-        r.delta_rows
-            .launch(
-                &delta_grid,
-                &[
-                    Arg::View(&b.mixed),
                     Arg::View(&b.rates),
                     Arg::View(&matrix),
-                    Arg::View(&b.result),
+                    Arg::View(&result),
                     count,
                 ],
                 None,
             )
             .map_err(error)?;
-        r.gate_rows
+        r.history_rows
             .launch(
-                &gate_grid,
-                &[
-                    Arg::View(&b.result),
-                    Arg::View(&b.gate),
-                    Arg::View(&norm),
-                    Arg::View(&b.gated),
-                ],
+                &history_grid,
+                &[Arg::View(&b.qkv), Arg::View(&history), count],
                 None,
             )
             .map_err(error)?;
+        let mut args = [&result, &b.gate, &norm, &b.gated].map(Arg::View).to_vec();
+        args.extend(r.coded.then_some(count));
+        r.gate_rows.launch(&gate_grid, &args, None).map_err(error)?;
         let at = self.products.finish_gdp_rows(id, tokens)?;
         Ok(Update { at, extra: None })
     }

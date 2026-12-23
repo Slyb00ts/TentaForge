@@ -382,6 +382,12 @@ impl NanoSession {
         !self.failed && self.saved.is_none() && count > 0 && count <= self.capacity - self.position
     }
 
+    /// The most rows of a prompt that run as one block.
+    #[must_use]
+    pub fn block_rows(&self) -> usize {
+        self.ops.weights.prompt().rows
+    }
+
     /// Consume consecutive prompt tokens. Only the final cut leaves scores,
     /// when requested. A failed submission fences the seat.
     ///
@@ -400,7 +406,7 @@ impl NanoSession {
         let end = start + tokens.len();
         // Rows may select disjoint experts. A cached seat runs those that its
         // slots cannot hold together in turns, so no slot count cuts a block.
-        let width = self.ops.weights.prompt().rows;
+        let width = self.block_rows();
         let cuts = tenta_schedule::nemochonk::prompt_cuts(start..end, width).ok_or_else(invalid)?;
         for cut in cuts.flat_map(super::context::split_selection) {
             let slice = &tokens[cut.start - start..cut.end - start];
@@ -417,7 +423,7 @@ impl NanoSession {
     /// alone takes the decode road, unless the prompt has arithmetic of its own.
     fn prompt_slice(&mut self, tokens: &[u32], scores: bool) -> Result<(), EngineError> {
         if let [token] = *tokens
-            && !self.ops.weights.prompt().half
+            && !self.ops.weights.prompt().coded
         {
             return self.evaluate(token as usize, scores);
         }
@@ -428,6 +434,9 @@ impl NanoSession {
         for id in 0..MODEL.layers {
             let (sparse, branch) = nemochonk_branches(id).ok_or_else(invalid)?;
             self.ops.advance((id, false), |ops| {
+                if branch == 2 {
+                    ops.queue_router_rows(id, rows)?;
+                }
                 if sparse {
                     self.cache.attend_rows(ops, id, self.position, rows)
                 } else {

@@ -166,14 +166,14 @@ impl NanoArenaUpload {
             .map_err(error)
     }
 
-    /// Seal the weights. `half` is the plan's choice of the prompt arithmetic.
-    fn finish(self, half: bool) -> Result<NanoArenas, EngineError> {
+    /// Seal the weights. `coded` is the plan's choice of the prompt arithmetic.
+    fn finish(self, coded: bool) -> Result<NanoArenas, EngineError> {
         let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
         for buffer in &buffers {
             buffer.card().synchronize()?;
         }
         Ok(NanoArenas {
-            prompt: PromptShape::of(experts.is_some(), half),
+            prompt: PromptShape::of(experts.is_some(), coded),
             layout,
             buffers,
             experts,
@@ -326,13 +326,13 @@ mod tests {
             effective: modes.to_vec(),
             capacity,
             verification: true,
-            half_prompt: false,
+            coded_prompt: false,
         }
     }
 
     /// The figures are those of the measured 182-slot run, except that the
-    /// metadata now stays on the card, the page tables carry their bound and
-    /// the prompt blocks have the width of a whole target's.
+    /// metadata now stays on the card, the page tables carry their bound, a
+    /// prompt block has the exact products' 256 rows and the card picks the token.
     #[test]
     #[ignore = "reads the retained Nano Q3 target"]
     fn a_cached_target_is_priced_to_the_byte_and_refused_one_short() {
@@ -355,7 +355,7 @@ mod tests {
         };
         let price = |slots, card: &CardInfo, limit, host| seen(1, slots, card, limit, host);
         let (device, host) = price(182, &card, u64::MAX, u64::MAX).unwrap();
-        assert_eq!((device, host), (20_784_873_472, 45_523_308_540));
+        assert_eq!((device, host), (20_868_759_552, 45_527_781_372));
         assert_eq!(price(182, &card, device, host).unwrap(), (device, host));
         assert!(price(182, &card, device - 1, host).is_err());
         assert!(price(182, &card, device, host - 1).is_err());
@@ -466,9 +466,9 @@ use tenta_execution_artifact::ExecutionManifest;
 pub struct NanoSeatPlan {
     pub capacity: usize,
     pub verification: bool,
-    /// Whether the linear projections of a prompt read FP16 activations (ADR-0050 amendment of 2026-12-22). The rows
+    /// Whether the linear projections of a prompt read INT8 activations (ADR-0050 amendment of 2026-12-22). The rows
     /// of a decode step never do.
-    pub half_prompt: bool,
+    pub coded_prompt: bool,
     pub requested: Vec<PrecisionRoleRepr>,
     pub effective: Vec<PrecisionRoleRepr>,
 }
@@ -476,7 +476,7 @@ pub struct NanoSeatPlan {
 impl NanoSeatPlan {
     /// Host bytes that the seat registers with the card.
     pub(crate) const fn registered_bytes(&self) -> u64 {
-        handoff_bytes(PromptShape::of(false, self.half_prompt).rows) as u64
+        handoff_bytes(PromptShape::of(false, self.coded_prompt).rows) as u64
     }
 
     /// Estimate per-rank device bytes and host vector and sparse workspace bytes for this target and seat.
@@ -498,7 +498,7 @@ impl NanoSeatPlan {
             self.capacity,
             self.verification,
             (&self.requested, &self.effective),
-            PromptShape::of(false, self.half_prompt),
+            PromptShape::of(false, self.coded_prompt),
         )?;
         let charges = limits
             .iter()
@@ -599,7 +599,7 @@ impl NanoCachedPlan {
             });
         }
         let placement = CachedArenaLayout::new(total, intervals, self.slots)?;
-        let handoff = handoff_bytes(PromptShape::of(true, self.seat.half_prompt).rows) as u64;
+        let handoff = handoff_bytes(PromptShape::of(true, self.seat.coded_prompt).rows) as u64;
         let banks = || {
             let banks = placement.banks.iter().map(|bank| bank.length);
             banks.chain([handoff])
@@ -620,7 +620,7 @@ impl NanoCachedPlan {
             self.seat.capacity,
             self.seat.verification,
             (&self.seat.requested, &self.seat.effective),
-            PromptShape::of(true, self.seat.half_prompt),
+            PromptShape::of(true, self.seat.coded_prompt),
         )?;
         let charge = remaining
             .0
@@ -692,7 +692,7 @@ impl NanoTargetUpload {
                     plan.capacity,
                     plan.verification,
                     (&plan.requested, &plan.effective),
-                    PromptShape::of(false, plan.half_prompt),
+                    PromptShape::of(false, plan.coded_prompt),
                 )?;
                 let mut buffers = Vec::with_capacity(cards.len());
                 for (card, &length) in cards.iter().zip(sizes) {
@@ -763,7 +763,7 @@ impl NanoTargetUpload {
         if manifest.content_address().map_err(error)? != self.upload.address {
             return Err("wrong Nano target seal address".into());
         }
-        let weights = Arc::new(self.upload.finish(self.plan.half_prompt)?);
+        let weights = Arc::new(self.upload.finish(self.plan.coded_prompt)?);
         let (session, left, host) = NanoSession::bind(
             weights,
             manifest,
