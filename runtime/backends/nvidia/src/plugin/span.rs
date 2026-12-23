@@ -4221,6 +4221,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Encoder(engine) => engine.card().reported_free().ok(),
             // the post-norm encoder maps no pool either
             Self::PostNorm(engine) => engine.card().reported_free().ok(),
+            Self::Nano(engine) => StepEngine::card_free_now(&**engine),
             _ => None,
         }
     }

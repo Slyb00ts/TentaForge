@@ -4,6 +4,7 @@
 // Example: let rows = experts.run(layer, &selection, &latent)?;
 // =============================================================================
 
+use super::tables::{LaneTable, LaneTables};
 use super::{
     NanoArenas,
     products::{PromptShape, RowCoding},
@@ -13,7 +14,7 @@ use crate::driver::{
 };
 use crate::emitter::kernels::nano_prefill::experts::{
     Matrices, TILE, expert_tiles, shares_tiles, side_by_side, tile_descriptors, tile_header,
-    tile_table_aligned, tile_views,
+    tile_views,
 };
 use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
@@ -36,7 +37,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
-use tenta_quant::NumericRegistry;
 use tenta_tensor_parallel::nemochonk::{ExpertJob, expert_dispatch};
 use tenta_tensor_parallel::partition::floor_partition;
 
@@ -91,7 +91,7 @@ struct Bank {
     tiles: Option<Arc<LoadedKernel>>,
     /// The prompt block's program over rows of codes, in both banks of a layer or in none.
     coded: Option<Coded>,
-    table: Option<Arc<DeviceBuffer>>,
+    table: Option<LaneTable>,
 }
 
 /// A program over rows of codes, the weights that it reads and what it stores.
@@ -191,8 +191,10 @@ impl Bank {
             Arg::U32(extent),
         ];
         let tabled = self.coded.as_ref().is_none_or(|c| c.weights.tabled());
-        if let Some(table) = self.table.as_ref().filter(|_| tabled) {
-            args.push(Arg::Ptr(table));
+        let table = self.table.as_ref().filter(|_| tabled);
+        let table = table.map(LaneTable::view).transpose()?;
+        if let Some(table) = &table {
+            args.push(Arg::View(table));
         }
         function.launch(grid, &args, stream).map_err(super::error)
     }
@@ -500,13 +502,14 @@ fn price(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
 }
 
 impl NanoExperts {
-    pub fn bind(
+    pub(super) fn bind(
         arenas: Arc<NanoArenas>,
         manifest: &ExecutionManifest,
         allowances: &[u64],
+        tables: &[LaneTables],
     ) -> Result<(Self, Vec<u64>), EngineError> {
         if manifest.content_address().map_err(super::error)? != arenas.address
-            || allowances.len() != arenas.buffers.len()
+            || [allowances.len(), tables.len()] != [arenas.buffers.len(); 2]
         {
             return Err("unbound Nano experts".into());
         }
@@ -514,7 +517,6 @@ impl NanoExperts {
         let cache = Cache::bind(&arenas)?;
         let mut left = allowances.to_vec();
         let mut ranks = Vec::new();
-        let registry = NumericRegistry::with_standard_formats().map_err(super::error)?;
         let modules = ModuleMap::new();
         let cuts = floor_partition(512, left.len()).map_err(super::error)?;
         let prompt = arenas.prompt();
@@ -524,7 +526,6 @@ impl NanoExperts {
             let target = target_of(card)?;
             price(&mut left[rank], work(most))?;
             let mut layers = BTreeMap::new();
-            let mut tables = BTreeMap::new();
             for layer in 0..tenta_core_types::ModelShape::nemochonk_nano().layers {
                 if nemochonk_branches(layer).ok_or("missing Nano layer")?.1 != 2 {
                     continue;
@@ -542,7 +543,7 @@ impl NanoExperts {
                     let code = t.nano_row_geometry().map_err(super::error)?.ggml_type;
                     codes &= Int8Weights::of(code).is_some();
                 }
-                let mut bank = |up: bool| -> Result<Bank, EngineError> {
+                let bank = |up: bool| -> Result<Bank, EngineError> {
                     let (direction, rows, cols) = if up {
                         ("up", INNER, EXPERT_WIDTH)
                     } else {
@@ -622,23 +623,6 @@ impl NanoExperts {
                     } else {
                         None
                     };
-                    let table = if (12..=23).contains(&code) {
-                        if let std::collections::btree_map::Entry::Vacant(slot) = tables.entry(code)
-                        {
-                            let data = tenta_quant::packed_lanes::compile(&registry, code)
-                                .ok_or("missing Nano expert table")?;
-                            price(&mut left[rank], data.len())?;
-                            let buf = card.alloc(data.len())?;
-                            if shares_tiles(code) && !tile_table_aligned(code, buf.address()) {
-                                return Err("unaligned Nano expert lane table".into());
-                            }
-                            buf.write(&data)?;
-                            slot.insert(Arc::new(buf));
-                        }
-                        Some(Arc::clone(&tables[&code]))
-                    } else {
-                        None
-                    };
                     Ok(Bank {
                         target,
                         code,
@@ -650,7 +634,7 @@ impl NanoExperts {
                         function,
                         tiles,
                         coded,
-                        table,
+                        table: tables[rank].of(code)?,
                     })
                 };
                 layers.insert(layer, [bank(true)?, bank(false)?]);
@@ -780,7 +764,8 @@ impl NanoExperts {
                 let weights = arena.view(bank.offset, bank.bytes)?;
                 let mut args = [&weights, input, output].map(Arg::View).to_vec();
                 args.push(Arg::U32(width as u32));
-                args.extend(bank.table.as_deref().map(Arg::Ptr));
+                let table = bank.table.as_ref().map(LaneTable::view).transpose()?;
+                args.extend(table.as_ref().map(Arg::View));
                 bank.function
                     .launch(grid, &args, Some(stream))
                     .map_err(super::error)?;
@@ -993,9 +978,8 @@ impl NanoExperts {
                             Arg::View(&output),
                             Arg::U32(width as u32),
                         ];
-                        if let Some(table) = &bank.table {
-                            args.push(Arg::Ptr(table));
-                        }
+                        let table = bank.table.as_ref().map(LaneTable::view).transpose()?;
+                        args.extend(table.as_ref().map(Arg::View));
                         bank.function
                             .launch(grid, &args, None)
                             .map_err(super::error)

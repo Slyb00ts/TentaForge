@@ -267,16 +267,6 @@ pub(super) fn pack(
     })
 }
 
-/// IQ2 and IQ1 load pairs of words at byte 4224 plus eight times the code.
-/// IQ3 reads single words. MXFP4 has no lane table.
-pub(crate) fn tile_table_aligned(ggml: u32, address: u64) -> bool {
-    match ggml {
-        16 | 17 | 19 | 22 => address.is_multiple_of(8),
-        18 | 21 => address.is_multiple_of(4),
-        _ => false,
-    }
-}
-
 /// Whether the device addresses of the bank, the packet and the output are aligned for the program. The
 /// caller keeps the output apart from both sources.
 pub fn tile_views(ggml: u32, [weights, input, out]: [u64; 3]) -> bool {

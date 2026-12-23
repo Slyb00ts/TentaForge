@@ -7,10 +7,12 @@
 use super::super::{
     NanoArenas, error,
     products::{PromptShape, handoff_bytes},
+    tables,
 };
 use super::{MODEL, NanoOperators, context::SparseContext, picks::CardPicks};
 #[path = "nano_recorded.rs"]
 mod recorded;
+use crate::driver::Card;
 use crate::engine::EngineError;
 use crate::nano_sparse::prediction::host_scratch;
 use crate::nano_state::NanoState;
@@ -43,6 +45,11 @@ pub struct NanoSession {
 }
 
 impl NanoSession {
+    /// The card of the first rank.
+    pub(crate) fn card(&self) -> &Arc<Card> {
+        self.ops.weights.buffers[0].card()
+    }
+
     /// Remaining payload allowances after one serialized seat. Call only
     /// with the authenticated target manifest. Arena, code, non-sparse transient host
     /// copies and allocator metadata are priced separately by the caller.
@@ -57,7 +64,6 @@ impl NanoSession {
     ) -> Result<(Vec<u64>, u64), EngineError> {
         use super::{context, debit, gain, picks, recurrence};
         use crate::driver::CLASS_GRANULE;
-        use std::collections::BTreeSet;
         use tenta_tensor_parallel::nemochonk::sparse_backing;
 
         let ranks = device.len();
@@ -70,58 +76,29 @@ impl NanoSession {
             .ok_or("Nano sparse host budget exhausted")?;
         let planes = sparse_backing(capacity, 0, &vec![CLASS_GRANULE; ranks], precision, None)
             .map_err(error)?;
-        let mut left = device.to_vec();
-        let mut routed = BTreeSet::new();
-        let mut coordinator = BTreeSet::new();
-        let mut lookup = None;
         for t in &m.tensors {
-            let g = t.nano_row_geometry().map_err(error)?;
-            let code = g.ggml_type;
-            if gain(g.rows, &t.name) {
-                let bytes = g
+            let shape = t.nano_row_geometry().map_err(error)?;
+            if gain(shape.rows, &t.name) {
+                let bytes = shape
                     .rows
-                    .checked_mul(g.columns)
+                    .checked_mul(shape.columns)
                     .and_then(|n| n.checked_mul(4))
                     .ok_or_else(invalid)?;
                 host = host
                     .checked_sub(bytes)
                     .ok_or("Nano vector budget exhausted")?;
-            } else if t.name == "token_embd.weight" {
-                lookup = Some(code);
-            } else if (12..=23).contains(&code) {
-                if t.name.ends_with("_exps.weight") {
-                    routed.insert(code);
-                } else {
-                    coordinator.insert(code);
-                }
             }
         }
-        // Three independent map caches. A format shared between caches
-        // still needs one allocation in each.
-        let registry = tenta_quant::NumericRegistry::with_standard_formats().map_err(error)?;
-        let table = |code| {
-            tenta_quant::packed_lanes::compile(&registry, code)
-                .map(|v| v.len())
-                .ok_or_else(invalid)
-        };
-        let expert_maps = routed
-            .into_iter()
-            .map(table)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut left = device.to_vec();
         for (i, free) in left.iter_mut().enumerate() {
+            tables::debit(&tables::encodings(m, i)?, free)?;
             *free = planes[i].0.debit(*free).map_err(error)?;
             debit(free, context::scratch(capacity, i, ranks, prompt.lanes))?;
             debit(free, super::super::routed::work(prompt.rows))?;
-            for &bytes in &expert_maps {
-                debit(free, bytes)?;
-            }
         }
         let first = &mut left[0];
         debit(first, recurrence::WORK)?;
         debit(first, 4 * MODEL.hidden)?;
-        if lookup.ok_or_else(invalid)? == 12 {
-            debit(first, table(12)?)?;
-        }
         // The vocabulary projection has the widest combined input and
         // output of all groups in this profile.
         debit(first, 4 * (MODEL.hidden + MODEL.vocabulary))?;
@@ -129,9 +106,6 @@ impl NanoSession {
         debit(first, picks::WORK)?;
         if ranks == 1 {
             debit(first, recorded::WORK)?;
-        }
-        for code in coordinator {
-            debit(first, table(code)?)?;
         }
         *first = NanoGdpLayout::for_ranks(1)
             .map_err(error)?

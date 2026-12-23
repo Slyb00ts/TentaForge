@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::NanoArenas;
+use super::tables::{LaneTable, LaneTables};
 use crate::driver::CLASS_GRANULE;
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
@@ -15,7 +16,6 @@ use crate::nano_sparse::normalize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
-use tenta_quant::NumericRegistry;
 use tenta_schedule::nemochonk::expert_route;
 
 const WIDTH: usize = tenta_core_types::ModelShape::nemochonk_nano().hidden;
@@ -38,7 +38,7 @@ struct Product {
     function: Arc<LoadedKernel>,
     grid: LaunchConfig,
     rows: u32,
-    table: Option<Arc<DeviceBuffer>>,
+    table: Option<LaneTable>,
     start: usize,
     bytes: usize,
     columns: u32,
@@ -194,7 +194,7 @@ struct Job<'a> {
     grid: &'a LaunchConfig,
     weights: DeviceView<'a>,
     output: DeviceView<'a>,
-    table: Option<&'a DeviceBuffer>,
+    table: Option<DeviceView<'a>>,
     /// The weights of each further matrix, the launch row that it starts at and the output rows between the launch's rows
     /// and its own.
     further: Vec<(DeviceView<'a>, u32, u32)>,
@@ -245,7 +245,7 @@ impl<'a> Group<'a> {
                         grid: &launch.grid,
                         weights: weights(matrix)?,
                         output: scratch.view(place(row), place(last) - place(row))?,
-                        table: matrix.table.as_deref(),
+                        table: matrix.table.as_ref().map(LaneTable::view).transpose()?,
                         further,
                     });
                 }
@@ -255,7 +255,7 @@ impl<'a> Group<'a> {
                     grid: &matrix.grid,
                     weights: weights(matrix)?,
                     output: scratch.view(place(row), place(end) - place(row))?,
-                    table: matrix.table.as_deref(),
+                    table: matrix.table.as_ref().map(LaneTable::view).transpose()?,
                     further: Vec::new(),
                 }),
             }
@@ -281,7 +281,7 @@ impl<'a> Group<'a> {
                 Arg::View(&job.output),
                 Arg::U32(columns),
             ];
-            args.extend(job.table.map(Arg::Ptr));
+            args.extend(job.table.as_ref().map(Arg::View));
             for (weights, first, skip) in &job.further {
                 args.extend([Arg::View(weights), Arg::U32(*first), Arg::U32(*skip)]);
             }
@@ -382,10 +382,11 @@ impl NanoFeedForward {
     /// Resolve whole matrices from an authenticated target. Reject split or
     /// missing rows before any work can be submitted. Only the coordinator
     /// owns these projections, including the shared branch of a routed layer.
-    pub fn bind(
+    pub(super) fn bind(
         arenas: Arc<NanoArenas>,
         manifest: &ExecutionManifest,
         allowance: u64,
+        tables: &LaneTables,
     ) -> Result<(Self, u64), EngineError> {
         if manifest
             .content_address()
@@ -400,8 +401,6 @@ impl NanoFeedForward {
             .ok_or("missing Nano coordinator")?
             .card();
         let layout = &arenas.layout;
-        let registry =
-            NumericRegistry::with_standard_formats().map_err(|e| EngineError(e.to_string()))?;
         let prompt = arenas.prompt();
         let mut left = allowance
             .checked_sub((WORK_BYTES as u64).next_multiple_of(CLASS_GRANULE))
@@ -413,7 +412,6 @@ impl NanoFeedForward {
 
         let target = target_of(card)?;
         let arena_bytes = arenas.buffers[0].len();
-        let mut tables = BTreeMap::new();
         let mut programs = BTreeMap::new();
         let mut coded = BTreeMap::new();
         let mut blocks = BTreeMap::new();
@@ -460,23 +458,6 @@ impl NanoFeedForward {
             let function = modules
                 .load(card, &kernel.descriptor, &kernel.image)
                 .map_err(|e| EngineError(e.to_string()))?;
-            let table = if (12..=23).contains(&code) {
-                if let std::collections::btree_map::Entry::Vacant(slot) = tables.entry(code) {
-                    let data = tenta_quant::packed_lanes::compile(&registry, code)
-                        .ok_or("missing Nano lane map")?;
-                    left = left
-                        .checked_sub((data.len() as u64).next_multiple_of(CLASS_GRANULE))
-                        .ok_or("insufficient Nano table room")?;
-                    let buffer = card.alloc(data.len())?;
-                    buffer.write(&data)?;
-                    slot.insert(Arc::new(buffer));
-                }
-                Some(Arc::clone(
-                    tables.get(&code).ok_or("missing Nano lane table")?,
-                ))
-            } else {
-                None
-            };
             let shape = [code, cols as u32, rows as u32];
             let coded = if let Some(weights) = Int8Weights::of(code).filter(|_| codes) {
                 let class = (weights, cols, up);
@@ -502,7 +483,7 @@ impl NanoFeedForward {
                 function,
                 grid,
                 rows: rows as u32,
-                table,
+                table: tables.of(code)?,
                 start: host_size(start)?,
                 bytes: host_size(bytes)?,
                 columns: cols as u32,

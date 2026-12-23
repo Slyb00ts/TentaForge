@@ -6,6 +6,9 @@
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+mod grid_rows;
+pub use grid_rows::product_table;
+
 /// Physical GGUF block width in bytes, consumed by a warp per iteration.
 fn step(ggml: u32) -> Option<u32> {
     match ggml {
@@ -28,7 +31,8 @@ fn step(ggml: u32) -> Option<u32> {
 }
 
 /// A single contiguous matrix, possibly one already-selected expert.
-/// The activation and destination each carry a single FP32 vector.
+/// The activation and destination each carry a single FP32 vector. The types
+/// that index a grid take whole warps of [`grid_rows::ROWS`] rows.
 pub fn product_grid(ggml: u32, width: u32, rows: u32, bytes: u64) -> Option<LaunchConfig> {
     let group = if (12..=23).contains(&ggml) { 256 } else { 32 };
     let stride = (width / group).checked_mul(step(ggml)?)?;
@@ -36,15 +40,25 @@ pub fn product_grid(ggml: u32, width: u32, rows: u32, bytes: u64) -> Option<Laun
         || !width.is_multiple_of(group)
         || rows == 0
         || rows > i32::MAX as u32
+        || !rows.is_multiple_of(warp_rows(ggml))
         || u64::from(stride) * u64::from(rows) != bytes
     {
         return None;
     }
     Some(LaunchConfig {
-        grid: [rows, 1, 1],
+        grid: [rows / warp_rows(ggml), 1, 1],
         block: [32, 1, 1],
         dynamic_shared_bytes: 0,
     })
+}
+
+/// Rows that a warp of any form adds at once.
+const fn warp_rows(ggml: u32) -> u32 {
+    if grid_rows::reads(ggml) {
+        grid_rows::ROWS
+    } else {
+        1
+    }
 }
 
 /// The 32-value blocks one pass of a direct product reads before it adds.
@@ -141,7 +155,7 @@ impl Fetch {
     /// Whether the one-warp program of a type prefetches its rows, as the GB10 measured each: an eighth to a third less
     /// time for these, and up to a fifth more for the types with the most reads a byte, which wait on those instead.
     const fn pays(target: Target, ggml: u32) -> bool {
-        matches!(target, Target::Sm121a) && matches!(ggml, 8 | 12..=14 | 19 | 21 | 23 | 39)
+        matches!(target, Target::Sm121a) && matches!(ggml, 8 | 12..=14 | 23 | 39)
     }
 
     /// Ask for the start of a warp's rows of `bytes` at `w`, before the first turn.
@@ -533,241 +547,6 @@ fn q6_block(k: &mut KernelBuilder, w: Reg, x: Reg, lane: Reg, sum: Reg) {
     k.line(format!("add.u64 {x}, {x}, 1024;"));
 }
 
-// IQ3_S and IQ3_XXS keep four levels per grid index. A lane reads the same
-// column of all eight 32-value groups, so its index byte, sign field and
-// scale sit at fixed places. One round of loads takes every field of the
-// block and a second one the literal books. The fields, the integer and
-// FP32 products and the FMA order are the table program's.
-fn iq3_block(k: &mut KernelBuilder, ggml: u32, [w, x, book, lane, sum]: [Reg; 5]) {
-    let [quad, column, byte, bit, tmp, m] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [at, addr] = std::array::from_fn(|_| k.reg(RegClass::B64));
-    let [d, b, t] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let half = k.reg(RegClass::B16);
-    let p = k.reg(RegClass::Pred);
-    let a: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let q: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let s: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    k.line(format!("shr.u32 {quad}, {lane}, 2;"));
-    k.line(format!("and.b32 {column}, {lane}, 3;"));
-    k.line(format!("shr.u32 {byte}, {lane}, 3;"));
-    k.line(format!("and.b32 {bit}, {lane}, 7;"));
-    k.line(format!("ld.global.b16 {half}, [{w}];"));
-    k.line(format!("mad.wide.u32 {at}, {quad}, 1, {w};"));
-    for g in 0..8 {
-        k.line(format!("ld.global.f32 {}, [{x}+{}];", a[g], 128 * g));
-        k.line(format!("ld.global.u8 {}, [{at}+{}];", q[g], 2 + 8 * g));
-    }
-    // The level field of each group ends up in the low bits of its register.
-    let levels: [Reg; 8] = if ggml == 21 {
-        let high: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
-        let scales: [Reg; 2] = std::array::from_fn(|_| k.reg(RegClass::B32));
-        k.line(format!("mad.wide.u32 {at}, {byte}, 1, {w};"));
-        for (g, sign) in s.iter().enumerate() {
-            k.line(format!("ld.global.u8 {sign}, [{at}+{}];", 74 + 4 * g));
-        }
-        for (i, r) in high.iter().enumerate() {
-            k.line(format!("ld.global.u16 {r}, [{w}+{}];", 66 + 2 * i));
-        }
-        for (i, r) in scales.iter().enumerate() {
-            k.line(format!("ld.global.u16 {r}, [{w}+{}];", 106 + 2 * i));
-        }
-        k.line(format!("cvt.f32.f16 {d}, {half};"));
-        for (g, index) in q.iter().enumerate() {
-            k.line(format!("add.u32 {tmp}, {quad}, {};", g % 2 * 8));
-            k.line(format!("bfe.u32 {tmp}, {}, {tmp}, 1;", high[g / 2]));
-            k.line(format!("mad.lo.u32 {index}, {tmp}, 256, {index};"));
-        }
-        std::array::from_fn(|g| {
-            let level = k.reg(RegClass::B32);
-            let from = g % 4 * 4;
-            k.line(format!("bfe.u32 {level}, {}, {from}, 4;", scales[g / 4]));
-            level
-        })
-    } else {
-        // Seven bits per eight values select a sign mask, four a scale.
-        // The word is only aligned to two bytes.
-        let [low, top]: [[Reg; 8]; 2] =
-            std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::B16)));
-        for g in 0..8 {
-            k.line(format!("ld.global.b16 {}, [{w}+{}];", low[g], 66 + 4 * g));
-            k.line(format!("ld.global.b16 {}, [{w}+{}];", top[g], 68 + 4 * g));
-        }
-        k.line(format!("cvt.f32.f16 {d}, {half};"));
-        k.line(format!("mul.rn.f32 {d}, {d}, 0f3e800000;"));
-        k.line(format!("mul.lo.u32 {byte}, {byte}, 7;"));
-        std::array::from_fn(|g| {
-            let level = k.reg(RegClass::B32);
-            k.line(format!("mov.b32 {level}, {{{}, {}}};", low[g], top[g]));
-            k.line(format!("bfe.u32 {tmp}, {level}, {byte}, 7;"));
-            k.line(format!("mad.wide.u32 {addr}, {tmp}, 1, {book};"));
-            k.line(format!("ld.global.u8 {}, [{addr}+4096];", s[g]));
-            k.line(format!("shr.u32 {level}, {level}, 28;"));
-            level
-        })
-    };
-    for index in q {
-        k.line(format!("mad.lo.u32 {index}, {index}, 4, {column};"));
-        k.line(format!("mad.wide.u32 {addr}, {index}, 1, {book};"));
-        k.line(format!("ld.global.u8 {index}, [{addr}+4224];"));
-    }
-    for g in 0..8 {
-        k.line(format!("bfe.u32 {tmp}, {}, {bit}, 1;", s[g]));
-        k.line(format!("setp.ne.u32 {p}, {tmp}, 0;"));
-        k.line(format!("@{p} neg.s32 {}, {};", q[g], q[g]));
-        k.line(format!("mad.lo.u32 {m}, {}, 2, 1;", levels[g]));
-        k.line(format!("cvt.rn.f32.s32 {t}, {m};"));
-        k.line(format!("cvt.rn.f32.s32 {b}, {};", q[g]));
-        k.line(format!("mul.rn.f32 {b}, {b}, {t};"));
-        k.line(format!("mul.rn.f32 {b}, {b}, {d};"));
-        k.line(format!("fma.rn.f32 {sum}, {}, {b}, {sum};", a[g]));
-    }
-    k.line(format!("add.u64 {x}, {x}, 1024;"));
-}
-
-// IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S keep eight levels per grid index, so eight neighbouring lanes share
-// one. As in `iq3_block`, one round of loads takes every field of the block and a second one the literal
-// books. A weight is an odd multiplier times a level, 11 bits at most, times an eighth of the block's
-// factor. That is exact in FP32, so the order of its factors does not matter.
-fn iq2_block(k: &mut KernelBuilder, ggml: u32, [w, x, book, lane, sum]: [Reg; 5]) {
-    let [eighth, column, shift, tmp] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [at, entry, to] = std::array::from_fn(|_| k.reg(RegClass::B64));
-    let [d, b, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let half = k.reg(RegClass::B16);
-    let index: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let sign: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let level: [Reg; 8] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    k.line(format!("shr.u32 {eighth}, {lane}, 3;"));
-    k.line(format!("and.b32 {column}, {lane}, 7;"));
-    k.line(format!("mad.wide.u32 {entry}, {column}, 1, {book};"));
-    // The kind, bytes, first offset and group stride of an index.
-    let (kind, size, from, step) = match ggml {
-        16 => ("u8", 1, 2, 8),
-        17 => ("u16", 2, 2, 8),
-        _ => ("u8", 1, 2, 4),
-    };
-    k.line(format!("mad.wide.u32 {at}, {eighth}, {size}, {w};"));
-    k.line(format!("ld.global.b16 {half}, [{w}];"));
-    let a = block_inputs(k, x);
-    for (g, r) in index.iter().enumerate() {
-        k.line(format!("ld.global.{kind} {r}, [{at}+{}];", from + step * g));
-    }
-    // Eight bytes, one a group, as four words of two.
-    let bytes = |k: &mut KernelBuilder, from: usize| -> [Reg; 4] {
-        std::array::from_fn(|i| {
-            let pair = k.reg(RegClass::B32);
-            k.line(format!("ld.global.u16 {pair}, [{w}+{}];", from + 2 * i));
-            pair
-        })
-    };
-    // The sixteen columns of a lane's half share a four-bit level in IQ2_XS and IQ2_S.
-    let nibbles = |k: &mut KernelBuilder, words: [Reg; 4]| {
-        k.line(format!("shr.u32 {shift}, {lane}, 4;"));
-        k.line(format!("shl.b32 {shift}, {shift}, 2;"));
-        for word in words {
-            k.line(format!("shr.u32 {word}, {word}, {shift};"));
-        }
-        for (g, r) in level.iter().enumerate() {
-            k.line(format!("bfe.u32 {r}, {}, {}, 4;", words[g / 2], g % 2 * 8));
-        }
-    };
-    match ggml {
-        16 => {
-            // Seven bits per eight values select a sign mask, four per group a level. The word is only
-            // aligned to two bytes.
-            let [low, top]: [[Reg; 8]; 2] =
-                std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::B16)));
-            for g in 0..8 {
-                k.line(format!("ld.global.b16 {}, [{w}+{}];", low[g], 6 + 8 * g));
-                k.line(format!("ld.global.b16 {}, [{w}+{}];", top[g], 8 + 8 * g));
-            }
-            k.line(format!("mul.lo.u32 {shift}, {eighth}, 7;"));
-            for g in 0..8 {
-                k.line(format!("mov.b32 {}, {{{}, {}}};", level[g], low[g], top[g]));
-                k.line(format!("bfe.u32 {}, {}, {shift}, 7;", sign[g], level[g]));
-                k.line(format!("shr.u32 {}, {}, 28;", level[g], level[g]));
-            }
-        }
-        17 => {
-            let scales = bytes(k, 66);
-            nibbles(k, scales);
-            for (index, sign) in index.iter().zip(sign) {
-                k.line(format!("shr.u32 {sign}, {index}, 9;"));
-                k.line(format!("and.b32 {index}, {index}, 511;"));
-            }
-        }
-        22 => {
-            for (g, r) in sign.iter().enumerate() {
-                k.line(format!("ld.global.u8 {r}, [{at}+{}];", 34 + 4 * g));
-            }
-            let tops = bytes(k, 66);
-            let scales = bytes(k, 74);
-            k.line(format!("shl.b32 {shift}, {eighth}, 1;"));
-            for top in tops {
-                k.line(format!("shr.u32 {top}, {top}, {shift};"));
-            }
-            for (g, index) in index.iter().enumerate() {
-                k.line(format!("bfe.u32 {tmp}, {}, {}, 2;", tops[g / 2], g % 2 * 8));
-                k.line(format!("mad.lo.u32 {index}, {tmp}, 256, {index};"));
-            }
-            nibbles(k, scales);
-        }
-        _ => {
-            for (g, r) in sign.iter().enumerate() {
-                k.line(format!("ld.global.u16 {r}, [{w}+{}];", 34 + 2 * g));
-            }
-            k.line(format!("mul.lo.u32 {shift}, {eighth}, 3;"));
-            for g in 0..8 {
-                k.line(format!("bfe.u32 {tmp}, {}, {shift}, 3;", sign[g]));
-                k.line(format!(
-                    "mad.lo.u32 {}, {tmp}, 256, {};",
-                    index[g], index[g]
-                ));
-                k.line(format!("bfe.u32 {}, {}, 12, 3;", level[g], sign[g]));
-                k.line(format!("shr.u32 {}, {}, 15;", sign[g], sign[g]));
-            }
-        }
-    }
-    let signed = if ggml == 19 { "s8" } else { "u8" };
-    for index in index {
-        k.line(format!("mad.wide.u32 {to}, {index}, 8, {entry};"));
-        k.line(format!("ld.global.{signed} {index}, [{to}+4224];"));
-    }
-    if matches!(ggml, 16 | 17) {
-        for sign in sign {
-            k.line(format!("mad.wide.u32 {to}, {sign}, 1, {book};"));
-            k.line(format!("ld.global.u8 {sign}, [{to}+4096];"));
-        }
-    }
-    k.line(format!("cvt.f32.f16 {d}, {half};"));
-    k.line(format!("mul.rn.f32 {d}, {d}, 0f3e000000;"));
-    if ggml != 19 {
-        k.line(format!("sub.u32 {column}, 31, {column};"));
-    }
-    for g in 0..8 {
-        k.line(format!("mad.lo.u32 {}, {}, 2, 1;", level[g], level[g]));
-        k.line(format!("cvt.rn.f32.u32 {scale}, {};", level[g]));
-        k.line(format!("mul.rn.f32 {scale}, {scale}, {d};"));
-        if ggml == 19 {
-            // An eighth is added to the group's levels or taken from them.
-            k.line(format!("mad.lo.s32 {tmp}, {}, -2, 1;", sign[g]));
-            k.line(format!("mad.lo.s32 {tmp}, {}, 8, {tmp};", index[g]));
-            k.line(format!("cvt.rn.f32.s32 {b}, {tmp};"));
-            k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
-        } else {
-            // No grid level is zero, so the sign may follow the product.
-            k.line(format!("cvt.rn.f32.u32 {b}, {};", index[g]));
-            k.line(format!("mul.rn.f32 {b}, {b}, {scale};"));
-            k.line(format!("shl.b32 {}, {}, {column};", sign[g], sign[g]));
-            k.line(format!("and.b32 {}, {}, 0x80000000;", sign[g], sign[g]));
-            k.line(format!("mov.b32 {tmp}, {b};"));
-            k.line(format!("xor.b32 {tmp}, {tmp}, {};", sign[g]));
-            k.line(format!("mov.b32 {b}, {tmp};"));
-        }
-        k.line(format!("fma.rn.f32 {sum}, {}, {b}, {sum};", a[g]));
-    }
-    k.line(format!("add.u64 {x}, {x}, 1024;"));
-}
-
 // IQ4_XS keeps the 32 codes of a group in the low nibbles and then the high nibbles of 16 bytes. The
 // product keeps a negative zero when one factor is negative and the other is zero.
 fn iq4_block(k: &mut KernelBuilder, [w, x, book, lane, sum]: [Reg; 5]) {
@@ -902,11 +681,11 @@ pub fn nano_embedding_q6(target: Target) -> Result<PtxKernel, EmitError> {
 }
 
 /// Bind weight rows, input, output and width in that order.
-/// K and IQ types also require a fifth pointer to the unmodified byte
-/// table returned by tenta_quant::packed_lanes::compile for this type.
-/// Bind that table at four-byte alignment. The weight
-/// span must satisfy product_grid, with disjoint FP32 input and output.
-/// Each lane accumulates its column in successive blocks with FP32 FMA.
+/// K and IQ types also require a fifth pointer to the [`product_table`] of
+/// this type, at 16-byte alignment. The weight
+/// span must satisfy product_grid, with disjoint FP32 input and output. The
+/// input of a type that indexes a grid is aligned to 16 bytes.
+/// Each column accumulates in successive blocks with FP32 FMA.
 /// # Errors
 /// Unsupported physical format or invalid PTX.
 pub fn nano_product(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
@@ -1062,7 +841,8 @@ pub(crate) fn coordinator_product(
 ) -> Result<(PtxKernel, LaunchConfig), EmitError> {
     let mut grid = product_grid(ggml, width, rows, bytes)
         .ok_or(EmitError::BadOperand("invalid Nano projection grid"))?;
-    tile(target, &mut grid, rows.is_multiple_of(4));
+    let warps = grid.grid[0];
+    tile(target, &mut grid, warps.is_multiple_of(4));
     let kernel = product_program(target, ggml, Form::Matrix, activate, grid.block[1])?;
     Ok((kernel, grid))
 }
@@ -1095,18 +875,18 @@ pub(crate) fn coordinator_group(
     if !(2..=MOST_PARTS).contains(&parts.len()) {
         return Err(invalid);
     }
-    let mut rows = 0u32;
+    let mut warps = 0u32;
     let mut whole = true;
     for &(count, bytes) in parts {
-        let end = rows.checked_add(count).filter(|&n| n <= i32::MAX as u32);
-        match (product_grid(ggml, width, count, bytes), end) {
-            (Some(_), Some(end)) => rows = end,
-            _ => return Err(invalid),
-        }
-        whole &= count.is_multiple_of(4);
+        let part = product_grid(ggml, width, count, bytes).map_or(0, |part| part.grid[0]);
+        let end = warps.checked_add(part);
+        warps = end
+            .filter(|&n| part > 0 && n <= i32::MAX as u32 / warp_rows(ggml))
+            .ok_or(EmitError::BadOperand("invalid Nano projection group"))?;
+        whole &= part.is_multiple_of(4);
     }
     let mut grid = LaunchConfig {
-        grid: [rows, 1, 1],
+        grid: [warps, 1, 1],
         block: [32, 1, 1],
         dynamic_shared_bytes: 0,
     };
@@ -1214,6 +994,15 @@ fn product_program(
         k.line(format!("mov.u32 {t}, %tid.y;"));
         k.line(format!("mad.lo.u32 {row}, {row}, {warps}, {t};"));
     }
+    let grid = grid_rows::reads(ggml);
+    if grid {
+        // Four lanes of the warp share each of its rows.
+        k.line(format!("shr.u32 {t}, {lane}, 2;"));
+        k.line(format!(
+            "mad.lo.u32 {row}, {row}, {}, {t};",
+            grid_rows::ROWS
+        ));
+    }
     if let Form::Group(parts) = form {
         part_of_row(&mut k, parts, [w, y, row, p])?;
     }
@@ -1243,8 +1032,12 @@ fn product_program(
         k.line(format!("mul.lo.u32 {row}, {row}, {several};"));
     }
     k.line(format!("mad.wide.u32 {w}, {row}, {stride}, {w};"));
-    k.line(format!("mad.wide.u32 {x}, {lane}, 4, {x};"));
     k.line(format!("mad.wide.u32 {y}, {row}, 4, {y};"));
+    if grid {
+        let table = k.ld_param("table")?;
+        return grid_rows::sums(k, target, ggml, [w, x, y, n, lane, table], activate);
+    }
+    k.line(format!("mad.wide.u32 {x}, {lane}, 4, {x};"));
     k.line(format!("mov.b32 {sum}, 0;"));
     let book = if mapped {
         Some(k.ld_param("table")?)
@@ -1307,8 +1100,6 @@ fn product_program(
         (12, _) => q4_block(&mut k, w, x, lane, sum),
         (13, _) => q5_block(&mut k, w, x, lane, sum),
         (14, _) => q6_block(&mut k, w, x, lane, sum),
-        (16 | 17 | 19 | 22, Some(book)) => iq2_block(&mut k, ggml, [w, x, book, lane, sum]),
-        (18 | 21, Some(book)) => iq3_block(&mut k, ggml, [w, x, book, lane, sum]),
         (23, Some(book)) => iq4_block(&mut k, [w, x, book, lane, sum]),
         _ => {
             direct_blocks(&mut k, ggml, bytes, [w, x, lane, sum], 1);
@@ -1679,7 +1470,7 @@ mod tests {
                         assert_eq!(desc, reference[..count * 16]);
                     }
                 }
-                assert_eq!(grid.grid, [rows, 10, 1]);
+                assert_eq!(grid.grid, [rows / warp_rows(code), 10, 1]);
                 for (i, id) in ids.into_iter().enumerate() {
                     let at = i * 16;
                     assert_eq!(&packet[at..at + 8], &(matrix * id as u64).to_le_bytes());
@@ -1946,16 +1737,7 @@ mod tests {
                     assert_eq!(tile.matches(" prefetch.").count(), fetched);
                 }
             }
-            for (code, reads) in [
-                (12, 20),
-                (16, 49),
-                (17, 37),
-                (18, 49),
-                (19, 33),
-                (21, 39),
-                (22, 41),
-                (23, 28),
-            ] {
+            for (code, reads) in [(12, 20), (23, 28)] {
                 let module = experts(target, code).unwrap();
                 let text = module.image.text();
                 assert!(!text.contains("sub_loop"));
@@ -2004,9 +1786,14 @@ mod tests {
             for target in [Target::Sm86, Target::Sm121a] {
                 nano_product(target, code).unwrap();
             }
-            assert!(product_grid(code, 256, 1, stride).is_some());
-            assert!(product_grid(code, 288, 1, stride).is_none());
-            assert!(product_grid(code, 256, 1, stride - 1).is_none());
+            let rows = warp_rows(code);
+            let bytes = u64::from(rows) * stride;
+            assert_eq!(product_grid(code, 256, rows, bytes).unwrap().grid, [1; 3]);
+            assert!(product_grid(code, 288, rows, bytes).is_none());
+            assert!(product_grid(code, 256, rows, bytes - 1).is_none());
+            // A warp of a type that indexes a grid has eight whole rows.
+            let short = product_grid(code, 256, rows + 1, bytes + stride);
+            assert_eq!(short.is_none(), rows == 8);
         }
     }
 
@@ -2180,6 +1967,13 @@ mod tests {
         assert!(refused(&[part(4), (4, 1)]));
         assert!(refused(&[part(4), part(0)]));
         assert!(!refused(&[part(4); MOST_PARTS]));
+        let part = |rows: u32| (rows, u64::from(rows) * 66);
+        for (rows, grid, warps) in [([32, 64], 3, 4), ([32, 40], 9, 1)] {
+            let parts = rows.map(part);
+            let (_, launch) = coordinator_group(Target::Sm86, 16, 256, &parts).unwrap();
+            assert_eq!((launch.grid, launch.block), ([grid, 1, 1], [32, warps, 1]));
+        }
+        assert!(coordinator_group(Target::Sm86, 16, 256, &[part(32), part(12)]).is_err());
     }
 
     /// Several matrices in one launch write what each writes alone, and nothing between their rows.
@@ -2208,11 +2002,11 @@ mod tests {
             });
             words.take(bytes).collect()
         };
-        for code in [0, 8, 12, 13, 14, 23, 30, 39] {
+        for code in [0, 8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 30, 39] {
             let width = 768;
             let group = if (12..=23).contains(&code) { 256 } else { 32 };
             let stride = (width / group * step(code).unwrap()) as usize;
-            let table = tenta_quant::packed_lanes::compile(&registry, code).map(|t| place(&t));
+            let table = product_table(&registry, code).map(|t| place(&t));
             let table = table.filter(|_| group == 256);
             let input: Vec<u8> = (0..width)
                 .flat_map(|i| (0.37 * i as f32 - 90.).to_le_bytes())
@@ -2223,6 +2017,12 @@ mod tests {
                 vec![96, 288, 144, 72, 24, 48],
                 vec![7, 1, 30],
             ] {
+                if counts
+                    .iter()
+                    .any(|rows| !u32::is_multiple_of(*rows, warp_rows(code)))
+                {
+                    continue;
+                }
                 let files: Vec<_> = counts
                     .iter()
                     .map(|&rows| place(&noise(rows as usize * stride)))

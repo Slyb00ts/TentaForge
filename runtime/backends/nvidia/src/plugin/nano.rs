@@ -737,6 +737,15 @@ impl StepEngine for CudaNanoEngine {
         self.blocks
     }
 
+    /// The cache's planes in the whole granules that the seal took.
+    fn pool_mapped_bytes(&self, _block_bytes: u64) -> u64 {
+        self.held.cache
+    }
+
+    fn card_free_now(&self) -> Option<u64> {
+        self.session.card().reported_free().ok()
+    }
+
     /// The state the seat folds its positions into: a seat that has one is never rewound.
     fn snapshot_page_bytes(&self) -> u64 {
         self.held.state

@@ -20,6 +20,7 @@
 //! the rows, because the next rows go there while the update is read. Each call places its planes from the
 //! actual row count and resolves every view before the first launch.
 
+use super::super::tables::LaneTable;
 use super::{
     GDP_ROWS, GateRoute, INDEX_WEIGHTS, KEY_AT, LATENT_ROW, MERGED_AT, NanoFeedForward, Product,
     Projection, QUERY_AT, ROUTER_ROWS, ROW_AT, ROW_BYTES, SHARED_ROWS, SPARSE_AT, SPARSE_ROWS,
@@ -451,7 +452,7 @@ struct Job<'a> {
     rows: u32,
     /// The words behind the views, and the lane map of a one-row program.
     words: Vec<u32>,
-    table: Option<&'a DeviceBuffer>,
+    table: Option<DeviceView<'a>>,
 }
 
 /// Matrices that read one input block and write consecutive planes.
@@ -533,7 +534,8 @@ impl<'a> Planes<'a> {
                     .filter(|_| int8_views(out, views))
                     .ok_or_else(invalid)?;
                 job.program = program;
-                job.table = matrix.table.as_deref().filter(|_| weights.tabled());
+                let table = matrix.table.as_ref().filter(|_| weights.tabled());
+                job.table = table.map(LaneTable::view).transpose()?;
                 job.coded = true;
             } else if tokens == 1 {
                 // The decode program, whose bits the block programs repeat.
@@ -541,7 +543,7 @@ impl<'a> Planes<'a> {
                     return Err(invalid());
                 }
                 job.words = vec![columns];
-                job.table = matrix.table.as_deref();
+                job.table = matrix.table.as_ref().map(LaneTable::view).transpose()?;
             } else {
                 let from = input.as_ref().ok_or_else(invalid)?;
                 let tile = TOKENS
@@ -599,7 +601,7 @@ impl<'a> Planes<'a> {
                 Arg::View(&job.output),
             ];
             args.extend(job.words.iter().map(|&word| Arg::U32(word)));
-            args.extend(job.table.map(Arg::Ptr));
+            args.extend(job.table.as_ref().map(Arg::View));
             job.program
                 .launch(&job.launch, &args, None)
                 .map_err(|e| EngineError(e.to_string()))?;

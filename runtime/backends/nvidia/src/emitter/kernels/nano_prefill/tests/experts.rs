@@ -7,7 +7,7 @@
 use super::*;
 use crate::emitter::kernels::nano_prefill::experts::{
     CUT, ExpertTileShape, Matrices, TILE, expert_tiles, pack, program, shares_tiles, side_by_side,
-    tile_descriptors, tile_header, tile_table_aligned, tile_views, tiles,
+    tile_descriptors, tile_header, tile_views, tiles,
 };
 use crate::nano_cache::{MIN_SLOTS, Unbound};
 
@@ -58,22 +58,9 @@ fn table_align(ggml: u32) -> u64 {
     if matches!(ggml, 18 | 21) { 4 } else { 8 }
 }
 
-#[test]
-fn expert_tables_require_the_width_of_their_loads() {
-    for code in [16, 17, 19, 22] {
-        assert!(tile_table_aligned(code, 0x1008));
-        assert!(!tile_table_aligned(code, 0x1004));
-    }
-    for code in [18, 21] {
-        assert!(tile_table_aligned(code, 0x1004));
-        assert!(!tile_table_aligned(code, 0x1002));
-    }
-    assert!(!tile_table_aligned(39, 0x1008));
-}
-
 fn table(ggml: u32) -> Vec<u8> {
     let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
-    tenta_quant::packed_lanes::compile(&registry, ggml).unwrap()
+    product_table(&registry, ggml).unwrap()
 }
 
 /// Matrices, input rows and the picks of one launch.
@@ -198,7 +185,8 @@ fn one_pick_at_a_time(case: &Case, activate: bool) -> Vec<u32> {
         .flat_map(|&(id, row)| {
             let weights = &case.bank[id * matrix..(id + 1) * matrix];
             let inputs = &case.inputs[row * input..(row + 1) * input];
-            one_token_at_a_time(ggml, columns, [rows, 1], [weights, inputs], activate)
+            let sources = [weights, inputs];
+            one_token_at_a_time(Target::Sm86, ggml, columns, [rows, 1], sources, activate)
         })
         .collect()
 }

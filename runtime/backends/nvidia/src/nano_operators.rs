@@ -6,6 +6,7 @@
 
 use super::products::{NanoTurn, ROW_AT, SHORTCUT_AT};
 use super::routed::Latents;
+use super::tables::{self, LaneTable, LaneTables};
 use super::{NanoArenas, NanoExperts, NanoFeedForward, error};
 use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_product::{
@@ -42,7 +43,7 @@ struct Lookup {
     offset: usize,
     rows: usize,
     output: DeviceBuffer,
-    map: Option<DeviceBuffer>,
+    map: Option<LaneTable>,
 }
 
 fn debit(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
@@ -59,6 +60,7 @@ impl Lookup {
         weights: &NanoArenas,
         m: &ExecutionManifest,
         left: &mut u64,
+        tables: &LaneTables,
     ) -> Result<Self, EngineError> {
         let t = m
             .tensors
@@ -76,17 +78,7 @@ impl Lookup {
         let code = g.ggml_type;
         let size = WIDTH * 4;
         debit(left, size)?;
-        let map = if code == 12 {
-            let registry = tenta_quant::NumericRegistry::with_standard_formats().map_err(error)?;
-            let raw = tenta_quant::packed_lanes::compile(&registry, code)
-                .ok_or("missing Nano lookup map")?;
-            debit(left, raw.len())?;
-            let buffer = card.alloc(raw.len())?;
-            buffer.write(&raw)?;
-            Some(buffer)
-        } else {
-            None
-        };
+        let map = if code == 12 { tables.of(code)? } else { None };
         let (kernel, grid) = if code == 14 {
             (
                 nano_embedding_q6(target),
@@ -97,7 +89,7 @@ impl Lookup {
                 nano_packed_embedding(target, code),
                 nano_packed_embedding_grid(
                     code,
-                    [stride, size, map.as_ref().map_or(0, |m| m.len())],
+                    [stride, size, map.as_ref().map_or(0, LaneTable::len)],
                 ),
             )
         };
@@ -148,7 +140,7 @@ pub struct NanoOperators {
     failed: bool,
 }
 
-fn gain(rows: u64, name: &str) -> bool {
+pub(super) fn gain(rows: u64, name: &str) -> bool {
     rows == 1 || name.ends_with(".hc_attn_mix.weight") || name.ends_with(".hc_ffn_mix.weight")
 }
 
@@ -230,11 +222,17 @@ impl NanoOperators {
             return Err("unbound Nano operators".into());
         }
         let gains = vectors(&weights, m, &mut host)?;
-        let (experts, mut left) = NanoExperts::bind(weights.clone(), m, device)?;
+        let mut left = device.to_vec();
+        let cards = weights.buffers.iter().zip(&mut left).enumerate();
+        let tables = cards.map(|(rank, (buffer, left))| {
+            LaneTables::bind(buffer.card(), &tables::encodings(m, rank)?, left)
+        });
+        let tables = tables.collect::<Result<Vec<_>, _>>()?;
+        let (experts, mut left) = NanoExperts::bind(weights.clone(), m, &left, &tables)?;
         let recurrence = Recurrence::bind(&weights, m, &gains, &mut left[0])?;
         let residual = Residual::bind(recurrence.residual_room()?, &gains)?;
-        let lookup = Lookup::bind(&weights, m, &mut left[0])?;
-        let (products, remainder) = NanoFeedForward::bind(weights.clone(), m, left[0])?;
+        let lookup = Lookup::bind(&weights, m, &mut left[0], &tables[0])?;
+        let (products, remainder) = NanoFeedForward::bind(weights.clone(), m, left[0], &tables[0])?;
         left[0] = remainder;
         debit(&mut left[0], picks::WORK)?;
         let picks = CardPicks::bind(products.scores()?)?;
@@ -282,9 +280,8 @@ impl NanoOperators {
         let src = self.weights.buffers[0].view(start, l.stride)?;
         let dst = l.output.view(0, 4 * WIDTH)?;
         let mut args = vec![Arg::View(&src), Arg::View(&dst)];
-        if let Some(map) = &l.map {
-            args.push(Arg::Ptr(map));
-        }
+        let map = l.map.as_ref().map(LaneTable::view).transpose()?;
+        args.extend(map.as_ref().map(Arg::View));
         self.failed = true;
         l.function.launch(&l.grid, &args, None).map_err(error)
     }
@@ -407,12 +404,11 @@ impl NanoOperators {
             let src = self.weights.buffers[0].view(start, l.stride)?;
             places.push((src, self.products.block_row(i)?));
         }
+        let map = l.map.as_ref().map(LaneTable::view).transpose()?;
         self.failed = true;
         for (src, dst) in &places {
             let mut args = vec![Arg::View(src), Arg::View(dst)];
-            if let Some(map) = &l.map {
-                args.push(Arg::Ptr(map));
-            }
+            args.extend(map.as_ref().map(Arg::View));
             l.function.launch(&l.grid, &args, None).map_err(error)?;
         }
         Ok(())

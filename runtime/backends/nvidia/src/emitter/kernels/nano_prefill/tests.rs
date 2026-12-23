@@ -5,7 +5,7 @@
 // =============================================================================
 
 use super::*;
-use crate::emitter::kernels::nano_product::{nano_product, nano_up, product_grid};
+use crate::emitter::kernels::nano_product::{nano_product, nano_up, product_grid, product_table};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod experts;
@@ -158,6 +158,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         }),
         "shl.b32" => low(0) << a[1],
         "shr.u32" => low(0) >> a[1],
+        "popc.b32" => u64::from((a[0] as u32).count_ones()),
         "bfe.u32" => (low(0) >> a[1]) & ((1 << a[2]) - 1),
         "prmt.b32" => {
             let source: [u8; 8] = (low(0) | (low(1) << 32)).to_le_bytes();
@@ -280,6 +281,14 @@ fn warp(lines: &[&str], args: &HashMap<&str, u64>, place: [u64; 4], memory: &mut
             }
             continue;
         }
+        if op.starts_with("prefetch.global") {
+            let from = reach(&held, names[0]);
+            for lane in (0..32).filter(|&lane| on[lane] != 0) {
+                memory.at(from[lane], 1);
+                memory.sectors[1].insert(from[lane] / 32);
+            }
+            continue;
+        }
         if op.starts_with("ld.global") {
             let (&from, to) = names.split_last().unwrap();
             let (bytes, sign) = element(op);
@@ -368,6 +377,7 @@ fn interpret(kernel: &PtxKernel, launch: &LaunchConfig, args: &[u64], memory: &m
 
 /// The answer of the one-token kernel for every token, in token order.
 fn one_token_at_a_time(
+    target: Target,
     ggml: u32,
     width: u32,
     [rows, tokens]: [u32; 2],
@@ -375,9 +385,9 @@ fn one_token_at_a_time(
     activate: bool,
 ) -> Vec<u32> {
     let kernel = if activate {
-        nano_up(Target::Sm86, ggml, false)
+        nano_up(target, ggml, false)
     } else {
-        nano_product(Target::Sm86, ggml)
+        nano_product(target, ggml)
     }
     .unwrap();
     let launch = product_grid(ggml, width, rows, weights.len() as u64).unwrap();
@@ -388,10 +398,7 @@ fn one_token_at_a_time(
     let out = memory.add(vec![0; (4 * rows * tokens) as usize], 0);
     let table = if mapped {
         let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
-        memory.add(
-            tenta_quant::packed_lanes::compile(&registry, ggml).unwrap(),
-            0,
-        )
+        memory.add(product_table(&registry, ggml).unwrap(), 0)
     } else {
         0
     };
@@ -517,9 +524,15 @@ fn a_one_token_kernel_answers_with_the_registrys_weights() {
             let width = 256 * blocks / rows;
             let inputs = random.activations(width);
             let sources = [&weights[..], &inputs[..]];
-            let own = one_token_at_a_time(ggml, width, [rows, 1], sources, false);
             let expected = registry_answers(ggml, width, 1, sources);
-            assert_same(&own, &expected, &format!("type {ggml} kind {kind}"));
+            for target in [Target::Sm86, Target::Sm121a] {
+                let own = one_token_at_a_time(target, ggml, width, [rows, 1], sources, false);
+                assert_same(
+                    &own,
+                    &expected,
+                    &format!("{target:?} type {ggml} kind {kind}"),
+                );
+            }
         }
     }
 }
@@ -558,8 +571,14 @@ fn a_prompt_block_answers_the_one_token_kernels_bits() {
                 interpret(&kernel, &launch, &args, &mut memory);
                 assert_eq!(memory.stores.len() as u64, rows * tokens, "{case}");
                 assert!(memory.stores.values().all(|&count| count == 1), "{case}");
-                let expected =
-                    one_token_at_a_time(ggml, width, axes, [&weights, &inputs], activate);
+                let expected = one_token_at_a_time(
+                    Target::Sm86,
+                    ggml,
+                    width,
+                    axes,
+                    [&weights, &inputs],
+                    activate,
+                );
                 assert_same(&words(&memory.buffers[2].1), &expected, &case);
             }
         }
@@ -853,7 +872,7 @@ mod card {
 
         pub(super) fn table(&self, ggml: u32) -> DeviceBuffer {
             let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
-            let table = tenta_quant::packed_lanes::compile(&registry, ggml);
+            let table = product_table(&registry, ggml);
             self.buffer(&table.unwrap_or_else(|| vec![0; 4]), 0)
         }
     }
