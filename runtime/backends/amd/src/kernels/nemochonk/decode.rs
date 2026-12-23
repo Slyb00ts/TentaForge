@@ -22,8 +22,8 @@
 use super::host::{Attended, finite, fold_row, turned_row};
 use super::plan::{
     BlockBuffers, DELTA_WORDS, FAULT, HEAD_WORDS, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS, Product,
-    ProductMatrix, ProductPair, RESULT_WORDS, RecurrentHome, RecurrentStages, Sheet, Stages,
-    copied_quads, kept, landed, lone_product, lone_runs, past, recurrent_stages,
+    ProductMatrix, ProductPair, RESULT_WORDS, RecurrentHome, RecurrentStages, Stages, copied_quads,
+    kept, landed, lone_product, lone_runs, past,
 };
 use super::sparse::{
     self, INDEX_WORDS, LONE_ATTENDED_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS,
@@ -282,8 +282,7 @@ impl Builder<'_> {
                 results: desk.host(NORMED),
                 ..desk.buffers
             };
-            let RecurrentStages { mixed, stepped } =
-                recurrent_stages(1, buffers, home, &mut Sheet::at(0))?;
+            let RecurrentStages { mixed, stepped } = home.behind_products(1, buffers)?;
             let mut products = self.heads(rank, home)?;
             let router = if rank == 0 {
                 self.router(forward)?
@@ -299,8 +298,7 @@ impl Builder<'_> {
             } else {
                 stages.push(products);
             }
-            // The block's own products are the first stage, which `heads` replaces.
-            stages.extend(mixed.into_iter().skip(1).chain(stepped));
+            stages.extend(mixed.into_iter().chain(stepped));
             if !shared {
                 stages.push(vec![output.clone()]);
             }

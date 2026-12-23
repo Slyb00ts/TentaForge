@@ -6730,6 +6730,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoDelta
         | Program::NanoProduct
         | Program::NanoGridProduct
+        | Program::NanoBookProduct
         | Program::NanoProductTiles
         | Program::NanoExpertTiles
         | Program::NanoWideTiles
@@ -6742,6 +6743,18 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoInt8Q6kUp
         | Program::NanoInt8Iq3s
         | Program::NanoInt8Iq3xxs
+        | Program::NanoInt8Q5k
+        | Program::NanoInt8Q5kUp
+        | Program::NanoInt8Q4k
+        | Program::NanoInt8Q4kUp
+        | Program::NanoInt8Iq4xs
+        | Program::NanoInt8Iq4xsUp
+        | Program::NanoInt8Iq2s
+        | Program::NanoInt8Iq2xs
+        | Program::NanoInt8Iq2xsUp
+        | Program::NanoInt8Iq2xxs
+        | Program::NanoInt8Iq2xxsUp
+        | Program::NanoInt8Iq1s
         | Program::NanoRowsVisit
         | Program::NanoRowsCombine
         | Program::NanoRowsMix

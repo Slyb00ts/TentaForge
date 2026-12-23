@@ -8,8 +8,8 @@ use super::decode::{Cards, Desk, Lone, Model, PLAN_BYTES, STEP_INPUT, STEP_RESUL
 use super::host::{Decays, IndexNorm, QueryNorm, StoredRowDecoder};
 use super::plan::{
     BlockBuffers, DECAYS, DELTA_WORDS, FAULT, HIDDEN_WORDS, HeadPlanes, LANDED_WORDS, MIXED_WORDS,
-    NANO_TAPS, Product, ProductMatrix, ProductPair, Q5_HEAD, RECURRENT_MATRICES, SparseHome,
-    TILE_STORAGES, TileStorage, lone_product, lone_runs, past,
+    NANO_TAPS, Product, ProductMatrix, ProductPair, RECURRENT_MATRICES, STORAGES, SparseHome,
+    TileStorage, lone_product, lone_runs, past,
 };
 use super::plan_tests::{
     Memory, Noise, Recurrence, expert_pair, homes, made, made_pair, matrix, run_of, same,
@@ -23,7 +23,7 @@ use super::target::{
     Vectors,
 };
 use super::{LATENT_WORDS, NANO, STREAM_WORDS, refused};
-use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::program::Dispatch;
 use std::io;
 use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, nemochonk_branches};
@@ -406,8 +406,8 @@ impl World {
         let mut output = matrix(0, NANO.vocabulary, STREAM_WORDS, 4099);
         if spread.code == 14 {
             output = ProductMatrix {
-                storage: Q5_HEAD,
-                map: MAP,
+                storage: TileStorage::of(13).unwrap(),
+                map: 0,
                 ..output
             };
         }
@@ -723,7 +723,7 @@ fn the_packets_of_every_layer_stay_below_their_price() {
 /// A lone row runs one program over every type, and the runs of a matrix are one packet where they are evenly apart.
 #[test]
 fn a_lone_row_is_one_packet() {
-    for storage in TILE_STORAGES.into_iter().chain([Q5_HEAD]) {
+    for storage in STORAGES {
         let map = if storage.indexed() { MAP } else { 0 };
         let matrix = ProductMatrix {
             storage,
@@ -742,11 +742,7 @@ fn a_lone_row_is_one_packet() {
                 output: 1 << 31,
             };
             let packet = lone_product(product, activated).unwrap();
-            let program = match storage.code {
-                18 | 21 => Program::NanoGridProduct,
-                _ => Program::NanoProduct,
-            };
-            assert_eq!((packet.program, packet.workgroups), (program, 64));
+            assert_eq!((packet.program, packet.workgroups), (storage.lone(), 64));
             assert_eq!(packet.arguments, places(0));
             let run = |at: usize| ProductMatrix {
                 weights: 48 + (at * matrix.stride()) as u64,

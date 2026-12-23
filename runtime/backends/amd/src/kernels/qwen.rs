@@ -32,12 +32,13 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 297] = [
+pub const COMPARED_ELSEWHERE: [&str; 310] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // `kernels::nemochonk::device_tests::a_lone_row_holds_the_definition` holds both to the host's definition.
     "NanoProduct",
     "NanoGridProduct",
+    "NanoBookProduct",
     // TF-P02-142 amd172: compared with NanoProduct word by word, on made-up blocks and on the model.
     "NanoProductTiles",
     // TF-P02-142 amd371: compared with NanoProduct word by word by the same device test.
@@ -54,6 +55,18 @@ pub const COMPARED_ELSEWHERE: [&str; 297] = [
     "NanoInt8Q6kUp",
     "NanoInt8Iq3s",
     "NanoInt8Iq3xxs",
+    "NanoInt8Q5k",
+    "NanoInt8Q5kUp",
+    "NanoInt8Q4k",
+    "NanoInt8Q4kUp",
+    "NanoInt8Iq4xs",
+    "NanoInt8Iq4xsUp",
+    "NanoInt8Iq2s",
+    "NanoInt8Iq2xs",
+    "NanoInt8Iq2xsUp",
+    "NanoInt8Iq2xxs",
+    "NanoInt8Iq2xxsUp",
+    "NanoInt8Iq1s",
     // `kernels::nemochonk::rows_device_tests` holds each to the host's rows bit for bit.
     "NanoRowsVisit",
     "NanoRowsCombine",

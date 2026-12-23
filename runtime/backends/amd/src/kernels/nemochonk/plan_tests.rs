@@ -331,8 +331,8 @@ impl Memory {
             Program::NanoProduct => {
                 let (weights, x, out) = (long(0), long(8), long(16));
                 let code = (word(28) & 0x7fff_ffff) as u32;
-                let storage = TileStorage::of(code).unwrap_or(Q5_HEAD);
-                assert!(storage.code == code && storage.indexed() == (long(32) != 0));
+                let storage = TileStorage::of(code).unwrap();
+                assert!(storage.lone() == packet.program && storage.indexed() == (long(32) != 0));
                 let row = self.row(x, word(24) * 256);
                 let stride = word(24) * 256 / storage.elements * storage.bytes;
                 let (skip, run) = (word(40), word(44));
@@ -1678,7 +1678,7 @@ fn a_wrong_copy_and_a_lost_row_are_refused() {
     ] {
         assert!(bad.checked().is_err(), "{bad:?}");
     }
-    assert!(TileStorage::of(12).is_none());
+    assert!(TileStorage::of(2).is_none());
     let (up, down) = (matrix(0, 8, 256, 1), matrix(0, 256, 512, 2));
     assert!(ProductPair { up, down }.checked().is_err());
     let down = matrix(1, 256, 256, 2);
@@ -1763,7 +1763,7 @@ fn the_planes_of_a_block_do_not_touch() {
 }
 
 #[test]
-fn the_q5_head_reads_only_the_final_hidden_row() {
+fn a_readout_without_a_tile_program_reads_only_the_final_hidden_row() {
     let buffers = BlockBuffers {
         input: 4096,
         hidden: 8192,
@@ -1775,10 +1775,10 @@ fn the_q5_head_reads_only_the_final_hidden_row() {
         rows: super::NANO.vocabulary,
         columns: super::STREAM_WORDS,
         weights: 65536,
-        map: 131072,
-        storage: Q5_HEAD,
+        map: 0,
+        storage: TileStorage::of(13).unwrap(),
     };
-    assert!(TileStorage::of(13).is_none());
+    assert!(!head.storage.tiled());
     let (stage, used) = product_stage(1, buffers, &[head], &mut sheet).unwrap();
     assert_eq!(used, head.rows);
     assert_eq!(stage.len(), 1);

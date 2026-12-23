@@ -67,9 +67,10 @@ pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 4_480;
 /// Threads and workgroup-local bytes of `nano_sparse_select`: seven histograms, then what each of its waves keeps.
 pub const NANO_SPARSE_SELECT_THREADS: u16 = 512;
 pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 8_192;
-/// Bytes of the table of `nano_int8_iq3s` and `nano_int8_iq3xxs`, which each of their waves keeps in local memory.
+/// Bytes of the table of the `nano_int8` products of the `IQ1`, `IQ2` and `IQ3` types, which each of their waves keeps in
+/// local memory.
 pub const NANO_INT8_TABLE_BYTES: u32 = 4_096;
-/// Bytes of the table of `nano_grid_product`, which each of its waves keeps in local memory.
+/// Bytes of the table of `nano_grid_product` and `nano_book_product`, which each of their waves keeps in local memory.
 pub const NANO_GRID_TABLE_BYTES: u32 = 4_096;
 /// The most complete blocks a row's selection ranks (a word of 32 a thread): a window of 131,072 positions.
 pub const QSA_SELECT_MOST_BLOCKS: u32 = 32_768;
@@ -198,7 +199,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 206 * 65_536; // Includes the Nano programs, 365 slots.
+pub const CODE_BYTES: u64 = 213 * 65_536; // Includes the Nano programs, 378 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1122,6 +1123,7 @@ pub enum Program {
     NanoProduct,
     /// `NanoProduct` over `IQ3_S` and `IQ3_XXS`, whose grid each wave keeps in local memory.
     NanoGridProduct,
+    NanoBookProduct,
     /// `NanoProduct` for four matrix rows and eight token rows a wave, over a table of tiles. A
     /// result has the bits `NanoProduct` gives for its row alone.
     NanoProductTiles,
@@ -1147,6 +1149,18 @@ pub enum Program {
     NanoInt8Iq3s,
     /// `NanoInt8Q8` over `IQ3_XXS` rows.
     NanoInt8Iq3xxs,
+    NanoInt8Q5k,
+    NanoInt8Q5kUp,
+    NanoInt8Q4k,
+    NanoInt8Q4kUp,
+    NanoInt8Iq4xs,
+    NanoInt8Iq4xsUp,
+    NanoInt8Iq2s,
+    NanoInt8Iq2xs,
+    NanoInt8Iq2xsUp,
+    NanoInt8Iq2xxs,
+    NanoInt8Iq2xxsUp,
+    NanoInt8Iq1s,
     /// The update of Nano's three residual streams and one or two normalized reads of them, a lane a row.
     NanoRowsVisit,
     /// The weighted and normalized sum of a row's ten expert rows.
@@ -1175,7 +1189,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 365;
+    pub const COUNT: usize = 378;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1524,6 +1538,7 @@ impl Program {
         Self::NanoDelta,
         Self::NanoProduct,
         Self::NanoGridProduct,
+        Self::NanoBookProduct,
         Self::NanoProductTiles,
         Self::NanoExpertTiles,
         Self::NanoWideTiles,
@@ -1536,6 +1551,18 @@ impl Program {
         Self::NanoInt8Q6kUp,
         Self::NanoInt8Iq3s,
         Self::NanoInt8Iq3xxs,
+        Self::NanoInt8Q5k,
+        Self::NanoInt8Q5kUp,
+        Self::NanoInt8Q4k,
+        Self::NanoInt8Q4kUp,
+        Self::NanoInt8Iq4xs,
+        Self::NanoInt8Iq4xsUp,
+        Self::NanoInt8Iq2s,
+        Self::NanoInt8Iq2xs,
+        Self::NanoInt8Iq2xsUp,
+        Self::NanoInt8Iq2xxs,
+        Self::NanoInt8Iq2xxsUp,
+        Self::NanoInt8Iq1s,
         Self::NanoRowsVisit,
         Self::NanoRowsCombine,
         Self::NanoRowsMix,
@@ -1717,6 +1744,7 @@ impl Program {
             Self::NanoDelta => "emit_nano_delta",
             Self::NanoProduct => "emit_nano_product",
             Self::NanoGridProduct => "emit_nano_grid_product",
+            Self::NanoBookProduct => "emit_nano_book_product",
             Self::NanoProductTiles => "emit_nano_product_tiles",
             Self::NanoExpertTiles => "emit_nano_expert_tiles",
             Self::NanoWideTiles => "emit_nano_wide_tiles",
@@ -1729,6 +1757,18 @@ impl Program {
             Self::NanoInt8Q6kUp => "emit_nano_int8_q6k_up",
             Self::NanoInt8Iq3s => "emit_nano_int8_iq3s",
             Self::NanoInt8Iq3xxs => "emit_nano_int8_iq3xxs",
+            Self::NanoInt8Q5k => "emit_nano_int8_q5k",
+            Self::NanoInt8Q5kUp => "emit_nano_int8_q5k_up",
+            Self::NanoInt8Q4k => "emit_nano_int8_q4k",
+            Self::NanoInt8Q4kUp => "emit_nano_int8_q4k_up",
+            Self::NanoInt8Iq4xs => "emit_nano_int8_iq4xs",
+            Self::NanoInt8Iq4xsUp => "emit_nano_int8_iq4xs_up",
+            Self::NanoInt8Iq2s => "emit_nano_int8_iq2s",
+            Self::NanoInt8Iq2xs => "emit_nano_int8_iq2xs",
+            Self::NanoInt8Iq2xsUp => "emit_nano_int8_iq2xs_up",
+            Self::NanoInt8Iq2xxs => "emit_nano_int8_iq2xxs",
+            Self::NanoInt8Iq2xxsUp => "emit_nano_int8_iq2xxs_up",
+            Self::NanoInt8Iq1s => "emit_nano_int8_iq1s",
             Self::NanoRowsVisit => "emit_nano_rows_visit",
             Self::NanoRowsCombine => "emit_nano_rows_combine",
             Self::NanoRowsMix => "emit_nano_rows_mix",
@@ -2136,6 +2176,7 @@ impl Program {
             Self::NanoDelta => emitter.emit_nano_delta(),
             Self::NanoProduct => emitter.emit_nano_product(),
             Self::NanoGridProduct => emitter.emit_nano_grid_product(),
+            Self::NanoBookProduct => emitter.emit_nano_book_product(),
             Self::NanoProductTiles => emitter.emit_nano_product_tiles(),
             Self::NanoExpertTiles => emitter.emit_nano_expert_tiles(),
             Self::NanoWideTiles => emitter.emit_nano_wide_tiles(),
@@ -2148,6 +2189,18 @@ impl Program {
             Self::NanoInt8Q6kUp => emitter.emit_nano_int8_q6k_up(),
             Self::NanoInt8Iq3s => emitter.emit_nano_int8_iq3s(),
             Self::NanoInt8Iq3xxs => emitter.emit_nano_int8_iq3xxs(),
+            Self::NanoInt8Q5k => emitter.emit_nano_int8_q5k(),
+            Self::NanoInt8Q5kUp => emitter.emit_nano_int8_q5k_up(),
+            Self::NanoInt8Q4k => emitter.emit_nano_int8_q4k(),
+            Self::NanoInt8Q4kUp => emitter.emit_nano_int8_q4k_up(),
+            Self::NanoInt8Iq4xs => emitter.emit_nano_int8_iq4xs(),
+            Self::NanoInt8Iq4xsUp => emitter.emit_nano_int8_iq4xs_up(),
+            Self::NanoInt8Iq2s => emitter.emit_nano_int8_iq2s(),
+            Self::NanoInt8Iq2xs => emitter.emit_nano_int8_iq2xs(),
+            Self::NanoInt8Iq2xsUp => emitter.emit_nano_int8_iq2xs_up(),
+            Self::NanoInt8Iq2xxs => emitter.emit_nano_int8_iq2xxs(),
+            Self::NanoInt8Iq2xxsUp => emitter.emit_nano_int8_iq2xxs_up(),
+            Self::NanoInt8Iq1s => emitter.emit_nano_int8_iq1s(),
             Self::NanoRowsVisit => emitter.emit_nano_rows_visit(),
             Self::NanoRowsCombine => emitter.emit_nano_rows_combine(),
             Self::NanoRowsMix => emitter.emit_nano_rows_mix(),
@@ -2565,6 +2618,7 @@ impl Program {
             Self::NanoDelta => Some("nano_delta_gfx1201_v1.s"),
             Self::NanoProduct => Some("nano_product_gfx1201_v1.s"),
             Self::NanoGridProduct => Some("nano_grid_product_gfx1201_v1.s"),
+            Self::NanoBookProduct => Some("nano_book_product_gfx1201_v1.s"),
             Self::NanoProductTiles => Some("nano_product_tiles_gfx1201_v1.s"),
             Self::NanoExpertTiles => Some("nano_expert_tiles_gfx1201_v1.s"),
             Self::NanoWideTiles => Some("nano_wide_tiles_gfx1201_v1.s"),
@@ -2577,6 +2631,18 @@ impl Program {
             Self::NanoInt8Q6kUp => Some("nano_int8_q6k_up_gfx1201_v1.s"),
             Self::NanoInt8Iq3s => Some("nano_int8_iq3s_gfx1201_v1.s"),
             Self::NanoInt8Iq3xxs => Some("nano_int8_iq3xxs_gfx1201_v1.s"),
+            Self::NanoInt8Q5k => Some("nano_int8_q5k_gfx1201_v1.s"),
+            Self::NanoInt8Q5kUp => Some("nano_int8_q5k_up_gfx1201_v1.s"),
+            Self::NanoInt8Q4k => Some("nano_int8_q4k_gfx1201_v1.s"),
+            Self::NanoInt8Q4kUp => Some("nano_int8_q4k_up_gfx1201_v1.s"),
+            Self::NanoInt8Iq4xs => Some("nano_int8_iq4xs_gfx1201_v1.s"),
+            Self::NanoInt8Iq4xsUp => Some("nano_int8_iq4xs_up_gfx1201_v1.s"),
+            Self::NanoInt8Iq2s => Some("nano_int8_iq2s_gfx1201_v1.s"),
+            Self::NanoInt8Iq2xs => Some("nano_int8_iq2xs_gfx1201_v1.s"),
+            Self::NanoInt8Iq2xsUp => Some("nano_int8_iq2xs_up_gfx1201_v1.s"),
+            Self::NanoInt8Iq2xxs => Some("nano_int8_iq2xxs_gfx1201_v1.s"),
+            Self::NanoInt8Iq2xxsUp => Some("nano_int8_iq2xxs_up_gfx1201_v1.s"),
+            Self::NanoInt8Iq1s => Some("nano_int8_iq1s_gfx1201_v1.s"),
             Self::NanoRowsVisit => Some("nano_rows_visit_gfx1201_v1.s"),
             Self::NanoRowsCombine => Some("nano_rows_combine_gfx1201_v1.s"),
             Self::NanoRowsMix => Some("nano_rows_mix_gfx1201_v1.s"),
@@ -2994,6 +3060,7 @@ impl Program {
             Self::NanoDelta => 256,
             Self::NanoProduct => 32,
             Self::NanoGridProduct => 32,
+            Self::NanoBookProduct => 32,
             Self::NanoProductTiles => 32,
             Self::NanoExpertTiles => 32,
             Self::NanoWideTiles => 32,
@@ -3006,6 +3073,18 @@ impl Program {
             Self::NanoInt8Q6kUp => 32,
             Self::NanoInt8Iq3s => 32,
             Self::NanoInt8Iq3xxs => 32,
+            Self::NanoInt8Q5k => 32,
+            Self::NanoInt8Q5kUp => 32,
+            Self::NanoInt8Q4k => 32,
+            Self::NanoInt8Q4kUp => 32,
+            Self::NanoInt8Iq4xs => 32,
+            Self::NanoInt8Iq4xsUp => 32,
+            Self::NanoInt8Iq2s => 32,
+            Self::NanoInt8Iq2xs => 32,
+            Self::NanoInt8Iq2xsUp => 32,
+            Self::NanoInt8Iq2xxs => 32,
+            Self::NanoInt8Iq2xxsUp => 32,
+            Self::NanoInt8Iq1s => 32,
             Self::NanoRowsVisit => 32,
             Self::NanoRowsCombine => 32,
             Self::NanoRowsMix => 32,
@@ -3376,6 +3455,7 @@ impl Program {
             Self::NanoDelta => 0,
             Self::NanoProduct => 0,
             Self::NanoGridProduct => NANO_GRID_TABLE_BYTES,
+            Self::NanoBookProduct => NANO_GRID_TABLE_BYTES,
             Self::NanoProductTiles => 0,
             Self::NanoExpertTiles => 0,
             Self::NanoWideTiles => 0,
@@ -3388,6 +3468,18 @@ impl Program {
             Self::NanoInt8Q6kUp => 0,
             Self::NanoInt8Iq3s => NANO_INT8_TABLE_BYTES,
             Self::NanoInt8Iq3xxs => NANO_INT8_TABLE_BYTES,
+            Self::NanoInt8Q5k => 0,
+            Self::NanoInt8Q5kUp => 0,
+            Self::NanoInt8Q4k => 0,
+            Self::NanoInt8Q4kUp => 0,
+            Self::NanoInt8Iq4xs => 0,
+            Self::NanoInt8Iq4xsUp => 0,
+            Self::NanoInt8Iq2s => NANO_INT8_TABLE_BYTES,
+            Self::NanoInt8Iq2xs => NANO_INT8_TABLE_BYTES,
+            Self::NanoInt8Iq2xsUp => NANO_INT8_TABLE_BYTES,
+            Self::NanoInt8Iq2xxs => NANO_INT8_TABLE_BYTES,
+            Self::NanoInt8Iq2xxsUp => NANO_INT8_TABLE_BYTES,
+            Self::NanoInt8Iq1s => NANO_INT8_TABLE_BYTES,
             Self::NanoRowsVisit => 0,
             Self::NanoRowsCombine => 0,
             Self::NanoRowsMix => 0,

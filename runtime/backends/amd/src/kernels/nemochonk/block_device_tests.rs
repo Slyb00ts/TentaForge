@@ -12,6 +12,9 @@ use std::time::Instant;
 const FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
 /// Its projections are `Q8_0` and `Q6_K`, its experts MXFP4, `IQ3_S` and `IQ3_XXS`, and four index keys BF16.
 const MIXED_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
+/// Its projections are `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K` and `IQ4_XS`, and its experts `IQ2_XXS`, `IQ2_XS`, `IQ2_S` and
+/// `IQ1_S`. Its exact prompt goes token by token.
+const SMALL_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf";
 
 fn on_units(file: &str, positions: usize) -> NemochonkTarget {
     let (target, _) = loaded_over(file, usize::MAX, true, positions);
@@ -96,11 +99,9 @@ fn a_block_that_chooses_does_not_depend_on_its_cut() {
     );
 }
 
-/// The same over a file whose matrices have six stored types, with prompts on both sides of the choice.
-#[test]
-#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
-fn a_block_of_mixed_types_does_not_depend_on_its_cut() {
-    let mut target = on_units(MIXED_FILE, 6000);
+/// The same over a file whose matrices have many stored types, with prompts on both sides of the choice.
+fn mixed_types(file: &str) {
+    let mut target = on_units(file, 6000);
     for (length, cuts) in [
         (39, [(100, &[17][..]), (UNIT_ROWS, &[38])]),
         (1024, [(100, &[]), (UNIT_ROWS, &[17, 1023])]),
@@ -108,6 +109,18 @@ fn a_block_of_mixed_types_does_not_depend_on_its_cut() {
     ] {
         cut_alike(&mut target, length, &cuts);
     }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
+fn a_block_of_mixed_types_does_not_depend_on_its_cut() {
+    mixed_types(MIXED_FILE);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"]
+fn a_block_of_two_bit_types_does_not_depend_on_its_cut() {
+    mixed_types(SMALL_FILE);
 }
 
 /// The time of a block of each length behind two that warm the cards and the host up. A diagnostic rate, not a benchmark:

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: nano_int8.rs
-// Description: NemoChonk Nano's prompt products on gfx1201's integer matrix unit: the quantizer of FP32 rows to blocks of 32 signed codes, and the products of stored rows (Q8_0, MXFP4, Q6_K, IQ3_S and IQ3_XXS) by those codes, thirty-two matrix rows and up to sixty-four token rows a wave, either stored as FP32 rows or activated and quantized again in the wave for the product behind them.
+// Description: NemoChonk Nano's prompt products on gfx1201's integer matrix unit: the quantizer of FP32 rows to blocks of 32 signed codes, and the products of the rows of twelve stored types by those codes, thirty-two matrix rows and up to sixty-four token rows a wave, either stored as FP32 rows or activated and quantized again in the wave for the product behind them.
 // Example: kernel-forge nano-int8-q8 backends/amd/asm/nano_int8_q8_gfx1201_v1.s
 // =============================================================================
 
@@ -17,6 +17,14 @@
 //! | `Q6_K` | the dots of the block's two groups of sixteen columns, each times its group's integer scale, added up | the scale of the 256 columns |
 //! | `IQ3_S` | the dot of the signed grid values | that scale times `2 s + 1`, `s` the block's four bits |
 //! | `IQ3_XXS` | the dot of the signed grid values | that scale times `s / 2 + 1/4` |
+//! | `IQ2_XXS` | the dot of the signed grid values | that scale times `(2 s + 1) / 8` |
+//! | `IQ1_S` | the dot of eight times the grid's values, each one more or less by the block's shift bit | that scale times `(2 s + 1) / 8` |
+//! | `IQ2_S`, `IQ2_XS` | the dots of the block's two groups of sixteen columns, each times its `2 s + 1`, added up | that scale over 8 |
+//! | `IQ4_XS` | the dot of the book's values | that scale times the block's six bits less 32 |
+//! | `Q5_K`, `Q4_K` | the dot of the codes | that scale times the block's six bits |
+//!
+//! `Q5_K` and `Q4_K` also store a minimum. With `S` the sum of the block's token codes and `m` the minimum, a step is
+//! `acc = fma(fma(f32(S), -m, f32(I) · w), d, acc)`.
 //!
 //! **The layout.** Token rows lie in tiles of sixteen. A tile holds a step of [`STEP_BYTES`] a block: sixteen FP32
 //! scales, then sixteen bytes for each of the 32 lanes. Lane `16 h + t` holds token `t`: the columns `8 h .. 8 h + 8` of
@@ -28,6 +36,7 @@
 //! `1.5 · 2^23`, so behind it the accumulator holds the float `1.5 · 2^23 + I` (`|I| < 2^22`), and one subtraction
 //! leaves `f32(I)`.
 
+use super::nano_int8_codes::{NanoStored, table};
 use super::nano_product::ops;
 use super::sampling::divide_f32;
 use crate::asm::{LoadQueue, Source};
@@ -40,16 +49,6 @@ pub const QUANTIZE_BLOCKS: usize = 8;
 /// The scalar that holds the bits of `1.5 · 2^23`.
 const MAGIC_SGPR: &str = "s60";
 
-/// How the rows of a matrix are stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NanoStored {
-    Q8,
-    Mxfp4,
-    Q6K,
-    Iq3S,
-    Iq3Xxs,
-}
-
 /// What a product reads and what it leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shape {
@@ -57,72 +56,6 @@ pub(crate) struct Shape {
     /// Whether it stores the activation of every sum as token tiles, or the sums as FP32 rows.
     pub activated: bool,
 }
-
-impl NanoStored {
-    /// Bytes of a stored block, and its blocks of 32 columns.
-    const fn stored(self) -> (usize, usize) {
-        match self {
-            Self::Q8 => (34, 1),
-            Self::Mxfp4 => (17, 1),
-            Self::Q6K => (210, 8),
-            Self::Iq3S => (110, 8),
-            Self::Iq3Xxs => (98, 8),
-        }
-    }
-    /// Blocks of 32 columns of one slot of the ring, and of one turn of the row loop.
-    const fn strides(self) -> (usize, usize) {
-        if self.stored().1 == 1 { (1, 4) } else { (4, 8) }
-    }
-    /// Registers one row tile takes in a slot.
-    const fn slot(self) -> u32 {
-        match self {
-            Self::Q8 => 5,
-            Self::Mxfp4 => 3,
-            Self::Q6K | Self::Iq3S | Self::Iq3Xxs => 14,
-        }
-    }
-    /// The first register of the token codes, behind the ring and the decoded codes.
-    const fn tokens(self) -> u32 {
-        if self.stored().1 == 1 { 136 } else { 160 }
-    }
-    /// The first register of the decoded codes of a row tile.
-    const fn decoded(self, rt: u32) -> u32 {
-        match self {
-            // behind the ring that its smaller blocks leave
-            Self::Mxfp4 => 120 + 6 * rt,
-            Self::Q8 | Self::Q6K => 156,
-            Self::Iq3S | Self::Iq3Xxs => 152 + 4 * rt,
-        }
-    }
-    /// The counts of token tiles that have a loop of their own, the largest first. A record of another count takes the
-    /// next larger one, which reads its last tile again: the longer decoders have no room for four loops in a module.
-    const fn loops(self) -> &'static [u32] {
-        match self {
-            Self::Q8 | Self::Mxfp4 => &[4, 3, 2, 1],
-            // its matrices are whole ones over all rows of a block
-            Self::Q6K => &[4],
-            Self::Iq3S | Self::Iq3Xxs => &[4, 2, 1],
-        }
-    }
-    /// Whether its columns are looked up in a table, which a wave keeps in local memory.
-    const fn indexed(self) -> bool {
-        matches!(self, Self::Iq3S | Self::Iq3Xxs)
-    }
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Q8 => "Q8_0",
-            Self::Mxfp4 => "MXFP4",
-            Self::Q6K => "Q6_K",
-            Self::Iq3S => "IQ3_S",
-            Self::Iq3Xxs => "IQ3_XXS",
-        }
-    }
-}
-
-/// Bytes of the table of an indexed type: the grid's magnitudes, four a word, then at [`SIGNS`] a mask of eight bytes for
-/// each run of eight signs.
-pub const NANO_INT8_TABLE_BYTES: usize = 4096;
-const SIGNS: usize = 2048;
 
 /// **The quantizer.** Arguments: `0x00` FP32 rows, `0x08` token tiles, `0x10` a list of source rows or zero, `0x18`
 /// blocks a row, `0x1c` slots, `0x20` groups of [`QUANTIZE_BLOCKS`] a row, `0x24` `2^32` over them rounded up, `0x28`
@@ -279,130 +212,35 @@ v_mov_b32 v17, v16",
 }
 
 /// Registers of a product's wave.
-const LANE: u32 = 0;
+pub(super) const LANE: u32 = 0;
 /// Offsets of the lane's weight codes and of its row's scales, and of its token codes and scales.
-const AT_CODES: u32 = 1;
-const AT_SCALE: u32 = 2;
+pub(super) const AT_CODES: u32 = 1;
+pub(super) const AT_SCALE: u32 = 2;
 const AT_TOKENS: u32 = 3;
 const AT_SCALES: u32 = 4;
 /// The scale of the block at hand, or of its two groups.
-const GROUPS: [u32; 2] = [5, 6];
-/// `IQ3_S`: the offset of the lane's signs. `IQ3_XXS`: where its signs begin in a word.
-const SIGN: u32 = 6;
+pub(super) const GROUPS: [u32; 2] = [5, 6];
 const START: u32 = 8;
 const SUMS: u32 = 16;
-const DOTS: u32 = 80;
-const RING: u32 = 96;
-/// `Q6_K`: the loaded scales of 256 columns.
-const LOADED: u32 = 152;
+pub(super) const DOTS: u32 = 80;
+pub(super) const RING: u32 = 96;
 
 /// The first register of the sums of row tile `rt` and token tile `tt`.
 const fn sums(rt: u32, tt: u32) -> u32 {
     SUMS + 8 * (rt * 4 + tt)
 }
 
-struct Walk {
-    weights: NanoStored,
+pub(super) struct BlockWalk {
+    pub(super) weights: NanoStored,
     tiles: u32,
-    queue: LoadQueue,
+    pub(super) queue: LoadQueue,
 }
 
-impl Walk {
-    fn slot(&self, slot: usize, rt: u32) -> u32 {
-        RING + (slot as u32 * 2 + rt) * self.weights.slot()
-    }
+impl BlockWalk {
     /// A token tile's scales, then its codes.
     fn tokens(&self, set: usize, tt: u32) -> u32 {
         self.weights.tokens() + (set as u32 * 4 + tt) * 12
     }
-    /// The scale of 256 columns of a row tile.
-    const fn scale(&self, rt: u32) -> u32 {
-        match self.weights {
-            NanoStored::Q6K => LOADED + 2 + rt,
-            // a lane's number is not read again before the stores, which count it anew
-            _ => [LANE, 7][rt as usize],
-        }
-    }
-
-    fn issue_weights(&mut self, out: &mut Source, slot: usize) {
-        let mut loads = 0;
-        for rt in 0..2 {
-            let w = self.slot(slot, rt);
-            let base = 4 + 24 * rt;
-            let mut load = |kind: &str, to: u32, words: u32, from: u32, offset: usize| {
-                loads += 1;
-                let to = if words == 1 {
-                    format!("v{to}")
-                } else {
-                    format!("v[{to}:{}]", to + words - 1)
-                };
-                out.line(&format!(
-                    "global_load_{kind} {to}, v{from}, s[{base}:{}] offset:{offset}",
-                    base + 1
-                ));
-            };
-            let pair = "dwordx2";
-            match self.weights {
-                NanoStored::Q8 => {
-                    let at = slot * 34;
-                    load(pair, w, 2, AT_CODES, at + 2);
-                    load(pair, w + 2, 2, AT_CODES, at + 18);
-                    load("u16", w + 4, 1, AT_SCALE, at);
-                }
-                NanoStored::Mxfp4 => {
-                    let at = slot * 17;
-                    load(pair, w, 2, AT_CODES, at + 1);
-                    load("u8", w + 2, 1, AT_SCALE, at);
-                }
-                // four runs of low bits, two of high ones, the scales of eight groups
-                NanoStored::Q6K => {
-                    for run in 0..4 {
-                        load(
-                            pair,
-                            w + 2 * run,
-                            2,
-                            AT_CODES,
-                            64 * slot + 16 * run as usize,
-                        );
-                    }
-                    for run in 0..2 {
-                        let at = 128 + 32 * slot + 16 * run as usize;
-                        load(pair, w + 8 + 2 * run, 2, AT_CODES, at);
-                    }
-                    load(pair, w + 12, 2, AT_SCALE, 192 + 8 * slot);
-                }
-                // the low bytes of the indices, the signs, the ninth bits, the scales
-                NanoStored::Iq3S => {
-                    for run in 0..2 {
-                        let at = 2 + 32 * slot + 16 * run as usize;
-                        load("dwordx4", w + 4 * run, 4, AT_CODES, at);
-                    }
-                    load("dwordx4", w + 8, 4, SIGN, 74 + 16 * slot);
-                    load("dword", w + 12, 1, AT_SCALE, 66 + 4 * slot);
-                    load("d16_b16", w + 13, 1, AT_SCALE, 106 + 2 * slot);
-                }
-                // the indices, then the signs with the scales in one word a block
-                NanoStored::Iq3Xxs => {
-                    for run in 0..2 {
-                        let at = 2 + 32 * slot + 16 * run as usize;
-                        load("dwordx4", w + 4 * run, 4, AT_CODES, at);
-                    }
-                    load("dwordx4", w + 8, 4, AT_SCALE, 66 + 16 * slot);
-                }
-            }
-            if slot == 0 {
-                match self.weights {
-                    NanoStored::Q6K => load("u16", LOADED + rt, 1, AT_SCALE, 208),
-                    NanoStored::Iq3S | NanoStored::Iq3Xxs => {
-                        load("d16_hi_b16", w + 13, 1, AT_SCALE, 0);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        self.queue.issue(&format!("w{slot}"), loads);
-    }
-
     fn issue_tokens(&mut self, out: &mut Source, set: usize, block: usize) {
         let at = block * STEP_BYTES;
         for tt in 0..self.tiles {
@@ -428,188 +266,6 @@ impl Walk {
             .issue(&format!("x{set}"), 3 * self.tiles as usize);
     }
 
-    /// What the scales of a slot's rows need once, at the slot's first block.
-    fn open(&self, out: &mut Source, slot: usize) {
-        for rt in 0..2 {
-            let w = self.slot(slot, rt);
-            let scale = self.scale(rt);
-            match self.weights {
-                NanoStored::Q6K if slot == 0 => {
-                    // its codes are read times four
-                    out.line(&format!("v_cvt_f32_f16 v{scale}, v{}.l", LOADED + rt));
-                    out.line(&format!("v_mul_f32 v{scale}, 0.25, v{scale}"));
-                }
-                NanoStored::Iq3S | NanoStored::Iq3Xxs if slot == 0 => {
-                    out.line(&format!("v_cvt_f32_f16 v{scale}, v{}.h", w + 13));
-                    if self.weights == NanoStored::Iq3Xxs {
-                        out.line(&format!("v_mul_f32 v{scale}, 0.5, v{scale}"));
-                    }
-                }
-                _ => {}
-            }
-            if self.weights == NanoStored::Iq3S {
-                // the ninth bits from the lane's first one on
-                out.line(&format!("v_sub_nc_u32 v{DOTS}, v{AT_CODES}, v{AT_SCALE}"));
-                out.line(&format!("v_lshrrev_b32 v{0}, v{DOTS}, v{0}", w + 12));
-            }
-        }
-    }
-
-    /// The codes of block `at` of a slot, looked up for both row tiles.
-    fn look_up(&self, out: &mut Source, slot: usize, at: u32) {
-        let moved = |by: i32, of: u32, to: u32| match by {
-            0 => format!("v_mov_b32 v{to}, v{of}"),
-            1.. => format!("v_lshlrev_b32 v{to}, {by}, v{of}"),
-            _ => format!("v_lshrrev_b32 v{to}, {}, v{of}", -by),
-        };
-        // a place of the table a register, from here on
-        let places = DOTS;
-        for rt in 0..2 {
-            let w = self.slot(slot, rt);
-            for step in 0..2 {
-                let index = w + 2 * at + step;
-                for pick in 0..2 {
-                    let t = places + 6 * rt + 2 * step + pick;
-                    out.line(&moved(if pick == 0 { 2 } else { -6 }, index, t));
-                    out.line(&format!("v_and_b32 v{t}, s61, v{t}"));
-                    if self.weights == NanoStored::Iq3S {
-                        let bit = 8 * at + 4 * step + pick;
-                        let spare = places + 12;
-                        out.line(&moved(10 - bit as i32, w + 12, spare));
-                        out.line(&format!("v_and_or_b32 v{t}, v{spare}, s62, v{t}"));
-                    }
-                }
-                let t = places + 6 * rt + 4 + step;
-                let signs = w + 8 + at;
-                match (self.weights, step) {
-                    (NanoStored::Iq3S, 0) => out.line(&moved(3, signs, t)),
-                    (NanoStored::Iq3S, _) => out.line(&moved(-13, signs, t)),
-                    (_, 0) => {
-                        out.line(&format!(
-                            "v_lshrrev_b32 v{}, v{SIGN}, v{signs}",
-                            places + 13
-                        ));
-                        out.line(&moved(3, places + 13, t));
-                    }
-                    (_, _) => out.line(&moved(-11, places + 13, t)),
-                }
-                out.line(&format!("v_and_b32 v{t}, s63, v{t}"));
-            }
-        }
-        for rt in 0..2 {
-            let codes = self.weights.decoded(rt);
-            for step in 0..2 {
-                for pick in 0..2 {
-                    let from = places + 6 * rt + 2 * step + pick;
-                    out.line(&format!(
-                        "ds_load_b32 v{}, v{from}",
-                        codes + 2 * step + pick
-                    ));
-                }
-            }
-        }
-        // the masks take the places of the indices, once those are read
-        for rt in 0..2 {
-            for step in 0..2 {
-                let from = places + 6 * rt + 4 + step;
-                let to = places + 6 * rt + 2 * step;
-                out.line(&format!(
-                    "ds_load_b64 v[{to}:{}], v{from} offset:{SIGNS}",
-                    to + 1
-                ));
-            }
-        }
-        out.line("s_wait_dscnt 0");
-        for rt in 0..2 {
-            let codes = self.weights.decoded(rt);
-            for i in 0..4 {
-                let (mask, one) = (places + 6 * rt + i, places + 12);
-                out.line(&format!("v_and_b32 v{one}, s64, v{mask}"));
-                out.line(&format!("v_xad_u32 v{0}, v{0}, v{mask}, v{one}", codes + i));
-            }
-        }
-    }
-
-    /// The four words of codes the matrix unit reads for one row tile, and its scales in [`GROUPS`] or in a register of
-    /// its own, which the last value names.
-    fn decode(&self, out: &mut Source, slot: usize, rt: u32, at: u32) -> (u32, u32) {
-        let w = self.slot(slot, rt);
-        let d = self.weights.decoded(rt);
-        match self.weights {
-            NanoStored::Q8 => {
-                out.line(&format!("v_cvt_f32_f16 v{0}, v{0}.l", w + 4));
-                (w, w + 4)
-            }
-            NanoStored::Mxfp4 => {
-                out.line(&format!("v_subrev_nc_u32 v{0}, 128, v{0}", w + 2));
-                for half in 0..2 {
-                    out.line(&format!("v_and_b32 v{}, s61, v{}", d + half, w + half));
-                    out.line(&format!("v_lshrrev_b32 v{0}, 4, v{0}", w + half));
-                    out.line(&format!("v_and_b32 v{}, s61, v{}", d + 2 + half, w + half));
-                }
-                out.line(&format!("v_ldexp_f32 v{0}, 1.0, v{0}", w + 2));
-                for dword in 0..4 {
-                    let (n, t) = (d + dword, d + 4);
-                    out.line(&format!("v_perm_b32 v{t}, s63, s64, v{n}"));
-                    out.line(&format!("v_xor_b32 v{n}, s62, v{n}"));
-                    out.line(&format!("v_perm_b32 v{n}, s65, s66, v{n}"));
-                    out.line(&format!("v_xor_b32 v{n}, v{n}, v{t}"));
-                }
-                (d, w + 2)
-            }
-            // four times the code less 32: the low bits at two, the high ones at six, the top one turned
-            NanoStored::Q6K => {
-                for i in 0..4 {
-                    let low = w + 4 * (at % 2) + i;
-                    let high = w + 8 + i;
-                    let (code, t) = (d + i, DOTS + i);
-                    out.line(&if at < 2 {
-                        format!("v_lshlrev_b32 v{code}, 2, v{low}")
-                    } else {
-                        format!("v_lshrrev_b32 v{code}, 2, v{low}")
-                    });
-                    out.line(&format!("v_and_b32 v{code}, s61, v{code}"));
-                    let from = if at == 3 {
-                        high
-                    } else {
-                        out.line(&format!("v_lshlrev_b32 v{t}, {}, v{high}", 6 - 2 * at));
-                        t
-                    };
-                    out.line(&format!("v_and_b32 v{t}, s62, v{from}"));
-                    out.line(&format!("v_xor3_b32 v{code}, v{code}, v{t}, s63"));
-                }
-                for (step, group) in GROUPS.into_iter().enumerate() {
-                    let byte = 2 * at + step as u32;
-                    let from = w + 12 + byte / 4;
-                    out.line(&if byte % 4 == 3 {
-                        format!("v_ashrrev_i32 v{group}, 24, v{from}")
-                    } else {
-                        format!("v_bfe_i32 v{group}, v{from}, {}, 8", 8 * (byte % 4))
-                    });
-                    out.line(&format!("v_cvt_f32_i32 v{group}, v{group}"));
-                }
-                (d, self.scale(rt))
-            }
-            NanoStored::Iq3S | NanoStored::Iq3Xxs => {
-                let own = GROUPS[0];
-                out.line(&if self.weights == NanoStored::Iq3S {
-                    format!("v_bfe_u32 v{own}, v{}, {}, 4", w + 13, 4 * at)
-                } else {
-                    format!("v_lshrrev_b32 v{own}, 28, v{}", w + 8 + at)
-                });
-                out.line(&format!("v_cvt_f32_u32 v{own}, v{own}"));
-                // the scale of 256 columns by 2 s + 1, or its half by s + 1/2
-                if self.weights == NanoStored::Iq3S {
-                    out.line(&format!("v_fma_f32 v{own}, v{own}, 2.0, 1.0"));
-                } else {
-                    out.line(&format!("v_add_f32 v{own}, 0.5, v{own}"));
-                }
-                out.line(&format!("v_mul_f32 v{own}, v{own}, v{}", self.scale(rt)));
-                (d, own)
-            }
-        }
-    }
-
     fn multiply(&self, out: &mut Source, block: usize, set: usize) {
         let (chunk, _) = self.weights.strides();
         let (slot, at) = (block / chunk, block % chunk);
@@ -627,10 +283,18 @@ impl Walk {
         for rt in 0..2 {
             let (codes, scale) = self.decode(out, slot, rt, at as u32);
             for tt in 0..self.tiles {
+                if self.weights.passes_over() && matches!(tt, 1 | 2) {
+                    let branch = ["scc0", "vccz"][tt as usize - 1];
+                    out.line(&format!("s_cbranch_{branch} .Lpast{block}x{rt}"));
+                }
                 let x = self.tokens(set, tt);
                 let sum = sums(rt, tt);
                 // a group of sixteen columns has a scale of its own, so each step leaves its own dots
-                let grouped = self.weights == NanoStored::Q6K;
+                let grouped = self.weights.grouped();
+                let above_minimum = self.weights.above_minimum();
+                if above_minimum && rt == 0 {
+                    self.count(out, tt, x + 8);
+                }
                 let last = if grouped { DOTS } else { DOTS + 8 * (tt % 2) };
                 let steps = if grouped {
                     [(0, DOTS, START), (2, DOTS + 8, START)]
@@ -670,6 +334,25 @@ impl Walk {
                         out,
                     );
                 }
+                if above_minimum {
+                    pairs(
+                        &|e| format!("v_dual_mul_f32 v{0}, v{0}, v{scale}", last + e),
+                        out,
+                    );
+                    for e in 0..8 {
+                        out.line(&format!(
+                            "v_fmac_f32_dpp v{}, v{}, v{} row_share:{e} row_mask:0xf bank_mask:0xf",
+                            last + e,
+                            self.counted(tt),
+                            GROUPS[1]
+                        ));
+                    }
+                    pairs(
+                        &|e| format!("v_dual_fmac_f32 v{}, v{}, v{}", sum + e, last + e, x + e),
+                        out,
+                    );
+                    continue;
+                }
                 pairs(
                     &|e| format!("v_dual_mul_f32 v{0}, v{1}, v{0}", last + e, x + e),
                     out,
@@ -678,6 +361,9 @@ impl Walk {
                     &|e| format!("v_dual_fmac_f32 v{}, v{}, v{scale}", sum + e, last + e),
                     out,
                 );
+            }
+            if self.weights.passes_over() {
+                out.label(&format!(".Lpast{block}x{rt}"));
             }
         }
     }
@@ -715,18 +401,24 @@ impl Walk {
                 out.line(&format!("v_add_nc_u32 v{register}, s42, v{register}"));
             }
         };
-        let own: &[u32] = if self.weights == NanoStored::Iq3S {
-            &[AT_CODES, AT_SCALE, SIGN]
-        } else {
-            &[AT_CODES, AT_SCALE]
-        };
+        let own = self.weights.offsets();
         let weights = turn / stored * bytes;
         out.line(&format!("s_mul_i32 s43, s15, {STEP_BYTES}"));
         advance(out, own, weights, "s16");
         out.label(&format!(".Lturn{tiles}"));
+        // vcc says whether the record has more than two token tiles, and scc whether it has more than one
+        let more = |out: &mut Source| out.line("s_cmp_gt_u32 s49, 16");
+        if self.weights.passes_over() {
+            out.line("s_cmp_gt_u32 s49, 32");
+            out.line("s_cselect_b32 vcc_lo, -1, 0");
+            more(out);
+        }
         for block in 0..turn {
             if block + 1 == turn {
                 advance(out, &[AT_TOKENS, AT_SCALES], turn * STEP_BYTES, "s43");
+                if self.weights.passes_over() {
+                    more(out);
+                }
             }
             self.issue_tokens(out, (block + 1) % 2, (block + 1) % turn);
             let slot = block / chunk;
@@ -746,35 +438,11 @@ impl Walk {
     }
 }
 
-/// The table of an indexed type from memory to local memory, sixteen bytes a lane and load.
-fn table(out: &mut Source) {
-    let loads = NANO_INT8_TABLE_BYTES / 512;
-    out.line("v_lshlrev_b32 v7, 4, v0");
-    for i in 0..loads as u32 {
-        let to = DOTS + 4 * i;
-        out.line(&format!(
-            "global_load_dwordx4 v[{to}:{}], v7, s[18:19] offset:{}",
-            to + 3,
-            512 * i
-        ));
-    }
-    out.line("s_waitcnt vmcnt(0)");
-    for i in 0..loads as u32 {
-        let from = DOTS + 4 * i;
-        out.line(&format!(
-            "ds_store_b128 v7, v[{from}:{}] offset:{}",
-            from + 3,
-            512 * i
-        ));
-    }
-    out.line("s_wait_dscnt 0");
-}
-
 /// **A product.** Arguments: `0x00` weights, `0x08` token tiles, `0x10` output, `0x18` records, `0x20` the count of the
 /// inner index, `0x24` `2^32` over it rounded up, `0x28` one where the inner index is the record and zero where it is
 /// the group of rows, `0x2c` blocks a matrix row (a multiple of four, or of eight for a type of 256 columns), `0x30`
 /// bytes a matrix row, `0x34` bytes from a token's row to the next one's (an activated product: bytes of a token tile of
-/// its output), `0x38` the table of an indexed type ([`NANO_INT8_TABLE_BYTES`]). A record of 32 bytes: the weights' distance, the
+/// its output), `0x38` the table of an indexed type ([`super::nano_int8_codes::NANO_INT8_TABLE_BYTES`]). A record of 32 bytes: the weights' distance, the
 /// output's distance (both 64 bits), the first token tile, the live token rows, two zeros. A record without live rows
 /// does nothing.
 fn product(file: &str, shape: Shape) -> String {
@@ -846,39 +514,7 @@ s_addc_u32 s33, s7, s31",
     if weights.indexed() {
         table(&mut out);
     }
-    match weights {
-        NanoStored::Q8 => {}
-        // doubled codes of the nibbles 0..7 and 8..15, each xored with what the other permute adds
-        NanoStored::Mxfp4 => ops(
-            &mut out,
-            "s_mov_b32 s61, 0x0f0f0f0f
-s_mov_b32 s62, 0x08080808
-s_mov_b32 s64, 0x030201ff
-s_mov_b32 s63, 0xf3f7f904
-s_mov_b32 s66, 0x0201ff00
-s_mov_b32 s65, 0x0b0705fc",
-        ),
-        NanoStored::Q6K => ops(
-            &mut out,
-            "s_mov_b32 s61, 0x3c3c3c3c
-s_mov_b32 s62, 0xc0c0c0c0
-s_mov_b32 s63, 0x80808080",
-        ),
-        // a byte and the ninth bit of an index of four bytes, a place in the masks of eight bytes, a one in each byte
-        NanoStored::Iq3S => ops(
-            &mut out,
-            "s_mov_b32 s61, 0x3fc
-s_mov_b32 s62, 0x400
-s_mov_b32 s63, 0x7f8
-s_mov_b32 s64, 0x01010101",
-        ),
-        NanoStored::Iq3Xxs => ops(
-            &mut out,
-            "s_mov_b32 s61, 0x3fc
-s_mov_b32 s63, 0x3f8
-s_mov_b32 s64, 0x01010101",
-        ),
-    }
+    weights.constants(&mut out);
     out.comment("the lane's row of a row tile, its half's codes, its token and its half's scales");
     let half = if weights.indexed() { 2 } else { 8 };
     ops(
@@ -893,11 +529,7 @@ v_lshlrev_b32 v{AT_TOKENS}, 4, v{LANE}
 v_lshlrev_b32 v{AT_SCALES}, 5, v6"
         ),
     );
-    match weights {
-        NanoStored::Iq3S => out.line(&format!("v_add_nc_u32 v{SIGN}, v{AT_SCALE}, v6")),
-        NanoStored::Iq3Xxs => out.line(&format!("v_mul_u32_u24 v{SIGN}, 7, v6")),
-        _ => {}
-    }
+    weights.places(&mut out);
     for e in 0..8 {
         out.line(&format!("v_mov_b32 v{}, {MAGIC_SGPR}", START + e));
     }
@@ -907,7 +539,7 @@ v_lshlrev_b32 v{AT_SCALES}, 5, v6"
     }
     for &tiles in weights.loops() {
         out.label(&format!(".Ltiles{tiles}"));
-        let mut walk = Walk {
+        let mut walk = BlockWalk {
             weights,
             tiles,
             queue: LoadQueue::default(),
@@ -920,7 +552,7 @@ v_lshlrev_b32 v{AT_SCALES}, 5, v6"
     out.label(".Lstore");
     out.comment("the last turn's loads land in registers the stores use");
     out.line("s_waitcnt vmcnt(0)");
-    if weights.indexed() {
+    if weights.takes_lane() {
         out.line(&format!("v_mbcnt_lo_u32_b32 v{LANE}, -1, 0"));
     }
     if activated {
@@ -1156,74 +788,34 @@ s_mov_b32 exec_lo, -1",
     }
 }
 
-/// The `Q8_0` product that stores FP32 rows.
-pub fn q8() -> String {
-    let shape = Shape {
-        weights: NanoStored::Q8,
-        activated: false,
-    };
-    product("nano_int8_q8_gfx1201_v1.s", shape)
-}
+/// The products by their names: what they read, and whether they activate their sums and store them as codes.
+const PRODUCTS: [(&str, NanoStored, bool); 20] = [
+    ("nano-int8-q8", NanoStored::Q8, false),
+    ("nano-int8-q8-up", NanoStored::Q8, true),
+    ("nano-int8-mxfp4", NanoStored::Mxfp4, false),
+    ("nano-int8-mxfp4-up", NanoStored::Mxfp4, true),
+    ("nano-int8-q6k", NanoStored::Q6K, false),
+    ("nano-int8-q6k-up", NanoStored::Q6K, true),
+    ("nano-int8-q5k", NanoStored::Q5K, false),
+    ("nano-int8-q5k-up", NanoStored::Q5K, true),
+    ("nano-int8-q4k", NanoStored::Q4K, false),
+    ("nano-int8-q4k-up", NanoStored::Q4K, true),
+    ("nano-int8-iq4xs", NanoStored::Iq4Xs, false),
+    ("nano-int8-iq4xs-up", NanoStored::Iq4Xs, true),
+    ("nano-int8-iq3s", NanoStored::Iq3S, false),
+    ("nano-int8-iq3xxs", NanoStored::Iq3Xxs, false),
+    ("nano-int8-iq2s", NanoStored::Iq2S, false),
+    ("nano-int8-iq2xs", NanoStored::Iq2Xs, false),
+    ("nano-int8-iq2xs-up", NanoStored::Iq2Xs, true),
+    ("nano-int8-iq2xxs", NanoStored::Iq2Xxs, false),
+    ("nano-int8-iq2xxs-up", NanoStored::Iq2Xxs, true),
+    ("nano-int8-iq1s", NanoStored::Iq1S, false),
+];
 
-/// The `Q8_0` product that activates its sums and stores them as codes.
-pub fn q8_up() -> String {
-    let shape = Shape {
-        weights: NanoStored::Q8,
-        activated: true,
-    };
-    product("nano_int8_q8_up_gfx1201_v1.s", shape)
-}
-
-/// The MXFP4 product that stores FP32 rows.
-pub fn mxfp4() -> String {
-    let shape = Shape {
-        weights: NanoStored::Mxfp4,
-        activated: false,
-    };
-    product("nano_int8_mxfp4_gfx1201_v1.s", shape)
-}
-
-/// The MXFP4 product that activates its sums and stores them as codes.
-pub fn mxfp4_up() -> String {
-    let shape = Shape {
-        weights: NanoStored::Mxfp4,
-        activated: true,
-    };
-    product("nano_int8_mxfp4_up_gfx1201_v1.s", shape)
-}
-
-/// The `Q6_K` product that stores FP32 rows.
-pub fn q6k() -> String {
-    let shape = Shape {
-        weights: NanoStored::Q6K,
-        activated: false,
-    };
-    product("nano_int8_q6k_gfx1201_v1.s", shape)
-}
-
-/// The `Q6_K` product that activates its sums and stores them as codes.
-pub fn q6k_up() -> String {
-    let shape = Shape {
-        weights: NanoStored::Q6K,
-        activated: true,
-    };
-    product("nano_int8_q6k_up_gfx1201_v1.s", shape)
-}
-
-/// The `IQ3_S` product that stores FP32 rows.
-pub fn iq3s() -> String {
-    let shape = Shape {
-        weights: NanoStored::Iq3S,
-        activated: false,
-    };
-    product("nano_int8_iq3s_gfx1201_v1.s", shape)
-}
-
-/// The `IQ3_XXS` product that stores FP32 rows.
-pub fn iq3xxs() -> String {
-    let shape = Shape {
-        weights: NanoStored::Iq3Xxs,
-        activated: false,
-    };
-    product("nano_int8_iq3xxs_gfx1201_v1.s", shape)
+/// The source of the product of that name, and its file.
+pub fn source(name: &str) -> Option<(String, &'static str)> {
+    let (name, weights, activated) = PRODUCTS.into_iter().find(|(of, ..)| *of == name)?;
+    let file = format!("{}_gfx1201_v1.s", name.replace('-', "_"));
+    let source = product(&file, Shape { weights, activated });
+    Some((source, Box::leak(file.into_boxed_str())))
 }

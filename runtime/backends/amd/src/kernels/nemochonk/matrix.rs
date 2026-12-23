@@ -7,10 +7,11 @@
 //! **The encoding.** An activation row is `Q8B32`: a block of 32 values has the scale `d = m / 127`, `m` its largest
 //! magnitude, and the codes `rne(x · (127 / m))` (`tenta_w4a8::quantize_row` is the definition). A result starts at
 //! `+0.0` and takes the blocks in ascending order, `acc = fma(f32(I) · d, w, acc)`, with `I` the exact integer dot of the
-//! block's codes and `w` the scale of the matrix row's block. `Q6_K` stores an integer scale for every sixteen columns:
-//! there `I` is the sum of the dots of the block's two halves, each times its integer, and `w` the scale of the 256
-//! columns. So a result's bits depend on its matrix row and its token row alone, not on the tile, the block or the prompt
-//! cut they were computed in.
+//! block's codes and `w` the scale of the matrix row's block. `Q6_K`, `IQ2_S` and `IQ2_XS` store an integer scale for
+//! every sixteen columns: there `I` is the sum of the dots of the block's two halves, each times its integer, and `w` the
+//! scale of the 256 columns. `Q5_K` and `Q4_K` store a minimum `m` below which no code lies: there
+//! `acc = fma(fma(f32(sum of the token's codes), -m, f32(I) · w), d, acc)`. So a result's bits depend on its matrix row
+//! and its token row alone, not on the tile, the block or the prompt cut they were computed in.
 //!
 //! **A token tile** is sixteen rows. For every block of 32 columns it holds sixteen FP32 scales and then 32 lanes of
 //! sixteen codes: lane `16 h + t` has token `t`, and the columns [`column`] gives half `h`. Matrices of every type read
@@ -54,55 +55,97 @@ pub(super) const fn unit_programs(code: u32) -> Option<(Program, Option<Program>
         14 => Some((Program::NanoInt8Q6k, Some(Program::NanoInt8Q6kUp))),
         21 => Some((Program::NanoInt8Iq3s, None)),
         18 => Some((Program::NanoInt8Iq3xxs, None)),
+        13 => Some((Program::NanoInt8Q5k, Some(Program::NanoInt8Q5kUp))),
+        12 => Some((Program::NanoInt8Q4k, Some(Program::NanoInt8Q4kUp))),
+        23 => Some((Program::NanoInt8Iq4xs, Some(Program::NanoInt8Iq4xsUp))),
+        22 => Some((Program::NanoInt8Iq2s, None)),
+        17 => Some((Program::NanoInt8Iq2xs, Some(Program::NanoInt8Iq2xsUp))),
+        16 => Some((Program::NanoInt8Iq2xxs, Some(Program::NanoInt8Iq2xxsUp))),
+        19 => Some((Program::NanoInt8Iq1s, None)),
         _ => None,
     }
 }
 
-/// Where the table of the matrix unit begins behind an indexed type's lane table on the card, and where its masks begin.
+/// Where the table of the matrix unit begins behind what the other programs of an indexed type read, and where its masks
+/// begin.
 const TABLE_AT: usize = 8192;
 const TABLE_MASKS: usize = 2048;
+/// The most literals of eight columns that have a word each.
+const SINGLE_LITERALS: usize = 512;
 
-/// The tables of an indexed type: its lanes for the tile programs (`tenta_quant::packed_lanes`), and behind them what its
-/// product on the matrix unit looks up, the grid's magnitudes, four a word, and for each run of eight signs a mask of eight
-/// bytes. A type that looks up nothing, or that no product of the matrix unit takes, has its lanes alone.
+/// Literals of eight columns, a word each. Byte `j` has the columns `j` and `4 + j` in two bits each, which count the
+/// three `values`. Of more than [`SINGLE_LITERALS`] a word also has, in the upper half of its bytes, the one half a grid
+/// behind.
+fn octets(grid: &[u8], values: [u8; 3]) -> Option<Vec<u8>> {
+    let (literals, rest) = grid.as_chunks::<8>();
+    let words = if literals.len() > SINGLE_LITERALS {
+        literals.len() / 2
+    } else {
+        literals.len()
+    };
+    let mut out = vec![0; 4 * words];
+    for (index, literal) in literals.iter().enumerate() {
+        for (column, value) in literal.iter().enumerate() {
+            let code = values.iter().position(|v| v == value)? as u8;
+            out[4 * (index % words) + column % 4] |=
+                code << (2 * (column / 4) + 4 * (index / words));
+        }
+    }
+    rest.is_empty().then_some(out)
+}
+
+/// The tables of an indexed type: what its tile and lone-row programs look up, and at [`TABLE_AT`] what its product on
+/// the matrix unit does, the grid's magnitudes and for each run of eight signs a mask of eight bytes. The first are the
+/// lanes of `tenta_quant::packed_lanes`, or for a type whose index names eight columns its [`octets`]. `IQ1_S` stores no
+/// signs but one eighth above or below, which its programs add. `Q6_K` has its lanes alone.
 pub(super) fn lane_table(
     registry: &tenta_quant::NumericRegistry,
     code: u32,
 ) -> io::Result<Vec<u8>> {
-    let mut lanes = tenta_quant::packed_lanes::compile(registry, code)
+    let lanes = tenta_quant::packed_lanes::compile(registry, code)
         .ok_or_else(|| refused(&format!("GGUF type {code} has no lanes")))?;
-    // 256 lanes of sixteen bytes, 128 bytes of a parity book, then the grid
-    let (book, grid) = (4096..4224, 4224);
-    let direct = match code {
-        21 => true,
-        18 => false,
-        _ => return Ok(lanes),
-    };
     let malformed = || {
         refused(&format!(
             "the lanes of GGUF type {code} are of another size"
         ))
     };
-    let magnitudes = lanes.get(grid..).ok_or_else(malformed)?.to_vec();
-    let signs = if direct {
-        (0..=u8::MAX).collect::<Vec<_>>()
-    } else {
-        lanes.get(book).ok_or_else(malformed)?.to_vec()
+    // 256 lanes of sixteen bytes, 128 bytes of a parity book, then the grid
+    let (book, grid) = (lanes.get(4096..4224), lanes.get(4224..));
+    let (book, grid) = book.zip(grid).ok_or_else(malformed)?;
+    let every = (0..=u8::MAX).collect::<Vec<_>>();
+    let compact = |values| octets(grid, values).ok_or_else(malformed);
+    let (mut table, looked_up, signs) = match code {
+        21 => (lanes.clone(), grid.to_vec(), &every[..]),
+        18 => (lanes.clone(), grid.to_vec(), book),
+        16 => (compact(MAGNITUDES)?, grid.to_vec(), book),
+        17 => (compact(MAGNITUDES)?, compact(MAGNITUDES)?, book),
+        22 => (compact(MAGNITUDES)?, compact(MAGNITUDES)?, &every[..]),
+        19 => (
+            compact([u8::MAX, 0, 1])?,
+            compact([u8::MAX, 0, 1])?,
+            &[][..],
+        ),
+        _ => return Ok(lanes),
     };
-    if lanes.len() > TABLE_AT
-        || magnitudes.len() > TABLE_MASKS
-        || magnitudes.iter().any(|&m| m > 127)
-    {
+    let room = if signs.is_empty() {
+        NANO_INT8_TABLE_BYTES as usize
+    } else {
+        TABLE_MASKS
+    };
+    if table.len() > TABLE_AT || looked_up.len() > room {
         return Err(malformed());
     }
-    lanes.resize(TABLE_AT, 0);
-    lanes.extend(&magnitudes);
-    lanes.resize(TABLE_AT + TABLE_MASKS, 0);
+    table.resize(TABLE_AT, 0);
+    table.extend(&looked_up);
+    table.resize(TABLE_AT + room, 0);
     let mask = |signs: u8| (0..8).map(move |lane| if signs >> lane & 1 == 1 { u8::MAX } else { 0 });
-    lanes.extend(signs.into_iter().flat_map(mask));
-    lanes.resize(TABLE_AT + NANO_INT8_TABLE_BYTES as usize, 0);
-    Ok(lanes)
+    table.extend(signs.iter().flat_map(|&signs| mask(signs)));
+    table.resize(TABLE_AT + NANO_INT8_TABLE_BYTES as usize, 0);
+    Ok(table)
 }
+
+/// The magnitudes of `IQ2_S`, `IQ2_XS` and `IQ2_XXS`.
+const MAGNITUDES: [u8; 3] = [8, 25, 43];
 
 /// Bytes of one token tile of rows of `columns`.
 pub(super) const fn tile_bytes(columns: usize) -> usize {

@@ -168,9 +168,13 @@ s_wait_storecnt 0x0",
 }
 
 impl RingStored {
-    /// Whether its columns are looked up in a table.
+    /// Whether its indices name four columns, as [`super::nano_grid_product`] reads them.
     const fn indexed(self) -> bool {
         matches!(self.code, 18 | 21)
+    }
+    /// Whether its codes name values of a book, as [`super::nano_book_product`] reads them.
+    const fn booked(self) -> bool {
+        matches!(self.code, 16 | 17 | 19 | 22 | 23)
     }
     fn base(self, slot: usize) -> usize {
         RING + slot * self.slot
@@ -197,6 +201,10 @@ impl RingStored {
         let skip = ahead * self.bytes;
         if self.indexed() {
             self.indexed_fetch(out, queue, slot, ahead);
+            return;
+        }
+        if self.booked() {
+            self.book_fetch(out, queue, slot, ahead);
             return;
         }
         let x = |out: &mut Source, queue: &mut LoadQueue, step: usize| {
@@ -353,7 +361,7 @@ s_cbranch_scc1 .Lend{code}x{slot}"
             ));
             let behind = kind.behind();
             let offsets: &[usize] = match code {
-                14 | 21 => &[2, 3, behind],
+                14 | 16 | 19 | 21 => &[2, 3, behind],
                 18 => &[2, 3, behind, behind + 1],
                 0 | 30 => &[2],
                 _ => &[2, 3],
@@ -380,6 +388,10 @@ fn constants(out: &mut Source, kind: RingStored) {
     let behind = kind.behind();
     if kind.indexed() {
         kind.indexed_constants(out);
+        return;
+    }
+    if kind.booked() {
+        kind.book_constants(out);
         return;
     }
     if matches!(kind.code, 0 | 30) {
@@ -482,8 +494,22 @@ pub(super) fn exchange(out: &mut Source, word: usize) {
     }
 }
 
+/// A word whose lower sixteen lanes have the first of two blocks and the upper ones the second: the first block in all
+/// lanes of `first`, and the second in all lanes of `word`.
+pub(super) fn both_halves(out: &mut Source, word: usize, first: usize, other: usize) {
+    ops(
+        out,
+        &format!(
+            "v_permlanex16_b32 v{other}, v{word}, s{CROSS}, s{}
+v_cndmask_b32 v{first}, v{word}, v{other}, s{UPPER}
+v_cndmask_b32 v{word}, v{other}, v{word}, s{UPPER}",
+            CROSS + 1
+        ),
+    );
+}
+
 /// Four unsigned bytes of a word as two pairs of FP16 integers under the exponent of 1,024, less the bias in `s88`.
-fn halves(out: &mut Source, word: usize) {
+pub(super) fn halves(out: &mut Source, word: usize) {
     for (to, pick) in [(FREE[2], 86), (FREE[3], 87)] {
         out.line(&format!("v_perm_b32 v{to}, s85, v{word}, s{pick}"));
         out.line(&format!("v_pk_add_f16 v{to}, v{to}, s88"));
@@ -524,6 +550,7 @@ impl RingStored {
     fn sum(self, out: &mut Source, queue: &mut LoadQueue, slot: usize) {
         match self.code {
             18 | 21 => self.indexed_sum(out, queue, slot),
+            16 | 17 | 19 | 22 | 23 => self.book_sum(out, queue, slot),
             39 => self.digits(out, queue, slot),
             8 => self.bytes(out, queue, slot),
             14 => self.six_bits(out, queue, slot),
@@ -574,15 +601,7 @@ v_or_b32 v{scale}, v{scale}, v{other}"
             if step % 2 == 0 {
                 queue.wait(out, &format!("w{}", step / 2));
                 exchange(out, word);
-                ops(
-                    out,
-                    &format!(
-                        "v_permlanex16_b32 v{other}, v{word}, s{CROSS}, s{}
-v_cndmask_b32 v{first}, v{word}, v{other}, s{UPPER}
-v_cndmask_b32 v{word}, v{other}, v{word}, s{UPPER}",
-                        CROSS + 1
-                    ),
-                );
+                both_halves(out, word, first, other);
             }
             let codes = [first, word][step % 2];
             ops(

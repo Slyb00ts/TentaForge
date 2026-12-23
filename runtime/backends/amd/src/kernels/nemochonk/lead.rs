@@ -84,7 +84,7 @@ impl Drop for Joint {
 pub(super) struct UnitRoom {
     cards: Vec<Joint>,
     signals: Joint,
-    host: MemoryBuffer,
+    host: Joint,
     planes: [PromptPlanes; PAIR_CARDS],
     first: FirstPlanes,
     choice: Option<ChoicePlanes>,
@@ -115,7 +115,8 @@ impl UnitRoom {
         let (near, far) = (at(0), at(1));
         let mut room = Self {
             signals: Joint::of(signals, contexts[1])?,
-            host: runners[0].allocate(HostPlanes::of().1)?,
+            // The second card names the scores there that are no number.
+            host: Joint::of(runners[0].allocate(HostPlanes::of().1)?, contexts[1])?,
             planes: [near.own, far.own],
             first: near.first,
             choice: far.choice,
@@ -211,7 +212,7 @@ impl Units {
             first: self.room.first,
             choice: self.room.choice.filter(|_| chooses),
             heads: self.room.heads[0].clone(),
-            host: (HostPlanes::of().0, self.room.host.va()),
+            host: (HostPlanes::of().0, self.room.host.buffer.va()),
             signals: self.room.signals.buffer.va(),
             rows,
         };
@@ -323,10 +324,10 @@ impl Units {
         self.scripts = Some((kind, scripts));
         outcome?;
         let planes = HostPlanes::of().0;
-        if self.room.host.read_u32_volatile(planes.fault)? != 0 {
+        if self.room.host.buffer.read_u32_volatile(planes.fault)? != 0 {
             return Err(refused(NO_NUMBER));
         }
-        self.room.host.read_f32(planes.hidden, STREAM_WORDS)
+        self.room.host.buffer.read_f32(planes.hidden, STREAM_WORDS)
     }
 
     /// Puts in place what a block starts from, and raises every signal.
@@ -360,6 +361,7 @@ impl Units {
             .ok_or_else(|| refused("a block's embeddings did not reach their card"))?;
         self.room
             .host
+            .buffer
             .write_u32_volatile(HostPlanes::of().0.fault, 0)?;
         for slot in 0..EVENTS {
             let at = slot * SIGNAL_STRIDE + 8;
@@ -383,7 +385,11 @@ impl Units {
             self.landed(id)?;
             match &layer.attention {
                 TokenMixer::Recurrent(layer) => {
-                    let dots = self.room.host.f32_window_mut(planes.dots, rows * DECAYS)?;
+                    let dots = self
+                        .room
+                        .host
+                        .buffer
+                        .f32_window_mut(planes.dots, rows * DECAYS)?;
                     let dots = dots.as_chunks::<DECAYS>().0;
                     let exponents = host::abreast(team, rows, |row| {
                         layer.decays.exponents_of(&dots[row].map(f64::from))
@@ -405,7 +411,7 @@ impl Units {
                 TokenMixer::Sparse(layer) => {
                     let read = |i: usize| {
                         let words = rows * POSITION_WORDS[i];
-                        self.room.host.read_f32(planes.positions[i], words)
+                        self.room.host.buffer.read_f32(planes.positions[i], words)
                     };
                     let (keys, values, index) = (read(0)?, read(1)?, read(2)?);
                     let [key, value, code] = POSITION_WORDS;
@@ -426,6 +432,7 @@ impl Units {
                 let scores = self
                     .room
                     .host
+                    .buffer
                     .f32_window_mut(planes.scores, rows * NEMOCHONK_EXPERTS)?;
                 let (weights, order) = host::route_block(team, scores, &layer.bias, rows)
                     .ok_or_else(|| refused("a row without its experts"))?;

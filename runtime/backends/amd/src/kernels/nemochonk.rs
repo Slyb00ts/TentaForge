@@ -101,8 +101,7 @@ pub(crate) const WINDOW: usize = NANO.context;
 /// [`NemochonkQuote`] to say, by name.
 #[cfg(test)]
 pub(crate) fn reads_type(code: u32) -> bool {
-    code == plan::Q5_HEAD.code
-        || plan::TileStorage::of(code).is_some()
+    plan::TileStorage::of(code).is_some()
         || host::StoredRowDecoder::of(code).is_ok_and(|decoder| decoder.is_some())
 }
 

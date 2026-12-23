@@ -18,9 +18,10 @@ kernel-forge --check <asm-directory> <emitter-directory>
 kernel-forge --emit <kernel> <asm-directory> <emitter-directory> <module>\nkernel-forge --adopt <hand-written.s> <emitter-directory> <module>
 
 Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, rotary-imrope,
-         head-norm-rotary, conv-causal, nano-delta, nano-product, nano-grid-product, nano-product-tiles,
+         head-norm-rotary, conv-causal, nano-delta, nano-product, nano-grid-product, nano-book-product, nano-product-tiles,
          nano-expert-tiles, nano-wide-tiles,
-         nano-int8-{quantize,q8,q8-up,mxfp4,mxfp4-up,q6k,q6k-up,iq3s,iq3xxs},
+         nano-int8-{quantize,q8,mxfp4,q6k,q5k,q4k,iq4xs,iq3s,iq3xxs,iq2s,iq2xs,iq2xxs,iq1s},
+         nano-int8-{q8,mxfp4,q6k,q5k,q4k,iq4xs,iq2xs,iq2xxs}-up,
          nano-rows-{visit,combine,mix,fold}, delta-rule,
          nano-sparse-{norm,turn,scores,select,dots,shares,sums,join},
          attention-wide, attention-wide-tiled, attention-wide-rows, attention-flash,
@@ -516,23 +517,6 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::nano_int8::quantize(),
             "nano_int8_quantize_gfx1201_v1.s",
         ),
-        "nano-int8-q8" => (kernels::nano_int8::q8(), "nano_int8_q8_gfx1201_v1.s"),
-        "nano-int8-q8-up" => (kernels::nano_int8::q8_up(), "nano_int8_q8_up_gfx1201_v1.s"),
-        "nano-int8-mxfp4" => (kernels::nano_int8::mxfp4(), "nano_int8_mxfp4_gfx1201_v1.s"),
-        "nano-int8-q6k" => (kernels::nano_int8::q6k(), "nano_int8_q6k_gfx1201_v1.s"),
-        "nano-int8-q6k-up" => (
-            kernels::nano_int8::q6k_up(),
-            "nano_int8_q6k_up_gfx1201_v1.s",
-        ),
-        "nano-int8-iq3s" => (kernels::nano_int8::iq3s(), "nano_int8_iq3s_gfx1201_v1.s"),
-        "nano-int8-iq3xxs" => (
-            kernels::nano_int8::iq3xxs(),
-            "nano_int8_iq3xxs_gfx1201_v1.s",
-        ),
-        "nano-int8-mxfp4-up" => (
-            kernels::nano_int8::mxfp4_up(),
-            "nano_int8_mxfp4_up_gfx1201_v1.s",
-        ),
         "nano-rows-visit" => (kernels::nano_rows::visit(), "nano_rows_visit_gfx1201_v1.s"),
         "nano-rows-combine" => (
             kernels::nano_rows::combine(),
@@ -576,6 +560,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "nano-grid-product" => (
             kernels::nano_grid_product::write(),
             "nano_grid_product_gfx1201_v1.s",
+        ),
+        "nano-book-product" => (
+            kernels::nano_book_product::write(),
+            "nano_book_product_gfx1201_v1.s",
         ),
         "nano-product-tiles" => (
             kernels::nano_product_tiles::write(),
@@ -1606,10 +1594,12 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         // width and shape and one gather, named in `kernels::mlx_affine::PRODUCTS`.
         // **VoxCPM2's `Q4_K` step products** (ADR-0071 amendment of 2026-12-18): one a shape, named in
         // `kernels::q4k_step::PRODUCTS`. Muse Glimmer's per-token INT8 products (ADR-0050 amendment of 2026-12-19),
-        // named in `kernels::q4k_int8::PRODUCTS`.
+        // named in `kernels::q4k_int8::PRODUCTS`, and NemoChonk Nano's prompt products (ADR-0050 amendment of 2026-12-23),
+        // named in `kernels::nano_int8::PRODUCTS`.
         other => {
             return kernels::q4k_step::source(other)
                 .or_else(|| kernels::q4k_int8::source(other))
+                .or_else(|| kernels::nano_int8::source(other))
                 .or_else(|| kernels::mlx_affine::source(other));
         }
     })
@@ -1776,8 +1766,20 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-int8-mxfp4-up", "nano_int8_mxfp4_up"),
     ("nano-int8-q6k", "nano_int8_q6k"),
     ("nano-int8-q6k-up", "nano_int8_q6k_up"),
+    ("nano-int8-q5k", "nano_int8_q5k"),
+    ("nano-int8-q5k-up", "nano_int8_q5k_up"),
+    ("nano-int8-q4k", "nano_int8_q4k"),
+    ("nano-int8-q4k-up", "nano_int8_q4k_up"),
+    ("nano-int8-iq4xs", "nano_int8_iq4xs"),
+    ("nano-int8-iq4xs-up", "nano_int8_iq4xs_up"),
     ("nano-int8-iq3s", "nano_int8_iq3s"),
     ("nano-int8-iq3xxs", "nano_int8_iq3xxs"),
+    ("nano-int8-iq2s", "nano_int8_iq2s"),
+    ("nano-int8-iq2xs", "nano_int8_iq2xs"),
+    ("nano-int8-iq2xs-up", "nano_int8_iq2xs_up"),
+    ("nano-int8-iq2xxs", "nano_int8_iq2xxs"),
+    ("nano-int8-iq2xxs-up", "nano_int8_iq2xxs_up"),
+    ("nano-int8-iq1s", "nano_int8_iq1s"),
     ("nano-rows-visit", "nano_rows_visit"),
     ("nano-rows-combine", "nano_rows_combine"),
     ("nano-rows-mix", "nano_rows_mix"),
@@ -1792,6 +1794,7 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-sparse-join", "nano_sparse_join"),
     ("nano-product", "nano_product"),
     ("nano-grid-product", "nano_grid_product"),
+    ("nano-book-product", "nano_book_product"),
     ("nano-product-tiles", "nano_product_tiles"),
     ("nano-expert-tiles", "nano_expert_tiles"),
     ("nano-wide-tiles", "nano_wide_tiles"),
@@ -4140,7 +4143,7 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "NANO_SUM_RUN",
         },
         HostConstant {
-            generated: kernels::nano_int8::NANO_INT8_TABLE_BYTES as u64,
+            generated: kernels::nano_int8_codes::NANO_INT8_TABLE_BYTES as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "NANO_INT8_TABLE_BYTES",
         },

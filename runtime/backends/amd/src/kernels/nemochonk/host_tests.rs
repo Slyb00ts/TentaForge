@@ -8,7 +8,8 @@ use super::host::{
     Blocks, Decays, IndexNorm, Landed, StoredRowDecoder, Team, abreast, abreast_into, add_rows,
     blend, blend_plain, finite_block, route_block,
 };
-use super::plan::{DECAYS, Picks, TILE_TOKENS, TileStorage};
+use super::matrix::lane_table;
+use super::plan::{DECAYS, Picks, STORAGES, TILE_TOKENS, TileStorage};
 use super::plan_tests::{Noise, same};
 use super::price::{
     Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeat, Piece, PlacedTensor, Price,
@@ -22,6 +23,7 @@ use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches};
+use tenta_quant::NumericRegistry;
 use tenta_schedule::nemochonk::{Alone, normalized_latent, route_rows, routed_rows};
 use tenta_schedule::routed::RoutedOrder;
 
@@ -795,8 +797,85 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
         _ if name.ends_with(".attn_k.weight") || name.contains("_shexp") => 14,
         _ => mxfp4_release(name),
     });
-    assert!(mixed.takes_units().unwrap());
+    assert!(mixed.takes_units().unwrap() && mixed.tiled().unwrap());
     assert!(admitted(&mixed, true, &ample, 2).units());
+    // The smallest release mixes more of them, most without a tile program: there an exact prompt goes token by token.
+    let smallest = |name: &str| match name {
+        "blk.5.ffn_up_exps.weight" => 17,
+        "blk.4.ffn_down_exps.weight" => 22,
+        "blk.6.ffn_down_exps.weight" => 16,
+        "blk.7.ffn_down_exps.weight" => 17,
+        "blk.0.ffn_up.weight" | "blk.1.ffn_down.weight" => 23,
+        _ if name.ends_with(".ffn_up_exps.weight") => 16,
+        _ if name.ends_with(".ffn_down_exps.weight") => 19,
+        _ if name.ends_with(".ffn_up.weight") || name.ends_with(".ffn_down.weight") => 12,
+        "output.weight" => 13,
+        _ if name.contains(".indexer.") => mxfp4_release(name),
+        _ if name.ends_with(".attn_k.weight") => 12,
+        _ if name.contains("_shexp") || name.ends_with(".attn_q.weight") => 13,
+        _ => mxfp4_release(name),
+    };
+    let release = directory_of(smallest);
+    assert!(release.takes_units().unwrap() && !release.tiled().unwrap());
+    assert!(admitted(&release, true, &ample, 2).units());
+    // A router the tiles cannot read, and ups that no program activates.
+    for (odd, code) in [
+        ("blk.9.ffn_gate_inp.weight", 13),
+        ("blk.9.ffn_up_exps.weight", 22),
+        ("blk.9.ffn_up_exps.weight", 19),
+    ] {
+        let other = directory_of(|name| if name == odd { code } else { smallest(name) });
+        assert!(!other.takes_units().unwrap(), "{odd}");
+    }
+}
+
+/// The table of a type whose index names eight columns has every literal of its grid, and the mask of every run of signs.
+#[test]
+fn the_tables_hold_every_literal() {
+    let registry = NumericRegistry::with_standard_formats().unwrap();
+    for (code, literals, values) in [
+        (16, 256, [8, 25, 43]),
+        (17, 512, [8, 25, 43]),
+        (22, 1024, [8, 25, 43]),
+        (19, 2048, [u8::MAX, 0, 1]),
+    ] {
+        let lanes = tenta_quant::packed_lanes::compile(&registry, code).unwrap();
+        let grid = &lanes[4224..];
+        assert_eq!(grid.len(), 8 * literals);
+        let table = lane_table(&registry, code).unwrap();
+        assert_eq!(table.len(), 8192 + 4096);
+        let words = literals.min(512).max(literals / 2);
+        for (at, value) in grid.iter().enumerate() {
+            let (literal, column) = (at / 8, at % 8);
+            let read = |from: usize| {
+                let byte = table[from + 4 * (literal % words) + column % 4];
+                values[usize::from(byte >> (4 * (literal / words) + 2 * (column / 4)) & 3)]
+            };
+            assert_eq!(read(0), *value, "type {code}, literal {literal}");
+            let looked_up = if code == 16 {
+                table[8192 + at]
+            } else {
+                read(8192)
+            };
+            assert_eq!(looked_up, *value, "type {code}, literal {literal}");
+        }
+        // IQ1_S has no signs, and its literals take the room of the masks
+        let runs = [128, 256][usize::from(code == 22)];
+        for run in (0..runs).filter(|_| code != 19) {
+            let parity = (run as u32).count_ones() as usize % 2;
+            let signs = if code == 22 { run } else { run | parity << 7 };
+            let masks = &table[8192 + 2048 + 8 * run..][..8];
+            let want: [u8; 8] = std::array::from_fn(|i| if signs >> i & 1 == 1 { 255 } else { 0 });
+            assert_eq!(masks, want, "type {code}, signs {run}");
+        }
+    }
+    // a type whose codes are values has nothing to look up
+    for storage in STORAGES {
+        assert_eq!(
+            storage.indexed(),
+            matches!(storage.code, 14 | 16..=19 | 21 | 22)
+        );
+    }
 }
 
 /// The second card's rows of the readout lie behind its other copies, and a lone card keeps the whole matrix.
@@ -864,9 +943,9 @@ fn a_card_copies_what_its_heads_read() {
     }
 }
 
-/// A tensor of another shape or of a type without a tile product is refused by its name.
+/// A tensor of another shape or of a type without a product is refused by its name.
 #[test]
-fn a_tensor_the_tiles_cannot_read_is_named() {
+fn a_tensor_no_product_reads_is_named() {
     let directory = made_directory();
     let name = named(3, "attn_q.weight");
     let (stored, storage) = directory.matrix(&name, 4096, STREAM_WORDS).unwrap();
@@ -878,11 +957,11 @@ fn a_tensor_the_tiles_cannot_read_is_named() {
     assert!(refusal(&directory, &name, 4095).contains(&name));
     assert!(refusal(&directory, "blk.3.none", 4096).contains("blk.3.none"));
     let mut other = *stored;
-    other.geometry.ggml_type = 12;
+    other.geometry.ggml_type = 2;
     let made = Directory::made([(name.clone(), other)]);
     let refusal = refusal(&made, &name, 4096);
     assert!(
-        refusal.contains(&name) && refusal.contains("type 12"),
+        refusal.contains(&name) && refusal.contains("type 2,"),
         "{refusal}"
     );
 }

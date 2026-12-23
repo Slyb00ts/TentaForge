@@ -4,7 +4,7 @@
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib kernels::nemochonk::matrix_device_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-use super::host::Blocks;
+use super::device_tests::blocks_of;
 use super::matrix::{
     Leaves, NO_ROW, NO_TILE, PART_WORDS, ProductPart, ProductParts, Records, STEP_BYTES,
     SourceRows, TILE_ROWS, TokenTiles, column, lane_table, matrix_products, quantized,
@@ -77,11 +77,25 @@ fn tiled(rows: &[Codes]) -> Vec<u8> {
     out
 }
 
-/// A stored matrix row: its integer codes, the integer scale of each sixteen of them, and the scale of each 32.
+/// A stored matrix row: its integer codes, the integer scale of each sixteen of them, and the scale of each 32 with the
+/// minimum below their codes, or zero.
 struct StoredRow {
     codes: Vec<i32>,
     groups: Vec<i32>,
     scales: Vec<f32>,
+    minimums: Vec<f32>,
+}
+
+/// The integer scales and minimums of a `Q4_K` or `Q5_K` block, from its bytes four to fifteen.
+fn six_bit_pairs(block: &[u8], part: usize) -> [f32; 2] {
+    let b = &block[4..16];
+    [0, 1].map(|list| {
+        f32::from(if part < 4 {
+            b[4 * list + part] & 63
+        } else {
+            (b[4 + part] >> (4 * list) & 15) | (b[4 * list + part - 4] >> 6 << 4)
+        })
+    })
 }
 
 /// A stored matrix row by its definition. The codes of a type of 256 columns are what the registered format decodes to,
@@ -91,6 +105,7 @@ fn stored(row: &[u8], code: u32) -> StoredRow {
         codes: Vec::new(),
         groups: Vec::new(),
         scales: Vec::new(),
+        minimums: Vec::new(),
     };
     let half = |bytes: &[u8]| tenta_numerics_f16(u16::from_le_bytes([bytes[0], bytes[1]]));
     match code {
@@ -114,36 +129,66 @@ fn stored(row: &[u8], code: u32) -> StoredRow {
             }
         }
         _ => {
-            let bytes = storage(code).bytes;
-            let name = match code {
-                14 => "gguf-q6-k",
-                21 => "gguf-iq3-s",
-                _ => "gguf-iq3-xxs",
-            };
-            let form = Blocks::of(name, 256, bytes).unwrap();
-            for block in row.chunks_exact(bytes) {
+            let form = blocks_of(code);
+            for block in row.chunks_exact(storage(code).bytes) {
                 let mut values = [0_f32; 256];
                 form.decode(block, &mut values).unwrap();
                 for (part, values) in values.as_chunks::<32>().0.iter().enumerate() {
+                    if matches!(code, 12 | 13) {
+                        let [scale, minimum] = six_bit_pairs(block, part);
+                        let [scale, minimum] = [half(block) * scale, half(&block[2..]) * minimum];
+                        of.scales.push(scale);
+                        of.minimums.push(minimum);
+                        let most = [15, 31][usize::from(code == 13)];
+                        let codes = values.iter().map(|value| {
+                            let near = ((value + minimum) / scale).round() as i32;
+                            let is = |code: &i32| (*code as f32).mul_add(scale, -minimum) == *value;
+                            // a scale of zero gives every code the same value
+                            let mut some = (near - 1).max(0)..=(near + 1).min(most);
+                            some.find(is).expect("a code of the value")
+                        });
+                        of.codes.extend(codes);
+                        continue;
+                    }
+                    let four = |at: usize, nibble: usize| {
+                        i32::from(block[at + nibble / 2] >> (4 * (nibble % 2)) & 15)
+                    };
+                    let odd = |four: i32| 2 * four + 1;
+                    let pair = |at: usize| [0, 1].map(|g| odd(four(at, 2 * part + g)));
                     let (scale, groups) = match code {
                         14 => {
                             let groups = [0, 1].map(|g| i32::from(block[192 + 2 * part + g] as i8));
                             (half(&block[208..]), groups)
                         }
-                        21 => {
-                            let four = block[106 + part / 2] >> (4 * (part % 2)) & 15;
-                            (half(block) * f32::from(2 * four + 1), [1, 1])
+                        21 => (half(block) * odd(four(106, part)) as f32, [1, 1]),
+                        18 => {
+                            let own = odd(four(66 + 4 * part + 3, 1));
+                            (half(block) * own as f32 / 4., [1, 1])
+                        }
+                        16 => {
+                            let own = odd(four(2 + 8 * part + 7, 1));
+                            (half(block) * own as f32 / 8., [1, 1])
+                        }
+                        17 => (half(block) / 8., pair(66)),
+                        22 => (half(block) / 8., pair(74)),
+                        19 => {
+                            let own = odd(four(34 + 2 * part + 1, 1) & 7);
+                            (half(block) * own as f32 / 8., [1, 1])
                         }
                         _ => {
-                            let four = block[66 + 4 * part + 3] >> 4;
-                            (half(block) * f32::from(2 * four + 1) / 4., [1, 1])
+                            let upper = i32::from(block[2 + part / 4] >> (2 * (part % 4)) & 3);
+                            let own = four(4, part) + 16 * upper - 32;
+                            (half(block) * own as f32, [1, 1])
                         }
                     };
                     of.scales.push(scale);
                     for (values, group) in values.as_chunks::<16>().0.iter().zip(groups) {
                         of.groups.push(group);
                         of.codes.extend(values.iter().map(|value| {
-                            // a group of the scale zero has codes no result reads
+                            // a scale of zero has codes no result reads
+                            if scale == 0. {
+                                return 0;
+                            }
                             let code = value / scale / if group == 0 { 1. } else { group as f32 };
                             assert!(code.fract() == 0. && code.abs() < 128., "{code}");
                             code as i32
@@ -178,7 +223,16 @@ fn product(matrix: &StoredRow, token: &Codes) -> f32 {
                 matrix.groups[group] * codes.map(|(&a, &b)| a * i32::from(b)).sum::<i32>()
             })
             .sum();
-        sum = (dot as f32 * d).mul_add(*w, sum);
+        sum = match matrix.minimums.get(block) {
+            Some(minimum) => {
+                let codes = token.codes[32 * block..][..32].iter();
+                let count: i32 = codes.map(|&b| i32::from(b)).sum();
+                (count as f32)
+                    .mul_add(-minimum, dot as f32 * w)
+                    .mul_add(*d, sum)
+            }
+            None => (dot as f32 * d).mul_add(*w, sum),
+        };
     }
     sum
 }
@@ -213,14 +267,19 @@ fn made_matrix(noise: &mut Noise, code: u32, bytes: usize) -> Vec<u8> {
     let mut stored = (0..bytes).map(|_| noise.next() as u8).collect::<Vec<_>>();
     for block in stored.chunks_exact_mut(storage(code).bytes) {
         match code {
-            8 | 18 | 21 => block[1] = (block[1] & 0x83) | 0x14,
             14 => block[209] = (block[209] & 0x83) | 0x14,
             // the two smallest scales too, which are no normal FP32 numbers once halved
-            _ => {
+            39 => {
                 block[0] = if block[0] < 8 {
                     block[0] % 3
                 } else {
                     112 + block[0] % 16
+                }
+            }
+            _ => {
+                block[1] = (block[1] & 0x83) | 0x14;
+                if matches!(code, 12 | 13) {
+                    block[3] = (block[3] & 0x83) | 0x14;
                 }
             }
         }
@@ -324,7 +383,7 @@ fn token_tiles_hold_the_definition() {
 fn products_hold_the_definition() {
     let mut runner = runner();
     let mut noise = Noise(11);
-    for code in [8, 39, 14, 21, 18] {
+    for code in [8, 39, 14, 21, 18, 13, 12, 23, 22, 17, 16, 19] {
         let map = lane_table_on(&mut runner, code);
         for (height, columns, counts) in [
             (32, 256, [1, 16, 17]),
@@ -333,7 +392,11 @@ fn products_hold_the_definition() {
             // half a turn of the types of 256 columns
             (
                 64,
-                if storage(code).indexed() { 512 } else { 128 },
+                if storage(code).elements == 256 {
+                    512
+                } else {
+                    128
+                },
                 [9, 2, 30],
             ),
         ] {
@@ -524,6 +587,18 @@ fn product_rates() {
         ("shared down", 14, 3072, 4096, 1, 1024),
         ("expert downs", 21, 768, 4096, 256, 20),
         ("expert downs", 18, 768, 4096, 256, 20),
+        ("k of a recurrent layer", 12, 9216, 3072, 1, 1024),
+        ("output of a recurrent layer", 14, 3072, 1536, 1, 1024),
+        ("shared up", 13, 4096, 3072, 1, 1024),
+        ("shared down", 13, 3072, 4096, 1, 1024),
+        ("dense up", 23, 12288, 3072, 1, 1024),
+        ("dense down", 23, 3072, 12288, 1, 1024),
+        ("expert ups", 16, 4096, 768, 256, 20),
+        ("expert ups", 17, 4096, 768, 256, 20),
+        ("expert downs", 16, 768, 4096, 256, 20),
+        ("expert downs", 17, 768, 4096, 256, 20),
+        ("expert downs", 19, 768, 4096, 256, 20),
+        ("expert downs", 22, 768, 4096, 256, 20),
     ] {
         let map = lane_table_on(&mut runner, code);
         let shape = ProductMatrix {

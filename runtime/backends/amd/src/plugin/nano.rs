@@ -50,9 +50,10 @@ pub(crate) const PAIR_SCHEDULE_CLASS: u32 = 7;
 /// Host memory a load leaves to the rest of the machine.
 const HOST_RESERVE_BYTES: u64 = 2 << 30;
 
-/// The encodings of the profile that this backend reads: FP32, BF16, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `Q3_K`,
-/// `IQ4_XS` and MXFP4 as their files store them. A file with another one is refused by the tensor that has it.
-const READ_ENCODINGS: [u32; 10] = [0, 1, 9, 3, 120, 4, 154, 156, 132, 180];
+/// The encodings of the profile that this backend reads: FP32, BF16, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`,
+/// `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ4_XS` and MXFP4 as their files store them. A file with another one is refused
+/// by the tensor that has it.
+const READ_ENCODINGS: [u32; 14] = [0, 1, 9, 3, 120, 4, 154, 156, 148, 150, 152, 158, 132, 180];
 
 /// Whether the manifest is the target's.
 pub(crate) fn is_nano(manifest: &ExecutionManifest) -> bool {

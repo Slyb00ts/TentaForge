@@ -212,8 +212,9 @@ const fn storage(code: u32, elements: usize, bytes: usize) -> TileStorage {
     }
 }
 
-/// By GGUF type: F32, `Q8_0`, BF16, MXFP4, `Q6_K`, `IQ3_XXS` and `IQ3_S`.
-pub(super) const TILE_STORAGES: [TileStorage; 7] = [
+/// By GGUF type: F32, `Q8_0`, BF16, MXFP4, `Q6_K`, `IQ3_XXS` and `IQ3_S`, which have tile programs, then `Q4_K`, `Q5_K`,
+/// `IQ2_XXS`, `IQ2_XS`, `IQ1_S`, `IQ2_S` and `IQ4_XS`.
+pub(super) const STORAGES: [TileStorage; 14] = [
     storage(0, 32, 128),
     storage(8, 32, 34),
     storage(30, 32, 64),
@@ -221,30 +222,38 @@ pub(super) const TILE_STORAGES: [TileStorage; 7] = [
     storage(14, 256, 210),
     storage(18, 256, 98),
     storage(21, 256, 110),
+    storage(12, 256, 144),
+    storage(13, 256, 176),
+    storage(16, 256, 66),
+    storage(17, 256, 74),
+    storage(19, 256, 50),
+    storage(22, 256, 82),
+    storage(23, 256, 136),
 ];
 /// Instructions of a tile's wave outside its turns.
 const AROUND_TURNS: u64 = 270;
 /// The same for the two programs whose wave takes eight or sixteen token rows.
 const AROUND_WIDE_TURNS: [u64; 2] = [260, 440];
 
-/// Only the last hidden row reaches this projection. The single-row kernel reads Q5_K.
-pub(super) const Q5_HEAD: TileStorage = storage(13, 256, 176);
-
-/// `Q4_K`, which only the program of a lone row reads. No matrix of a file served today has it.
-#[cfg(test)]
-pub(super) const Q4_LONE: TileStorage = storage(12, 256, 144);
-
 impl TileStorage {
     pub(super) fn of(code: u32) -> Option<Self> {
-        TILE_STORAGES.into_iter().find(|s| s.code == code)
+        STORAGES.into_iter().find(|s| s.code == code)
     }
-    /// Whether the program reads the type through its lane table.
+    /// Whether a program looks something of the type up in its table.
     pub(super) const fn indexed(self) -> bool {
-        self.elements == TURN_COLUMNS
+        matches!(self.code, 14 | 16..=19 | 21 | 22)
     }
-    /// Whether an index of the type names four of its columns, which `nano_grid_product` looks up.
-    const fn grid(self) -> bool {
-        matches!(self.code, 18 | 21)
+    /// The program of its products over one token row.
+    pub(super) const fn lone(self) -> Program {
+        match self.code {
+            18 | 21 => Program::NanoGridProduct,
+            16 | 17 | 19 | 22 | 23 => Program::NanoBookProduct,
+            _ => Program::NanoProduct,
+        }
+    }
+    /// Whether a program takes several token rows of the type and answers each with its lone row's bits.
+    pub(super) const fn tiled(self) -> bool {
+        self.wide().is_some() || self.narrow().is_some()
     }
     /// The instructions of a turn of `nano_product_tiles`, whose tiles take up to eight token rows. The counts of a wave
     /// only choose which card runs a shared row, and no bit follows from them.
@@ -564,13 +573,9 @@ pub(super) fn product_stage(
     let mut stage = Vec::with_capacity(matrices.len());
     let mut used = 0;
     for &matrix in matrices {
-        if matrix.storage == Q5_HEAD {
-            if rows != 1
-                || matrices.len() != 1
-                || matrix.rows != super::NANO.vocabulary
-                || matrix.columns != STREAM_WORDS
-            {
-                return Err(refused("invalid Q5_K output geometry"));
+        if !matrix.storage.tiled() {
+            if rows != 1 || matrices.len() != 1 {
+                return Err(refused("several rows of a type without a tile program"));
             }
             let product = Product {
                 matrix,
@@ -679,14 +684,8 @@ pub(super) fn recurrent_stages(
     home: &RecurrentHome,
     sheet: &mut Sheet,
 ) -> io::Result<RecurrentStages> {
-    if !(1..=BLOCK_ROWS).contains(&rows) {
-        return Err(refused("a block of no or too many rows"));
-    }
+    let mut stages = home.behind_products(rows, buffers)?;
     let heads = home.heads.len();
-    let whole = |head: usize| head.is_multiple_of(HEAD_UNIT) && head <= DECAYS;
-    if heads == 0 || !whole(home.heads.start) || !whole(home.heads.end) {
-        return Err(refused("a card steps no whole units of heads"));
-    }
     let planes = HeadPlanes::of(&home.heads);
     let from = Lines {
         first: buffers.rows(),
@@ -704,27 +703,42 @@ pub(super) fn recurrent_stages(
         }
         first.extend(over_rows(sheet, runs, rows, from, to, false)?);
     }
-    let to = if home.heads.start == 0 {
-        Lines {
-            first: past(home.planes, planes.normed.first),
-            stride: planes.normed.stride,
-        }
-    } else {
-        Lines {
-            first: buffers.results,
-            stride: planes.gated.stride,
-        }
-    };
-    Ok(RecurrentStages {
-        mixed: vec![first, vec![home.mixing(rows, &planes)?]],
-        stepped: home
-            .stepping(rows, &planes, to)?
-            .map(|packet| vec![packet])
-            .into(),
-    })
+    stages.mixed.insert(0, first);
+    Ok(stages)
 }
 
 impl RecurrentHome {
+    /// The stages of [`recurrent_stages`] that follow its products.
+    pub(super) fn behind_products(
+        &self,
+        rows: usize,
+        buffers: BlockBuffers,
+    ) -> io::Result<RecurrentStages> {
+        if !(1..=BLOCK_ROWS).contains(&rows) {
+            return Err(refused("a block of no or too many rows"));
+        }
+        let whole = |head: usize| head.is_multiple_of(HEAD_UNIT) && head <= DECAYS;
+        if self.heads.is_empty() || !whole(self.heads.start) || !whole(self.heads.end) {
+            return Err(refused("a card steps no whole units of heads"));
+        }
+        let planes = HeadPlanes::of(&self.heads);
+        let to = if self.heads.start == 0 {
+            Lines {
+                first: past(self.planes, planes.normed.first),
+                stride: planes.normed.stride,
+            }
+        } else {
+            Lines {
+                first: buffers.results,
+                stride: planes.gated.stride,
+            }
+        };
+        let stepped = self.stepping(rows, &planes, to)?;
+        Ok(RecurrentStages {
+            mixed: vec![vec![self.mixing(rows, &planes)?]],
+            stepped: stepped.map(|packet| vec![packet]).into(),
+        })
+    }
     /// Where the rows of q, k, v, beta and gate go in the card's planes.
     pub(super) fn projections(&self, planes: &HeadPlanes) -> [Lines; 5] {
         let heads = self.heads.len();
@@ -1156,12 +1170,8 @@ pub(super) fn lone_runs(
     let run = if runs.len() > 1 { waves } else { 0 };
     let turns = (matrix.columns / TURN_COLUMNS) as u64;
     let flag = if activated { ACTIVATED } else { 0 };
-    let program = match matrix.storage.grid() {
-        true => Program::NanoGridProduct,
-        false => Program::NanoProduct,
-    };
     packet(
-        program,
+        matrix.storage.lone(),
         waves * runs.len(),
         vec![
             (0, matrix.weights),

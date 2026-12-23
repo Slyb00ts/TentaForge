@@ -86,7 +86,7 @@ impl Directory {
         }
         Ok(stored)
     }
-    /// A matrix of an exact shape in a type the tile program reads. Another type is refused by name.
+    /// A matrix of an exact shape in a type the lone-row programs read. Another type is refused by name.
     pub(super) fn matrix(
         &self,
         name: &str,
@@ -95,12 +95,9 @@ impl Directory {
     ) -> io::Result<(&PlacedTensor, TileStorage)> {
         let stored = self.shaped(name, rows, columns)?;
         let code = stored.geometry.ggml_type;
-        if name == READOUT.0 && code == super::plan::Q5_HEAD.code {
-            return Ok((stored, super::plan::Q5_HEAD));
-        }
         let storage = TileStorage::of(code).ok_or_else(|| {
             refused(&format!(
-                "{name} is stored in GGUF type {code}, which no tile product of this backend reads"
+                "{name} is stored in GGUF type {code}, which no matrix product of this backend reads"
             ))
         })?;
         Ok((stored, storage))
@@ -109,19 +106,22 @@ impl Directory {
     /// tiles: the last row's readout, the router, the weights of the index's heads, and the strengths and decays of a
     /// recurrent layer, which are too few. The keys of the index stay there too where a file keeps them in 16 bits.
     pub(super) fn takes_units(&self) -> io::Result<bool> {
+        let plain = |storage: TileStorage| storage.tiled() && !storage.indexed();
         let mut all = true;
         for (name, rows, columns) in matrices()? {
             let (_, storage) = self.matrix(&name, rows, columns)?;
             let router = name.ends_with(".ffn_gate_inp.weight");
-            all &= if name == READOUT.0 || router {
+            all &= if name == READOUT.0 {
                 true
+            } else if router {
+                storage.tiled()
             } else if name.ends_with(".ssm_beta.weight") {
                 let decays = name.replace("ssm_beta", "ssm_alpha");
                 let decays = self.matrix(&decays, DECAYS, STREAM_WORDS);
                 // A type with a lane table would need it on the card for these rows alone.
-                !storage.indexed() && decays.is_ok_and(|(_, storage)| !storage.indexed())
+                plain(storage) && decays.is_ok_and(|(_, storage)| plain(storage))
             } else if name.ends_with(".indexer.proj.weight") {
-                !storage.indexed()
+                plain(storage)
             } else {
                 let kept =
                     name.ends_with(".indexer.attn_k.weight") && matches!(storage.code, 0 | 30);
@@ -129,6 +129,14 @@ impl Directory {
                 kept || unit_programs(storage.code)
                     .is_some_and(|(_, up)| up.is_some() || !name.contains(".ffn_up"))
             };
+        }
+        Ok(all)
+    }
+    /// Whether every matrix but the readout has a tile program, so that a prompt can run in blocks the host leads.
+    pub(super) fn tiled(&self) -> io::Result<bool> {
+        let mut all = true;
+        for (name, rows, columns) in matrices()? {
+            all &= name == READOUT.0 || self.matrix(&name, rows, columns)?.1.tiled();
         }
         Ok(all)
     }

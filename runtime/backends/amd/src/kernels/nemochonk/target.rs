@@ -526,6 +526,7 @@ impl NemochonkUpload {
         Ok(NemochonkTarget {
             grid,
             units,
+            tiled: self.directory.tiled()?,
             layers,
             lone,
             vectors,
@@ -1840,6 +1841,8 @@ pub(crate) struct NemochonkTarget {
     /// The prompt blocks on the integer matrix unit, where the plan asked for them. Without them a prompt runs the exact
     /// products in the blocks the host leads.
     units: Option<Units>,
+    /// Whether every type has a tile program. Without them an exact prompt goes token by token.
+    tiled: bool,
     layers: Vec<TargetLayer>,
     /// The packets of a one-token step over those layers.
     lone: Lone,
@@ -1926,6 +1929,13 @@ impl NemochonkTarget {
             .filter(|&most| most <= self.most_rows())
             .and_then(|most| prompt_cuts(start..end, most))
             .ok_or_else(|| refused("a block of no or too many rows"))?;
+        if self.units.is_none() && !self.tiled {
+            let mut logits = None;
+            for &token in tokens {
+                logits = Some(self.decode(token)?);
+            }
+            return Ok(logits.filter(|_| last));
+        }
         if self.units.is_none() {
             self.retained.reserve(tokens.len().min(most))?;
         }

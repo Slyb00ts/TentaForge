@@ -7,8 +7,8 @@
 use super::host::{Blocks, StoredRowDecoder};
 use super::matrix::lane_table;
 use super::plan::{
-    Product, ProductMatrix, Q4_LONE, Q5_HEAD, Sheet, TILE_STORAGES, TileStorage, landed,
-    lone_product, lone_runs, past, products,
+    Product, ProductMatrix, STORAGES, Sheet, TileStorage, landed, lone_product, lone_runs, past,
+    products,
 };
 use super::plan_tests::Noise;
 use super::price::{NemochonkAllowance, NemochonkQuote, NemochonkSeat};
@@ -81,7 +81,7 @@ fn a_tile_has_the_bits_of_its_rows_alone() {
     let mut staged = runner.allocate_device(1 << 16).unwrap();
     let mut table = runner.allocate_device(1 << 16).unwrap();
     let results = runner.allocate(1 << 16).unwrap();
-    for storage in TILE_STORAGES {
+    for storage in STORAGES.into_iter().filter(|storage| storage.tiled()) {
         let map = storage.indexed().then(|| {
             let lanes = tenta_quant::packed_lanes::compile(&registry, storage.code).unwrap();
             let mut map = runner.allocate_device(lanes.len() as u64).unwrap();
@@ -199,15 +199,27 @@ fn defined(weights: &[f32], x: &[f32]) -> f32 {
     sums[0]
 }
 
+/// The registered definition of a type of 256 columns that no host row has.
+pub(super) fn blocks_of(code: u32) -> Blocks {
+    let name = match code {
+        16 => "gguf-iq2-xxs",
+        17 => "gguf-iq2-xs",
+        18 => "gguf-iq3-xxs",
+        19 => "gguf-iq1-s",
+        21 => "gguf-iq3-s",
+        22 => "gguf-iq2-s",
+        12 => "gguf-q4-k",
+        13 => "gguf-q5-k",
+        14 => "gguf-q6-k",
+        _ => "gguf-iq4-xs",
+    };
+    Blocks::of(name, 256, TileStorage::of(code).unwrap().bytes).unwrap()
+}
+
 /// The weights of whole stored rows of any type a program reads.
 fn weights_of(code: u32, stored: &[u8], out: &mut [f32]) {
     match code {
-        18 | 21 => {
-            let (name, bytes) =
-                [("gguf-iq3-xxs", 98), ("gguf-iq3-s", 110)][usize::from(code == 21)];
-            let form = Blocks::of(name, 256, bytes).unwrap();
-            form.decode(stored, out).unwrap();
-        }
+        16..=19 | 21 | 22 => blocks_of(code).decode(stored, out).unwrap(),
         39 => {
             for (block, out) in stored
                 .as_chunks::<17>()
@@ -249,7 +261,7 @@ fn table_of(runner: &mut DispatchRunner, storage: TileStorage) -> Option<MemoryB
 fn a_lone_row_holds_the_definition() {
     let mut runner = runner(Device::First);
     let mut noise = Noise(0x51ed_270b);
-    for storage in TILE_STORAGES.into_iter().chain([Q5_HEAD, Q4_LONE]) {
+    for storage in STORAGES {
         let map = table_of(&mut runner, storage);
         for (columns, rows) in [
             (256, 8),
@@ -322,6 +334,15 @@ fn lone_row_rates() {
         ("expert downs", 39, 768, 4096, 5, false),
         ("expert downs", 21, 768, 4096, 5, false),
         ("expert downs", 18, 768, 4096, 5, false),
+        ("expert ups", 16, 4096, 768, 5, true),
+        ("expert ups", 17, 4096, 768, 5, true),
+        ("expert downs", 16, 768, 4096, 5, false),
+        ("expert downs", 17, 768, 4096, 5, false),
+        ("expert downs", 19, 768, 4096, 5, false),
+        ("expert downs", 22, 768, 4096, 5, false),
+        ("keys of half the heads", 12, 4608, 3072, 1, false),
+        ("shared up", 13, 4096, 3072, 1, true),
+        ("half a dense up", 23, 6144, 3072, 1, true),
         ("one expert's down", 39, 768, 4096, 1, false),
         ("keys of half the heads", 8, 4608, 3072, 1, false),
         ("keys of half the heads", 14, 4608, 3072, 1, false),
@@ -333,7 +354,7 @@ fn lone_row_rates() {
         ("readout", 8, 131_072, 3072, 1, false),
         ("readout", 13, 131_072, 3072, 1, false),
     ] {
-        let storage = TileStorage::of(code).unwrap_or(Q5_HEAD);
+        let storage = TileStorage::of(code).unwrap();
         let map = table_of(&mut runner, storage);
         let one = ProductMatrix {
             rank: 0,
