@@ -7,15 +7,18 @@
 //! **The encoding.** An activation row is `Q8B32`: a block of 32 values has the scale `d = m / 127`, `m` its largest
 //! magnitude, and the codes `rne(x · (127 / m))` (`tenta_w4a8::quantize_row` is the definition). A result starts at
 //! `+0.0` and takes the blocks in ascending order, `acc = fma(f32(I) · d, w, acc)`, with `I` the exact integer dot of the
-//! block's codes and `w` the scale of the matrix row's block. So its bits depend on its matrix row and its token row alone,
-//! not on the tile, the block or the prompt cut they were computed in.
+//! block's codes and `w` the scale of the matrix row's block. `Q6_K` stores an integer scale for every sixteen columns:
+//! there `I` is the sum of the dots of the block's two halves, each times its integer, and `w` the scale of the 256
+//! columns. So a result's bits depend on its matrix row and its token row alone, not on the tile, the block or the prompt
+//! cut they were computed in.
 //!
 //! **A token tile** is sixteen rows. For every block of 32 columns it holds sixteen FP32 scales and then 32 lanes of
-//! sixteen codes: lane `16 h + t` has token `t`, and the columns [`Order`] gives half `h`.
+//! sixteen codes: lane `16 h + t` has token `t`, and the columns [`column`] gives half `h`. Matrices of every type read
+//! the same tiles.
 
 use super::plan::{ProductMatrix, past, tile_magic};
 use super::refused;
-use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::program::{Dispatch, NANO_INT8_TABLE_BYTES, Program};
 use std::io;
 
 /// Columns of one block, and bytes of one block of a token tile.
@@ -36,33 +39,69 @@ pub(super) const PART_WORDS: usize = 8;
 pub(super) const NO_ROW: u32 = u32::MAX;
 pub(super) const NO_TILE: u32 = u32::MAX - 1;
 
-/// Which columns of a block a lane of a token tile holds. An integer sum may take them in any order, so each storage
-/// reads the order its own bytes have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Order {
-    /// `Q8_0`: half `h` has the columns `16 h .. 16 h + 16`.
-    Halves,
-    /// MXFP4: half `h` has the columns `8 h .. 8 h + 8` and `16 + 8 h .. 24 + 8 h`.
-    Nibbles,
+/// The column of a block at byte `at` of the sixteen codes of half `half`: the first eight bytes enter the first matrix
+/// step, which takes the block's first sixteen columns.
+#[cfg(test)]
+pub(super) const fn column(half: usize, at: usize) -> usize {
+    16 * (at / 8) + 8 * half + at % 8
 }
 
-impl Order {
-    /// The order of a storage the matrix unit takes.
-    pub(super) fn of(code: u32) -> Option<Self> {
-        match code {
-            8 => Some(Self::Halves),
-            39 => Some(Self::Nibbles),
-            _ => None,
-        }
+/// The program of a stored type that leaves FP32 rows, and the one that leaves the activations of its sums.
+pub(super) const fn unit_programs(code: u32) -> Option<(Program, Option<Program>)> {
+    match code {
+        8 => Some((Program::NanoInt8Q8, Some(Program::NanoInt8Q8Up))),
+        39 => Some((Program::NanoInt8Mxfp4, Some(Program::NanoInt8Mxfp4Up))),
+        14 => Some((Program::NanoInt8Q6k, Some(Program::NanoInt8Q6kUp))),
+        21 => Some((Program::NanoInt8Iq3s, None)),
+        18 => Some((Program::NanoInt8Iq3xxs, None)),
+        _ => None,
     }
-    /// The column of a block at byte `at` of a half's sixteen codes.
-    #[cfg(test)]
-    pub(super) const fn column(self, half: usize, at: usize) -> usize {
-        match self {
-            Self::Halves => 16 * half + at,
-            Self::Nibbles => 16 * (at / 8) + 8 * half + at % 8,
-        }
+}
+
+/// Where the table of the matrix unit begins behind an indexed type's lane table on the card, and where its masks begin.
+const TABLE_AT: usize = 8192;
+const TABLE_MASKS: usize = 2048;
+
+/// The tables of an indexed type: its lanes for the tile programs (`tenta_quant::packed_lanes`), and behind them what its
+/// product on the matrix unit looks up, the grid's magnitudes, four a word, and for each run of eight signs a mask of eight
+/// bytes. A type that looks up nothing, or that no product of the matrix unit takes, has its lanes alone.
+pub(super) fn lane_table(
+    registry: &tenta_quant::NumericRegistry,
+    code: u32,
+) -> io::Result<Vec<u8>> {
+    let mut lanes = tenta_quant::packed_lanes::compile(registry, code)
+        .ok_or_else(|| refused(&format!("GGUF type {code} has no lanes")))?;
+    // 256 lanes of sixteen bytes, 128 bytes of a parity book, then the grid
+    let (book, grid) = (4096..4224, 4224);
+    let direct = match code {
+        21 => true,
+        18 => false,
+        _ => return Ok(lanes),
+    };
+    let malformed = || {
+        refused(&format!(
+            "the lanes of GGUF type {code} are of another size"
+        ))
+    };
+    let magnitudes = lanes.get(grid..).ok_or_else(malformed)?.to_vec();
+    let signs = if direct {
+        (0..=u8::MAX).collect::<Vec<_>>()
+    } else {
+        lanes.get(book).ok_or_else(malformed)?.to_vec()
+    };
+    if lanes.len() > TABLE_AT
+        || magnitudes.len() > TABLE_MASKS
+        || magnitudes.iter().any(|&m| m > 127)
+    {
+        return Err(malformed());
     }
+    lanes.resize(TABLE_AT, 0);
+    lanes.extend(&magnitudes);
+    lanes.resize(TABLE_AT + TABLE_MASKS, 0);
+    let mask = |signs: u8| (0..8).map(move |lane| if signs >> lane & 1 == 1 { u8::MAX } else { 0 });
+    lanes.extend(signs.into_iter().flat_map(mask));
+    lanes.resize(TABLE_AT + NANO_INT8_TABLE_BYTES as usize, 0);
+    Ok(lanes)
 }
 
 /// Bytes of one token tile of rows of `columns`.
@@ -75,7 +114,6 @@ pub(super) const fn tile_bytes(columns: usize) -> usize {
 pub(super) struct TokenTiles {
     pub(super) address: u64,
     pub(super) columns: usize,
-    pub(super) order: Order,
 }
 
 /// FP32 rows for the quantizer. `list` names the row of each slot (or none, [`NO_ROW`]); without it slot `i` is row `i`.
@@ -115,10 +153,7 @@ pub(super) fn quantized(rows: &SourceRows, to: TokenTiles) -> io::Result<Dispatc
             (0x10, rows.list.unwrap_or(0)),
             (0x18, low_high(blocks, rows.slots)?),
             (0x20, groups as u64 | (tile_magic(groups) << 32)),
-            (
-                0x28,
-                low_high(usize::from(to.order == Order::Nibbles), rows.stride * 4)?,
-            ),
+            (0x28, low_high(rows.stride * 4, 0)?),
         ],
     })
 }
@@ -139,7 +174,7 @@ pub(super) struct ProductPart {
 pub(super) enum Leaves {
     /// FP32 rows this many words apart.
     Rows { stride: usize },
-    /// The activation of every sum, as token tiles of the matrix's own order.
+    /// The activation of every sum, as token tiles.
     Activated,
 }
 
@@ -219,20 +254,19 @@ pub(super) fn recorded_products(
     leaves: Leaves,
 ) -> io::Result<Dispatch> {
     let blocks = matrix.columns / BLOCK_COLUMNS;
-    let order = Order::of(matrix.storage.code)
-        .filter(|&order| {
-            order == tiles.order
-                && tiles.columns == matrix.columns
-                && blocks.is_multiple_of(TURN_BLOCKS)
+    // a type of 256 columns takes them all in one turn
+    let turn = TURN_BLOCKS.max(matrix.storage.elements / BLOCK_COLUMNS);
+    let program = unit_programs(matrix.storage.code)
+        .filter(|_| {
+            tiles.columns == matrix.columns
+                && blocks.is_multiple_of(turn)
                 && matrix.rows.is_multiple_of(WAVE_ROWS)
         })
+        .and_then(|(rows, activated)| match leaves {
+            Leaves::Rows { .. } => Some(rows),
+            Leaves::Activated => activated,
+        })
         .ok_or_else(|| refused("a matrix the matrix unit cannot take"))?;
-    let program = match (order, leaves) {
-        (Order::Halves, Leaves::Rows { .. }) => Program::NanoInt8Q8,
-        (Order::Halves, Leaves::Activated) => Program::NanoInt8Q8Up,
-        (Order::Nibbles, Leaves::Rows { .. }) => Program::NanoInt8Mxfp4,
-        (Order::Nibbles, Leaves::Activated) => Program::NanoInt8Mxfp4Up,
-    };
     let groups = matrix.rows / WAVE_ROWS;
     let inner = if records.by_part {
         records.count
@@ -256,6 +290,13 @@ pub(super) fn recorded_products(
             (0x20, inner as u64 | (tile_magic(inner) << 32)),
             (0x28, low_high(usize::from(records.by_part), blocks)?),
             (0x30, low_high(matrix.stride(), pitch)?),
+            (
+                0x38,
+                match matrix.map {
+                    0 => 0,
+                    lanes => lanes + TABLE_AT as u64,
+                },
+            ),
         ],
     })
 }

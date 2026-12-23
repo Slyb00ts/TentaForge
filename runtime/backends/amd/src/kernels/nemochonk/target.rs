@@ -8,6 +8,7 @@ use super::block::{ExpertBank, UNIT_ROWS, UnitLayer, VISIT_STRIDE, VISITS, Visit
 use super::decode::{self, Cards, Desk, Lone, Model};
 use super::host::{self, Attended, Decays, IndexNorm, Landed, QueryNorm, StoredRowDecoder, Team};
 use super::lead::{UnitRoom, Units};
+use super::matrix::lane_table;
 use super::plan::{
     self, BlockBuffers, DECAYS, FAULT, HEAD_BANDS, HEAD_WORDS, HeadPlanes, ProductMatrix,
     ProductPair, RECURRENT_MATRICES, RecurrentHome, Sheet, SparseHome, Stages, TILE_TOKENS,
@@ -123,9 +124,10 @@ impl PairCard {
         let registry = tenta_quant::NumericRegistry::with_standard_formats().map_err(other)?;
         let mut maps = BTreeMap::new();
         for (&code, &bytes) in &price.maps {
-            let lanes = tenta_quant::packed_lanes::compile(&registry, code)
-                .filter(|lanes| lanes.len() as u64 == bytes)
-                .ok_or_else(|| refused("a lane table is not the size it was priced at"))?;
+            let lanes = lane_table(&registry, code)?;
+            if lanes.len() as u64 != bytes {
+                return Err(refused("a lane table is not the size it was priced at"));
+            }
             let mut map = weights(bytes)?;
             map.write(0, &lanes)?;
             maps.insert(code, map);

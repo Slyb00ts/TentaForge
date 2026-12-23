@@ -67,6 +67,8 @@ pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 4_480;
 /// Threads and workgroup-local bytes of `nano_sparse_select`: seven histograms, then what each of its waves keeps.
 pub const NANO_SPARSE_SELECT_THREADS: u16 = 512;
 pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 8_192;
+/// Bytes of the table of `nano_int8_iq3s` and `nano_int8_iq3xxs`, which each of their waves keeps in local memory.
+pub const NANO_INT8_TABLE_BYTES: u32 = 4_096;
 /// The most complete blocks a row's selection ranks (a word of 32 a thread): a window of 131,072 positions.
 pub const QSA_SELECT_MOST_BLOCKS: u32 = 32_768;
 /// **The gather into the half-precision tile and the combine**: `PrefillHalf`'s workgroup, and two
@@ -194,7 +196,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 202 * 65_536; // Includes the Nano programs, 359 slots.
+pub const CODE_BYTES: u64 = 205 * 65_536; // Includes the Nano programs, 363 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1131,6 +1133,14 @@ pub enum Program {
     NanoInt8Mxfp4,
     /// `NanoInt8Q8Up` over MXFP4 rows.
     NanoInt8Mxfp4Up,
+    /// `NanoInt8Q8` over `Q6_K` rows.
+    NanoInt8Q6k,
+    /// `NanoInt8Q8Up` over `Q6_K` rows.
+    NanoInt8Q6kUp,
+    /// `NanoInt8Q8` over `IQ3_S` rows.
+    NanoInt8Iq3s,
+    /// `NanoInt8Q8` over `IQ3_XXS` rows.
+    NanoInt8Iq3xxs,
     /// The update of Nano's three residual streams and one or two normalized reads of them, a lane a row.
     NanoRowsVisit,
     /// The weighted and normalized sum of a row's ten expert rows.
@@ -1157,7 +1167,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 359;
+    pub const COUNT: usize = 363;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1513,6 +1523,10 @@ impl Program {
         Self::NanoInt8Q8Up,
         Self::NanoInt8Mxfp4,
         Self::NanoInt8Mxfp4Up,
+        Self::NanoInt8Q6k,
+        Self::NanoInt8Q6kUp,
+        Self::NanoInt8Iq3s,
+        Self::NanoInt8Iq3xxs,
         Self::NanoRowsVisit,
         Self::NanoRowsCombine,
         Self::NanoRowsMix,
@@ -1700,6 +1714,10 @@ impl Program {
             Self::NanoInt8Q8Up => "emit_nano_int8_q8_up",
             Self::NanoInt8Mxfp4 => "emit_nano_int8_mxfp4",
             Self::NanoInt8Mxfp4Up => "emit_nano_int8_mxfp4_up",
+            Self::NanoInt8Q6k => "emit_nano_int8_q6k",
+            Self::NanoInt8Q6kUp => "emit_nano_int8_q6k_up",
+            Self::NanoInt8Iq3s => "emit_nano_int8_iq3s",
+            Self::NanoInt8Iq3xxs => "emit_nano_int8_iq3xxs",
             Self::NanoRowsVisit => "emit_nano_rows_visit",
             Self::NanoRowsCombine => "emit_nano_rows_combine",
             Self::NanoRowsMix => "emit_nano_rows_mix",
@@ -2113,6 +2131,10 @@ impl Program {
             Self::NanoInt8Q8Up => emitter.emit_nano_int8_q8_up(),
             Self::NanoInt8Mxfp4 => emitter.emit_nano_int8_mxfp4(),
             Self::NanoInt8Mxfp4Up => emitter.emit_nano_int8_mxfp4_up(),
+            Self::NanoInt8Q6k => emitter.emit_nano_int8_q6k(),
+            Self::NanoInt8Q6kUp => emitter.emit_nano_int8_q6k_up(),
+            Self::NanoInt8Iq3s => emitter.emit_nano_int8_iq3s(),
+            Self::NanoInt8Iq3xxs => emitter.emit_nano_int8_iq3xxs(),
             Self::NanoRowsVisit => emitter.emit_nano_rows_visit(),
             Self::NanoRowsCombine => emitter.emit_nano_rows_combine(),
             Self::NanoRowsMix => emitter.emit_nano_rows_mix(),
@@ -2536,6 +2558,10 @@ impl Program {
             Self::NanoInt8Q8Up => Some("nano_int8_q8_up_gfx1201_v1.s"),
             Self::NanoInt8Mxfp4 => Some("nano_int8_mxfp4_gfx1201_v1.s"),
             Self::NanoInt8Mxfp4Up => Some("nano_int8_mxfp4_up_gfx1201_v1.s"),
+            Self::NanoInt8Q6k => Some("nano_int8_q6k_gfx1201_v1.s"),
+            Self::NanoInt8Q6kUp => Some("nano_int8_q6k_up_gfx1201_v1.s"),
+            Self::NanoInt8Iq3s => Some("nano_int8_iq3s_gfx1201_v1.s"),
+            Self::NanoInt8Iq3xxs => Some("nano_int8_iq3xxs_gfx1201_v1.s"),
             Self::NanoRowsVisit => Some("nano_rows_visit_gfx1201_v1.s"),
             Self::NanoRowsCombine => Some("nano_rows_combine_gfx1201_v1.s"),
             Self::NanoRowsMix => Some("nano_rows_mix_gfx1201_v1.s"),
@@ -2959,6 +2985,10 @@ impl Program {
             Self::NanoInt8Q8Up => 32,
             Self::NanoInt8Mxfp4 => 32,
             Self::NanoInt8Mxfp4Up => 32,
+            Self::NanoInt8Q6k => 32,
+            Self::NanoInt8Q6kUp => 32,
+            Self::NanoInt8Iq3s => 32,
+            Self::NanoInt8Iq3xxs => 32,
             Self::NanoRowsVisit => 32,
             Self::NanoRowsCombine => 32,
             Self::NanoRowsMix => 32,
@@ -3335,6 +3365,10 @@ impl Program {
             Self::NanoInt8Q8Up => 0,
             Self::NanoInt8Mxfp4 => 0,
             Self::NanoInt8Mxfp4Up => 0,
+            Self::NanoInt8Q6k => 0,
+            Self::NanoInt8Q6kUp => 0,
+            Self::NanoInt8Iq3s => NANO_INT8_TABLE_BYTES,
+            Self::NanoInt8Iq3xxs => NANO_INT8_TABLE_BYTES,
             Self::NanoRowsVisit => 0,
             Self::NanoRowsCombine => 0,
             Self::NanoRowsMix => 0,

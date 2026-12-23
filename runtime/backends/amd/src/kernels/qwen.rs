@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 291] = [
+pub const COMPARED_ELSEWHERE: [&str; 295] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // examples/nano-product.rs exercises the four Nano matrix formats.
@@ -49,6 +49,10 @@ pub const COMPARED_ELSEWHERE: [&str; 291] = [
     "NanoInt8Q8Up",
     "NanoInt8Mxfp4",
     "NanoInt8Mxfp4Up",
+    "NanoInt8Q6k",
+    "NanoInt8Q6kUp",
+    "NanoInt8Iq3s",
+    "NanoInt8Iq3xxs",
     // `kernels::nemochonk::rows_device_tests` holds each to the host's rows bit for bit.
     "NanoRowsVisit",
     "NanoRowsCombine",

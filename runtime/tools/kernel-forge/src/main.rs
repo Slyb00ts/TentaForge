@@ -19,7 +19,8 @@ kernel-forge --emit <kernel> <asm-directory> <emitter-directory> <module>\nkerne
 
 Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, rotary-imrope,
          head-norm-rotary, conv-causal, nano-delta, nano-product, nano-product-tiles,
-         nano-expert-tiles, nano-wide-tiles, nano-int8-{quantize,q8,q8-up,mxfp4,mxfp4-up},
+         nano-expert-tiles, nano-wide-tiles,
+         nano-int8-{quantize,q8,q8-up,mxfp4,mxfp4-up,q6k,q6k-up,iq3s,iq3xxs},
          nano-rows-{visit,combine,mix,fold}, delta-rule,
          nano-sparse-{norm,turn,scores,select,dots,shares,sums},
          attention-wide, attention-wide-tiled, attention-wide-rows, attention-flash,
@@ -518,6 +519,16 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "nano-int8-q8" => (kernels::nano_int8::q8(), "nano_int8_q8_gfx1201_v1.s"),
         "nano-int8-q8-up" => (kernels::nano_int8::q8_up(), "nano_int8_q8_up_gfx1201_v1.s"),
         "nano-int8-mxfp4" => (kernels::nano_int8::mxfp4(), "nano_int8_mxfp4_gfx1201_v1.s"),
+        "nano-int8-q6k" => (kernels::nano_int8::q6k(), "nano_int8_q6k_gfx1201_v1.s"),
+        "nano-int8-q6k-up" => (
+            kernels::nano_int8::q6k_up(),
+            "nano_int8_q6k_up_gfx1201_v1.s",
+        ),
+        "nano-int8-iq3s" => (kernels::nano_int8::iq3s(), "nano_int8_iq3s_gfx1201_v1.s"),
+        "nano-int8-iq3xxs" => (
+            kernels::nano_int8::iq3xxs(),
+            "nano_int8_iq3xxs_gfx1201_v1.s",
+        ),
         "nano-int8-mxfp4-up" => (
             kernels::nano_int8::mxfp4_up(),
             "nano_int8_mxfp4_up_gfx1201_v1.s",
@@ -1755,6 +1766,10 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-int8-q8-up", "nano_int8_q8_up"),
     ("nano-int8-mxfp4", "nano_int8_mxfp4"),
     ("nano-int8-mxfp4-up", "nano_int8_mxfp4_up"),
+    ("nano-int8-q6k", "nano_int8_q6k"),
+    ("nano-int8-q6k-up", "nano_int8_q6k_up"),
+    ("nano-int8-iq3s", "nano_int8_iq3s"),
+    ("nano-int8-iq3xxs", "nano_int8_iq3xxs"),
     ("nano-rows-visit", "nano_rows_visit"),
     ("nano-rows-combine", "nano_rows_combine"),
     ("nano-rows-mix", "nano_rows_mix"),
@@ -4113,6 +4128,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::nano_sparse::NANO_SUM_RUN as u64,
             host: "backends/amd/src/kernels/nemochonk/sparse.rs",
             constant: "NANO_SUM_RUN",
+        },
+        HostConstant {
+            generated: kernels::nano_int8::NANO_INT8_TABLE_BYTES as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_INT8_TABLE_BYTES",
         },
         // **The routed experts' one-row forms** (the decode fusion series): the rows a workgroup answers, which the
         // host divides a plane by for the grid.

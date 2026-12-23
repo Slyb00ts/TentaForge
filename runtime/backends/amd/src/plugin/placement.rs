@@ -3130,13 +3130,14 @@ pub(crate) mod tests {
         // Nano GDP, products, the experts' tiles, the wide tiles and sparse attention add four 64 KiB pages and take code past 12 MiB.
         // (320 KiB more since NemoChonk Nano's prompt block on the matrix units: ten programs, 2026-12-23)
         // (128 KiB more since its sparse attention's seven programs in place of three, 2026-12-23)
+        // (192 KiB more since its prompt products of `Q6_K`, `IQ3_S` and `IQ3_XXS`, four programs, 2026-12-23)
         assert_eq!(
             (card.bytes, card.allocations),
-            (1_886_625_792 + 917_504, 50)
+            (1_886_625_792 + 1_114_112, 50)
         );
         assert_eq!(
             (rank.bytes, rank.allocations),
-            (1_899_290_624 + 917_504, 54)
+            (1_899_290_624 + 1_114_112, 54)
         );
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
@@ -4410,7 +4411,8 @@ pub(crate) mod tests {
         // (64 KiB more since Muse Glimmer's two DFlash2 drafter attentions, one card's and a rank's, 2026-12-19)
         // (320 KiB more since NemoChonk Nano's prompt block on the matrix units: ten programs, 2026-12-23)
         // (128 KiB more since its sparse attention's seven programs in place of three, 2026-12-23)
-        assert_eq!(qwen.bytes, 995_074_048 + 917_504);
+        // (192 KiB more since its prompt products of `Q6_K`, `IQ3_S` and `IQ3_XXS`, four programs, 2026-12-23)
+        assert_eq!(qwen.bytes, 995_074_048 + 1_114_112);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -4438,7 +4440,7 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(one.bytes, 681_279_488 + 917_504);
+        assert_eq!(one.bytes, 681_279_488 + 1_114_112);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4501,7 +4503,7 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(bielik.bytes, 158_052_352 + 917_504);
+        assert_eq!(bielik.bytes, 158_052_352 + 1_114_112);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4658,7 +4660,8 @@ pub(crate) mod tests {
         // (64 KiB more since Muse Glimmer's two DFlash2 drafter attentions, one card's and a rank's, 2026-12-19)
         // (320 KiB more since NemoChonk Nano's prompt block on the matrix units: ten programs, 2026-12-23)
         // (128 KiB more since its sparse attention's seven programs in place of three, 2026-12-23)
-        assert_eq!(one_chunk, 88_330_240 + 917_504);
+        // (192 KiB more since its prompt products of `Q6_K`, `IQ3_S` and `IQ3_XXS`, four programs, 2026-12-23)
+        assert_eq!(one_chunk, 88_330_240 + 1_114_112);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4727,7 +4730,7 @@ pub(crate) mod tests {
         // experts' tile gate and up with their activation, 2026-12-19)
         // (192 KiB more since the persistent program's stage 2: the bodies of the stream's norm, the BF16 one-row
         // product, the convolution and the element operations, and the load-only prefetch with its body, 2026-12-19)
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 593_121_280 + 917_504);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 593_121_280 + 1_114_112);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

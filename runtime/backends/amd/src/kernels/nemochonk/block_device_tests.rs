@@ -10,9 +10,11 @@ use super::target::NemochonkTarget;
 use std::time::Instant;
 
 const FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
+/// Its projections are `Q8_0` and `Q6_K`, its experts MXFP4, `IQ3_S` and `IQ3_XXS`, and four index keys BF16.
+const MIXED_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
 
-fn on_units(positions: usize) -> NemochonkTarget {
-    let (target, _) = loaded_over(FILE, usize::MAX, true, positions);
+fn on_units(file: &str, positions: usize) -> NemochonkTarget {
+    let (target, _) = loaded_over(file, usize::MAX, true, positions);
     assert!(target.codes_prompt(), "the file or the cards take no units");
     target
 }
@@ -70,7 +72,7 @@ fn cut_alike(target: &mut NemochonkTarget, length: usize, cuts: &[(usize, &[usiz
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_on_the_units_does_not_depend_on_its_cut() {
-    let mut target = on_units(SEAT);
+    let mut target = on_units(FILE, SEAT);
     for length in [39, 1024, 1792] {
         let cuts = [
             (100, &[][..]),
@@ -85,7 +87,7 @@ fn a_block_on_the_units_does_not_depend_on_its_cut() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_block_that_chooses_does_not_depend_on_its_cut() {
-    let mut target = on_units(6000);
+    let mut target = on_units(FILE, 6000);
     cut_alike(&mut target, 2049, &[(UNIT_ROWS, &[2048]), (300, &[1])]);
     cut_alike(
         &mut target,
@@ -94,12 +96,26 @@ fn a_block_that_chooses_does_not_depend_on_its_cut() {
     );
 }
 
+/// The same over a file whose matrices have six stored types, with prompts on both sides of the choice.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
+fn a_block_of_mixed_types_does_not_depend_on_its_cut() {
+    let mut target = on_units(MIXED_FILE, 6000);
+    for (length, cuts) in [
+        (39, [(100, &[17][..]), (UNIT_ROWS, &[38])]),
+        (1024, [(100, &[]), (UNIT_ROWS, &[17, 1023])]),
+        (2600, [(300, &[]), (UNIT_ROWS, &[2047, 2050])]),
+    ] {
+        cut_alike(&mut target, length, &cuts);
+    }
+}
+
 /// The time of a block of each length behind two that warm the cards and the host up. A diagnostic rate, not a benchmark:
 /// no server is involved.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_diagnostic_rate_of_the_units() {
-    let mut target = on_units(8192);
+    let mut target = on_units(FILE, 8192);
     for length in [39, 256, 1024, 1792, 8192] {
         let ids = story(length);
         let mut taken = Vec::new();
@@ -128,7 +144,7 @@ fn the_stages_of_a_block() {
     crate::diagnostics::gpu_stamps();
     crate::diagnostics::timing_grid();
     crate::diagnostics::gpu_timeline(0);
-    let mut target = on_units(SEAT);
+    let mut target = on_units(FILE, SEAT);
     let ids = story(UNIT_ROWS);
     for round in 0..8 {
         if round == 6 {

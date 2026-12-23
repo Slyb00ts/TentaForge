@@ -22,9 +22,9 @@
 //! depend on the cut of the prompt, and neither [`UNIT_ROWS`] nor the share of a card changes one.
 
 use super::matrix::{
-    Leaves, NO_ROW, NO_TILE, Order, PART_WORDS, ProductPart, ProductParts, RECORD_ROWS, Records,
+    Leaves, NO_ROW, NO_TILE, PART_WORDS, ProductPart, ProductParts, RECORD_ROWS, Records,
     SourceRows, TILE_ROWS, TokenTiles, matrix_products, part_records, quantized, recorded_products,
-    tile_bytes,
+    tile_bytes, unit_programs,
 };
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, Lines, ProductMatrix, ProductPair, RecurrentHome,
@@ -594,7 +594,7 @@ impl Desk {
                 }
             })
             .collect::<Vec<_>>();
-        let tiles = tiles_of(tiles, *first)?;
+        let tiles = tiles_of(tiles, *first);
         let leaves = Leaves::Rows { stride: to.stride };
         matrix_products(&mut self.parts, &list, tiles, leaves)
     }
@@ -612,19 +612,17 @@ impl Desk {
             rows,
             output,
         };
-        let tiles = tiles_of(tiles, matrix)?;
+        let tiles = tiles_of(tiles, matrix);
         matrix_products(&mut self.parts, &[part], tiles, Leaves::Activated)
     }
 }
 
 /// The token tiles a matrix reads.
-fn tiles_of(address: u64, matrix: ProductMatrix) -> io::Result<TokenTiles> {
-    Ok(TokenTiles {
+const fn tiles_of(address: u64, matrix: ProductMatrix) -> TokenTiles {
+    TokenTiles {
         address,
         columns: matrix.columns,
-        order: Order::of(matrix.storage.code)
-            .ok_or_else(|| refused("a matrix the matrix unit cannot take"))?,
-    })
+    }
 }
 
 /// Rows that lie close together as the token tiles a matrix reads.
@@ -635,7 +633,7 @@ fn coded(from: u64, rows: usize, matrix: ProductMatrix, to: u64) -> io::Result<D
         list: None,
         slots: rows,
     };
-    quantized(&rows, tiles_of(to, matrix)?)
+    quantized(&rows, tiles_of(to, matrix))
 }
 
 /// Rows of one matrix behind each other.
@@ -903,7 +901,13 @@ impl Bench<'_> {
         let mut stage = Vec::with_capacity(9);
         for (matrix, plane) in stored.into_iter().zip(self.host.0.positions) {
             let to = close(self.host(plane), matrix.rows);
-            stage.extend(desk.over(&[matrix], own.tiles, rows, to)?);
+            if unit_programs(matrix.storage.code).is_some() {
+                stage.extend(desk.over(&[matrix], own.tiles, rows, to)?);
+            } else {
+                // the keys of the index, which some files keep in 16 bits
+                let from = close(first.read, STREAM_WORDS);
+                stage.extend(over_rows(sheet, &[matrix], rows, from, to, false)?);
+            }
         }
         let queries = close(first.attended, QUERY_WORDS);
         stage.extend(desk.over(&[query], own.tiles, rows, queries)?);
@@ -1060,7 +1064,7 @@ impl Bench<'_> {
                 .ok_or_else(|| refused("a card without experts"))?,
         );
         let ProductPair { up, down } = bank.base;
-        let gathered = tiles_of(own.gathered, up)?;
+        let gathered = tiles_of(own.gathered, up);
         let rows = SourceRows {
             address: own.narrow,
             stride: LATENT_WORDS,
@@ -1086,7 +1090,7 @@ impl Bench<'_> {
             )?,
             recorded_products(
                 down,
-                tiles_of(own.hidden, down)?,
+                tiles_of(own.hidden, down),
                 self.first.picks,
                 records(RoutedTable::DOWNS),
                 leaves,

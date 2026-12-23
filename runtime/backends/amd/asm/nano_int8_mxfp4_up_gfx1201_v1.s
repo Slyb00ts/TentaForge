@@ -139,8 +139,8 @@
         global_load_u8 v119, v2, s[28:29] offset:51
         s_lshr_b32 s40, s15, 2
         // what is ahead of the last turn is the row's start again, read and not used
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_mul_i32 s43, s15, 576
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1
@@ -678,7 +678,6 @@
         global_load_u8 v110, v2, s[4:5] offset:34
         global_load_dwordx2 v[111:112], v1, s[28:29] offset:35
         global_load_u8 v113, v2, s[28:29] offset:34
-        s_mul_i32 s43, s15, 576
         s_sub_u32 s42, 2304, s43
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 2304
@@ -862,8 +861,7 @@
         global_load_dwordx2 v[117:118], v1, s[28:29] offset:52
         global_load_u8 v119, v2, s[28:29] offset:51
         s_sub_u32 s40, s40, 1
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1
@@ -923,8 +921,8 @@
         global_load_u8 v119, v2, s[28:29] offset:51
         s_lshr_b32 s40, s15, 2
         // what is ahead of the last turn is the row's start again, read and not used
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_mul_i32 s43, s15, 576
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1
@@ -1369,7 +1367,6 @@
         global_load_u8 v110, v2, s[4:5] offset:34
         global_load_dwordx2 v[111:112], v1, s[28:29] offset:35
         global_load_u8 v113, v2, s[28:29] offset:34
-        s_mul_i32 s43, s15, 576
         s_sub_u32 s42, 2304, s43
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 2304
@@ -1522,8 +1519,7 @@
         global_load_dwordx2 v[117:118], v1, s[28:29] offset:52
         global_load_u8 v119, v2, s[28:29] offset:51
         s_sub_u32 s40, s40, 1
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1
@@ -1572,8 +1568,8 @@
         global_load_u8 v119, v2, s[28:29] offset:51
         s_lshr_b32 s40, s15, 2
         // what is ahead of the last turn is the row's start again, read and not used
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_mul_i32 s43, s15, 576
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1
@@ -1925,7 +1921,6 @@
         global_load_u8 v110, v2, s[4:5] offset:34
         global_load_dwordx2 v[111:112], v1, s[28:29] offset:35
         global_load_u8 v113, v2, s[28:29] offset:34
-        s_mul_i32 s43, s15, 576
         s_sub_u32 s42, 2304, s43
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 2304
@@ -2047,8 +2042,7 @@
         global_load_dwordx2 v[117:118], v1, s[28:29] offset:52
         global_load_u8 v119, v2, s[28:29] offset:51
         s_sub_u32 s40, s40, 1
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1
@@ -2086,8 +2080,8 @@
         global_load_u8 v119, v2, s[28:29] offset:51
         s_lshr_b32 s40, s15, 2
         // what is ahead of the last turn is the row's start again, read and not used
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_mul_i32 s43, s15, 576
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1
@@ -2346,7 +2340,6 @@
         global_load_u8 v110, v2, s[4:5] offset:34
         global_load_dwordx2 v[111:112], v1, s[28:29] offset:35
         global_load_u8 v113, v2, s[28:29] offset:34
-        s_mul_i32 s43, s15, 576
         s_sub_u32 s42, 2304, s43
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 2304
@@ -2437,8 +2430,7 @@
         global_load_dwordx2 v[117:118], v1, s[28:29] offset:52
         global_load_u8 v119, v2, s[28:29] offset:51
         s_sub_u32 s40, s40, 1
-        s_mul_i32 s43, s15, 17
-        s_sub_u32 s42, 68, s43
+        s_sub_u32 s42, 68, s16
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s42, s42, 68
         v_add_nc_u32 v1, s42, v1

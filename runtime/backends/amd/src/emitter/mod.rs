@@ -335,8 +335,12 @@ mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
 mod nano_delta;
 mod nano_expert_tiles;
+mod nano_int8_iq3s;
+mod nano_int8_iq3xxs;
 mod nano_int8_mxfp4;
 mod nano_int8_mxfp4_up;
+mod nano_int8_q6k;
+mod nano_int8_q6k_up;
 mod nano_int8_q8;
 mod nano_int8_q8_up;
 mod nano_int8_quantize;
@@ -843,6 +847,10 @@ pub enum Instruction {
     NanoInt8Q8UpProgram,
     NanoInt8Mxfp4Program,
     NanoInt8Mxfp4UpProgram,
+    NanoInt8Q6kProgram,
+    NanoInt8Q6kUpProgram,
+    NanoInt8Iq3sProgram,
+    NanoInt8Iq3xxsProgram,
     NanoRowsVisitProgram,
     NanoRowsCombineProgram,
     NanoRowsMixProgram,
@@ -9375,6 +9383,22 @@ impl Emitter {
                 output.extend_from_slice(&nano_int8_mxfp4_up::program());
                 return Ok(());
             }
+            Instruction::NanoInt8Q6kProgram => {
+                output.extend_from_slice(&nano_int8_q6k::program());
+                return Ok(());
+            }
+            Instruction::NanoInt8Q6kUpProgram => {
+                output.extend_from_slice(&nano_int8_q6k_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt8Iq3sProgram => {
+                output.extend_from_slice(&nano_int8_iq3s::program());
+                return Ok(());
+            }
+            Instruction::NanoInt8Iq3xxsProgram => {
+                output.extend_from_slice(&nano_int8_iq3xxs::program());
+                return Ok(());
+            }
             Instruction::NanoRowsVisitProgram => {
                 output.extend_from_slice(&nano_rows_visit::program());
                 return Ok(());
@@ -11678,6 +11702,18 @@ impl Emitter {
     pub fn emit_nano_int8_mxfp4_up(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_int8_mxfp4_up(self)
     }
+    pub fn emit_nano_int8_q6k(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_q6k(self)
+    }
+    pub fn emit_nano_int8_q6k_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_q6k_up(self)
+    }
+    pub fn emit_nano_int8_iq3s(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_iq3s(self)
+    }
+    pub fn emit_nano_int8_iq3xxs(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_iq3xxs(self)
+    }
     pub fn emit_nano_rows_visit(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_visit(self)
     }
@@ -13607,6 +13643,18 @@ fn nano_int8_mxfp4_program() -> [Instruction; 1] {
 }
 fn nano_int8_mxfp4_up_program() -> [Instruction; 1] {
     [Instruction::NanoInt8Mxfp4UpProgram]
+}
+fn nano_int8_q6k_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Q6kProgram]
+}
+fn nano_int8_q6k_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Q6kUpProgram]
+}
+fn nano_int8_iq3s_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Iq3sProgram]
+}
+fn nano_int8_iq3xxs_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Iq3xxsProgram]
 }
 fn nano_rows_visit_program() -> [Instruction; 1] {
     [Instruction::NanoRowsVisitProgram]

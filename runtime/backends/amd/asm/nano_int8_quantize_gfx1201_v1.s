@@ -38,14 +38,11 @@
 .Lplain:
         // v4 and v5 the lane's two runs of eight values, v6 its codes, v7 its scale
         v_cndmask_b32_e64 v2, 0, v2, s20
-        v_mul_lo_u32 v2, v2, s15
+        v_mul_lo_u32 v2, v2, s14
         s_lshl_b32 s18, s17, 10
         v_add_nc_u32 v2, s18, v2
-        s_cmp_eq_u32 s14, 0
-        s_cselect_b32 s18, 6, 5
-        s_cselect_b32 s19, 32, 64
-        v_lshl_add_u32 v4, v3, s18, v2
-        v_add_nc_u32 v5, s19, v4
+        v_lshl_add_u32 v4, v3, 5, v2
+        v_add_nc_u32 v5, 64, v4
         s_mul_i32 s18, s16, s10
         s_lshl_b32 s19, s17, 3
         s_add_u32 s18, s18, s19

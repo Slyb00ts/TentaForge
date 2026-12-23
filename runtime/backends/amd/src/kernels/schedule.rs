@@ -6737,6 +6737,10 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoInt8Q8Up
         | Program::NanoInt8Mxfp4
         | Program::NanoInt8Mxfp4Up
+        | Program::NanoInt8Q6k
+        | Program::NanoInt8Q6kUp
+        | Program::NanoInt8Iq3s
+        | Program::NanoInt8Iq3xxs
         | Program::NanoRowsVisit
         | Program::NanoRowsCombine
         | Program::NanoRowsMix

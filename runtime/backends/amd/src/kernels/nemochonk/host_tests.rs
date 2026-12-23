@@ -773,11 +773,30 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     // One card, heads on one card, and a matrix no unit takes.
     assert!(!admitted(&release, true, &ample, 1).units());
     assert!(!made_directory().takes_units().unwrap());
-    for odd in ["blk.3.attn_output.weight", "blk.9.ffn_down_exps.weight"] {
-        let other = directory_of(|name| if name == odd { 14 } else { mxfp4_release(name) });
+    for (odd, code) in [
+        ("blk.3.attn_output.weight", 30),
+        ("blk.9.ffn_up_exps.weight", 21),
+    ] {
+        let other = directory_of(|name| {
+            if name == odd {
+                code
+            } else {
+                mxfp4_release(name)
+            }
+        });
         assert!(!other.takes_units().unwrap(), "{odd}");
         assert!(!admitted(&other, true, &ample, 2).units());
     }
+    // Every type of the smaller release, whose layers mix them.
+    let mixed = directory_of(|name| match name {
+        _ if name.ends_with(".indexer.attn_k.weight") => 30,
+        "blk.9.ffn_down_exps.weight" => 21,
+        "blk.12.ffn_down_exps.weight" => 18,
+        _ if name.ends_with(".attn_k.weight") || name.contains("_shexp") => 14,
+        _ => mxfp4_release(name),
+    });
+    assert!(mixed.takes_units().unwrap());
+    assert!(admitted(&mixed, true, &ample, 2).units());
 }
 
 /// The second card's rows of the readout lie behind its other copies, and a lone card keeps the whole matrix.

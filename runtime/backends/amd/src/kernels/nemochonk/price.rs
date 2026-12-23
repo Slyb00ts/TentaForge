@@ -10,7 +10,7 @@
 
 use super::decode::PLAN_BYTES;
 use super::lead::unit_bytes;
-use super::matrix::Order;
+use super::matrix::{lane_table, unit_programs};
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS,
     LANDED_WORDS, MIXED_WORDS, NANO_TAPS, ProductPair, QUAD_BYTES, RECURRENT_MATRICES,
@@ -107,12 +107,11 @@ impl Directory {
     }
     /// Whether the integer matrix unit has a product for every matrix of a prompt block but five that stay with the
     /// tiles: the last row's readout, the router, the weights of the index's heads, and the strengths and decays of a
-    /// recurrent layer, which are too few.
+    /// recurrent layer, which are too few. The keys of the index stay there too where a file keeps them in 16 bits.
     pub(super) fn takes_units(&self) -> io::Result<bool> {
         let mut all = true;
         for (name, rows, columns) in matrices()? {
             let (_, storage) = self.matrix(&name, rows, columns)?;
-            let bank = EXPERT_BANKS.iter().any(|(key, ..)| name.contains(key));
             let router = name.ends_with(".ffn_gate_inp.weight");
             all &= if name == READOUT.0 || router {
                 true
@@ -124,18 +123,12 @@ impl Directory {
             } else if name.ends_with(".indexer.proj.weight") {
                 !storage.indexed()
             } else {
-                Order::of(storage.code).is_some_and(|order| bank || order == Order::Halves)
+                let kept =
+                    name.ends_with(".indexer.attn_k.weight") && matches!(storage.code, 0 | 30);
+                // an up projection leaves the activations of its sums
+                kept || unit_programs(storage.code)
+                    .is_some_and(|(_, up)| up.is_some() || !name.contains(".ffn_up"))
             };
-        }
-        // An up leaves its activations in the order of its own type, which its down has to read.
-        for layer in 0..NANO.layers {
-            if nemochonk_branches(layer).is_some_and(|(_, forward)| forward == 2) {
-                let [up, down] = EXPERT_BANKS.map(|(key, ..)| {
-                    self.get(&named(layer, &format!("{key}.weight")))
-                        .map(|stored| stored.geometry.ggml_type)
-                });
-                all &= up? == down?;
-            }
         }
         Ok(all)
     }
@@ -353,7 +346,7 @@ pub(super) struct CardPrice {
     pub(super) arena: u64,
     /// The [`Self::pieces`] of the first card's tensors.
     pub(super) copies: u64,
-    /// The lane table of each indexed type.
+    /// The tables of each indexed type.
     pub(super) maps: BTreeMap<u32, u64>,
     pub(super) input: u64,
     pub(super) hidden: u64,
@@ -584,8 +577,7 @@ impl Price {
         for (name, rows, columns) in matrices()? {
             let (_, storage) = directory.matrix(&name, rows, columns)?;
             if storage.indexed() && !maps.contains_key(&storage.code) {
-                let table = tenta_quant::packed_lanes::compile(&registry, storage.code)
-                    .ok_or_else(|| refused(&format!("GGUF type {} has no lanes", storage.code)))?;
+                let table = lane_table(&registry, storage.code)?;
                 maps.insert(storage.code, table.len() as u64);
             }
         }
