@@ -8134,13 +8134,16 @@ impl NanoDelta {
     }
 }
 
-/// Score one normalized query against a compact local prefix of Nano index keys.
-pub struct NanoIndex {
+/// Score one normalized query against a compact local prefix of Nano index keys. No engine runs it: the device tests hold
+/// its kernels, the draft layer's cache format among them.
+#[cfg(test)]
+pub(crate) struct NanoIndex {
     logits: MetalPipeline,
     partial: MetalPipeline,
     pipeline: MetalPipeline,
 }
 
+#[cfg(test)]
 impl NanoIndex {
     pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
         let library = device.compile(concat!(
@@ -8193,6 +8196,7 @@ impl NanoIndex {
 /// Paired score and value passes over selected local target or prediction rows.
 /// Empty ranks do not dispatch. Keep the same rows and dimensions for both
 /// passes and reject nonfinite summaries or nonpositive masses before merging.
+#[cfg(test)]
 impl NanoIndex {
     fn args(
         [count, capacity]: [u32; 2],

@@ -311,12 +311,16 @@ fn the_muse_glimmer_text_profile_is_computed() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 2] = [
+    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
         ),
         ("qwen3-asr", "no Metal engine for the Qwen3-ASR audio tower"),
+        (
+            "nemochonk-vision-tower",
+            "no Metal engine for NemoChonk Nano's vision tower",
+        ),
     ];
     for profile in resident_profiles().expect("the registry") {
         let run = model_load::RUN_PROFILES
@@ -481,9 +485,9 @@ fn a_manifest_is_admitted_only_as_declared_and_computed() {
     .expect("the hybrid class under the hybrid profile");
 }
 
-/// **NemoChonk Nano's FP16 prompt is honoured by what the file stores**: every dense matrix in `Q8_0` and both expert
-/// banks in MXFP4. Any other type of a prompt's matrix declines a preferred entry and refuses a required one by name; the
-/// head's and the router's types are the exact products' and decide nothing.
+/// **NemoChonk Nano's FP16 prompt is honoured by what the file stores**: every matrix of a prompt in a type the units read
+/// where it lies. Any other declines a preferred entry and refuses a required one by name; the head's type is the exact
+/// product's and decides nothing.
 #[test]
 fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
     use crate::precision::resolve_plan;
@@ -495,11 +499,17 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
     const MXFP4: u32 = 180;
     const Q6_K: u32 = 4;
     const Q5_K: u32 = 120;
+    const IQ3_XXS: u32 = 154;
+    const F32: u32 = 0;
+    const BF16: u32 = 1;
     let of = |name: &str, encoding: u32| {
         let stride = match encoding {
             Q8_0 => 272,
             MXFP4 => 136,
             Q6_K => 210,
+            IQ3_XXS => 98,
+            F32 => 1024,
+            BF16 => 512,
             _ => 176,
         };
         let mut own = tensor(name, encoding, 0, 0, &vec![0; 2 * stride]);
@@ -512,6 +522,9 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
         ("blk.4.ffn_latent_down.weight", Q8_0),
         ("blk.4.ffn_up_exps.weight", MXFP4),
         ("blk.4.ffn_down_exps.weight", MXFP4),
+        ("blk.4.ffn_gate_inp.weight", F32),
+        ("blk.0.ssm_alpha.weight", BF16),
+        ("blk.2.indexer.proj.weight", F32),
         ("output.weight", Q5_K),
     ];
     let shape = ModelShapeRepr::nemochonk_nano();
@@ -532,13 +545,16 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
         plan.decide_nano_units(&manifest)
             .map(|()| (plan.nano_units(), plan.answers[0]))
     };
-    for (requirement, required) in [(Role::PREFERRED, false), (Role::REQUIRED, true)] {
-        let (units, answer) = decided(requirement, None).expect("types the units read");
-        assert_eq!(units, Some(required));
-        assert!(answer.honoured());
+    let read_too = [(0, Q6_K), (1, BF16), (3, IQ3_XXS), (4, Q5_K), (6, Q8_0)];
+    for swapped in read_too.map(Some).into_iter().chain([None]) {
+        for (requirement, required) in [(Role::PREFERRED, false), (Role::REQUIRED, true)] {
+            let (units, answer) = decided(requirement, swapped).expect("types the units read");
+            assert_eq!(units, Some(required));
+            assert!(answer.honoured());
+        }
     }
-    // a dense matrix in another type, and an expert bank in one
-    for swapped in [(0, Q6_K), (4, Q8_0)] {
+    // a dense matrix in `f32` or in the experts' type, an expert bank in BF16, and rates too few to decode
+    for swapped in [(0, F32), (1, MXFP4), (4, BF16), (6, Q6_K), (7, Q8_0)] {
         let (units, answer) = decided(Role::PREFERRED, Some(swapped)).expect("a declined entry");
         assert_eq!(units, None);
         assert_eq!((answer.encoding, answer.parameters), (Role::NATIVE, [0; 4]));

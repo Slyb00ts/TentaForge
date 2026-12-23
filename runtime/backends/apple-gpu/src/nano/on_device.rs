@@ -6,12 +6,16 @@
 // =============================================================================
 
 //! A block has two lanes, its attention with the shared branch behind it and its routed experts, which share no slot but
-//! the status word. Their steps run side by side: a barrier stands between two steps, none inside one.
+//! the status word. Their steps run side by side: a barrier stands between two steps, none inside one. Every write of the
+//! streams reads the rows of the operations behind it, the next block's among them.
 //!
-//! A prompt's matrices read FP16 rows on the units ([`super::units`]), a decode row's `f32` rows as the exact pass's do.
-//! The router, the rates, the index and the head keep the exact products for both, and the streams, the norms and the
-//! recurrence the exact pass's kernels. The routes and the sparse attention are `f32` ([`super::turns`]) where the exact
-//! pass takes them on the host, the attention in binary64.
+//! A prompt's matrices read FP16 rows on the units ([`super::units`]), a decode row's `f32` rows as the exact pass's do;
+//! the head keeps the exact product for both, and the recurrence the exact pass's kernels. The streams, the routes and
+//! the sparse attention are `f32` ([`super::turns`]), where the exact pass adds a row's energy channel by channel and
+//! takes routes and attention on the host, the attention in binary64.
+//!
+//! Nobody reads what a prompt's rows but the last leave behind the last block, so its attention answers for that row
+//! alone, and for none where no logits are asked.
 
 use std::collections::VecDeque;
 
@@ -20,8 +24,8 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    BLOCKS, LIMIT, MODEL_WIDTH, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS, RECURRENT_HEADS,
-    ROUTE_PICKS, SPARSE_BLOCKS, STEP_ROWS, VOCABULARY, extents, wide, wide_bytes,
+    BLOCKS, LIMIT, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS, RECURRENT_HEADS, ROUTE_PICKS,
+    SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, extents, wide, wide_bytes,
 };
 use crate::refusal::AppleRefusal;
 
@@ -30,12 +34,12 @@ use super::pass::{
     Stop, site, watched,
 };
 use super::plan::{
-    NanoAttention, NanoBranch, NanoPlace, NanoPlan, PlannedBlock, Recurrent, RoutedFeed, Sparse,
+    NanoAttention, NanoBranch, NanoFeed, NanoPlace, NanoPlan, Recurrent, RoutedFeed, Sparse,
     StreamsRead, StreamsWrite,
 };
-use super::products::{Inputs, Run};
-use super::turns::{GRIDS, NanoTurns, PassSpan, RowKind};
-use super::units::{NanoUnits, UnitAnswer, tiles_of};
+use super::products::{Inputs, NanoTiles, Run};
+use super::turns::{Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, listed};
+use super::units::{NanoUnits, UnitAnswer, UnitMatrix, tiles_of};
 
 /// Where a seat's buffers stand in the pass's set, behind the pass's own: a matrix and a history for every recurrent
 /// block, then its extents.
@@ -58,6 +62,21 @@ where
 /// The seat's first `held` extents in the pass's set.
 fn places(held: usize) -> Vec<usize> {
     (EXTENTS_AT..EXTENTS_AT + held).collect()
+}
+
+/// Consecutive rows of a pass.
+#[derive(Clone, Copy)]
+struct Rows {
+    first: usize,
+    count: usize,
+}
+
+/// An update of the streams, or two whose sum is one: their slots, and where their rows begin there.
+struct Wrote {
+    residual: StreamsWrite,
+    slots: Vec<usize>,
+    first: usize,
+    site: u32,
 }
 
 /// Steps in order. What a step holds may run beside one another.
@@ -92,103 +111,171 @@ struct Pass<'s> {
     arena: &'s MetalBuffer,
     span: PassSpan,
     kind: RowKind,
+    head: bool,
 }
 
+/// A row an operation reads from the streams: its slot and its site.
+type Asking = (StreamsRead, usize, u32);
+
 impl<'s> Pass<'s> {
-    /// A block's matrix times the rows of `x`: FP16 ones on the units, or `f32` ones, which a decode pass keeps in the
-    /// slots of a prompt's FP16 rows but where it has them already.
-    fn matrix(self, part: NanoPlace, [x, y]: [usize; 2], answer: UnitAnswer) -> Vec<Build<'s>> {
-        if self.kind == RowKind::Decode {
-            let x = match x {
-                wide::INPUT_HALF => wide::INPUT,
-                wide::SHORTCUT_HALF => wide::SHORTCUT,
-                other => other,
-            };
-            return vec![self.product(part, [x, y], answer)];
+    const fn rows(self) -> Rows {
+        Rows {
+            first: 0,
+            count: self.span.rows,
         }
-        tiles_of(self.span.rows)
-            .map(|run| {
+    }
+
+    /// A matrix as the units read it.
+    fn stored(self, part: NanoPlace) -> UnitMatrix<'s> {
+        UnitMatrix {
+            part,
+            arena: self.arena,
+            book: self.parts.tiles.book(part.code),
+        }
+    }
+
+    /// A block's matrix times every row of `x`.
+    fn matrix(self, part: NanoPlace, slots: [usize; 2], answer: UnitAnswer) -> Vec<Build<'s>> {
+        self.matrix_of(part, slots, answer, self.rows())
+    }
+
+    /// A block's matrix times some rows of `x`, answered where they lie: FP16 ones on the units, or a decode pass's `f32`
+    /// ones, which it keeps in the slots of a prompt's.
+    fn matrix_of(
+        self,
+        part: NanoPlace,
+        [x, y]: [usize; 2],
+        answer: UnitAnswer,
+        rows: Rows,
+    ) -> Vec<Build<'s>> {
+        if self.kind == RowKind::Decode {
+            return vec![self.product(part, [x, y], answer, rows)];
+        }
+        tiles_of(rows.count)
+            .map(|(first, count, wide)| {
+                let run = (rows.first + first, count, wide);
                 build(move |set| {
                     let ([x], [y]) = set.slots([x], [y])?;
-                    self.own.units.rows(part, self.arena, (x, y), run, answer)
+                    let own = self.stored(part);
+                    self.own.units.rows(own, (x, y), run, answer)
                 })
             })
             .collect()
     }
 
-    fn exact(self, part: NanoPlace, slots: [usize; 2]) -> Build<'s> {
-        self.product(part, slots, UnitAnswer::Sums)
-    }
-
-    /// The exact product of the `f32` rows of `x`, answered in `f32`.
-    fn product(self, part: NanoPlace, [x, y]: [usize; 2], answer: UnitAnswer) -> Build<'s> {
-        build(move |set| {
-            let ([x], [y]) = set.slots([x], [y])?;
-            let bytes = y.byte_len();
-            let sides = (
-                MetalView::new(x, 0, x.byte_len())?,
-                MetalViewMut::new(y, 0, bytes)?,
-            );
-            let (rows, square) = (
-                Inputs::Rows(self.span.rows),
-                answer == UnitAnswer::Activations,
-            );
-            self.parts
-                .tiles
-                .product(part, self.arena, sides, rows, square)
-        })
-    }
-
-    /// The streams mixed into `out`, and into `half` in FP16 for the units.
-    fn read(self, reading: StreamsRead, [out, half]: [usize; 2], site: u32) -> Build<'s> {
-        build(move |set| {
-            let ([streams], [out, half, status]) =
-                set.slots([wide::STREAMS], [out, half, wide::STATUS])?;
-            let gain = reading.gain.view(self.arena)?;
-            let rows = self.span.rows;
-            let half = (self.kind == RowKind::Prompt).then_some(half);
-            self.parts
-                .rows
-                .read(rows, streams, reading.mix, gain, site, [out, status], half)
-        })
-    }
-
-    fn write<const N: usize>(
+    /// The exact product of some `f32` rows of `x`, answered in `f32` where they lie.
+    fn product(
         self,
-        residual: StreamsWrite,
-        updates: [usize; N],
-        site: u32,
+        part: NanoPlace,
+        [x, y]: [usize; 2],
+        answer: UnitAnswer,
+        Rows { first, count }: Rows,
     ) -> Build<'s> {
         build(move |set| {
-            let (updates, [streams, status]) = set.slots(updates, [wide::STREAMS, wide::STATUS])?;
-            let rows = self.span.rows;
+            let ([x], [y]) = set.slots([x], [y])?;
+            let [read, written] = [part.width * 4, part.rows * 4];
+            let sides = (
+                MetalView::new(x, first * read, count * read)?,
+                MetalViewMut::new(y, first * written, count * written)?,
+            );
+            let square = answer != UnitAnswer::Sums;
             self.parts
-                .rows
-                .write(rows, streams, &updates, residual, site, status)
+                .tiles
+                .product(part, self.arena, sides, Inputs::Rows(count), square)
         })
     }
 
-    /// From INPUT to UPDATE through the recurrence, whose matrix and history are the `at`th.
-    fn recurrent(self, lane: &mut Lane<'s>, own: &'s Recurrent, at: usize, site: u32) {
+    /// Some rows of the streams advanced, where an update is given, and what is `asked` read from them, from the start of
+    /// its slot on.
+    fn advance(
+        self,
+        rows: Rows,
+        wrote: Option<Wrote>,
+        asked: Vec<Asking>,
+        kind: RowKind,
+    ) -> Build<'s> {
+        build(move |set| {
+            let updates = wrote.iter().flat_map(|own| own.slots.iter().copied());
+            let updates = updates.collect::<Vec<_>>();
+            let written = [wide::STREAMS, wide::STATUS].into_iter();
+            let written = written.chain(asked.iter().map(|own| own.1));
+            let (updates, written) = set.slots_listed(&updates, &written.collect::<Vec<_>>())?;
+            let mut written = written.into_iter();
+            let (Some(streams), Some(status)) = (written.next(), written.next()) else {
+                unreachable!("a slot a name");
+            };
+            let readings = asked
+                .into_iter()
+                .zip(written)
+                .map(|((reading, _, site), out)| {
+                    Ok::<_, MetalError>(ResidualReading {
+                        mix: reading.mix,
+                        gain: reading.gain.view(self.arena)?,
+                        out,
+                        site,
+                    })
+                });
+            let advanced = wrote.map(|own| Advanced {
+                residual: own.residual,
+                updates,
+                first: own.first,
+                site: own.site,
+            });
+            self.own.turns.advance(
+                (rows.first, rows.count),
+                streams,
+                status,
+                advanced,
+                readings.collect::<Result<_, _>>()?,
+                kind,
+            )
+        })
+    }
+
+    /// What `block` reads before its two lanes, or behind the last block the head's one row, as `f32`.
+    fn asks(self, plan: &NanoPlan, block: usize) -> (Vec<Asking>, RowKind) {
+        let Some(own) = plan.blocks.get(block) else {
+            let head = (plan.head, wide::INPUT_HALF, site(BLOCKS, 0));
+            return (vec![head], RowKind::Decode);
+        };
+        let mut asked = vec![(own.read, wide::INPUT_HALF, site(block, ATTENTION_READ))];
+        if let Some(routed) = own.routed() {
+            // the experts read the streams before the attention's update reaches them
+            asked.push((routed.read, wide::SHORTCUT_HALF, site(block, EXPERT_READ)));
+        }
+        (asked, self.kind)
+    }
+
+    /// From INPUT_HALF to UPDATE through the recurrence, whose matrix and history are the `at`th; `asked` are the rows
+    /// anybody reads the update of.
+    fn recurrent(
+        self,
+        lane: &mut Lane<'s>,
+        own: &'s Recurrent,
+        at: usize,
+        asked: Option<Rows>,
+        site: u32,
+    ) {
         let rows = self.span.rows;
         let [q, k, v, beta, alpha, gate] = own.project;
         let mut project = Vec::new();
+        // the few rows of the rates' matrices go first: behind the others the device would wait for them alone
         for (part, out) in [
+            (beta, wide::BETA),
+            (alpha, wide::ALPHA),
             (k, wide::KEY),
             (v, wide::VALUE),
-            (q, wide::QUERY),
+            (q, wide::QUERY_ROWS),
             (gate, wide::GATE),
         ] {
             project.extend(self.matrix(part, [wide::INPUT_HALF, out], UnitAnswer::Sums));
         }
-        project.push(self.exact(beta, [wide::INPUT, wide::BETA]));
-        project.push(self.exact(alpha, [wide::INPUT, wide::ALPHA]));
         lane.push_back(project);
         let (matrix, history) = (STATE_AT + 2 * at, STATE_AT + 2 * at + 1);
         lane.push_back(vec![
             build(move |set| {
                 let (inputs, [history, mixed]) = set.slots(
-                    [wide::QUERY, wide::KEY, wide::VALUE],
+                    [wide::QUERY_ROWS, wide::KEY, wide::VALUE],
                     [history, wide::MIXED],
                 )?;
                 let weights = own.convolution.view(self.arena)?;
@@ -210,6 +297,7 @@ impl<'s> Pass<'s> {
                 .delta
                 .nano_delta_f32(rows as u32, heads, mixed, rates, matrix, out)
         })]);
+        let Some(asked) = asked else { return };
         lane.push_back(vec![build(move |set| {
             let (inputs, [out, status]) = set.slots(
                 [wide::CORRECTED, wide::GATE],
@@ -219,14 +307,11 @@ impl<'s> Pass<'s> {
             let watch = (self.kind == RowKind::Prompt).then_some((status, site));
             self.parts.rows.gate(rows, inputs, norm, out, watch)
         })]);
-        lane.push_back(self.matrix(
-            own.output,
-            [wide::ATTENDED_HALF, wide::UPDATE],
-            UnitAnswer::Sums,
-        ));
+        let slots = [wide::ATTENDED_HALF, wide::UPDATE];
+        lane.push_back(self.matrix_of(own.output, slots, UnitAnswer::Sums, asked));
     }
 
-    /// From INPUT to UPDATE through sparse block `at`: the rows' codes join the seat's extents, and each row attends to
+    /// From INPUT_HALF to UPDATE through sparse block `at`: the rows' codes join the seat's extents, and each row attends to
     /// the positions up to itself, past [`LIMIT`] to those its index picks.
     fn sparse(self, lane: &mut Lane<'s>, own: &'s Sparse, at: usize, site: u32) {
         let span = self.span;
@@ -234,17 +319,23 @@ impl<'s> Pass<'s> {
         let held = extents(span.end());
         let [q, k, v, index] = own.project;
         let mut project = Vec::new();
-        for (part, out) in [(q, wide::QUERY), (k, wide::KEY), (v, wide::VALUE)] {
+        let asked = listed.then_some((own.gate, wide::INDEX_GATE));
+        let sides = [
+            (q, wide::QUERY_ROWS),
+            (k, wide::KEY),
+            (v, wide::VALUE),
+            (index, wide::INDEX),
+        ];
+        for (part, out) in sides.into_iter().chain(asked) {
             project.extend(self.matrix(part, [wide::INPUT_HALF, out], UnitAnswer::Sums));
         }
-        project.push(self.exact(index, [wide::INPUT, wide::INDEX]));
         if listed {
-            project.push(self.exact(own.gate, [wide::INPUT, wide::INDEX_GATE]));
             project.push(build(move |set| {
-                let ([input], [normed]) = set.slots([wide::INPUT], [wide::NORMED])?;
+                let ([input], [normed]) = set.slots([wide::INPUT_HALF], [wide::NORMED])?;
+                let norms = (&self.own.norms, at);
                 self.own
                     .turns
-                    .norm(span.rows, input, (&self.own.norms, at), normed)
+                    .norm(span.rows, input, norms, normed, self.kind)
             }));
         }
         lane.push_back(project);
@@ -259,7 +350,8 @@ impl<'s> Pass<'s> {
                 .cache(span, sides, (extent, at), own, status, site)
         })];
         if listed {
-            store.push(self.exact(own.ask, [wide::NORMED, wide::INDEX_QUERY]));
+            let slots = [wide::NORMED, wide::INDEX_QUERY];
+            store.extend(self.matrix(own.ask, slots, UnitAnswer::Sums));
         }
         lane.push_back(store);
         if listed {
@@ -294,7 +386,7 @@ impl<'s> Pass<'s> {
         match self.kind {
             RowKind::Prompt => lane.push_back(vec![build(move |set| {
                 let (sides, out, stored) = set.slots_and_places(
-                    [wide::QUERY, wide::PICKED],
+                    [wide::QUERY_ROWS, wide::PICKED],
                     [wide::ATTENDED_HALF, wide::STATUS],
                     &places(held),
                 )?;
@@ -304,7 +396,7 @@ impl<'s> Pass<'s> {
             RowKind::Decode => lane.extend([
                 vec![build(move |set| {
                     let (sides, [scores], stored) = set.slots_and_places(
-                        [wide::QUERY, wide::PICKED],
+                        [wide::QUERY_ROWS, wide::PICKED],
                         [wide::WEIGHED],
                         &places(held),
                     )?;
@@ -334,9 +426,10 @@ impl<'s> Pass<'s> {
         ));
     }
 
-    /// The jobs of one expert bank, `down` the second: listed by the device in tiles of both heights, or a decode row's, a
+    /// The jobs of one expert bank, `down` the second: listed by the device in tiles of [`TILE_JOBS`], or a decode row's, a
     /// tile each.
-    fn jobs(self, part: NanoPlace, down: bool) -> Vec<Build<'s>> {
+    fn jobs(self, banks: [NanoPlace; 2], down: bool) -> Vec<Build<'s>> {
+        let part = banks[usize::from(down)];
         let jobs = self.span.rows * ROUTE_PICKS;
         if self.kind == RowKind::Decode {
             // a slot's input is its row's, then its own
@@ -366,35 +459,32 @@ impl<'s> Pass<'s> {
         let ([x, y], answer) = if down {
             ([wide::EXPERT_UP_HALF, wide::EXPERT_DOWN], UnitAnswer::Sums)
         } else {
-            (
-                [wide::JOBS_HALF, wide::EXPERT_UP_HALF],
-                UnitAnswer::Activations,
-            )
+            let answer = UnitAnswer::read_by(banks[1]);
+            ([wide::JOBS_HALF, wide::EXPERT_UP_HALF], answer)
         };
-        [true, false]
-            .into_iter()
-            .map(|tall| {
+        (0..TILE_JOBS.len())
+            .map(|height| {
                 build(move |set| {
                     let ([x, tiles, grids], [y]) = set.slots([x, wide::TILES, wide::GRIDS], [y])?;
-                    let grid = (grids, GRIDS[usize::from(down)][usize::from(!tall)]);
+                    let (first, grid) = listed(down, height);
+                    let tiles = (tiles, first, height);
+                    let own = self.stored(part);
                     self.own
                         .units
-                        .jobs(part, self.arena, (x, y), (tiles, tall), grid, jobs, answer)
+                        .jobs(own, (x, y), tiles, (grids, grid), jobs, answer)
                 })
             })
             .collect()
     }
 
-    /// **The routed experts, from SHORTCUT to EXPANDED.**
+    /// **The routed experts, from SHORTCUT_HALF to EXPANDED.**
     fn experts(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
         let rows = self.span.rows;
-        let mut asked = self.matrix(
-            own.reduce,
-            [wide::SHORTCUT_HALF, wide::LATENT],
-            UnitAnswer::Sums,
-        );
-        asked.push(self.exact(own.router, [wide::SHORTCUT, wide::ROUTER]));
-        lane.push_back(asked);
+        let sides = [(own.reduce, wide::LATENT), (own.router, wide::ROUTER)];
+        let asked = sides.into_iter().flat_map(|(part, out)| {
+            self.matrix(part, [wide::SHORTCUT_HALF, out], UnitAnswer::Sums)
+        });
+        lane.push_back(asked.collect());
         let named = match self.kind {
             RowKind::Prompt => wide::ORDER,
             RowKind::Decode => wide::TILES,
@@ -409,31 +499,28 @@ impl<'s> Pass<'s> {
             lane.push_back(vec![build(move |set| {
                 let out = [wide::STARTS, wide::TILES, wide::GRIDS];
                 let ([counts], out) = set.slots([wide::COUNTS], out)?;
-                self.own.turns.start(counts, out)
+                self.own.turns.start(counts, out, own.experts)
             })]);
             lane.push_back(vec![build(move |set| {
                 let (from, out) = set.slots(
                     [wide::ORDER, wide::STARTS, wide::LATENT],
                     [wide::COUNTS, wide::JOBS_HALF, wide::PLACES, wide::STATUS],
                 )?;
-                self.own.turns.lay(rows, from, out, site)
+                self.own.turns.lay(rows, from, out, own.experts[0], site)
             })]);
         }
-        let [up, down] = own.experts;
-        lane.push_back(self.jobs(up, false));
-        lane.push_back(self.jobs(down, true));
+        lane.push_back(self.jobs(own.experts, false));
+        lane.push_back(self.jobs(own.experts, true));
         lane.push_back(vec![build(move |set| {
             let gain = own.gain.view(self.arena)?;
-            if self.kind == RowKind::Decode {
-                let (from, [merged]) =
-                    set.slots([wide::EXPERT_DOWN, wide::WEIGHTS], [wide::MERGED_HALF])?;
-                return self.parts.rows.latent(rows, from, gain, merged);
-            }
-            let (from, out) = set.slots(
-                [wide::EXPERT_DOWN, wide::PLACES, wide::WEIGHTS],
+            let ([reduced, weights, places], out) = set.slots(
+                [wide::EXPERT_DOWN, wide::WEIGHTS, wide::PLACES],
                 [wide::MERGED_HALF, wide::STATUS],
             )?;
-            self.own.turns.merge(rows, from, gain, out, site)
+            let answers = [reduced, weights];
+            self.own
+                .turns
+                .merge(rows, answers, places, gain, out, site, self.kind)
         })]);
         lane.push_back(self.matrix(
             own.expand,
@@ -442,74 +529,90 @@ impl<'s> Pass<'s> {
         ));
     }
 
-    /// The two lanes of a block, and the write behind both.
+    /// The two lanes of a block, and the write behind both, which reads the next block's rows.
     fn block(
         self,
+        plan: &'s NanoPlan,
         block: usize,
-        own: &'s PlannedBlock,
         (recurrent, sparse): (usize, usize),
     ) -> ([Lane<'s>; 2], Option<Build<'s>>) {
+        let own = &plan.blocks[block];
         let (mut lane, mut beside) = (Lane::new(), Lane::new());
-        let [reading, routing, wrote] =
-            [ATTENTION_READ, EXPERT_READ, ATTENTION_WRITE].map(|at| site(block, at));
-        lane.push_back(vec![self.read(
-            own.read,
-            [wide::INPUT, wide::INPUT_HALF],
-            reading,
-        )]);
+        // of the last block one row is read, or none
+        let last = Rows {
+            first: self.span.rows - 1,
+            count: 1,
+        };
+        let asked = match (block + 1 == BLOCKS, self.head) {
+            (false, _) => Some(self.rows()),
+            (true, head) => head.then_some(last),
+        };
         if let Some(routed) = own.routed() {
-            // the experts read the streams before the attention's update reaches them
-            let slots = [wide::SHORTCUT, wide::SHORTCUT_HALF];
-            beside.push_back(vec![self.read(routed.read, slots, routing)]);
-            self.experts(&mut beside, routed, routing);
+            self.experts(&mut beside, routed, site(block, EXPERT_READ));
         }
+        let reading = site(block, ATTENTION_READ);
         match &own.attention {
-            NanoAttention::Recurrent(own) => self.recurrent(&mut lane, own, recurrent, reading),
+            NanoAttention::Recurrent(own) => {
+                self.recurrent(&mut lane, own, recurrent, asked, reading);
+            }
             NanoAttention::Sparse(own) => self.sparse(&mut lane, own, sparse, reading),
         }
-        lane.push_back(vec![self.write(own.write, [wide::UPDATE], wrote)]);
-        let Some(feed) = &own.feed else {
+        let Some(asked) = asked else {
             return ([lane, beside], None);
         };
-        let [reading, writing] = [FEED_READ, FEED_WRITE].map(|at| site(block, at));
-        // the units read no `f32` row of the branch, and the attention has read its input
-        let slots = match self.kind {
-            RowKind::Prompt => [wide::INPUT, wide::FEED_HALF],
-            RowKind::Decode => [wide::FEED_HALF, wide::INPUT],
+        let wrote = Wrote {
+            residual: own.write,
+            slots: vec![wide::UPDATE],
+            first: asked.first,
+            site: site(block, ATTENTION_WRITE),
         };
-        lane.push_back(vec![self.read(feed.read, slots, reading)]);
-        // a dense branch has no experts, and borrows their slot
-        let ([up, down], between, routed) = match &feed.branch {
-            NanoBranch::Dense(own) => (*own, wide::EXPERT_UP_HALF, false),
-            NanoBranch::Routed(own) => (own.shared, wide::SHARED_UP_HALF, true),
+        let (behind, kind) = self.asks(plan, block + 1);
+        let Some(feed) = &own.feed else {
+            lane.push_back(vec![self.advance(asked, Some(wrote), behind, kind)]);
+            return ([lane, beside], None);
         };
-        lane.push_back(self.matrix(up, [wide::FEED_HALF, between], UnitAnswer::Activations));
-        lane.push_back(self.matrix(down, [between, wide::SHARED], UnitAnswer::Sums));
-        let last = if routed {
-            self.write(feed.write, [wide::SHARED, wide::EXPANDED], writing)
-        } else {
-            self.write(feed.write, [wide::SHARED], writing)
+        let reading = (feed.read, wide::FEED_HALF, site(block, FEED_READ));
+        lane.push_back(vec![self.advance(
+            asked,
+            Some(wrote),
+            vec![reading],
+            self.kind,
+        )]);
+        let slots = self.feed(&mut lane, feed, asked.count);
+        let wrote = Wrote {
+            residual: feed.write,
+            slots,
+            first: 0,
+            site: site(block, FEED_WRITE),
         };
+        let last = self.advance(asked, Some(wrote), behind, kind);
         ([lane, beside], Some(last))
     }
 
-    /// The logits of the last row.
-    fn head(self, plan: &'s NanoPlan) -> [Build<'s>; 2] {
-        let slots = [wide::INPUT, wide::INPUT_HALF];
-        [
-            self.read(plan.head, slots, site(BLOCKS, 0)),
-            build(move |set| {
-                let ([hidden], [logits]) = set.slots([wide::INPUT], [wide::LOGITS])?;
-                const ROW: usize = MODEL_WIDTH * 4;
-                let sides = (
-                    MetalView::new(hidden, (self.span.rows - 1) * ROW, ROW)?,
-                    MetalViewMut::new(logits, 0, VOCABULARY * 4)?,
-                );
-                self.parts
-                    .tiles
-                    .product(plan.output, self.arena, sides, Inputs::Rows(1), false)
-            }),
-        ]
+    /// The first `count` rows of FEED_HALF through a block's branch, and the slots whose sum is its update.
+    fn feed(self, lane: &mut Lane<'s>, feed: &'s NanoFeed, count: usize) -> Vec<usize> {
+        // a dense branch has no experts, and borrows their slot
+        let ([up, down], between, slots) = match &feed.branch {
+            NanoBranch::Dense(own) => (*own, wide::EXPERT_UP_HALF, vec![wide::SHARED]),
+            NanoBranch::Routed(own) => (
+                own.shared,
+                wide::SHARED_UP_HALF,
+                vec![wide::SHARED, wide::EXPANDED],
+            ),
+        };
+        let rows = Rows { first: 0, count };
+        let sides = [wide::FEED_HALF, between];
+        lane.push_back(self.matrix_of(up, sides, UnitAnswer::Activations, rows));
+        let sides = [between, wide::SHARED];
+        lane.push_back(self.matrix_of(down, sides, UnitAnswer::Sums, rows));
+        slots
+    }
+
+    /// The logits of the last row, which INPUT_HALF begins with.
+    fn logits(self, plan: &'s NanoPlan) -> Build<'s> {
+        let slots = [wide::INPUT_HALF, wide::LOGITS];
+        let one = Rows { first: 0, count: 1 };
+        self.product(plan.output, slots, UnitAnswer::Sums, one)
     }
 }
 
@@ -519,8 +622,15 @@ impl NanoOnDevice {
     /// # Errors
     ///
     /// A device without the matrix units, or one that adds in another order.
-    pub(super) fn compile(device: &MetalDevice, plan: &NanoPlan) -> Result<Self, MetalError> {
-        let units = NanoUnits::compile(device)?;
+    pub(super) fn compile(
+        device: &MetalDevice,
+        plan: &NanoPlan,
+        tiles: &NanoTiles,
+    ) -> Result<Self, MetalError> {
+        // the head's product is the exact one
+        let parts = plan.matrices().into_iter();
+        let parts = parts.filter(|(part, _)| *part != plan.output);
+        let units = NanoUnits::compile(device, parts, tiles)?;
         let mut norms = device.allocate(NORM_BYTES)?;
         let sparse = plan
             .blocks
@@ -595,8 +705,9 @@ impl NanoOnDevice {
                 arena,
                 span,
                 kind,
+                head: asked.head,
             };
-            walk(device, pass, room, asked.head)
+            walk(device, pass, room)
         });
         held.extents.extend(room.drain(EXTENTS_AT..));
         let mut state = room.drain(STATE_AT..);
@@ -624,13 +735,14 @@ fn walk<'s>(
     device: &'s MetalDevice,
     pass: Pass<'s>,
     room: &'s mut [MetalBuffer],
-    head: bool,
 ) -> Result<f64, Stop> {
     let plan = &pass.parts.plan;
     let mut batch = device.batch_with(room, true)?;
+    let (asked, kind) = pass.asks(plan, 0);
+    encode(&mut batch, [pass.advance(pass.rows(), None, asked, kind)])?;
     let (mut recurrent, mut sparse) = (0, 0);
     for (block, own) in plan.blocks.iter().enumerate() {
-        let ([mut lane, mut beside], last) = pass.block(block, own, (recurrent, sparse));
+        let ([mut lane, mut beside], last) = pass.block(plan, block, (recurrent, sparse));
         match own.attention {
             NanoAttention::Recurrent(_) => recurrent += 1,
             NanoAttention::Sparse(_) => sparse += 1,
@@ -645,10 +757,8 @@ fn walk<'s>(
             batch.flush()?;
         }
     }
-    if head {
-        for dispatch in pass.head(plan) {
-            encode(&mut batch, [dispatch])?;
-        }
+    if pass.head {
+        encode(&mut batch, [pass.logits(plan)])?;
     }
     let (_, spans) = batch.finish_spans()?;
     Ok(spans.iter().sum())

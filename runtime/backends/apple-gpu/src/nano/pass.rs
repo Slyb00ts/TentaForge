@@ -273,9 +273,7 @@ impl<'s> Pass<'s> {
         let gain = reading.gain.view(self.arena)?;
         self.place(beside, move |loan| {
             let ([streams], out) = loan.slots([slot::STREAMS], [out, slot::STATUS])?;
-            parts
-                .rows
-                .read(rows, streams, reading.mix, gain, site, out, None)
+            parts.rows.read(rows, streams, reading.mix, gain, site, out)
         })
     }
 

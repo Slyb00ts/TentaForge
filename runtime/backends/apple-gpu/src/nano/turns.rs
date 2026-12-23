@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano/turns.rs
-// Description: What a NemoChonk Nano pass decides on the device, a dispatch a call: the routes, the experts' job lists and
-//              their sums, the sparse blocks' cache rows, their index and picks, and their attention.
+// Description: What a NemoChonk Nano pass takes on the device between its products, a dispatch a call: its streams, the
+//              routes, the experts' job lists and their sums, the sparse blocks' cache rows, their picks and attention.
 // Example: let job = turns.route(rows, scores, [order, weights, counts, status], &routed.bias, site)?;
 // =============================================================================
 
@@ -10,22 +10,26 @@
 //! scores, its attention in binary64.
 
 use crate::device::{
-    MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView,
+    MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
 };
 use crate::error::MetalError;
 use crate::nano_price::{
     CHANNELS, EXPERTS, EXTENT_BYTES, INDEX, INDEX_PLANE_BYTES, INDEX_SIDES, LATENT_CHANNELS, LIMIT,
-    LISTED, MODEL_WIDTH, ROUTE_PICKS, SIDE_WIDTH, SIDES, SPARSE_BLOCKS, TILE_WORDS, WAVE, WIDE,
-    index_at, plane_at,
+    LISTED, MODEL_WIDTH, ROUTE_PICKS, SIDE_WIDTH, SIDES, SPARSE_BLOCKS, STREAMS, TILE_JOBS,
+    TILE_WORDS, WAVE, index_at, plane_at,
 };
 
+use super::plan::{NanoPlace, StreamsWrite};
 use super::rows::{admit_rows, hold};
+use super::units::{across, crossed};
 use super::words;
 
+/// Threads of a row's streams, and of its experts' sum: four channels each.
+const STREAMED: usize = 128;
+const MERGED: usize = 64;
 /// What a pick's sigmoid is scaled by over the sum of its row's ten.
 const SCALE: f32 = tenta_execution_artifact::NEMOCHONK_EXPERT_SCALE;
-/// Matrix rows of a listed tile's threadgroup, and the bytes of a grid's three words.
-const TALL: usize = 64;
+/// The bytes of a grid's three words.
 const GRID: usize = 12;
 /// Heads one threadgroup attends for, and its threads, which score as many positions a turn.
 const HEADS: usize = 8;
@@ -38,9 +42,12 @@ const ROW: usize = SIDES * SIDE_WIDTH;
 const SCORED: usize = 128;
 const ASKING: usize = 4;
 
-/// The four grids [`NanoTurns::start`] writes, by the byte they begin at: an up and a down projection's, each in tiles of
-/// thirty-two jobs, then of sixteen.
-pub(super) const GRIDS: [[usize; 2]; 2] = [[0, GRID], [2 * GRID, 3 * GRID]];
+/// **Where [`NanoTurns::start`] lists the tiles of height `at` of [`TILE_JOBS`]**, and the byte their grid begins at for an
+/// expert bank, `down` the second.
+pub(super) const fn listed(down: bool, at: usize) -> (usize, usize) {
+    let grid = down as usize * TILE_JOBS.len() + at;
+    (at * LISTED, grid * GRID)
+}
 
 /// **Which products read a pass's rows**: a prompt's go to the matrix units in FP16, a decode row to the exact products
 /// in `f32`.
@@ -50,15 +57,43 @@ pub(super) enum RowKind {
     Decode,
 }
 
-/// The compiled kernels of one load.
+impl RowKind {
+    /// The bytes of a value the products behind it read.
+    const fn bytes(self) -> usize {
+        match self {
+            Self::Prompt => 2,
+            Self::Decode => 4,
+        }
+    }
+}
+
+/// **What advances the streams**: one update, or the sum of two, from row `first` of theirs on.
+pub(super) struct Advanced<'a> {
+    pub(super) residual: StreamsWrite,
+    pub(super) updates: Vec<&'a MetalBuffer>,
+    pub(super) first: usize,
+    pub(super) site: u32,
+}
+
+/// A row read from the streams, into `out` from its start on.
+pub(super) struct ResidualReading<'a> {
+    pub(super) mix: [f32; STREAMS],
+    pub(super) gain: MetalView<'a>,
+    pub(super) out: &'a mut MetalBuffer,
+    pub(super) site: u32,
+}
+
+/// The compiled kernels of one load. A pair is by [`RowKind`] where nothing else is said.
 pub(super) struct NanoTurns {
-    /// By [`RowKind`].
+    /// By the updates that advance the streams, then the rows read from them less one, then [`RowKind`].
+    advance: [[[MetalPipeline; 2]; 2]; 3],
     route: [MetalPipeline; 2],
     start: MetalPipeline,
-    lay: MetalPipeline,
-    merge: MetalPipeline,
+    /// Laid in channel order, and as MXFP4 codes lie.
+    lay: [MetalPipeline; 2],
+    merge: [MetalPipeline; 2],
     cache: MetalPipeline,
-    norm: MetalPipeline,
+    norm: [MetalPipeline; 2],
     score: MetalPipeline,
     pick: MetalPipeline,
     /// A prompt's attention over every position a row sees, and over those picked for it.
@@ -122,16 +157,30 @@ impl NanoTurns {
             }
             Ok(pipeline)
         };
+        let both = |name: &str, threads: usize, [updates, reads]: [u32; 2]| {
+            Ok::<_, MetalError>([
+                kernel(name, threads, &[0, 0, updates, reads])?,
+                kernel(name, threads, &[0, 1, updates, reads])?,
+            ])
+        };
+        let advance = |updates: u32| {
+            let own = |reads: u32| both("nano_advance_rows", STREAMED, [updates, reads]);
+            Ok::<_, MetalError>([own(1)?, own(2)?])
+        };
         Ok(Self {
+            advance: [advance(0)?, advance(1)?, advance(2)?],
             route: [
                 kernel("nano_route_rows", 32, &[0, 0])?,
                 kernel("nano_route_rows", 32, &[0, 1])?,
             ],
-            start: kernel("nano_start_jobs", 1, &[])?,
-            lay: kernel("nano_lay_jobs", 32, &[])?,
-            merge: kernel("nano_merge_rows", 256, &[])?,
+            start: kernel("nano_start_jobs", 32, &[])?,
+            lay: [
+                kernel("nano_lay_jobs", 32, &[0, 0, 0, 0, 0])?,
+                kernel("nano_lay_jobs", 32, &[0, 0, 0, 0, 1])?,
+            ],
+            merge: both("nano_merge_rows", MERGED, [0; 2])?,
             cache: kernel("nano_cache_rows", 32, &[])?,
-            norm: kernel("nano_norm_rows", 32, &[])?,
+            norm: both("nano_norm_rows", 32, [0; 2])?,
             score: kernel("nano_score_rows", SCORED, &[])?,
             pick: kernel("nano_pick_rows", 256, &[])?,
             attend: [
@@ -148,6 +197,90 @@ impl NanoTurns {
             ],
             join: kernel("nano_join_turns", JOINED, &[])?,
         })
+    }
+
+    /// **`rows` of the streams from row `first` on advanced**, where an update is given, and one or two rows read from each.
+    pub(super) fn advance<'a>(
+        &'a self,
+        (first, rows): (usize, usize),
+        streams: &'a mut MetalBuffer,
+        status: &'a mut MetalBuffer,
+        advanced: Option<Advanced<'a>>,
+        readings: Vec<ResidualReading<'a>>,
+        kind: RowKind,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const NAME: &str = "nano_advance_rows";
+        const ROW: usize = MODEL_WIDTH * 4;
+        admit_rows(NAME, rows)?;
+        let updates = advanced.as_ref().map_or(0, |own| own.updates.len());
+        let known = advanced.is_none() || updates > 0;
+        let (Some(pipeline), true) = (
+            self.advance
+                .get(updates)
+                .and_then(|own| own.get(readings.len().wrapping_sub(1))),
+            known && (updates > 0 || readings.len() == 1),
+        ) else {
+            return Err(MetalError::InvalidShape {
+                kernel: NAME,
+                reason: format!("{} rows read behind {updates} updates", readings.len()),
+            });
+        };
+        let mut words = [0u32; 21];
+        let mut bindings = vec![
+            MetalBinding::WriteAt(MetalViewMut::new(
+                streams,
+                first * STREAMS * ROW,
+                rows * STREAMS * ROW,
+            )?),
+            MetalBinding::Write(status),
+        ];
+        let mut own = Vec::with_capacity(6);
+        if let Some(advanced) = advanced {
+            let residual = advanced.residual;
+            let factors = residual.mix.iter().chain(&residual.gain);
+            for (word, value) in words.iter_mut().zip(factors) {
+                *word = value.to_bits();
+            }
+            words[18] = advanced.site;
+            // the second is read only where there are two
+            let one = advanced.updates[0];
+            for update in [one, advanced.updates.get(1).copied().unwrap_or(one)] {
+                let view = MetalView::new(update, advanced.first * ROW, rows * ROW)?;
+                own.push(MetalBinding::ReadAt(view));
+            }
+        }
+        for (at, reading) in readings.into_iter().enumerate() {
+            hold(
+                NAME,
+                &[
+                    ("gain", reading.gain.byte_len(), ROW),
+                    (
+                        "out",
+                        reading.out.byte_len(),
+                        rows * MODEL_WIDTH * kind.bytes(),
+                    ),
+                ],
+            )?;
+            for (word, value) in words[12 + STREAMS * at..].iter_mut().zip(reading.mix) {
+                *word = value.to_bits();
+            }
+            words[19 + at] = reading.site;
+            let sides = [
+                MetalBinding::ReadAt(reading.gain),
+                MetalBinding::Write(reading.out),
+            ];
+            // the first read's come before the updates
+            let place = if at == 0 { 0 } else { own.len() };
+            own.splice(place..place, sides);
+        }
+        bindings.push(MetalBinding::Inline(super::words(words)));
+        bindings.extend(own);
+        Ok(MetalDispatch::checked(
+            &pipeline[kind as usize],
+            bindings,
+            [rows, 1, 1],
+            [STREAMED, 1, 1],
+        ))
     }
 
     /// **Every row's ten experts and their weights.** A prompt's experts lie in `order`, and the count of each one's jobs is
@@ -198,22 +331,24 @@ impl NanoTurns {
         ))
     }
 
-    /// **Where every expert's jobs begin, their tiles and the grids that answer them** ([`GRIDS`]).
+    /// **Where every expert's jobs begin**, their tiles, and the grids that answer them for the up and the down bank
+    /// ([`listed`]).
     pub(super) fn start<'a>(
         &'a self,
         counts: &'a MetalBuffer,
         [starts, tiles, grids]: [&'a mut MetalBuffer; 3],
+        banks: [NanoPlace; 2],
     ) -> Result<MetalDispatch<'a>, MetalError> {
         hold(
             "nano_start_jobs",
             &[
                 ("counts", counts.byte_len(), EXPERTS * 4),
                 ("starts", starts.byte_len(), EXPERTS * 4),
-                ("tiles", tiles.byte_len(), 2 * LISTED * 12),
-                ("grids", grids.byte_len(), 4 * GRID),
+                ("tiles", tiles.byte_len(), TILE_JOBS.len() * LISTED * 12),
+                ("grids", grids.byte_len(), 2 * TILE_JOBS.len() * GRID),
             ],
         )?;
-        let across = [LISTED, WIDE / TALL, LATENT_CHANNELS / TALL].map(|word| word as u32);
+        let own = [LISTED].into_iter().chain(banks.map(across));
         Ok(MetalDispatch::checked(
             &self.start,
             vec![
@@ -221,19 +356,21 @@ impl NanoTurns {
                 MetalBinding::Write(starts),
                 MetalBinding::Write(tiles),
                 MetalBinding::Write(grids),
-                MetalBinding::Inline(words(across)),
+                MetalBinding::Inline(words(own.map(|word| word as u32))),
             ],
             [1, 1, 1],
-            [1, 1, 1],
+            [32, 1, 1],
         ))
     }
 
-    /// **Every job's input behind the others of its expert**, and where it lies. `counts` goes back to zero.
+    /// **Every job's input behind the others of its expert** as the up bank `up` reads it, and where it lies. `counts` goes
+    /// back to zero.
     pub(super) fn lay<'a>(
         &'a self,
         rows: usize,
         [order, starts, latent]: [&'a MetalBuffer; 3],
         [counts, inputs, places, status]: [&'a mut MetalBuffer; 4],
+        up: NanoPlace,
         site: u32,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_lay_jobs";
@@ -251,7 +388,7 @@ impl NanoTurns {
             ],
         )?;
         Ok(MetalDispatch::checked(
-            &self.lay,
+            &self.lay[usize::from(crossed(up))],
             vec![
                 MetalBinding::Read(order),
                 MetalBinding::Read(starts),
@@ -267,14 +404,18 @@ impl NanoTurns {
         ))
     }
 
-    /// **A row's ten answers summed in its pick order**, normalized and gained, in FP16.
+    /// **A row's ten answers summed in its pick order**, normalized and gained: a prompt's answers lie where `places` says
+    /// and are summed in FP16, a decode row's lie in its own slots.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn merge<'a>(
         &'a self,
         rows: usize,
-        [reduced, places, weights]: [&'a MetalBuffer; 3],
+        [reduced, weights]: [&'a MetalBuffer; 2],
+        places: &'a MetalBuffer,
         gain: MetalView<'a>,
         [merged, status]: [&'a mut MetalBuffer; 2],
         site: u32,
+        kind: RowKind,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_merge_rows";
         admit_rows(NAME, rows)?;
@@ -283,25 +424,32 @@ impl NanoTurns {
             NAME,
             &[
                 ("reduced", reduced.byte_len(), jobs * LATENT_CHANNELS * 4),
-                ("places", places.byte_len(), jobs * 4),
                 ("weights", weights.byte_len(), jobs * 4),
                 ("gain", gain.byte_len(), LATENT_CHANNELS * 4),
-                ("merged", merged.byte_len(), rows * LATENT_CHANNELS * 2),
+                (
+                    "merged",
+                    merged.byte_len(),
+                    rows * LATENT_CHANNELS * kind.bytes(),
+                ),
             ],
         )?;
+        let mut bindings = vec![
+            MetalBinding::Read(reduced),
+            MetalBinding::Read(weights),
+            MetalBinding::ReadAt(gain),
+            MetalBinding::Write(merged),
+            MetalBinding::Write(status),
+            MetalBinding::Inline(words([site])),
+        ];
+        if kind == RowKind::Prompt {
+            hold(NAME, &[("places", places.byte_len(), jobs * 4)])?;
+            bindings.push(MetalBinding::Read(places));
+        }
         Ok(MetalDispatch::checked(
-            &self.merge,
-            vec![
-                MetalBinding::Read(reduced),
-                MetalBinding::Read(places),
-                MetalBinding::Read(weights),
-                MetalBinding::ReadAt(gain),
-                MetalBinding::Write(merged),
-                MetalBinding::Write(status),
-                MetalBinding::Inline(words([site])),
-            ],
+            &self.merge[kind as usize],
+            bindings,
             [rows, 1, 1],
-            [256, 1, 1],
+            [MERGED, 1, 1],
         ))
     }
 
@@ -350,26 +498,29 @@ impl NanoTurns {
         ))
     }
 
-    /// **The index's norm of every row**: `norms` holds each sparse block's gain and bias behind one another.
+    /// **The index's norm of every row**, read and written as `kind`'s products read: `norms` holds each sparse block's gain
+    /// and bias behind one another.
     pub(super) fn norm<'a>(
         &'a self,
         rows: usize,
         input: &'a MetalBuffer,
         (norms, block): (&'a MetalBuffer, usize),
         normed: &'a mut MetalBuffer,
+        kind: RowKind,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_norm_rows";
         const ROW: usize = MODEL_WIDTH * 4;
         admit_rows(NAME, rows)?;
+        let bytes = rows * MODEL_WIDTH * kind.bytes();
         hold(
             NAME,
             &[
-                ("rows", input.byte_len(), rows * ROW),
-                ("normed", normed.byte_len(), rows * ROW),
+                ("rows", input.byte_len(), bytes),
+                ("normed", normed.byte_len(), bytes),
             ],
         )?;
         Ok(MetalDispatch::checked(
-            &self.norm,
+            &self.norm[kind as usize],
             vec![
                 MetalBinding::Read(input),
                 MetalBinding::ReadAt(MetalView::new(norms, 2 * block * ROW, ROW)?),

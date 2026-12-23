@@ -50,8 +50,7 @@ fn bits(values: impl IntoIterator<Item = f32>) -> impl Iterator<Item = u32> {
 }
 
 pub(super) struct NanoRows {
-    /// In `f32` alone, and in FP16 beside it.
-    read: [MetalPipeline; 2],
+    read: MetalPipeline,
     write: MetalPipeline,
     write_sum: MetalPipeline,
     convolution: MetalPipeline,
@@ -84,10 +83,7 @@ impl NanoRows {
             Ok(pipeline)
         };
         Ok(Self {
-            read: [
-                kernel("nano_read_rows", &[0], 256)?,
-                kernel("nano_read_rows", &[1], 256)?,
-            ],
+            read: kernel("nano_read_rows", &[], 256)?,
             write: kernel("nano_write_rows", &[], 32)?,
             write_sum: kernel("nano_write_sum_rows", &[], 32)?,
             convolution: kernel("nano_convolution_rows", &[], 32)?,
@@ -100,8 +96,7 @@ impl NanoRows {
         })
     }
 
-    /// Every row's three streams mixed into one, normalized and gained; in FP16 too where `narrow` is given.
-    #[allow(clippy::too_many_arguments)]
+    /// Every row's three streams mixed into one, normalized and gained.
     pub(super) fn read<'a>(
         &'a self,
         rows: usize,
@@ -110,7 +105,6 @@ impl NanoRows {
         gain: MetalView<'a>,
         site: u32,
         [out, status]: [&'a mut MetalBuffer; 2],
-        narrow: Option<&'a mut MetalBuffer>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_read_rows";
         admit_rows(NAME, rows)?;
@@ -123,21 +117,15 @@ impl NanoRows {
                 ("status", status.byte_len(), 4),
             ],
         )?;
-        let pipeline = &self.read[usize::from(narrow.is_some())];
-        let mut bindings = vec![
-            MetalBinding::Read(streams),
-            MetalBinding::ReadAt(gain),
-            MetalBinding::Write(out),
-            MetalBinding::Write(status),
-            MetalBinding::Inline(words(bits(mix).chain([site]))),
-        ];
-        if let Some(narrow) = narrow {
-            hold(NAME, &[("narrow", narrow.byte_len(), rows * ROW / 2)])?;
-            bindings.push(MetalBinding::Write(narrow));
-        }
         Ok(MetalDispatch::checked(
-            pipeline,
-            bindings,
+            &self.read,
+            vec![
+                MetalBinding::Read(streams),
+                MetalBinding::ReadAt(gain),
+                MetalBinding::Write(out),
+                MetalBinding::Write(status),
+                MetalBinding::Inline(words(bits(mix).chain([site]))),
+            ],
             [rows, 1, 1],
             [256, 1, 1],
         ))

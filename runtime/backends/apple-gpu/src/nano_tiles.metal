@@ -138,42 +138,54 @@ inline float4 nano_round(device const uchar *p, uint b, uint k, device const uch
         const uint power = e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : (e << 23);
         return float4(digit) * as_type<float>(power);
     }
-    // Use the registry lane map shared with single-row products.
-    // The four columns are contiguous inside one 256-value unit.
+    const float d = float(*(device const half *)p);
+    device const uchar *literals = book + 4224;
+    if (nano_code == 23) {
+        // Six bits of a scale, low digits apart from the high pairs, then the low digits of sixteen bytes and their
+        // high ones.
+        const uint high = (uint(p[2 + (b >> 2)]) >> (2 * (b & 3))) & 3;
+        const uint low = (uint(p[4 + (b >> 1)]) >> (4 * (b & 1))) & 15;
+        const uint codes = nano_word(p + 8 + 16 * b + 4 * (k & 3)) >> (k & 4);
+        const uint4 at = (uint4(codes) >> uint4(0, 8, 16, 24)) & 15;
+        const char4 value = char4(as_type<char>(literals[at.x]), as_type<char>(literals[at.y]),
+                                  as_type<char>(literals[at.z]), as_type<char>(literals[at.w]));
+        return (d * float(int(low | high << 4) - 32)) * float4(value);
+    }
     if (nano_code != 18 && nano_code != 21) {
-        const uint first = 32 * b + 4 * k;
-        device const uint4 *fields = reinterpret_cast<device const uint4 *>(book);
-        const uint4 lane = fields[first];
-        const float base = float(*(device const half *)p);
-        const int m = int(nano_field(p, lane.y));
-        device const uchar *grid = book + 4224;
-        if (nano_code == 23) {
-            // IQ4_XS has four independent nibbles and a common signed scale.
-            float4 values;
-            for (uint j = 0; j < 4; ++j) {
-                values[j] = float(as_type<char>(grid[nano_field(p, fields[first+j].x)]));
-            }
-            return (base * float(m - 32)) * values;
+        // A literal is eight neighbouring columns, the lane's four one half of the block's literal l.
+        const uint l = k >> 1;
+        uint index, multiplier, signs = 0;
+        bool up = false;
+        if (nano_code == 16) {
+            const uint word = nano_word(p + 6 + 8 * b);
+            index = p[2 + 8 * b + l];
+            multiplier = word >> 28;
+            signs = book[4096 + ((word >> (7 * l)) & 127)];
+        } else if (nano_code == 17) {
+            const uint word = *(device const ushort *)(p + 2 + 8 * b + 2 * l);
+            index = word & 511;
+            multiplier = (uint(p[66 + b]) >> (2 * (l & 2))) & 15;
+            signs = book[4096 + (word >> 9)];
+        } else if (nano_code == 22) {
+            index = uint(p[2 + 4 * b + l]) | ((uint(p[66 + b]) >> (2 * l)) & 3) << 8;
+            multiplier = (uint(p[74 + b]) >> (2 * (l & 2))) & 15;
+            signs = p[34 + 4 * b + l];
+        } else {
+            const uint word = *(device const ushort *)(p + 34 + 2 * b);
+            index = uint(p[2 + 4 * b + l]) | ((word >> (3 * l)) & 7) << 8;
+            multiplier = (word >> 12) & 7;
+            up = (word & 0x8000) == 0;
         }
-        // Each group consumes exactly one half of an eight-column literal.
-        const uint index = nano_field(p, lane.x);
-        const uchar4 bytes = uchar4(*(device const packed_uchar4 *)(grid + 8 * index + (lane.w & 255)));
-        const float scale = base * float(2 * m + 1);
-        const uint aux = nano_field(p, lane.z);
-        if (nano_code == 19) {
-            return scale * (float4(as_type<char4>(bytes)) + (aux ? -0.125f : 0.125f));
-        }
-        const uint signs = nano_code == 22 ? (uint(p[(lane.z >> 3) & 255]) >> (lane.z & 7))
-                                           : (uint(book[4096 + aux]) >> (lane.w >> 8));
-        const bool4 negative = (uint4(signs) & uint4(1, 2, 4, 8)) != 0;
-        return scale * select(float4(0.125f), float4(-0.125f), negative) * float4(bytes);
+        const uchar4 value = uchar4(*(device const packed_uchar4 *)(literals + 8 * index + 4 * (k & 1)));
+        const float scale = d * float(2 * multiplier + 1);
+        if (nano_code == 19) return scale * (float4(as_type<char4>(value)) + (up ? 0.125f : -0.125f));
+        const bool4 negative = (uint4(signs >> (4 * (k & 1))) & uint4(1, 2, 4, 8)) != 0;
+        return scale * select(float4(0.125f), float4(-0.125f), negative) * float4(value);
     }
     // IQ3_XXS and IQ3_S. A literal of the book is four neighbouring columns,
     // and column group j is this lane's. The book is 256 lane words of 16
     // bytes, 128 sign masks and the literals, as packed_lanes::compile lays it.
-    const float d = float(*(device const half *)p);
     const uint j = 8 * b + k;
-    device const uchar *literals = book + 4224;
     uint index = p[2 + j];
     uint multiplier;
     uint signs;

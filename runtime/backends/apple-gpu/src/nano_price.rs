@@ -41,7 +41,7 @@ pub(crate) const ROWS: usize = 256;
 /// **Rows of a prompt pass on the matrix units.** Every expert a pass names is read whole, whatever jobs it has, so a
 /// longer pass reads fewer weights a token. A divisor of [`LIMIT`]: a pass's positions lie in one extent, and its rows
 /// all attend to every position or all to the index's best.
-pub(crate) const PROMPT_ROWS: usize = 1024;
+pub(crate) const PROMPT_ROWS: usize = 2048;
 
 /// Rows of a pass of decode rows beside such prompts.
 pub(crate) const STEP_ROWS: usize = 8;
@@ -55,18 +55,20 @@ pub(crate) enum PromptUnits {
     Half,
 }
 
-/// The GGUF types the units read where they lie: a block's matrices in `Q8_0`, its experts in MXFP4.
-pub(crate) const ROWS_CODE: u32 = 8;
-pub(crate) const JOBS_CODE: u32 = 39;
+/// The packed GGUF types the units read: `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` and the IQ types. Beside them a block's matrices
+/// may be BF16, its router and its index's gate `f32`, which hold BF16 values in every release, and its experts MXFP4.
+const UNIT_CODES: [u32; 11] = [8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23];
 
 /// **Whether the units read every matrix a prompt pass gives them**, by the types `manifest` stores them in.
 pub(crate) fn units_read(manifest: &tenta_execution_artifact::ExecutionManifest) -> bool {
-    const ROWS: [&str; 11] = [
+    const ROWS: [&str; 13] = [
         "attn_q.weight",
         "attn_k.weight",
         "attn_v.weight",
         "attn_gate.weight",
         "attn_output.weight",
+        "indexer.attn_k.weight",
+        "indexer.attn_q_b.weight",
         "ffn_up.weight",
         "ffn_down.weight",
         "ffn_up_shexp.weight",
@@ -78,15 +80,17 @@ pub(crate) fn units_read(manifest: &tenta_execution_artifact::ExecutionManifest)
     manifest.tensors.iter().all(|tensor| {
         // `blk.<block>.<matrix>`
         let part = tensor.name.splitn(3, '.').nth(2).unwrap_or_default();
-        let wanted = if ROWS.contains(&part) {
-            ROWS_CODE
-        } else if JOBS.contains(&part) {
-            JOBS_CODE
-        } else {
-            return true;
+        let (packed, beside): (&[u32], &[u32]) = match part {
+            part if ROWS.contains(&part) => (&UNIT_CODES, &[30]),
+            part if JOBS.contains(&part) => (&UNIT_CODES, &[39]),
+            "ffn_gate_inp.weight" => (&UNIT_CODES, &[0, 30]),
+            // of too few rows for a tile that decodes
+            "ssm_alpha.weight" | "ssm_beta.weight" => (&[8], &[30]),
+            "indexer.proj.weight" => (&[], &[0, 30]),
+            _ => return true,
         };
-        let geometry = tensor.nano_row_geometry();
-        geometry.is_ok_and(|geometry| geometry.ggml_type == wanted)
+        let geometry = tensor.nano_row_geometry().map(|own| own.ggml_type);
+        geometry.is_ok_and(|code| packed.contains(&code) || beside.contains(&code))
     })
 }
 
@@ -170,62 +174,63 @@ pub(crate) const fn slot_words(slot: usize) -> usize {
 /// before the slots they lie in are written.
 pub(crate) mod wide {
     pub(crate) const STREAMS: usize = 0;
-    pub(crate) const INPUT: usize = 1;
-    pub(crate) const INPUT_HALF: usize = 2;
-    pub(crate) const SHORTCUT: usize = 3;
-    pub(crate) const SHORTCUT_HALF: usize = 4;
-    pub(crate) const FEED_HALF: usize = 5;
-    pub(crate) const QUERY: usize = 6;
-    pub(crate) const KEY: usize = 7;
-    pub(crate) const VALUE: usize = 8;
-    pub(crate) const BETA: usize = 9;
-    pub(crate) const ALPHA: usize = 10;
-    pub(crate) const GATE: usize = 11;
-    pub(crate) const MIXED: usize = 12;
+    pub(crate) const INPUT_HALF: usize = 1;
+    pub(crate) const SHORTCUT_HALF: usize = 2;
+    pub(crate) const FEED_HALF: usize = 3;
+    pub(crate) const QUERY_ROWS: usize = 4;
+    pub(crate) const KEY: usize = 5;
+    pub(crate) const VALUE: usize = 6;
+    pub(crate) const BETA: usize = 7;
+    pub(crate) const ALPHA: usize = 8;
+    pub(crate) const GATE: usize = 9;
+    pub(crate) const MIXED: usize = 10;
     pub(crate) const SCORED: usize = MIXED;
     /// A decode pass's attention: the heads' scores, and their turns' sums.
     pub(crate) const WEIGHED: usize = MIXED;
     pub(crate) const GATHERED: usize = CORRECTED;
-    pub(crate) const RATES: usize = 13;
-    pub(crate) const CORRECTED: usize = 14;
+    pub(crate) const RATES: usize = 11;
+    pub(crate) const CORRECTED: usize = 12;
     /// The attention's answer, either kind's, as its output projection reads it.
-    pub(crate) const ATTENDED_HALF: usize = 15;
-    pub(crate) const UPDATE: usize = 16;
+    pub(crate) const ATTENDED_HALF: usize = 13;
+    pub(crate) const UPDATE: usize = 14;
     pub(crate) const PICKED: usize = UPDATE;
-    pub(crate) const INDEX: usize = 17;
-    pub(crate) const INDEX_QUERY: usize = 18;
-    pub(crate) const INDEX_GATE: usize = 19;
-    pub(crate) const SHARED_UP_HALF: usize = 20;
-    pub(crate) const SHARED: usize = 21;
+    pub(crate) const INDEX: usize = 15;
+    pub(crate) const INDEX_QUERY: usize = 16;
+    pub(crate) const INDEX_GATE: usize = 17;
+    pub(crate) const SHARED_UP_HALF: usize = 18;
+    pub(crate) const SHARED: usize = 19;
     pub(crate) const NORMED: usize = SHARED;
-    pub(crate) const ROUTER: usize = 22;
-    pub(crate) const LATENT: usize = 23;
-    pub(crate) const ORDER: usize = 24;
-    pub(crate) const WEIGHTS: usize = 25;
+    pub(crate) const ROUTER: usize = 20;
+    pub(crate) const LATENT: usize = 21;
+    pub(crate) const ORDER: usize = 22;
+    pub(crate) const WEIGHTS: usize = 23;
     /// A row's ten jobs, by where they were laid.
-    pub(crate) const PLACES: usize = 26;
-    pub(crate) const JOBS_HALF: usize = 27;
-    pub(crate) const EXPERT_UP_HALF: usize = 28;
-    pub(crate) const EXPERT_DOWN: usize = 29;
-    pub(crate) const MERGED_HALF: usize = 30;
-    pub(crate) const EXPANDED: usize = 31;
+    pub(crate) const PLACES: usize = 24;
+    pub(crate) const JOBS_HALF: usize = 25;
+    pub(crate) const EXPERT_UP_HALF: usize = 26;
+    pub(crate) const EXPERT_DOWN: usize = 27;
+    pub(crate) const MERGED_HALF: usize = 28;
+    pub(crate) const EXPANDED: usize = 29;
     /// How many jobs an expert has, and where they begin.
-    pub(crate) const COUNTS: usize = 32;
-    pub(crate) const STARTS: usize = 33;
-    /// The tiles of 32 jobs, then those of 16.
-    pub(crate) const TILES: usize = 34;
-    /// The grids of the four dispatches that answer the tiles.
-    pub(crate) const GRIDS: usize = 35;
+    pub(crate) const COUNTS: usize = 30;
+    pub(crate) const STARTS: usize = 31;
+    /// The tiles of either expert bank, a list for each of their heights.
+    pub(crate) const TILES: usize = 32;
+    /// The grids of the dispatches that answer the tiles, the up bank's and then the down bank's.
+    pub(crate) const GRIDS: usize = 33;
     /// One row for a whole pass, and one word.
-    pub(crate) const LOGITS: usize = 36;
-    pub(crate) const STATUS: usize = 37;
-    pub(crate) const COUNT: usize = 38;
+    pub(crate) const LOGITS: usize = 34;
+    pub(crate) const STATUS: usize = 35;
+    pub(crate) const COUNT: usize = 36;
 }
 
 /// Extents whose index scores a row holds at once, beside the best of those before.
 pub(crate) const WAVE: usize = 4;
-/// The most tiles of either height a pass lists: every expert may end in one that is not full.
-pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / 32;
+/// **The jobs an expert's tiles hold**, the tallest first: its jobs fill tiles of the first, and what is left is one tile of
+/// the least height that holds it.
+pub(crate) const TILE_JOBS: [usize; 3] = [64, 32, 16];
+/// The most tiles of a height a pass lists: every expert may end in one that is not full.
+pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS[0];
 
 /// The bytes of a prompt pass's `slot`.
 pub(crate) const fn wide_bytes(slot: usize) -> usize {
@@ -233,11 +238,11 @@ pub(crate) const fn wide_bytes(slot: usize) -> usize {
         wide::LOGITS => return VOCABULARY * 4,
         wide::STATUS => return 4,
         wide::COUNTS | wide::STARTS => return EXPERTS * 4,
-        wide::TILES => return 2 * LISTED * 12,
-        wide::GRIDS => return 4 * 12,
+        wide::TILES => return TILE_JOBS.len() * LISTED * 12,
+        wide::GRIDS => return 2 * TILE_JOBS.len() * 12,
         wide::STREAMS => STREAMS * MODEL_WIDTH * 4,
         wide::INPUT_HALF | wide::SHORTCUT_HALF | wide::FEED_HALF => MODEL_WIDTH * 2,
-        wide::QUERY => SIDES * SIDE_WIDTH * 4,
+        wide::QUERY_ROWS => SIDES * SIDE_WIDTH * 4,
         wide::KEY => 9216 * 4,
         wide::VALUE => 4608 * 4,
         wide::BETA => 3 * RECURRENT_HEADS * 4,
@@ -245,7 +250,8 @@ pub(crate) const fn wide_bytes(slot: usize) -> usize {
         wide::GATE | wide::CORRECTED => RECURRENT_HEADS * 64 * 4,
         wide::MIXED => CHANNELS * 4,
         wide::RATES => 4 * RECURRENT_HEADS * 4,
-        wide::ATTENDED_HALF => SIDES * SIDE_WIDTH * 2,
+        // the last block's output is asked for its last row alone, in a tile that begins there
+        wide::ATTENDED_HALF => return (PROMPT_ROWS + 16) * SIDES * SIDE_WIDTH * 2,
         wide::INDEX => INDEX * 4,
         wide::INDEX_QUERY => INDEX_SIDES * INDEX * 4,
         wide::INDEX_GATE => INDEX_SIDES * 4,
@@ -254,8 +260,8 @@ pub(crate) const fn wide_bytes(slot: usize) -> usize {
         wide::LATENT => LATENT_CHANNELS * 4,
         wide::ORDER | wide::WEIGHTS | wide::PLACES => ROUTE_PICKS * 4,
         // a tile reads its whole height, past the last job too
-        wide::JOBS_HALF => return (PROMPT_ROWS * ROUTE_PICKS + 32) * LATENT_CHANNELS * 2,
-        wide::EXPERT_UP_HALF => return (PROMPT_ROWS * ROUTE_PICKS + 32) * WIDE * 2,
+        wide::JOBS_HALF => return (PROMPT_ROWS * ROUTE_PICKS + 64) * LATENT_CHANNELS * 2,
+        wide::EXPERT_UP_HALF => return (PROMPT_ROWS * ROUTE_PICKS + 64) * WIDE * 2,
         wide::EXPERT_DOWN => ROUTE_PICKS * LATENT_CHANNELS * 4,
         wide::MERGED_HALF => LATENT_CHANNELS * 2,
         _ => MODEL_WIDTH * 4,
@@ -509,7 +515,7 @@ mod tests {
         let exact = scratch(PromptUnits::Exact);
         assert!(exact < 136 << 20, "{exact}");
         let half = scratch(PromptUnits::Half);
-        assert!((380 << 20..440 << 20).contains(&half), "{half}");
+        assert!((760 << 20..830 << 20).contains(&half), "{half}");
     }
 
     #[test]

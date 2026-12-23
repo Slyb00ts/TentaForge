@@ -14,6 +14,14 @@ constant bool nano_listed = nano_choice != 0;
 constant uint nano_products [[function_constant(1)]];
 constant bool nano_exact = nano_products != 0;
 constant bool nano_rounded = !nano_exact;
+// The updates that advance the streams, and the rows then read from them.
+constant uint nano_updates [[function_constant(2)]];
+constant bool nano_updated = nano_updates != 0;
+constant uint nano_reads [[function_constant(3)]];
+constant bool nano_second = nano_reads > 1;
+// Whether the experts read a job's channels as MXFP4 codes lie.
+constant uint nano_order [[function_constant(4)]];
+constant bool nano_crossed = nano_order != 0;
 
 constant uint NANO_EXPERTS = 512;
 constant uint NANO_PICKS = 10;
@@ -60,6 +68,96 @@ inline uchar nano_code(float value) {
         code = kept + uint(rest > 0x80000 || (rest == 0x80000 && (kept & 1) != 0)) - (120u << 3);
     }
     return uchar(sign | min(code, 0x7eu));
+}
+
+// ---- the residual streams ---------------------------------------------------------------
+
+// Field for field the words NanoTurns::advance lays out.
+struct NanoAdvance {
+    float mix[9];
+    float gain[3];
+    float reads[6];
+    // of the write, then of each read
+    uint sites[3];
+};
+
+// A row's three streams advanced by its update, or by the sum of two, and the rows the next operations read from them:
+// the streams mixed, normalized and gained. A write rounds every product and every sum apart, as the exact pass's does.
+// The energy of a row: a thread adds its squares, 512 channels apart, in one fma each; its four channels are added in
+// pairs, the threads of a SIMD group by the butterfly, the four groups in order. 128 threads a row, four channels each.
+kernel void nano_advance_rows(device packed_float4 *streams [[buffer(0)]],
+                              device atomic_uint *status [[buffer(1)]],
+                              constant NanoAdvance &args [[buffer(2)]],
+                              device const packed_float4 *gain [[buffer(3)]],
+                              device uchar *out [[buffer(4)]],
+                              device const packed_float4 *update [[buffer(5), function_constant(nano_updated)]],
+                              device const packed_float4 *other [[buffer(6), function_constant(nano_updated)]],
+                              device const packed_float4 *second_gain [[buffer(7), function_constant(nano_second)]],
+                              device uchar *second [[buffer(8), function_constant(nano_second)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint part [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float parts[2][4];
+    device packed_float4 *own = streams + 2304 * row;
+    float4 mixed[2][6];
+    float4 squares[2] = {float4(0.0f), float4(0.0f)};
+    bool written = true;
+    NANO_EVERY for (uint i = 0; i < 6; ++i) {
+        const uint at = tid + 128 * i;
+        float4 now[3] = {float4(own[at]), float4(own[at + 768]), float4(own[at + 1536])};
+        if (nano_updated) {
+            float4 by = float4(update[768 * row + at]);
+            if (nano_updates > 1) by = by + float4(other[768 * row + at]);
+            float4 next[3];
+            NANO_EVERY for (uint o = 0; o < 3; ++o) {
+                float4 sum = args.mix[3 * o] * now[0];
+                sum = sum + args.mix[3 * o + 1] * now[1];
+                sum = sum + args.mix[3 * o + 2] * now[2];
+                next[o] = sum + args.gain[o] * by;
+                own[at + 768 * o] = packed_float4(next[o]);
+                written = written && all(isfinite(next[o]));
+            }
+            NANO_EVERY for (uint o = 0; o < 3; ++o) now[o] = next[o];
+        }
+        NANO_EVERY for (uint r = 0; r < 2; ++r) {
+            if (r >= nano_reads) continue;
+            float4 sum = args.reads[3 * r] * now[0];
+            sum = sum + args.reads[3 * r + 1] * now[1];
+            sum = sum + args.reads[3 * r + 2] * now[2];
+            mixed[r][i] = sum;
+            squares[r] = fma(sum, sum, squares[r]);
+        }
+    }
+    if (!written) nano_report(status, args.sites[0]);
+    NANO_EVERY for (uint r = 0; r < 2; ++r) {
+        if (r >= nano_reads) continue;
+        const float4 four = squares[r];
+        const float sum = nano_total((four.x + four.y) + (four.z + four.w));
+        if (lane == 0) parts[r][part] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    NANO_EVERY for (uint r = 0; r < 2; ++r) {
+        if (r >= nano_reads) continue;
+        const float energy = ((parts[r][0] + parts[r][1]) + parts[r][2]) + parts[r][3];
+        // an energy that overflowed would scale the row to zero and hide itself
+        const float scale = isfinite(energy) ? 1.0f / precise::sqrt(energy / 3072.0f + 1e-5f) : NAN;
+        bool finite = true;
+        NANO_EVERY for (uint i = 0; i < 6; ++i) {
+            const uint at = tid + 128 * i;
+            const float4 value = mixed[r][i] * scale * float4(r == 0 ? gain[at] : second_gain[at]);
+            device uchar *to = r == 0 ? out : second;
+            if (nano_exact) {
+                ((device packed_float4 *)to)[768 * row + at] = packed_float4(value);
+                finite = finite && all(isfinite(value));
+            } else {
+                const half4 rounded = half4(value);
+                ((device half4 *)to)[768 * row + at] = rounded;
+                finite = finite && all(isfinite(rounded));
+            }
+        }
+        if (!finite) nano_report(status, args.sites[1 + r]);
+    }
 }
 
 // ---- the experts ------------------------------------------------------------------------
@@ -133,40 +231,44 @@ struct NanoTile {
 };
 
 struct NanoStart {
-    // where the narrow tiles begin in the list, and the threadgroups across an up and a down projection
-    uint narrow;
-    uint up;
-    uint down;
+    // the tiles a list holds, and the threadgroups across a product of the up and of the down bank
+    uint listed;
+    uint across[2];
 };
 
-// One thread: where each expert's jobs begin, the tiles they are answered in, and the grids of the four dispatches that
-// answer them: up and down, each in tiles of thirty-two jobs, then of sixteen.
+// Where each expert's jobs begin, the tiles of 64, 32 and 16 jobs they are answered in, a list each, and for either bank the
+// grids of the three dispatches that answer them. What is left past an expert's last full tile is one tile of the least
+// height that holds it. One SIMD group, an expert a lane, sixteen times.
 kernel void nano_start_jobs(device const uint *counts [[buffer(0)]],
                             device uint *starts [[buffer(1)]],
                             device NanoTile *tiles [[buffer(2)]],
                             device packed_uint3 *grids [[buffer(3)]],
                             constant NanoStart &args [[buffer(4)]],
-                            uint tid [[thread_position_in_grid]]) {
+                            uint lane [[thread_index_in_simdgroup]]) {
     uint at = 0;
-    uint wide = 0;
-    uint narrow = 0;
-    for (uint expert = 0; expert < NANO_EXPERTS; ++expert) {
-        starts[expert] = at;
-        const uint end = at + counts[expert];
-        while (at < end) {
-            const uint left = end - at;
-            const uint count = min(left, left > 16 ? 32u : 16u);
-            const uint slot = left > 16 ? wide++ : args.narrow + narrow++;
-            tiles[slot].expert = expert;
-            tiles[slot].first = at;
-            tiles[slot].count = count;
-            at += count;
+    uint made[3] = {0, 0, 0};
+    for (uint expert = lane; expert < NANO_EXPERTS; expert += 32) {
+        const uint jobs = counts[expert];
+        const uint first = at + simd_prefix_exclusive_sum(jobs);
+        at += simd_sum(jobs);
+        starts[expert] = first;
+        const uint rest = jobs % 64;
+        const uint counted[3] = {jobs / 64 + uint(rest > 32), uint(rest > 16 && rest <= 32), uint(rest > 0 && rest <= 16)};
+        for (uint height = 0; height < 3; ++height) {
+            const uint count = counted[height];
+            device NanoTile *own = tiles + height * args.listed + made[height] + simd_prefix_exclusive_sum(count);
+            made[height] += simd_sum(count);
+            for (uint i = 0; i < count; ++i) {
+                const uint begins = height == 0 ? 64 * i : jobs - rest;
+                own[i].expert = expert;
+                own[i].first = first + begins;
+                own[i].count = min(64u, jobs - begins);
+            }
         }
     }
-    grids[0] = packed_uint3(args.up, wide, 1);
-    grids[1] = packed_uint3(args.up, narrow, 1);
-    grids[2] = packed_uint3(args.down, wide, 1);
-    grids[3] = packed_uint3(args.down, narrow, 1);
+    if (lane == 0) {
+        for (uint i = 0; i < 6; ++i) grids[i] = packed_uint3(args.across[i / 3], made[i % 3], 1);
+    }
 }
 
 // Every job's latent row in FP16 behind the others of its expert, as the up projection reads it, and where it lies. The
@@ -192,44 +294,54 @@ kernel void nano_lay_jobs(device const uint *order [[buffer(0)]],
     bool finite = true;
     for (uint i = lane; i < NANO_LATENT; i += 32) {
         const half value = half(row[i]);
-        inputs[NANO_LATENT * at + nano_nibble(i)] = value;
+        inputs[NANO_LATENT * at + (nano_crossed ? nano_nibble(i) : i)] = value;
         finite = finite && isfinite(value);
     }
     if (!finite) nano_report(status, site);
 }
 
-// nano_latent_rows over answers that lie where their jobs were laid, in FP16 for the expansion behind it.
+// Each row's ten answers summed in its pick order by their weights, normalized and gained, in FP16 for the expansion
+// behind it. An answer lies where its job was laid, a decode row's in its own slot. The energy as in nano_advance_rows,
+// over 64 threads and two SIMD groups.
 kernel void nano_merge_rows(device const float *reduced [[buffer(0)]],
-                            device const uint *places [[buffer(1)]],
-                            device const float *weights [[buffer(2)]],
-                            device const float *gain [[buffer(3)]],
-                            device half *merged [[buffer(4)]],
-                            device atomic_uint *status [[buffer(5)]],
-                            constant uint &site [[buffer(6)]],
+                            device const float *weights [[buffer(1)]],
+                            device const packed_float4 *gain [[buffer(2)]],
+                            device uchar *merged [[buffer(3)]],
+                            device atomic_uint *status [[buffer(4)]],
+                            constant uint &site [[buffer(5)]],
+                            device const uint *places [[buffer(6), function_constant(nano_rounded)]],
                             uint row [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sums[NANO_LATENT];
-    threadgroup float scale;
-    device const uint *own = places + NANO_PICKS * row;
-    device const float *weight = weights + NANO_PICKS * row;
-    for (uint i = tid; i < NANO_LATENT; i += 256) {
-        float sum = 0.0f;
-        for (uint j = 0; j < NANO_PICKS; ++j) sum = sum + reduced[NANO_LATENT * own[j] + i] * weight[j];
-        sums[i] = sum;
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint part [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float parts[2];
+    float4 sums[3] = {float4(0.0f), float4(0.0f), float4(0.0f)};
+    NANO_EVERY for (uint j = 0; j < NANO_PICKS; ++j) {
+        const uint job = NANO_PICKS * row + j;
+        const uint place = nano_exact ? job : places[job];
+        device const packed_float4 *answer = (device const packed_float4 *)(reduced + NANO_LATENT * place) + tid;
+        const float weight = weights[job];
+        NANO_EVERY for (uint i = 0; i < 3; ++i) sums[i] = sums[i] + float4(answer[64 * i]) * weight;
     }
+    float4 squares = float4(0.0f);
+    NANO_EVERY for (uint i = 0; i < 3; ++i) squares = fma(sums[i], sums[i], squares);
+    const float sum = nano_total((squares.x + squares.y) + (squares.z + squares.w));
+    if (lane == 0) parts[part] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float energy = 0.0f;
-        for (uint i = 0; i < NANO_LATENT; ++i) energy = energy + sums[i] * sums[i];
-        scale = 1.0f / precise::sqrt(energy / 768.0f + 1e-5f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = 1.0f / precise::sqrt((parts[0] + parts[1]) / 768.0f + 1e-5f);
     // an energy that overflowed scales the row to zero: refuse it here
     bool finite = isfinite(scale) && scale > 0.0f;
-    for (uint i = tid; i < NANO_LATENT; i += 256) {
-        const half value = half(sums[i] * scale * gain[i]);
-        merged[NANO_LATENT * row + i] = value;
-        finite = finite && isfinite(value);
+    NANO_EVERY for (uint i = 0; i < 3; ++i) {
+        const uint at = tid + 64 * i;
+        const float4 value = sums[i] * scale * float4(gain[at]);
+        if (nano_exact) {
+            ((device packed_float4 *)merged)[NANO_LATENT / 4 * row + at] = packed_float4(value);
+            finite = finite && all(isfinite(value));
+        } else {
+            const half4 rounded = half4(value);
+            ((device half4 *)merged)[NANO_LATENT / 4 * row + at] = rounded;
+            finite = finite && all(isfinite(rounded));
+        }
     }
     if (!finite) nano_report(status, site);
 }
@@ -287,25 +399,36 @@ kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
     if (!finite) nano_report(status, args.site);
 }
 
-// The same norm over the 3,072 channels of a row, for the index's query.
-kernel void nano_norm_rows(device const float *rows [[buffer(0)]],
+// The same norm over the 3,072 channels of a row, for the index's query: of FP16 rows and in FP16, or a decode row's in
+// FP32.
+kernel void nano_norm_rows(device const uchar *rows [[buffer(0)]],
                            device const float *gain [[buffer(1)]],
                            device const float *bias [[buffer(2)]],
-                           device float *normed [[buffer(3)]],
+                           device uchar *normed [[buffer(3)]],
                            uint row [[threadgroup_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
-    device const float *own = rows + 3072 * row;
+    float own[96];
     float sum = 0.0f;
-    for (uint i = lane; i < 3072; i += 32) sum += own[i];
+    for (uint i = 0; i < 96; ++i) {
+        const uint at = 3072 * row + 32 * i + lane;
+        own[i] = nano_exact ? ((device const float *)rows)[at] : float(((device const half *)rows)[at]);
+        sum += own[i];
+    }
     const float mean = nano_total(sum) / 3072.0f;
     float spread = 0.0f;
-    for (uint i = lane; i < 3072; i += 32) {
+    for (uint i = 0; i < 96; ++i) {
         const float apart = own[i] - mean;
         spread = fma(apart, apart, spread);
     }
     const float root = precise::sqrt(nano_total(spread) / 3072.0f + 1e-6f);
-    for (uint i = lane; i < 3072; i += 32) {
-        normed[3072 * row + i] = (own[i] - mean) / root * gain[i] + bias[i];
+    for (uint i = 0; i < 96; ++i) {
+        const uint at = 32 * i + lane;
+        const float value = (own[i] - mean) / root * gain[at] + bias[at];
+        if (nano_exact) {
+            ((device float *)normed)[3072 * row + at] = value;
+        } else {
+            ((device half *)normed)[3072 * row + at] = half(value);
+        }
     }
 }
 

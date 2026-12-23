@@ -5,31 +5,123 @@
 // Example: let job = units.rows(part, arena, (x, y), rows, UnitAnswer::Sums, wide)?;
 // =============================================================================
 
-//! **The definition.** An input is FP16. A block of 32 columns has 32 products of an input and a stored code, each exact
-//! in `f32`, and [`block_sum`] adds them in the order the matrix unit does. The answer starts at zero and takes a
-//! block's sum times the block's scale in one fused step, blocks in column order. No weight is rounded. An MXFP4 block's
-//! products stand in the order of its bytes' nibbles ([`nibble`]). Nothing of it names another row, so a row's bits are
-//! its own in every tile.
+//! **The definition.** An input is FP16. A run of columns, 32 of an 8-bit or a 4-bit float type and 128 of any other, has as
+//! many products of an input and a weight, each exact in `f32`, and [`run_sum`] adds them in the order the matrix unit does.
+//! The answer starts at zero and takes a run's sum times the run's scale in one fused step, runs in column order. The
+//! weights are the stored codes where the units read those; of a K or an IQ type each is the code times its small
+//! multipliers, in FP16, the scale apart ([`UnitWeights`]). An MXFP4 block's products stand in the order of its bytes' nibbles
+//! ([`nibble`]). Nothing of it names another row, so a row's bits are its own in every tile.
 
 use crate::device::{MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline};
 use crate::error::MetalError;
-use crate::nano_price::{EXPERTS, JOBS_CODE, LATENT_CHANNELS, LISTED, ROWS_CODE, WIDE};
+use crate::nano_price::{DECODED, EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, WIDE};
 
 use super::plan::NanoPlace;
+use super::products::NanoTiles;
 
 const NAME: &str = "nano_units";
 
-/// Matrix rows of a threadgroup, and the bytes of the kernels' `NanoUnit`.
-const TALL: usize = 64;
+/// The bytes of the kernels' `NanoUnit`.
 const WORDS: usize = 16;
 
-/// The input rows of a tile, and its threads.
-const WIDE_ROWS: (usize, usize) = (64, 128);
-const NARROW_ROWS: (usize, usize) = (16, 64);
-/// The jobs of a listed tile: [`NanoUnits::jobs`] takes a run of either.
-pub(super) const WIDE_JOBS: usize = 32;
-pub(super) const NARROW_JOBS: usize = 16;
-const JOB_THREADS: usize = 64;
+/// The input rows of a tile.
+const WIDE_ROWS: usize = 64;
+const NARROW_ROWS: usize = 16;
+
+/// **A form the units are compiled in**: a GGUF type, the matrix rows of a threadgroup, and whether the inputs are the
+/// experts' listed jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UnitForm {
+    code: u32,
+    tall: usize,
+    listed: bool,
+}
+
+/// The matrix rows a threadgroup may have, the most first. The listed jobs of a type a tile decodes take 32: few of them
+/// share a decode, and with 64 sixteen jobs took 1.4 times as long.
+const HEIGHTS: [usize; 4] = [64, 32, 24, 8];
+
+impl UnitForm {
+    /// **The form that answers `part`**: the tallest whose threadgroups its rows fill, or the shortest where they fill none.
+    fn of(part: NanoPlace, listed: bool) -> Option<Self> {
+        let rows = if listed {
+            part.rows / EXPERTS
+        } else {
+            part.rows
+        };
+        let form = |tall: usize| Self {
+            code: part.code,
+            tall,
+            listed,
+        };
+        HEIGHTS
+            .into_iter()
+            .map(form)
+            .filter(|form| form.kernel().is_some())
+            .find(|form| rows.is_multiple_of(form.tall) || (form.tall == 8 && rows < 8))
+    }
+
+    /// The kernels' name for how the form's weights are read, or none where there is no such form.
+    const fn kernel(self) -> Option<&'static str> {
+        Some(match (self.code, self.tall, self.listed) {
+            (0, 64 | 8, false) => "NanoF32",
+            (8, 64, _) | (8, 24, false) => "NanoQ8",
+            (30, 64 | 24, false) => "NanoBf16",
+            (30, 8, false) => "NanoFewBf16",
+            (39, 64, true) => "NanoFp4",
+            (12, 64, false) | (12, 32, true) => "NanoK<12>",
+            (13, 64, false) | (13, 32, true) => "NanoK<13>",
+            (14, 64, false) | (14, 32, true) => "NanoQ6K",
+            (16, 64, false) | (16, 32, true) => "NanoIQ<16>",
+            (17, 64, false) | (17, 32, true) => "NanoIQ<17>",
+            (18, 64, false) | (18, 32, true) => "NanoIQ<18>",
+            (19, 64, false) | (19, 32, true) => "NanoIQ<19>",
+            (21, 64, false) | (21, 32, true) => "NanoIQ<21>",
+            (22, 64, false) | (22, 32, true) => "NanoIQ<22>",
+            (23, 64, false) | (23, 32, true) => "NanoIQ<23>",
+            _ => return None,
+        })
+    }
+
+    /// The input rows and the threads of its tiles, the tallest first.
+    const fn tiles(self) -> &'static [(usize, usize)] {
+        match (self.listed, self.tall) {
+            (true, 64) => &[(TILE_JOBS[0], 128), (TILE_JOBS[1], 64), (TILE_JOBS[2], 64)],
+            (true, _) => &[(TILE_JOBS[0], 64), (TILE_JOBS[1], 64), (TILE_JOBS[2], 64)],
+            (false, 64) => &[(WIDE_ROWS, 128), (NARROW_ROWS, 64)],
+            _ => &[(WIDE_ROWS, 64), (NARROW_ROWS, 32)],
+        }
+    }
+
+    /// The function that answers tiles of `inputs` rows.
+    fn function(self, inputs: usize) -> String {
+        let kind = if self.listed { "jobs" } else { "rows" };
+        format!("nano_unit_{kind}_{}_{inputs}_{}", self.code, self.tall)
+    }
+
+    /// The lines that compile it, behind the kernels' text.
+    fn lines(self) -> impl Iterator<Item = String> {
+        let kind = if self.listed { "JOBS" } else { "ROWS" };
+        let name = self.kernel().unwrap_or_default();
+        self.tiles().iter().map(move |&(inputs, threads)| {
+            let (code, tall, groups) = (self.code, self.tall, threads / 32);
+            format!("NANO_{kind}({name}, {code}, {inputs}, {tall}, {groups})\n")
+        })
+    }
+}
+
+/// **The threadgroups that answer a tile of expert bank `part`.** A bank no form reads has none.
+pub(super) fn across(part: NanoPlace) -> usize {
+    UnitForm::of(part, true).map_or(0, |form| part.rows / EXPERTS / form.tall)
+}
+
+/// A stored matrix: its place, the arena it lies in and the book of its type, where it has one.
+#[derive(Clone, Copy)]
+pub(super) struct UnitMatrix<'a> {
+    pub(super) part: NanoPlace,
+    pub(super) arena: &'a MetalBuffer,
+    pub(super) book: Option<&'a MetalBuffer>,
+}
 
 /// What a product writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,34 +130,42 @@ pub(super) enum UnitAnswer {
     Sums,
     /// The clipped squared activation of each, in FP16.
     Activations,
+    /// The same, a row's in the order an MXFP4 product reads them.
+    Crossed,
 }
 
 impl UnitAnswer {
     const fn bytes(self) -> usize {
         match self {
             Self::Sums => 4,
-            Self::Activations => 2,
+            Self::Activations | Self::Crossed => 2,
+        }
+    }
+
+    /// The activations as the product with `part` reads them.
+    pub(super) const fn read_by(part: NanoPlace) -> Self {
+        if crossed(part) {
+            Self::Crossed
+        } else {
+            Self::Activations
         }
     }
 }
 
-/// One kernel at its two tile heights, writing sums or activations.
-struct Unit {
-    wide: [MetalPipeline; 2],
-    narrow: [MetalPipeline; 2],
+/// Whether the units read `part`'s inputs in the order of [`nibble`].
+pub(super) const fn crossed(part: NanoPlace) -> bool {
+    part.code == 39
 }
 
-impl Unit {
-    fn of(&self, wide: bool, answer: UnitAnswer) -> &MetalPipeline {
-        let own = if wide { &self.wide } else { &self.narrow };
-        &own[usize::from(answer == UnitAnswer::Activations)]
-    }
+/// One form at its tile heights, the tallest first, by what it writes.
+struct Unit {
+    form: UnitForm,
+    tiles: Vec<[MetalPipeline; 3]>,
 }
 
 /// The compiled products of one load.
 pub(super) struct NanoUnits {
-    rows: Unit,
-    jobs: Unit,
+    units: Vec<Unit>,
 }
 
 fn refused(reason: String) -> MetalError {
@@ -75,15 +175,10 @@ fn refused(reason: String) -> MetalError {
     }
 }
 
-/// Whether the units read `part`: a matrix of a block, or the experts' (`listed`).
-const fn reads(part: NanoPlace, listed: bool) -> bool {
-    part.code == if listed { JOBS_CODE } else { ROWS_CODE }
-}
-
 /// The dispatches that answer `rows` consecutive rows: `(first, count, whether in the wide tile)`. A tail of more than
 /// two narrow tiles costs less as one wide tile that is not full.
 pub(super) fn tiles_of(rows: usize) -> impl Iterator<Item = (usize, usize, bool)> {
-    let (tall, short) = (WIDE_ROWS.0, NARROW_ROWS.0);
+    let (tall, short) = (WIDE_ROWS, NARROW_ROWS);
     let whole = if rows % tall > 2 * short {
         rows
     } else {
@@ -95,54 +190,92 @@ pub(super) fn tiles_of(rows: usize) -> impl Iterator<Item = (usize, usize, bool)
 }
 
 impl NanoUnits {
-    /// **Compiles the products and holds the units to the definition** on a known question.
+    /// **Compiles the products of `parts`**, each with whether its inputs are listed, **and holds the units to the
+    /// definition** on a known question.
     ///
     /// # Errors
     ///
-    /// A device or a system without the operation, or one whose units add in another order.
-    pub(super) fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
-        let library = device.compile_packed_numeric(concat!(
+    /// A part no form reads, a device or a system without the operation, or one whose units add in another order.
+    pub(super) fn compile(
+        device: &MetalDevice,
+        parts: impl IntoIterator<Item = (NanoPlace, bool)>,
+        books: &NanoTiles,
+    ) -> Result<Self, MetalError> {
+        let mut forms = Vec::new();
+        for (part, listed) in parts {
+            let form = Self::admit(part, listed)?;
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+        let mut source = concat!(
             include_str!("../nano_math.metal"),
             "\n",
             include_str!("../nano_units.metal")
-        ))?;
-        let kernel = |name: &str, threads: usize| {
-            let made = |square: u32| {
-                let pipeline = device.pipeline_with(&library, name, &[square])?;
-                let maximum = pipeline.max_threads_per_threadgroup();
-                if maximum < threads || pipeline.buffer_data_size(3) != Some(WORDS) {
-                    return Err(MetalError::InvalidThreadgroup {
-                        requested: threads,
-                        maximum,
-                    });
-                }
-                Ok(pipeline)
+        )
+        .to_owned();
+        source.extend(forms.iter().flat_map(|form| form.lines()));
+        let library = device.compile_packed_numeric(&source)?;
+        let unit = |form: UnitForm| {
+            let booked = u32::from(books.book(form.code).is_some());
+            let kernel = |&(inputs, threads): &(usize, usize)| {
+                let name = form.function(inputs);
+                let made = |answer: UnitAnswer| {
+                    let pipeline =
+                        device.pipeline_with(&library, &name, &[answer as u32, booked])?;
+                    let maximum = pipeline.max_threads_per_threadgroup();
+                    if maximum < threads || pipeline.buffer_data_size(3) != Some(WORDS) {
+                        return Err(MetalError::InvalidThreadgroup {
+                            requested: threads,
+                            maximum,
+                        });
+                    }
+                    Ok(pipeline)
+                };
+                Ok::<_, MetalError>([
+                    made(UnitAnswer::Sums)?,
+                    made(UnitAnswer::Activations)?,
+                    made(UnitAnswer::Crossed)?,
+                ])
             };
-            Ok::<_, MetalError>([made(0)?, made(1)?])
+            let tiles = form.tiles().iter().map(kernel).collect::<Result<_, _>>()?;
+            Ok::<_, MetalError>(Unit { form, tiles })
         };
         let own = Self {
-            rows: Unit {
-                wide: kernel("nano_unit_rows_8_64", WIDE_ROWS.1)?,
-                narrow: kernel("nano_unit_rows_8_16", NARROW_ROWS.1)?,
-            },
-            jobs: Unit {
-                wide: kernel("nano_unit_jobs_39_32", JOB_THREADS)?,
-                narrow: kernel("nano_unit_jobs_39_16", JOB_THREADS)?,
-            },
+            units: forms.into_iter().map(unit).collect::<Result<_, _>>()?,
         };
-        own.answers_the_definition(device)?;
+        own.answers_the_definition(device, books)?;
         Ok(own)
     }
 
-    fn admit(part: NanoPlace, listed: bool, rows: usize) -> Result<(), MetalError> {
+    /// The form of a part the units read.
+    fn admit(part: NanoPlace, listed: bool) -> Result<UnitForm, MetalError> {
         super::products::admit(part).map_err(refused)?;
-        if reads(part, listed) && rows.is_multiple_of(TALL) {
-            return Ok(());
+        if listed {
+            super::products::admit_experts(part).map_err(refused)?;
         }
-        Err(refused(format!(
-            "GGUF type {} in {rows} rows is no matrix the units read",
-            part.code
-        )))
+        UnitForm::of(part, listed).ok_or_else(|| {
+            refused(format!(
+                "GGUF type {} in {} rows is no matrix the units read",
+                part.code, part.rows
+            ))
+        })
+    }
+
+    /// The compiled kernel of `part` for a tile of height `at` of its form's, its input rows and its threads.
+    fn unit(
+        &self,
+        part: NanoPlace,
+        listed: bool,
+        at: usize,
+        answer: UnitAnswer,
+    ) -> Result<(&MetalPipeline, UnitForm, (usize, usize)), MetalError> {
+        let form = Self::admit(part, listed)?;
+        let own = self.units.iter().find(|unit| unit.form == form);
+        let own = own.and_then(|unit| unit.tiles.get(at).zip(form.tiles().get(at)));
+        let (kernels, &tile) =
+            own.ok_or_else(|| refused(format!("tile {at} of {form:?} was not compiled")))?;
+        Ok((&kernels[answer as usize], form, tile))
     }
 
     /// **`part` times `count` of the FP16 rows of `x` from `first` on**, as [`tiles_of`] cuts them, answers behind one
@@ -153,14 +286,13 @@ impl NanoUnits {
     /// A part the units do not read, or a range past a buffer.
     pub(super) fn rows<'a>(
         &'a self,
-        part: NanoPlace,
-        arena: &'a MetalBuffer,
+        stored: UnitMatrix<'a>,
         (x, y): (&'a MetalBuffer, &'a mut MetalBuffer),
         (first, count, wide): (usize, usize, bool),
         answer: UnitAnswer,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        Self::admit(part, false, part.rows)?;
-        let (tall, threads) = if wide { WIDE_ROWS } else { NARROW_ROWS };
+        let part = stored.part;
+        let (kernel, form, (tall, threads)) = self.unit(part, false, usize::from(!wide), answer)?;
         let tiles = count.div_ceil(tall);
         // a tile reads its whole height
         if count == 0
@@ -175,22 +307,24 @@ impl NanoUnits {
             )));
         }
         let words = [part.width, part.rows, first, count].map(|word| word as u32);
+        let bindings = [
+            MetalBinding::ReadAt(part.view(stored.arena)?),
+            MetalBinding::Read(x),
+            MetalBinding::Write(y),
+            MetalBinding::Inline(super::words(words)),
+        ];
+        let book = stored.book.map(MetalBinding::Read);
         Ok(MetalDispatch::checked(
-            self.rows.of(wide, answer),
-            vec![
-                MetalBinding::ReadAt(part.view(arena)?),
-                MetalBinding::Read(x),
-                MetalBinding::Write(y),
-                MetalBinding::Inline(super::words(words)),
-            ],
-            [part.rows / TALL, tiles, 1],
+            kernel,
+            bindings.into_iter().chain(book).collect(),
+            [part.rows.div_ceil(form.tall), tiles, 1],
             [threads, 1, 1],
         ))
     }
 
-    /// **The experts of `part` times the jobs `tiles` lists**, the wide tiles or the narrow ones behind [`LISTED`] of
-    /// those, as many as `grid` holds: a grid of threadgroups at a byte of a buffer the device wrote. `jobs` rows lie in `x` and are answered in `y`; an
-    /// activation lies in the nibble order the down projection reads.
+    /// **The experts of `stored` times the jobs `tiles` lists** from tile `listed` on, all of height `height` of
+    /// [`TILE_JOBS`], as many as `grid` holds: a grid of threadgroups at a byte of a buffer the device wrote. `jobs` rows
+    /// lie in `x` and are answered in `y`.
     ///
     /// # Errors
     ///
@@ -198,22 +332,20 @@ impl NanoUnits {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn jobs<'a>(
         &'a self,
-        part: NanoPlace,
-        arena: &'a MetalBuffer,
+        stored: UnitMatrix<'a>,
         (x, y): (&'a MetalBuffer, &'a mut MetalBuffer),
-        (tiles, wide): (&'a MetalBuffer, bool),
+        (tiles, listed, height): (&'a MetalBuffer, usize, usize),
         (grid, at): (&'a MetalBuffer, usize),
         jobs: usize,
         answer: UnitAnswer,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        let part = stored.part;
         let rows = part.rows / EXPERTS;
-        Self::admit(part, true, rows)?;
-        super::products::admit_experts(part).map_err(refused)?;
-        let tall = if wide { WIDE_JOBS } else { NARROW_JOBS };
+        let (kernel, _, (tall, threads)) = self.unit(part, true, height, answer)?;
         if jobs == 0
             || x.byte_len() < (jobs + tall - 1) * part.width * 2
             || y.byte_len() < jobs * rows * answer.bytes()
-            || tiles.byte_len() < 2 * LISTED * 12
+            || tiles.byte_len() < (listed + LISTED) * 12
             || u32::try_from((jobs + tall) * part.width.max(rows)).is_err()
         {
             return Err(refused(format!(
@@ -222,128 +354,121 @@ impl NanoUnits {
                 y.byte_len()
             )));
         }
-        let first = if wide { 0 } else { LISTED };
-        let words = [part.width, rows, first, 0].map(|word| word as u32);
+        let words = [part.width, rows, listed, 0].map(|word| word as u32);
+        let bindings = [
+            MetalBinding::ReadAt(part.view(stored.arena)?),
+            MetalBinding::Read(x),
+            MetalBinding::Write(y),
+            MetalBinding::Inline(super::words(words)),
+            MetalBinding::Read(tiles),
+        ];
+        let book = stored.book.map(MetalBinding::Read);
         MetalDispatch::counted(
-            self.jobs.of(wide, answer),
-            vec![
-                MetalBinding::ReadAt(part.view(arena)?),
-                MetalBinding::Read(x),
-                MetalBinding::Write(y),
-                MetalBinding::Inline(super::words(words)),
-                MetalBinding::Read(tiles),
-            ],
+            kernel,
+            bindings.into_iter().chain(book).collect(),
             (grid, at),
-            [JOB_THREADS, 1, 1],
+            [threads, 1, 1],
         )
     }
 
     /// **The units held to the definition.** Metal states no order for the sum of a matrix operation, and every bit of
     /// a prompt rests on it: sums of values of one size round at nearly every step, so another order shows in nearly
-    /// every answer. Both tile heights answer the same rows.
-    fn answers_the_definition(&self, device: &MetalDevice) -> Result<(), MetalError> {
+    /// every answer. Every tile height of every form answers the same rows.
+    fn answers_the_definition(
+        &self,
+        device: &MetalDevice,
+        books: &NanoTiles,
+    ) -> Result<(), MetalError> {
         const INPUTS: usize = 83;
-        let mut draw = Draw::new();
         let width = LATENT_CHANNELS;
-        let part = NanoPlace {
-            at: 0,
-            code: ROWS_CODE,
-            width,
-            rows: TALL,
-            stride: width / 32 * 34,
-        };
-        let stored = draw.blocks(part);
-        let rows = draw.halves(INPUTS.next_multiple_of(WIDE_ROWS.0) * width);
-        let (matrix, x) = (held(device, &stored)?, held(device, &half_bytes(&rows))?);
-        let wanted = rows
-            .chunks(width)
-            .take(INPUTS)
-            .flat_map(|row| {
-                stored
-                    .chunks(part.stride)
-                    .map(|codes| answer(ROWS_CODE, codes, row))
-            })
-            .map(f32::to_bits)
-            .collect::<Vec<_>>();
-        for wide in [true, false] {
-            let mut y = device.allocate(INPUTS * TALL * 4)?;
-            let run = (0, INPUTS, wide);
-            device.run(&[self.rows(part, &matrix, (&x, &mut y), run, UnitAnswer::Sums)?])?;
-            self.compare(device, &y, &wanted, wide)?;
-        }
-        let experts = NanoPlace {
-            code: JOBS_CODE,
-            rows: EXPERTS * TALL,
-            stride: width / 32 * 17,
-            ..part
-        };
-        // two experts are asked, the first and the last
-        let stored = draw.blocks(experts);
-        let matrix = held(device, &stored)?;
-        let jobs = [(0u32, 0u32, 13u32), (EXPERTS as u32 - 1, 13, 3)];
-        // the same tiles in both lists
-        let mut list = vec![0; 2 * LISTED * 3];
-        for at in [0, LISTED * 3] {
-            let words = jobs
-                .iter()
-                .flat_map(|&(expert, first, count)| [expert, first, count]);
-            list.splice(at..at + jobs.len() * 3, words);
-        }
-        let tiles = held(device, &super::words(list))?;
-        let grid = held(device, &super::words([1, jobs.len() as u32, 1]))?;
-        let wanted = jobs
-            .iter()
-            .flat_map(|&(expert, first, count)| {
-                (first..first + count).map(move |job| (expert, job))
-            })
-            .flat_map(|(expert, job)| {
-                let own =
-                    &stored[expert as usize * TALL * experts.stride..][..TALL * experts.stride];
-                let row = &rows[job as usize * width..][..width];
-                own.chunks(experts.stride)
-                    .map(move |codes| answer(JOBS_CODE, codes, row).to_bits())
-            })
-            .collect::<Vec<_>>();
-        for wide in [true, false] {
-            let mut y = device.allocate(16 * TALL * 4)?;
-            device.run(&[self.jobs(
-                experts,
-                &matrix,
-                (&x, &mut y),
-                (&tiles, wide),
-                (&grid, 0),
-                16,
-                UnitAnswer::Sums,
-            )?])?;
-            self.compare(device, &y, &wanted, wide)?;
+        let mut draw = Draw::new();
+        let rows = draw.halves(INPUTS.next_multiple_of(WIDE_ROWS) * width);
+        let x = held(device, &half_bytes(&rows))?;
+        for unit in &self.units {
+            let form = unit.form;
+            // one short of a threadgroup's where its matrices may be
+            let tall = if form.tall == 8 { 5 } else { form.tall };
+            let part = NanoPlace {
+                at: 0,
+                code: form.code,
+                width,
+                rows: if form.listed { EXPERTS * tall } else { tall },
+                stride: stride(form.code, width),
+            };
+            let weights = UnitWeights::of(form.code)?;
+            let stored = draw.weights(part);
+            let matrix = held(device, &stored)?;
+            let own = UnitMatrix {
+                part,
+                arena: &matrix,
+                book: books.book(form.code),
+            };
+            if !form.listed {
+                let wanted = weights.answers(&stored, &rows[..INPUTS * width], width);
+                for wide in [true, false] {
+                    let mut y = device.allocate(INPUTS * tall * 4)?;
+                    let run = (0, INPUTS, wide);
+                    device.run(&[self.rows(own, (&x, &mut y), run, UnitAnswer::Sums)?])?;
+                    Self::compare(device, &y, &wanted, (form, usize::from(!wide)))?;
+                }
+                continue;
+            }
+            // two experts are asked, the first and the last
+            let jobs = [(0u32, 0u32, 13u32), (EXPERTS as u32 - 1, 13, 3)];
+            let mut list = vec![0; LISTED * 3];
+            for (at, &(expert, first, count)) in jobs.iter().enumerate() {
+                list[3 * at..][..3].copy_from_slice(&[expert, first, count]);
+            }
+            let tiles = held(device, &super::words(list))?;
+            let grid = held(device, &super::words([1, jobs.len() as u32, 1]))?;
+            let mut wanted = Vec::new();
+            for (expert, first, count) in jobs {
+                let bytes = tall * part.stride;
+                let own = &stored[expert as usize * bytes..][..bytes];
+                let rows = &rows[first as usize * width..][..count as usize * width];
+                wanted.extend(weights.answers(own, rows, width));
+            }
+            for height in 0..TILE_JOBS.len() {
+                let mut y = device.allocate(16 * tall * 4)?;
+                device.run(&[self.jobs(
+                    own,
+                    (&x, &mut y),
+                    (&tiles, 0, height),
+                    (&grid, 0),
+                    16,
+                    UnitAnswer::Sums,
+                )?])?;
+                Self::compare(device, &y, &wanted, (form, height))?;
+            }
         }
         Ok(())
     }
 
     fn compare(
-        &self,
         device: &MetalDevice,
-        answers: &MetalBuffer,
-        wanted: &[u32],
-        wide: bool,
+        own: &MetalBuffer,
+        wanted: &[f32],
+        (form, at): (UnitForm, usize),
     ) -> Result<(), MetalError> {
-        let own = super::floats(answers.as_bytes());
-        let apart = own
+        let own = super::floats(own.as_bytes());
+        let mut apart = own
             .iter()
             .zip(wanted)
-            .filter(|(own, wanted)| own.to_bits() != **wanted);
-        match apart.count() {
-            0 if own.len() == wanted.len() => Ok(()),
-            apart => Err(MetalError::KernelSelfTest {
-                device: device.identity().name.clone(),
-                kernel: NAME,
-                detail: format!(
-                    "{apart} of {} answers of the {} tiles are not the definition's",
-                    wanted.len(),
-                    if wide { "wide" } else { "narrow" }
-                ),
-            }),
+            .filter(|(own, wanted)| own.to_bits() != wanted.to_bits());
+        let first = apart.next();
+        if first.is_none() && own.len() == wanted.len() {
+            return Ok(());
         }
+        Err(MetalError::KernelSelfTest {
+            device: device.identity().name.clone(),
+            kernel: NAME,
+            detail: format!(
+                "{} of {} answers of {form:?}'s tiles of {} rows are not the definition's, the first {first:?}",
+                usize::from(first.is_some()) + apart.count(),
+                wanted.len(),
+                form.tiles()[at].0
+            ),
+        })
     }
 }
 
@@ -385,17 +510,37 @@ impl Draw {
         (0..count).map(value).collect()
     }
 
-    /// The stored blocks of `part`, their scales near one another.
-    pub(super) fn blocks(&mut self, part: NanoPlace) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(part.bytes());
+    /// The stored weights of `part`, its blocks' scales near one another.
+    pub(super) fn weights(&mut self, part: NanoPlace) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(part.bytes() + 4);
         while bytes.len() < part.bytes() {
+            bytes.extend(self.next().to_le_bytes());
+        }
+        bytes.truncate(part.bytes());
+        let (columns, _) = unit_of(part.code);
+        let unit = stride(part.code, 256) / (256 / columns);
+        for own in bytes.chunks_exact_mut(unit) {
             let word = self.next();
+            // an FP16 of one size, either sign's where the format has one
+            let half = |word: u32| (0x1400 + (word & 0x0fff) as u16).to_le_bytes();
             match part.code {
-                ROWS_CODE => bytes.extend((0x1400 + (word & 0x0fff) as u16).to_le_bytes()),
-                _ => bytes.push(118 + (word & 3) as u8),
+                // values of one size, a BF16's
+                0 | 30 => {
+                    let size = if part.code == 0 { 4 } else { 2 };
+                    for value in own.chunks_exact_mut(size) {
+                        let top = &mut value[size - 2..];
+                        top[1] = (top[1] & 0x80) | 0x3e;
+                        value[..size - 2].fill(0);
+                    }
+                }
+                39 => own[0] = 118 + (word & 3) as u8,
+                14 => own[208..].copy_from_slice(&half(word)),
+                12 | 13 => {
+                    own[..2].copy_from_slice(&half(word));
+                    own[2..4].copy_from_slice(&half(word >> 12));
+                }
+                _ => own[..2].copy_from_slice(&half(word)),
             }
-            let codes = if part.code == ROWS_CODE { 8 } else { 4 };
-            bytes.extend((0..codes).flat_map(|_| self.next().to_le_bytes()));
         }
         bytes
     }
@@ -411,9 +556,9 @@ pub(super) const fn nibble(at: usize) -> usize {
     block + if own < 16 { 2 * own } else { 2 * own - 31 }
 }
 
-/// **The sum of a block's 32 products as the matrix unit adds them**: two steps of sixteen columns, in a step four
-/// groups of two neighbouring pairs eight columns apart, each group added alone and then to the sum.
-fn block_sum(products: &[f32; 32]) -> f32 {
+/// **The sum of a run's products as the matrix unit adds them**: steps of sixteen columns, in a step four groups of two
+/// neighbouring pairs eight columns apart, each group added alone and then to the sum.
+fn run_sum(products: &[f32]) -> f32 {
     let steps = products.as_chunks::<16>().0.iter();
     let groups = steps.flat_map(|step| (0..8).step_by(2).map(move |at| (step, at)));
     groups.fold(0., |sum, (step, at)| {
@@ -421,39 +566,175 @@ fn block_sum(products: &[f32; 32]) -> f32 {
     })
 }
 
-/// One answer: a stored row of `code` times an input row in the order the codes lie.
-pub(super) fn answer(code: u32, stored: &[u8], row: &[f32]) -> f32 {
-    let blocks = row.as_chunks::<32>().0;
-    let stride = stored.len() / blocks.len();
-    let blocks = blocks.iter().zip(stored.chunks(stride));
-    blocks.fold(0., |sum, (values, block)| {
-        let (scale, codes) = decoded(code, block);
-        let products = std::array::from_fn(|at| values[at] * codes[at]);
-        block_sum(&products).mul_add(scale, sum)
-    })
+/// The bytes of `width` columns of a type.
+fn stride(code: u32, width: usize) -> usize {
+    let own = DECODED.iter().find(|own| own.0 == code);
+    own.map_or(0, |own| width / 256 * own.1)
 }
 
-/// A block's scale, and its codes in the order they lie.
-fn decoded(code: u32, block: &[u8]) -> (f32, [f32; 32]) {
-    if code == ROWS_CODE {
-        let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        return (
-            scale,
-            std::array::from_fn(|at| f32::from(block[2 + at] as i8)),
-        );
+/// The columns of a stored unit of a type, and of a run.
+const fn unit_of(code: u32) -> (usize, usize) {
+    match code {
+        8 | 39 => (32, 32),
+        30 => (128, 128),
+        _ => (256, 128),
     }
-    const SIZES: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
-    let scale = match block[0] {
-        0 => f32::from_bits(0x0040_0000),
-        255 => f32::NAN,
-        exponent => f32::from_bits(u32::from(exponent) << 23),
-    };
-    let value = |at: usize| {
-        let bits = block[1 + at / 2] >> (4 * (at % 2));
-        let size = SIZES[usize::from(bits & 7)];
-        if bits & 8 == 0 { size } else { -size }
-    };
-    (scale, std::array::from_fn(value))
+}
+
+/// **How the weights of a type are read for the definition**: of a K or an IQ type by where the numeric registry says each
+/// field of a column lies ([`tenta_quant::packed_lanes`]).
+pub(super) struct UnitWeights {
+    code: u32,
+    lanes: Vec<u8>,
+}
+
+impl UnitWeights {
+    pub(super) fn of(code: u32) -> Result<Self, MetalError> {
+        let lanes = match code {
+            0 | 8 | 30 | 39 => Vec::new(),
+            _ => {
+                let registry = tenta_quant::NumericRegistry::with_standard_formats()
+                    .map_err(|error| refused(format!("the numeric registry: {error}")))?;
+                tenta_quant::packed_lanes::compile(&registry, code)
+                    .ok_or_else(|| refused(format!("GGUF type {code} has no lanes")))?
+            }
+        };
+        Ok(Self { code, lanes })
+    }
+
+    /// Every input row of `width` columns times every stored row, a row's answers behind one another.
+    pub(super) fn answers(&self, stored: &[u8], rows: &[f32], width: usize) -> Vec<f32> {
+        let (columns, run) = unit_of(self.code);
+        let stored = stored.chunks(stride(self.code, width)).map(|row| {
+            let units = row.chunks(row.len() / (width / columns));
+            units.map(|own| self.decoded(own)).collect::<Vec<_>>()
+        });
+        let stored = stored.collect::<Vec<_>>();
+        let answer = |row: &[f32], units: &[(f32, Vec<f32>)]| {
+            let units = row.chunks(columns).zip(units);
+            let runs = units.flat_map(|(row, (scale, weights))| {
+                let runs = row.chunks(run).zip(weights.chunks(run));
+                runs.map(move |own| (own, *scale))
+            });
+            runs.fold(0f32, |sum, ((values, weights), scale)| {
+                let products = values.iter().zip(weights).map(|(x, weight)| x * weight);
+                run_sum(&products.collect::<Vec<_>>()).mul_add(scale, sum)
+            })
+        };
+        rows.chunks(width)
+            .flat_map(|row| stored.iter().map(move |own| answer(row, own)))
+            .collect()
+    }
+
+    /// A stored unit's scale, and its weights in the order they lie.
+    fn decoded(&self, unit: &[u8]) -> (f32, Vec<f32>) {
+        const SIZES: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
+        let half =
+            |at: usize| tenta_quant::fp16_to_f32(u16::from_le_bytes([unit[at], unit[at + 1]]));
+        let rounded = |value: f32| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(value));
+        match self.code {
+            // a weight that is no BF16 rounds to one
+            0 => {
+                let narrow = |value: f32| {
+                    let (top, rest) = (value.to_bits() >> 16, value.to_bits() & 0xffff);
+                    let up = rest > 0x8000 || (rest == 0x8000 && top & 1 == 1);
+                    f32::from_bits((top + u32::from(up)) << 16)
+                };
+                (1., super::floats(unit).into_iter().map(narrow).collect())
+            }
+            30 => (1., super::embed::widened(unit)),
+            8 => {
+                let codes = unit[2..].iter().map(|&code| f32::from(code as i8));
+                (half(0), codes.collect())
+            }
+            39 => {
+                let scale = match unit[0] {
+                    0 => f32::from_bits(0x0040_0000),
+                    255 => f32::NAN,
+                    exponent => f32::from_bits(u32::from(exponent) << 23),
+                };
+                let value = |at: usize| {
+                    let bits = unit[1 + at / 2] >> (4 * (at % 2));
+                    let size = SIZES[usize::from(bits & 7)];
+                    if bits & 8 == 0 { size } else { -size }
+                };
+                (scale, (0..32).map(value).collect())
+            }
+            // over the power of two under the most a weight of the unit comes to
+            12 | 13 => {
+                let (step, least) = (half(0), half(2));
+                let most = if self.code == 12 { 15. } else { 31. };
+                let most = (step.abs() * 63. * most).max(least.abs() * 63.);
+                let scale = f32::from_bits(((most.to_bits() >> 23).max(11) - 10) << 23);
+                let value = |[code, multiplier, minimum, _]: [u32; 4]| {
+                    let least = least * minimum as f32;
+                    let step = step * multiplier as f32;
+                    rounded((code as f32).mul_add(step, -least) * (1. / scale))
+                };
+                (scale, self.fields(unit).map(value).collect())
+            }
+            14 => {
+                let value = |[code, multiplier, ..]: [u32; 4]| {
+                    rounded((code as f32 - 32.) * f32::from(multiplier as u8 as i8))
+                };
+                (half(208), self.fields(unit).map(value).collect())
+            }
+            _ => (
+                half(0),
+                self.fields(unit)
+                    .map(|own| rounded(self.grid(own)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The four fields of every column of `unit`: its code, its multiplier, its minimum, sign or shift, and its place in
+    /// the literal.
+    fn fields(&self, unit: &[u8]) -> impl Iterator<Item = [u32; 4]> {
+        let bit = |at: u32| u32::from(unit[at as usize / 8] >> (at % 8) & 1);
+        let run = move |word: u32| {
+            let (first, count) = (word & 2047, word >> 11 & 15);
+            let bits = (0..count).fold(0, |own, at| own | bit(first + at) << at);
+            (bits, count)
+        };
+        let field = move |word: u32| {
+            let ((low, count), (high, _)) = (run(word), run(word >> 16));
+            low | high << count
+        };
+        let lanes = self.lanes[..4096].as_chunks::<16>().0.iter();
+        lanes.map(move |lane| {
+            let word =
+                |at: usize| u32::from_le_bytes(std::array::from_fn(|own| lane[4 * at + own]));
+            [field(word(0)), field(word(1)), field(word(2)), word(3)]
+        })
+    }
+
+    /// The weight of an IQ column, its unit's scale apart.
+    fn grid(&self, [code, multiplier, aside, place]: [u32; 4]) -> f32 {
+        let grid = |at: u32| self.lanes[4224 + at as usize];
+        if self.code == 23 {
+            return (multiplier as f32 - 32.) * f32::from(grid(code) as i8);
+        }
+        let (columns, share) = match self.code {
+            18 => (4, 0.25),
+            21 => (4, 1.),
+            19 => (8, 1.),
+            _ => (8, 0.125),
+        };
+        let value = grid(code * columns + (place & 255));
+        let odd = (2 * multiplier + 1) as f32 * share;
+        if self.code == 19 {
+            let shift = if aside == 0 { 0.125 } else { -0.125 };
+            return odd * (f32::from(value as i8) + shift);
+        }
+        // a sign of its own, or one of seven bits' eight
+        let negative = match self.code {
+            16..=18 => self.lanes[4096 + aside as usize] >> (place >> 8) & 1 != 0,
+            _ => aside != 0,
+        };
+        let size = odd * f32::from(value);
+        if negative { -size } else { size }
+    }
 }
 
 #[cfg(test)]
@@ -497,4 +778,68 @@ pub(super) fn clipped(sum: f32) -> f32 {
     a * a
 }
 
-const _: () = assert!(WIDE.is_multiple_of(TALL) && LATENT_CHANNELS.is_multiple_of(TALL));
+const _: () = assert!(WIDE.is_multiple_of(64) && LATENT_CHANNELS.is_multiple_of(64));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenta_quant::{
+        BlockDecodeBudget, BlockDecodeLimits, BlockInput, NumericRegistry, RegisteredSemanticRef,
+        ScalarByteOrder, decode_block, standard_alias,
+    };
+
+    /// A unit's scale of one leaves the registry's value of a column as its weight, but for the rounding to FP16.
+    #[test]
+    fn a_decoded_types_weights_are_the_registrys_values_over_the_scale() {
+        const TYPES: [(u32, &str); 10] = [
+            (12, "gguf-q4-k"),
+            (13, "gguf-q5-k"),
+            (14, "gguf-q6-k"),
+            (16, "gguf-iq2-xxs"),
+            (17, "gguf-iq2-xs"),
+            (18, "gguf-iq3-xxs"),
+            (19, "gguf-iq1-s"),
+            (21, "gguf-iq3-s"),
+            (22, "gguf-iq2-s"),
+            (23, "gguf-iq4-xs"),
+        ];
+        let registry = NumericRegistry::with_standard_formats().expect("the formats");
+        let mut draw = Draw::new();
+        for (code, name) in TYPES {
+            let alias = standard_alias(&registry, name).expect("an alias");
+            let entry = registry.resolve(&alias).expect("a body");
+            let storage = RegisteredSemanticRef::of(entry).expect("storage");
+            let part = NanoPlace {
+                at: 0,
+                code,
+                width: 256,
+                rows: 32,
+                stride: stride(code, 256),
+            };
+            let weights = UnitWeights::of(code).expect("a type");
+            for unit in draw.weights(part).chunks_mut(part.stride) {
+                let one = if code == 14 { 208 } else { 0 };
+                unit[one..one + 2].copy_from_slice(&[0, 0x3c]);
+                let mut wanted = [0; 256];
+                let mut budget = BlockDecodeBudget::new(BlockDecodeLimits {
+                    blocks: 1,
+                    input_bytes: unit.len() as u64,
+                    output_elements: 256,
+                });
+                let input = BlockInput {
+                    bytes: unit,
+                    offset: 0,
+                    order: ScalarByteOrder::Little,
+                };
+                decode_block(&registry, &storage, input, &mut wanted, &mut budget).expect("a unit");
+                let (scale, own) = weights.decoded(unit);
+                assert_eq!(own.len(), wanted.len());
+                for (at, (own, wanted)) in own.iter().zip(wanted).enumerate() {
+                    let wanted = f32::from_bits(wanted) / scale;
+                    let wanted = tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(wanted));
+                    assert_eq!(own.to_bits(), wanted.to_bits(), "{name}, column {at}");
+                }
+            }
+        }
+    }
+}

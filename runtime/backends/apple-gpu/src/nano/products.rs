@@ -287,11 +287,7 @@ impl NanoTiles {
         device: &MetalDevice,
         parts: &[(NanoPlace, bool)],
     ) -> Result<Self, MetalError> {
-        let library = device.compile(concat!(
-            include_str!("../nano_product.metal"),
-            "\n",
-            include_str!("../nano_tiles.metal")
-        ))?;
+        let library = device.compile(include_str!("../nano_tiles.metal"))?;
         let mut keys = parts
             .iter()
             .flat_map(|&(part, listed)| {
@@ -348,6 +344,14 @@ impl NanoTiles {
         let own = Self { pipelines, books };
         own.answers_the_chain(device)?;
         Ok(own)
+    }
+
+    /// The book of a type that has one: where each field of a column lies, the sign masks and the literals
+    /// ([`tenta_quant::packed_lanes`]).
+    pub(super) fn book(&self, code: u32) -> Option<&MetalBuffer> {
+        self.books
+            .iter()
+            .find_map(|(own, book)| (*own == code).then_some(book))
     }
 
     /// `part` times the input rows of `x`, answer rows behind one another in `y`; with `square`, the clipped squared
@@ -437,14 +441,14 @@ impl NanoTiles {
             MetalBinding::WriteAt(y),
             MetalBinding::Inline(super::words(shape.map(|word| word as u32))),
         ];
-        let book = self.books.iter().find(|book| book.0 == part.code);
+        let book = self.book(part.code);
         match (from, book) {
             (Inputs::Jobs { list, .. }, _) => bindings.push(MetalBinding::Read(list)),
             // the book is bound at 5: consecutive rows name no list, so it stands at 4 too
-            (Inputs::Rows(_), Some((_, book))) => bindings.push(MetalBinding::Read(book)),
+            (Inputs::Rows(_), Some(book)) => bindings.push(MetalBinding::Read(book)),
             (Inputs::Rows(_), None) => {}
         }
-        if let Some((_, book)) = book {
+        if let Some(book) = book {
             bindings.push(MetalBinding::Read(book));
         }
         Ok(MetalDispatch::checked(
@@ -532,7 +536,7 @@ impl NanoTiles {
 }
 
 /// **The definition of one answer** (see the module's text).
-fn chained(row: &[f32], x: &[f32]) -> f32 {
+pub(super) fn chained(row: &[f32], x: &[f32]) -> f32 {
     let mut sums = [0f32; 32];
     for (weights, values) in row.as_chunks::<32>().0.iter().zip(x.as_chunks::<32>().0) {
         for ((sum, weight), value) in sums.iter_mut().zip(weights).zip(values) {

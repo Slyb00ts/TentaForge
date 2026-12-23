@@ -6,7 +6,7 @@
 // tenta_schedule::nemochonk rounds every product and every sum apart, in the
 // order written here, and writes every fused multiply-add as fma.
 
-// Whether a row is written in FP16 too, for the product behind it. A value FP16
+// Whether a gated row is written in FP16, for the product behind it. A value FP16
 // does not hold is reported as one that is not finite.
 constant uint nano_halves [[function_constant(0)]];
 constant bool nano_narrows = is_function_constant_defined(nano_halves) && nano_halves != 0;
@@ -78,7 +78,6 @@ kernel void nano_read_rows(device const packed_float4 *streams [[buffer(0)]],
                            device packed_float4 *out [[buffer(2)]],
                            device atomic_uint *status [[buffer(3)]],
                            constant NanoRead &args [[buffer(4)]],
-                           device half4 *narrow [[buffer(5), function_constant(nano_narrows)]],
                            uint token [[threadgroup_position_in_grid]],
                            uint thread_id [[thread_index_in_threadgroup]]) {
     threadgroup float4 row[768];
@@ -109,11 +108,6 @@ kernel void nano_read_rows(device const packed_float4 *streams [[buffer(0)]],
         const float4 value = row[i] * scale * float4(gain[i]);
         out[768 * token + i] = packed_float4(value);
         finite = finite && all(isfinite(value));
-        if (nano_narrows) {
-            const half4 rounded = half4(value);
-            narrow[768 * token + i] = rounded;
-            finite = finite && all(isfinite(rounded));
-        }
     }
     if (!finite) nano_report(status, args.site);
 }

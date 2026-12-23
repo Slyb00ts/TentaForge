@@ -23,7 +23,7 @@ use tenta_device::plugin::repr::{GreedyPickRepr, SeatAcquireRepr, precision_role
 
 /// A file of the model beside five rows the external CPU oracle answered over it.
 #[derive(Debug)]
-struct Release {
+pub(super) struct Release {
     /// The file, or the directory of a split pair, told by its length: reading it whole for a digest would double a
     /// load.
     file: &'static str,
@@ -35,21 +35,29 @@ struct Release {
     inputs: [u32; 5],
 }
 
-const Q3_K_XL: Release = Release {
+pub(super) const Q3_K_XL: Release = Release {
     file: "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
     bytes: 49_906_151_968,
     oracle: "whole/q3.bin",
     sha256: "896c81ca0c4e49d8d43538f13f4233ef55b8413a654e0fb9d02512667863e662",
     inputs: [1, 4559, 2487, 4514, 1046],
 };
-const MXFP4: Release = Release {
+pub(super) const MXFP4: Release = Release {
     file: "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
     bytes: 53_382_640_032,
     oracle: "whole/mxfp4.bin",
     sha256: "843b58ecaf1ef5746cf19de7ec53d18fedd242968f8f915bc62a9454f64bc041",
     inputs: [1, 4559, 2487, 4514, 1046],
 };
-const Q4_K_XL: Release = Release {
+/// Four types of expert weights and `IQ4_XS` dense projections.
+pub(super) const IQ2_XXS: Release = Release {
+    file: "whole/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    bytes: 26_760_020_512,
+    oracle: "whole/iq2.bin",
+    sha256: "e8de710474e2eecb62735057b9c28bd3ef83cdbdb4072ed5d1db37408d4e6136",
+    inputs: [1, 4559, 2487, 4514, 1046],
+};
+pub(super) const Q4_K_XL: Release = Release {
     file: "nano-pair",
     bytes: 53_382_844_864,
     oracle: "whole/split.bin",
@@ -749,30 +757,9 @@ fn the_sixtieth_row(stepping: &mut Stepping, report: &mut Report) {
 
 // ---- the other quantizations ---------------------------------------------------------------------
 
-/// The IQ2 file mixes four routed weight encodings and IQ4_XS dense projections.
-pub(super) fn iq2_xxs_against_its_oracle() {
-    against_its_oracle(&Release {
-        file: "whole/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
-        bytes: 26_760_020_512,
-        oracle: "whole/iq2.bin",
-        sha256: "e8de710474e2eecb62735057b9c28bd3ef83cdbdb4072ed5d1db37408d4e6136",
-        inputs: [1, 4559, 2487, 4514, 1046],
-    });
-}
-
-/// **The MXFP4 file against its own oracle**: its experts are `MXFP4`, its other matrices `Q8_0`.
-pub(super) fn mxfp4_against_its_oracle() {
-    against_its_oracle(&MXFP4);
-}
-
-/// **The split pair of UD-Q4_K_XL against its own oracle**: a model of two files.
-pub(super) fn q4_k_xl_against_its_oracle() {
-    against_its_oracle(&Q4_K_XL);
-}
-
 /// The oracle's rows on both roads, the greeting told to its end token, and two requests alone and together, bit for
 /// bit. No text of these files is pinned: the oracle's rows are what they are held to.
-fn against_its_oracle(release: &Release) {
+pub(super) fn against_its_oracle(release: &Release) {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
         .lock()
@@ -805,16 +792,16 @@ fn against_its_oracle(release: &Release) {
 ///
 /// **Mutation:** let a pass begin where its chunk does, or give the narrow tile another order of sums: the cut prompts
 /// differ.
-pub(super) fn mxfp4_prompts_on_the_matrix_units() {
+pub(super) fn prompts_on_the_matrix_units(release: &Release) {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let (path, oracle) = (model(&MXFP4), oracle_rows(&MXFP4));
+    let (path, oracle) = (model(release), oracle_rows(release));
     let mut stepping = open_on_units(&path, WINDOW);
     let mut report = Report::default();
-    hold_to_the_oracle(&mut stepping, &mut report, &MXFP4.inputs, &oracle);
+    hold_to_the_oracle(&mut stepping, &mut report, &release.inputs, &oracle);
 
     let told = tell(&mut stepping, 0, &GREETING, TEXT_ANSWERS, Some(END));
     eprintln!("nano greeting ids={:?}", told.ids);
@@ -838,17 +825,30 @@ pub(super) fn mxfp4_prompts_on_the_matrix_units() {
     together(&mut stepping, &mut report, &alone.each_ref(), &[3, 0, 2]);
     drop(stepping);
     executor::reset();
-    report.end("mxfp4_prompts_on_the_matrix_units");
+    report.end(release.file);
 }
 
-/// **Where a prompt of 8,192 tokens spends its time, a word of 2,048 at a time** (diagnostic, `sustained`, never a gate).
-/// `by_kernel` runs every dispatch in a command buffer of its own (`--diagnostics apple-profile`) and prints the device
-/// time of each kernel behind each word; without it a word's wall time is the served pass's.
-pub(super) fn mxfp4_prompt_clock(by_kernel: bool) {
+/// What a clock's command buffers hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cut {
+    /// What a served pass's do.
+    Served,
+    /// A kernel's dispatch each (`--diagnostics apple-profile`).
+    Kernel,
+    /// The dispatches between two barriers each (`--diagnostics apple-segments`).
+    Step,
+}
+
+/// **Where a prompt of 8,192 tokens spends its time, a word of 2,048 at a time, and the decode rows behind it**
+/// (diagnostic, `sustained`, never a gate). A `cut` by kernel or by step prints the device time of each behind each word;
+/// without one a word's wall time is the served pass's.
+pub(super) fn prompt_clock(release: &Release, cut: Cut) {
     const TOKENS: usize = 8_192;
     const WORD: usize = 2_048;
+    const STEPS: usize = 64;
     let set = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
-        profile: by_kernel.then_some(None),
+        profile: (cut == Cut::Kernel).then_some(None),
+        segments: cut == Cut::Step,
         ..Default::default()
     });
     assert!(set.is_ok(), "run alone: {set:?}");
@@ -857,33 +857,61 @@ pub(super) fn mxfp4_prompt_clock(by_kernel: bool) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let mut stepping = open_on_units(&model(&MXFP4), 2 * TOKENS as u64);
+    let mut stepping = open_on_units(&model(release), 2 * TOKENS as u64);
     // a repeated text asks few experts for many rows, the spread tokens many for few
     let spread = (0..TOKENS as u32).map(|at| 1_000 + at.wrapping_mul(7_919) % 60_000);
-    let texts = [("repeated", extended(TOKENS)), ("spread", spread.collect())];
-    let rounds = if by_kernel { 1 } else { 3 };
+    let texts = [
+        ("short", extended(39)),
+        ("half a word", extended(WORD / 2)),
+        ("repeated", extended(TOKENS)),
+        ("spread", spread.collect()),
+    ];
+    let rounds = if cut == Cut::Served { 3 } else { 1 };
+    let report = |title: String| match cut {
+        Cut::Served => {}
+        Cut::Kernel => crate::device::profile_report(&title),
+        Cut::Step => {
+            eprintln!("nano prompt clock {title}");
+            crate::device::segments_report();
+        }
+    };
     for (round, (text, tokens)) in
         (0..rounds).flat_map(|round| texts.iter().map(move |text| (round, text)))
     {
         let mut spent = Vec::new();
         for (word, part) in tokens.chunks(WORD).enumerate() {
-            let first = (word * WORD) as u64;
-            let ends = first + part.len() as u64 == TOKENS as u64;
+            let first = word * WORD;
+            let ends = first + part.len() == tokens.len();
             crate::device::profile_clear();
             let started = Instant::now();
             ran(
                 "a prompt's word",
                 stepping.prefill_rows_ending(
-                    &[(0, ends, first, part.to_vec())],
-                    &[Some(TOKENS as u64)],
+                    &[(0, ends, first as u64, part.to_vec())],
+                    &[Some(tokens.len() as u64)],
                 ),
             );
             spent.push(started.elapsed().as_secs_f64() * 1e3);
-            crate::device::profile_report(&format!("{text}, {WORD} rows from {first}"));
+            report(format!("{text}, {} rows from {first}", part.len()));
         }
+        crate::device::profile_clear();
+        let started = Instant::now();
+        for at in 0..STEPS {
+            step(
+                &mut stepping,
+                0,
+                tokens[at % tokens.len()],
+                tokens.len() + at,
+            );
+        }
+        let steps = started.elapsed().as_secs_f64();
+        let held = tokens.len();
+        report(format!("{text}, {STEPS} decode rows from {held}"));
         eprintln!(
-            "nano prompt clock text={text} round={round} by_kernel={by_kernel} words_ms={spent:.1?} tokens_a_s={:.1}",
-            TOKENS as f64 * 1e3 / spent.iter().sum::<f64>()
+            "nano prompt clock text={text} round={round} cut={cut:?} words_ms={spent:.1?} tokens_a_s={:.1} \
+             decode_ms={:.2}",
+            held as f64 * 1e3 / spent.iter().sum::<f64>(),
+            steps * 1e3 / STEPS as f64
         );
     }
     drop(stepping);

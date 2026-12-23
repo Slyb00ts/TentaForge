@@ -254,7 +254,8 @@ impl LoadPrecision {
             if answer.requirement == Role::REQUIRED {
                 return Err(format!(
                     "the plan requires {} in encoding {FP16}, which this backend does not compute for this file (the \
-                     matrix units read NemoChonk Nano's block matrices in Q8_0 and its experts in MXFP4)",
+                     matrix units read NemoChonk Nano's block matrices in Q8_0, BF16, Q4_K, Q5_K, Q6_K and the IQ \
+                     types, its experts in MXFP4 and those but BF16, and its rates in Q8_0 and BF16)",
                     role::name(role::PROMPT_ACTIVATION).unwrap_or("prompt-activation")
                 ));
             }

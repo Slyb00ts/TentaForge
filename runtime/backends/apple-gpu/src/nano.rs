@@ -242,7 +242,7 @@ impl NanoEngine {
         };
         let on_device = match units {
             None => None,
-            Some(required) => match NanoOnDevice::compile(device, &parts.plan) {
+            Some(required) => match NanoOnDevice::compile(device, &parts.plan, &parts.tiles) {
                 Ok(own) => Some(Passes::OnDevice(Box::new(own))),
                 Err(why) if !required && no_units(&why) => {
                     eprintln!(

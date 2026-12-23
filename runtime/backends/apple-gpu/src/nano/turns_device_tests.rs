@@ -5,20 +5,22 @@
 // Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu nano::turns_device_tests -- --ignored
 // =============================================================================
 
-use crate::device::{MetalBuffer, MetalDevice, MetalDispatch};
+use crate::device::{MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalViewMut};
 use crate::device_tests::open;
 use crate::error::MetalError;
 use crate::nano_price::{
-    EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES, JOBS_CODE, LATENT_CHANNELS, LIMIT, LISTED,
-    MODEL_WIDTH, ROUTE_PICKS, ROWS_CODE, SIDE_WIDTH, SIDES, TILE_WORDS, WAVE, WIDE, index_at,
-    plane_at,
+    DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES, LATENT_CHANNELS, LIMIT, LISTED,
+    MODEL_WIDTH, ROUTE_PICKS, SIDE_WIDTH, SIDES, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, WIDE,
+    index_at, plane_at,
 };
 
 use super::floats;
-use super::plan::NanoPlace;
-use super::turns::{GRIDS, NanoTurns, PassSpan, RowKind};
+use super::plan::{NanoPlace, StreamsWrite};
+use super::products::{Inputs, NanoTiles, chained, pack};
+use super::turns::{Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, listed};
 use super::units::{
-    Draw, NanoUnits, UnitAnswer, answer, clipped, exponential, half_bytes, held, nibble, tiles_of,
+    Draw, NanoUnits, UnitAnswer, UnitMatrix, UnitWeights, across, clipped, exponential, half_bytes,
+    held, nibble, tiles_of,
 };
 
 const CLEAN: [u8; 4] = u32::MAX.to_le_bytes();
@@ -62,6 +64,11 @@ fn halves_of(buffer: &MetalBuffer) -> Vec<u16> {
     halves.map(|&half| u16::from_le_bytes(half)).collect()
 }
 
+fn halves(values: &[f32]) -> Vec<u16> {
+    let halves = values.iter().map(|&value| tenta_quant::f32_to_fp16(value));
+    halves.collect()
+}
+
 /// How many of `own` are not `wanted`.
 fn apart<T: PartialEq>(own: &[T], wanted: &[T]) -> usize {
     assert_eq!(own.len(), wanted.len());
@@ -98,6 +105,44 @@ fn normed(row: &[f32], gain: &[f32], bias: &[f32]) -> Vec<f32> {
     values
         .map(|((value, gain), bias)| (value - mean) / root * gain + bias)
         .collect()
+}
+
+/// The energy of a row whose threads hold four channels each: a thread's squares, `4 * threads` channels apart, then its
+/// four, the SIMD group's threads and the groups.
+fn energy(row: &[f32], threads: usize) -> f32 {
+    let mut lanes = vec![[0f32; 4]; threads];
+    for (at, value) in row.iter().enumerate() {
+        let own = &mut lanes[at / 4 % threads][at % 4];
+        *own = value.mul_add(*value, *own);
+    }
+    let lanes = lanes.into_iter().map(four).collect::<Vec<_>>();
+    let groups = lanes.as_chunks::<32>().0.iter().map(|group| total(*group));
+    groups.reduce(|sum, group| sum + group).unwrap_or(0.)
+}
+
+/// A row of three streams advanced by `update`.
+fn written(streams: &[f32], update: &[f32], residual: &StreamsWrite) -> Vec<f32> {
+    let at = |stream: usize, channel: usize| streams[stream * MODEL_WIDTH + channel];
+    let value = |own: usize, channel: usize| {
+        let mix = &residual.mix[STREAMS * own..];
+        let mixed = mix[0] * at(0, channel) + mix[1] * at(1, channel) + mix[2] * at(2, channel);
+        mixed + residual.gain[own] * update[channel]
+    };
+    (0..STREAMS)
+        .flat_map(|own| (0..MODEL_WIDTH).map(move |channel| (own, channel)))
+        .map(|(own, channel)| value(own, channel))
+        .collect()
+}
+
+/// The row an operation reads from three streams.
+fn reading(streams: &[f32], mix: [f32; STREAMS], gain: &[f32]) -> Vec<f32> {
+    let at = |stream: usize, channel: usize| streams[stream * MODEL_WIDTH + channel];
+    let mixed = (0..MODEL_WIDTH)
+        .map(|own| mix[0] * at(0, own) + mix[1] * at(1, own) + mix[2] * at(2, own))
+        .collect::<Vec<_>>();
+    let scale = 1. / (energy(&mixed, 128) / 3072. + 1e-5).sqrt();
+    let values = mixed.iter().zip(gain);
+    values.map(|(value, gain)| value * scale * gain).collect()
 }
 
 fn route(scores: &[f32], bias: &[f32]) -> ([usize; ROUTE_PICKS], [f32; ROUTE_PICKS]) {
@@ -209,111 +254,229 @@ fn attended_in_turns(query: &[f32], rows: &[&[u8]]) -> Vec<f32> {
 
 // ---- the kernels -------------------------------------------------------------------------------
 
+/// A matrix of `rows` rows of [`LATENT_CHANNELS`] in GGUF type `code`.
+fn matrix_of(code: u32, rows: usize) -> NanoPlace {
+    let own = DECODED.iter().find(|own| own.0 == code);
+    NanoPlace {
+        at: 0,
+        code,
+        width: LATENT_CHANNELS,
+        rows,
+        stride: LATENT_CHANNELS / 256 * own.expect("a type").1,
+    }
+}
+
+/// The whole of both buffers of a product.
+fn sides<'a>(x: &'a MetalBuffer, y: &'a mut MetalBuffer) -> (MetalView<'a>, MetalViewMut<'a>) {
+    let bytes = y.byte_len();
+    (
+        MetalView::new(x, 0, x.byte_len()).expect("a view"),
+        MetalViewMut::new(y, 0, bytes).expect("a view"),
+    )
+}
+
+/// Every stored type's weights are the reference decoder's, and an answer is the chain over them, for one row, for several,
+/// and for an expert's job alone and in a tile.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn an_exact_product_is_the_chain_over_every_types_weights() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let registry = tenta_quant::NumericRegistry::with_standard_formats().expect("the formats");
+    let mut draw = Draw::new();
+    let (width, tall, rows) = (LATENT_CHANNELS, 16, 16);
+    // expert 5 has one job, 300 three and 511 the others
+    let orders = [0, 1, 2].map(|row| {
+        std::array::from_fn(|place| match (row, place) {
+            (0, 0) => 5,
+            (_, 1) => 300,
+            _ => 511 - 10 * usize::from(place > 1) * place,
+        })
+    });
+    let (list, runs) = pack(&orders).expect("experts of the model");
+    let list = held(device, &super::words(list)).expect("the list");
+    let slots = orders.len() * ROUTE_PICKS;
+    // values that round, so another order shows
+    let inputs = draw.halves(rows * width);
+    let inputs = inputs.iter().map(|x| x * 1.1).collect::<Vec<_>>();
+    let x = floats_of(device, &inputs);
+    for (code, ..) in DECODED {
+        let experts = matrix_of(code, EXPERTS * tall);
+        let few = NanoPlace {
+            rows: tall,
+            ..experts
+        };
+        let tiles = NanoTiles::compile(device, &[(few, false), (experts, true)]).expect("kernels");
+        let stored = draw.weights(experts);
+        let matrix = held(device, &stored).expect("the experts");
+        let answers = |expert: usize, row: usize| {
+            let own = &stored[expert * tall * experts.stride..][..tall * experts.stride];
+            let mut weights = vec![0f32; tall * width];
+            tenta_reference::nemochonk::decode_weight_row(&registry, code, own, &mut weights)
+                .expect("a type");
+            let x = &inputs[row * width..][..width];
+            let chains = weights.chunks(width).map(|own| chained(own, x));
+            chains.collect::<Vec<_>>()
+        };
+        for count in [1, 5, rows] {
+            let mut y = empty(device, count * tall * 4);
+            let from = Inputs::Rows(count);
+            run(
+                device,
+                tiles.product(few, &matrix, sides(&x, &mut y), from, false),
+            );
+            let wanted = (0..count).flat_map(|row| answers(0, row));
+            let wanted = bits(&wanted.collect::<Vec<_>>());
+            assert_eq!(
+                apart(&words_of(&y), &wanted),
+                0,
+                "type {code}, {count} rows"
+            );
+        }
+        let mut y = empty(device, slots * tall * 4);
+        for &own in &runs {
+            let from = Inputs::Jobs {
+                list: &list,
+                run: own,
+                picks: ROUTE_PICKS,
+                slots,
+            };
+            run(
+                device,
+                tiles.product(experts, &matrix, sides(&x, &mut y), from, false),
+            );
+        }
+        let named = orders.iter().enumerate();
+        let wanted = named.flat_map(|(row, own)| own.iter().map(move |&expert| (expert, row)));
+        let wanted = wanted.flat_map(|(expert, row)| answers(expert, row));
+        let wanted = bits(&wanted.collect::<Vec<_>>());
+        assert_eq!(
+            apart(&words_of(&y), &wanted),
+            0,
+            "type {code}, an expert's jobs"
+        );
+    }
+}
+
 #[test]
 #[ignore = "opens the Apple GPU"]
 fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    // the compile holds the sums of both tile heights to the definition
-    let units = NanoUnits::compile(device).expect("the units");
+    let books = NanoTiles::compile(device, &[]).expect("the books");
     let mut draw = Draw::new();
     let (width, tall, rows) = (LATENT_CHANNELS, 128, 90);
     let inputs = draw.halves(128 * width);
     let x = held(device, &half_bytes(&inputs)).expect("the rows");
-    let part = NanoPlace {
-        at: 0,
-        code: ROWS_CODE,
-        width,
-        rows: tall,
-        stride: width / 32 * 34,
-    };
-    let stored = draw.blocks(part);
-    let matrix = held(device, &stored).expect("a matrix");
-    let wanted = inputs
-        .chunks(width)
-        .take(rows)
-        .flat_map(|row| {
-            stored
-                .chunks(part.stride)
-                .map(|codes| answer(part.code, codes, row))
-        })
-        .map(|sum| tenta_quant::f32_to_fp16(clipped(sum)))
-        .collect::<Vec<_>>();
-    assert!(wanted.iter().filter(|&&half| half != 0).count() > wanted.len() / 4);
-    for cuts in [vec![0, rows], vec![0, 1, 40, rows]] {
-        let mut y = empty(device, rows * tall * 2);
-        for cut in cuts.windows(2) {
-            for (first, count, wide) in tiles_of(cut[1] - cut[0]) {
-                // a tile reads its whole height, so a cut's rows are its own buffer's first
-                let own = held(device, &half_bytes(&inputs[cut[0] * width..])).expect("rows");
-                let mut out = empty(device, (cut[1] - cut[0]) * tall * 2);
-                let tile = (first, count, wide);
-                run(
-                    device,
-                    units.rows(
-                        part,
-                        &matrix,
-                        (&own, &mut out),
-                        tile,
-                        UnitAnswer::Activations,
-                    ),
-                );
-                let (from, bytes) = ((cut[0] + first) * tall * 2, count * tall * 2);
-                y.as_bytes_mut()[from..from + bytes]
-                    .copy_from_slice(&out.as_bytes()[first * tall * 2..][..bytes]);
+    // the compile holds the sums of every form in each of its tile heights to the definition: a router's, the blocks', the
+    // rates', the index's and the experts'
+    let packed = [8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23];
+    let dense = packed.into_iter().chain([0, 30]);
+    let forms = dense
+        .map(|code| (matrix_of(code, tall), false))
+        .chain(
+            [(8, 72), (30, 72), (30, 24), (30, 4), (0, 4)]
+                .map(|(code, rows)| (matrix_of(code, rows), false)),
+        )
+        .chain(
+            packed
+                .into_iter()
+                .chain([39])
+                .map(|code| (matrix_of(code, EXPERTS * tall), true)),
+        );
+    let units = NanoUnits::compile(device, forms, &books).expect("the units");
+    // too few rows for a tile that decodes, and a type no unit reads where it is asked
+    for part in [
+        (matrix_of(14, 24), false),
+        (matrix_of(39, tall), false),
+        (matrix_of(30, EXPERTS * tall), true),
+    ] {
+        assert!(NanoUnits::compile(device, [part], &books).is_err());
+    }
+    let activation = |sum: &f32| tenta_quant::f32_to_fp16(clipped(*sum));
+    for code in [8, 14] {
+        let part = matrix_of(code, tall);
+        let stored = draw.weights(part);
+        let matrix = held(device, &stored).expect("a matrix");
+        let from = UnitMatrix {
+            part,
+            arena: &matrix,
+            book: None,
+        };
+        let weights = UnitWeights::of(code).expect("a type");
+        let sums = weights.answers(&stored, &inputs[..rows * width], width);
+        let wanted = sums.iter().map(activation).collect::<Vec<_>>();
+        assert!(wanted.iter().filter(|&&half| half != 0).count() > wanted.len() / 4);
+        for cuts in [vec![0, rows], vec![0, 1, 40, rows]] {
+            let mut y = empty(device, rows * tall * 2);
+            for cut in cuts.windows(2) {
+                for (first, count, wide) in tiles_of(cut[1] - cut[0]) {
+                    // a tile reads its whole height, so a cut's rows are its own buffer's first
+                    let own = held(device, &half_bytes(&inputs[cut[0] * width..])).expect("rows");
+                    let mut out = empty(device, (cut[1] - cut[0]) * tall * 2);
+                    let tile = (first, count, wide);
+                    let sides = (&own, &mut out);
+                    run(
+                        device,
+                        units.rows(from, sides, tile, UnitAnswer::Activations),
+                    );
+                    let (from, bytes) = ((cut[0] + first) * tall * 2, count * tall * 2);
+                    y.as_bytes_mut()[from..from + bytes]
+                        .copy_from_slice(&out.as_bytes()[first * tall * 2..][..bytes]);
+                }
             }
+            assert_eq!(apart(&halves_of(&y), &wanted), 0, "type {code}, {cuts:?}");
         }
-        assert_eq!(apart(&halves_of(&y), &wanted), 0, "{cuts:?}");
     }
 
-    // the experts' lie in the order the down projection reads
-    let experts = NanoPlace {
-        code: JOBS_CODE,
-        rows: EXPERTS * tall,
-        stride: width / 32 * 17,
-        ..part
-    };
-    let stored = draw.blocks(experts);
-    let matrix = held(device, &stored).expect("the experts");
+    // the same jobs in tiles of every height
     let jobs = [(7u32, 0u32, 32u32), (300, 32, 5)];
-    let mut list = vec![0; 2 * LISTED * 3];
-    let words = |jobs: &[(u32, u32, u32)]| {
-        let words = jobs
-            .iter()
-            .flat_map(|&(expert, first, count)| [expert, first, count]);
-        words.collect::<Vec<_>>()
-    };
-    list.splice(..6, words(&jobs));
-    let narrow = [(7, 0, 16), (7, 16, 16), (300, 32, 5)];
-    list.splice(LISTED * 3..LISTED * 3 + 9, words(&narrow));
-    let tiles = held(device, &super::words(list)).expect("the tiles");
-    let grids = held(device, &super::words([2, 2, 1, 2, 3, 1])).expect("the grids");
-    let mut wanted = vec![0u16; 37 * tall];
-    for (expert, first, count) in jobs {
-        let own = &stored[expert as usize * tall * experts.stride..][..tall * experts.stride];
-        for job in first as usize..(first + count) as usize {
-            for (at, codes) in own.chunks(experts.stride).enumerate() {
-                let sum = answer(JOBS_CODE, codes, &inputs[job * width..][..width]);
-                wanted[job * tall + nibble(at)] = tenta_quant::f32_to_fp16(clipped(sum));
-            }
+    let halved = [(7, 0, 16), (7, 16, 16), (300, 32, 5)];
+    let mut list = vec![0; TILE_JOBS.len() * LISTED * 3];
+    for (at, tiles) in [&jobs[..], &jobs, &halved].into_iter().enumerate() {
+        for (tile, &(expert, first, count)) in tiles.iter().enumerate() {
+            list[3 * (at * LISTED + tile)..][..3].copy_from_slice(&[expert, first, count]);
         }
     }
-    for (wide, at) in [(true, 0), (false, 12)] {
-        let mut y = empty(device, 37 * tall * 2);
-        let list = (&tiles, wide);
-        run(
-            device,
-            units.jobs(
-                experts,
-                &matrix,
-                (&x, &mut y),
-                list,
-                (&grids, at),
-                37,
-                UnitAnswer::Activations,
-            ),
-        );
-        assert_eq!(apart(&halves_of(&y), &wanted), 0, "wide {wide}");
+    let tiles = held(device, &super::words(list)).expect("the tiles");
+    for (code, down) in [(39, 39), (39, 18), (18, 39), (18, 18)] {
+        let part = matrix_of(code, EXPERTS * tall);
+        let across = across(part) as u32;
+        let grids = super::words([2, 2, 3].into_iter().flat_map(|tiles| [across, tiles, 1]));
+        let grids = held(device, &grids).expect("the grids");
+        let stored = draw.weights(part);
+        let matrix = held(device, &stored).expect("the experts");
+        let from = UnitMatrix {
+            part,
+            arena: &matrix,
+            book: books.book(code),
+        };
+        let weights = UnitWeights::of(code).expect("a type");
+        let answer = UnitAnswer::read_by(matrix_of(down, EXPERTS * tall));
+        let mut wanted = vec![0u16; 37 * tall];
+        for (expert, first, count) in jobs {
+            let own = &stored[expert as usize * tall * part.stride..][..tall * part.stride];
+            let rows = &inputs[first as usize * width..][..count as usize * width];
+            for (at, sum) in weights.answers(own, rows, width).iter().enumerate() {
+                let (job, channel) = (first as usize + at / tall, at % tall);
+                let place = if down == 39 { nibble(channel) } else { channel };
+                wanted[job * tall + place] = activation(sum);
+            }
+        }
+        for (height, tall_jobs) in TILE_JOBS.into_iter().enumerate() {
+            let (first, grid) = listed(false, height);
+            let mut y = empty(device, 37 * tall * 2);
+            let list = (&tiles, first, height);
+            run(
+                device,
+                units.jobs(from, (&x, &mut y), list, (&grids, grid), 37, answer),
+            );
+            assert_eq!(
+                apart(&halves_of(&y), &wanted),
+                0,
+                "type {code} for {down}, tiles of {tall_jobs} jobs"
+            );
+        }
     }
 }
 
@@ -349,8 +512,12 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
     let gain = draw.halves(LATENT_CHANNELS);
     let gains = floats_of(device, &gain);
     let jobs = rows * ROUTE_PICKS;
-    // all of them, and one alone
-    for (first, count) in [(0, rows), (41, 1)] {
+    // all of them, and one alone; an up bank read in either order beside a down bank of either kind
+    let bank = |code: u32, rows: usize| matrix_of(code, EXPERTS * rows);
+    for (first, count, banks) in [
+        (0, rows, [bank(39, WIDE), bank(18, LATENT_CHANNELS)]),
+        (41, 1, [bank(18, WIDE), bank(39, LATENT_CHANNELS)]),
+    ] {
         let own = floats_of(device, &scores[first * EXPERTS..][..count * EXPERTS]);
         let latents = &latent[first * LATENT_CHANNELS..][..count * LATENT_CHANNELS];
         let mut order = empty(device, jobs * 4);
@@ -393,22 +560,25 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
         }
 
         let mut starts = empty(device, EXPERTS * 4);
-        let mut tiles = empty(device, 2 * LISTED * 12);
-        let mut grids = empty(device, 48);
+        let mut tiles = empty(device, TILE_JOBS.len() * LISTED * 12);
+        let mut grids = empty(device, 2 * TILE_JOBS.len() * 12);
         run(
             device,
-            turns.start(&counts, [&mut starts, &mut tiles, &mut grids]),
+            turns.start(&counts, [&mut starts, &mut tiles, &mut grids], banks),
         );
         let counted = words_of(&counts);
         let mut inputs = empty(device, jobs * LATENT_CHANNELS * 2);
         let mut places = empty(device, jobs * 4);
         let laid = floats_of(device, latents);
         let out = [&mut counts, &mut inputs, &mut places, &mut status];
-        run(device, turns.lay(count, [&order, &starts, &laid], out, 3));
+        run(
+            device,
+            turns.lay(count, [&order, &starts, &laid], out, banks[0], 3),
+        );
         clean(&status);
         assert!(words_of(&counts).iter().all(|&left| left == 0));
         // every job has a place of its own among its expert's, and its input lies there
-        let (starts, places_of, halves) =
+        let (starts, places_of, stored) =
             (words_of(&starts), words_of(&places), halves_of(&inputs));
         let mut taken = vec![false; count * ROUTE_PICKS];
         for (job, &place) in places_of[..count * ROUTE_PICKS].iter().enumerate() {
@@ -416,28 +586,32 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
             assert!((starts[expert]..starts[expert] + counted[expert]).contains(&place));
             assert!(!std::mem::replace(&mut taken[place as usize], true));
             let row = &latents[job / ROUTE_PICKS * LATENT_CHANNELS..][..LATENT_CHANNELS];
-            let laid = &halves[place as usize * LATENT_CHANNELS..][..LATENT_CHANNELS];
-            let same = |(at, &value)| laid[nibble(at)] == tenta_quant::f32_to_fp16(value);
+            let laid = &stored[place as usize * LATENT_CHANNELS..][..LATENT_CHANNELS];
+            let place = |at: usize| if banks[0].code == 39 { nibble(at) } else { at };
+            let same = |(at, &value)| laid[place(at)] == tenta_quant::f32_to_fp16(value);
             assert!(row.iter().enumerate().all(same), "job {job}");
         }
-        // the tiles name every job once, under its expert
+        // either bank's tiles name every job once, under its expert
         let (grids, list) = (words_of(&grids), words_of(&tiles));
-        let across = [WIDE / 64, LATENT_CHANNELS / 64].map(|groups| groups as u32);
-        let mut answered = vec![0; count * ROUTE_PICKS];
-        for (at, tall) in [(0, 32), (1, 16)] {
-            let [up, down] = [GRIDS[0][at] / 4, GRIDS[1][at] / 4];
-            assert_eq!((grids[up], grids[down]), (across[0], across[1]));
-            assert_eq!((grids[up + 1], grids[up + 2]), (grids[down + 1], 1));
-            let from = at * LISTED * 3;
-            for tile in list[from..from + grids[up + 1] as usize * 3].chunks(3) {
-                let (expert, first, size) = (tile[0] as usize, tile[1], tile[2]);
-                assert!((1..=tall).contains(&size));
-                assert!(first >= starts[expert]);
-                assert!(first + size <= starts[expert] + counted[expert]);
-                (first..first + size).for_each(|job| answered[job as usize] += 1);
+        for (down, bank) in banks.into_iter().enumerate() {
+            let across = across(bank) as u32;
+            let mut answered = vec![0; count * ROUTE_PICKS];
+            for (height, most) in TILE_JOBS.into_iter().enumerate() {
+                let (from, grid) = listed(down == 1, height);
+                let grid = &grids[grid / 4..][..3];
+                assert_eq!((grid[0], grid[2]), (across, 1));
+                // the least height that holds what is left past the full ones
+                let least = TILE_JOBS.get(height + 1).map_or(1, |&below| below + 1);
+                for tile in list[from * 3..][..grid[1] as usize * 3].chunks(3) {
+                    let (expert, first, size) = (tile[0] as usize, tile[1], tile[2]);
+                    assert!((least as u32..=most as u32).contains(&size));
+                    assert!(first >= starts[expert]);
+                    assert!(first + size <= starts[expert] + counted[expert]);
+                    (first..first + size).for_each(|job| answered[job as usize] += 1);
+                }
             }
+            assert!(answered.iter().all(|&times| times == 1));
         }
-        assert!(answered.iter().all(|&times| times == 1));
 
         // the answers lie where the jobs were laid
         let mut stored = vec![0f32; jobs * LATENT_CHANNELS];
@@ -448,11 +622,23 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
         }
         let stored = floats_of(device, &stored);
         let mut merged = empty(device, count * LATENT_CHANNELS * 2);
-        let view = crate::device::MetalView::new(&gains, 0, LATENT_CHANNELS * 4).expect("a view");
-        let from = [&stored, &places, &weights];
+        let view = MetalView::new(&gains, 0, LATENT_CHANNELS * 4).expect("a view");
+        let from = [&stored, &weights];
+        let out = [&mut merged, &mut status];
         run(
             device,
-            turns.merge(count, from, view, [&mut merged, &mut status], 3),
+            turns.merge(count, from, &places, view, out, 3, RowKind::Prompt),
+        );
+        clean(&status);
+        // a decode row's lie in its own slots
+        let slots = floats_of(device, &answers[..count * ROUTE_PICKS * LATENT_CHANNELS]);
+        let mut alike = empty(device, count * LATENT_CHANNELS * 4);
+        let view = MetalView::new(&gains, 0, LATENT_CHANNELS * 4).expect("a view");
+        let from = [&slots, &weights];
+        let out = [&mut alike, &mut status];
+        run(
+            device,
+            turns.merge(count, from, &places, view, out, 3, RowKind::Decode),
         );
         clean(&status);
         let wanted = picks.iter().enumerate().flat_map(|(row, (_, weights))| {
@@ -464,14 +650,15 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
                 })
             });
             let sums = sums.collect::<Vec<_>>();
-            let energy = sums.iter().fold(0f32, |energy, sum| energy + sum * sum);
-            let scale = 1. / (energy / 768. + 1e-5).sqrt();
+            let scale = 1. / (energy(&sums, 64) / 768. + 1e-5).sqrt();
             let values = sums.into_iter().zip(&gain);
             values
-                .map(|(sum, gain)| tenta_quant::f32_to_fp16(sum * scale * gain))
+                .map(|(sum, gain)| sum * scale * gain)
                 .collect::<Vec<_>>()
         });
-        assert_eq!(apart(&halves_of(&merged), &wanted.collect::<Vec<_>>()), 0);
+        let wanted = wanted.collect::<Vec<_>>();
+        assert_eq!(apart(&words_of(&alike), &bits(&wanted)), 0);
+        assert_eq!(apart(&halves_of(&merged), &halves(&wanted)), 0);
     }
 }
 
@@ -633,10 +820,8 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             );
             clean(&status);
             let wanted = &answers[first * SIDES * SIDE_WIDTH..][..count * SIDES * SIDE_WIDTH];
-            let halves = wanted.iter().map(|&value| tenta_quant::f32_to_fp16(value));
-            let halves = halves.collect::<Vec<_>>();
             assert_eq!(
-                apart(&halves_of(&out), &halves),
+                apart(&halves_of(&out), &halves(wanted)),
                 0,
                 "{count} rows from {base}"
             );
@@ -673,11 +858,131 @@ fn an_index_query_is_normalized_as_defined() {
     let norms = draw.halves(4 * MODEL_WIDTH);
     let (x, held_norms) = (floats_of(device, &input), floats_of(device, &norms));
     let mut out = empty(device, rows * MODEL_WIDTH * 4);
-    run(device, turns.norm(rows, &x, (&held_norms, 1), &mut out));
+    let norms_of = (&held_norms, 1);
+    run(
+        device,
+        turns.norm(rows, &x, norms_of, &mut out, RowKind::Decode),
+    );
     let (gain, bias) = norms[2 * MODEL_WIDTH..].split_at(MODEL_WIDTH);
     let wanted = input
         .chunks(MODEL_WIDTH)
         .flat_map(|row| normed(row, gain, bias));
     let wanted = wanted.collect::<Vec<_>>();
     assert_eq!(apart(&bits(&floats(out.as_bytes())), &bits(&wanted)), 0);
+    // the drawn values are FP16's own, so a prompt's row is the same one
+    let x = held(device, &half_bytes(&input)).expect("the rows");
+    let mut out = empty(device, rows * MODEL_WIDTH * 2);
+    run(
+        device,
+        turns.norm(rows, &x, norms_of, &mut out, RowKind::Prompt),
+    );
+    assert_eq!(apart(&halves_of(&out), &halves(&wanted)), 0);
+}
+
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn the_streams_advance_and_are_read_as_defined() {
+    const ROW: usize = MODEL_WIDTH * 4;
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let turns = NanoTurns::compile(device).expect("the kernels");
+    let mut draw = Draw::new();
+    let rows = 9;
+    let streams = draw.halves(rows * STREAMS * MODEL_WIDTH);
+    let updates = [(); 2].map(|()| draw.halves(rows * MODEL_WIDTH));
+    let gains = [(); 2].map(|()| draw.halves(MODEL_WIDTH));
+    let mut few = |count| draw.halves(count);
+    let residual = StreamsWrite {
+        mix: few(9).try_into().expect("nine"),
+        gain: few(3).try_into().expect("three"),
+    };
+    let mixes = [(); 2].map(|()| <[f32; STREAMS]>::try_from(few(STREAMS)).expect("three"));
+    let held_updates = updates.each_ref().map(|own| floats_of(device, own));
+    let held_gains = gains.each_ref().map(|own| floats_of(device, own));
+    let mut status = held(device, &CLEAN).expect("a word");
+    // no update with one row read, then one or two of each
+    let cases = [(0, 1), (1, 1), (1, 2), (2, 1), (2, 2)];
+    let ranges = [(0, rows, 0), (4, 1, 4), (rows - 1, 1, 0)];
+    for ((count, reads), (first, some, from)) in cases
+        .into_iter()
+        .flat_map(|case| ranges.map(|range| (case, range)))
+    {
+        let update = |row: usize| {
+            let own = |at: usize| &updates[at][(from + row) * MODEL_WIDTH..][..MODEL_WIDTH];
+            let sum = own(0).iter().zip(own(1)).map(|(a, b)| a + b);
+            if count == 2 {
+                sum.collect()
+            } else {
+                own(0).to_vec()
+            }
+        };
+        let advanced = (0..some).map(|row| {
+            let own = &streams[(first + row) * STREAMS * MODEL_WIDTH..][..STREAMS * MODEL_WIDTH];
+            if count == 0 {
+                own.to_vec()
+            } else {
+                written(own, &update(row), &residual)
+            }
+        });
+        let advanced = advanced.collect::<Vec<_>>();
+        for kind in [RowKind::Prompt, RowKind::Decode] {
+            let mut own = floats_of(device, &streams);
+            let mut out = [(); 2].map(|()| empty(device, some * ROW));
+            let readings = out.iter_mut().zip(&held_gains).zip(mixes).take(reads);
+            let readings = readings
+                .enumerate()
+                .map(|(at, ((out, gain), mix))| ResidualReading {
+                    mix,
+                    gain: MetalView::new(gain, 0, ROW).expect("a view"),
+                    out,
+                    site: 5 + at as u32,
+                });
+            let readings = readings.collect();
+            let write = (count > 0).then(|| Advanced {
+                residual,
+                updates: held_updates.iter().take(count).collect(),
+                first: from,
+                site: 4,
+            });
+            let job = turns.advance((first, some), &mut own, &mut status, write, readings, kind);
+            run(device, job);
+            clean(&status);
+            let mut wanted = streams.clone();
+            let place = first * STREAMS * MODEL_WIDTH;
+            wanted[place..][..some * STREAMS * MODEL_WIDTH].copy_from_slice(&advanced.concat());
+            assert_eq!(apart(&words_of(&own), &bits(&wanted)), 0, "{count} updates");
+            for ((out, gain), mix) in out.iter().zip(&gains).zip(mixes).take(reads) {
+                let wanted = advanced.iter().flat_map(|own| reading(own, mix, gain));
+                let wanted = wanted.collect::<Vec<_>>();
+                let missed = if kind == RowKind::Decode {
+                    apart(&words_of(out), &bits(&wanted))
+                } else {
+                    apart(&halves_of(out)[..wanted.len()], &halves(&wanted))
+                };
+                assert_eq!(
+                    missed, 0,
+                    "{count} updates, {reads} reads, {some} rows, {kind:?}"
+                );
+            }
+        }
+    }
+    // a stream that is no number is reported by the write, one the read alone overflows by the read
+    let mut own = floats_of(device, &vec![f32::MAX; STREAMS * MODEL_WIDTH]);
+    let mut out = empty(device, ROW);
+    let reading = ResidualReading {
+        mix: [1., 0., 0.],
+        gain: MetalView::new(&held_gains[0], 0, ROW).expect("a view"),
+        out: &mut out,
+        site: 5,
+    };
+    let job = turns.advance(
+        (0, 1),
+        &mut own,
+        &mut status,
+        None,
+        vec![reading],
+        RowKind::Prompt,
+    );
+    run(device, job);
+    assert_eq!(words_of(&status)[0], 5);
 }

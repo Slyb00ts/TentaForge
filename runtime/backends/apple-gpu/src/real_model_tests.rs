@@ -16191,37 +16191,85 @@ fn nemochonk_nano_rows_are_the_same_alone_in_a_batch_and_after_a_reset() {
 #[test]
 #[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
 fn nemochonk_nano_mxfp4_answers_its_oracle() {
-    nemochonk_group31::mxfp4_against_its_oracle();
-}
-
-#[test]
-#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
-fn nemochonk_nano_mxfp4_prompts_on_the_matrix_units_have_one_rows_bits() {
-    nemochonk_group31::mxfp4_prompts_on_the_matrix_units();
-}
-
-#[test]
-#[ignore = "a clock: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
-fn nemochonk_nano_mxfp4_prompt_clock() {
-    nemochonk_group31::mxfp4_prompt_clock(false);
-}
-
-#[test]
-#[ignore = "a profile: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
-fn nemochonk_nano_mxfp4_prompt_profile_by_kernel() {
-    nemochonk_group31::mxfp4_prompt_clock(true);
+    nemochonk_group31::against_its_oracle(&nemochonk_group31::MXFP4);
 }
 
 #[test]
 #[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano UD-Q4_K_XL pair through the plugin's words"]
 fn nemochonk_nano_q4_k_xl_answers_its_oracle() {
-    nemochonk_group31::q4_k_xl_against_its_oracle();
+    nemochonk_group31::against_its_oracle(&nemochonk_group31::Q4_K_XL);
 }
 
 #[test]
 #[ignore = "opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file through the plugin's words"]
 fn nemochonk_nano_iq2_xxs_answers_its_oracle() {
-    nemochonk_group31::iq2_xxs_against_its_oracle();
+    nemochonk_group31::against_its_oracle(&nemochonk_group31::IQ2_XXS);
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
+fn nemochonk_nano_mxfp4_prompts_on_the_matrix_units_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::MXFP4);
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano UD-Q4_K_XL pair through the plugin's words"]
+fn nemochonk_nano_q4_k_xl_prompts_on_the_matrix_units_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::Q4_K_XL);
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file through the plugin's words"]
+fn nemochonk_nano_iq2_xxs_prompts_on_the_matrix_units_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::IQ2_XXS);
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file through the plugin's words"]
+fn nemochonk_nano_q3_k_xl_prompts_on_the_matrix_units_have_one_rows_bits() {
+    nemochonk_group31::prompts_on_the_matrix_units(&nemochonk_group31::Q3_K_XL);
+}
+
+#[test]
+#[ignore = "a clock: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
+fn nemochonk_nano_mxfp4_prompt_clock() {
+    nemochonk_group31::prompt_clock(&nemochonk_group31::MXFP4, nemochonk_group31::Cut::Served);
+}
+
+#[test]
+#[ignore = "a profile: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
+fn nemochonk_nano_mxfp4_prompt_profile_by_kernel() {
+    nemochonk_group31::prompt_clock(&nemochonk_group31::MXFP4, nemochonk_group31::Cut::Kernel);
+}
+
+#[test]
+#[ignore = "a clock: opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file; run it alone"]
+fn nemochonk_nano_q3_k_xl_prompt_clock() {
+    nemochonk_group31::prompt_clock(&nemochonk_group31::Q3_K_XL, nemochonk_group31::Cut::Served);
+}
+
+#[test]
+#[ignore = "a profile: opens the Metal device and loads the 50 GB NemoChonk Nano UD-Q3_K_XL file; run it alone"]
+fn nemochonk_nano_q3_k_xl_prompt_profile_by_kernel() {
+    nemochonk_group31::prompt_clock(&nemochonk_group31::Q3_K_XL, nemochonk_group31::Cut::Kernel);
+}
+
+#[test]
+#[ignore = "a clock: opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file; run it alone"]
+fn nemochonk_nano_iq2_xxs_prompt_clock() {
+    nemochonk_group31::prompt_clock(&nemochonk_group31::IQ2_XXS, nemochonk_group31::Cut::Served);
+}
+
+#[test]
+#[ignore = "a profile: opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file; run it alone"]
+fn nemochonk_nano_iq2_xxs_prompt_profile_by_kernel() {
+    nemochonk_group31::prompt_clock(&nemochonk_group31::IQ2_XXS, nemochonk_group31::Cut::Kernel);
+}
+
+#[test]
+#[ignore = "a profile: opens the Metal device and loads the 27 GB NemoChonk Nano UD-IQ2_XXS file; run it alone"]
+fn nemochonk_nano_iq2_xxs_prompt_profile_by_step() {
+    nemochonk_group31::prompt_clock(&nemochonk_group31::IQ2_XXS, nemochonk_group31::Cut::Step);
 }
 
 mod dspine_draft;
