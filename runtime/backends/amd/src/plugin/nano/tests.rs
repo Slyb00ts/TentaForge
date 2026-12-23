@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::*;
+use crate::kernels::nemochonk::host_tests::{made_quote, made_quote_without_units};
 use tenta_core_types::encoding_code::PLAN_MXFP4;
 
 const R9700: u32 = crate::discovery::R9700_GFX_TARGET_VERSION;
@@ -20,7 +21,7 @@ fn policy() -> Policy {
         kv_in_host: 0,
         seats: 1,
         seats_reserved: 0,
-        selected_context: SEAT_POSITIONS as u64,
+        selected_context: WINDOW as u64,
         prefill_chunk_tokens: 256,
     }
 }
@@ -40,7 +41,7 @@ pub(in crate::plugin) fn plan_with(more: &[Role]) -> Vec<Role> {
     [&pair, more].concat()
 }
 
-/// One seat of 1 to 2,048 positions on the cards, and nothing else.
+/// One seat of the model's window at most on the cards, and nothing else.
 #[test]
 fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
     type Change = fn(&mut Policy);
@@ -59,7 +60,10 @@ fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
     let refused: [(Change, &str); 6] = [
         (|policy| policy.seats = 2, "2 seats"),
         (|policy| policy.selected_context = 0, "0 positions"),
-        (|policy| policy.selected_context = 2049, "2049 positions"),
+        (
+            |policy| policy.selected_context = WINDOW as u64 + 1,
+            "1048577 positions",
+        ),
         (|policy| policy.kv_in_host = 1, "host memory"),
         (
             |policy| policy.pool_kind = Policy::POOL_FIT_DEVICE,
@@ -247,6 +251,54 @@ fn a_seat_and_a_cards_room_are_counted_in_full() {
         assert_eq!(card_room(free, promised, runner), 0);
     }
     assert_eq!(card_room(DRIVER_HEADROOM_BYTES - 1, 0, 0), 0);
+}
+
+/// A seat is as long as the budgets of both cards hold, whichever is the shorter one, and as asked where they hold that.
+#[test]
+fn a_seat_is_as_long_as_the_budgets_hold() {
+    let price = |positions| Ok(made_quote(positions as usize));
+    let charged = |positions: u64| {
+        let cards = made_quote(positions as usize).cards().unwrap();
+        cards.iter().map(seat_charge).collect::<Vec<_>>()
+    };
+    let window = WINDOW as u64;
+    let long = |asked, left: &[u64]| longest_seat(asked, left, price).unwrap().window();
+    for asked in [1, 255, 256, 257, 2048, 262_144, window] {
+        assert_eq!(long(asked, &charged(asked)), asked);
+        assert_eq!(long(asked, &[u64::MAX; 2]), asked);
+    }
+    for (rank, least) in [(0, 200_000), (1, 100_000), (1, 700_001)] {
+        let mut left = [u64::MAX; 2];
+        left[rank] = charged(least)[rank];
+        let held = long(window, &left);
+        assert!(held % 256 == 0 && held + 256 > least, "{held} for {least}");
+        assert!(charged(held)[rank] <= left[rank] && charged(held + 256)[rank] > left[rank]);
+        // The seat is no longer than asked, and a budget of nothing leaves one step, which the grant then refuses.
+        assert_eq!(long(1000, &left), 1000);
+    }
+    assert_eq!(long(window, &[0, u64::MAX]), 256);
+}
+
+/// A seat stops before the window that would change how the target lies on the cards, and the refusal of the shortest
+/// one is the load's.
+#[test]
+fn a_longer_window_changes_nothing_but_the_seat() {
+    let tight = |positions: u64| {
+        if positions > 50_000 {
+            return Err(unanswered("no room"));
+        }
+        Ok(made_quote(positions as usize))
+    };
+    let held = longest_seat(WINDOW as u64, &[u64::MAX; 2], tight).unwrap();
+    assert_eq!(held.window(), 49_920);
+    let refusal = longest_seat(WINDOW as u64, &[u64::MAX; 2], |_| {
+        Err(unanswered("no room"))
+    });
+    assert!(refusal.unwrap_err().to_string().contains("no room"));
+    let exact = made_quote_without_units(4096);
+    assert!(
+        !exact.arranged_as(&made_quote(4096)) && made_quote(256).arranged_as(&made_quote(4096))
+    );
 }
 
 /// A run goes on where the seat stands or starts again at zero.

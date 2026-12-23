@@ -7,8 +7,7 @@
 use super::executor;
 use super::nano::tests::plan_with;
 use super::vision_card_tests::{Host, Resident};
-use crate::kernels::nemochonk::SEAT_POSITIONS;
-use crate::kernels::nemochonk::device_tests::{ANSWERS, digest, story};
+use crate::kernels::nemochonk::device_tests::{ANSWERS, SEAT, digest, story};
 use std::time::Instant;
 use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
@@ -44,7 +43,7 @@ fn load(
     host.try_load_spanning(
         produced.manifest(),
         &snapshot,
-        SEAT_POSITIONS as u64,
+        SEAT as u64,
         snapshot.shape.vocabulary * 4,
         1,
         WORD as u64,
@@ -85,7 +84,7 @@ fn placements(
     let manifest = ArtifactRepr::of(address(&content), &encoded);
     let named = produced.metadata_address().expect("the metadata's address");
     let metadata = ArtifactRepr::of(address(&named), produced.metadata());
-    let window = SEAT_POSITIONS as u64;
+    let window = SEAT as u64;
     let plan = SliceRepr {
         ptr: plan.as_ptr(),
         len: plan.len(),
@@ -257,7 +256,7 @@ fn the_pair_answers_through_the_plugins_words() {
         "{working} for {}",
         ledger.working
     );
-    let blocks = SEAT_POSITIONS as u64 / block.block_positions * block.cache_layers;
+    let blocks = SEAT as u64 / block.block_positions * block.cache_layers;
     let cache = ranks.iter().map(|rank| rank.cache_bytes_per_block * blocks);
     let state = tenta_tensor_parallel::nemochonk::NanoGdpLayout::for_ranks(2).expect("two shares");
     let state = state.iter().flat_map(|share| share.lengths());
@@ -279,13 +278,13 @@ fn the_pair_answers_through_the_plugins_words() {
     }
 
     let vocabulary = tenta_core_types::ModelShape::nemochonk_nano().vocabulary;
-    let window = SEAT_POSITIONS as u64;
+    let window = SEAT as u64;
     // A host promises the window and a prompt's padding beside it when it warms the pool.
     let promise = host.adapter.reserve_seat(&seat, window + 256);
     assert_eq!(promise.expect("the window is promised").granted, 1);
     for (length, known) in ANSWERS {
         let ids = story(length);
-        for word in [WORD, SEAT_POSITIONS] {
+        for word in [WORD, SEAT] {
             host.fresh_seat(&pair, 0, window);
             let clock = Instant::now();
             let row = host.prompt(&pair, 0, &ids, word, vocabulary);

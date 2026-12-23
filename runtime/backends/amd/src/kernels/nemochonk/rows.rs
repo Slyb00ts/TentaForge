@@ -1,6 +1,6 @@
 // =============================================================================
 // File: rows.rs
-// Description: The packets of a NemoChonk prompt block between its products: the residual streams, the experts' reduction, the dots of the decays, and the attention of a row with its fold over the cards.
+// Description: The packets of a NemoChonk prompt block between its products: the residual streams, the experts' reduction, the dots of the decays, and the fold of an attended row over the cards.
 // Example: plan.push(Visit { rows, change, reads, .. }.packet()?);
 // =============================================================================
 
@@ -8,7 +8,7 @@
 //! same rounding, so a row has the bits it has there. No row reads another one.
 
 use super::matrix::low_high;
-use super::plan::PARTIAL_HEADS;
+use super::sparse::HEADS;
 use super::{LATENT_WORDS, QUERY_WORDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, Program};
 use std::io;
@@ -21,7 +21,7 @@ pub(super) const READ_BEHIND: usize = 16 * 1024;
 pub(super) const VISIT_WORDS: usize = 9 + 3 + 3 + 3;
 
 /// `2^(i / 32)` in binary64 less its share `i << 47` of the exponent: the table of the C library's `exp2f`, by which the
-/// tiles of an attended row are weighed.
+/// cards of an attended row are weighed.
 pub(super) const POWERS: [u64; 32] = [
     0x3ff0_0000_0000_0000,
     0x3fef_d9b0_d315_8574,
@@ -175,33 +175,7 @@ pub(super) struct ExpertSums {
 
 impl ExpertSums {
     pub(super) const ROW_BYTES: usize = QUERY_WORDS * 4;
-    pub(super) const MARK_BYTES: usize = PARTIAL_HEADS * 8;
-}
-
-/// The attention of `count` rows over one card's stored positions. `seen` holds how many of them each row sees, and
-/// `powers` the table [`POWERS`].
-#[allow(clippy::similar_names)]
-pub(super) fn attended(
-    queries: u64,
-    (keys, values): (u64, u64),
-    seen: u64,
-    to: ExpertSums,
-    powers: u64,
-    count: usize,
-) -> io::Result<Dispatch> {
-    packet(
-        Program::NanoRowsAttend,
-        count * PARTIAL_HEADS,
-        vec![
-            (0x00, queries),
-            (0x08, keys),
-            (0x10, values),
-            (0x18, seen),
-            (0x20, to.values),
-            (0x28, to.marks),
-            (0x30, powers),
-        ],
-    )
+    pub(super) const MARK_BYTES: usize = HEADS * 8;
 }
 
 /// The heads of `count` rows from what one or two cards left.
@@ -218,7 +192,7 @@ pub(super) fn folded(
     });
     packet(
         Program::NanoRowsFold,
-        count * PARTIAL_HEADS,
+        count * HEADS,
         vec![
             (0x00, first.values),
             (0x08, first.marks),

@@ -20,7 +20,8 @@ kernel-forge --emit <kernel> <asm-directory> <emitter-directory> <module>\nkerne
 Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, rotary-imrope,
          head-norm-rotary, conv-causal, nano-delta, nano-product, nano-product-tiles,
          nano-expert-tiles, nano-wide-tiles, nano-int8-{quantize,q8,q8-up,mxfp4,mxfp4-up},
-         nano-rows-{visit,combine,mix,attend,fold}, delta-rule,
+         nano-rows-{visit,combine,mix,fold}, delta-rule,
+         nano-sparse-{norm,turn,scores,select,dots,shares,sums},
          attention-wide, attention-wide-tiled, attention-wide-rows, attention-flash,
          attention-decode-fused, attention-decode-rows, gemm-q4, gemm-q6,
          gemm-q8, gemm-nvfp4, a -t1 variant of each matrix product for a single-token step,
@@ -527,13 +528,35 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "nano_rows_combine_gfx1201_v1.s",
         ),
         "nano-rows-mix" => (kernels::nano_recurrent::mix(), "nano_rows_mix_gfx1201_v1.s"),
-        "nano-rows-attend" => (
-            kernels::nano_rows::attend(),
-            "nano_rows_attend_gfx1201_v1.s",
-        ),
         "nano-rows-fold" => (kernels::nano_rows::fold(), "nano_rows_fold_gfx1201_v1.s"),
-        "nano-index" => (kernels::nano_index::write(), "nano_index_gfx1201_v1.s"),
-        "nano-partial" => (kernels::nano_partial::write(), "nano_partial_gfx1201_v1.s"),
+        "nano-sparse-norm" => (
+            kernels::nano_sparse::norm(),
+            "nano_sparse_norm_gfx1201_v1.s",
+        ),
+        "nano-sparse-turn" => (
+            kernels::nano_sparse::turn(),
+            "nano_sparse_turn_gfx1201_v1.s",
+        ),
+        "nano-sparse-scores" => (
+            kernels::nano_sparse::scores(),
+            "nano_sparse_scores_gfx1201_v1.s",
+        ),
+        "nano-sparse-select" => (
+            kernels::nano_sparse::select(),
+            "nano_sparse_select_gfx1201_v1.s",
+        ),
+        "nano-sparse-dots" => (
+            kernels::nano_sparse::dots(),
+            "nano_sparse_dots_gfx1201_v1.s",
+        ),
+        "nano-sparse-shares" => (
+            kernels::nano_sparse::shares(),
+            "nano_sparse_shares_gfx1201_v1.s",
+        ),
+        "nano-sparse-sums" => (
+            kernels::nano_sparse::sums(),
+            "nano_sparse_sums_gfx1201_v1.s",
+        ),
         "nano-product" => (kernels::nano_product::write(), "nano_product_gfx1201_v1.s"),
         "nano-product-tiles" => (
             kernels::nano_product_tiles::write(),
@@ -1735,10 +1758,14 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-rows-visit", "nano_rows_visit"),
     ("nano-rows-combine", "nano_rows_combine"),
     ("nano-rows-mix", "nano_rows_mix"),
-    ("nano-rows-attend", "nano_rows_attend"),
     ("nano-rows-fold", "nano_rows_fold"),
-    ("nano-index", "nano_index"),
-    ("nano-partial", "nano_partial"),
+    ("nano-sparse-norm", "nano_sparse_norm"),
+    ("nano-sparse-turn", "nano_sparse_turn"),
+    ("nano-sparse-scores", "nano_sparse_scores"),
+    ("nano-sparse-select", "nano_sparse_select"),
+    ("nano-sparse-dots", "nano_sparse_dots"),
+    ("nano-sparse-shares", "nano_sparse_shares"),
+    ("nano-sparse-sums", "nano_sparse_sums"),
     ("nano-product", "nano_product"),
     ("nano-product-tiles", "nano_product_tiles"),
     ("nano-expert-tiles", "nano_expert_tiles"),
@@ -4070,6 +4097,23 @@ struct HostConstant {
 
 fn host_constants() -> Vec<HostConstant> {
     vec![
+        // **NemoChonk Nano's sparse attention**: the positions a row chooses, a head's columns of the index and the listed
+        // positions of one chain of a sum, which the backend sizes its planes and grids by.
+        HostConstant {
+            generated: kernels::nano_sparse::NANO_CHOSEN_POSITIONS as u64,
+            host: "backends/amd/src/kernels/nemochonk/sparse.rs",
+            constant: "NANO_CHOSEN_POSITIONS",
+        },
+        HostConstant {
+            generated: kernels::nano_sparse::NANO_INDEX_COLUMNS as u64,
+            host: "backends/amd/src/kernels/nemochonk/sparse.rs",
+            constant: "NANO_INDEX_COLUMNS",
+        },
+        HostConstant {
+            generated: kernels::nano_sparse::NANO_SUM_RUN as u64,
+            host: "backends/amd/src/kernels/nemochonk/sparse.rs",
+            constant: "NANO_SUM_RUN",
+        },
         // **The routed experts' one-row forms** (the decode fusion series): the rows a workgroup answers, which the
         // host divides a plane by for the grid.
         HostConstant {
@@ -6594,7 +6638,7 @@ fn highest_vector_register(text: &str) -> u32 {
 
 /// **Whether a source moves vector registers by `m0` and does not say how far.** Such a move names its first register
 /// only, so [`highest_vector_register`] would stop there and the module would be handed fewer registers than it writes:
-/// `nano_rows_attend` answered another text at 1,024 tokens, and no error rose. The source states the reach as
+/// NemoChonk Nano's attention answered another text at 1,024 tokens so (2026-12-23), and no error rose. The source states the reach as
 /// `m0 reaches v[first:last]`, which the walk reads as it reads any other range.
 fn hides_its_reach(text: &str) -> bool {
     text.contains("v_movrel") && !text.contains("m0 reaches v[")

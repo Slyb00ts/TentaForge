@@ -13,26 +13,28 @@
 //! - Every packet that does not follow from the token is built once, at the load ([`Lone`]).
 //! - The shared pair runs on the card whose experts end first, and two cards share the readout where the second one had
 //!   room for its rows of it.
-//! - Results go straight to host memory. Only the attention's partials, which the program stores in small strided
-//!   pieces, wait in card memory for one copy.
+//! - Results go straight to host memory. Only the attention's sums, which the program stores in small strided pieces,
+//!   and the lists of chosen positions wait in card memory for one copy.
 //!
 //! A card runs one plan at a time. Its inputs and results are accessible to the host only when the card is idle.
 //! Different cards may run concurrently.
 
-use super::host::{finite, fold_row};
+use super::host::{Attended, finite, fold_row, turned_row};
 use super::plan::{
-    BlockBuffers, DELTA_WORDS, HEAD_RECORD, HEAD_WORDS, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS,
-    PARTIAL_HEADS, PARTIAL_POSITIONS, Product, ProductMatrix, ProductPair, RESULT_WORDS,
-    RecurrentHome, RecurrentStages, Sheet, Stages, copied_quads, kept, landed, lone_product,
-    narrow_products, partial_stage, partial_words, past, recurrent_stages,
+    BlockBuffers, DELTA_WORDS, FAULT, HEAD_WORDS, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS, Product,
+    ProductMatrix, ProductPair, RESULT_WORDS, RecurrentHome, RecurrentStages, Sheet, Stages,
+    copied_quads, kept, landed, lone_product, narrow_products, past, recurrent_stages,
+};
+use super::sparse::{
+    self, INDEX_WORDS, LedPlanes, ListedAttention, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS,
+    attended_words, listed_at,
 };
 use super::target::{
     EmbeddingRows, ExpertLayer, Forward, NO_NUMBER, RecurrentLayer, SparseLayer, TargetLayer,
     TokenMixer, Vectors, vector,
 };
 use super::{
-    GATES, LATENT_WORDS, NANO, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS, other,
-    refused,
+    GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS, refused,
 };
 use crate::kernels::program::Dispatch;
 use std::borrow::Cow;
@@ -40,10 +42,9 @@ use std::io;
 use std::ops::Range;
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 use tenta_schedule::nemochonk::{expert_route, normalized_latent, read_streams, write_streams};
-use tenta_tensor_parallel::nemochonk::target_sparse_row;
 use tenta_tensor_parallel::partition::slice_positions;
 
-// The words of a card's input behind the positions. The partials read their query at the first one.
+// The words of a card's input behind the positions. The attention reads its query at the first one.
 const QUERY_AT: usize = 0;
 const ROW: usize = QUERY_AT + QUERY_WORDS;
 const SHORTCUT: usize = ROW + STREAM_WORDS;
@@ -53,16 +54,18 @@ const PAIR: usize = LATENT + LATENT_WORDS;
 const REDUCED: usize = PAIR + STREAM_WORDS;
 const HEADS: usize = REDUCED + LATENT_WORDS;
 const HIDDEN: usize = HEADS + QUERY_WORDS;
+/// The normed row a sparse layer's index is asked with.
+const ASKING: usize = HIDDEN + STREAM_WORDS;
 /// The input words of a step, behind the positions.
-pub(super) const STEP_INPUT: usize = HIDDEN + STREAM_WORDS;
-const _: () = assert!(SEAT_POSITIONS + STEP_INPUT <= INPUT_WORDS);
+pub(super) const STEP_INPUT: usize = ASKING + STREAM_WORDS;
+const _: () = assert!(NANO_CHOSEN_POSITIONS + STEP_INPUT <= INPUT_WORDS);
 
 /// Words of a sparse layer's first products: a query, a key, a value and an index row.
 const PROJECTED: usize = QUERY_WORDS + 256 + 256 + 128;
 /// Words of a stored embedding row, at most: 3,072 in binary32.
 const STORED_WORDS: usize = STREAM_WORDS;
 
-// The words of a card's results, in host memory. Those of the partials are the same ones in card memory.
+// The words of a card's results, in host memory. Those of the attention are the same ones in card memory.
 /// The attention's update, and before it a sparse layer's first products.
 const ANSWER: usize = 0;
 /// The router's scores, then the latent row.
@@ -75,14 +78,18 @@ const WIDE: usize = PAIRED + STREAM_WORDS;
 /// What the last packet of a plan writes when it only waits for the others.
 const CLOSING: usize = WIDE + STREAM_WORDS;
 const STORED: usize = CLOSING + 16;
-const PARTIALS: usize = STORED + STORED_WORDS;
-const LOGITS: usize = PARTIALS + SEAT_POSITIONS / PARTIAL_POSITIONS * PARTIAL_HEADS * HEAD_RECORD;
+/// The index's query and the weights of its heads.
+const SOUGHT: usize = STORED + STORED_WORDS;
+const SOUGHT_WORDS: usize = INDEX_WORDS + NANO_INDEX_HEADS;
+/// What a card leaves of the attention, and before it the second one's choice of positions.
+const SUMS: usize = SOUGHT + SOUGHT_WORDS.next_multiple_of(16);
+const LOGITS: usize = SUMS + attended_words(1, ListedAttention::parts(NANO_CHOSEN_POSITIONS));
 /// The result words of a step.
 pub(super) const STEP_RESULTS: usize = LOGITS + NANO.vocabulary;
 const _: () = assert!(STEP_RESULTS <= RESULT_WORDS);
 
 /// The activations of a step: ten experts and the shared pair. A dense pair uses the same words alone.
-pub(super) const STEP_HIDDEN: usize = (GATES + 1) * PAIR_WORDS;
+const STEP_HIDDEN: usize = (GATES + 1) * PAIR_WORDS;
 const _: () = assert!(STEP_HIDDEN <= HIDDEN_WORDS && NANO.feed_forward <= STEP_HIDDEN);
 
 /// How many experts another card finishes before the first one has finished the attention ahead of its own.
@@ -105,10 +112,26 @@ pub(super) struct Desk {
 
 impl Desk {
     fn input(&self, word: usize) -> u64 {
-        past(self.buffers.input, SEAT_POSITIONS + word)
+        past(self.buffers.input, NANO_CHOSEN_POSITIONS + word)
     }
     fn host(&self, word: usize) -> u64 {
         past(self.host, word)
+    }
+    /// The planes of the attention, whose results wait in card memory.
+    fn attending(&self) -> LedPlanes {
+        LedPlanes(BlockBuffers {
+            results: past(self.buffers.results, SUMS),
+            ..self.buffers
+        })
+    }
+    /// The packets that leave `words` words of such results, and their copy for the host.
+    fn summed(
+        &self,
+        (stages, words): (Stages, usize),
+    ) -> io::Result<(Vec<Dispatch>, Range<usize>)> {
+        let from = self.attending().0.results;
+        let plan = landed(stages, self.host(SUMS), from, words)?;
+        Ok((plan, SUMS..SUMS + words))
     }
     fn lone(&self, matrix: ProductMatrix, input: u64, output: u64) -> io::Result<Dispatch> {
         let product = Product {
@@ -158,10 +181,17 @@ struct RecurrentTurn {
     output: Option<Vec<Dispatch>>,
 }
 
+/// The plans of a sparse layer.
+struct SparseTurn {
+    /// The products over the residual row and the router, then the same with the ones that ask the index.
+    front: Vec<Dispatch>,
+    asking: Vec<Dispatch>,
+    output: Vec<Dispatch>,
+}
+
 enum Front {
     Recurrent(RecurrentTurn),
-    /// The products over the residual row, and the output product.
-    Sparse([Vec<Dispatch>; 2]),
+    Sparse(SparseTurn),
 }
 
 enum Rear {
@@ -307,9 +337,9 @@ impl Builder<'_> {
             output,
         })
     }
-    fn sparse(&self, layer: &SparseLayer, forward: &Forward) -> io::Result<[Vec<Dispatch>; 2]> {
+    fn sparse(&self, layer: &SparseLayer, forward: &Forward) -> io::Result<SparseTurn> {
         let desk = self.desk(0)?;
-        let mut stage = Vec::with_capacity(layer.inputs.len() + 2);
+        let mut stage = Vec::with_capacity(layer.inputs.len() + 4);
         let mut word = ANSWER;
         for matrix in layer.inputs {
             stage.push(desk.lone(matrix, desk.input(ROW), desk.host(word))?);
@@ -319,8 +349,16 @@ impl Builder<'_> {
             return Err(refused("a sparse layer projects another row"));
         }
         stage.extend(self.router(forward)?);
+        let mut asking = stage.clone();
+        let weights = desk.host(SOUGHT + INDEX_WORDS);
+        asking.push(desk.lone(layer.asked, desk.input(ASKING), desk.host(SOUGHT))?);
+        asking.push(desk.lone(layer.weights, desk.input(ROW), weights)?);
         let output = desk.lone(layer.output, desk.input(HEADS), desk.host(ANSWER))?;
-        Ok([desk.closed(vec![stage])?, desk.closed(vec![vec![output]])?])
+        Ok(SparseTurn {
+            front: desk.closed(vec![stage])?,
+            asking: desk.closed(vec![asking])?,
+            output: desk.closed(vec![vec![output]])?,
+        })
     }
     fn rear(&self, forward: &Forward) -> io::Result<Rear> {
         let pair = |rank: usize, pair: &ProductPair, middle: usize| {
@@ -410,7 +448,7 @@ impl Lone {
                 Front::Recurrent(turn) => {
                     all.extend(turn.early.iter().chain(&turn.steps).chain(&turn.output));
                 }
-                Front::Sparse(plans) => all.extend(plans),
+                Front::Sparse(turn) => all.extend([&turn.front, &turn.asking, &turn.output]),
             }
             match &turn.rear {
                 Rear::None => {}
@@ -443,8 +481,18 @@ pub(super) trait Cards {
     fn write(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()>;
     /// Writes words of a card's recurrent planes.
     fn plane(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()>;
-    /// Stores a position's key, value and index codes as the card's row `local`.
-    fn store(&mut self, rank: usize, local: usize, codes: &[u8; 640]) -> io::Result<()>;
+    /// Writes words of a card's activations.
+    fn note(&mut self, rank: usize, word: usize, words: &[u32]) -> io::Result<()>;
+    /// Stores the codes of a position of a seat of so many: the key and the value on their card, the index row on the
+    /// last one.
+    fn keep(
+        &mut self,
+        layer: &SparseLayer,
+        seat: (usize, usize),
+        codes: &[u8; 640],
+    ) -> io::Result<()>;
+    /// Whether a choice on a card met a score that is no number.
+    fn faulted(&mut self, rank: usize) -> io::Result<bool>;
     fn submit(&mut self, rank: usize, plan: &[Dispatch]) -> io::Result<()>;
     /// Returns once the plan in flight on a card has completed or failed.
     fn land(&mut self, rank: usize, plan: &[Dispatch]) -> io::Result<()>;
@@ -777,61 +825,119 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
         Ok(Some(picked))
     }
 
-    /// The sparse attention: the position is stored, then each card reads its part of the positions up to it.
+    /// The positions the row attends to, on the last card, which has the index. Its own list stays there, and the first
+    /// card gets its one from the host. The cards are idle.
+    fn choose(&mut self, layer: &SparseLayer, sought: &[f32], visible: usize) -> io::Result<()> {
+        let [_, far] = self.model.lone.desks.as_slice() else {
+            return Err(refused("a choice of positions off a pair of cards"));
+        };
+        let (query, weights) = sought.split_at(INDEX_WORDS);
+        let mut turned = [0.; INDEX_WORDS];
+        turned_row(query, NANO_INDEX_HEADS, &mut turned)
+            .ok_or_else(|| refused("the index is asked with a row of another width"))?;
+        let last = PAIR_CARDS - 1;
+        let [seen, shares, sought] = LedPlanes::asked(0);
+        let bits = |row: &[f32]| row.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
+        self.cards.note(last, seen, &[visible as u32])?;
+        self.cards.note(last, shares, &bits(weights))?;
+        self.cards.note(last, sought, &bits(&turned))?;
+        let choice = far
+            .attending()
+            .choice(layer.index, 0..1, visible, far.host(FAULT))?;
+        let (plan, words) = far.summed(choice)?;
+        self.send(last, &[], plan)?;
+        self.idle(last)?;
+        if self.cards.faulted(last)? {
+            return Err(refused("the index scores a position with no number"));
+        }
+        let chosen = bits(self.cards.results(&[0..0, words])?[last]);
+        let count = chosen[0] as usize;
+        let list = chosen
+            .get(listed_at(1)..listed_at(1) + count)
+            .ok_or_else(|| refused("a list of too many positions"))?;
+        let [lists, counts] = LedPlanes::lists(0);
+        self.cards.note(0, counts, &chosen[..1])?;
+        if count > 0 {
+            self.cards.note(0, lists, list)?;
+        }
+        Ok(())
+    }
+
+    /// The sparse attention: the position is stored, then each card reads its part of the positions up to it, or of those
+    /// the index chose.
     fn sparse(
         &mut self,
-        [front, output]: &'a [Vec<Dispatch>; 2],
+        turn: &'a SparseTurn,
         layer: &SparseLayer,
         rows: &[(usize, &[f32])],
         routed: Option<&ExpertLayer>,
     ) -> io::Result<(Vec<f32>, Option<Picked>)> {
         let ranks = self.flights.len();
-        self.send(0, rows, front)?;
+        let visible = self.seat.0 + 1;
+        let chosen = visible > NANO_CHOSEN_POSITIONS;
+        let mut asking = [0.; STREAM_WORDS];
+        let mut inputs = rows.to_vec();
+        if chosen {
+            rows.first()
+                .and_then(|(_, x)| layer.asking.normed(x, &mut asking))
+                .ok_or_else(|| refused("a row the index is asked with is no number"))?;
+            inputs.push((ASKING, &asking));
+        }
+        self.send(0, &inputs, if chosen { &turn.asking } else { &turn.front })?;
         self.idle(0)?;
         let projected = self.row(0, ANSWER, PROJECTED)?;
-        let (query, rest) = projected.split_at(QUERY_WORDS);
+        let (row, rest) = projected.split_at(QUERY_WORDS);
+        let mut query = vec![0.; QUERY_WORDS];
+        turned_row(row, sparse::HEADS, &mut query)
+            .ok_or_else(|| refused("a query of another width"))?;
         let codes = layer
             .norm
             .stored_row(&rest[..256], &rest[256..512], &rest[512..])
             .ok_or_else(|| refused("a cache row is no number"))?;
-        let query = query.to_vec();
-        let (position, positions) = self.seat;
-        let (owner, local) =
-            target_sparse_row(layer.id, position, positions, ranks).map_err(other)?;
-        self.idle(owner)?;
-        self.cards.store(owner, local, &codes)?;
-        let visible = position + 1;
+        for rank in 1..ranks {
+            self.idle(rank)?;
+        }
+        self.cards.keep(layer, self.seat, &codes)?;
+        if chosen {
+            let sought = self.row(0, SOUGHT, SOUGHT_WORDS)?.to_vec();
+            self.choose(layer, &sought, visible)?;
+        }
         let mut spans = Vec::with_capacity(ranks);
         for rank in 0..ranks {
-            let words = partial_words(rank, ranks, visible);
-            spans.push(PARTIALS..PARTIALS + words);
-            if words == 0 {
+            let own = slice_positions(visible, rank, ranks);
+            if own == 0 {
+                spans.push(SUMS..SUMS);
                 continue;
+            }
+            if !chosen {
+                let [_, counts] = LedPlanes::lists(0);
+                self.cards.note(rank, counts, &[own as u32])?;
             }
             let home = layer.homes.get(rank).copied().flatten();
             let home = home.ok_or_else(|| refused("a position on no card"))?;
             let desk = self.model.lone.desks[rank];
-            let buffers = BlockBuffers {
-                results: past(desk.buffers.results, PARTIALS),
-                ..desk.buffers
-            };
-            let stage = partial_stage((rank, ranks), buffers, home, &[(visible, 0)])?;
-            let plan = landed(vec![stage], desk.host(PARTIALS), buffers.results, words)?;
+            let attention =
+                desk.attending()
+                    .attention(home, 1, own.min(NANO_CHOSEN_POSITIONS), chosen)?;
+            let (plan, words) = desk.summed(attention)?;
             self.send(rank, &[(QUERY_AT, &query)], plan)?;
+            spans.push(words);
         }
-        // Finish each result buffer before borrowing the partials. Start
+        // Finish each result buffer before borrowing the sums. Start
         // experts on the other cards as soon as the fold releases the rows.
         for rank in 0..ranks {
             self.idle(rank)?;
         }
         let raw = self.cards.results(&spans)?;
-        let parts = raw.iter().enumerate();
-        let parts = parts.map(|(rank, &raw)| (slice_positions(visible, rank, ranks), raw));
+        let parts = raw.iter().filter(|words| !words.is_empty());
+        let parts = parts.map(|words| Attended::of(words));
         let mut heads = vec![0.; QUERY_WORDS];
-        fold_row(&parts.collect::<Vec<_>>(), &mut heads)
-            .ok_or_else(|| refused("the attention partials are malformed"))?;
+        parts
+            .collect::<Option<Vec<_>>>()
+            .and_then(|parts| fold_row(&parts, &mut heads))
+            .ok_or_else(|| refused("the attention of a card is malformed"))?;
         let picked = self.ahead(routed)?;
-        self.send(0, &[(HEADS, &heads)], output)?;
+        self.send(0, &[(HEADS, &heads)], &turn.output)?;
         self.idle(0)?;
         Ok((self.row(0, ANSWER, STREAM_WORDS)?.to_vec(), picked))
     }

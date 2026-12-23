@@ -64,6 +64,9 @@ pub const QSA_INDEX_SCORES_THREADS: u16 = 256;
 pub const QSA_INDEX_SCORES_GROUP_SEGMENT: u32 = 0;
 pub const QSA_INDEX_SELECT_THREADS: u16 = 1_024;
 pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 4_480;
+/// Threads and workgroup-local bytes of `nano_sparse_select`: seven histograms, then what each of its waves keeps.
+pub const NANO_SPARSE_SELECT_THREADS: u16 = 512;
+pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 8_192;
 /// The most complete blocks a row's selection ranks (a word of 32 a thread): a window of 131,072 positions.
 pub const QSA_SELECT_MOST_BLOCKS: u32 = 32_768;
 /// **The gather into the half-precision tile and the combine**: `PrefillHalf`'s workgroup, and two
@@ -191,7 +194,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 200 * 65_536; // Includes the Nano programs, 355 slots.
+pub const CODE_BYTES: u64 = 202 * 65_536; // Includes the Nano programs, 359 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -279,52 +282,6 @@ pub struct Dispatch {
     pub barrier: bool,
     /// Byte offset and value of every argument word the program reads.
     pub arguments: Vec<(usize, u64)>,
-}
-
-impl Dispatch {
-    /// Build one wave per head and per group of up to 32 selected rows.
-    /// Each pair gives a GPU address and available bytes, in key, value,
-    /// query, selected row and output order. Keep the buffers live through
-    /// completion. Skip empty ranks and reject nonfinite summaries.
-    pub fn nano_partial(
-        count: u32,
-        capacity: u32,
-        half: bool,
-        spans: [(u64, u64); 5],
-    ) -> Option<Self> {
-        if !(1..=1 << 20).contains(&capacity) || !(1..=capacity.min(2048)).contains(&count) {
-            return None;
-        }
-        let plane = u64::from(capacity) * if half { 512 } else { 256 };
-        let workgroups = count.div_ceil(32) * 16;
-        let sizes = [
-            plane,
-            plane,
-            16 * 256 * 4,
-            u64::from(count) * 4,
-            u64::from(workgroups) * 258 * 4,
-        ];
-        let mut arguments = Vec::with_capacity(7);
-        let mut ends = [0; 5];
-        for (i, ((address, available), need)) in spans.into_iter().zip(sizes).enumerate() {
-            if address == 0 || !address.is_multiple_of(4) || available < need {
-                return None;
-            }
-            ends[i] = address.checked_add(need)?;
-            if i == 4 && (0..4).any(|j| address < ends[j] && spans[j].0 < ends[i]) {
-                return None;
-            }
-            arguments.push((8 * i, address));
-        }
-        arguments.push((40, u64::from(count) | (u64::from(capacity) << 32)));
-        arguments.push((48, u64::from(half)));
-        Some(Self {
-            program: Program::NanoPartial,
-            workgroups,
-            barrier: true,
-            arguments,
-        })
-    }
 }
 
 /// **How many entries past a row's last mapped block AMD's attention reads in a block table** (the bound
@@ -1157,8 +1114,6 @@ pub enum Program {
     /// One wave per value and local Nano GDP head.
     NanoDelta,
     NanoProduct,
-    NanoPartial,
-    NanoIndex,
     /// `NanoProduct` for four matrix rows and eight token rows a wave, over a table of tiles. A
     /// result has the bits `NanoProduct` gives for its row alone.
     NanoProductTiles,
@@ -1182,15 +1137,27 @@ pub enum Program {
     NanoRowsCombine,
     /// The causal convolution of a recurrent layer's projected rows, and the unit norm of its queries and keys.
     NanoRowsMix,
-    /// One head of an attention row over a card's E4M3 positions, folded over its tiles.
-    NanoRowsAttend,
     /// One head of an attention row folded over the cards.
     NanoRowsFold,
+    /// The norm of a residual row in front of the index's query matrix.
+    NanoSparseNorm,
+    /// Rows of query heads with the heads of a column together.
+    NanoSparseTurn,
+    /// The index scores of 128 positions for two rows a wave, as sorted words.
+    NanoSparseScores,
+    /// The 2,048 visible positions of a row with the largest scores, as a list for each of two cards.
+    NanoSparseSelect,
+    /// The dots of a row's sixteen heads with 64 listed positions a wave.
+    NanoSparseDots,
+    /// The softmax weights of a row's listed positions, and each head's peak and mass.
+    NanoSparseShares,
+    /// The weighted sums of a row's listed values, 128 columns a wave.
+    NanoSparseSums,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 355;
+    pub const COUNT: usize = 359;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1538,8 +1505,6 @@ impl Program {
         Self::MoeCombine,
         Self::NanoDelta,
         Self::NanoProduct,
-        Self::NanoPartial,
-        Self::NanoIndex,
         Self::NanoProductTiles,
         Self::NanoExpertTiles,
         Self::NanoWideTiles,
@@ -1551,8 +1516,14 @@ impl Program {
         Self::NanoRowsVisit,
         Self::NanoRowsCombine,
         Self::NanoRowsMix,
-        Self::NanoRowsAttend,
         Self::NanoRowsFold,
+        Self::NanoSparseNorm,
+        Self::NanoSparseTurn,
+        Self::NanoSparseScores,
+        Self::NanoSparseSelect,
+        Self::NanoSparseDots,
+        Self::NanoSparseShares,
+        Self::NanoSparseSums,
     ];
 
     /// Where this program's descriptor sits.
@@ -1721,8 +1692,6 @@ impl Program {
             Self::ConvCausal => "emit_conv_causal",
             Self::NanoDelta => "emit_nano_delta",
             Self::NanoProduct => "emit_nano_product",
-            Self::NanoPartial => "emit_nano_partial",
-            Self::NanoIndex => "emit_nano_index",
             Self::NanoProductTiles => "emit_nano_product_tiles",
             Self::NanoExpertTiles => "emit_nano_expert_tiles",
             Self::NanoWideTiles => "emit_nano_wide_tiles",
@@ -1734,8 +1703,14 @@ impl Program {
             Self::NanoRowsVisit => "emit_nano_rows_visit",
             Self::NanoRowsCombine => "emit_nano_rows_combine",
             Self::NanoRowsMix => "emit_nano_rows_mix",
-            Self::NanoRowsAttend => "emit_nano_rows_attend",
             Self::NanoRowsFold => "emit_nano_rows_fold",
+            Self::NanoSparseNorm => "emit_nano_sparse_norm",
+            Self::NanoSparseTurn => "emit_nano_sparse_turn",
+            Self::NanoSparseScores => "emit_nano_sparse_scores",
+            Self::NanoSparseSelect => "emit_nano_sparse_select",
+            Self::NanoSparseDots => "emit_nano_sparse_dots",
+            Self::NanoSparseShares => "emit_nano_sparse_shares",
+            Self::NanoSparseSums => "emit_nano_sparse_sums",
             Self::DeltaRule => "emit_delta_rule",
             Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
@@ -2130,8 +2105,6 @@ impl Program {
             Self::ConvCausal => emitter.emit_conv_causal(),
             Self::NanoDelta => emitter.emit_nano_delta(),
             Self::NanoProduct => emitter.emit_nano_product(),
-            Self::NanoPartial => emitter.emit_nano_partial(),
-            Self::NanoIndex => emitter.emit_nano_index(),
             Self::NanoProductTiles => emitter.emit_nano_product_tiles(),
             Self::NanoExpertTiles => emitter.emit_nano_expert_tiles(),
             Self::NanoWideTiles => emitter.emit_nano_wide_tiles(),
@@ -2143,8 +2116,14 @@ impl Program {
             Self::NanoRowsVisit => emitter.emit_nano_rows_visit(),
             Self::NanoRowsCombine => emitter.emit_nano_rows_combine(),
             Self::NanoRowsMix => emitter.emit_nano_rows_mix(),
-            Self::NanoRowsAttend => emitter.emit_nano_rows_attend(),
             Self::NanoRowsFold => emitter.emit_nano_rows_fold(),
+            Self::NanoSparseNorm => emitter.emit_nano_sparse_norm(),
+            Self::NanoSparseTurn => emitter.emit_nano_sparse_turn(),
+            Self::NanoSparseScores => emitter.emit_nano_sparse_scores(),
+            Self::NanoSparseSelect => emitter.emit_nano_sparse_select(),
+            Self::NanoSparseDots => emitter.emit_nano_sparse_dots(),
+            Self::NanoSparseShares => emitter.emit_nano_sparse_shares(),
+            Self::NanoSparseSums => emitter.emit_nano_sparse_sums(),
             Self::DeltaRule => emitter.emit_delta_rule(),
             Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
@@ -2549,8 +2528,6 @@ impl Program {
             Self::ConvCausal => Some("conv_causal_gfx1201_v1.s"),
             Self::NanoDelta => Some("nano_delta_gfx1201_v1.s"),
             Self::NanoProduct => Some("nano_product_gfx1201_v1.s"),
-            Self::NanoPartial => Some("nano_partial_gfx1201_v1.s"),
-            Self::NanoIndex => Some("nano_index_gfx1201_v1.s"),
             Self::NanoProductTiles => Some("nano_product_tiles_gfx1201_v1.s"),
             Self::NanoExpertTiles => Some("nano_expert_tiles_gfx1201_v1.s"),
             Self::NanoWideTiles => Some("nano_wide_tiles_gfx1201_v1.s"),
@@ -2562,8 +2539,14 @@ impl Program {
             Self::NanoRowsVisit => Some("nano_rows_visit_gfx1201_v1.s"),
             Self::NanoRowsCombine => Some("nano_rows_combine_gfx1201_v1.s"),
             Self::NanoRowsMix => Some("nano_rows_mix_gfx1201_v1.s"),
-            Self::NanoRowsAttend => Some("nano_rows_attend_gfx1201_v1.s"),
             Self::NanoRowsFold => Some("nano_rows_fold_gfx1201_v1.s"),
+            Self::NanoSparseNorm => Some("nano_sparse_norm_gfx1201_v1.s"),
+            Self::NanoSparseTurn => Some("nano_sparse_turn_gfx1201_v1.s"),
+            Self::NanoSparseScores => Some("nano_sparse_scores_gfx1201_v1.s"),
+            Self::NanoSparseSelect => Some("nano_sparse_select_gfx1201_v1.s"),
+            Self::NanoSparseDots => Some("nano_sparse_dots_gfx1201_v1.s"),
+            Self::NanoSparseShares => Some("nano_sparse_shares_gfx1201_v1.s"),
+            Self::NanoSparseSums => Some("nano_sparse_sums_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
             Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
@@ -2968,8 +2951,6 @@ impl Program {
             // Eight values of one head.
             Self::NanoDelta => 256,
             Self::NanoProduct => 32,
-            Self::NanoPartial => 32,
-            Self::NanoIndex => 32,
             Self::NanoProductTiles => 32,
             Self::NanoExpertTiles => 32,
             Self::NanoWideTiles => 32,
@@ -2981,8 +2962,14 @@ impl Program {
             Self::NanoRowsVisit => 32,
             Self::NanoRowsCombine => 32,
             Self::NanoRowsMix => 32,
-            Self::NanoRowsAttend => 32,
             Self::NanoRowsFold => 32,
+            Self::NanoSparseNorm => 32,
+            Self::NanoSparseTurn => 32,
+            Self::NanoSparseScores => 32,
+            Self::NanoSparseSelect => NANO_SPARSE_SELECT_THREADS,
+            Self::NanoSparseDots => 32,
+            Self::NanoSparseShares => 32,
+            Self::NanoSparseSums => 32,
             Self::DeltaRule => 128,
             Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
@@ -3340,8 +3327,6 @@ impl Program {
             Self::ConvCausal => 32,
             Self::NanoDelta => 0,
             Self::NanoProduct => 0,
-            Self::NanoPartial => 0,
-            Self::NanoIndex => 0,
             Self::NanoProductTiles => 0,
             Self::NanoExpertTiles => 0,
             Self::NanoWideTiles => 0,
@@ -3353,8 +3338,14 @@ impl Program {
             Self::NanoRowsVisit => 0,
             Self::NanoRowsCombine => 0,
             Self::NanoRowsMix => 0,
-            Self::NanoRowsAttend => 0,
             Self::NanoRowsFold => 0,
+            Self::NanoSparseNorm => 0,
+            Self::NanoSparseTurn => 0,
+            Self::NanoSparseScores => 0,
+            Self::NanoSparseSelect => NANO_SPARSE_SELECT_GROUP_SEGMENT,
+            Self::NanoSparseDots => 0,
+            Self::NanoSparseShares => 0,
+            Self::NanoSparseSums => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,
@@ -3611,43 +3602,6 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nano_selection_validates_all_spans_before_dispatch() {
-        for half in [false, true] {
-            let plane = 2048 * if half { 512 } else { 256 };
-            let spans = [
-                (4096, plane),
-                (2 << 20, plane),
-                (4 << 20, 16384),
-                (5 << 20, 8192),
-                (6 << 20, 1024 * 258 * 4),
-            ];
-            for count in [1, 31, 32, 33, 2048] {
-                let cmd = Dispatch::nano_partial(count, 2048, half, spans).unwrap();
-                assert_eq!(cmd.workgroups, count.div_ceil(32) * 16);
-                assert!(cmd.barrier);
-                assert_eq!(cmd.arguments[5], (40, u64::from(count) | (2048 << 32)));
-                assert_eq!(cmd.arguments[6], (48, u64::from(half)));
-            }
-            for (count, cap) in [(0, 2048), (1, 0), (2, 1), (2049, 4096), (1, (1 << 20) + 1)] {
-                assert!(Dispatch::nano_partial(count, cap, half, spans).is_none());
-            }
-            for i in 0..5 {
-                let mut short = spans;
-                short[i].1 -= 1;
-                assert!(Dispatch::nano_partial(2048, 2048, half, short).is_none());
-                for address in [0, 3, u64::MAX - 3] {
-                    let mut bad = spans;
-                    bad[i].0 = address;
-                    assert!(Dispatch::nano_partial(2048, 2048, half, bad).is_none());
-                }
-            }
-            let mut overlap = spans;
-            overlap[4].0 = spans[3].0 + 4;
-            assert!(Dispatch::nano_partial(2048, 2048, half, overlap).is_none());
-        }
-    }
 
     /// **A variant is named after the program it builds.**
     ///

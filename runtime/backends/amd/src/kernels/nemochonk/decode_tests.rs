@@ -4,32 +4,33 @@
 // Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::decode_tests
 // =============================================================================
 
-use super::decode::{
-    Cards, Desk, Lone, Model, PLAN_BYTES, STEP_HIDDEN, STEP_INPUT, STEP_RESULTS, step,
-};
-use super::host::{Decays, IndexNorm, StoredRowDecoder, fold_row};
+use super::decode::{Cards, Desk, Lone, Model, PLAN_BYTES, STEP_INPUT, STEP_RESULTS, step};
+use super::host::{Decays, IndexNorm, QueryNorm, StoredRowDecoder};
 use super::plan::{
-    BlockBuffers, DECAYS, DELTA_WORDS, HeadPlanes, LONE_RECORD, MIXED_WORDS, NANO_TAPS, Product,
-    ProductMatrix, ProductPair, Q5_HEAD, RECURRENT_MATRICES, Sheet, SparseHome, TILE_RECORD,
-    TILE_STORAGES, TileStorage, lone_product, narrow_products, past,
+    BlockBuffers, DECAYS, DELTA_WORDS, FAULT, HIDDEN_WORDS, HeadPlanes, LANDED_WORDS, LONE_RECORD,
+    MIXED_WORDS, NANO_TAPS, Product, ProductMatrix, ProductPair, Q5_HEAD, RECURRENT_MATRICES,
+    Sheet, SparseHome, TILE_RECORD, TILE_STORAGES, TileStorage, lone_product, narrow_products,
+    past,
 };
 use super::plan_tests::{
-    Memory, Noise, Recurrence, expert_pair, homes, made, made_pair, matrix, partials, run_of, same,
+    Memory, Noise, Recurrence, expert_pair, homes, made, made_pair, matrix, run_of, same,
     shared_pair,
 };
 use super::price::{DENSE_PAIR, ROUTED_MATRICES, SPARSE_MATRICES, residual_vectors};
+use super::sparse::{INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS};
+use super::sparse_tests::{self, COLUMNS};
 use super::target::{
     EmbeddingRows, ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer,
     Vectors,
 };
-use super::{LATENT_WORDS, NANO, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS, refused};
+use super::{LATENT_WORDS, NANO, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, Program};
 use std::io;
 use std::ops::Range;
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, nemochonk_branches};
 use tenta_schedule::nemochonk::{expert_route, read_streams, routed_output, write_streams};
 use tenta_tensor_parallel::nemochonk::target_sparse_row;
-use tenta_tensor_parallel::partition::slice_positions;
+use tenta_tensor_parallel::partition::{block_slice, slice_compact_row, slice_positions};
 
 /// The address of a lane table. No program of the checked memory reads one.
 const MAP: u64 = 1 << 20;
@@ -38,15 +39,12 @@ const TOKENS: usize = 4;
 /// Tile records of a card's table.
 const RECORDS: usize = 128;
 
-/// A stored position: its card, its row there and its codes.
-type Kept = (usize, usize, [u8; 640]);
-/// The card, the keys and the values of one launch of partials.
-type Reach = (usize, u64, u64);
-
 struct Card {
     desk: Desk,
     /// The recurrent planes, where the card steps heads.
     planes: u64,
+    /// The keys and the values of all sparse layers.
+    seat: [u64; 2],
     flight: Option<Vec<Dispatch>>,
 }
 
@@ -58,8 +56,6 @@ struct Bench {
     late: bool,
     /// The words the last call of [`Cards::results`] answered with.
     left: Vec<Vec<f32>>,
-    kept: Vec<Kept>,
-    reached: Vec<Reach>,
     /// How many submissions, and how many waits, succeed before one fails.
     submits: usize,
     waits: usize,
@@ -69,20 +65,23 @@ impl Bench {
     fn over(cards: usize) -> Self {
         let mut memory = Memory::default();
         let cards = (0..cards).map(|_| {
-            let input = memory.space("input", SEAT_POSITIONS + STEP_INPUT);
-            memory.host_bits(input, 0..SEAT_POSITIONS as u32);
+            let input = memory.space("input", NANO_CHOSEN_POSITIONS + STEP_INPUT);
+            memory.host_bits(input, 0..NANO_CHOSEN_POSITIONS as u32);
             let buffers = BlockBuffers {
                 input,
-                hidden: memory.space("hidden", STEP_HIDDEN),
+                hidden: memory.space("hidden", HIDDEN_WORDS),
                 results: memory.space("staged", STEP_RESULTS),
             };
+            let host = memory.space("host", LANDED_WORDS);
+            memory.host_bits(past(host, FAULT), [0]);
             Card {
                 desk: Desk {
                     buffers,
-                    host: memory.space("host", STEP_RESULTS),
+                    host,
                     table: memory.space("table", RECORDS * TILE_RECORD),
                 },
                 planes: 0,
+                seat: [0; 2],
                 flight: None,
             }
         });
@@ -92,8 +91,6 @@ impl Bench {
             cards,
             late: false,
             left: Vec::new(),
-            kept: Vec::new(),
-            reached: Vec::new(),
             submits: usize::MAX,
             waits: usize::MAX,
         }
@@ -125,7 +122,8 @@ impl Cards for Bench {
     }
     fn write(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()> {
         let input = self.at_rest(rank).desk.buffers.input;
-        self.memory.host(past(input, SEAT_POSITIONS + word), row);
+        self.memory
+            .host(past(input, NANO_CHOSEN_POSITIONS + word), row);
         Ok(())
     }
     fn plane(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()> {
@@ -133,22 +131,36 @@ impl Cards for Bench {
         self.memory.host(past(planes, word), row);
         Ok(())
     }
-    fn store(&mut self, rank: usize, local: usize, codes: &[u8; 640]) -> io::Result<()> {
-        self.at_rest(rank);
-        self.kept.push((rank, local, *codes));
+    fn note(&mut self, rank: usize, word: usize, words: &[u32]) -> io::Result<()> {
+        let hidden = self.at_rest(rank).desk.buffers.hidden;
+        self.memory
+            .host_bits(past(hidden, word), words.iter().copied());
         Ok(())
+    }
+    fn keep(
+        &mut self,
+        layer: &SparseLayer,
+        (position, window): (usize, usize),
+        codes: &[u8; 640],
+    ) -> io::Result<()> {
+        let (rank, row) = layer.place(position, window)?;
+        let planes = self.at_rest(rank).seat;
+        for (plane, codes) in planes.into_iter().zip(codes.chunks(COLUMNS)) {
+            self.memory
+                .host_codes(plane + (row * COLUMNS) as u64, codes);
+        }
+        self.at_rest(self.cards.len() - 1);
+        let row = layer.index + (position * NANO_INDEX_COLUMNS) as u64;
+        self.memory.host_codes(row, &codes[2 * COLUMNS..]);
+        Ok(())
+    }
+    fn faulted(&mut self, rank: usize) -> io::Result<bool> {
+        let fault = past(self.at_rest(rank).desk.host, FAULT);
+        Ok(self.memory.load(fault, 1)[0].to_bits() != 0)
     }
     fn submit(&mut self, rank: usize, plan: &[Dispatch]) -> io::Result<()> {
         self.at_rest(rank);
         counted(&mut self.submits, "a made-up refusal")?;
-        for packet in plan {
-            if packet.program == Program::NanoPartial {
-                let [(0, keys), (8, values), ..] = packet.arguments[..] else {
-                    panic!("partials of no keys and values");
-                };
-                self.reached.push((rank, keys, values));
-            }
-        }
         if !self.late {
             self.memory.run(plan);
         }
@@ -201,8 +213,15 @@ const ALONE: Spread = Spread {
     code: 0,
 };
 
-/// The whole matrices, the taps and the gain of a recurrent layer, and the seat its definition keeps.
-struct Known {
+/// What the definition of a layer keeps.
+enum Known {
+    Recurrent(Box<Recurring>),
+    /// The codes of the keys and the values on each card, then those of the index.
+    Sparse(Vec<[Vec<u8>; 2]>, Vec<u8>),
+}
+
+/// The whole matrices, the taps and the gain of a recurrent layer, and its seat.
+struct Recurring {
     matrices: [ProductMatrix; 6],
     taps: Vec<f32>,
     gain: Vec<f32>,
@@ -218,9 +237,9 @@ struct World {
     embedding: EmbeddingRows,
     output: ProductMatrix,
     lone: Lone,
-    known: Vec<Option<Known>>,
-    kept: Vec<Kept>,
-    reached: Vec<Reach>,
+    known: Vec<Known>,
+    /// The seat's window.
+    window: usize,
 }
 
 /// A matrix in another storage. Its made-up words stay the same.
@@ -252,10 +271,15 @@ fn written(held: &Vectors, streams: &[Row; 3], keys: [&str; 2], update: &[f32]) 
 }
 
 impl World {
-    /// The layers `ids` of the target, spread over the cards, with an empty seat.
-    fn of(ids: &[usize], spread: Spread) -> Self {
+    /// The layers `ids` of the target, spread over the cards. No head has a state yet, and every sparse position of the
+    /// seat of `window` holds made-up codes.
+    fn of(ids: &[usize], spread: Spread, window: usize) -> Self {
         let mut noise = Noise(0x142);
         let mut bench = Bench::over(spread.cards);
+        for (rank, card) in bench.cards.iter_mut().enumerate() {
+            let rows = 8 * slice_positions(window, rank, spread.cards);
+            card.seat = [(); 2].map(|()| bench.memory.space("seat", rows * COLUMNS / 4));
+        }
         let mut key = 0;
         let mut whole = |rows: usize, columns: usize| {
             key += 7919;
@@ -274,23 +298,43 @@ impl World {
                 vectors[place].insert(key.to_owned(), noise.row(words, 1.));
             }
             let attention = if sparse {
-                known.push(None);
-                let [query, keys, values, index, output] =
+                let [query, keys, values, index, output, asked, weights] =
                     SPARSE_MATRICES.map(|(_, rows, columns)| whole(rows, columns));
-                let homes = (0..spread.cards).map(|rank| {
-                    let first = ((id * 16 + rank) as u64 + 1) << 24;
-                    Some(SparseHome {
-                        keys: first,
-                        values: first + (1 << 23),
-                        room: slice_positions(SEAT_POSITIONS, rank, spread.cards),
-                    })
-                });
+                // Small numbers, so that no position has the whole weight of a row.
+                let mut codes = |bytes: usize| {
+                    let codes = sparse_tests::codes(&mut noise, bytes).into_iter();
+                    codes.map(|code| code & 0xbf).collect::<Vec<_>>()
+                };
+                let (mut homes, mut stored) = (Vec::new(), Vec::new());
+                for (rank, card) in bench.cards.iter().enumerate() {
+                    let (owner, first) =
+                        target_sparse_row(id, rank * 16, window, spread.cards).unwrap();
+                    assert_eq!(owner, rank);
+                    let own = [(); 2]
+                        .map(|()| codes(slice_positions(window, rank, spread.cards) * COLUMNS));
+                    let [keys, values] = card.seat.map(|plane| plane + (first * COLUMNS) as u64);
+                    bench.memory.host_codes(keys, &own[0]);
+                    bench.memory.host_codes(values, &own[1]);
+                    homes.push(Some(SparseHome { keys, values }));
+                    stored.push(own);
+                }
+                let own = codes(window.next_multiple_of(128) * NANO_INDEX_COLUMNS);
+                let address = bench.memory.space("index", own.len() / 4);
+                bench.memory.host_codes(address, &own);
+                known.push(Known::Sparse(stored, own));
+                let asking =
+                    QueryNorm::checked(noise.row(STREAM_WORDS, 1.), noise.row(STREAM_WORDS, 0.1));
                 TokenMixer::Sparse(Box::new(SparseLayer {
                     id,
                     inputs: [query, keys, values, index],
                     output,
                     norm: IndexNorm::checked(noise.row(128, 1.), noise.row(128, 0.1)).unwrap(),
-                    homes: homes.collect(),
+                    homes,
+                    asking: asking.unwrap(),
+                    asked,
+                    weights,
+                    index: address,
+                    index_row: 0,
                 }))
             } else {
                 let mut matrices =
@@ -312,12 +356,12 @@ impl World {
                     decay.collect(),
                 );
                 let output = matrices[5];
-                known.push(Some(Known {
+                known.push(Known::Recurrent(Box::new(Recurring {
                     matrices,
                     taps,
                     gain,
                     seat: Recurrence::empty(),
-                }));
+                })));
                 TokenMixer::Recurrent(Box::new(RecurrentLayer {
                     homes,
                     output,
@@ -408,8 +452,7 @@ impl World {
             output,
             lone,
             known,
-            kept: Vec::new(),
-            reached: Vec::new(),
+            window,
         }
     }
 
@@ -420,8 +463,12 @@ impl World {
             embedding: &self.embedding,
             lone: &self.lone,
         };
-        let seat = (position, SEAT_POSITIONS);
-        step(&mut self.bench, model, token as u32, seat)
+        step(
+            &mut self.bench,
+            model,
+            token as u32,
+            (position, self.window),
+        )
     }
 
     /// The same step from the definitions, one operator behind the other.
@@ -433,35 +480,48 @@ impl World {
             let held = &self.vectors[place];
             let before = streams;
             let x = read(held, &before, "hc_attn_read.weight", "attn_norm.weight");
-            let update = match &layer.attention {
-                TokenMixer::Recurrent(layer) => {
-                    let known = self.known[place].as_mut().unwrap();
+            let update = match (&layer.attention, &mut self.known[place]) {
+                (TokenMixer::Recurrent(layer), Known::Recurrent(known)) => {
                     let made_up = (known.taps.as_slice(), known.gain.as_slice());
                     let decays = layer.decays.exponents(&x);
                     known.seat.step(&known.matrices, made_up, &decays, &x)
                 }
-                TokenMixer::Sparse(layer) => {
+                (TokenMixer::Sparse(layer), Known::Sparse(stored, index)) => {
                     let rows = layer.inputs.map(|matrix| made(&matrix, &x, false));
-                    let [query, key, value, index] = rows;
-                    let codes = layer.norm.stored_row(&key, &value, &index).unwrap();
-                    let (rank, local) =
-                        target_sparse_row(layer.id, position, SEAT_POSITIONS, ranks).unwrap();
-                    self.kept.push((rank, local, codes));
-                    let mut records = Vec::new();
-                    for (rank, home) in layer.homes.iter().enumerate() {
-                        let count = slice_positions(position + 1, rank, ranks);
-                        let list = (0..count as u32).collect::<Vec<_>>();
-                        records.push((count, partials(&query, &list)));
-                        if count > 0 {
-                            let home = home.unwrap();
-                            self.reached.push((rank, home.keys, home.values));
-                        }
+                    let [query, key, value, sought] = rows;
+                    let codes = layer.norm.stored_row(&key, &value, &sought).unwrap();
+                    let (rank, row) = (
+                        block_slice(position / 16, ranks),
+                        slice_compact_row(position, ranks),
+                    );
+                    for (plane, codes) in stored[rank].iter_mut().zip(codes.chunks(COLUMNS)) {
+                        plane[row * COLUMNS..][..COLUMNS].copy_from_slice(codes);
                     }
-                    let parts = records.iter().map(|(count, words)| (*count, &words[..]));
-                    let mut heads = vec![0.; QUERY_WORDS];
-                    fold_row(&parts.collect::<Vec<_>>(), &mut heads).unwrap();
+                    index[position * NANO_INDEX_COLUMNS..][..NANO_INDEX_COLUMNS]
+                        .copy_from_slice(&codes[2 * COLUMNS..]);
+                    let visible = position + 1;
+                    let lists = if visible > NANO_CHOSEN_POSITIONS {
+                        let row = sparse_tests::normed(&x, &layer.asking.gain, &layer.asking.bias);
+                        let query = made(&layer.asked, &row, false);
+                        let weights = made(&layer.weights, &x, false);
+                        assert_eq!(
+                            (query.len(), weights.len()),
+                            (INDEX_WORDS, NANO_INDEX_HEADS)
+                        );
+                        let keys = index.chunks(NANO_INDEX_COLUMNS).take(visible);
+                        let words = keys.map(|key| sparse_tests::score(&query, &weights, key));
+                        sparse_tests::choice(&words.collect::<Vec<_>>()).to_vec()
+                    } else {
+                        let counts = (0..ranks).map(|rank| slice_positions(visible, rank, ranks));
+                        counts.map(|count| (0..count as u32).collect()).collect()
+                    };
+                    let parts = stored.iter().zip(&lists).map(|([keys, values], list)| {
+                        sparse_tests::attended(&query, keys, values, list)
+                    });
+                    let heads = sparse_tests::folded(&parts.collect::<Vec<_>>());
                     made(&layer.output, &heads, false)
                 }
+                _ => panic!("a layer with another one's definition"),
             };
             let keys = ["hc_attn_mix.weight", "hc_attn_write.weight"];
             streams = written(held, &before, keys, &update);
@@ -495,17 +555,29 @@ impl World {
         made(&self.output, &hidden, false)
     }
 
-    /// What the steps left behind: the states, the past rows, the stored positions and what the partials read.
+    /// What the steps left behind: the states, the past rows and the stored positions.
     fn check(&mut self) {
         assert!(self.bench.idle());
-        assert!(self.bench.kept == self.kept, "another position was stored");
-        assert_eq!(self.bench.reached, self.reached);
         for (layer, known) in self.layers.iter().zip(&self.known) {
-            if let (TokenMixer::Recurrent(layer), Some(known)) = (&layer.attention, known) {
-                for home in &layer.homes {
-                    let held = known.seat.lies_in(&mut self.bench.memory, home);
-                    assert!(held, "heads {:?} hold another state", home.heads);
+            match (&layer.attention, known) {
+                (TokenMixer::Recurrent(layer), Known::Recurrent(known)) => {
+                    for home in &layer.homes {
+                        let held = known.seat.lies_in(&mut self.bench.memory, home);
+                        assert!(held, "heads {:?} hold another state", home.heads);
+                    }
                 }
+                (TokenMixer::Sparse(layer), Known::Sparse(stored, index)) => {
+                    for (home, stored) in layer.homes.iter().zip(stored) {
+                        let SparseHome { keys, values } = home.unwrap();
+                        for (plane, codes) in [keys, values].into_iter().zip(stored) {
+                            let held = self.bench.memory.load_codes(plane, codes.len());
+                            assert!(held == *codes, "layer {} holds another position", layer.id);
+                        }
+                    }
+                    let held = self.bench.memory.load_codes(layer.index, index.len());
+                    assert!(held == *index, "layer {} holds another key", layer.id);
+                }
+                _ => panic!("a layer with another one's definition"),
             }
         }
     }
@@ -517,7 +589,8 @@ const LAYERS: [usize; 6] = [0, 2, 3, 4, 5, 7];
 
 /// Two steps from `first` on, the first over eager cards and the second over late ones.
 fn steps(spread: Spread, first: usize) {
-    let mut world = World::of(&LAYERS, spread);
+    let window = (first + 2).next_multiple_of(48);
+    let mut world = World::of(&LAYERS, spread, window);
     for (turn, late) in [false, true].into_iter().enumerate() {
         world.bench.late = late;
         let (token, position) = (3 - turn, first + turn);
@@ -534,7 +607,8 @@ fn a_step_on_one_card_follows_the_definition() {
     steps(ALONE, 0);
 }
 
-/// The engine's usual start: both cards have half of the experts, of the heads and of the readout. The seat fills up.
+/// The engine's usual start: both cards have half of the experts, of the heads and of the readout. The first step still
+/// attends to every position, and the second asks the index for as many.
 #[test]
 fn a_step_on_two_cards_follows_the_definition() {
     let spread = Spread {
@@ -544,7 +618,7 @@ fn a_step_on_two_cards_follows_the_definition() {
         halves: true,
         code: 14,
     };
-    steps(spread, SEAT_POSITIONS - 2);
+    steps(spread, NANO_CHOSEN_POSITIONS - 1);
 }
 
 /// The heads stay on the first card, which has no room for a second part of them either.
@@ -598,7 +672,7 @@ fn a_failed_step_leaves_no_plan_in_flight() {
     };
     for left in [0, 1, 4, 8, 13] {
         for fault in [false, true] {
-            let mut world = World::of(&[0, 3], spread);
+            let mut world = World::of(&[0, 3], spread, 48);
             world.bench.late = fault;
             let (failing, reason) = if fault {
                 (&mut world.bench.waits, "a made-up fault")
@@ -613,6 +687,35 @@ fn a_failed_step_leaves_no_plan_in_flight() {
     }
 }
 
+/// A choice that met a score with no number answers no step, and off a pair of cards there is none.
+#[test]
+fn a_choice_of_no_number_is_refused() {
+    let spread = |cards: usize| Spread {
+        cards,
+        stepping: cards,
+        owner: |_| 0,
+        halves: true,
+        code: 0,
+    };
+    let mut world = World::of(&[3], spread(2), NANO_CHOSEN_POSITIONS + 16);
+    let far = world.bench.cards[1].desk;
+    world.bench.memory.host_bits(past(far.host, FAULT), [1]);
+    // A list is copied to the end of its room, and the engine's buffers start zeroed.
+    let zeros = vec![0.; STEP_RESULTS];
+    world.bench.memory.host(far.buffers.results, &zeros);
+    let error = world
+        .step(1, NANO_CHOSEN_POSITIONS)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no number") && world.bench.idle(), "{error}");
+    let mut world = World::of(&[3], spread(3), NANO_CHOSEN_POSITIONS + 16);
+    let error = world
+        .step(1, NANO_CHOSEN_POSITIONS)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pair of cards"), "{error}");
+}
+
 /// The packets of the whole target stay below the host memory they are priced at, on any cards.
 #[test]
 fn the_packets_of_every_layer_stay_below_their_price() {
@@ -625,7 +728,7 @@ fn the_packets_of_every_layer_stay_below_their_price() {
             halves: cards > 1,
             code: 14,
         };
-        let world = World::of(&ids, spread);
+        let world = World::of(&ids, spread, 48);
         let bytes = world.lone.bytes();
         assert!((1..=PLAN_BYTES * cards as u64).contains(&bytes), "{bytes}");
     }

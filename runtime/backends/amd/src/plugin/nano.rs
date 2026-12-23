@@ -9,13 +9,14 @@
 //! stages and every word that asks a card of a span or of a group for its part finds none here.
 //!
 //! What is served: profile `nemochonk-nano` under schedule class 7, two different R9700s in the order of group 25's
-//! `span_tensor`, one seat of 1 to 2,048 positions, an FP8 E4M3 key/value cache that the plan requires, prompts and
+//! `span_tensor`, one seat of up to the model's window, an FP8 E4M3 key/value cache that the plan requires, prompts and
 //! one-token steps. Everything else is refused by name: another count or kind of cards, a span by layers, a member of
 //! a group across processes, emulated ranks, weights or cache outside the cards, and a plan that requires arithmetic
 //! this engine does not have. A seat is not rewound, copied, parked, verified or given images.
 //!
 //! A load is priced from its manifest before a queue is opened or a byte of a card is taken. The seat is a record of
-//! the card's byte budget where the workspace runs under one, granted before its buffers exist.
+//! the card's byte budget where the workspace runs under one, granted before its buffers exist. It is then as long as
+//! the budgets of both cards hold, at most the workspace's window, and the host serves what the pool reports.
 //! What a host asks before a load is answered by [`placement`], from the same price.
 
 use crate::kernels::chunk::{
@@ -24,7 +25,7 @@ use crate::kernels::chunk::{
 };
 use crate::kernels::nemochonk::{
     NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeat, NemochonkTarget,
-    NemochonkUpload, PAIR_CARDS, SEAT_POSITIONS,
+    NemochonkUpload, PAIR_CARDS, WINDOW,
 };
 use crate::kernels::precision::{GroupExchange, ModelPrecision};
 use crate::kernels::qwen::DispatchRunner;
@@ -32,7 +33,7 @@ use crate::kernels::schedule::{LedgerShare, pool_account};
 use crate::kernels::working::CHUNK_TOKENS;
 use crate::memory::{ChargedAs, PoolLedger, RetentionReport};
 use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, load_refusal};
-use crate::submit::NativeContext;
+use crate::submit::{DeviceMemory, NativeContext};
 use std::io;
 use std::time::{Duration, Instant};
 use tenta_core_types::ContentHash;
@@ -109,9 +110,9 @@ fn admit_window(seats: u64, positions: u64) -> AmdPluginResult<()> {
             "a workspace of {seats} seats, and this engine has one"
         )));
     }
-    if !(1..=SEAT_POSITIONS as u64).contains(&positions) {
+    if !(1..=WINDOW as u64).contains(&positions) {
         return Err(unanswered(&format!(
-            "a window of {positions} positions, and this engine serves 1 to {SEAT_POSITIONS}"
+            "a window of {positions} positions, and the model has 1 to {WINDOW}"
         )));
     }
     Ok(())
@@ -362,12 +363,57 @@ fn priced(
     NemochonkQuote::of(manifest, room, &seat).map_err(|error| load_refusal(&error))
 }
 
+/// The price of the longest seat of at most `asked` positions whose planes fit in `left`, what each card's byte budget has
+/// free. A longer window never changes how the target is shared out over the cards: that is what the shortest seat gets.
+///
+/// # Errors
+///
+/// The refusal of the shortest seat.
+fn longest_seat(
+    asked: u64,
+    left: &[u64],
+    price: impl Fn(u64) -> AmdPluginResult<NemochonkQuote>,
+) -> AmdPluginResult<NemochonkQuote> {
+    let step = CHUNK_TOKENS as u64;
+    let least = price(asked.min(step))?;
+    let held = |positions: u64| {
+        price(positions).ok().filter(|quote| {
+            let fits = |cards: Vec<NemochonkHolding>| {
+                cards.len() == left.len()
+                    && cards
+                        .iter()
+                        .zip(left)
+                        .all(|(held, &left)| seat_charge(held) <= left)
+            };
+            quote.arranged_as(&least) && quote.cards().is_ok_and(fits)
+        })
+    };
+    if asked <= step {
+        return Ok(least);
+    }
+    if let Some(whole) = held(asked) {
+        return Ok(whole);
+    }
+    // Steps the budgets hold, or one, and steps they do not hold.
+    let (mut longest, mut quote, mut over) = (1, least.clone(), asked.div_ceil(step));
+    while over - longest > 1 {
+        let steps = longest.midpoint(over);
+        match held(steps * step) {
+            Some(longer) => (longest, quote) = (steps, longer),
+            None => over = steps,
+        }
+    }
+    Ok(quote)
+}
+
 /// What the pair holds beside the engine. It goes after the engine, whose queues use it.
 struct Held {
     /// The seat's account of each card's byte budget. None for a workspace that runs under no budget.
     budgets: Vec<Option<PoolLedger>>,
     cards: Vec<NativeContext>,
     bytes: Vec<NemochonkHolding>,
+    /// The first card's memory and the least budget a seat shorter than the workspace's window was cut to.
+    fitted: Option<(DeviceMemory, u64)>,
 }
 
 /// A load whose memory is taken and whose weights are still arriving. Dropping it gives everything back.
@@ -402,20 +448,32 @@ impl NanoLoad {
         let manifest = context.manifest.ok_or_else(|| {
             AmdPluginRefusal::ModelManifest("a NemoChonk load without its manifest".to_owned())
         })?;
-        let quote = priced(
-            manifest,
-            &allowance(&cards, policy)?,
-            policy.selected_context,
-            (plan, &answers),
-        )?;
+        let room = allowance(&cards, policy)?;
+        let price = |positions| priced(manifest, &room, positions, (plan, &answers));
+        let asked = policy.selected_context;
+        let budgets = cards
+            .iter()
+            .map(|card| budget_of(card, policy, plan))
+            .collect::<AmdPluginResult<Vec<_>>>()?;
+        let left = budgets
+            .iter()
+            .map(|budget| budget.as_ref().map(PoolLedger::available));
+        let (quote, fitted) = match left.collect::<Option<Vec<_>>>() {
+            Some(left) => {
+                let quote = longest_seat(asked, &left, price)?;
+                let memory = cards.first().map(NativeContext::device_memory).transpose();
+                let memory = memory.map_err(|error| device_refusal(&error))?;
+                let cut = quote.window() < asked;
+                (quote, memory.zip(left.into_iter().min()).filter(|_| cut))
+            }
+            None => (price(asked)?, None),
+        };
         settled(answers, quote.units()).map_err(AmdPluginRefusal::PrecisionRefused)?;
         let bytes = quote.cards().map_err(|error| load_refusal(&error))?;
-        let mut budgets = Vec::with_capacity(cards.len());
         let mut grants = Vec::with_capacity(cards.len());
-        for (card, held) in cards.iter().zip(&bytes) {
-            let budget = budget_of(card, policy, plan)?;
+        for ((card, budget), held) in cards.iter().zip(&budgets).zip(&bytes) {
             // A grant that is never mapped goes back with its account.
-            grants.push(match &budget {
+            grants.push(match budget {
                 Some(budget) => Some(budget.request(seat_charge(held)).map_err(|short| {
                     AmdPluginRefusal::LoadDoesNotFit(format!(
                         "NemoChonk Nano: the seat takes {} bytes of card {}'s byte budget, which has {} left",
@@ -426,7 +484,6 @@ impl NanoLoad {
                 })?),
                 None => None,
             });
-            budgets.push(budget);
         }
         let seats = budgets
             .iter()
@@ -454,6 +511,7 @@ impl NanoLoad {
                 budgets,
                 cards,
                 bytes,
+                fitted,
             },
         })
     }
@@ -616,16 +674,20 @@ impl NanoResidentPair {
         self.target.position().div_ceil(KV_BLOCK_POSITIONS)
     }
 
-    /// The pool as the operator's line reads it: one seat, cut whole.
+    /// The pool as the operator's line reads it: one seat, as long as the workspace's window or as its budgets hold.
     pub(crate) fn kv_pool(&self) -> KvPool {
         let blocks = self.target.window().div_ceil(KV_BLOCK_POSITIONS);
         KvPool::reported(
             blocks,
             blocks - self.held_blocks(),
             self.held.bytes.iter().flat_map(|held| held.seat).sum(),
-            None,
-            KvPoolSize::Whole,
-            None,
+            self.held.fitted.map(|(memory, _)| memory),
+            if self.one_budget() {
+                KvPoolSize::FitDevice
+            } else {
+                KvPoolSize::Whole
+            },
+            self.held.fitted.map(|(_, budget)| budget),
         )
     }
 

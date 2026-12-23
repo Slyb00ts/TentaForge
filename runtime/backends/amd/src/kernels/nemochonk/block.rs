@@ -5,16 +5,18 @@
 // =============================================================================
 
 //! The linear products read `Q8B32` activations on the integer matrix unit ([`super::matrix`]), and everything between
-//! them runs on the cards too ([`super::rows`]). The strengths of a recurrent layer and the router's scores keep the
-//! exact FP32 tiles ([`super::plan`]), and so do its decays: a router is stored in FP32, and a score decides which experts run. The host
-//! computes three things from what a card leaves in its memory: the exponents of a recurrent layer, the cache rows of a
-//! sparse one, and the experts of each row. Each card gets one submission for the whole block. It waits inside it for
-//! the other card and for the host by the signals of [`BlockEvent`].
+//! them runs on the cards too ([`super::rows`], [`super::sparse`]). The strengths of a recurrent layer and the router's
+//! scores keep the exact FP32 tiles ([`super::plan`]), and so do its decays: a router is stored in FP32, and a score
+//! decides which experts run. The four weights of a sparse layer's index are as few. The host computes three things from
+//! what a card leaves in its memory: the exponents of a recurrent layer, the cache rows of a sparse one, and the experts
+//! of each row. Each card gets one submission for the whole block. It waits inside it for the other card and for the host
+//! by the signals of [`BlockEvent`].
 //!
 //! **The first card** holds the residual streams and everything that is computed once: the visits of the streams, the
 //! routing, the folds, the output products. **Both** step their heads of a recurrent layer, attend to their positions
 //! of a sparse one, run their own experts and a part of the shared pair. What the second card computes it writes to its
-//! place in the first card's memory.
+//! place in the first card's memory. It also holds the index of all positions. Once a row of the block sees more than
+//! [`NANO_CHOSEN_POSITIONS`] of them, the second card chooses the positions of every row, and the first one waits for its lists.
 //!
 //! No packet reads a row but its own, or walks the rows in order from the state the seat holds. So a row's bits do not
 //! depend on the cut of the prompt, and neither [`UNIT_ROWS`] nor the share of a card changes one.
@@ -28,9 +30,14 @@ use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, Lines, ProductMatrix, ProductPair, RecurrentHome,
     Sheet, TILE_RECORD, copied_quads, over_rows, past,
 };
+use super::price::index_room;
 use super::rows::{
-    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, VISIT_WORDS, Visit, attended,
-    folded, stream_bytes,
+    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, VISIT_WORDS, Visit, folded,
+    stream_bytes,
+};
+use super::sparse::{
+    Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
+    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, normed, turned,
 };
 use super::target::{ExpertLayer, Forward, RecurrentLayer, SparseLayer, TargetLayer, TokenMixer};
 use super::{
@@ -68,10 +75,19 @@ const DENSE_WORDS: usize = NANO.feed_forward;
 pub(super) const VISITS: usize = 2 * NANO.layers + 1;
 /// Bytes from the constants of one visit to those of the next.
 pub(super) const VISIT_STRIDE: usize = (VISIT_WORDS * 4).next_multiple_of(128);
-/// Bytes of the visits' constants and every gain they and the reductions read.
+/// Bytes of the visits' constants and every gain they, the reductions and the norms of the index's queries read.
 const CONSTANT_BYTES: usize = VISITS * VISIT_STRIDE
     + (3 * NANO.layers + 1) * STREAM_WORDS * 4
-    + NANO.layers * LATENT_WORDS * 4;
+    + NANO.layers * LATENT_WORDS * 4
+    + NANO.layers * 2 * STREAM_WORDS * 4;
+
+/// Rows of one launch of the attention, whose dots lie where the experts of the layer leave their activations later.
+const ATTENDED_ROWS: usize = 256;
+const _: () = assert!(ATTENDED_ROWS * DOT_BYTES <= EXPERT_TILES * tile_bytes(PAIR_WORDS));
+/// The bytes of the scores of one choice. A longer window has fewer rows in it. The plane does not follow the window, so
+/// what a host is told of the model's window holds for a shorter seat too, and it leaves the second card with less than
+/// the first one opens: a host takes the busier card's figure off both cards' room.
+const SCORE_BYTES: usize = 128 << 20;
 
 /// Places in one buffer, one behind the other. A walk may read behind the last row of a plane.
 struct Shelf(u64);
@@ -95,9 +111,14 @@ pub(super) struct PromptPlanes {
     /// The activations of the experts, and of a dense or the shared pair.
     hidden: u64,
     pair: u64,
+    /// Turned queries of the attention.
     queries: u64,
-    /// How many of the card's positions each row sees.
-    pub(super) seen: u64,
+    /// The card's positions that each row attends to, where they are chosen, and how many each has. They are not where
+    /// anything else lies: a block that breaks off runs on over older lists, which still name stored positions.
+    lists: u64,
+    pub(super) counts: u64,
+    /// The positions in order, the list of every row where none is chosen.
+    pub(super) order: u64,
     /// The [`HeadPlanes`] of the card's heads.
     pub(super) heads: u64,
     /// The records that are the same in every block.
@@ -105,6 +126,27 @@ pub(super) struct PromptPlanes {
     /// The [`RoutedTable`] of the layer that is under way.
     pub(super) table: u64,
     pub(super) powers: u64,
+}
+
+impl PromptPlanes {
+    /// The place of a row's list.
+    pub(super) const fn list(&self, row: usize) -> u64 {
+        self.lists + (row * LIST_BYTES) as u64
+    }
+}
+
+/// What the second card holds beside them for the choice of positions, where the seat's window asks for one.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChoicePlanes {
+    /// The turned queries of the index, and the weights of its heads.
+    queries: u64,
+    weights: u64,
+    /// How many positions each row sees.
+    pub(super) visible: u64,
+    scores: u64,
+    /// Words of a row's scores, and the rows of one choice.
+    stride: usize,
+    at_once: usize,
 }
 
 /// What the first card holds beside them.
@@ -131,22 +173,33 @@ pub(super) struct FirstPlanes {
     pub(super) constants: u64,
 }
 
-impl PromptPlanes {
-    /// The planes of the card `rank` over a buffer at `base`, and the bytes it takes.
-    pub(super) fn at(base: u64, rank: usize, heads: &Range<usize>) -> (Self, FirstPlanes, u64) {
+/// The planes of one card over its buffer.
+pub(super) struct CardPlanes {
+    pub(super) own: PromptPlanes,
+    /// Those of the first card, and those of the second. The other card's name no place.
+    pub(super) first: FirstPlanes,
+    pub(super) choice: Option<ChoicePlanes>,
+    pub(super) bytes: u64,
+}
+
+impl CardPlanes {
+    /// The planes of the card `rank` over a buffer at `base`, for a seat of `window` positions.
+    pub(super) fn at(base: u64, rank: usize, heads: &Range<usize>, window: usize) -> Self {
         let mut shelf = Shelf(base);
         let rows = |words: usize| UNIT_ROWS * words * 4;
         let tiles = |columns: usize, tiles: usize| tiles * tile_bytes(columns);
         let block = UNIT_ROWS / TILE_ROWS;
         let pair = if rank == 0 { DENSE_WORDS } else { PAIR_WORDS };
-        let own = Self {
+        let own = PromptPlanes {
             tiles: shelf.take(tiles(STREAM_WORDS, block)),
             narrow: shelf.take(rows(LATENT_WORDS)),
             gathered: shelf.take(tiles(LATENT_WORDS, EXPERT_TILES)),
             hidden: shelf.take(tiles(PAIR_WORDS, EXPERT_TILES)),
             pair: shelf.take(tiles(pair, block)),
             queries: shelf.take(rows(QUERY_WORDS)),
-            seen: shelf.take(rows(1)),
+            lists: shelf.take(UNIT_ROWS * LIST_BYTES),
+            counts: shelf.take(rows(1)),
+            order: shelf.take(LIST_BYTES),
             heads: shelf.take(HeadPlanes::over(heads, UNIT_ROWS).words() * 4),
             records: shelf.take(NANO.layers * LAYER_PARTS * PART_WORDS * 4),
             table: shelf.take(RoutedTable::BYTES),
@@ -174,7 +227,24 @@ impl PromptPlanes {
             sheets: first(NANO.layers * SHEET_WORDS * 4),
             constants: first(CONSTANT_BYTES),
         };
-        (own, first, shelf.0 - base)
+        let choice = (rank == 1 && window > NANO_CHOSEN_POSITIONS).then(|| {
+            let stride = index_room(window);
+            let at_once = (SCORE_BYTES / (stride * 4)).min(UNIT_ROWS);
+            ChoicePlanes {
+                queries: shelf.take(rows(INDEX_WORDS)),
+                weights: shelf.take(rows(NANO_INDEX_HEADS)),
+                visible: shelf.take(rows(1)),
+                scores: shelf.take(SCORE_BYTES),
+                stride,
+                at_once,
+            }
+        });
+        Self {
+            own,
+            first,
+            choice,
+            bytes: shelf.0 - base,
+        }
     }
 }
 
@@ -219,6 +289,8 @@ pub(super) enum BlockEvent {
     Queried,
     /// The host wrote the exponents, or the cache rows.
     Stored,
+    /// The first card has the lists of its chosen positions.
+    Chosen,
     /// The first card has the second one's heads.
     Headed,
     /// The host wrote the tables of the experts.
@@ -230,7 +302,7 @@ pub(super) enum BlockEvent {
 }
 
 impl BlockEvent {
-    const COUNT: usize = 8;
+    const COUNT: usize = 9;
     /// The events the host lowers.
     pub(super) const HOST: [Self; 2] = [Self::Stored, Self::Routed];
     pub(super) const ALL: [Self; Self::COUNT] = [
@@ -238,6 +310,7 @@ impl BlockEvent {
         Self::Landed,
         Self::Queried,
         Self::Stored,
+        Self::Chosen,
         Self::Headed,
         Self::Routed,
         Self::Shared,
@@ -259,9 +332,20 @@ pub(super) struct Script {
     pub(super) gate: Option<u64>,
     /// Behind a packet: the signal it lowers, and the one the next packet waits for. Zero is none.
     pub(super) turns: Vec<(usize, u64, u64)>,
+    /// The packets that score positions, and the block's rows each scores them for. Their workgroups follow the block's
+    /// place in the seat.
+    scored: Vec<(usize, Range<usize>)>,
 }
 
 impl Script {
+    /// Sets the packets to a block that starts at position `first`.
+    pub(super) fn set(&mut self, first: usize) -> io::Result<()> {
+        for (packet, rows) in &self.scored {
+            let groups = Choice::groups(rows.len(), first + rows.end);
+            self.plan[*packet].workgroups = u32::try_from(groups).map_err(super::other)?;
+        }
+        Ok(())
+    }
     /// Packets that may run beside each other, behind all before them.
     fn stage(&mut self, stage: impl IntoIterator<Item = Dispatch>) {
         for (i, mut packet) in stage.into_iter().enumerate() {
@@ -430,6 +514,8 @@ pub(super) struct UnitLayer {
     pub(super) betas: Vec<Vec<ProductMatrix>>,
     /// The projection of the decays.
     pub(super) decays: Option<ProductMatrix>,
+    /// The gain and the bias of the norm in front of the index's query matrix.
+    pub(super) asking: [u64; 2],
     /// The gain of the experts' sum, and each card's bank.
     pub(super) gain: u64,
     pub(super) banks: Vec<ExpertBank>,
@@ -452,6 +538,8 @@ pub(super) struct Bench<'a> {
     pub(super) visits: &'a [VisitPlace],
     pub(super) cards: [PromptPlanes; PAIR_CARDS],
     pub(super) first: FirstPlanes,
+    /// The planes of the choice, where a row of the block sees more positions than it attends to.
+    pub(super) choice: Option<ChoicePlanes>,
     /// The first card's heads of the recurrent layers.
     pub(super) heads: Range<usize>,
     /// The planes and the address of the host's buffer.
@@ -642,7 +730,7 @@ impl Bench<'_> {
                     self.recurrent(&mut desk, id, (layer, unit), routed, &mut sheet)?;
                 }
                 TokenMixer::Sparse(layer) => {
-                    self.sparse(&mut desk, id, layer, routed, &mut sheet)?
+                    self.sparse(&mut desk, id, (layer, unit), routed, &mut sheet)?;
                 }
             }
             let bytes = sheet.bytes();
@@ -786,11 +874,13 @@ impl Bench<'_> {
         Ok(())
     }
 
+    /// The rows the attention reads and the ones the experts start from, then the products of both. The queries go to both
+    /// cards. A choice of positions needs the index's query and weights on the second card.
     fn sparse(
         &self,
         desk: &mut Desk,
         id: usize,
-        layer: &SparseLayer,
+        (layer, unit): (&SparseLayer, &UnitLayer),
         routed: Option<&ExpertLayer>,
         sheet: &mut Sheet,
     ) -> io::Result<()> {
@@ -805,28 +895,53 @@ impl Bench<'_> {
                 first.shortcut_tiles,
             )?);
         }
+        if self.choice.is_some() {
+            // The planes of the experts' sums and of the output are free until the attention is done.
+            stage.push(normed(first.read, unit.asking, first.wide, rows)?);
+        }
         desk.script.stage(stage);
-        let mut stage = Vec::with_capacity(7);
+        let mut stage = Vec::with_capacity(9);
         for (matrix, plane) in stored.into_iter().zip(self.host.0.positions) {
             let to = close(self.host(plane), matrix.rows);
             stage.extend(desk.over(&[matrix], own.tiles, rows, to)?);
         }
-        let queries = close(own.queries, QUERY_WORDS);
+        let queries = close(first.attended, QUERY_WORDS);
         stage.extend(desk.over(&[query], own.tiles, rows, queries)?);
+        if let Some(choice) = &self.choice {
+            let from = close(first.read, STREAM_WORDS);
+            let to = close(choice.weights, NANO_INDEX_HEADS);
+            stage.extend(over_rows(sheet, &[layer.weights], rows, from, to, false)?);
+            stage.push(coded(first.wide, rows, layer.asked, first.small_tiles)?);
+        }
         if let Some(layer) = routed {
             stage.extend(self.choosing(desk, layer, sheet)?);
         }
         desk.script.stage(stage);
         desk.script.post(self.signal(id, BlockEvent::Landed))?;
         let both = layer.homes.get(1).is_some_and(Option::is_some);
-        if both {
-            let quads = rows * QUERY_WORDS / 4;
+        let shape = (HEADS, QUERY_WORDS / HEADS);
+        let mut stage = Vec::with_capacity(3);
+        for planes in self.cards.iter().take(1 + usize::from(both)) {
+            stage.push(turned(first.attended, planes.queries, shape, rows)?);
+        }
+        if self.choice.is_some() {
+            let to = close(first.latents, INDEX_WORDS);
+            stage.extend(desk.over(&[layer.asked], first.small_tiles, rows, to)?);
+        }
+        desk.script.stage(stage);
+        if let Some(choice) = &self.choice {
+            let shape = (NANO_INDEX_HEADS, NANO_INDEX_COLUMNS);
             desk.script
-                .stage([copied_quads(self.cards[1].queries, own.queries, quads)?]);
+                .stage([turned(first.latents, choice.queries, shape, rows)?]);
+        }
+        if both {
             desk.script.post(self.signal(id, BlockEvent::Queried))?;
         }
         desk.script.wait(self.signal(id, BlockEvent::Stored))?;
-        desk.script.stage([self.attention(0, layer)?]);
+        if self.choice.is_some() {
+            desk.script.wait(self.signal(id, BlockEvent::Chosen))?;
+        }
+        self.attention(desk, 0, layer)?;
         if both {
             desk.script.wait(self.signal(id, BlockEvent::Headed))?;
         }
@@ -850,19 +965,78 @@ impl Bench<'_> {
         Ok(())
     }
 
+    /// The lists of a card's chosen positions.
+    fn listed(&self, rank: usize) -> Listed {
+        let own = &self.cards[rank];
+        Listed {
+            lists: own.lists,
+            stride: LIST_BYTES,
+            counts: own.counts,
+        }
+    }
+
+    /// The choice of positions for the rows of a block, on the second card, which has the index.
+    fn choose(
+        &self,
+        desk: &mut Desk,
+        layer: &SparseLayer,
+        planes: &ChoicePlanes,
+    ) -> io::Result<()> {
+        for start in (0..self.rows).step_by(planes.at_once) {
+            let rows = start..(start + planes.at_once).min(self.rows);
+            let choice = Choice {
+                index: layer.index,
+                queries: past(planes.queries, start * INDEX_WORDS),
+                weights: past(planes.weights, start * NANO_INDEX_HEADS),
+                scores: planes.scores,
+                stride: planes.stride,
+                visible: past(planes.visible, start),
+                lists: [0, 1].map(|rank| self.listed(rank).behind(start)),
+                fault: self.host(self.host.0.fault),
+                rows: rows.len(),
+            };
+            desk.script.scored.push((desk.script.plan.len(), rows));
+            for packet in choice.packets(planes.stride)? {
+                desk.script.stage([packet]);
+            }
+        }
+        Ok(())
+    }
+
     /// The rows of a block over the positions of one card. The sums go to the first card.
-    fn attention(&self, rank: usize, layer: &SparseLayer) -> io::Result<Dispatch> {
+    fn attention(&self, desk: &mut Desk, rank: usize, layer: &SparseLayer) -> io::Result<()> {
         let home = layer.homes.get(rank).copied().flatten();
         let home = home.ok_or_else(|| refused("an attention on a card without positions"))?;
-        let own = &self.cards[rank];
-        attended(
-            own.queries,
-            (home.keys, home.values),
-            own.seen,
-            self.first.sums[rank],
-            own.powers,
-            self.rows,
-        )
+        let (own, to) = (&self.cards[rank], self.first.sums[rank]);
+        let (listed, longest) = if self.choice.is_some() {
+            (self.listed(rank), NANO_CHOSEN_POSITIONS)
+        } else {
+            let every = Listed {
+                lists: own.order,
+                stride: 0,
+                counts: own.counts,
+            };
+            (every, NANO_CHOSEN_POSITIONS / PAIR_CARDS)
+        };
+        for start in (0..self.rows).step_by(ATTENDED_ROWS) {
+            let attention = ListedAttention {
+                queries: past(own.queries, start * QUERY_WORDS),
+                home: (home.keys, home.values),
+                listed: listed.behind(start),
+                dots: own.hidden,
+                to: ExpertSums {
+                    values: to.values + (start * ExpertSums::ROW_BYTES) as u64,
+                    marks: to.marks + (start * ExpertSums::MARK_BYTES) as u64,
+                },
+                rows: ATTENDED_ROWS.min(self.rows - start),
+                longest,
+                apart: false,
+            };
+            for packet in attention.packets()? {
+                desk.script.stage([packet]);
+            }
+        }
+        Ok(())
     }
 
     fn dense(&self, desk: &mut Desk, pair: &ProductPair) -> io::Result<()> {
@@ -1017,7 +1191,11 @@ impl Bench<'_> {
                     }
                     desk.script.wait(self.signal(id, BlockEvent::Queried))?;
                     desk.script.wait(self.signal(id, BlockEvent::Stored))?;
-                    desk.script.stage([self.attention(1, layer)?]);
+                    if let Some(planes) = &self.choice {
+                        self.choose(&mut desk, layer, planes)?;
+                        desk.script.post(self.signal(id, BlockEvent::Chosen))?;
+                    }
+                    self.attention(&mut desk, 1, layer)?;
                     desk.script.post(self.signal(id, BlockEvent::Headed))?;
                 }
                 TokenMixer::Sparse(_) => {}

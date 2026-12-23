@@ -54,8 +54,6 @@ mod muse_glimmer_formats_device_tests;
 #[cfg(test)]
 mod muse_glimmer_kernels_device_tests;
 pub(crate) mod nemochonk;
-/// The longest seat of the NemoChonk Nano pair: a host holds an unwritten window to it.
-pub use nemochonk::SEAT_POSITIONS as NEMOCHONK_SEAT_POSITIONS;
 pub mod pass_hist;
 pub(crate) mod phases;
 pub(crate) mod piper;

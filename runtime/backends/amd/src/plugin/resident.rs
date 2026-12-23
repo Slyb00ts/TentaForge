@@ -1958,8 +1958,10 @@ impl LoadedModel {
                 }),
             _ => crate::kernels::precision::TokenInt8::NONE,
         };
-        report.coded_prompt =
-            matches!(&self.engine, ResidentEngine::Nano(pair) if pair.codes_prompt());
+        report.coded_prompt = match &self.engine {
+            ResidentEngine::Nano(pair) => Some(pair.codes_prompt()),
+            _ => None,
+        };
         report.drafter_split = matches!(
             self.stages.last(),
             Some(ResidentEngine::Mixed(engine)) if engine.drafts_split_only()
@@ -2829,8 +2831,8 @@ impl LoadedModel {
                 }
                 Ok(None)
             }
-            // the one seat was cut whole at the load, so its window is always promised. A host asks for the padding of a
-            // prompt beside it, which this engine never writes, and a run past the window is refused at its own word
+            // the one seat was cut at the load, so all it reports is always promised. A host asks for the padding of a
+            // prompt beside it, which this engine never writes, and a run past the seat is refused at its own word
             // (`NanoResidentPair::admit`)
             ResidentEngine::Nano(_) => Ok(None),
             ResidentEngine::Dense(engine) => engine.reserve_sequence(seat, positions),
@@ -16173,7 +16175,7 @@ mod tests {
 
     /// **A workspace NemoChonk Nano does not serve is refused as the load begins**, before its card is asked.
     #[test]
-    fn a_nano_load_begins_with_one_short_seat() {
+    fn a_nano_load_begins_with_one_seat_of_its_window() {
         let load = a_nano_load();
         let hash = |hash: &ContentHash| ContentHashRepr::of(hash).expect("a wire hash");
         let profile = &load.manifest.profile;
@@ -16203,7 +16205,7 @@ mod tests {
             .map(drop)
         };
         begin(&load.policy).expect("one seat of 64 positions");
-        for (seats, positions) in [(2, 64), (1, 2_049)] {
+        for (seats, positions) in [(2, 64), (1, 1_048_577)] {
             let refusal = begin(&WorkspacePolicyRepr {
                 seats,
                 selected_context: positions,

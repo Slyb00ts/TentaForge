@@ -11,7 +11,7 @@ use super::plan::{
 use super::plan_tests::Noise;
 use super::price::{NemochonkAllowance, NemochonkQuote, NemochonkSeat};
 use super::target::{NemochonkTarget, NemochonkUpload};
-use super::{BLOCK_ROWS, NANO, SEAT_POSITIONS};
+use super::{BLOCK_ROWS, NANO};
 use crate::discovery::Device;
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::DispatchRunner;
@@ -203,17 +203,25 @@ fn alone(product: &Product, activated: bool) -> Dispatch {
     }
 }
 
+/// The window of the tests over a whole seat: a prompt fills it in a second, and every row sees all of its positions.
+pub(crate) const SEAT: usize = 2048;
+
 /// The target of a file over every card this machine has, through the producer and the engine's own upload. Every card
 /// has to step its part of the recurrent heads.
 pub(super) fn loaded(file: &str) -> NemochonkTarget {
-    let (target, cards) = loaded_over(file, usize::MAX, false);
+    let (target, cards) = loaded_over(file, usize::MAX, false, SEAT);
     assert_eq!(target.stepping(), cards, "a card has no room for its heads");
     target
 }
 
-/// [`loaded`] with the recurrent heads on at most `most` cards and, where `units` asks for it, the prompt on the integer
-/// matrix unit; and the cards the target lies on.
-pub(super) fn loaded_over(file: &str, most: usize, units: bool) -> (NemochonkTarget, usize) {
+/// [`loaded`] with the recurrent heads on at most `most` cards, a seat of `positions` and, where `units` asks for it, the
+/// prompt on the integer matrix unit; and the cards the target lies on.
+pub(super) fn loaded_over(
+    file: &str,
+    most: usize,
+    units: bool,
+    positions: usize,
+) -> (NemochonkTarget, usize) {
     use tenta_serving::ManifestProducer;
     use tenta_serving::producer::{OriginalModelProduction, WeightBridges};
     let path = std::path::Path::new(tenta_test_models::path(file));
@@ -274,7 +282,7 @@ pub(super) fn loaded_over(file: &str, most: usize, units: bool) -> (NemochonkTar
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
     let seat = NemochonkSeat {
-        positions: SEAT_POSITIONS,
+        positions,
         units,
         requested: &plan,
         effective: &plan,
@@ -329,24 +337,24 @@ pub(crate) fn digest(row: &[f32]) -> String {
         .collect()
 }
 
-/// The last row's logits on two R9700s by prompt length, as blocks of 64, 128 and 256 rows gave them before this
-/// engine (TF-P02-142).
+/// The last row's logits on two R9700s by prompt length, retained since the attention reads a list of positions
+/// (TF-P02-142).
 pub(crate) const ANSWERS: [(usize, &str); 4] = [
     (
         39,
-        "b637ae3d36c107340377b9628e91168c5be6b28aa18e62a4f44c01b8f96be5ba",
+        "c57de2d866e011bff18d24d6c8dca6c99213f5b30d62998d80f9c3510f03e86f",
     ),
     (
         256,
-        "25655b1fd943bfee43339f7056985e291abf1d2e7b704393591f1df925ba5ff7",
+        "278c3199fdc7c89cf06756eb8f8e3a126a062696cfbecedb3bcbd4807e021b01",
     ),
     (
         1024,
-        "26b178d328a45b0a8c185ecee65f231a60b91c5aa4c5fdac7f1f805abda11276",
+        "0500f210e62283e51be682d70f8d752700633fedcf9415cb3e31c10fe3ece9cd",
     ),
     (
         1792,
-        "c33d322ef59939f55324e01db9de4b189f27eb735779391fd396dcf9fe8a5cc2",
+        "244fb21c103f1afd81d75c004794bdc6afd7e2d776c70abd3a4ba0605829ef20",
     ),
 ];
 
@@ -382,7 +390,7 @@ fn a_long_prompts_diagnostic_rate() {
 fn a_full_seats_state() {
     let mut target = loaded("whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf");
     target.reset().unwrap();
-    let ids = story(SEAT_POSITIONS);
+    let ids = story(SEAT);
     let row = target.prompt_block(&ids, true).unwrap().unwrap();
     eprintln!("retained state: scores {}", digest(&row));
     for (i, plane) in target.state_digests().unwrap().iter().enumerate() {
@@ -397,7 +405,8 @@ fn a_full_seats_state() {
 #[ignore = "opens /dev/kfd on every RDNA4 card and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn a_prompts_answer_does_not_depend_on_its_cut() {
     let mut target = loaded("whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf");
-    for (length, known) in ANSWERS {
+    let mut answers = Vec::new();
+    for (length, _) in ANSWERS {
         let ids = story(length);
         // The first pass of a length warms the cards up. The rates are diagnostic, not a benchmark.
         for pass in 0..2 {
@@ -416,9 +425,12 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
                 "diagnostic: {length} tokens, pass {pass}, pick {best}: {rate:.1} tokens a second"
             );
             assert_eq!((row.len(), target.position()), (NANO.vocabulary, length));
-            assert_eq!(digest(&row), known, "{length} tokens");
+            answers.push((length, digest(&row)));
         }
     }
+    let answers = answers.iter().map(|(length, row)| (*length, row.as_str()));
+    let known = ANSWERS.iter().flat_map(|&known| [known; 2]);
+    assert_eq!(answers.collect::<Vec<_>>(), known.collect::<Vec<_>>());
     let ids = story(600);
     let mut known = None;
     for (most, ends) in [
@@ -461,11 +473,7 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
             .prompt_block(&[1, NANO.vocabulary as u32], true)
             .is_err()
     );
-    assert!(
-        target
-            .prompt_block(&[1; SEAT_POSITIONS - 19], true)
-            .is_err()
-    );
+    assert!(target.prompt_block(&[1; SEAT - 19], true).is_err());
     assert!(target.prompt_blocks_of(&ids[20..], true, 0).is_err());
     assert!(
         target
@@ -482,7 +490,7 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
 #[ignore = "opens /dev/kfd on every RDNA4 card and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn heads_on_one_card_answer_alike() {
     let file = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
-    let (mut target, _) = loaded_over(file, 1, false);
+    let (mut target, _) = loaded_over(file, 1, false, SEAT);
     assert_eq!(target.stepping(), 1);
     for (length, known) in ANSWERS {
         target.reset().unwrap();
@@ -491,12 +499,13 @@ fn heads_on_one_card_answer_alike() {
     }
 }
 
-/// Overwrite every sparse position before comparing. The 2,049th row must fail without mutation.
+/// Overwrite every sparse position before comparing. The 2,049th row must fail without mutation. The planes are the state
+/// matrices, the past rows, each card's keys and values, and the index, which only the last card has.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs the Nano Q3 fixture"]
 fn a_full_seat_preserves_every_plane_across_cuts() {
     let mut target = loaded("whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf");
-    let ids = story(SEAT_POSITIONS);
+    let ids = story(SEAT);
     assert_eq!(ids.len(), 2048);
     let mut expected = None;
     for (cut, width) in [(0, 256), (2047, 256), (511, 77)] {
@@ -515,7 +524,7 @@ fn a_full_seat_preserves_every_plane_across_cuts() {
             .unwrap();
         assert_eq!(target.position(), 2048);
         let planes = target.state_digests().unwrap();
-        assert_eq!(planes.len(), 8);
+        assert_eq!(planes.len(), 7);
         assert!(target.prompt_block(&ids[..1], true).is_err());
         assert_eq!(target.position(), 2048);
         assert_eq!(target.state_digests().unwrap(), planes);

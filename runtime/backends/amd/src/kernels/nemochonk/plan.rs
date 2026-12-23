@@ -7,16 +7,14 @@
 //! A stage is a list of packets that may run beside each other. The first packet of a stage waits for every
 //! packet before it. No function here reads or writes a card.
 
-use super::{
-    BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS, refused,
-};
+use super::sparse::NANO_CHOSEN_POSITIONS;
+use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS, refused};
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES, Program};
 use crate::kernels::qwen::{ElementwiseOp, elementwise_arguments, elementwise_flat};
 use crate::kernels::stream::{self, NormStrides};
 use std::io;
 use std::ops::Range;
 use tenta_schedule::routed::RoutedOrder;
-use tenta_tensor_parallel::partition::slice_positions;
 
 pub(super) type Stages = Vec<Vec<Dispatch>>;
 
@@ -41,21 +39,15 @@ pub(super) const TILE_LIMIT: usize = 2
 /// Bit 31 of the product's type word: store the activation of the row sum.
 const ACTIVATED: u64 = 1 << 63;
 
-/// Positions of one tile of attention partials, its heads, and the words of one head's record: 256 values, a
-/// maximum and a mass.
-pub(super) const PARTIAL_POSITIONS: usize = 32;
-pub(super) const PARTIAL_HEADS: usize = 16;
-pub(super) const HEAD_RECORD: usize = 258;
-/// FP32 words of one tile of partials.
-const PARTIAL_TILE: usize = PARTIAL_HEADS * HEAD_RECORD;
-/// FP32 words of the partials one launch may leave on a card: 512 tiles.
-pub(super) const PARTIAL_LIMIT: usize = 512 * PARTIAL_TILE;
-
 /// FP32 words of a card's results. Every pick of a routed block may lie on one card, the shared rows beside them.
 pub(super) const RESULT_WORDS: usize = BLOCK_ROWS * (STREAM_WORDS + GATES * LATENT_WORDS);
-const _: () = assert!(PARTIAL_LIMIT <= RESULT_WORDS);
-/// The selected positions come first, then up to 4,096 words a row.
-pub(super) const INPUT_WORDS: usize = SEAT_POSITIONS + BLOCK_ROWS * 4096;
+/// The word of a card's results in host memory that a choice of positions sets once a score is no number. It lies behind
+/// all results and stays zero as long as the target answers.
+pub(super) const FAULT: usize = RESULT_WORDS;
+/// The words of a card's results in host memory.
+pub(super) const LANDED_WORDS: usize = RESULT_WORDS + 16;
+/// The first positions in order come first, the list of a row that sees no others. Then up to 4,096 words a row.
+pub(super) const INPUT_WORDS: usize = NANO_CHOSEN_POSITIONS + BLOCK_ROWS * 4096;
 const _: () = assert!(BLOCK_ROWS * (LATENT_WORDS + STREAM_WORDS) <= BLOCK_ROWS * 4096);
 /// Activations of one launch: every pick of a row may lie on one card, its shared pair beside them.
 pub(super) const HIDDEN_WORDS: usize = BLOCK_ROWS * (GATES + 1) * PAIR_WORDS;
@@ -200,7 +192,7 @@ impl HeadPlanes {
 }
 
 /// The card address `words` FP32 words past `base`.
-pub(super) fn past(base: u64, words: usize) -> u64 {
+pub(super) const fn past(base: u64, words: usize) -> u64 {
     base + (words * 4) as u64
 }
 
@@ -558,9 +550,9 @@ pub(super) struct BlockBuffers {
 }
 
 impl BlockBuffers {
-    /// The rows of a launch, behind the selected positions.
-    fn rows(self) -> u64 {
-        past(self.input, SEAT_POSITIONS)
+    /// The rows of a launch, behind the positions in order.
+    pub(super) const fn rows(self) -> u64 {
+        past(self.input, NANO_CHOSEN_POSITIONS)
     }
 }
 
@@ -886,91 +878,11 @@ pub(super) fn recurrent_output(
 /// Taps of the causal convolution, the row's own among them.
 pub(super) const NANO_TAPS: usize = 4;
 
-/// Card addresses of one sparse layer's stored rows on one card, and how many rows it has room for there.
+/// Card addresses of one sparse layer's stored rows on one card.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SparseHome {
     pub(super) keys: u64,
     pub(super) values: u64,
-    pub(super) room: usize,
-}
-
-/// FP32 words of the partials one card stores for a row that sees `visible` positions.
-pub(super) fn partial_words(rank: usize, ranks: usize, visible: usize) -> usize {
-    slice_positions(visible, rank, ranks).div_ceil(PARTIAL_POSITIONS) * PARTIAL_TILE
-}
-
-/// The rows of one attention launch.
-#[derive(Clone, Debug)]
-pub(super) struct PartialBatch {
-    /// The first word of each row's records on each card.
-    pub(super) places: Vec<Vec<usize>>,
-    /// The words each card uses.
-    pub(super) used: Vec<usize>,
-}
-
-/// The rows from `rows.start` whose partials fit one launch. `stored` positions lay in the cache before the
-/// block, and a row sees its own.
-pub(super) fn partial_batch(
-    stored: usize,
-    rows: Range<usize>,
-    ranks: usize,
-) -> io::Result<PartialBatch> {
-    let mut used = vec![0; ranks];
-    let mut places = Vec::new();
-    for row in rows {
-        let next = used
-            .iter()
-            .enumerate()
-            .map(|(rank, words)| words + partial_words(rank, ranks, stored + row + 1))
-            .collect::<Vec<_>>();
-        if next.iter().any(|&words| words > PARTIAL_LIMIT) {
-            break;
-        }
-        places.push(std::mem::replace(&mut used, next));
-    }
-    if places.is_empty() {
-        return Err(refused("an attention row that fits no launch"));
-    }
-    Ok(PartialBatch { places, used })
-}
-
-/// The partials of consecutive rows on one card. `rows` pairs the positions a row sees with the word its records
-/// start at. A row's query is the next 4,096 words of the input.
-pub(super) fn partial_stage(
-    (rank, ranks): (usize, usize),
-    buffers: BlockBuffers,
-    home: SparseHome,
-    rows: &[(usize, usize)],
-) -> io::Result<Vec<Dispatch>> {
-    let mut stage = Vec::with_capacity(rows.len());
-    for (i, &(visible, place)) in rows.iter().enumerate() {
-        let count = slice_positions(visible, rank, ranks);
-        if count == 0 {
-            continue;
-        }
-        let words = partial_words(rank, ranks, visible);
-        if place + words > PARTIAL_LIMIT {
-            return Err(refused("attention partials past their launch"));
-        }
-        let plane = (home.room * 256) as u64;
-        let spans = [
-            (home.keys, plane),
-            (home.values, plane),
-            (
-                past(buffers.rows(), i * QUERY_WORDS),
-                (QUERY_WORDS * 4) as u64,
-            ),
-            (buffers.input, (SEAT_POSITIONS * 4) as u64),
-            (past(buffers.results, place), (words * 4) as u64),
-        ];
-        let count = u32::try_from(count).map_err(super::other)?;
-        let room = u32::try_from(home.room).map_err(super::other)?;
-        stage.push(
-            Dispatch::nano_partial(count, room, false, spans)
-                .ok_or_else(|| refused("an attention row outside its cache"))?,
-        );
-    }
-    Ok(stage)
 }
 
 /// The rows of a block whose shared pair runs on one card, with that card's own matrices.

@@ -12,13 +12,17 @@ use super::decode::PLAN_BYTES;
 use super::lead::unit_bytes;
 use super::matrix::Order;
 use super::plan::{
-    DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS, MIXED_WORDS,
-    NANO_TAPS, ProductPair, QUAD_BYTES, RECURRENT_MATRICES, RESULT_WORDS, TILE_LIMIT, TILE_RECORD,
-    TileStorage, channel_runs, head_runs,
+    DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS,
+    LANDED_WORDS, MIXED_WORDS, NANO_TAPS, ProductPair, QUAD_BYTES, RECURRENT_MATRICES,
+    RESULT_WORDS, TILE_LIMIT, TILE_RECORD, TileStorage, channel_runs, head_runs,
+};
+use super::rows::READ_BEHIND;
+use super::sparse::{
+    INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS,
 };
 use super::{
-    BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS,
-    STREAM_WORDS, malformed, other, refused,
+    BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS,
+    WINDOW, malformed, other, refused,
 };
 use crate::kernels::qwen::allocation_bytes;
 use crate::memory::{PAGE_BYTES, mapping_overhead_bytes};
@@ -101,8 +105,9 @@ impl Directory {
         })?;
         Ok((stored, storage))
     }
-    /// Whether the integer matrix unit has a product for every matrix of a prompt block but four that stay with the
-    /// tiles: the last row's readout, the router, and the strengths and decays of a recurrent layer, which are too few.
+    /// Whether the integer matrix unit has a product for every matrix of a prompt block but five that stay with the
+    /// tiles: the last row's readout, the router, the weights of the index's heads, and the strengths and decays of a
+    /// recurrent layer, which are too few.
     pub(super) fn takes_units(&self) -> io::Result<bool> {
         let mut all = true;
         for (name, rows, columns) in matrices()? {
@@ -116,6 +121,8 @@ impl Directory {
                 let decays = self.matrix(&decays, DECAYS, STREAM_WORDS);
                 // A type with a lane table would need it on the card for these rows alone.
                 !storage.indexed() && decays.is_ok_and(|(_, storage)| !storage.indexed())
+            } else if name.ends_with(".indexer.proj.weight") {
+                !storage.indexed()
             } else {
                 Order::of(storage.code).is_some_and(|order| bank || order == Order::Halves)
             };
@@ -166,14 +173,22 @@ pub(super) fn named(layer: usize, key: &str) -> String {
 /// A matrix of a layer: its key, its rows and its columns.
 pub(super) type MatrixShape = (&'static str, usize, usize);
 
-/// The matrices of a sparse attention, the products over the residual row first.
-pub(super) const SPARSE_MATRICES: [MatrixShape; 5] = [
+/// The matrices of a sparse attention: the products over the residual row, the output, the index's query over the normed
+/// row, and the weights of the index's heads.
+pub(super) const SPARSE_MATRICES: [MatrixShape; 7] = [
     ("attn_q", QUERY_WORDS, STREAM_WORDS),
     ("attn_k", 256, STREAM_WORDS),
     ("attn_v", 256, STREAM_WORDS),
-    ("indexer.attn_k", 128, STREAM_WORDS),
+    ("indexer.attn_k", NANO_INDEX_COLUMNS, STREAM_WORDS),
     ("attn_output", STREAM_WORDS, QUERY_WORDS),
+    ("indexer.attn_q_b", INDEX_WORDS, STREAM_WORDS),
+    ("indexer.proj", NANO_INDEX_HEADS, STREAM_WORDS),
 ];
+
+/// The positions a layer's index has room for. A launch of its scores reads whole runs of them.
+pub(super) const fn index_room(positions: usize) -> usize {
+    positions.next_multiple_of(SCORED_POSITIONS)
+}
 pub(super) const DENSE_PAIR: [MatrixShape; 2] = [
     ("ffn_up", NANO.feed_forward, STREAM_WORDS),
     ("ffn_down", STREAM_WORDS, NANO.feed_forward),
@@ -344,7 +359,7 @@ pub(super) struct CardPrice {
     pub(super) hidden: u64,
     pub(super) staged: u64,
     pub(super) table: u64,
-    /// Keys, values and index rows of the seat.
+    /// The card's keys and values of the seat, and on the last card the index rows of all positions.
     pub(super) sparse: [u64; 3],
     /// The planes of a recurrent block, the state matrices and the convolution's past rows.
     pub(super) recurrence: [u64; 3],
@@ -435,8 +450,8 @@ impl CardPrice {
 
 /// A bound on the words of host memory a target keeps for each row of its largest block: the three streams, the two
 /// rows read from them, the embedding as stored and as decoded, a routed layer's shared row, and at most 20,000 words
-/// of the rest. That is 8,960 words of latents, queries and heads, which stay between layers, a position's cache row
-/// and the lists that name a routed launch's products.
+/// of the rest. That is 8,960 words of latents, queries and heads, which stay between layers, a position's cache row, what
+/// the index is asked with and the list it answers, and the lists that name a routed launch's products.
 const HOST_ROW_WORDS: usize = 8 * STREAM_WORDS + 20_000;
 
 /// A bound on the host memory of the scripts of a block on the matrix units.
@@ -445,6 +460,8 @@ const UNIT_SCRIPT_BYTES: u64 = 4 << 20;
 /// The bytes one seat of a target holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Price {
+    /// The seat's window.
+    positions: usize,
     pub(super) cards: Vec<CardPrice>,
     /// The results of each card in host memory.
     pub(super) results: u64,
@@ -470,7 +487,7 @@ impl Price {
                 "blocks on the matrix units with all heads on one card",
             ));
         }
-        let (cards, host) = unit_bytes([&first.heads, &second.heads]);
+        let (cards, host) = unit_bytes([&first.heads, &second.heads], self.positions);
         [first.units, second.units] = cards;
         self.host += host + UNIT_SCRIPT_BYTES;
         Ok(self)
@@ -550,10 +567,15 @@ impl Price {
         if !(1..=arena.len()).contains(&stepping) {
             return Err(refused("recurrent heads on no or too many cards"));
         }
-        if !(1..=SEAT_POSITIONS).contains(&seat.positions) {
+        if !(1..=WINDOW).contains(&seat.positions) {
             return Err(refused(&format!(
-                "a seat of {} positions: this engine serves 1 to {SEAT_POSITIONS}, where a row attends to every \
-                 position before it",
+                "a seat of {} positions: the model has 1 to {WINDOW}",
+                seat.positions
+            )));
+        }
+        if seat.positions > NANO_CHOSEN_POSITIONS && arena.len() != PAIR_CARDS {
+            return Err(refused(&format!(
+                "a seat of {} positions off a pair of cards: past {NANO_CHOSEN_POSITIONS} the second card chooses for the first",
                 seat.positions
             )));
         }
@@ -578,6 +600,10 @@ impl Price {
         .map_err(other)?;
         let shares = seat_state(1, stepping).map_err(other)?;
         let recurrent = NanoGdpLayout::for_ranks(stepping).map_err(other)?;
+        let attending = NANO
+            .recurrence
+            .map_or(0, |schedule| schedule.attention_layers(NANO.layers));
+        let index = (attending * index_room(seat.positions) * NANO_INDEX_COLUMNS) as u64;
         let mut cards = Vec::with_capacity(arena.len());
         for (rank, (&weights, (sparse, _))) in arena.iter().zip(planes).enumerate() {
             let heads = shares.get(rank).map_or(0..0, |share| share.heads.clone());
@@ -597,16 +623,21 @@ impl Price {
                 arena: weights + QUAD_BYTES as u64,
                 copies,
                 maps: maps.clone(),
-                input: single(INPUT_WORDS),
+                // The dots fetch a row's next columns ahead, also behind the last row.
+                input: single(INPUT_WORDS) + READ_BEHIND as u64,
                 hidden: single(HIDDEN_WORDS),
                 staged: single(RESULT_WORDS),
                 table: single(TILE_LIMIT * TILE_RECORD),
-                sparse: [sparse.keys, sparse.values, sparse.index],
+                sparse: [
+                    sparse.keys,
+                    sparse.values,
+                    if rank + 1 == arena.len() { index } else { 0 },
+                ],
                 recurrence,
                 units: 0,
             });
         }
-        let results = single(RESULT_WORDS);
+        let results = single(LANDED_WORDS);
         let vectors = directory
             .vectors()
             .map(|(_, stored)| stored.geometry.rows * stored.geometry.columns * 4)
@@ -625,6 +656,7 @@ impl Price {
             // Bound both the fetched bytes and their contiguous copy while binding decay matrices.
             + 2 * single(DECAYS * STREAM_WORDS);
         Ok(Self {
+            positions: seat.positions,
             cards,
             results,
             host,
@@ -720,6 +752,22 @@ impl NemochonkQuote {
     /// do not allow it.
     pub(crate) fn units(&self) -> bool {
         self.price.units()
+    }
+
+    /// The positions of the seat.
+    pub(crate) fn window(&self) -> u64 {
+        self.positions as u64
+    }
+
+    /// Whether both prices share the target out over the cards in the same way, whatever their windows.
+    pub(crate) fn arranged_as(&self, other: &Self) -> bool {
+        let of = |quote: &Self| {
+            let cards = quote.price.cards.iter();
+            cards
+                .map(|card| (card.heads.clone(), card.readout.clone(), card.units > 0))
+                .collect::<Vec<_>>()
+        };
+        of(self) == of(other)
     }
 
     /// What the load takes of each card.

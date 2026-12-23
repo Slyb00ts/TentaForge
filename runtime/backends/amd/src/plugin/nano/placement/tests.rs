@@ -5,7 +5,7 @@
 // =============================================================================
 
 use super::*;
-use crate::kernels::nemochonk::SEAT_POSITIONS;
+use crate::kernels::nemochonk::WINDOW;
 use crate::kernels::nemochonk::host_tests::made_quote;
 use crate::plugin::nano::tests::plan_with;
 use tenta_device::plugin::groups::GroupFunction;
@@ -13,6 +13,7 @@ use tenta_device::plugin::repr::{ModelShapeRepr, admit_tensor_placement};
 
 const FP8: u32 = Block::ENCODING_FP8_E4M3;
 const RUNNER: [u64; 3] = [5 << 20, 4096, 1];
+const SEAT_POSITIONS: usize = 1 << 18;
 const PAIR: Query = Query::new(2, (FP8, FP8), 1, SEAT_POSITIONS as u64, 0);
 
 fn manifest() -> (&'static [u8], ContentHashRepr) {
@@ -71,6 +72,23 @@ fn a_working_set_names_every_part() {
     );
 }
 
+/// What a host is told of the model's window holds for every seat, so a seat cut to its budget leaves the host's sums
+/// closed. The first card, which has the less room, is the busier one with and without a choice.
+#[test]
+fn a_window_moves_no_working_set() {
+    let working = |positions| {
+        let held = made_quote(positions).cards().unwrap();
+        held.iter().map(|held| held.working).collect::<Vec<_>>()
+    };
+    let (longest, chosen, attended) = (working(WINDOW), working(2304), working(2048));
+    assert_eq!(longest, chosen);
+    assert_eq!(longest[0], attended[0]);
+    assert!(
+        attended[1] < longest[1] && longest[1] < longest[0],
+        "{longest:?}"
+    );
+}
+
 /// The pair's answer is one a host admits: each card's own weights, one working set, and the exchange beside it.
 #[test]
 fn the_pairs_answer_is_the_loads_price() {
@@ -80,10 +98,14 @@ fn the_pairs_answer_is_the_loads_price() {
     let whole = figures(&parts).unwrap();
     let answer = ranks(&quote, &block(FP8, FP8).unwrap(), parts).unwrap();
     admit_tensor_placement(&PAIR, shape.kv_heads, &answer).unwrap();
+    // Half of the keys and the values of sixteen positions on each card, and their index rows on the last one.
+    assert_eq!(
+        [&answer[0], &answer[1]].map(|rank| rank.cache_bytes_per_block),
+        [4096, 6144]
+    );
     for (rank, held) in answer.iter().zip(quote.cards().unwrap()) {
         assert_eq!(rank.weight_bytes, held.weights);
         assert_eq!((rank.key_groups, rank.slices), (1, 2));
-        assert_eq!(rank.cache_bytes_per_block, 5120);
         assert_eq!(rank.exchange_bytes, whole.exchange_bytes);
         assert_eq!(rank.working_budgeted + rank.exchange_bytes, whole.budgeted);
     }
@@ -97,7 +119,7 @@ fn a_question_the_engine_does_not_serve_is_refused_by_name() {
     for (window, named) in [
         ((2, longest), "2 seats"),
         ((1, 0), "0 positions"),
-        ((1, longest + 1), "2049 positions"),
+        ((1, WINDOW as u64 + 1), "1048577 positions"),
     ] {
         let refusal = quoted(manifest(), window, &plan).unwrap_err().to_string();
         assert!(refusal.contains(named), "{named}: {refusal}");

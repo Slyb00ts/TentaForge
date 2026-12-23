@@ -1,15 +1,16 @@
 // =============================================================================
 // File: host.rs
 // Description: The host's arithmetic between two launches of a NemoChonk prompt block, on the shared worker pool.
-// Example: fold_row(&[(positions, records)], &mut heads)?;
+// Example: fold_row(&[Attended::of(words)?], &mut heads)?;
 // =============================================================================
 
 //! Every function works on rows that do not touch each other, so the split over threads changes no bits. The threads
 //! are a lease of the process's pool ([`Team`]), taken once a prompt call: no launch waits for a thread to start.
 //! `None` means a value that is no number, or a shape that is not the block's.
 
-use super::plan::{DECAYS, HEAD_RECORD, PARTIAL_HEADS, PARTIAL_POSITIONS, Picks, TILE_TOKENS};
-use super::{GATES, LATENT_WORDS, STREAM_WORDS, other, refused};
+use super::plan::{DECAYS, Picks, TILE_TOKENS};
+use super::sparse::HEADS;
+use super::{GATES, LATENT_WORDS, QUERY_WORDS, STREAM_WORDS, other, refused};
 use crate::kernels::gemm::half_value;
 use std::cell::RefCell;
 use std::f32::consts::LOG2_E;
@@ -24,7 +25,7 @@ use tenta_schedule::nemochonk::{Crew, expert_route, hand_out, normalized_latent}
 use tenta_schedule::routed::{RoutedOrder, routed_order};
 
 /// Values of one attention head.
-const HEAD_VALUES: usize = HEAD_RECORD - 2;
+const HEAD_VALUES: usize = QUERY_WORDS / HEADS;
 /// Host threads of one prompt call. Past eight the rows of a block are too few to share.
 const MOST_THREADS: usize = 8;
 /// Rows one thread takes at a time.
@@ -224,80 +225,54 @@ pub(super) fn blend_plain(weight: f32, values: &[f32; HEAD_VALUES], sums: &mut [
     }
 }
 
-/// One card's part of an attended row: each head's unnormalized values, maximum and mass.
-struct Folded {
-    sums: [[f32; HEAD_VALUES]; PARTIAL_HEADS],
-    peaks: [f32; PARTIAL_HEADS],
-    masses: [f32; PARTIAL_HEADS],
+/// What a card leaves of an attended row: each head's peak and mass, then the sums of all heads for each run of the listed
+/// positions.
+#[derive(Clone, Copy)]
+pub(super) struct Attended<'a> {
+    marks: &'a [f32; 2 * HEADS],
+    runs: &'a [[f32; QUERY_WORDS]],
 }
 
-/// The records of `rows` positions, all heads of a tile together, folded in the order they lie in. A head meets
-/// its tiles in ascending order, as in `merge_selected`. Refused: a wrong size, a maximum or a value that is no
-/// number, a mass no tile can have.
-fn fold_tiles(rows: usize, words: &[f32]) -> Option<Folded> {
-    let (records, rest) = words.as_chunks::<HEAD_RECORD>();
-    let tiles = rows.div_ceil(PARTIAL_POSITIONS);
-    if tiles == 0 || !rest.is_empty() || records.len() != tiles * PARTIAL_HEADS {
-        return None;
+impl<'a> Attended<'a> {
+    /// The row in the words a card left of it alone.
+    pub(super) fn of(words: &'a [f32]) -> Option<Self> {
+        let (marks, runs) = words.split_first_chunk::<{ 2 * HEADS }>()?;
+        Self::apart(marks, runs)
     }
-    let mut peaks = [f32::NEG_INFINITY; PARTIAL_HEADS];
-    for (i, record) in records.iter().enumerate() {
-        let most = (rows - i / PARTIAL_HEADS * PARTIAL_POSITIONS).min(PARTIAL_POSITIONS);
-        let (peak, mass) = (record[HEAD_VALUES], record[HEAD_VALUES + 1]);
-        if !peak.is_finite() || !(1.0..=most as f32).contains(&mass) {
-            return None;
-        }
-        let held = &mut peaks[i % PARTIAL_HEADS];
-        *held = held.max(peak);
+    /// The row whose marks and runs lie apart.
+    pub(super) fn apart(marks: &'a [f32], runs: &'a [f32]) -> Option<Self> {
+        let (runs, rest) = runs.as_chunks();
+        let marks = marks.try_into().ok()?;
+        (!runs.is_empty() && rest.is_empty()).then_some(Self { marks, runs })
     }
-    let mut all = Folded {
-        sums: [[0.; HEAD_VALUES]; PARTIAL_HEADS],
-        peaks,
-        masses: [0.; PARTIAL_HEADS],
-    };
-    for (i, record) in records.iter().enumerate() {
-        let head = i % PARTIAL_HEADS;
-        let (peak, mass) = (record[HEAD_VALUES], record[HEAD_VALUES + 1]);
-        let values = record.first_chunk::<HEAD_VALUES>()?;
-        if tiles == 1 {
-            all.sums[head] = *values;
-            all.masses[head] = mass;
-        } else {
-            let weight = ((peak - peaks[head]) * LOG2_E).exp2();
-            all.masses[head] = weight.mul_add(mass, all.masses[head]);
-            blend(weight, values, &mut all.sums[head]);
-        }
-    }
-    // A value that is no number stays one through every fused step, whatever its weight.
-    (finite(&all.masses) && finite(all.sums.as_flattened())).then_some(all)
 }
 
-/// `tenta_tensor_parallel::nemochonk::merge_selected` for one row that sees every position, without a copy of
-/// the records. `parts` pairs the positions each card holds with its records, the cards in order. The normalized
-/// heads go to `out`.
-pub(super) fn fold_row(parts: &[(usize, &[f32])], out: &mut [f32]) -> Option<()> {
-    let mut cards = Vec::with_capacity(parts.len());
-    for &(rows, words) in parts {
-        if rows > 0 {
-            cards.push(fold_tiles(rows, words)?);
-        } else if !words.is_empty() {
-            return None;
-        }
-    }
+/// The normalized heads of a row from what its cards left, in their order, as `NanoRowsFold` has them. A card without a
+/// position of the row leaves an infinitely low peak and no mass.
+pub(super) fn fold_row(cards: &[Attended<'_>], out: &mut [f32]) -> Option<()> {
     let (heads, rest) = out.as_chunks_mut::<HEAD_VALUES>();
-    if cards.is_empty() || !rest.is_empty() || heads.len() != PARTIAL_HEADS {
+    if cards.is_empty() || !rest.is_empty() || heads.len() != HEADS {
         return None;
     }
     for (head, row) in heads.iter_mut().enumerate() {
-        let largest = cards
-            .iter()
-            .fold(f32::NEG_INFINITY, |most, card| most.max(card.peaks[head]));
+        let peaks = cards.iter().map(|card| card.marks[2 * head]);
+        let largest = peaks.clone().fold(f32::NEG_INFINITY, f32::max);
+        // The largest of two is the number where the other one is none.
+        if !largest.is_finite() || peaks.clone().any(f32::is_nan) {
+            return None;
+        }
         let mut total = 0f32;
         row.fill(0.);
-        for card in &cards {
-            let weight = ((card.peaks[head] - largest) * LOG2_E).exp2();
-            total = weight.mul_add(card.masses[head], total);
-            blend(weight, &card.sums[head], row);
+        for (card, peak) in cards.iter().zip(peaks) {
+            let mut sums = [0f32; HEAD_VALUES];
+            for run in card.runs {
+                for (sum, value) in sums.iter_mut().zip(&run[head * HEAD_VALUES..]) {
+                    *sum += value;
+                }
+            }
+            let weight = ((peak - largest) * LOG2_E).exp2();
+            total = weight.mul_add(card.marks[2 * head + 1], total);
+            blend(weight, &sums, row);
         }
         let share = total.recip();
         for value in row.iter_mut() {
@@ -305,6 +280,101 @@ pub(super) fn fold_row(parts: &[(usize, &[f32])], out: &mut [f32]) -> Option<()>
         }
     }
     finite(out).then_some(())
+}
+
+/// `[heads][columns]` as `[columns][heads]`, the order in which the attention's programs read a query.
+pub(super) fn turned_row(row: &[f32], heads: usize, out: &mut [f32]) -> Option<()> {
+    if heads == 0 || !row.len().is_multiple_of(heads) || out.len() != row.len() {
+        return None;
+    }
+    let columns = row.len() / heads;
+    for (column, lanes) in out.chunks_exact_mut(heads).enumerate() {
+        for (value, head) in lanes.iter_mut().zip(row.chunks_exact(columns)) {
+            *value = head[column];
+        }
+    }
+    Some(())
+}
+
+/// The norm of the residual row a sparse layer's index is asked with.
+#[derive(Debug)]
+pub(super) struct QueryNorm {
+    pub(super) gain: Vec<f32>,
+    pub(super) bias: Vec<f32>,
+}
+
+/// Lanes of a sum over a row's columns.
+const LANES: usize = 32;
+
+/// Neighbours at falling distances, added until one sum is left.
+#[inline(always)]
+pub(super) fn joined<T: Copy + std::ops::Add<Output = T>>(mut lanes: [T; LANES]) -> T {
+    for step in [16, 8, 4, 2, 1] {
+        for lane in 0..step {
+            lanes[lane] = lanes[lane] + lanes[lane + step];
+        }
+    }
+    lanes[0]
+}
+
+impl QueryNorm {
+    pub(super) fn checked(gain: Vec<f32>, bias: Vec<f32>) -> io::Result<Self> {
+        if [gain.len(), bias.len()] != [STREAM_WORDS; 2] || !finite(&gain) || !finite(&bias) {
+            return Err(refused("the query norm of a sparse layer is malformed"));
+        }
+        Ok(Self { gain, bias })
+    }
+    /// The normed row, as `NanoSparseNorm` has it: the mean and the spread in binary64, the rest in binary32.
+    pub(super) fn normed(&self, x: &[f32], out: &mut [f32]) -> Option<()> {
+        let x = x.first_chunk::<STREAM_WORDS>()?;
+        let out = out.first_chunk_mut::<STREAM_WORDS>()?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: the processor has both features the function is compiled for.
+                unsafe { self.normed_fused(x, out) };
+                return finite(out).then_some(());
+            }
+        }
+        self.normed_plain(x, out);
+        finite(out).then_some(())
+    }
+    /// The same steps, compiled for registers of eight.
+    ///
+    /// # Safety
+    ///
+    /// The processor has AVX2 and FMA.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn normed_fused(&self, x: &[f32; STREAM_WORDS], out: &mut [f32; STREAM_WORDS]) {
+        self.normed_plain(x, out);
+    }
+    #[inline(always)]
+    fn normed_plain(&self, x: &[f32; STREAM_WORDS], out: &mut [f32; STREAM_WORDS]) {
+        let share = 1. / STREAM_WORDS as f64;
+        let turns = x.as_chunks::<LANES>().0;
+        let mut lanes = [0f64; LANES];
+        for turn in turns {
+            for (sum, &x) in lanes.iter_mut().zip(turn) {
+                *sum += f64::from(x);
+            }
+        }
+        let mean = joined(lanes) * share;
+        let mut lanes = [0f64; LANES];
+        for turn in turns {
+            for (sum, &x) in lanes.iter_mut().zip(turn) {
+                let far = f64::from(x) - mean;
+                *sum = far.mul_add(far, *sum);
+            }
+        }
+        let scale = 1. / ((joined(lanes) * share + 1e-6) as f32).sqrt();
+        let sides = self.gain.iter().zip(&self.bias);
+        for ((out, &x), (&gain, &bias)) in out.iter_mut().zip(x).zip(sides) {
+            *out = (((f64::from(x) - mean) as f32) * scale).mul_add(gain, bias);
+        }
+    }
 }
 
 /// `tenta_schedule::nemochonk::route_rows` with the experts of the rows chosen on several threads. The order is

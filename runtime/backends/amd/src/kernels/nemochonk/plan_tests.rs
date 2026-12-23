@@ -6,16 +6,18 @@
 
 use super::host::Landed;
 use super::plan::*;
-use super::{
-    BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS,
+use super::sparse::{
+    HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS,
+    NANO_SUM_RUN, SCORED_POSITIONS, listed_at,
 };
+use super::sparse_tests::{self, COLUMNS};
+use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS};
 use crate::kernels::program::{Dispatch, Program};
 use std::ops::Range;
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 use tenta_schedule::nemochonk::{expert_route, route_rows};
 use tenta_schedule::routed::{RoutedOrder, routed_order};
 use tenta_tensor_parallel::nemochonk::seat_state;
-use tenta_tensor_parallel::partition::slice_positions;
 
 /// A repeatable source of made-up values.
 pub(super) struct Noise(pub(super) u64);
@@ -116,22 +118,6 @@ fn stepped(held: &mut [f32], mixed: &[f32], rates: &[f32]) -> Vec<f32> {
     answer
 }
 
-/// Made-up attention records over the positions of `list`: every value of a record depends on the head's query
-/// and on each position of its tile. The peak and the mass are ones a tile can have.
-pub(super) fn partials(query: &[f32], list: &[u32]) -> Vec<f32> {
-    let mut words = Vec::with_capacity(list.len().div_ceil(PARTIAL_POSITIONS) * 16 * HEAD_RECORD);
-    for tile in list.chunks(PARTIAL_POSITIONS) {
-        for query in query.as_chunks::<256>().0.iter() {
-            let sum = tile.iter().fold(0f32, |sum, &position| {
-                query[position as usize % 256].mul_add(position as f32 + 0.5, sum)
-            });
-            words.extend((0..HEAD_RECORD - 2).map(|i| sum + i as f32));
-            words.extend([sum / (1. + sum.abs()), 0.5 + tile.len() as f32 * 0.5]);
-        }
-    }
-    words
-}
-
 /// The first address of a checked memory. Every buffer starts four gigabytes behind the one before it.
 const FIRST: u64 = 1 << 44;
 
@@ -201,6 +187,25 @@ impl Memory {
     fn row(&mut self, address: u64, words: usize) -> Vec<f32> {
         (0..words).map(|i| self.get(past(address, i))).collect()
     }
+    /// Stored codes, four a word.
+    fn codes(&mut self, address: u64, count: usize) -> Vec<u8> {
+        (0..count / 4)
+            .flat_map(|i| self.bits(past(address, i)).to_le_bytes())
+            .collect()
+    }
+    /// The positions of a row in `lists`, whose rows are `stride` bytes apart.
+    fn list(&mut self, (lists, stride, counts): (u64, usize, u64), row: usize) -> Vec<u32> {
+        let count = self.bits(past(counts, row)) as usize;
+        let list = lists + (row * stride) as u64;
+        (0..count).map(|i| self.bits(past(list, i))).collect()
+    }
+    /// The keys or the values of listed positions.
+    fn stored(&mut self, plane: u64, list: &[u32]) -> Vec<u8> {
+        let rows = list
+            .iter()
+            .map(|&at| plane + u64::from(at) * COLUMNS as u64);
+        rows.flat_map(|row| self.codes(row, COLUMNS)).collect()
+    }
     fn put_bits(&mut self, address: u64, value: u32) {
         let (packet, stage) = (self.packet, self.stage);
         let (space, word) = self.find(address);
@@ -238,6 +243,15 @@ impl Memory {
         for (i, value) in values.into_iter().enumerate() {
             self.put_bits(past(address, i), value);
         }
+    }
+    /// Codes the host stores, four a word.
+    pub(super) fn host_codes(&mut self, address: u64, codes: &[u8]) {
+        let words = codes.as_chunks::<4>().0.iter();
+        self.host_bits(address, words.map(|&word| u32::from_le_bytes(word)));
+    }
+    pub(super) fn load_codes(&mut self, address: u64, count: usize) -> Vec<u8> {
+        self.alone();
+        self.codes(address, count)
     }
     pub(super) fn load(&mut self, address: u64, words: usize) -> Vec<f32> {
         self.alone();
@@ -405,17 +419,120 @@ impl Memory {
                     }
                 }
             }
-            Program::NanoPartial => {
-                let (query, list, out) = (long(16), long(24), long(32));
-                let count = word(40);
-                assert!(count <= word(44) && word(48) == 0);
-                assert_eq!(groups, count.div_ceil(PARTIAL_POSITIONS) * PARTIAL_HEADS);
-                let query = self.row(query, QUERY_WORDS);
-                let list = (0..count)
-                    .map(|i| self.bits(past(list, i)))
-                    .collect::<Vec<_>>();
-                for (i, v) in partials(&query, &list).into_iter().enumerate() {
-                    self.put(past(out, i), v);
+            Program::NanoSparseScores => {
+                let [index, queries, weights, scores] = [0, 8, 16, 24].map(long);
+                let (rows, stride, pairs) = (word(32), word(36), word(40));
+                assert!(pairs == rows.div_ceil(2) && groups.is_multiple_of(pairs));
+                assert!((0..groups).all(|g| divided(g, pairs, word(44)) == g / pairs));
+                let positions = groups / pairs * SCORED_POSITIONS;
+                assert!(positions <= stride);
+                for row in 0..rows {
+                    let query = self.row(past(queries, row * INDEX_WORDS), INDEX_WORDS);
+                    // turned back
+                    let query = sparse_tests::turned(&query, NANO_INDEX_COLUMNS);
+                    let weights = self.row(past(weights, row * NANO_INDEX_HEADS), NANO_INDEX_HEADS);
+                    for at in 0..positions {
+                        let key = self
+                            .codes(index + (at * NANO_INDEX_COLUMNS) as u64, NANO_INDEX_COLUMNS);
+                        let score = sparse_tests::score(&query, &weights, &key);
+                        self.put_bits(past(scores, row * stride + at), score);
+                    }
+                }
+            }
+            Program::NanoSparseSelect => {
+                let [scores, visible, near, far, less, more, fault] =
+                    [0, 8, 16, 24, 32, 40, 48].map(long);
+                let stride = word(56);
+                for row in 0..groups {
+                    let seen = self.bits(past(visible, row)) as usize;
+                    assert!(seen <= stride);
+                    let words = (0..seen).map(|at| self.bits(past(scores, row * stride + at)));
+                    let words = words.collect::<Vec<_>>();
+                    if words.contains(&u32::MAX) {
+                        self.put_bits(fault, 1);
+                    }
+                    let cards = [(near, less), (far, more)].into_iter();
+                    for ((lists, counts), list) in cards.zip(sparse_tests::choice(&words)) {
+                        self.put_bits(past(counts, row), list.len() as u32);
+                        for (i, at) in list.into_iter().enumerate() {
+                            self.put_bits(past(lists, row * NANO_CHOSEN_POSITIONS + i), at);
+                        }
+                    }
+                }
+            }
+            Program::NanoSparseDots => {
+                let [queries, keys, lists, counts, dots] = [0, 8, 16, 24, 32].map(long);
+                let (stride, waves) = (word(40), 1 << word(44));
+                assert!(groups.is_multiple_of(waves));
+                for row in 0..groups / waves {
+                    let list = self.list((lists, stride, counts), row);
+                    assert!(list.len() <= waves * 64);
+                    let query = self.row(past(queries, row * QUERY_WORDS), QUERY_WORDS);
+                    let query = sparse_tests::turned(&query, COLUMNS);
+                    let keys = self.stored(keys, &list);
+                    for (head, query) in query.chunks(COLUMNS).enumerate() {
+                        let dots_of = sparse_tests::dots(query, keys.chunks(COLUMNS));
+                        for (i, dot) in dots_of.into_iter().enumerate() {
+                            self.put(
+                                past(dots, (row * NANO_CHOSEN_POSITIONS + i) * HEADS + head),
+                                dot,
+                            );
+                        }
+                    }
+                }
+            }
+            Program::NanoSparseShares => {
+                let [dots, counts, marks] = [0, 8, 16].map(long);
+                assert!(groups.is_multiple_of(HEADS / 2));
+                for row in 0..groups * 2 / HEADS {
+                    let count = self.bits(past(counts, row)) as usize;
+                    for head in 0..HEADS {
+                        let place =
+                            |i: usize| past(dots, (row * NANO_CHOSEN_POSITIONS + i) * HEADS + head);
+                        let own = (0..count).map(|i| self.get(place(i))).collect::<Vec<_>>();
+                        let (shares, peak_and_mass) = sparse_tests::shares(&own);
+                        for (i, share) in shares.into_iter().enumerate() {
+                            self.put(place(i), share);
+                        }
+                        for (i, mark) in peak_and_mass.into_iter().enumerate() {
+                            self.put(past(marks, (row * HEADS + head) * 2 + i), mark);
+                        }
+                    }
+                }
+            }
+            Program::NanoSparseSums => {
+                let [values, lists, counts, shares, sums] = [0, 8, 16, 24, 32].map(long);
+                let (stride, parts) = (word(40), 1 << word(44));
+                assert!(groups.is_multiple_of(2 * parts));
+                for row in 0..groups / (2 * parts) {
+                    let list = self.list((lists, stride, counts), row);
+                    assert!(parts == 1 || list.len() <= parts * NANO_SUM_RUN);
+                    let values = self.stored(values, &list);
+                    for head in 0..HEADS {
+                        let own = (0..list.len()).map(|i| {
+                            self.get(past(
+                                shares,
+                                (row * NANO_CHOSEN_POSITIONS + i) * HEADS + head,
+                            ))
+                        });
+                        let own = own.collect::<Vec<_>>();
+                        let mut runs = vec![vec![0f32; COLUMNS]; parts];
+                        let all = own
+                            .chunks(NANO_SUM_RUN)
+                            .zip(values.chunks(NANO_SUM_RUN * COLUMNS));
+                        for (i, (shares, values)) in all.enumerate() {
+                            let run = sparse_tests::run_sum(shares, values.chunks(COLUMNS));
+                            for (sum, run) in runs[i % parts].iter_mut().zip(run) {
+                                *sum += run;
+                            }
+                        }
+                        for (part, run) in runs.into_iter().enumerate() {
+                            let to = (row * parts + part) * QUERY_WORDS + head * COLUMNS;
+                            for (i, sum) in run.into_iter().enumerate() {
+                                self.put(past(sums, to + i), sum);
+                            }
+                        }
+                    }
                 }
             }
             Program::CopyFlat => {
@@ -484,14 +601,14 @@ fn side(m: &mut Memory) -> Side {
             results: m.space("staged", RESULT_WORDS),
         },
         table: m.space("table", TILE_LIMIT * TILE_RECORD),
-        host: m.space("host", RESULT_WORDS),
+        host: m.space("host", LANDED_WORDS),
     }
 }
 
 impl Side {
     /// Where a launch finds word `first` of its rows.
     fn rows(&self, first: usize) -> u64 {
-        past(self.buffers.input, SEAT_POSITIONS + first)
+        past(self.buffers.input, NANO_CHOSEN_POSITIONS + first)
     }
     /// Runs a launch as the engine does and reads what it left in host memory.
     fn launch(
@@ -961,89 +1078,162 @@ fn full_routed_blocks_run_every_pick_once() {
     routed_blocks(&cases, 16, wide_spread);
 }
 
-/// A row's records are those of its own query over the positions it sees, on every card that holds any of them.
+/// Rows of a block led by the host, on two cards: which positions each attends to, and what each card leaves of it. A row
+/// alone leaves its runs apart.
 #[test]
-fn partials_follow_the_definition() {
-    let mut noise = Noise(3);
+fn a_led_attention_follows_the_definition() {
+    let mut noise = Noise(0x1ed);
+    // the first position of the block, its rows, and whether the index is asked
     let cases = [
-        (0, 1, 2),
-        (0, 40, 2),
-        (15, 3, 2),
-        (31, 2, 1),
-        (500, 9, 3),
-        (2047, 1, 2),
+        (0_usize, 3, false),
+        (300, 1, false),
+        (2047, 2, true),
+        (2100, 1, true),
     ];
-    for (stored, rows, ranks) in cases {
+    for (first, rows, chosen) in cases {
+        let mut m = Memory::default();
+        let sides = [(); 2].map(|()| side(&mut m));
+        let seen = first + rows;
+        let room = seen.next_multiple_of(SCORED_POSITIONS);
+        let codes = [(); 4].map(|()| sparse_tests::codes(&mut noise, room / 2 * COLUMNS + 4096));
+        let homes = [0, 1].map(|card| {
+            let [keys, values] = [0, 1].map(|plane| {
+                let own = &codes[2 * card + plane];
+                let space = m.space("home", own.len() / 4);
+                m.host_codes(space, own);
+                space
+            });
+            SparseHome { keys, values }
+        });
+        let own = sparse_tests::codes(&mut noise, room * NANO_INDEX_COLUMNS);
+        let index = m.space("index", own.len() / 4);
+        m.host_codes(index, &own);
         let queries = noise.row(rows * QUERY_WORDS, 1.);
-        let mut next = 0;
-        while next < rows {
-            let batch = partial_batch(stored, next..rows, ranks).unwrap();
-            let taken = batch.places.len();
-            for rank in 0..ranks {
-                let mut m = Memory::default();
-                let side = side(&mut m);
-                m.host_bits(side.buffers.input, 0..SEAT_POSITIONS as u32);
+        // without the index a row sees the positions up to its own
+        let mut lists = (0..rows)
+            .map(|row| sparse_tests::choice(&vec![0; first + row + 1]))
+            .collect::<Vec<_>>();
+        if chosen {
+            let led = LedPlanes(sides[1].buffers);
+            let [visible, weights, sought] =
+                LedPlanes::asked(0).map(|word| past(led.0.hidden, word));
+            let asked = noise.row(rows * INDEX_WORDS, 1.);
+            let shares = noise.row(rows * NANO_INDEX_HEADS, 1.);
+            m.host_bits(visible, (0..rows).map(|row| (first + row + 1) as u32));
+            m.host(weights, &shares);
+            for (row, asked) in asked.chunks(INDEX_WORDS).enumerate() {
                 m.host(
-                    side.rows(0),
-                    &queries[next * QUERY_WORDS..][..taken * QUERY_WORDS],
+                    past(sought, row * INDEX_WORDS),
+                    &sparse_tests::turned(asked, NANO_INDEX_HEADS),
                 );
-                let home = SparseHome {
-                    keys: 1 << 20,
-                    values: 1 << 30,
-                    room: slice_positions(SEAT_POSITIONS, rank, ranks),
-                };
-                let seen = batch
-                    .places
-                    .iter()
-                    .enumerate()
-                    .map(|(i, places)| (stored + next + i + 1, places[rank]))
-                    .collect::<Vec<_>>();
-                let stage = partial_stage((rank, ranks), side.buffers, home, &seen).unwrap();
-                assert_eq!(stage.is_empty(), batch.used[rank] == 0);
-                if stage.is_empty() {
-                    continue;
-                }
-                assert!(
-                    stage
-                        .iter()
-                        .all(|p| p.arguments[..2] == [(0, home.keys), (8, home.values)])
-                );
-                let got = side.launch(&mut m, None, vec![stage], batch.used[rank]);
-                for (i, &(visible, place)) in seen.iter().enumerate() {
-                    let held = slice_positions(visible, rank, ranks) as u32;
-                    let query = &queries[(next + i) * QUERY_WORDS..][..QUERY_WORDS];
-                    let want = partials(query, &(0..held).collect::<Vec<_>>());
-                    assert_eq!(want.len(), partial_words(rank, ranks, visible));
-                    let got = &got[place..place + want.len()];
-                    assert!(
-                        same(got, &want),
-                        "{visible} positions, card {rank} of {ranks}"
-                    );
-                }
             }
-            next += taken;
-        }
-    }
-}
-
-/// The launches of a block name each row once, and a launch ends only where the next row does not fit.
-#[test]
-fn attention_launches_are_as_full_as_they_can_be() {
-    for ranks in 1..=3 {
-        for stored in [0, 1, 255, 1000, SEAT_POSITIONS - BLOCK_ROWS] {
-            let mut next = 0;
-            while next < BLOCK_ROWS {
-                let batch = partial_batch(stored, next..BLOCK_ROWS, ranks).unwrap();
-                assert!(batch.used.iter().all(|&words| words <= PARTIAL_LIMIT));
-                next += batch.places.len();
-                let full = (0..ranks).any(|rank| {
-                    batch.used[rank] + partial_words(rank, ranks, stored + next + 1) > PARTIAL_LIMIT
+            let fault = past(sides[1].host, FAULT);
+            m.host_bits(fault, [0]);
+            let (stages, used) = led.choice(index, 0..rows, seen, fault).unwrap();
+            // a copy leaves the rest of a list unwritten, and the engine's buffers start zeroed
+            m.host(led.0.results, &vec![0.; used]);
+            let left = sides[1].launch(&mut m, None, stages, used);
+            assert_eq!(m.load(fault, 1)[0].to_bits(), 0);
+            for (row, lists) in lists.iter_mut().enumerate() {
+                let words = (0..first + row + 1).map(|at| {
+                    let key = &own[at * NANO_INDEX_COLUMNS..][..NANO_INDEX_COLUMNS];
+                    let asked = &asked[row * INDEX_WORDS..][..INDEX_WORDS];
+                    sparse_tests::score(
+                        asked,
+                        &shares[row * NANO_INDEX_HEADS..][..NANO_INDEX_HEADS],
+                        key,
+                    )
                 });
-                assert!(next == BLOCK_ROWS || full);
+                *lists = sparse_tests::choice(&words.collect::<Vec<_>>());
+                let near = &left[listed_at(rows) + row * NANO_CHOSEN_POSITIONS..][..lists[0].len()];
+                assert_eq!(left[row].to_bits() as usize, near.len());
+                assert!(
+                    near.iter()
+                        .map(|at| at.to_bits())
+                        .eq(lists[0].iter().copied())
+                );
+                let [list, count] =
+                    LedPlanes::lists(row).map(|word| past(sides[0].buffers.hidden, word));
+                m.host_bits(list, lists[0].iter().copied());
+                m.host_bits(count, [lists[0].len() as u32]);
             }
-            assert_eq!(next, BLOCK_ROWS);
+        }
+        for (card, side) in sides.iter().enumerate() {
+            let led = LedPlanes(side.buffers);
+            if !chosen {
+                m.host_bits(led.0.input, 0..NANO_CHOSEN_POSITIONS as u32);
+                let [_, counts] = LedPlanes::lists(0);
+                let own = lists.iter().map(|lists| lists[card].len() as u32);
+                m.host_bits(past(led.0.hidden, counts), own);
+            }
+            for (row, query) in queries.chunks(QUERY_WORDS).enumerate() {
+                m.host(
+                    side.rows(row * QUERY_WORDS),
+                    &sparse_tests::turned(query, HEADS),
+                );
+            }
+            let longest = lists
+                .iter()
+                .map(|lists| lists[card].len())
+                .max()
+                .unwrap()
+                .max(1);
+            let (stages, used) = led.attention(homes[card], rows, longest, chosen).unwrap();
+            let left = side.launch(&mut m, None, stages, used);
+            let (marks, sums) = left.split_at(rows * 2 * HEADS);
+            for (row, query) in queries.chunks(QUERY_WORDS).enumerate() {
+                let list = &lists[row][card];
+                let own = [0, 1].map(|plane| codes[2 * card + plane].as_slice());
+                let want = sparse_tests::attended(query, own[0], own[1], list);
+                let mut sum = vec![0f32; QUERY_WORDS];
+                let runs = sums.len() / (rows * QUERY_WORDS);
+                assert!(runs == 1 || rows == 1);
+                for run in
+                    sums[row * runs * QUERY_WORDS..][..runs * QUERY_WORDS].chunks(QUERY_WORDS)
+                {
+                    sum.iter_mut().zip(run).for_each(|(sum, run)| *sum += run);
+                }
+                let marks = &marks[row * 2 * HEADS..][..2 * HEADS];
+                assert!(
+                    same(&sum, &want.0),
+                    "row {row} behind {first} on card {card}"
+                );
+                let bits = |row: &[f32]| row.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(marks),
+                    bits(&want.1),
+                    "row {row} behind {first} on card {card}"
+                );
+            }
         }
     }
+    let led = LedPlanes(BlockBuffers {
+        input: 0,
+        hidden: 0,
+        results: 0,
+    });
+    let home = SparseHome { keys: 0, values: 0 };
+    assert!(
+        led.attention(home, BLOCK_ROWS, NANO_CHOSEN_POSITIONS, true)
+            .is_ok()
+    );
+    assert!(
+        led.attention(home, BLOCK_ROWS + 1, NANO_CHOSEN_POSITIONS, true)
+            .is_err()
+    );
+    assert!(
+        led.attention(home, 1, NANO_CHOSEN_POSITIONS + 1, true)
+            .is_err()
+            && led.attention(home, 0, 1, true).is_err()
+    );
+    assert!(
+        led.choice(0, 0..BLOCK_ROWS + 1, 4096, 0).is_err() && led.choice(0, 0..0, 4096, 0).is_err()
+    );
+    let most = LedPlanes::chosen_at_once(1 << 20);
+    assert!(
+        led.choice(0, 0..most, 1 << 20, 0).is_ok()
+            && led.choice(0, 0..most + 1, 1 << 20, 0).is_err()
+    );
 }
 
 /// Dense pairs and plain products answer each row as the row alone, whatever the block.

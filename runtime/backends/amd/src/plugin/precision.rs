@@ -860,8 +860,8 @@ pub(crate) struct ModelReport {
     /// what its engine admitted over its planes, set by the model; neither for any other model.
     pub token_int8: TokenInt8,
     /// Whether NemoChonk Nano's prompt runs on INT8 activations with a scale a block of 32 (ADR-0050 amendment of
-    /// 2026-12-23 on Nano's prompt units).
-    pub coded_prompt: bool,
+    /// 2026-12-23 on Nano's prompt units); none for any other model.
+    pub coded_prompt: Option<bool>,
 }
 
 impl ModelReport {
@@ -900,7 +900,7 @@ impl ModelReport {
             attention_exact: false,
             verify_lanes: None,
             token_int8: TokenInt8::NONE,
-            coded_prompt: false,
+            coded_prompt: None,
         }
     }
 }
@@ -1050,8 +1050,14 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                 // **Muse Glimmer's eight-bit activations** (ADR-0050 amendment of 2026-12-19): each pass's as its engine
                 // runs it; asked of a model that runs it not (another model, or a plane off the trained grid), not in
                 // the model
-                role::PROMPT_ACTIVATION if report.coded_prompt => {
-                    settle(Q8_BLOCKS, [0; 4], Role::REASON_NOT_COMPUTED)
+                role::PROMPT_ACTIVATION if report.coded_prompt.is_some() => {
+                    // a file with a matrix no unit product reads runs the exact chain, whatever was preferred
+                    let runs = if report.coded_prompt == Some(true) {
+                        Q8_BLOCKS
+                    } else {
+                        Role::NATIVE
+                    };
+                    settle(runs, [0; 4], Role::REASON_NOT_COMPUTED)
                 }
                 role::PROMPT_ACTIVATION if report.token_int8.prompt => {
                     settle(INT8, [0; 4], Role::REASON_NOT_COMPUTED)
@@ -2019,6 +2025,29 @@ mod tests {
             .find(|entry| entry.role == role::VOCABULARY_HEAD)
             .expect("head");
         assert_eq!((head.encoding, head.reason), (MXFP4, Role::REASON_HONOURED));
+    }
+
+    /// **A Nano prompt that keeps the exact chain says that its asked codes are not computed**, never that the model has no
+    /// such part: the file holds a matrix that no unit product reads.
+    ///
+    /// **Mutation caught:** the exact chain answered by the arm of a model without the part.
+    #[test]
+    fn a_nano_prompt_without_the_units_is_not_computed() {
+        let plan = [request(role::PROMPT_ACTIVATION, Role::PREFERRED, Q8_BLOCKS)];
+        let mut report = ModelReport::of(ModelPrecision::EXACT, &[], CacheStreams::FP8, 256);
+        for (coded, want) in [
+            (Some(true), (Q8_BLOCKS, Role::REASON_HONOURED)),
+            (Some(false), (Role::NATIVE, Role::REASON_NOT_COMPUTED)),
+            (None, (Role::NATIVE, Role::REASON_NOT_IN_MODEL)),
+        ] {
+            report.coded_prompt = coded;
+            let effective = effective_plan(&report, &plan);
+            let entry = effective
+                .iter()
+                .find(|entry| entry.role == role::PROMPT_ACTIVATION);
+            let entry = entry.expect("entry");
+            assert_eq!((entry.encoding, entry.reason), want, "{coded:?}");
+        }
     }
 
     /// **The E4M3 exchange runs past a pair only for the group size its row names** (ADR-0049

@@ -5,23 +5,21 @@
 // =============================================================================
 
 use super::block::UNIT_ROWS;
-use super::host::fold_row;
+use super::host::{Attended, fold_row};
 use super::matrix_device_tests::{floats, read, runner};
-use super::plan::{
-    BlockBuffers, HeadPlanes, RecurrentHome, SparseHome, partial_batch, partial_stage,
-};
+use super::plan::{HeadPlanes, RecurrentHome};
 use super::plan_tests::Noise;
 use super::price::TAPS;
 use super::rows::{
-    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, VISIT_WORDS, Visit, attended,
-    folded, stream_bytes,
+    Change, ExpertReduction, ExpertSums, POWERS, READ_BEHIND, Read, VISIT_WORDS, Visit, folded,
+    stream_bytes,
 };
-use super::{GATES, LATENT_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS};
+use super::sparse::HEADS;
+use super::{GATES, LATENT_WORDS, QUERY_WORDS, STREAM_WORDS};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, conv_arguments, norm_arguments};
 use crate::memory::MemoryBuffer;
 use tenta_schedule::nemochonk::{normalized_latent, read_streams, write_streams};
-use tenta_tensor_parallel::partition::slice_positions;
 
 fn small(noise: &mut Noise, words: usize) -> Vec<f32> {
     (0..words)
@@ -279,124 +277,57 @@ fn mixed_rows_have_the_bits_of_the_convolution_and_the_norm() {
     }
 }
 
-/// Queries, and keys and values of random numbers in E4M3, over two slices of one card's memory.
+/// What one or two cards left of a block's rows: some heads far below the other card's, some of no position.
 #[test]
 #[ignore = "runs on a card"]
-fn an_attended_row_has_the_bits_of_the_partials_and_the_hosts_fold() {
+fn a_folded_row_has_the_bits_of_the_hosts_fold() {
     let mut runner = runner();
-    let mut noise = Noise(0xa77e);
-    let powers = POWERS
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect::<Vec<_>>();
+    let mut noise = Noise(0xf01d);
+    let powers = POWERS.iter().flat_map(|word| word.to_le_bytes());
     let mut table = runner.allocate_device(4096).unwrap();
-    table.write(0, &powers).unwrap();
-    for (first, rows, ranks) in [
-        (0, 70, 2),
-        (0, 33, 1),
-        (1011, 5, 1),
-        (2020, 28, 2),
-        (640, 3, 2),
-    ] {
-        let room = SEAT_POSITIONS / 2;
-        let queries = small(&mut noise, rows * QUERY_WORDS);
-        let on = on_card(&runner, &queries);
-        let mut codes = |bytes: usize| {
-            let codes = (0..bytes).map(|_| {
-                let code = noise.next() as u8;
-                if code & 0x7f == 0x7f { code - 1 } else { code }
-            });
-            let codes = codes.collect::<Vec<_>>();
-            let mut buffer = runner.allocate_device(bytes as u64).unwrap();
-            buffer.write(0, &codes).unwrap();
-            buffer
-        };
-        let homes = (0..ranks)
-            .map(|_| (codes(room * 256), codes(room * 256)))
+    table.write(0, &powers.collect::<Vec<_>>()).unwrap();
+    for (rows, ranks) in [(1, 1), (33, 2), (256, 2)] {
+        let left = (0..ranks).map(|rank| {
+            let mut values = small(&mut noise, rows * QUERY_WORDS);
+            let mut marks = Vec::with_capacity(rows * 2 * HEADS);
+            for head in 0..rows * HEADS {
+                if rank == 1 && noise.next().is_multiple_of(7) {
+                    marks.extend([f32::NEG_INFINITY, 0.]);
+                    values[head * 256..][..256].fill(0.);
+                    continue;
+                }
+                let reach = if noise.next().is_multiple_of(5) {
+                    300.
+                } else {
+                    3.
+                };
+                marks.extend([noise.row(1, reach)[0], 1. + noise.row(1, 40.)[0].abs()]);
+            }
+            (values, marks)
+        });
+        let left = left.collect::<Vec<_>>();
+        let on = left
+            .iter()
+            .map(|(values, marks)| (on_card(&runner, values), on_card(&runner, marks)))
             .collect::<Vec<_>>();
-        let left = (0..ranks)
-            .map(|_| {
-                (
-                    plane(&runner, rows * ExpertSums::ROW_BYTES),
-                    plane(&runner, rows * ExpertSums::MARK_BYTES),
-                )
-            })
-            .collect::<Vec<_>>();
-        let sums = left.iter().map(|(values, marks)| ExpertSums {
+        let sums = on.iter().map(|(values, marks)| ExpertSums {
             values: values.va(),
             marks: marks.va(),
         });
         let sums = sums.collect::<Vec<_>>();
-        let mut seen = Vec::new();
-        let mut plan = Vec::new();
-        for rank in 0..ranks {
-            let counts = (0..rows).map(|row| slice_positions(first + row + 1, rank, ranks) as u32);
-            let counts = counts.map(f32::from_bits).collect::<Vec<_>>();
-            seen.push(on_card(&runner, &counts));
-            let home = (homes[rank].0.va(), homes[rank].1.va());
-            let to = sums[rank];
-            plan.push(attended(on.va(), home, seen[rank].va(), to, table.va(), rows).unwrap());
-        }
         let heads = plane(&runner, rows * ExpertSums::ROW_BYTES);
         let second = sums.get(1).copied();
-        plan.push(folded(sums[0], second, heads.va(), table.va(), rows).unwrap());
-        runner.submit(&plan).unwrap();
+        let packet = folded(sums[0], second, heads.va(), table.va(), rows).unwrap();
+        runner.submit(&[packet]).unwrap();
         let card = floats(&read(&mut runner, &heads, rows * ExpertSums::ROW_BYTES));
-
-        // the exact chain: a packet of partials a row, folded by the host
-        let mut input = runner
-            .allocate_device(((SEAT_POSITIONS + rows * QUERY_WORDS) * 4) as u64)
-            .unwrap();
-        let positions = (0..SEAT_POSITIONS as u32).flat_map(u32::to_le_bytes);
-        input.write(0, &positions.collect::<Vec<_>>()).unwrap();
-        let results = runner
-            .allocate_device((super::plan::RESULT_WORDS * 4) as u64)
-            .unwrap();
-        let mut next = 0;
-        while next < rows {
-            let batch = partial_batch(first, next..rows, ranks).unwrap();
-            let taken = next..next + batch.places.len();
-            let own = &queries[taken.start * QUERY_WORDS..taken.end * QUERY_WORDS];
-            input.write_f32(SEAT_POSITIONS * 4, own).unwrap();
-            let mut raw = Vec::new();
-            for rank in 0..ranks {
-                let home = SparseHome {
-                    keys: homes[rank].0.va(),
-                    values: homes[rank].1.va(),
-                    room,
-                };
-                let seen = taken.clone().zip(&batch.places);
-                let seen = seen.map(|(row, places)| (first + row + 1, places[rank]));
-                let buffers = BlockBuffers {
-                    input: input.va(),
-                    hidden: 0,
-                    results: results.va(),
-                };
-                let stage =
-                    partial_stage((rank, ranks), buffers, home, &seen.collect::<Vec<_>>()).unwrap();
-                if stage.is_empty() {
-                    raw.push(Vec::new());
-                    continue;
-                }
-                runner.submit(&stage).unwrap();
-                raw.push(floats(&read(&mut runner, &results, batch.used[rank] * 4)));
-            }
-            for (i, row) in taken.clone().enumerate() {
-                let parts = (0..ranks).map(|rank| {
-                    let from = batch.places[i][rank];
-                    let visible = first + row + 1;
-                    let words = super::plan::partial_words(rank, ranks, visible);
-                    (
-                        slice_positions(visible, rank, ranks),
-                        &raw[rank][from..from + words],
-                    )
-                });
-                let mut host = vec![0.; QUERY_WORDS];
-                fold_row(&parts.collect::<Vec<_>>(), &mut host).unwrap();
-                let card = &card[row * QUERY_WORDS..][..QUERY_WORDS];
-                same(&format!("row {row} behind {first} on {ranks}"), card, &host);
-            }
-            next = taken.end;
+        for (row, card) in card.chunks(QUERY_WORDS).enumerate() {
+            let parts = left.iter().map(|(values, marks)| {
+                let marks = &marks[row * 2 * HEADS..][..2 * HEADS];
+                Attended::apart(marks, &values[row * QUERY_WORDS..][..QUERY_WORDS])
+            });
+            let mut host = vec![0.; QUERY_WORDS];
+            fold_row(&parts.collect::<Option<Vec<_>>>().unwrap(), &mut host).unwrap();
+            same(&format!("row {row} of {rows} on {ranks}"), card, &host);
         }
     }
 }
@@ -465,24 +396,12 @@ fn rates_of_the_rows() {
         "a reduction",
         vec![reduction.packet().unwrap()],
     );
-    let cache = zeros(&runner, SEAT_POSITIONS * 256);
     let powers = zeros(&runner, 256);
     let left = [(); 2].map(|()| zeros(&runner, rows * QUERY_WORDS * 4));
     let sums = ExpertSums {
         values: left[0].va(),
         marks: left[1].va(),
     };
-    for first in [0, 1024] {
-        let seen = (0..rows).map(|row| slice_positions(first + row + 1, 0, 2) as u32);
-        let seen = on_card(&runner, &seen.map(f32::from_bits).collect::<Vec<_>>());
-        let homes = (cache.va(), cache.va());
-        let packet = attended(planes[1].va(), homes, seen.va(), sums, powers.va(), rows);
-        time(
-            &mut runner,
-            &format!("the attention behind {first}"),
-            vec![packet.unwrap()],
-        );
-    }
     let fold = folded(sums, Some(sums), planes[1].va(), powers.va(), rows);
     time(&mut runner, "the fold", vec![fold.unwrap()]);
 }

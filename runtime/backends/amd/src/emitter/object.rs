@@ -194,19 +194,20 @@ use super::{
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
     mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program,
-    nano_expert_tiles_program, nano_index_program, nano_int8_mxfp4_program,
-    nano_int8_mxfp4_up_program, nano_int8_q8_program, nano_int8_q8_up_program,
-    nano_int8_quantize_program, nano_partial_program, nano_product_program,
-    nano_product_tiles_program, nano_rows_attend_program, nano_rows_combine_program,
+    nano_expert_tiles_program, nano_int8_mxfp4_program, nano_int8_mxfp4_up_program,
+    nano_int8_q8_program, nano_int8_q8_up_program, nano_int8_quantize_program,
+    nano_product_program, nano_product_tiles_program, nano_rows_combine_program,
     nano_rows_fold_program, nano_rows_mix_program, nano_rows_visit_program,
-    nano_wide_tiles_program, nucleus_sampling_program, nvfp4_gemm_f16_program,
-    nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program,
-    nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program, phase_conv_causal_program,
-    phase_elementwise_program, phase_exchange_flags_program, phase_moe_route_e256_shared_program,
-    phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
-    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
-    phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
-    prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
+    nano_sparse_dots_program, nano_sparse_norm_program, nano_sparse_scores_program,
+    nano_sparse_select_program, nano_sparse_shares_program, nano_sparse_sums_program,
+    nano_sparse_turn_program, nano_wide_tiles_program, nucleus_sampling_program,
+    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
+    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
+    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
+    phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
+    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
+    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
+    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
     q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
@@ -2663,12 +2664,6 @@ pub(super) fn build_delta_rule_f16(emitter: Emitter) -> Result<NativeModule, Emi
 pub(super) fn build_nano_delta(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_delta_spec())
 }
-pub(super) fn build_nano_partial(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_partial_spec())
-}
-pub(super) fn build_nano_index(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_index_spec())
-}
 pub(super) fn build_nano_product(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_product_spec())
 }
@@ -2705,11 +2700,29 @@ pub(super) fn build_nano_rows_combine(emitter: Emitter) -> Result<NativeModule, 
 pub(super) fn build_nano_rows_mix(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_rows_mix_spec())
 }
-pub(super) fn build_nano_rows_attend(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_rows_attend_spec())
-}
 pub(super) fn build_nano_rows_fold(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_rows_fold_spec())
+}
+pub(super) fn build_nano_sparse_norm(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_norm_spec())
+}
+pub(super) fn build_nano_sparse_turn(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_turn_spec())
+}
+pub(super) fn build_nano_sparse_scores(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_scores_spec())
+}
+pub(super) fn build_nano_sparse_select(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_select_spec())
+}
+pub(super) fn build_nano_sparse_dots(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_dots_spec())
+}
+pub(super) fn build_nano_sparse_shares(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_shares_spec())
+}
+pub(super) fn build_nano_sparse_sums(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_sums_spec())
 }
 
 pub(super) fn build_delta_rule(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -6959,34 +6972,6 @@ fn nano_delta_spec() -> ModuleSpec {
         program: nano_delta_program().to_vec(),
     }
 }
-fn nano_partial_spec() -> ModuleSpec {
-    let mut source_bytes = [0; 24];
-    source_bytes[..16].copy_from_slice(b"gfx1201-nanoatt1");
-    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
-    source_bytes[18..20].copy_from_slice(&56_u16.to_le_bytes());
-    ModuleSpec {
-        instruction_set_version: "gfx1201-nano-partial-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: 56,
-        compute_pgm_rsrc1: 0xe00c_0004,
-        source_bytes,
-        program: nano_partial_program().to_vec(),
-    }
-}
-fn nano_index_spec() -> ModuleSpec {
-    let mut source_bytes = [0; 24];
-    source_bytes[..16].copy_from_slice(b"gfx1201-nanoidx1");
-    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
-    source_bytes[18..20].copy_from_slice(&32_u16.to_le_bytes());
-    ModuleSpec {
-        instruction_set_version: "gfx1201-nano-index-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: 32,
-        compute_pgm_rsrc1: 0xe00c_0002,
-        source_bytes,
-        program: nano_index_program().to_vec(),
-    }
-}
 fn nano_product_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanodot1");
@@ -7123,18 +7108,60 @@ fn nano_rows_mix_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-rows-mix-v1", b"gfx1201-nanorwmi")
     }
 }
-fn nano_rows_attend_spec() -> ModuleSpec {
-    ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001d,
-        program: nano_rows_attend_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-rows-attend-v1", b"gfx1201-nanorwat")
-    }
-}
 fn nano_rows_fold_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0007,
         program: nano_rows_fold_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-rows-fold-v1", b"gfx1201-nanorwfo")
+    }
+}
+fn nano_sparse_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001b,
+        program: nano_sparse_norm_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-norm-v1", b"gfx1201-nanospno")
+    }
+}
+fn nano_sparse_turn_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0005,
+        program: nano_sparse_turn_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-turn-v1", b"gfx1201-nanosptu")
+    }
+}
+fn nano_sparse_scores_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0017,
+        program: nano_sparse_scores_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-scores-v1", b"gfx1201-nanospsc")
+    }
+}
+fn nano_sparse_select_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0001,
+        program: nano_sparse_select_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-select-v1", b"gfx1201-nanospse")
+    }
+}
+fn nano_sparse_dots_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_000b,
+        program: nano_sparse_dots_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-dots-v1", b"gfx1201-nanospdo")
+    }
+}
+fn nano_sparse_shares_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0017,
+        program: nano_sparse_shares_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-shares-v1", b"gfx1201-nanospsh")
+    }
+}
+fn nano_sparse_sums_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0017,
+        program: nano_sparse_sums_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-sums-v1", b"gfx1201-nanospsu")
     }
 }
 
@@ -8878,8 +8905,6 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
             Ok(attention_flash_wide_int4_keys_fp8_values_spec())
         }
         "gfx1201-nano-delta-v1" => Ok(nano_delta_spec()),
-        "gfx1201-nano-partial-v1" => Ok(nano_partial_spec()),
-        "gfx1201-nano-index-v1" => Ok(nano_index_spec()),
         "gfx1201-nano-product-v1" => Ok(nano_product_spec()),
         "gfx1201-nano-product-tiles-v1" => Ok(nano_product_tiles_spec()),
         "gfx1201-nano-expert-tiles-v1" => Ok(nano_expert_tiles_spec()),
@@ -8892,8 +8917,14 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-rows-visit-v1" => Ok(nano_rows_visit_spec()),
         "gfx1201-nano-rows-combine-v1" => Ok(nano_rows_combine_spec()),
         "gfx1201-nano-rows-mix-v1" => Ok(nano_rows_mix_spec()),
-        "gfx1201-nano-rows-attend-v1" => Ok(nano_rows_attend_spec()),
         "gfx1201-nano-rows-fold-v1" => Ok(nano_rows_fold_spec()),
+        "gfx1201-nano-sparse-norm-v1" => Ok(nano_sparse_norm_spec()),
+        "gfx1201-nano-sparse-turn-v1" => Ok(nano_sparse_turn_spec()),
+        "gfx1201-nano-sparse-scores-v1" => Ok(nano_sparse_scores_spec()),
+        "gfx1201-nano-sparse-select-v1" => Ok(nano_sparse_select_spec()),
+        "gfx1201-nano-sparse-dots-v1" => Ok(nano_sparse_dots_spec()),
+        "gfx1201-nano-sparse-shares-v1" => Ok(nano_sparse_shares_spec()),
+        "gfx1201-nano-sparse-sums-v1" => Ok(nano_sparse_sums_spec()),
         "gfx1201-delta-rule-v1" => Ok(delta_rule_spec()),
         "gfx1201-delta-rule-sigmoid-v1" => Ok(delta_rule_sigmoid_spec()),
         "gfx1201-delta-rule-f16-v1" => Ok(delta_rule_f16_spec()),

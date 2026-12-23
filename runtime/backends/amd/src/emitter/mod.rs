@@ -335,20 +335,24 @@ mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
 mod nano_delta;
 mod nano_expert_tiles;
-mod nano_index;
 mod nano_int8_mxfp4;
 mod nano_int8_mxfp4_up;
 mod nano_int8_q8;
 mod nano_int8_q8_up;
 mod nano_int8_quantize;
-mod nano_partial;
 mod nano_product;
 mod nano_product_tiles;
-mod nano_rows_attend;
 mod nano_rows_combine;
 mod nano_rows_fold;
 mod nano_rows_mix;
 mod nano_rows_visit;
+mod nano_sparse_dots;
+mod nano_sparse_norm;
+mod nano_sparse_scores;
+mod nano_sparse_select;
+mod nano_sparse_shares;
+mod nano_sparse_sums;
+mod nano_sparse_turn;
 mod nano_wide_tiles;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
@@ -830,8 +834,6 @@ pub enum Instruction {
     KvAppendFp8R512Program,
     KvAppendFp8R256Program,
     NanoDeltaProgram,
-    NanoPartialProgram,
-    NanoIndexProgram,
     NanoProductProgram,
     NanoProductTilesProgram,
     NanoExpertTilesProgram,
@@ -844,8 +846,14 @@ pub enum Instruction {
     NanoRowsVisitProgram,
     NanoRowsCombineProgram,
     NanoRowsMixProgram,
-    NanoRowsAttendProgram,
     NanoRowsFoldProgram,
+    NanoSparseNormProgram,
+    NanoSparseTurnProgram,
+    NanoSparseScoresProgram,
+    NanoSparseSelectProgram,
+    NanoSparseDotsProgram,
+    NanoSparseSharesProgram,
+    NanoSparseSumsProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
@@ -9331,14 +9339,6 @@ impl Emitter {
                 output.extend_from_slice(&nano_delta::program());
                 return Ok(());
             }
-            Instruction::NanoPartialProgram => {
-                output.extend_from_slice(&nano_partial::program());
-                return Ok(());
-            }
-            Instruction::NanoIndexProgram => {
-                output.extend_from_slice(&nano_index::program());
-                return Ok(());
-            }
             Instruction::NanoProductProgram => {
                 output.extend_from_slice(&nano_product::program());
                 return Ok(());
@@ -9387,12 +9387,36 @@ impl Emitter {
                 output.extend_from_slice(&nano_rows_mix::program());
                 return Ok(());
             }
-            Instruction::NanoRowsAttendProgram => {
-                output.extend_from_slice(&nano_rows_attend::program());
-                return Ok(());
-            }
             Instruction::NanoRowsFoldProgram => {
                 output.extend_from_slice(&nano_rows_fold::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseNormProgram => {
+                output.extend_from_slice(&nano_sparse_norm::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseTurnProgram => {
+                output.extend_from_slice(&nano_sparse_turn::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseScoresProgram => {
+                output.extend_from_slice(&nano_sparse_scores::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseSelectProgram => {
+                output.extend_from_slice(&nano_sparse_select::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseDotsProgram => {
+                output.extend_from_slice(&nano_sparse_dots::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseSharesProgram => {
+                output.extend_from_slice(&nano_sparse_shares::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseSumsProgram => {
+                output.extend_from_slice(&nano_sparse_sums::program());
                 return Ok(());
             }
             Instruction::DeltaRuleProgram => {
@@ -11627,12 +11651,6 @@ impl Emitter {
     pub fn emit_nano_delta(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_delta(self)
     }
-    pub fn emit_nano_partial(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_partial(self)
-    }
-    pub fn emit_nano_index(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_index(self)
-    }
     pub fn emit_nano_product(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_product(self)
     }
@@ -11669,11 +11687,29 @@ impl Emitter {
     pub fn emit_nano_rows_mix(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_mix(self)
     }
-    pub fn emit_nano_rows_attend(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_rows_attend(self)
-    }
     pub fn emit_nano_rows_fold(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_fold(self)
+    }
+    pub fn emit_nano_sparse_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_norm(self)
+    }
+    pub fn emit_nano_sparse_turn(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_turn(self)
+    }
+    pub fn emit_nano_sparse_scores(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_scores(self)
+    }
+    pub fn emit_nano_sparse_select(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_select(self)
+    }
+    pub fn emit_nano_sparse_dots(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_dots(self)
+    }
+    pub fn emit_nano_sparse_shares(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_shares(self)
+    }
+    pub fn emit_nano_sparse_sums(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_sums(self)
     }
 
     pub fn emit_delta_rule(self) -> Result<NativeModule, EmitterError> {
@@ -13545,12 +13581,6 @@ fn conv_causal_program() -> [Instruction; 1] {
 fn nano_delta_program() -> [Instruction; 1] {
     [Instruction::NanoDeltaProgram]
 }
-fn nano_partial_program() -> [Instruction; 1] {
-    [Instruction::NanoPartialProgram]
-}
-fn nano_index_program() -> [Instruction; 1] {
-    [Instruction::NanoIndexProgram]
-}
 fn nano_product_program() -> [Instruction; 1] {
     [Instruction::NanoProductProgram]
 }
@@ -13587,11 +13617,29 @@ fn nano_rows_combine_program() -> [Instruction; 1] {
 fn nano_rows_mix_program() -> [Instruction; 1] {
     [Instruction::NanoRowsMixProgram]
 }
-fn nano_rows_attend_program() -> [Instruction; 1] {
-    [Instruction::NanoRowsAttendProgram]
-}
 fn nano_rows_fold_program() -> [Instruction; 1] {
     [Instruction::NanoRowsFoldProgram]
+}
+fn nano_sparse_norm_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseNormProgram]
+}
+fn nano_sparse_turn_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseTurnProgram]
+}
+fn nano_sparse_scores_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseScoresProgram]
+}
+fn nano_sparse_select_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseSelectProgram]
+}
+fn nano_sparse_dots_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseDotsProgram]
+}
+fn nano_sparse_shares_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseSharesProgram]
+}
+fn nano_sparse_sums_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseSumsProgram]
 }
 
 fn delta_rule_program() -> [Instruction; 1] {

@@ -6,18 +6,17 @@
 
 use super::host::{
     Blocks, Decays, IndexNorm, Landed, StoredRowDecoder, Team, abreast, abreast_into, add_rows,
-    blend, blend_plain, finite_block, fold_row, route_block,
+    blend, blend_plain, finite_block, route_block,
 };
-use super::plan::{
-    DECAYS, HEAD_RECORD, PARTIAL_HEADS, PARTIAL_POSITIONS, Picks, TILE_TOKENS, TileStorage,
-};
+use super::plan::{DECAYS, Picks, TILE_TOKENS, TileStorage};
 use super::plan_tests::{Noise, same};
 use super::price::{
     Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeat, Piece, PlacedTensor, Price,
     SHARED_PAIR, TAPS, copy_end, mapped_bytes, matrices, named, pieces, residual_vectors,
 };
+use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::target::{Twin, layer_key, twin_parts};
-use super::{GATES, LATENT_WORDS, NANO, SEAT_POSITIONS, STREAM_WORDS};
+use super::{GATES, LATENT_WORDS, NANO, STREAM_WORDS, WINDOW};
 use std::ops::Range;
 use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
@@ -25,107 +24,11 @@ use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches};
 use tenta_schedule::nemochonk::{Alone, normalized_latent, route_rows, routed_rows};
 use tenta_schedule::routed::RoutedOrder;
-use tenta_tensor_parallel::nemochonk::{NanoPartialOrder, merge_selected};
-use tenta_tensor_parallel::partition::slice_positions;
 
-const HEAD_VALUES: usize = HEAD_RECORD - 2;
+/// Positions of a seat that chooses among them.
+const SEAT_POSITIONS: usize = 1 << 18;
 
-/// Records of `rows` positions as a card leaves them: peaks of any size and masses a tile can have.
-fn made_records(noise: &mut Noise, rows: usize) -> Vec<f32> {
-    let mut words = Vec::new();
-    for tile in 0..rows.div_ceil(PARTIAL_POSITIONS) {
-        let most = (rows - tile * PARTIAL_POSITIONS).min(PARTIAL_POSITIONS) as f32;
-        for _ in 0..PARTIAL_HEADS {
-            words.extend(noise.row(HEAD_VALUES, 3.));
-            // Some tiles lie so far below the largest peak that their weight is zero.
-            let reach = if noise.next().is_multiple_of(5) {
-                300.
-            } else {
-                6.
-            };
-            words.extend(noise.row(1, reach));
-            words.push(1. + (most - 1.) * noise.row(1, 1.)[0].abs());
-        }
-    }
-    words
-}
-
-/// The fold in place gives `merge_selected`'s bits, and refuses what it refuses.
-#[test]
-fn a_folded_row_is_the_shared_merge() {
-    let mut noise = Noise(0x51ed);
-    for ranks in 1..=3 {
-        for visible in [1, 16, 17, 32, 33, 65, 96, 500, 1025, SEAT_POSITIONS] {
-            let counts = (0..ranks)
-                .map(|rank| slice_positions(visible, rank, ranks))
-                .collect::<Vec<_>>();
-            let records = counts
-                .iter()
-                .map(|&rows| made_records(&mut noise, rows))
-                .collect::<Vec<_>>();
-            let all = (0..visible).collect::<Vec<_>>();
-            let merged = |records: &[Vec<f32>]| {
-                let parts = records.iter().map(Vec::as_slice).collect::<Vec<_>>();
-                merge_selected(&all, visible, NanoPartialOrder::TileHeads, &parts).ok()
-            };
-            let folded = |records: &[Vec<f32>]| {
-                let parts = counts
-                    .iter()
-                    .zip(records)
-                    .map(|(&rows, words)| (rows, words.as_slice()))
-                    .collect::<Vec<_>>();
-                let mut row = vec![f32::NAN; PARTIAL_HEADS * HEAD_VALUES];
-                fold_row(&parts, &mut row).map(|()| row)
-            };
-            let (want, got) = (merged(&records).unwrap(), folded(&records).unwrap());
-            assert!(same(&got, &want), "{visible} positions on {ranks} cards");
-            // One spoiled word in the last record of the last card that holds any.
-            let rank = (0..ranks).rev().find(|&rank| counts[rank] > 0).unwrap();
-            let last = records[rank].len() - HEAD_RECORD;
-            let most = ((counts[rank] - 1) % PARTIAL_POSITIONS + 1) as f32;
-            for (word, value) in [
-                (0, f32::NAN),
-                (HEAD_VALUES - 1, f32::INFINITY),
-                (7, f32::NEG_INFINITY),
-                (HEAD_VALUES, f32::NAN),
-                (HEAD_VALUES, f32::INFINITY),
-                (HEAD_VALUES, f32::NEG_INFINITY),
-                (HEAD_VALUES + 1, f32::NAN),
-                (HEAD_VALUES + 1, 0.99),
-                (HEAD_VALUES + 1, most + 0.01),
-            ] {
-                let mut bad = records.clone();
-                bad[rank][last + word] = value;
-                assert!(
-                    merged(&bad).is_none() && folded(&bad).is_none(),
-                    "{word}: {value}"
-                );
-            }
-            // Numbers whose sums overflow, inside one card or in the last merge alone.
-            if counts.iter().filter(|&&rows| rows > 0).count() > 1
-                || counts[rank] > PARTIAL_POSITIONS
-            {
-                let mut huge = records.clone();
-                for record in huge
-                    .iter_mut()
-                    .flat_map(|all| all.as_chunks_mut::<HEAD_RECORD>().0.iter_mut())
-                {
-                    record.fill(f32::MAX);
-                    record[HEAD_VALUES..].copy_from_slice(&[0., 1.]);
-                }
-                assert!(merged(&huge).is_none() && folded(&huge).is_none());
-            }
-            let mut short = records.clone();
-            short[rank].truncate(last);
-            assert!(merged(&short).is_none() && folded(&short).is_none());
-        }
-    }
-    let mut row = vec![0.; PARTIAL_HEADS * HEAD_VALUES];
-    let (none, one): (&[f32], &[f32]) = (&[], &[1.]);
-    for parts in [vec![], vec![(0, none), (0, none)], vec![(0, one)]] {
-        assert!(fold_row(&parts, &mut row).is_none());
-    }
-}
+const HEAD_VALUES: usize = 256;
 
 /// The wide form against the plain one, on values that do not round alike in two steps.
 #[test]
@@ -632,11 +535,22 @@ fn cache_plan() -> [PrecisionRoleRepr; 2] {
     })
 }
 
-/// The quote of one seat over two cards that have room for everything, for a file of the target's shapes.
+/// The quote of one seat over two cards that have room for everything, for a file of the MXFP4 release's types, whose
+/// prompt runs on the matrix units.
 pub(crate) fn made_quote(positions: usize) -> NemochonkQuote {
-    let (directory, plan, arena) = (made_directory(), cache_plan(), vec![1 << 30, 3 << 28]);
+    quote_of(positions, true)
+}
+
+/// [`made_quote`] with the exact prompt.
+pub(crate) fn made_quote_without_units(positions: usize) -> NemochonkQuote {
+    quote_of(positions, false)
+}
+
+fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
+    let (directory, plan) = (directory_of(mxfp4_release), cache_plan());
+    let arena = vec![1 << 30, 3 << 28];
     let seat = NemochonkSeat {
-        units: false,
+        units,
         positions,
         requested: &plan,
         effective: &plan,
@@ -681,12 +595,11 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
         .sum::<u64>();
     assert!(first.copies == 0 && (copies - 255..=copies).contains(&second.copies));
     assert!(first.recurrence.iter().all(|&bytes| bytes > 0) && second.recurrence == [0; 3]);
-    // Eight sparse layers of 2,048 positions, half of them on each card.
-    assert_eq!(
-        first.sparse,
-        [8 * 1024 * 256, 8 * 1024 * 256, 8 * 1024 * 128]
-    );
-    assert_eq!(first.sparse, second.sparse);
+    // Eight sparse layers: half of the keys and the values on each card, and the whole index on the last one.
+    let positions = SEAT_POSITIONS as u64;
+    let halves = 8 * positions / 2 * 256;
+    assert_eq!(first.sparse, [halves, halves, 0]);
+    assert_eq!(second.sparse, [halves, halves, 8 * positions * 128]);
     let cards = [first.total().unwrap(), second.total().unwrap()];
     let admits = |cards: &[u64], host: u64| {
         let cards = cards.to_vec();
@@ -722,9 +635,17 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
     // A shorter seat holds fewer keys and values and the same buffers.
     let short = Price::of(&directory, &[1 << 30, 3 << 28], &seat(17), 1).unwrap();
     assert!(short.cards[0].sparse[0] < first.sparse[0] && short.host == price.host);
-    for positions in [0, SEAT_POSITIONS + 1] {
-        assert!(Price::of(&directory, &[1 << 30], &seat(positions), 1).is_err());
+    for positions in [0, WINDOW + 1] {
+        assert!(Price::of(&directory, &[1 << 30, 3 << 28], &seat(positions), 1).is_err());
     }
+    // No card chooses positions for itself alone.
+    let alone = |positions: usize| Price::of(&directory, &[1 << 30], &seat(positions), 1);
+    assert!(alone(NANO_CHOSEN_POSITIONS).is_ok());
+    let refusal = alone(NANO_CHOSEN_POSITIONS + 1).unwrap_err().to_string();
+    assert!(
+        refusal.contains("2049 positions off a pair of cards"),
+        "{refusal}"
+    );
     let half = [KV_CACHE_KEY].map(|role| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
@@ -887,6 +808,10 @@ fn a_shared_readout_moves_no_other_copy() {
     };
     assert_eq!(names(&after)[..before.len()], names(&before));
     assert_eq!(names(&after)[before.len()..], ["output.weight"]);
+    let seat = NemochonkSeat {
+        positions: NANO_CHOSEN_POSITIONS,
+        ..seat
+    };
     let one = Price::of(&directory, &[1 << 30], &seat, 1).unwrap();
     assert_eq!(one.clone().sharing_readout(&directory).unwrap(), one);
 }

@@ -17,6 +17,7 @@ use super::{
     NemochonkQuote, PAIR_CARDS, Role, admit_ranks, admit_target, admit_window, load_refusal,
     priced, resolve_plan, role, runner_allocations, settled, unanswered,
 };
+use crate::kernels::nemochonk::INDEX_BYTES;
 use crate::plugin::placement::amd_charge;
 use crate::plugin::precision::pool_mode_of;
 use crate::submit::NativeContext;
@@ -31,9 +32,8 @@ use tenta_device::plugin::repr::{
 use tenta_pool_runtime::WorkingParts;
 use tenta_tensor_parallel::nemochonk::sparse_backing;
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, grid_shares};
-use tenta_tensor_parallel::residency::rank_block_bytes;
 
-/// What one block of the seat's cache costs in one sparse layer. The index row counts with the keys.
+/// What one block of the seat's cache costs in one sparse layer over both cards. The index row counts with the keys.
 ///
 /// # Errors
 ///
@@ -138,7 +138,7 @@ fn quoted(
 }
 
 /// The allocations of the busier card beside its weights and its cache. A host reads one working set for the whole
-/// group, and the first card steps rows the second one does not.
+/// group. The first card steps rows the second one does not, and the second one chooses the positions a row attends to.
 fn card_parts(
     quote: &NemochonkQuote,
     runner: Vec<u64>,
@@ -187,7 +187,11 @@ fn ranks(
     let cards = quote.cards().map_err(|error| load_refusal(&error))?;
     let places = grid_shares(shape.query_heads, shape.kv_heads, cards.len())
         .map_err(|error| AmdPluginRefusal::SpanRefused(error.to_string()))?;
+    // The cards share the keys and the values. The last one holds the index of all positions.
+    let index = (GRID_BLOCK_POSITIONS * INDEX_BYTES) as u64;
     let whole = block.key_bytes_per_block + block.value_bytes_per_block;
+    let own = (whole - index) / cards.len() as u64;
+    let last = cards.len() - 1;
     Ok(cards
         .iter()
         .zip(places)
@@ -200,12 +204,7 @@ fn ranks(
             cached_key_heads: place.key.len() as u32,
             key_groups: (cards.len() / place.slices) as u32,
             slices: place.slices as u32,
-            cache_bytes_per_block: rank_block_bytes(
-                whole,
-                shape.kv_heads,
-                place.key.len(),
-                place.slices,
-            ),
+            cache_bytes_per_block: own + if rank == last { index } else { 0 },
             weight_bytes: held.weights,
             exchange_bytes: exchange,
             working_allocations: working.allocations,

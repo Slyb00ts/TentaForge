@@ -31,8 +31,11 @@
 //!   Nano's prompt units).
 //! - `target` loads the weights, binds every matrix and runs the blocks and the steps.
 //!
-//! The Plugin ABI's road to it is `crate::plugin::nano`. Not here: more than one seat, and a seat past
-//! [`SEAT_POSITIONS`], where the attention starts to select positions through its index.
+//! A row of a sparse layer attends to every position it sees up to 2,048 of them, and past that to as many that the
+//! layer's index chooses. The second card holds the index of all positions and chooses for both ([`sparse`]). Prompt
+//! blocks of either kind and steps run the same programs there.
+//!
+//! The Plugin ABI's road to it is `crate::plugin::nano`. Not here: more than one seat.
 
 mod block;
 mod decode;
@@ -42,6 +45,7 @@ mod matrix;
 mod plan;
 mod price;
 mod rows;
+mod sparse;
 mod target;
 
 #[cfg(test)]
@@ -60,6 +64,10 @@ mod matrix_device_tests;
 mod plan_tests;
 #[cfg(test)]
 mod rows_device_tests;
+#[cfg(test)]
+mod sparse_device_tests;
+#[cfg(test)]
+mod sparse_tests;
 
 use std::io;
 use tenta_core_types::ModelShape;
@@ -84,9 +92,10 @@ const QUERY_WORDS: usize = NANO.query_heads * NANO.head_dim;
 pub(crate) const PAIR_CARDS: usize = 2;
 /// The most rows of one block. The buffers follow it, a row's bits do not.
 const BLOCK_ROWS: usize = 256;
-/// The most positions of a seat. Up to here a row attends to every position before it. Past it the model selects
-/// 2,048 of them by index, which this engine does not run, so a longer seat is refused.
-pub const SEAT_POSITIONS: usize = 2048;
+/// Bytes of a position's row in the index of one sparse layer.
+pub(crate) const INDEX_BYTES: usize = sparse::NANO_INDEX_COLUMNS;
+/// The most positions of a seat, which are the model's.
+pub(crate) const WINDOW: usize = NANO.context;
 
 /// Whether this engine has a product or a host decoder of a GGUF type. Which tensors it reads in the type is for
 /// [`NemochonkQuote`] to say, by name.

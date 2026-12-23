@@ -37609,9 +37609,9 @@ fn one_budget_applies(",
         );
     }
 
-    /// **A default start is held to an engine's reach**: AMD's NemoChonk Nano pair has one seat of 2,048 positions, and its
-    /// default start asked it for 128 seats of 1,048,576 (2026-12-23); NVIDIA's engine has one seat of the model's whole
-    /// window; the Apple GPU's engine and AMD's other families keep the start's own bounds.
+    /// **A default start is held to an engine's reach**: AMD's NemoChonk Nano pair and NVIDIA's engine have one seat of the
+    /// model's whole window, and a default start asked the pair for 128 (2026-12-23); the Apple GPU's engine and AMD's
+    /// other families keep the start's own bounds.
     ///
     /// **Mutation caught:** the reach dropped, or applied to every family of the backend.
     #[test]
@@ -37620,7 +37620,7 @@ fn one_budget_applies(",
         let reach = |backend, family| backend::engine_reach(backend, Some(family));
         assert_eq!(
             reach(backend::Backend::Amd, NemoChonkNano),
-            Some((1, 2_048))
+            Some((1, 1_048_576))
         );
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         assert_eq!(

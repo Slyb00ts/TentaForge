@@ -12,14 +12,15 @@
 //! over tables that name nothing past a plane. Then the target is lost, as after any broken pass.
 
 use super::block::{
-    Bench, BlockEvent, EVENTS, FirstPlanes, HostPlanes, POSITION_WORDS, PromptPlanes, RoutedTable,
-    Script, UNIT_ROWS, UnitLayer, VisitPlace,
+    Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, FirstPlanes, HostPlanes, POSITION_WORDS,
+    PromptPlanes, RoutedTable, Script, UNIT_ROWS, UnitLayer, VisitPlace,
 };
 use super::host::{self, Team};
-use super::plan::{DECAYS, HeadPlanes, SparseHome};
+use super::plan::{DECAYS, HeadPlanes};
 use super::rows::POWERS;
-use super::target::{Forward, NO_NUMBER, PairCard, TargetLayer, TokenMixer};
-use super::{NANO, PAIR_CARDS, STREAM_WORDS, other, refused};
+use super::sparse::{LIST_BYTES, NANO_CHOSEN_POSITIONS};
+use super::target::{Forward, NO_NUMBER, PairCard, TargetLayer, TokenMixer, store};
+use super::{NANO, PAIR_CARDS, STREAM_WORDS, refused};
 use crate::kernels::group::{SIGNAL_KIND_USER, SIGNAL_STRIDE};
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::{MemoryBuffer, MemoryKind};
@@ -31,7 +32,6 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 use tenta_schedule::nemochonk::hand_out;
-use tenta_tensor_parallel::nemochonk::target_sparse_row;
 use tenta_tensor_parallel::partition::slice_positions;
 
 /// The longest a card may be on its way to one event. A whole block takes a part of a second.
@@ -39,9 +39,13 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// Rows whose embeddings one host thread sends at a time.
 const SENT_ROWS: usize = 8;
 
-/// The bytes the blocks take of each card for its heads of the recurrent layers, and of the host.
-pub(super) fn unit_bytes(heads: [&Range<usize>; PAIR_CARDS]) -> ([u64; PAIR_CARDS], u64) {
-    let cards = [0, 1].map(|rank| PromptPlanes::at(0, rank, heads[rank]).2);
+/// The bytes the blocks take of each card for its heads of the recurrent layers and a seat of `window` positions, and of
+/// the host.
+pub(super) fn unit_bytes(
+    heads: [&Range<usize>; PAIR_CARDS],
+    window: usize,
+) -> ([u64; PAIR_CARDS], u64) {
+    let cards = [0, 1].map(|rank| CardPlanes::at(0, rank, heads[rank], window).bytes);
     (cards, HostPlanes::of().1 + signal_bytes())
 }
 
@@ -83,6 +87,7 @@ pub(super) struct UnitRoom {
     host: MemoryBuffer,
     planes: [PromptPlanes; PAIR_CARDS],
     first: FirstPlanes,
+    choice: Option<ChoicePlanes>,
     heads: [Range<usize>; PAIR_CARDS],
 }
 
@@ -91,9 +96,10 @@ impl UnitRoom {
     pub(super) fn open(
         runners: [&DispatchRunner; PAIR_CARDS],
         heads: [Range<usize>; PAIR_CARDS],
+        window: usize,
     ) -> io::Result<Self> {
         let contexts = runners.map(DispatchRunner::context);
-        let (bytes, _) = unit_bytes(heads.each_ref());
+        let (bytes, _) = unit_bytes(heads.each_ref(), window);
         let mut cards = Vec::with_capacity(PAIR_CARDS);
         for (rank, runner) in runners.iter().enumerate() {
             let buffer = runner.allocate_device(bytes[rank])?;
@@ -105,22 +111,30 @@ impl UnitRoom {
         for slot in 0..EVENTS {
             signals.write_u64_volatile(slot * SIGNAL_STRIDE, SIGNAL_KIND_USER)?;
         }
-        let at = |rank: usize| PromptPlanes::at(cards[rank].buffer.va(), rank, &heads[rank]);
-        let ((near, first, _), (far, ..)) = (at(0), at(1));
+        let at = |rank: usize| CardPlanes::at(cards[rank].buffer.va(), rank, &heads[rank], window);
+        let (near, far) = (at(0), at(1));
         let mut room = Self {
             signals: Joint::of(signals, contexts[1])?,
             host: runners[0].allocate(HostPlanes::of().1)?,
-            planes: [near, far],
-            first,
+            planes: [near.own, far.own],
+            first: near.first,
+            choice: far.choice,
             heads,
             cards,
         };
         let powers = POWERS.iter().flat_map(|power| power.to_le_bytes());
         let powers = powers.collect::<Vec<_>>();
+        let order = (0..NANO_CHOSEN_POSITIONS as u32).flat_map(u32::to_le_bytes);
+        let order = order.collect::<Vec<_>>();
         for rank in 0..PAIR_CARDS {
             let planes = room.planes[rank];
             let ones = HeadPlanes::over(&room.heads[rank], UNIT_ROWS).ones;
             room.write(rank, planes.powers, &powers)?;
+            room.write(rank, planes.order, &order)?;
+            // Whatever a block that breaks off leaves of the lists, each names stored positions.
+            for row in 0..UNIT_ROWS {
+                room.write(rank, planes.list(row), &[0; LIST_BYTES])?;
+            }
             room.write_words(rank, planes.heads + (ones * 4) as u64, &[1.; 256])?;
         }
         Ok(room)
@@ -156,8 +170,8 @@ pub(super) struct Units {
     room: UnitRoom,
     layers: Vec<UnitLayer>,
     visits: Vec<VisitPlace>,
-    /// The scripts of the last block's rows.
-    scripts: Option<(usize, [Script; PAIR_CARDS])>,
+    /// The scripts of the last block, by its rows and by whether positions are chosen for them.
+    scripts: Option<((usize, bool), [Script; PAIR_CARDS])>,
     table: RoutedTable,
 }
 
@@ -176,13 +190,17 @@ impl Units {
             table: RoutedTable::idle(),
         };
         // A file the blocks cannot take is refused here and not inside a prompt.
-        units.script(UNIT_ROWS, bound)?;
+        units.script((UNIT_ROWS, units.room.choice.is_some()), bound)?;
         Ok(units)
     }
 
-    fn script(&mut self, rows: usize, bound: &[TargetLayer]) -> io::Result<()> {
-        if self.scripts.as_ref().is_some_and(|(held, _)| *held == rows) {
+    fn script(&mut self, kind: (usize, bool), bound: &[TargetLayer]) -> io::Result<()> {
+        if self.scripts.as_ref().is_some_and(|(held, _)| *held == kind) {
             return Ok(());
+        }
+        let (rows, chooses) = kind;
+        if chooses && self.room.choice.is_none() {
+            return Err(refused("a choice of positions in a window that has none"));
         }
         self.scripts = None;
         let bench = Bench {
@@ -191,6 +209,7 @@ impl Units {
             visits: &self.visits,
             cards: self.room.planes,
             first: self.room.first,
+            choice: self.room.choice.filter(|_| chooses),
             heads: self.room.heads[0].clone(),
             host: (HostPlanes::of().0, self.room.host.va()),
             signals: self.room.signals.buffer.va(),
@@ -206,7 +225,7 @@ impl Units {
         }
         let scripts = scripts.try_into();
         self.scripts = Some((
-            rows,
+            kind,
             scripts.map_err(|_| refused("a card without its script"))?,
         ));
         Ok(())
@@ -262,11 +281,15 @@ impl Units {
         if cards.len() != PAIR_CARDS || !embeddings.len().is_multiple_of(STREAM_WORDS) {
             return Err(refused("a block of no whole rows or on no pair"));
         }
-        self.script(rows, layers)?;
+        let kind = (rows, seat.0 + rows > NANO_CHOSEN_POSITIONS);
+        self.script(kind, layers)?;
         self.ready(team, seat.0, embeddings)?;
-        let Some((_, scripts)) = self.scripts.take() else {
+        let Some((_, mut scripts)) = self.scripts.take() else {
             return Err(refused("a block without its scripts"));
         };
+        scripts
+            .iter_mut()
+            .try_for_each(|script| script.set(seat.0))?;
         let mut tickets = Vec::with_capacity(PAIR_CARDS);
         let mut outcome = cards
             .iter_mut()
@@ -297,7 +320,7 @@ impl Units {
             }
             outcome = outcome.and(waited);
         }
-        self.scripts = Some((rows, scripts));
+        self.scripts = Some((kind, scripts));
         outcome?;
         let planes = HostPlanes::of().0;
         if self.room.host.read_u32_volatile(planes.fault)? != 0 {
@@ -309,12 +332,23 @@ impl Units {
     /// Puts in place what a block starts from, and raises every signal.
     fn ready(&mut self, team: &Team, first: usize, embeddings: &[f32]) -> io::Result<()> {
         let rows = embeddings.len() / STREAM_WORDS;
-        for rank in 0..PAIR_CARDS {
-            let seen = (0..rows)
-                .map(|row| slice_positions(first + row + 1, rank, PAIR_CARDS) as u32)
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>();
-            self.room.write(rank, self.room.planes[rank].seen, &seen)?;
+        let seen = |count: &dyn Fn(usize) -> usize| {
+            let counts = (0..rows).map(|row| count(first + row + 1) as u32);
+            counts.flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+        };
+        if let Some(choice) = self
+            .room
+            .choice
+            .filter(|_| first + rows > NANO_CHOSEN_POSITIONS)
+        {
+            self.room
+                .write(1, choice.visible, &seen(&|visible| visible))?;
+        } else {
+            for rank in 0..PAIR_CARDS {
+                let counts = seen(&|visible| slice_positions(visible, rank, PAIR_CARDS));
+                self.room
+                    .write(rank, self.room.planes[rank].counts, &counts)?;
+            }
         }
         let update = self.room.offset(0, self.room.first.update)?;
         let chunk = SENT_ROWS * STREAM_WORDS;
@@ -384,7 +418,7 @@ impl Units {
                     })
                     .and_then(|rows| rows.into_iter().collect::<Option<Vec<_>>>())
                     .ok_or_else(|| refused("a cache row is no number"))?;
-                    store(cards, &layer.homes, (layer.id, seat), &stored)?;
+                    store(cards, layer, seat, &stored)?;
                 }
             }
             self.lower(id, BlockEvent::Stored)?;
@@ -431,30 +465,4 @@ fn submitted(
         card.runner.unlink();
     }
     submitted
-}
-
-/// Writes the coded rows of a block from position `seat.0` to their cards, runs of them at a time. No packet in flight
-/// reads them.
-fn store(
-    cards: &mut [PairCard],
-    homes: &[Option<SparseHome>],
-    (layer, seat): (usize, (usize, usize)),
-    stored: &[[u8; 640]],
-) -> io::Result<()> {
-    let mut row = 0;
-    while row < stored.len() {
-        let place =
-            |row: usize| target_sparse_row(layer, seat.0 + row, seat.1, homes.len()).map_err(other);
-        let (rank, local) = place(row)?;
-        let mut end = row + 1;
-        while end < stored.len() && place(end)? == (rank, local + end - row) {
-            end += 1;
-        }
-        let card = cards
-            .get_mut(rank)
-            .ok_or_else(|| refused("a position on no card"))?;
-        card.store_run(local, &stored[row..end])?;
-        row = end;
-    }
-    Ok(())
 }

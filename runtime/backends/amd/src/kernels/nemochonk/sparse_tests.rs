@@ -1,0 +1,385 @@
+// =============================================================================
+// File: sparse_tests.rs
+// Description: The definitions of NemoChonk's sparse attention, which its card programs and the host's rows are held to, and the host's rows against them. No card is opened.
+// Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::sparse_tests
+// =============================================================================
+
+use super::host::{Attended, QueryNorm, fold_row, turned_row};
+use super::plan_tests::{Noise, same};
+use super::sparse::{
+    HEADS, INDEX_WORDS, LedPlanes, ListedAttention, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS,
+    NANO_INDEX_HEADS, NANO_SUM_RUN, listed_at,
+};
+use super::{BLOCK_ROWS, QUERY_WORDS, STREAM_WORDS, WINDOW};
+use std::f32::consts::LOG2_E;
+use std::sync::LazyLock;
+use tenta_tensor_parallel::nemochonk::{selected_positions, selected_rows};
+
+/// Columns of a head of the attention.
+pub(super) const COLUMNS: usize = 256;
+
+/// The number of an E4M3 code that is one.
+fn e4m3_value(code: u8) -> f32 {
+    static VALUES: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|code| {
+            let (power, part) = (code as i32 >> 3 & 15, (code & 7) as f32);
+            let size = match power {
+                0 => part * 2f32.powi(-9),
+                _ => (8. + part) * 2f32.powi(power - 10),
+            };
+            if code & 0x80 == 0 { size } else { -size }
+        })
+    });
+    VALUES[usize::from(code)]
+}
+
+/// Numbers of many sizes.
+pub(super) fn wide(noise: &mut Noise, words: usize) -> Vec<f32> {
+    let rows = noise.row(words, 1.);
+    rows.into_iter()
+        .map(|x| x * 2_f32.powi((noise.next() % 9) as i32 - 6))
+        .collect()
+}
+
+/// E4M3 codes that are numbers.
+pub(super) fn codes(noise: &mut Noise, count: usize) -> Vec<u8> {
+    (0..count)
+        .map(|_| {
+            let code = noise.next() as u8;
+            if code & 0x7f == 0x7f { code - 1 } else { code }
+        })
+        .collect()
+}
+
+fn tree<T: Copy + std::ops::Add<Output = T>>(mut lanes: [T; 32]) -> T {
+    for step in [16, 8, 4, 2, 1] {
+        lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ step]);
+    }
+    lanes[0]
+}
+
+/// The definition of `NanoSparseNorm`.
+pub(super) fn normed(x: &[f32], gain: &[f32], bias: &[f32]) -> Vec<f32> {
+    let share = 1. / x.len() as f64;
+    let mut lanes = [0f64; 32];
+    for (i, &x) in x.iter().enumerate() {
+        lanes[i % 32] += f64::from(x);
+    }
+    let mean = tree(lanes) * share;
+    let mut lanes = [0f64; 32];
+    for (i, &x) in x.iter().enumerate() {
+        let far = f64::from(x) - mean;
+        lanes[i % 32] = far.mul_add(far, lanes[i % 32]);
+    }
+    let scale = 1. / ((tree(lanes) * share + 1e-6) as f32).sqrt();
+    let rows = x.iter().zip(gain).zip(bias);
+    rows.map(|((&x, gain), &bias)| (((f64::from(x) - mean) as f32) * scale).mul_add(*gain, bias))
+        .collect()
+}
+
+/// The definition of `NanoSparseTurn`: `[heads][columns]` as `[columns][heads]`.
+pub(super) fn turned(row: &[f32], heads: usize) -> Vec<f32> {
+    let columns = row.len() / heads;
+    let place = |i: usize| row[i % heads * columns + i / heads];
+    (0..row.len()).map(place).collect()
+}
+
+fn chain(query: &[f32], codes: &[u8]) -> f32 {
+    let values = query.iter().zip(codes);
+    values.fold(0., |sum, (q, &code)| q.mul_add(e4m3_value(code), sum))
+}
+
+/// The definition of `NanoSparseScores`: a word that orders as the score does.
+pub(super) fn score(query: &[f32], weights: &[f32], key: &[u8]) -> u32 {
+    let mut score = 0f32;
+    for (query, weight) in query.chunks(NANO_INDEX_COLUMNS).zip(weights) {
+        let dot = chain(query, key);
+        if !dot.is_finite() {
+            return u32::MAX;
+        }
+        score = dot
+            .max(0.)
+            .mul_add(f32::from_bits(0x3d35_04f3) * weight, score);
+    }
+    score += 0.;
+    if !score.is_finite() {
+        u32::MAX
+    } else if score.is_sign_negative() {
+        !score.to_bits()
+    } else {
+        score.to_bits() | 1 << 31
+    }
+}
+
+/// The definition of `NanoSparseSelect`: each card's list.
+pub(super) fn choice(words: &[u32]) -> [Vec<u32>; 2] {
+    let mut order = (0..words.len()).collect::<Vec<_>>();
+    order.sort_by(|&a, &b| words[b].cmp(&words[a]).then(a.cmp(&b)));
+    order.truncate(NANO_CHOSEN_POSITIONS);
+    order.sort_unstable();
+    let on = |card: usize| {
+        let own = order.iter().filter(|&&at| at / 16 % 2 == card);
+        own.map(|&at| (at / 32 * 16 + at % 16) as u32).collect()
+    };
+    [on(0), on(1)]
+}
+
+fn exp2(x: f32) -> f32 {
+    const TERMS: [u32; 7] = [
+        0x3931_b86a,
+        0x3ab0_1a1e,
+        0x3c1d_7e51,
+        0x3d63_561d,
+        0x3e75_fe0f,
+        0x3f31_721a,
+        0x3f80_0000,
+    ];
+    let x = x.max(-200.);
+    let whole = x.round_ties_even();
+    let part = x - whole;
+    let terms = TERMS.map(f32::from_bits);
+    let value = terms[1..]
+        .iter()
+        .fold(terms[0], |sum, term| sum.mul_add(part, *term));
+    (f64::from(value) * 2f64.powi(whole as i32)) as f32
+}
+
+/// The definition of `NanoSparseDots` for one head: its dots with the listed keys, [`COLUMNS`] codes each.
+pub(super) fn dots<'a>(query: &[f32], keys: impl Iterator<Item = &'a [u8]>) -> Vec<f32> {
+    keys.map(|key| chain(query, key) * 0.0625).collect()
+}
+
+/// The definition of `NanoSparseShares` for one head: the weights of its dots, then its peak and its mass.
+pub(super) fn shares(dots: &[f32]) -> (Vec<f32>, [f32; 2]) {
+    let peak = dots.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let shares = dots.iter().map(|dot| exp2((dot - peak) * LOG2_E));
+    let shares = shares.collect::<Vec<_>>();
+    let mut lanes = [0f32; 32];
+    for (i, share) in shares.iter().enumerate() {
+        lanes[i % 32] += share;
+    }
+    (shares, [peak, tree(lanes)])
+}
+
+/// One run of the definition of `NanoSparseSums` for one head: the weighted sum of at most [`NANO_SUM_RUN`] listed values.
+pub(super) fn run_sum<'a>(shares: &[f32], values: impl Iterator<Item = &'a [u8]>) -> Vec<f32> {
+    let mut run = vec![0f32; COLUMNS];
+    for (codes, share) in values.zip(shares) {
+        for (sum, &code) in run.iter_mut().zip(codes) {
+            *sum = share.mul_add(e4m3_value(code), *sum);
+        }
+    }
+    run
+}
+
+fn listed<'a>(plane: &'a [u8], list: &'a [u32]) -> impl Iterator<Item = &'a [u8]> {
+    list.iter()
+        .map(|&at| &plane[at as usize * COLUMNS..][..COLUMNS])
+}
+
+/// What the three programs leave of a row over a card's listed positions: a head's sums, its peak and its mass.
+pub(super) fn attended(
+    query: &[f32],
+    keys: &[u8],
+    values: &[u8],
+    list: &[u32],
+) -> (Vec<f32>, Vec<f32>) {
+    let (mut sums, mut marks) = (Vec::new(), Vec::new());
+    for query in query.chunks(COLUMNS) {
+        let (shares, peak_and_mass) = shares(&dots(query, listed(keys, list)));
+        marks.extend(peak_and_mass);
+        let mut row = vec![0f32; COLUMNS];
+        for (list, shares) in list.chunks(NANO_SUM_RUN).zip(shares.chunks(NANO_SUM_RUN)) {
+            let run = run_sum(shares, listed(values, list));
+            for (sum, run) in row.iter_mut().zip(run) {
+                *sum += run;
+            }
+        }
+        sums.extend(row);
+    }
+    (sums, marks)
+}
+
+/// The definition of `NanoRowsFold` over the cards' sums and marks.
+pub(super) fn folded(cards: &[(Vec<f32>, Vec<f32>)]) -> Vec<f32> {
+    let mut out = Vec::new();
+    for head in 0..HEADS {
+        let peaks = cards.iter().map(|(_, marks)| marks[2 * head]);
+        let largest = peaks.clone().fold(f32::NEG_INFINITY, f32::max);
+        let mut row = vec![0f32; COLUMNS];
+        let mut total = 0f32;
+        for ((sums, marks), peak) in cards.iter().zip(peaks) {
+            let weight = ((peak - largest) * LOG2_E).exp2();
+            total = weight.mul_add(marks[2 * head + 1], total);
+            for (value, sum) in row.iter_mut().zip(&sums[head * COLUMNS..]) {
+                *value = weight.mul_add(*sum, *value);
+            }
+        }
+        out.extend(row.into_iter().map(|value| value * total.recip()));
+    }
+    out
+}
+
+/// The words of the scores order as the numbers do, and the choice is the shared one, a tie to the earlier position.
+#[test]
+fn a_choice_is_the_shared_selection() {
+    let mut noise = Noise(0x5e1ec7);
+    for (visible, kinds) in [(1, 4000), (2048, 9), (2049, 4000), (5003, 4000), (7000, 3)] {
+        let keys = codes(&mut noise, kinds * NANO_INDEX_COLUMNS);
+        let query = wide(&mut noise, INDEX_WORDS);
+        let weights = wide(&mut noise, NANO_INDEX_HEADS);
+        let key = |at: usize| &keys[at * 7919 % kinds * NANO_INDEX_COLUMNS..][..NANO_INDEX_COLUMNS];
+        let words = (0..visible)
+            .map(|at| score(&query, &weights, key(at)))
+            .collect::<Vec<_>>();
+        let number = |word: u32| {
+            f32::from_bits(if word >> 31 == 1 {
+                word & !(1 << 31)
+            } else {
+                !word
+            })
+        };
+        let mut cards = [Vec::new(), Vec::new()];
+        for (at, &word) in words.iter().enumerate() {
+            cards[at / 16 % 2].push(number(word));
+        }
+        let shared = selected_positions(&cards.each_ref().map(Vec::as_slice), visible).unwrap();
+        let lists = selected_rows(&shared, visible, 2).unwrap();
+        assert_eq!(
+            choice(&words)[..],
+            lists[..],
+            "{visible} positions of {kinds} keys"
+        );
+    }
+    assert_eq!(
+        score(&[f32::NAN; INDEX_WORDS], &[1.; 4], &[8; 128]),
+        u32::MAX
+    );
+    assert!(score(&[1.; INDEX_WORDS], &[-1.; 4], &[8; 128]) < 1 << 31);
+}
+
+/// The rows the host norms, turns and folds for a step have the bits of the programs that do it for a block.
+#[test]
+fn the_hosts_rows_follow_the_definitions() {
+    let mut noise = Noise(0x4057);
+    let [gain, bias] = [(); 2].map(|()| wide(&mut noise, STREAM_WORDS));
+    let norm = QueryNorm::checked(gain.clone(), bias.clone()).unwrap();
+    for size in [1e-20, 1e-4, 1., 300.] {
+        let x = wide(&mut noise, STREAM_WORDS);
+        let x = x.iter().map(|x| (x + 0.25) * size).collect::<Vec<_>>();
+        let mut row = vec![f32::NAN; STREAM_WORDS];
+        norm.normed(&x, &mut row).unwrap();
+        assert!(same(&row, &normed(&x, &gain, &bias)), "a row of {size}");
+    }
+    let mut row = vec![0.; STREAM_WORDS];
+    assert!(norm.normed(&gain[1..], &mut row).is_none());
+    assert!(norm.normed(&[f32::NAN; STREAM_WORDS], &mut row).is_none());
+    assert!(QueryNorm::checked(gain[1..].to_vec(), bias.clone()).is_err());
+    assert!(QueryNorm::checked(gain, vec![f32::INFINITY; STREAM_WORDS]).is_err());
+    for (heads, words) in [(HEADS, QUERY_WORDS), (NANO_INDEX_HEADS, INDEX_WORDS)] {
+        let x = noise.row(words, 1.);
+        let mut row = vec![f32::NAN; words];
+        turned_row(&x, heads, &mut row).unwrap();
+        assert!(same(&row, &turned(&x, heads)));
+        assert!(turned_row(&x[1..], heads, &mut row[1..]).is_none());
+        assert!(turned_row(&x, heads, &mut row[1..]).is_none());
+    }
+    let room = 700;
+    let planes = [(); 2].map(|()| codes(&mut noise, room * COLUMNS));
+    for counts in [[1, 0], [0, 40], [129, 700], [700, 33]] {
+        let query = wide(&mut noise, QUERY_WORDS);
+        // peaks far apart leave a card without weight
+        let query = query.iter().enumerate().map(|(i, q)| {
+            q * if (i / COLUMNS).is_multiple_of(5) {
+                400.
+            } else {
+                1.
+            }
+        });
+        let query = query.collect::<Vec<_>>();
+        let lists = counts.map(|count| (0..count).collect::<Vec<u32>>());
+        let whole = lists
+            .each_ref()
+            .map(|list| attended(&query, &planes[0], &planes[1], list));
+        let want = folded(&whole);
+        // the runs of a card one behind the other, or its row summed already
+        let mut apart = Vec::new();
+        for list in &lists {
+            let mut words = whole[apart.len()].1.clone();
+            for run in list.chunks(NANO_SUM_RUN) {
+                for query in query.chunks(COLUMNS) {
+                    let shares = shares(&dots(query, listed(&planes[0], list))).0;
+                    // the lists here name their positions in order
+                    let own = &shares[run[0] as usize..];
+                    words.extend(run_sum(own, listed(&planes[1], run)));
+                }
+            }
+            if list.is_empty() {
+                words.extend([0.; QUERY_WORDS]);
+            }
+            apart.push(words);
+        }
+        let mut row = vec![f32::NAN; QUERY_WORDS];
+        let parts = [0, 1].map(|card| Attended::of(&apart[card]).unwrap());
+        fold_row(&parts, &mut row).unwrap();
+        assert!(same(&row, &want), "the runs of {counts:?}");
+        row.fill(f32::NAN);
+        let parts = [0, 1].map(|card| Attended::apart(&whole[card].1, &whole[card].0).unwrap());
+        fold_row(&parts, &mut row).unwrap();
+        assert!(same(&row, &want), "the rows of {counts:?}");
+        // a word that is no number, wherever it lies, and a row no card has a position of
+        for (word, value) in [
+            (0, f32::NAN),
+            (1, f32::NAN),
+            (2 * HEADS + 7, f32::INFINITY),
+            (2 * HEADS + QUERY_WORDS - 1, f32::NAN),
+        ] {
+            let card = usize::from(counts[0] == 0);
+            let mut bad = apart.clone();
+            bad[card][word] = value;
+            let parts = [0, 1].map(|card| Attended::of(&bad[card]).unwrap());
+            assert!(fold_row(&parts, &mut row).is_none(), "{word}: {value}");
+        }
+    }
+    let none = [f32::NEG_INFINITY, 0.].repeat(HEADS);
+    let none = Attended::apart(&none, &[0.; QUERY_WORDS]).unwrap();
+    let mut row = vec![0.; QUERY_WORDS];
+    assert!(fold_row(&[none, none], &mut row).is_none() && fold_row(&[], &mut row).is_none());
+    assert!(Attended::of(&[0.; 2 * HEADS]).is_none());
+    assert!(Attended::of(&[0.; 2 * HEADS + 1]).is_none());
+}
+
+/// The lists, the counts, what the index is asked with and the scores of the longest seat's row share the activations
+/// with nothing, and what a choice answers fits where an attention's results do.
+#[test]
+fn the_planes_of_a_led_attention_do_not_touch() {
+    let [lists, counts] = LedPlanes::lists(0);
+    let [visible, weights, sought] = LedPlanes::asked(0);
+    assert_eq!(lists, BLOCK_ROWS * NANO_CHOSEN_POSITIONS * HEADS);
+    assert_eq!(LedPlanes::lists(BLOCK_ROWS)[0], counts);
+    assert_eq!(LedPlanes::lists(BLOCK_ROWS)[1], visible);
+    assert_eq!(
+        LedPlanes::asked(BLOCK_ROWS)[..2],
+        [weights, weights + BLOCK_ROWS * NANO_INDEX_HEADS]
+    );
+    assert_eq!(weights + BLOCK_ROWS * NANO_INDEX_HEADS, sought);
+    assert_eq!(
+        LedPlanes::chosen_at_once(NANO_CHOSEN_POSITIONS + 1),
+        BLOCK_ROWS
+    );
+    assert!(LedPlanes::chosen_at_once(WINDOW) >= 1);
+    for rows in [1, 2, 16, 17, BLOCK_ROWS] {
+        assert!(listed_at(rows) >= rows && listed_at(rows).is_multiple_of(16));
+    }
+    assert_eq!(
+        [
+            1,
+            NANO_SUM_RUN,
+            NANO_SUM_RUN + 1,
+            5 * NANO_SUM_RUN,
+            NANO_CHOSEN_POSITIONS
+        ]
+        .map(ListedAttention::parts),
+        [1, 1, 2, 8, NANO_CHOSEN_POSITIONS / NANO_SUM_RUN]
+    );
+}

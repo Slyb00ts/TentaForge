@@ -6728,8 +6728,6 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::RotaryImrope
         | Program::ConvCausal
         | Program::NanoDelta
-        | Program::NanoPartial
-        | Program::NanoIndex
         | Program::NanoProduct
         | Program::NanoProductTiles
         | Program::NanoExpertTiles
@@ -6742,8 +6740,14 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoRowsVisit
         | Program::NanoRowsCombine
         | Program::NanoRowsMix
-        | Program::NanoRowsAttend
         | Program::NanoRowsFold
+        | Program::NanoSparseNorm
+        | Program::NanoSparseTurn
+        | Program::NanoSparseScores
+        | Program::NanoSparseSelect
+        | Program::NanoSparseDots
+        | Program::NanoSparseShares
+        | Program::NanoSparseSums
         | Program::DeltaRule
         | Program::DeltaRuleSigmoid
         | Program::DeltaRuleF16
