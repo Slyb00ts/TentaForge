@@ -196,6 +196,10 @@ pub const PLAN_Q8_BLOCKS: u32 = 9;
 /// **`int8` as a precision-plan format**: ordinal 9, row-major. Activations quantised to `int8` under one scale a token, the
 /// products' input of the Apple GPU W8A8 prompt product (`--prompt-precision w8a8`).
 pub const PLAN_INT8: u32 = 82;
+/// **`int16` as a precision-plan format**: ordinal 16, row-major. Activations as `Q16B32` codes, sixteen bits under a scale
+/// a block of 32 columns (`tenta_quant::block_int16`), which an INT8 matrix unit takes as two signed bytes (ADR-0050
+/// amendment of 2026-12-23 on NemoChonk Nano's decode rows).
+pub const PLAN_INT16: u32 = 96;
 
 /// **The encoding of a precision-plan role that means the model's own arithmetic** (ADR-0050,
 /// ADR-0012 amendment of 2026-10-19): outside the code space, never a weight encoding.

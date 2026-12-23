@@ -263,13 +263,16 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      runs `fp8`). An FP8 decode head needs a drafter. `q8-copy` (NVIDIA, Gemma 4
                      on one card): every 16-bit matrix of the release, the layers' and the head,
                      read from a Q8_0 copy made at load; lossy, never a default
-  --decode-activation-precision <p>  `exact`, `fp8` or `q8`. `q8` (the CPU's decoders): a decode token's
+  --decode-activation-precision <p>  `exact`, `fp8`, `int16` or `q8`. `q8` (the CPU's decoders): a decode token's
                      products and the vocabulary head read activations quantised to Q8 blocks against the
                      weights' integer codes, as the CPU's prompt does (the qwen35 hybrid decoder; a decoder
                      with one product for a whole program computes its prompt in it too); the default only
                      where the architecture's row says it is the faster product (nowhere yet: x86-64
                      measured it slower), and there `--decode-precision exact` is the hybrid's way back;
                      refused by a backend or a decoder that does not compute it.
+                     `int16` (NemoChonk Nano): a decode row's products read 16-bit codes under a scale a
+                     block of 32 columns, two signed bytes to the INT8 matrix unit; near exact, not equal to it;
+                     refused by name by a backend that does not compute it.
                      `fp8` (AMD, W4A4 MXFP4 models): every MXFP4 product of a step
                      or verify pass reads its input rounded to E4M3 under one scale a token, max|x|/448 (the
                      W4A8 decode numerics vLLM's Quark MXFP4 road runs; prompt passes keep `--prompt-precision`).
@@ -22529,6 +22532,16 @@ fn precision_of(
         && let Some(prompt) = backend::nano_prompt(arguments.backend.as_str(), &classes)
     {
         resolved.prompt = (prompt, precision::Chooser::Model);
+    }
+    // and so do its decode rows
+    if precision::a_listed_decode_may_replace(&resolved)
+        && let Some(decode) = backend::nano_decode(
+            backend::NANO_DECODE_ROWS,
+            arguments.backend.as_str(),
+            &classes,
+        )
+    {
+        resolved.decode = (decode, precision::Chooser::Model);
     }
     // **a listed profile kind's per-token INT8 activations** (Muse Glimmer, the owner's decision of 2026-12-19, ADR-0050
     // amendment of 2026-12-19): its prompt and its decode each take the road where nothing was written of it

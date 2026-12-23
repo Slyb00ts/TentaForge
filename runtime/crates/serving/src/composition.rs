@@ -244,11 +244,13 @@ pub fn activation_versions(
         |encoding: Option<u32>| encoding.is_some_and(|e| e != PrecisionRoleRepr::NATIVE);
     let half_attention =
         [query_key, probability_value].contains(&Some(tenta_core_types::encoding_code::PLAN_FP16));
-    // integer products: Q8 activation blocks (the CPU) or `int8` activations under a scale a token (the Apple GPU's W8A8
-    // prompt product), each other bits than the half-precision or `f32` products
+    // integer products: Q8 activation blocks (the CPU), `int8` activations under a scale a token (the Apple GPU's W8A8
+    // prompt product) or 16-bit codes (NemoChonk Nano's decode rows), each other bits than the half-precision or `f32`
+    // products
     let integer = [
         tenta_core_types::encoding_code::PLAN_Q8_BLOCKS,
         tenta_core_types::encoding_code::PLAN_INT8,
+        tenta_core_types::encoding_code::PLAN_INT16,
     ]
     .iter()
     .any(|code| prompt == Some(*code) || decode == Some(*code));
@@ -524,6 +526,15 @@ mod tests {
             activation_versions(&pins, &plan(int8, PrecisionRoleRepr::NATIVE)).expect("pins");
         assert_ne!(w8a8, pins);
         assert_ne!(w8a8, q8);
+        // so are the 16-bit codes of a decode row, beside a prompt that has the same activations either way
+        let int16 = tenta_core_types::encoding_code::PLAN_INT16;
+        let coded = activation_versions(&pins, &plan(9, int16)).expect("pins");
+        let exact = activation_versions(&pins, &plan(9, PrecisionRoleRepr::NATIVE)).expect("pins");
+        assert_ne!(coded, exact);
+        assert_ne!(
+            activation_versions(&pins, &plan(PrecisionRoleRepr::NATIVE, int16)).expect("pins"),
+            pins
+        );
         assert_eq!(q8.model(), pins.model());
         assert_eq!(q8.context_window(), pins.context_window());
         // either role alone, and each pair, is its own identity

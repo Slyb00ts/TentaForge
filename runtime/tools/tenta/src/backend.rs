@@ -3907,10 +3907,32 @@ pub(crate) fn nano_prompt(
     backend: &str,
     classes: &[tenta_serving::ModelClass],
 ) -> Option<crate::precision::Prompt> {
-    let nano = tenta_serving::ModelFamily::NemoChonkNano;
-    let alone = !classes.is_empty() && classes.iter().all(|class| class.family == nano);
-    let mut rows = NANO_PROMPT_ROWS.iter().filter(|_| alone);
+    let mut rows = NANO_PROMPT_ROWS.iter().filter(|_| nano_alone(classes));
     rows.find(|row| row.0 == backend).map(|row| row.1)
+}
+
+/// **The backends whose NemoChonk Nano decodes over 16-bit codes where nothing was written**, by their CLI names (ADR-0050
+/// amendment of 2026-12-23 on Nano's 16-bit decode): every decode row's products read `Q16B32` activations
+/// (`tenta_quant::block_int16`), which the INT8 matrix unit takes as two signed bytes. Asked preferred, so an engine without
+/// the products answers exact; `--decode-precision exact` keeps the exact ones, and `--decode-activation-precision int16`
+/// requires the codes where no row stands. A row lands with its kernels, after they held the amendment's guard, and stands
+/// for every row count: a row has the same bits alone and in a crowd.
+pub(crate) const NANO_DECODE_ROWS: &[&str] = &[];
+
+/// The decode a load of NemoChonk Nano alone takes on `backend`, named by its CLI name, where one of `rows`
+/// ([`NANO_DECODE_ROWS`]) names it.
+pub(crate) fn nano_decode(
+    rows: &[&str],
+    backend: &str,
+    classes: &[tenta_serving::ModelClass],
+) -> Option<crate::precision::Decode> {
+    (nano_alone(classes) && rows.contains(&backend)).then_some(crate::precision::Decode::Int16)
+}
+
+/// Whether a load is of NemoChonk Nano alone.
+fn nano_alone(classes: &[tenta_serving::ModelClass]) -> bool {
+    let nano = tenta_serving::ModelFamily::NemoChonkNano;
+    !classes.is_empty() && classes.iter().all(|class| class.family == nano)
 }
 
 /// **The rows of the load-time `Q8_0` copy of a release's 16-bit matrices** (`weight-copy`, plan role 26; the owner's decision

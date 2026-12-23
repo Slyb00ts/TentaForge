@@ -1510,12 +1510,13 @@ mod encoding_code_tests {
     #[test]
     fn the_plan_codes_are_their_aliases_row_major_codes() {
         use tenta_core_types::encoding_code::{
-            PLAN_FP8_E4M3, PLAN_INT8, PLAN_MXFP4, is_precision_encoding_code,
+            PLAN_FP8_E4M3, PLAN_INT8, PLAN_INT16, PLAN_MXFP4, is_precision_encoding_code,
         };
         for (alias, code) in [
             ("fp8-e4m3", PLAN_FP8_E4M3),
             ("mxfp4", PLAN_MXFP4),
             ("int8", PLAN_INT8),
+            ("int16", PLAN_INT16),
         ] {
             assert_eq!(
                 standard_encoding_code(alias, EncodingLayout::RowMajor),

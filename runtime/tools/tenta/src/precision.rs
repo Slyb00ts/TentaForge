@@ -71,6 +71,10 @@ pub(crate) enum Decode {
     /// `decode-activation` entry `INT8` asked preferred): the default of a listed profile kind, never written by an
     /// option; `--decode-precision exact` is the opt-out.
     Int8Token,
+    /// **NemoChonk Nano's decode rows as 16-bit codes** (`tenta_quant::block_int16`, a `decode-activation` entry `INT16`
+    /// asked preferred, ADR-0050 amendment of 2026-12-23): the default of a row of `backend::NANO_DECODE_ROWS`, never
+    /// written by this option (`--decode-activation-precision int16` requires it); `--decode-precision exact` is the opt-out.
+    Int16,
 }
 
 /// The key and value cache.
@@ -132,6 +136,9 @@ pub(crate) enum DecodeActivationFormat {
     /// A decode token's products and the vocabulary head read `Q8` activation blocks against the weights' own integer
     /// codes (the CPU decoders; a required entry, so a backend or a decoder that does not compute it refuses it by name).
     Q8,
+    /// A decode row's products read 16-bit codes ([`Decode::Int16`]'s; a required entry, so a backend or a model that does
+    /// not compute it refuses it by name).
+    Int16,
 }
 
 /// **What a graph's activations rest in between two of its steps** (`--activation-storage`, the owner's decision of
@@ -364,7 +371,8 @@ impl Options {
                     "exact" => DecodeActivationFormat::Exact,
                     "fp8" => DecodeActivationFormat::Fp8,
                     "q8" => DecodeActivationFormat::Q8,
-                    _ => return Err(unknown("exact, fp8, q8")),
+                    "int16" => DecodeActivationFormat::Int16,
+                    _ => return Err(unknown("exact, fp8, int16, q8")),
                 });
             }
             other => return Err(format!("{other} is not a precision option")),
@@ -465,7 +473,11 @@ impl Resolved {
     const fn narrows_decode_activations(&self) -> bool {
         matches!(
             self.decode_activation,
-            Some(DecodeActivationFormat::Fp8 | DecodeActivationFormat::Q8)
+            Some(
+                DecodeActivationFormat::Fp8
+                    | DecodeActivationFormat::Q8
+                    | DecodeActivationFormat::Int16
+            )
         )
     }
 
@@ -503,7 +515,7 @@ use tenta_serving::plugin::{PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_M
 
 use tenta_serving::plugin::PLAN_Q8_BLOCKS as Q8_BLOCKS;
 
-use tenta_serving::plugin::PLAN_INT8 as INT8;
+use tenta_serving::plugin::{PLAN_INT8 as INT8, PLAN_INT16 as INT16};
 
 /// `f32` as a plan format: fixed code 0 (the exact product of the CPU encoders).
 const F32_ACTIVATION: u32 = 0;
@@ -729,8 +741,11 @@ pub(crate) fn decode_activation_word(resolved: &Resolved, plan: &[Role]) -> &'st
         (Some(DecodeActivationFormat::Exact), _) => "exact/option",
         (Some(DecodeActivationFormat::Fp8), _) => "fp8/option",
         (Some(DecodeActivationFormat::Q8), _) => "q8/option",
+        (Some(DecodeActivationFormat::Int16), _) => "int16/option",
         // a listed profile kind's per-token road (ADR-0050 amendment of 2026-12-19)
         (None, Some(INT8)) => "int8-token/model",
+        // NemoChonk Nano's decode rows (`backend::NANO_DECODE_ROWS`)
+        (None, Some(INT16)) => "int16/model",
         (None, Some(_)) => "q8/backend-default",
         (None, None) => "native",
     }
@@ -744,8 +759,8 @@ pub(crate) fn a_listed_default_may_replace(prompt: (Prompt, Chooser)) -> bool {
     prompt.0 == Prompt::Exact && prompt.1 != Chooser::Option
 }
 
-/// **Whether a listed profile kind's per-token INT8 decode may replace this resolution** (`backend::INT8_ACTIVATION_ROWS`):
-/// the decode no option wrote (neither `--decode-precision` nor `--precision`) and no `--decode-activation-precision`.
+/// **Whether a table's decode default may replace this resolution** (`backend::INT8_ACTIVATION_ROWS`,
+/// `backend::NANO_DECODE_ROWS`): the decode no option wrote (neither `--decode-precision` nor `--precision`) and no `--decode-activation-precision`.
 #[must_use]
 pub(crate) fn a_listed_decode_may_replace(resolved: &Resolved) -> bool {
     resolved.decode.0 == Decode::Exact
@@ -797,7 +812,7 @@ pub(crate) fn plan_of(
     // the written `Q8_0` copy reads its head from the copy (role 26), never the MXFP4 head
     let head = if matches!(
         resolved.decode.0,
-        Decode::Exact | Decode::Q8Copy | Decode::Int8Token
+        Decode::Exact | Decode::Q8Copy | Decode::Int8Token | Decode::Int16
     ) {
         Role::NATIVE
     } else {
@@ -823,15 +838,20 @@ pub(crate) fn plan_of(
                 DecodeActivationFormat::Exact => Role::NATIVE,
                 DecodeActivationFormat::Fp8 => FP8_E4M3,
                 DecodeActivationFormat::Q8 => Q8_BLOCKS,
+                DecodeActivationFormat::Int16 => INT16,
             },
             [0; 4],
         ));
-    } else if resolved.decode.0 == Decode::Int8Token {
-        // a listed profile kind's default: preferred, so a backend without the product answers exact
+    } else if let Some(encoding) = match resolved.decode.0 {
+        Decode::Int8Token => Some(INT8),
+        Decode::Int16 => Some(INT16),
+        _ => None,
+    } {
+        // a table's default: preferred, so a backend without the product answers exact
         plan.push(Role::request(
             role::DECODE_ACTIVATION,
             requirement(resolved.decode.1),
-            INT8,
+            encoding,
             [0; 4],
         ));
     }
@@ -1019,6 +1039,7 @@ fn encoding_word(encoding: u32) -> String {
         0 => "f32".to_owned(),
         9 => "q8-blocks".to_owned(),
         INT8 => "int8".to_owned(),
+        INT16 => "int16".to_owned(),
         1 => "bf16".to_owned(),
         FP16 => "fp16".to_owned(),
         FP8_E4M3 => "fp8-e4m3".to_owned(),
@@ -1490,6 +1511,7 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
         (true, false) => "fp8",
         _ if layers_copied => "q8-copy",
         _ if decode_int8 => "int8-token",
+        _ if decode_entry.is_some_and(|entry| entry.encoding == INT16) => "int16",
         _ => "exact",
     };
     let kv_cache = if of(role::KV_CACHE_KEY).is_some_and(|entry| entry.encoding == FP8_E4M3) {
@@ -1509,6 +1531,7 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
             // the CPU decoders' integer product for a decode token and the head: not the exact path, and the line says so
             Some(Q8_BLOCKS) => "q8",
             Some(INT8) => "int8-token",
+            Some(INT16) => "int16",
             _ => "exact",
         },
     }
@@ -1748,6 +1771,7 @@ impl Decode {
             Self::Fp8Exchange => "fp8-exchange",
             Self::Q8Copy => "q8-copy",
             Self::Int8Token => "int8-token",
+            Self::Int16 => "int16",
         }
     }
 }
@@ -2157,7 +2181,8 @@ pub(crate) struct Effective {
     pub(crate) exchange: &'static str,
     pub(crate) chunk: usize,
     /// What a step or verify pass's products read (`decode-activation`): `fp8` (AMD's MXFP4 products under a scale a
-    /// token), `q8` (the CPU decoders' integer product) or `exact`.
+    /// token), `q8` (the CPU decoders' integer product), `int8-token` (a listed profile kind's), `int16` (NemoChonk Nano's
+    /// 16-bit codes) or `exact`.
     pub(crate) decode_activation: &'static str,
 }
 
@@ -5819,6 +5844,90 @@ mod tests {
             }
         }
         assert_eq!(nano_prompt("cpu", &[nano]), None);
+    }
+
+    /// **Nano's 16-bit decode is a table's preferred entry or an option's required one** (`backend::NANO_DECODE_ROWS`,
+    /// ADR-0050 amendment of 2026-12-23 on Nano's 16-bit decode): a backend with a row decodes a load of the model alone
+    /// over `INT16`, and `--decode-precision exact`, `--precision exact` and `--decode-activation-precision exact` keep the
+    /// exact products. `--decode-activation-precision int16` requires the codes on any backend: one without them answers a
+    /// preferred entry exact and refuses a required one by name.
+    ///
+    /// **Mutation caught:** the row asked required, written over an option or for another model; the option asked
+    /// preferred; an `int16` answer read as `exact` in the effective line or as one the mixed-round proof covers.
+    #[test]
+    fn nanos_coded_decode_is_a_rows_default_or_the_operators_word() {
+        use crate::backend::{NANO_DECODE_ROWS, nano_decode};
+        let nano = tenta_serving::ModelClass {
+            family: tenta_serving::ModelFamily::NemoChonkNano,
+            ..DENSE
+        };
+        let rows = ["amd"];
+        assert_eq!(nano_decode(&rows, "amd", &[nano]), Some(Decode::Int16));
+        assert_eq!(nano_decode(&rows, "cpu", &[nano]), None);
+        assert_eq!(nano_decode(&rows, "amd", &[nano, Q4]), None);
+        assert_eq!(nano_decode(&rows, "amd", &[]), None);
+        // the backends without the kernels, whatever rows land
+        assert_eq!(nano_decode(NANO_DECODE_ROWS, "cpu", &[nano]), None);
+        let planned = |words: &[(&str, &str)]| {
+            let mut resolved = resolve(&options(words).unwrap(), &[nano], true, true).unwrap();
+            if a_listed_decode_may_replace(&resolved)
+                && let Some(decode) = nano_decode(&rows, "amd", &[nano])
+            {
+                resolved.decode = (decode, Chooser::Model);
+            }
+            let plan = plan_of(&resolved, pass_of(&resolved, None), false, false);
+            tenta_serving::plugin::admit_precision_plan(
+                &plan,
+                tenta_serving::plugin::GroupFunction::SetPrecisionPlan,
+            )
+            .expect("an admitted plan");
+            let word = decode_activation_word(&resolved, &plan);
+            let head = plan.iter().find(|it| it.role == role::VOCABULARY_HEAD);
+            assert_eq!(head.expect("role").encoding, Role::NATIVE);
+            let asked = plan.iter().find(|it| it.role == role::DECODE_ACTIVATION);
+            (
+                asked.map(|it| (it.requirement, it.encoding, it.parameters)),
+                word,
+            )
+        };
+        let cache = ("--kv-cache", "fp8");
+        let preferred = Some((Role::PREFERRED, INT16, [0; 4]));
+        assert_eq!(planned(&[cache]), (preferred, "int16/model"));
+        let prompt = ("--prompt-precision", "exact");
+        assert_eq!(planned(&[cache, prompt]), (preferred, "int16/model"));
+        for exact in [("--decode-precision", "exact"), ("--precision", "exact")] {
+            assert_eq!(planned(&[cache, exact]), (None, "native"), "{exact:?}");
+        }
+        let option = "--decode-activation-precision";
+        assert_eq!(
+            planned(&[cache, (option, "exact")]),
+            (Some((Role::REQUIRED, Role::NATIVE, [0; 4])), "exact/option")
+        );
+        assert_eq!(
+            planned(&[cache, (option, "int16")]),
+            (Some((Role::REQUIRED, INT16, [0; 4])), "int16/option")
+        );
+        // lossy by itself, without the cache that Nano has to name
+        let written = resolve(&options(&[(option, "int16")]).unwrap(), &[Q4], true, false);
+        let written = written.expect("the option alone");
+        assert!(written.is_lossy());
+        assert_eq!(written.summary(), "mixed");
+        // what a backend answers, and what the run prints of it
+        let answers = |requirement: u32, encoding: u32, reason: u32| {
+            let asked = Role::request(role::DECODE_ACTIVATION, requirement, INT16, [0; 4]);
+            [Role::answer(&asked, encoding, [0; 4], reason)]
+        };
+        let coded = answers(Role::PREFERRED, INT16, Role::REASON_HONOURED);
+        assert_eq!(effective_of(&coded).decode, ("int16", None));
+        assert_eq!(effective_of(&coded).decode_activation, "int16");
+        assert!(!served_mixed_plan(Some(&coded)).exact_compute);
+        let fell = answers(Role::PREFERRED, Role::NATIVE, Role::REASON_NOT_COMPUTED);
+        assert_eq!(effective_of(&fell).decode, ("exact", Some("not-computed")));
+        assert_eq!(effective_of(&fell).decode_activation, "exact");
+        assert!(plan_honoured(&fell).is_ok());
+        let refused = answers(Role::REQUIRED, Role::NATIVE, Role::REASON_NOT_COMPUTED);
+        let refused = plan_honoured(&refused).expect_err("a required part that did not run");
+        assert!(refused.contains("decode-activation"), "{refused}");
     }
 
     /// **The load-time `Q8_0` copy is asked by default where the backend's table names the release, and not under the
