@@ -5,8 +5,10 @@
 // Example: let job = rows.read(count, streams, reading.mix, gain, site, [out, status])?;
 // =============================================================================
 
+use std::ops::Range;
+
 use crate::device::{
-    MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView,
+    MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
 };
 use crate::error::MetalError;
 use crate::nano_price::{
@@ -32,6 +34,24 @@ pub(super) fn hold(
             reason: format!("{argument} holds {held} bytes of {needed}"),
         }),
     }
+}
+
+/// Some of the rows a slot holds, `bytes` each.
+pub(super) fn rows_at(
+    slot: &MetalBuffer,
+    rows: Range<usize>,
+    bytes: usize,
+) -> Result<MetalView<'_>, MetalError> {
+    MetalView::new(slot, rows.start * bytes, rows.len() * bytes)
+}
+
+/// [`rows_at`] to be written.
+pub(super) fn rows_at_mut(
+    slot: &mut MetalBuffer,
+    rows: Range<usize>,
+    bytes: usize,
+) -> Result<MetalViewMut<'_>, MetalError> {
+    MetalViewMut::new(slot, rows.start * bytes, rows.len() * bytes)
 }
 
 /// The rows of a pass a kernel is asked for.
@@ -176,39 +196,38 @@ impl NanoRows {
         ))
     }
 
-    /// The causal convolution over `q`, `k` and `v`, each row behind the one before it; the seat's history advances by
-    /// every row.
+    /// The causal convolution over a seat's `rows` of `q`, `k` and `v`, each behind the one before it; the seat's history
+    /// advances by every row.
     pub(super) fn convolution<'a>(
         &'a self,
-        rows: usize,
+        rows: Range<usize>,
         [q, k, v]: [&'a MetalBuffer; 3],
         weights: MetalView<'a>,
         history: &'a mut MetalBuffer,
         mixed: &'a mut MetalBuffer,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_convolution_rows";
-        admit_rows(NAME, rows)?;
+        admit_rows(NAME, rows.len())?;
         hold(
             NAME,
             &[
-                ("q", q.byte_len(), rows * 3072 * 4),
-                ("k", k.byte_len(), rows * 9216 * 4),
-                ("v", v.byte_len(), rows * 4608 * 4),
                 ("weights", weights.byte_len(), CHANNELS * 16),
                 ("history", history.byte_len(), HISTORY_BYTES),
-                ("mixed", mixed.byte_len(), rows * CHANNELS * 4),
             ],
         )?;
+        let own =
+            |side, width: usize| rows_at(side, rows.clone(), width * 4).map(MetalBinding::ReadAt);
+        let [q, k, v] = [own(q, 3072)?, own(k, 9216)?, own(v, 4608)?];
         Ok(MetalDispatch::checked(
             &self.convolution,
             vec![
-                MetalBinding::Read(q),
-                MetalBinding::Read(k),
-                MetalBinding::Read(v),
+                q,
+                k,
+                v,
                 MetalBinding::ReadAt(weights),
                 MetalBinding::Write(history),
-                MetalBinding::Write(mixed),
-                MetalBinding::Inline(words([rows as u32])),
+                MetalBinding::WriteAt(rows_at_mut(mixed, rows.clone(), CHANNELS * 4)?),
+                MetalBinding::Inline(words([rows.len() as u32])),
             ],
             [CHANNELS / 128, 1, 1],
             [32, 1, 1],

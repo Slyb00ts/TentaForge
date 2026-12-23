@@ -16,6 +16,11 @@
 //!
 //! Nobody reads what a prompt's rows but the last leave behind the last block, so its attention answers for that row
 //! alone, and for none where no logits are asked.
+//!
+//! **A decode pass holds one row of several seats, or a few of one.** What a row reads of the weights is the same work
+//! beside other rows, one dispatch for all of them. What reads or writes a seat is a dispatch a seat, over that seat's
+//! rows and records alone: its recurrence, and its attention over its own positions, where the index picks for one seat
+//! and another attends to all it holds. These run beside one another. So no sum of a row knows which rows are beside it.
 
 use std::collections::VecDeque;
 
@@ -24,27 +29,24 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    BLOCKS, LIMIT, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS, RECURRENT_HEADS, ROUTE_PICKS,
-    SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, extents, wide, wide_bytes,
+    BLOCKS, CHANNELS, LIMIT, NORM_BYTES, PROMPT_ROWS, RECURRENT_BLOCKS, RECURRENT_HEADS,
+    ROUTE_PICKS, SHARED_JOBS, SPARSE_BLOCKS, STEP_ROWS, TILE_JOBS, extents, wide, wide_bytes,
 };
 use crate::refusal::AppleRefusal;
 
 use super::pass::{
-    ATTENTION_READ, ATTENTION_WRITE, Asked, EXPERT_READ, FEED_READ, FEED_WRITE, NanoHeld, Parts,
-    Stop, site, watched,
+    ATTENTION_READ, ATTENTION_WRITE, EXPERT_READ, FEED_READ, FEED_WRITE, NanoHeld, Parts, named,
+    site, watched,
 };
 use super::plan::{
     NanoAttention, NanoBranch, NanoFeed, NanoPlace, NanoPlan, Recurrent, RoutedFeed, Sparse,
     StreamsRead, StreamsWrite,
 };
 use super::products::{Inputs, NanoTiles, Run};
-use super::turns::{Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, listed};
+use super::rows::{rows_at, rows_at_mut};
+use super::turns::{Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, listed, shared_grid};
 use super::units::{NanoUnits, UnitAnswer, UnitMatrix, tiles_of};
 
-/// Where a seat's buffers stand in the pass's set, behind the pass's own: a matrix and a history for every recurrent
-/// block, then its extents.
-const STATE_AT: usize = wide::COUNT;
-const EXTENTS_AT: usize = STATE_AT + 2 * RECURRENT_BLOCKS;
 /// Blocks of a command buffer, but for the first: the device starts on that one while the host encodes the rest.
 const COMMITTED: usize = 8;
 
@@ -59,9 +61,34 @@ where
     Box::new(dispatch)
 }
 
-/// The seat's first `held` extents in the pass's set.
-fn places(held: usize) -> Vec<usize> {
-    (EXTENTS_AT..EXTENTS_AT + held).collect()
+/// **A seat of a pass**: its rows, and where its buffers stand in the pass's set, a matrix and a history for every
+/// recurrent block and then its extents.
+#[derive(Clone, Copy)]
+struct SeatRows {
+    span: PassSpan,
+    set: usize,
+}
+
+impl SeatRows {
+    /// The matrix and the history of recurrent block `at`.
+    const fn state(self, at: usize) -> [usize; 2] {
+        [self.set + 2 * at, self.set + 2 * at + 1]
+    }
+
+    const fn extent(self, at: usize) -> usize {
+        self.set + 2 * RECURRENT_BLOCKS + at
+    }
+
+    /// The extents its rows attend over.
+    fn places(self) -> Vec<usize> {
+        let held = 0..extents(self.span.end());
+        held.map(|at| self.extent(at)).collect()
+    }
+
+    /// Whether the index picks what its rows attend to.
+    const fn listed(self) -> bool {
+        self.span.base >= LIMIT
+    }
 }
 
 /// Consecutive rows of a pass.
@@ -109,9 +136,11 @@ struct Pass<'s> {
     own: &'s Kernels,
     parts: &'s Parts,
     arena: &'s MetalBuffer,
-    span: PassSpan,
+    seats: &'s [SeatRows],
+    count: usize,
     kind: RowKind,
-    head: bool,
+    /// The rows whose logits are asked for.
+    last: Option<Rows>,
 }
 
 /// A row an operation reads from the streams: its slot and its site.
@@ -121,8 +150,13 @@ impl<'s> Pass<'s> {
     const fn rows(self) -> Rows {
         Rows {
             first: 0,
-            count: self.span.rows,
+            count: self.count,
         }
+    }
+
+    /// One dispatch a seat, beside one another.
+    fn a_seat(self, dispatch: impl Fn(SeatRows) -> Build<'s>) -> Vec<Build<'s>> {
+        self.seats.iter().copied().map(dispatch).collect()
     }
 
     /// A matrix as the units read it.
@@ -175,8 +209,9 @@ impl<'s> Pass<'s> {
         build(move |set| {
             let ([x], [y]) = set.slots([x], [y])?;
             let [read, written] = [part.width * 4, part.rows * 4];
+            let walked = NanoTiles::walked(part, count);
             let sides = (
-                MetalView::new(x, first * read, count * read)?,
+                MetalView::new(x, first * read, walked * read)?,
                 MetalViewMut::new(y, first * written, count * written)?,
             );
             let square = answer != UnitAnswer::Sums;
@@ -247,8 +282,8 @@ impl<'s> Pass<'s> {
         (asked, self.kind)
     }
 
-    /// From INPUT_HALF to UPDATE through the recurrence, whose matrix and history are the `at`th; `asked` are the rows
-    /// anybody reads the update of.
+    /// From INPUT_HALF to UPDATE through the recurrence, whose matrix and history are a seat's `at`th; `asked` are the
+    /// rows anybody reads the update of.
     fn recurrent(
         self,
         lane: &mut Lane<'s>,
@@ -257,7 +292,7 @@ impl<'s> Pass<'s> {
         asked: Option<Rows>,
         site: u32,
     ) {
-        let rows = self.span.rows;
+        let rows = self.count;
         let [q, k, v, beta, alpha, gate] = own.project;
         let mut project = Vec::new();
         // the few rows of the rates' matrices go first: behind the others the device would wait for them alone
@@ -272,32 +307,42 @@ impl<'s> Pass<'s> {
             project.extend(self.matrix(part, [wide::INPUT_HALF, out], UnitAnswer::Sums));
         }
         lane.push_back(project);
-        let (matrix, history) = (STATE_AT + 2 * at, STATE_AT + 2 * at + 1);
-        lane.push_back(vec![
+        let mut mix = self.a_seat(|seat| {
+            let [_, history] = seat.state(at);
             build(move |set| {
                 let (inputs, [history, mixed]) = set.slots(
                     [wide::QUERY_ROWS, wide::KEY, wide::VALUE],
                     [history, wide::MIXED],
                 )?;
                 let weights = own.convolution.view(self.arena)?;
+                let own = seat.span.placed();
                 self.parts
                     .rows
-                    .convolution(rows, inputs, weights, history, mixed)
-            }),
+                    .convolution(own, inputs, weights, history, mixed)
+            })
+        });
+        mix.push(build(move |set| {
+            let (inputs, [rates]) = set.slots([wide::ALPHA, wide::BETA], [wide::RATES])?;
+            let sides = [own.bias.view(self.arena)?, own.decay.view(self.arena)?];
+            self.parts.rows.rates(rows, inputs, sides, rates)
+        }));
+        lane.push_back(mix);
+        lane.push_back(self.a_seat(|seat| {
+            let [matrix, _] = seat.state(at);
             build(move |set| {
-                let (inputs, [rates]) = set.slots([wide::ALPHA, wide::BETA], [wide::RATES])?;
-                let sides = [own.bias.view(self.arena)?, own.decay.view(self.arena)?];
-                self.parts.rows.rates(rows, inputs, sides, rates)
-            }),
-        ]);
-        lane.push_back(vec![build(move |set| {
-            let ([mixed, rates], [matrix, out]) =
-                set.slots([wide::MIXED, wide::RATES], [matrix, wide::CORRECTED])?;
-            let heads = RECURRENT_HEADS as u32;
-            self.parts
-                .delta
-                .nano_delta_f32(rows as u32, heads, mixed, rates, matrix, out)
-        })]);
+                let ([mixed, rates], [matrix, out]) =
+                    set.slots([wide::MIXED, wide::RATES], [matrix, wide::CORRECTED])?;
+                let (heads, own) = (RECURRENT_HEADS, seat.span.placed());
+                self.parts.delta.nano_delta_f32(
+                    own.len() as u32,
+                    heads as u32,
+                    rows_at(mixed, own.clone(), CHANNELS * 4)?,
+                    rows_at(rates, own.clone(), 4 * heads * 4)?,
+                    matrix,
+                    rows_at_mut(out, own, heads * 64 * 4)?,
+                )
+            })
+        }));
         let Some(asked) = asked else { return };
         lane.push_back(vec![build(move |set| {
             let (inputs, [out, status]) = set.slots(
@@ -312,12 +357,10 @@ impl<'s> Pass<'s> {
         lane.push_back(self.matrix_of(own.output, slots, UnitAnswer::Sums, asked));
     }
 
-    /// From INPUT_HALF to UPDATE through sparse block `at`: the rows' codes join the seat's extents, and each row attends to
-    /// the positions up to itself, past [`LIMIT`] to those its index picks.
+    /// From INPUT_HALF to UPDATE through sparse block `at`: each seat's rows attend ([`Self::attention`]), and what one of
+    /// them asks its index with is made for all of them.
     fn sparse(self, lane: &mut Lane<'s>, own: &'s Sparse, at: usize, site: u32) {
-        let span = self.span;
-        let listed = span.base >= LIMIT;
-        let held = extents(span.end());
+        let listed = self.seats.iter().any(|seat| seat.listed());
         let [q, k, v, index] = own.project;
         let mut project = Vec::new();
         let asked = listed.then_some((own.gate, wide::INDEX_GATE));
@@ -336,25 +379,45 @@ impl<'s> Pass<'s> {
                 let norms = (&self.own.norms, at);
                 self.own
                     .turns
-                    .norm(span.rows, input, norms, normed, self.kind)
+                    .norm(self.count, input, norms, normed, self.kind)
             }));
         }
         lane.push_back(project);
-        let mut store = vec![build(move |set| {
+        let seats = self.seats.iter();
+        let mut seats = seats
+            .map(|&seat| self.attention(seat, own, at, site))
+            .collect::<Vec<_>>();
+        if let (true, Some(step)) = (listed, seats.first_mut().and_then(VecDeque::front_mut)) {
+            let slots = [wide::NORMED, wide::INDEX_QUERY];
+            step.extend(self.matrix(own.ask, slots, UnitAnswer::Sums));
+        }
+        // a seat's steps touch its own rows and records alone, so one seat need not wait for the step of another
+        while seats.iter().any(|steps| !steps.is_empty()) {
+            let steps = seats.iter_mut().filter_map(VecDeque::pop_front);
+            lane.push_back(steps.flatten().collect());
+        }
+        lane.push_back(self.matrix(
+            own.output,
+            [wide::ATTENDED_HALF, wide::UPDATE],
+            UnitAnswer::Sums,
+        ));
+    }
+
+    /// The steps of one seat's attention: its rows' codes join its extents, and each row attends to the positions up to
+    /// itself, past [`LIMIT`] to those its index picks.
+    fn attention(self, seat: SeatRows, own: &'s Sparse, at: usize, site: u32) -> Lane<'s> {
+        let mut lane = Lane::new();
+        let (span, listed) = (seat.span, seat.listed());
+        lane.push_back(vec![build(move |set| {
             let (sides, [extent, status]) = set.slots(
                 [wide::KEY, wide::VALUE, wide::INDEX],
-                [EXTENTS_AT + span.base / LIMIT, wide::STATUS],
+                [seat.extent(span.base / LIMIT), wide::STATUS],
             )?;
             let own = &own.key_norm;
             self.own
                 .turns
                 .cache(span, sides, (extent, at), own, status, site)
-        })];
-        if listed {
-            let slots = [wide::NORMED, wide::INDEX_QUERY];
-            store.extend(self.matrix(own.ask, slots, UnitAnswer::Sums));
-        }
-        lane.push_back(store);
+        })]);
         if listed {
             for wave in span.waves() {
                 let first = wave.start;
@@ -363,7 +426,7 @@ impl<'s> Pass<'s> {
                         .map(|extent| {
                             build(move |set| {
                                 let ([stored, query, gate], [scores]) = set.slots(
-                                    [EXTENTS_AT + extent, wide::INDEX_QUERY, wide::INDEX_GATE],
+                                    [seat.extent(extent), wide::INDEX_QUERY, wide::INDEX_GATE],
                                     [wide::SCORED],
                                 )?;
                                 self.own.turns.score(
@@ -389,7 +452,7 @@ impl<'s> Pass<'s> {
                 let (sides, out, stored) = set.slots_and_places(
                     [wide::QUERY_ROWS, wide::PICKED],
                     [wide::ATTENDED_HALF, wide::STATUS],
-                    &places(held),
+                    &seat.places(),
                 )?;
                 let turns = &self.own.turns;
                 turns.attend(span, sides, (stored, at), listed, out, site)
@@ -399,7 +462,7 @@ impl<'s> Pass<'s> {
                     let (sides, [scores], stored) = set.slots_and_places(
                         [wide::QUERY_ROWS, wide::PICKED],
                         [wide::WEIGHED],
-                        &places(held),
+                        &seat.places(),
                     )?;
                     let turns = &self.own.turns;
                     turns.weigh(span, sides, (stored, at), listed, scores)
@@ -408,7 +471,7 @@ impl<'s> Pass<'s> {
                     let (sides, [sums], stored) = set.slots_and_places(
                         [wide::WEIGHED, wide::PICKED],
                         [wide::GATHERED],
-                        &places(held),
+                        &seat.places(),
                     )?;
                     let turns = &self.own.turns;
                     turns.gather(span, sides, (stored, at), listed, sums)
@@ -420,18 +483,14 @@ impl<'s> Pass<'s> {
                 })],
             ]),
         }
-        lane.push_back(self.matrix(
-            own.output,
-            [wide::ATTENDED_HALF, wide::UPDATE],
-            UnitAnswer::Sums,
-        ));
+        lane
     }
 
     /// The jobs of one expert bank, `down` the second: listed by the device in tiles of [`TILE_JOBS`], or a decode row's, a
-    /// tile each.
+    /// tile each, or [`super::turns::NanoTurns::share`]'s where several rows may name one expert.
     fn jobs(self, banks: [NanoPlace; 2], down: bool) -> Vec<Build<'s>> {
         let part = banks[usize::from(down)];
-        let jobs = self.span.rows * ROUTE_PICKS;
+        let jobs = self.count * ROUTE_PICKS;
         if self.kind == RowKind::Decode {
             // a slot's input is its row's, then its own
             let ([x, y], picks) = if down {
@@ -439,23 +498,36 @@ impl<'s> Pass<'s> {
             } else {
                 ([wide::LATENT, wide::EXPERT_UP_HALF], ROUTE_PICKS)
             };
-            return vec![build(move |set| {
-                let ([x, list], [y]) = set.slots([x, wide::TILES], [y])?;
-                let bytes = y.byte_len();
-                let sides = (
-                    MetalView::new(x, 0, x.byte_len())?,
-                    MetalViewMut::new(y, 0, bytes)?,
-                );
-                let from = Inputs::Jobs {
-                    list,
-                    run: Run::single(jobs),
-                    picks,
-                    slots: jobs,
-                };
-                self.parts
-                    .tiles
-                    .product(part, self.arena, sides, from, !down)
-            })];
+            let answer = move |list: usize, run: Run, grid: Option<usize>| {
+                build(move |set| {
+                    let ([x, list, grids], [y]) = set.slots([x, list, wide::GRIDS], [y])?;
+                    let bytes = y.byte_len();
+                    let sides = (
+                        MetalView::new(x, 0, x.byte_len())?,
+                        MetalViewMut::new(y, 0, bytes)?,
+                    );
+                    let from = Inputs::Jobs {
+                        list,
+                        run,
+                        picks,
+                        slots: jobs,
+                        grid: grid.map(|at| (grids, at)),
+                    };
+                    self.parts
+                        .tiles
+                        .product(part, self.arena, sides, from, !down)
+                })
+            };
+            if self.count == 1 {
+                return vec![answer(wide::TILES, Run::single(jobs), None)];
+            }
+            let heights = 0..SHARED_JOBS.len();
+            return heights
+                .map(|height| {
+                    let grid = shared_grid(down, height);
+                    answer(wide::ORDER, Run::shared(jobs, height), Some(grid))
+                })
+                .collect();
         }
         let ([x, y], answer) = if down {
             ([wide::EXPERT_UP_HALF, wide::EXPERT_DOWN], UnitAnswer::Sums)
@@ -480,7 +552,7 @@ impl<'s> Pass<'s> {
 
     /// **The routed experts, from SHORTCUT_HALF to EXPANDED.**
     fn experts(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
-        let rows = self.span.rows;
+        let rows = self.count;
         let sides = [(own.reduce, wide::LATENT), (own.router, wide::ROUTER)];
         let asked = sides.into_iter().flat_map(|(part, out)| {
             self.matrix(part, [wide::SHORTCUT_HALF, out], UnitAnswer::Sums)
@@ -496,6 +568,13 @@ impl<'s> Pass<'s> {
             let turns = &self.own.turns;
             turns.route(rows, scores, out, &own.bias, site, self.kind)
         })]);
+        if self.kind == RowKind::Decode && rows > 1 {
+            lane.push_back(vec![build(move |set| {
+                let ([list], out) = set.slots([wide::TILES], [wide::ORDER, wide::GRIDS])?;
+                let turns = &self.own.turns;
+                turns.share(rows * ROUTE_PICKS, list, out, own.experts)
+            })]);
+        }
         if self.kind == RowKind::Prompt {
             lane.push_back(vec![build(move |set| {
                 let out = [wide::STARTS, wide::TILES, wide::GRIDS];
@@ -539,14 +618,10 @@ impl<'s> Pass<'s> {
     ) -> ([Lane<'s>; 2], Option<Build<'s>>) {
         let own = &plan.blocks[block];
         let (mut lane, mut beside) = (Lane::new(), Lane::new());
-        // of the last block one row is read, or none
-        let last = Rows {
-            first: self.span.rows - 1,
-            count: 1,
-        };
-        let asked = match (block + 1 == BLOCKS, self.head) {
-            (false, _) => Some(self.rows()),
-            (true, head) => head.then_some(last),
+        let asked = if block + 1 == BLOCKS {
+            self.last
+        } else {
+            Some(self.rows())
         };
         if let Some(routed) = own.routed() {
             self.experts(&mut beside, routed, site(block, EXPERT_READ));
@@ -609,11 +684,11 @@ impl<'s> Pass<'s> {
         slots
     }
 
-    /// The logits of the last row, which INPUT_HALF begins with.
-    fn logits(self, plan: &'s NanoPlan) -> Build<'s> {
+    /// The logits of `count` rows, which INPUT_HALF begins with.
+    fn logits(self, plan: &'s NanoPlan, count: usize) -> Build<'s> {
         let slots = [wide::INPUT_HALF, wide::LOGITS];
-        let one = Rows { first: 0, count: 1 };
-        self.product(plan.output, slots, UnitAnswer::Sums, one)
+        let rows = Rows { first: 0, count };
+        self.product(plan.output, slots, UnitAnswer::Sums, rows)
     }
 }
 
@@ -662,60 +737,89 @@ impl NanoOnDevice {
         self.room[wide::STREAMS].as_bytes_mut()
     }
 
-    /// The logits the last pass left.
+    /// The logits the last pass left, a row of them for each it was asked for.
     pub(super) fn logits(&self) -> &[u8] {
         self.room[wide::LOGITS].as_bytes()
     }
 
-    /// **Runs one pass** whose rows' streams lie in [`Self::streams`] already, as [`super::pass::run`] does.
+    /// **Runs one pass** whose rows' streams lie in [`Self::streams`] already, over rows of one seat or a decode row each
+    /// of several. The seats' records advance by their rows. With `head` the logits lie in [`Self::logits`]: those of a
+    /// seat's last row, or of every seat's one in the order of `held`. Answers the device's seconds, and for each seat the
+    /// first place where its rows left the finite numbers.
     ///
     /// # Errors
     ///
-    /// As there.
+    /// Rows a pass does not hold, with nothing run; or a refusal of the device, which leaves every seat holding part of
+    /// its rows. No command buffer is running when this returns.
     pub(super) fn run(
         &mut self,
         device: &MetalDevice,
         parts: &Parts,
         arena: &MetalBuffer,
-        held: NanoHeld<'_>,
-        asked: Asked,
+        held: &mut [(NanoHeld<'_>, PassSpan)],
+        head: bool,
         kind: RowKind,
-    ) -> Result<f64, Stop> {
-        let span = PassSpan {
-            base: asked.base,
-            rows: asked.rows,
-        };
-        // a pass lies in one window of its rows, so in one extent, on one side of the index's limit
-        if span.rows == 0
-            || span.rows > most_rows(kind)
-            || span.base / PROMPT_ROWS != (span.end() - 1) / PROMPT_ROWS
-            || held.state.len() != RECURRENT_BLOCKS
-            || held.extents.len() < extents(span.end())
-        {
-            return Err(Stop::Refused(AppleRefusal::OutOfRange));
+    ) -> Result<(f64, Vec<Option<String>>), AppleRefusal> {
+        let alone = held.len() == 1;
+        let mut count = 0;
+        for (own, span) in held.iter() {
+            // a seat's rows lie in one window of a prompt pass, so in one extent, on one side of the index's limit
+            if span.rows == 0
+                || span.first != count
+                || span.base / PROMPT_ROWS != (span.end() - 1) / PROMPT_ROWS
+                || !(alone || kind == RowKind::Decode && span.rows == 1)
+                || own.state.len() != RECURRENT_BLOCKS
+                || own.extents.len() < extents(span.end())
+            {
+                return Err(AppleRefusal::OutOfRange);
+            }
+            count += span.rows;
         }
+        if count == 0 || count > most_rows(kind) {
+            return Err(AppleRefusal::OutOfRange);
+        }
+        let last = if alone {
+            let first = count - 1;
+            Rows { first, count: 1 }
+        } else {
+            Rows { first: 0, count }
+        };
         let Self { kernels, room } = self;
-        // the seat's buffers stand in the pass's set while it runs
-        room.extend(held.state.drain(..).flatten());
-        room.append(held.extents);
-        let ended = watched(room, wide::STATUS, |room| {
+        // the seats' buffers stand in the pass's set while it runs
+        let mut seats = Vec::with_capacity(held.len());
+        for (own, span) in held.iter_mut() {
+            seats.push(SeatRows {
+                span: *span,
+                set: room.len(),
+            });
+            room.extend(own.state.drain(..).flatten());
+            room.append(own.extents);
+        }
+        let (ended, sites) = watched(room, wide::STATUS, |room| {
             room[wide::COUNTS].as_bytes_mut().fill(0);
             let pass = Pass {
                 own: kernels,
                 parts,
                 arena,
-                span,
+                seats: &seats,
+                count,
                 kind,
-                head: asked.head,
+                last: head.then_some(last),
             };
             walk(device, pass, room)
         });
-        held.extents.extend(room.drain(EXTENTS_AT..));
-        let mut state = room.drain(STATE_AT..);
-        while let (Some(matrix), Some(history)) = (state.next(), state.next()) {
-            held.state.push([matrix, history]);
+        for ((own, _), seat) in held.iter_mut().zip(&seats).rev() {
+            own.extents.extend(room.drain(seat.extent(0)..));
+            let mut state = room.drain(seat.set..);
+            while let (Some(matrix), Some(history)) = (state.next(), state.next()) {
+                own.state.push([matrix, history]);
+            }
         }
-        ended
+        let places = held.iter().map(|(_, span)| {
+            let words = sites.iter().skip(span.first).take(span.rows);
+            words.flatten().min().map(|&site| named(site))
+        });
+        Ok((ended?, places.collect()))
     }
 }
 
@@ -736,7 +840,7 @@ fn walk<'s>(
     device: &'s MetalDevice,
     pass: Pass<'s>,
     room: &'s mut [MetalBuffer],
-) -> Result<f64, Stop> {
+) -> Result<f64, MetalError> {
     let plan = &pass.parts.plan;
     let mut batch = device.batch_with(room, true)?;
     let (asked, kind) = pass.asks(plan, 0);
@@ -758,8 +862,8 @@ fn walk<'s>(
             batch.flush()?;
         }
     }
-    if pass.head {
-        encode(&mut batch, [pass.logits(plan)])?;
+    if let Some(last) = pass.last {
+        encode(&mut batch, [pass.logits(plan, last.count)])?;
     }
     let (_, spans) = batch.finish_spans()?;
     Ok(spans.iter().sum())

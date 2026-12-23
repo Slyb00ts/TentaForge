@@ -23,6 +23,11 @@ constant bool nano_second = nano_reads > 1;
 constant uint nano_order [[function_constant(4)]];
 constant bool nano_crossed = nano_order != 0;
 
+// The word a row reports to: a decode row's its own, for beside it lie other seats', and a prompt pass's one.
+inline device atomic_uint *nano_fault_word(device atomic_uint *status, uint row) {
+    return status + (nano_exact ? row : 0);
+}
+
 constant uint NANO_EXPERTS = 512;
 constant uint NANO_PICKS = 10;
 constant uint NANO_LATENT = 768;
@@ -129,7 +134,7 @@ kernel void nano_advance_rows(device packed_float4 *streams [[buffer(0)]],
             squares[r] = fma(sum, sum, squares[r]);
         }
     }
-    if (!written) nano_report(status, args.sites[0]);
+    if (!written) nano_report(nano_fault_word(status, row), args.sites[0]);
     NANO_EVERY for (uint r = 0; r < 2; ++r) {
         if (r >= nano_reads) continue;
         const float4 four = squares[r];
@@ -156,7 +161,7 @@ kernel void nano_advance_rows(device packed_float4 *streams [[buffer(0)]],
                 finite = finite && all(isfinite(rounded));
             }
         }
-        if (!finite) nano_report(status, args.sites[1 + r]);
+        if (!finite) nano_report(nano_fault_word(status, row), args.sites[1 + r]);
     }
 }
 
@@ -220,7 +225,57 @@ kernel void nano_route_rows(device const float *scores [[buffer(0)]],
             atomic_fetch_add_explicit(&counts[picked[lane]], 1, memory_order_relaxed);
         }
     }
-    if (!finite) nano_report(status, args.site);
+    if (!finite) nano_report(nano_fault_word(status, row), args.site);
+}
+
+struct NanoShare {
+    uint jobs;
+    // the threadgroups across a product of the up and of the down bank, by the height of its tiles
+    uint across[8];
+};
+
+// Decode rows that name one expert share its tiles of up to eight jobs, so its matrix is read once for all of a tile's.
+// `jobs` are the router's tiles of one job each. A job heads a tile where a multiple of eight of its expert's come before it.
+// The tiles lie in a list for each most of 1, 2, 4 and 8 jobs, `jobs` tiles apart and in job order, and the grids of either
+// bank's dispatches count them. One threadgroup, a job a thread.
+kernel void nano_share_jobs(device const uint *jobs [[buffer(0)]],
+                            device uint *tiles [[buffer(1)]],
+                            device packed_uint3 *grids [[buffer(2)]],
+                            constant NanoShare &args [[buffer(3)]],
+                            uint job [[thread_index_in_threadgroup]]) {
+    threadgroup uchar heights[NANO_STEP_JOBS];
+    const uint expert = jobs[10 * job];
+    uint before = 0;
+    uint left = 0;
+    for (uint i = 0; i < args.jobs; ++i) {
+        const uint same = uint(jobs[10 * i] == expert);
+        before += i < job ? same : 0;
+        left += i < job ? 0 : same;
+    }
+    const uint height = before % 8 != 0 ? 4 : left > 4 ? 3 : left > 2 ? 2 : left - 1;
+    heights[job] = uchar(height);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (height < 4) {
+        uint place = 0;
+        for (uint i = 0; i < job; ++i) place += uint(heights[i] == height);
+        device uint *tile = tiles + 10 * (args.jobs * height + place);
+        uint slot[8];
+        uint count = 0;
+        for (uint i = job; i < args.jobs && count < 8; ++i) {
+            if (jobs[10 * i] == expert) slot[count++] = i;
+        }
+        tile[0] = expert;
+        tile[1] = count;
+        // the slots past the count repeat the last
+        for (uint i = 0; i < 8; ++i) tile[2 + i] = slot[min(i, count - 1)];
+    }
+    if (job < 4) {
+        uint made = 0;
+        for (uint i = 0; i < args.jobs; ++i) made += uint(heights[i] == job);
+        for (uint bank = 0; bank < 2; ++bank) {
+            grids[4 * bank + job] = packed_uint3(args.across[4 * bank + job], made, 1);
+        }
+    }
 }
 
 // Field for field the record of nano_units.metal.
@@ -343,7 +398,7 @@ kernel void nano_merge_rows(device const float *reduced [[buffer(0)]],
             finite = finite && all(isfinite(rounded));
         }
     }
-    if (!finite) nano_report(status, site);
+    if (!finite) nano_report(nano_fault_word(status, row), site);
 }
 
 // ---- the sparse blocks --------------------------------------------------------------------

@@ -43,8 +43,8 @@ pub(crate) const ROWS: usize = 256;
 /// all attend to every position or all to the index's best.
 pub(crate) const PROMPT_ROWS: usize = 2048;
 
-/// Rows of a pass of decode rows beside such prompts.
-pub(crate) const STEP_ROWS: usize = 8;
+/// Rows of a pass of decode rows beside such prompts: one seat's, or one of every seat.
+pub(crate) const STEP_ROWS: usize = 32;
 /// **How a load's prompts are multiplied** (plan role `prompt-activation`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PromptUnits {
@@ -218,7 +218,7 @@ pub(crate) mod wide {
     pub(crate) const TILES: usize = 32;
     /// The grids of the dispatches that answer the tiles, the up bank's and then the down bank's.
     pub(crate) const GRIDS: usize = 33;
-    /// One row for a whole pass, and one word.
+    /// A row and a fault word for every row of a decode pass; a prompt pass has one of each.
     pub(crate) const LOGITS: usize = 34;
     pub(crate) const STATUS: usize = 35;
     pub(crate) const COUNT: usize = 36;
@@ -229,17 +229,19 @@ pub(crate) const WAVE: usize = 4;
 /// **The jobs an expert's tiles hold**, the tallest first: its jobs fill tiles of the first, and what is left is one tile of
 /// the least height that holds it.
 pub(crate) const TILE_JOBS: [usize; 3] = [64, 32, 16];
+/// **The jobs a tile of a decode pass holds**, by the forms of [`crate::nano`]'s exact products that answer them.
+pub(crate) const SHARED_JOBS: [usize; 4] = [1, 2, 4, 8];
 /// The most tiles of a height a pass lists: every expert may end in one that is not full.
 pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS[0];
 
 /// The bytes of a prompt pass's `slot`.
 pub(crate) const fn wide_bytes(slot: usize) -> usize {
     let row = match slot {
-        wide::LOGITS => return VOCABULARY * 4,
-        wide::STATUS => return 4,
+        wide::LOGITS => return STEP_ROWS * VOCABULARY * 4,
+        wide::STATUS => return STEP_ROWS * 4,
         wide::COUNTS | wide::STARTS => return EXPERTS * 4,
         wide::TILES => return TILE_JOBS.len() * LISTED * 12,
-        wide::GRIDS => return 2 * TILE_JOBS.len() * 12,
+        wide::GRIDS => return 2 * SHARED_JOBS.len() * 12,
         wide::STREAMS => STREAMS * MODEL_WIDTH * 4,
         wide::INPUT_HALF | wide::SHORTCUT_HALF | wide::FEED_HALF => MODEL_WIDTH * 2,
         wide::QUERY_ROWS => SIDES * SIDE_WIDTH * 4,
@@ -283,6 +285,10 @@ const _: () = {
         PROMPT_ROWS.is_multiple_of(STEP_ROWS) && 2 * STEP_ROWS.next_multiple_of(16) <= PROMPT_ROWS
     );
     assert!(STEP_ROWS * ROUTE_PICKS * TILE_WORDS * 4 <= wide_bytes(wide::TILES));
+    assert!(
+        SHARED_JOBS.len() * STEP_ROWS * ROUTE_PICKS * TILE_WORDS * 4 <= wide_bytes(wide::ORDER)
+            && SHARED_JOBS.len() >= TILE_JOBS.len()
+    );
     // the slots that share a buffer: a sparse block's scores, picks and normalized rows
     assert!((WAVE + 1) * LIMIT <= CHANNELS && LIMIT <= MODEL_WIDTH);
 };

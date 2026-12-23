@@ -15,7 +15,7 @@ use crate::device::{
     MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
 };
 use crate::error::MetalError;
-use crate::nano_price::{BOOKED, EXPERTS, ROUTE_PICKS, TILE_WORDS, unit_types};
+use crate::nano_price::{BOOKED, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS, unit_types};
 
 use super::plan::NanoPlace;
 
@@ -195,6 +195,21 @@ impl Run {
             tiles: jobs,
         }
     }
+
+    /// The tiles of up to [`SHARED_JOBS`]`[height]` jobs that `super::turns::NanoTurns::share` lists for `jobs` jobs, at
+    /// most as many as there are jobs.
+    pub(super) const fn shared(jobs: usize, height: usize) -> Self {
+        Self {
+            form: Form::of_jobs(SHARED_JOBS[height]),
+            first: height * jobs,
+            tiles: jobs,
+        }
+    }
+
+    /// The threadgroups across one matrix of the expert bank `part`.
+    pub(super) const fn across(self, part: NanoPlace) -> usize {
+        (part.rows / EXPERTS).div_ceil(self.form.tall())
+    }
 }
 
 /// How many of an expert's `left` jobs its next tile takes.
@@ -259,12 +274,14 @@ pub(super) enum Inputs<'a> {
     /// This many rows behind one another.
     Rows(usize),
     /// A run of the list's tiles. A slot's input is its row's, `picks` slots to a row (ten where the experts share the
-    /// row's latent, one where each reads its own row), and its answer lies at the slot, below `slots`.
+    /// row's latent, one where each reads its own row), and its answer lies at the slot, below `slots`. With `grid`, a
+    /// place in a buffer, an earlier dispatch wrote there how many of the run's tiles it listed.
     Jobs {
         list: &'a MetalBuffer,
         run: Run,
         picks: usize,
         slots: usize,
+        grid: Option<(&'a MetalBuffer, usize)>,
     },
 }
 
@@ -353,6 +370,11 @@ impl NanoTiles {
             .find_map(|(own, book)| (*own == code).then_some(book))
     }
 
+    /// The input rows a product of `rows` consecutive ones walks: its last tile is read whole.
+    pub(super) const fn walked(part: NanoPlace, rows: usize) -> usize {
+        rows.next_multiple_of(Form::of_rows(part.code, rows).inputs)
+    }
+
     /// `part` times the input rows of `x`, answer rows behind one another in `y`; with `square`, the clipped squared
     /// activation of every answer. A part of experts is multiplied by listed jobs, any other by consecutive rows.
     ///
@@ -385,6 +407,7 @@ impl NanoTiles {
                 run,
                 picks,
                 slots,
+                ..
             } => {
                 admit_experts(part).map_err(refused)?;
                 // the kernels divide a slot by one or by ten
@@ -441,8 +464,12 @@ impl NanoTiles {
             MetalBinding::Inline(super::words(shape.map(|word| word as u32))),
         ];
         let book = self.book(part.code);
+        let mut counted = None;
         match (from, book) {
-            (Inputs::Jobs { list, .. }, _) => bindings.push(MetalBinding::Read(list)),
+            (Inputs::Jobs { list, grid, .. }, _) => {
+                bindings.push(MetalBinding::Read(list));
+                counted = grid;
+            }
             // the book is bound at 5: consecutive rows name no list, so it stands at 4 too
             (Inputs::Rows(_), Some(book)) => bindings.push(MetalBinding::Read(book)),
             (Inputs::Rows(_), None) => {}
@@ -450,12 +477,12 @@ impl NanoTiles {
         if let Some(book) = book {
             bindings.push(MetalBinding::Read(book));
         }
-        Ok(MetalDispatch::checked(
-            pipeline,
-            bindings,
-            [rows.div_ceil(form.tall()), tiles, 1],
-            [form.threads(), 1, 1],
-        ))
+        let threads = [form.threads(), 1, 1];
+        if let Some(grid) = counted {
+            return MetalDispatch::counted(pipeline, bindings, grid, threads);
+        }
+        let grid = [rows.div_ceil(form.tall()), tiles, 1];
+        Ok(MetalDispatch::checked(pipeline, bindings, grid, threads))
     }
 
     /// **The matrix unit held to the serial chain.** Metal states neither the order in which it adds the eight products

@@ -16,6 +16,8 @@
 //! Every rate printed here is this harness's, a diagnostic, taken without rest (`sustained`).
 
 use super::*;
+use crate::nano::NanoEngine;
+use crate::platform::PlatformEngine;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 use tenta_device::plugin::error::PluginRefusal;
@@ -76,11 +78,12 @@ const HIDDEN: usize = 3_072;
 const LIMIT: usize = 2_048;
 /// Tokens of one prompt call for one seat, the server's.
 const CHUNK: usize = 512;
-const SEATS: u32 = 4;
+/// One more than a decode pass has rows.
+const SEATS: u32 = 33;
 /// Two extents of [`LIMIT`] positions a seat, so a text can cross the first one's end.
 const WINDOW: u64 = 4_096;
 /// `P`: four seats take 212 MB of it, a state and two extents each.
-const BUDGET: u64 = 512 << 20;
+const BUDGET: u64 = 2 << 30;
 /// Decode steps behind each prompt that is compared bit for bit.
 const STEPS: usize = 8;
 
@@ -823,9 +826,132 @@ pub(super) fn prompts_on_the_matrix_units(release: &Release) {
         }
     }
     together(&mut stepping, &mut report, &alone.each_ref(), &[3, 0, 2]);
+    let [short, middle, long] = alone.each_ref();
+    // its steps begin where every position is attended to and end where the index picks
+    let crossing = Alone::of(&mut stepping, 0, &extended(LIMIT - 3), STEPS);
+    several_seats_a_pass(
+        &mut stepping,
+        &mut report,
+        &[short, middle, long, &crossing],
+    );
     drop(stepping);
     executor::reset();
     report.end(release.file);
+}
+
+/// Lends the engine behind `stepping`.
+fn with_nano<R>(stepping: &mut Stepping, body: impl FnOnce(&mut NanoEngine) -> R) -> R {
+    let model = stepping.seat(0).model.0.raw;
+    let lent = executor::backend().with_engine(model, |engine, _, _| match engine {
+        PlatformEngine::Nano(engine) => body(engine),
+        _ => panic!("another engine serves the file"),
+    });
+    lent.expect("an engine")
+}
+
+fn records(stepping: &mut Stepping, slot: u32) -> [u8; 32] {
+    let bytes = with_nano(stepping, |engine| engine.records(slot as usize));
+    Sha256::digest(&bytes).into()
+}
+
+/// **A decode row and what it leaves in its seat are its own beside any others**: every seat of the load decodes, seat `s`
+/// what `asked[s % 4]` asked, in calls of all of them, which are two passes, down to two, some seats past the index's limit
+/// beside others under it and some over it within the steps. Each row is held to the row alone, and each seat's matrices,
+/// histories and codes at the end to those of a seat that stepped alone. Then a seat whose matrix has no number answers
+/// none while the others go on, and starts again; and a call with one wrong step moves nobody.
+///
+/// **Mutation:** give two seats of a pass one word of status, or one room of scores: the rows beside the seat with no
+/// number, or those of the long prompts, differ.
+fn several_seats_a_pass(stepping: &mut Stepping, report: &mut Report, asked: &[&Alone; 4]) {
+    /// The seats of a call at each step: two passes, a whole one, and counts whose rows fill no tile of a product.
+    const TOGETHER: [usize; STEPS] = [SEATS as usize, 32, 21, 13, 8, 5, 3, 2];
+    let of = |slot: u32| asked[slot as usize % asked.len()];
+    let wanted = asked.map(|one| {
+        prompt(stepping, 0, &one.prompt, CHUNK);
+        for at in 0..STEPS {
+            ran("a lone step", stepping.rows_of(&[one.step(0, at)]));
+        }
+        records(stepping, 0)
+    });
+    // every step has another count of seats, and other seats stand first in it
+    let calls = |at: usize| {
+        let seats = (0..SEATS).map(move |place| (place + 2 * at as u32) % SEATS);
+        let seats = seats.collect::<Vec<_>>();
+        let calls = seats.chunks(TOGETHER[at]).map(<[u32]>::to_vec);
+        calls.collect::<Vec<_>>()
+    };
+    let step_all = |stepping: &mut Stepping, report: &mut Report, at: usize, none: Option<u32>| {
+        for seats in calls(at) {
+            let steps = seats.iter().map(|&slot| of(slot).step(slot, at));
+            let steps = steps.collect::<Vec<_>>();
+            let rows = ran("several seats' steps", stepping.rows_of(&steps));
+            for (&slot, row) in seats.iter().zip(&rows) {
+                let what = || format!("step {at} of seat {slot} in a call of {seats:?}");
+                if none == Some(slot) {
+                    let silent = row_floats(row).iter().all(|logit| logit.is_nan());
+                    report.holds(silent, || format!("{} has numbers", what()));
+                } else {
+                    report.same_row(row, &of(slot).rows[at + 1], what);
+                }
+            }
+        }
+    };
+    for slot in 0..SEATS {
+        prompt(stepping, slot, &of(slot).prompt, CHUNK);
+    }
+    for at in 0..STEPS {
+        step_all(stepping, report, at, None);
+    }
+    for slot in 0..SEATS {
+        let own = records(stepping, slot);
+        report.holds(own == wanted[slot as usize % asked.len()], || {
+            format!("seat {slot} holds other records than one that stepped alone")
+        });
+    }
+
+    // seat 2 is past the limit, so its index and its attention have no number either
+    let lost = 2;
+    for slot in 0..SEATS {
+        prompt(stepping, slot, &of(slot).prompt, CHUNK);
+    }
+    with_nano(stepping, |engine| engine.spoil(lost as usize));
+    for at in 0..2 {
+        step_all(stepping, report, at, Some(lost));
+    }
+    let row = prompt(stepping, lost, &of(lost).prompt, CHUNK);
+    report.same_row(&row, &of(lost).rows[0], || {
+        "the prompt behind a lost seat".to_owned()
+    });
+    for at in 0..2 {
+        let rows = ran("a lone step", stepping.rows_of(&[of(lost).step(lost, at)]));
+        report.same_row(&rows[0], &of(lost).rows[at + 1], || {
+            format!("step {at} behind a lost seat")
+        });
+    }
+
+    let before = (0..SEATS).map(|slot| records(stepping, slot));
+    let before = before.collect::<Vec<_>>();
+    let steps = (0..4)
+        .map(|slot| of(slot).step(slot, 2))
+        .collect::<Vec<_>>();
+    let mut wrong = steps.clone();
+    wrong[3].2 += 1;
+    report.refused(
+        stepping.rows_of(&wrong),
+        "a call whose last step is past what its seat holds",
+    );
+    let twice = [steps[0], steps[1], steps[0]];
+    let answer = stepping.rows_of(&twice).map(|_| ());
+    report.holds(answer.is_err(), || {
+        "a call that steps a seat twice ran".to_owned()
+    });
+    for (slot, before) in (0..SEATS).zip(before) {
+        let now = records(stepping, slot);
+        report.holds(now == before, || {
+            format!("a refused call moved seat {slot}")
+        });
+    }
+    step_all(stepping, report, 2, None);
 }
 
 /// What a clock's command buffers hold.

@@ -8094,15 +8094,15 @@ impl NanoDelta {
     }
 
     /// Nano's three ordered corrections share a single decayed state per head.
-    /// Input and output bindings begin at whole buffer boundaries.
+    /// The rows are consecutive ones of the seat whose state it is.
     pub fn nano_delta_f32<'a>(
         &'a self,
         tokens: u32,
         heads: u32,
-        mixed: &'a MetalBuffer,
-        rates: &'a MetalBuffer,
+        mixed: impl KernelInput<'a>,
+        rates: impl KernelInput<'a>,
         state: &'a mut MetalBuffer,
-        output: &'a mut MetalBuffer,
+        output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         if !(1..=1048576).contains(&tokens)
             || !(1..=24).contains(&heads)
@@ -8122,10 +8122,10 @@ impl NanoDelta {
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
-                MetalBinding::Read(mixed),
-                MetalBinding::Read(rates),
+                mixed.bind(),
+                rates.bind(),
                 MetalBinding::Write(state),
-                MetalBinding::Write(output),
+                output.bind(),
                 MetalBinding::Inline(words(&[tokens, heads])),
             ],
             [heads as usize * 64, 1, 1],

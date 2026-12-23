@@ -54,7 +54,8 @@ pub(super) const fn site(block: usize, operation: usize) -> u32 {
     (block * 8 + operation) as u32
 }
 
-fn named(site: u32) -> String {
+/// The operation a site stands for.
+pub(super) fn named(site: u32) -> String {
     match (site as usize / 8, site as usize % 8) {
         (BLOCKS, 0) => "the head's read".to_owned(),
         (block, operation) => match OPERATIONS.get(operation) {
@@ -261,6 +262,7 @@ impl<'s> Pass<'s> {
                     run,
                     picks,
                     slots,
+                    grid: None,
                 };
                 parts.tiles.product(part, arena, whole(x, y)?, jobs, square)
             })?;
@@ -318,7 +320,7 @@ impl<'s> Pass<'s> {
                 loan.slots([slot::QUERY, slot::KEY, slot::VALUE], [slot::MIXED])?;
             parts
                 .rows
-                .convolution(rows, inputs, weights, history, mixed)
+                .convolution(0..rows, inputs, weights, history, mixed)
         })?;
         self.place(true, move |loan| {
             let (inputs, [rates]) = loan.slots([slot::ALPHA, slot::BETA], [slot::RATES])?;
@@ -529,27 +531,27 @@ pub(super) fn run(
     {
         return Err(Stop::Refused(AppleRefusal::OutOfRange));
     }
-    watched(room, slot::STATUS, |room| {
+    let (ended, sites) = watched(room, slot::STATUS, |room| {
         walk(device, parts, arena, room, held, asked, crew)
-    })
-}
-
-/// **Runs `pass` with the word at slot `status` clean**, and reads there the first of its sites that was not finite.
-pub(super) fn watched(
-    room: &mut [MetalBuffer],
-    status: usize,
-    pass: impl FnOnce(&mut [MetalBuffer]) -> Result<f64, Stop>,
-) -> Result<f64, Stop> {
-    room[status].write(&CLEAN.to_le_bytes())?;
-    let ended = pass(room);
-    let word = room[status].as_bytes().first_chunk::<4>();
-    let first = word.map(|&word| u32::from_le_bytes(word));
-    let first = first.filter(|&word| word != CLEAN).map(named);
-    match (ended, first) {
+    });
+    match (ended, sites.into_iter().flatten().min()) {
         (Err(Stop::Refused(refusal)), _) => Err(Stop::Refused(refusal)),
-        (_, Some(first)) => Err(Stop::NoNumber(first)),
+        (_, Some(first)) => Err(Stop::NoNumber(named(first))),
         (ended, None) => ended,
     }
+}
+
+/// **Runs `pass` with the words at slot `status` clean**, and reads in each the first site that was not finite there.
+pub(super) fn watched<T>(
+    room: &mut [MetalBuffer],
+    status: usize,
+    pass: impl FnOnce(&mut [MetalBuffer]) -> T,
+) -> (T, Vec<Option<u32>>) {
+    room[status].as_bytes_mut().fill(CLEAN as u8);
+    let ended = pass(room);
+    let words = room[status].as_bytes().as_chunks::<4>().0.iter();
+    let sites = words.map(|&word| Some(u32::from_le_bytes(word)).filter(|&site| site != CLEAN));
+    (ended, sites.collect())
 }
 
 /// The pass itself. Every buffer a command buffer names is borrowed for the whole of it, and an early return drops the

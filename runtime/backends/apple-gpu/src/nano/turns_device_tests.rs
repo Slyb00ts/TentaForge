@@ -10,14 +10,16 @@ use crate::device_tests::open;
 use crate::error::MetalError;
 use crate::nano_price::{
     DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES, LATENT_CHANNELS, LIMIT, LISTED,
-    MODEL_WIDTH, ROUTE_PICKS, SIDE_WIDTH, SIDES, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, WIDE,
-    index_at, plane_at, unit_types,
+    MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES, STEP_ROWS, STREAMS, TILE_JOBS,
+    TILE_WORDS, WAVE, WIDE, index_at, plane_at, unit_types,
 };
 
 use super::floats;
 use super::plan::{NanoPlace, StreamsWrite};
-use super::products::{Inputs, NanoTiles, chained, pack};
-use super::turns::{Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, listed};
+use super::products::{Inputs, NanoTiles, Run, chained, pack};
+use super::turns::{
+    Advanced, NanoTurns, PassSpan, ResidualReading, RowKind, TURNED, listed, shared_grid,
+};
 use super::units::{
     Draw, NanoUnits, UnitAnswer, UnitMatrix, UnitWeights, across, clipped, exponential, half_bytes,
     held, nibble, tiles_of,
@@ -46,8 +48,16 @@ fn empty(device: &MetalDevice, bytes: usize) -> MetalBuffer {
     device.allocate(bytes).expect("a buffer")
 }
 
+/// A word for each of `rows` rows, with nothing reported.
+fn silent(device: &MetalDevice, rows: usize) -> MetalBuffer {
+    held(device, &CLEAN.repeat(rows)).expect("the words")
+}
+
 fn clean(status: &MetalBuffer) {
-    assert_eq!(status.as_bytes()[..4], CLEAN, "a site is reported");
+    let reported = words_of(status)
+        .into_iter()
+        .filter(|&word| word != u32::MAX);
+    assert_eq!(reported.count(), 0, "a site is reported");
 }
 
 fn words_of(buffer: &MetalBuffer) -> Vec<u32> {
@@ -340,6 +350,7 @@ fn an_exact_product_is_the_chain_over_every_types_weights() {
                 run: own,
                 picks: ROUTE_PICKS,
                 slots,
+                grid: None,
             };
             run(
                 device,
@@ -536,7 +547,7 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
         let mut order = empty(device, jobs * 4);
         let mut weights = empty(device, jobs * 4);
         let mut counts = empty(device, EXPERTS * 4);
-        let mut status = held(device, &CLEAN).expect("a word");
+        let mut status = silent(device, count);
         let out = [&mut order, &mut weights, &mut counts, &mut status];
         run(
             device,
@@ -675,6 +686,70 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
     }
 }
 
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn rows_that_name_one_expert_share_its_tiles() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let turns = NanoTurns::compile(device).expect("the kernels");
+    let banks =
+        [(39, WIDE), (18, LATENT_CHANNELS)].map(|(code, rows)| matrix_of(code, EXPERTS * rows));
+    for rows in [STEP_ROWS, 21, 2, 1] {
+        // place `p` names one expert for `p` rows behind one another, and place 0 one for all of them
+        let named = |job: usize| match (job / ROUTE_PICKS, job % ROUTE_PICKS) {
+            (_, 0) => 511,
+            (row, place) => 50 * place + row / place,
+        };
+        let jobs = rows * ROUTE_PICKS;
+        let experts = (0..jobs).map(named).collect::<Vec<_>>();
+        let list = experts.iter().enumerate().flat_map(|(job, &expert)| {
+            let slots = std::iter::repeat_n(job as u32, TILE_WORDS - 2);
+            [expert as u32, 1].into_iter().chain(slots)
+        });
+        let list = held(device, &super::words(list)).expect("the list");
+        let mut tiles = empty(device, SHARED_JOBS.len() * jobs * TILE_WORDS * 4);
+        let mut grids = empty(device, 2 * SHARED_JOBS.len() * 12);
+        let out = [&mut tiles, &mut grids];
+        run(device, turns.share(jobs, &list, out, banks));
+        let (tiles, grids) = (words_of(&tiles), words_of(&grids));
+        // the definition: an expert's jobs in order, eight a tile, in the list of the least most that holds them
+        let mut wanted = SHARED_JOBS.map(|_| Vec::new());
+        for (job, expert) in experts.iter().enumerate() {
+            let alike = |&own: &usize| experts[own] == *expert;
+            if (0..job).filter(alike).count().is_multiple_of(8) {
+                let slots = (job..jobs).filter(alike).take(8).collect::<Vec<_>>();
+                let height = SHARED_JOBS.iter().position(|&most| slots.len() <= most);
+                let last = slots[slots.len() - 1];
+                let mut tile = vec![*expert, slots.len()];
+                tile.extend(slots.into_iter().chain(std::iter::repeat(last)).take(8));
+                wanted[height.expect("at most eight")].push(tile);
+            }
+        }
+        for (height, wanted) in wanted.iter().enumerate() {
+            assert!(
+                rows < 21 || !wanted.is_empty(),
+                "no tile of height {height}"
+            );
+            let own = Run::shared(jobs, height);
+            for (down, bank) in [false, true].into_iter().zip(banks) {
+                let grid = &grids[shared_grid(down, height) / 4..][..3];
+                assert_eq!(
+                    grid,
+                    [own.across(bank), wanted.len(), 1].map(|word| word as u32)
+                );
+            }
+            let listed = tiles[height * jobs * TILE_WORDS..].chunks(TILE_WORDS);
+            for (tile, wanted) in listed.zip(wanted) {
+                assert!(
+                    tile.iter()
+                        .map(|&word| word as usize)
+                        .eq(wanted.iter().copied())
+                );
+            }
+        }
+    }
+}
+
 /// Codes of finite values.
 fn codes(draw: &mut Draw, count: usize) -> Vec<u8> {
     let code = |_| match draw.next() as u8 {
@@ -694,7 +769,8 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
     let mut draw = Draw::new();
     // over a turn of positions, before and behind the limit, and past a wave of extents
     for (base, rows) in [(120, 20), (LIMIT, 5), (LIMIT * (WAVE + 1) + 300, 5)] {
-        let span = PassSpan { base, rows };
+        let first = 0;
+        let span = PassSpan { first, base, rows };
         let held_extents = span.end().div_ceil(LIMIT);
         let (home, position) = (base / LIMIT, base % LIMIT);
         // small keys, so many positions weigh in every share
@@ -789,18 +865,32 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
         };
         let (answers, in_turns) = (answers(attended), answers(attended_in_turns));
 
-        for (first, count) in [(0, rows), (rows - 1, 1), (0, 1)] {
+        // a seat's rows from the pass's start on, and one behind other seats' rows, which are no numbers here
+        for (from, count, first) in [(0, rows, 0), (rows - 1, 1, 0), (0, 1, 0), (0, 1, 2)] {
             let own = PassSpan {
-                base: base + first,
+                first,
+                base: base + from,
                 rows: count,
             };
+            let all = first + count + 1;
             let cut = |values: &[f32], width: usize| {
-                floats_of(device, &values[first * width..][..count * width])
+                let mut beside = vec![f32::NAN; all * width];
+                beside[first * width..][..count * width]
+                    .copy_from_slice(&values[from * width..][..count * width]);
+                floats_of(device, &beside)
             };
+            // the rows of a slot are the seat's, and those beside them stay what they were
+            let alone = |out: &MetalBuffer, bytes: usize| {
+                let (before, own) = out.as_bytes().split_at(first * bytes);
+                let (own, behind) = own.split_at(count * bytes);
+                assert!(before.iter().chain(behind).all(|&byte| byte == 0));
+                own.to_vec()
+            };
+            let mut status = silent(device, all);
             let asked = cut(&asked, INDEX_SIDES * INDEX);
             let gate = cut(&gate, INDEX_SIDES);
-            let mut scores = empty(device, count * (1 + WAVE) * LIMIT * 4);
-            let mut picked = empty(device, count * LIMIT * 4);
+            let mut scores = empty(device, all * TURNED);
+            let mut picked = empty(device, all * LIMIT * 4);
             for wave in own.waves().filter(|_| listed) {
                 for (place, at) in wave.clone().enumerate() {
                     let from = (&extents[at], BLOCK);
@@ -816,14 +906,14 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             }
             clean(&status);
             if listed {
-                let own = words_of(&picked);
-                for (own, wanted) in own.chunks(LIMIT).zip(&positions[first..]) {
-                    let wanted = wanted.iter().map(|&at| at as u32).collect::<Vec<_>>();
+                let own = alone(&picked, LIMIT * 4);
+                for (own, wanted) in own.chunks(LIMIT * 4).zip(&positions[from..]) {
+                    let wanted = super::words(wanted.iter().map(|&at| at as u32));
                     assert_eq!(apart(own, &wanted), 0, "the picks from {base}");
                 }
             }
             let query = cut(&query, SIDES * SIDE_WIDTH);
-            let mut out = empty(device, count * SIDES * SIDE_WIDTH * 2);
+            let mut out = empty(device, all * SIDES * SIDE_WIDTH * 2);
             let places = extents.iter_mut().collect();
             let to = [&mut out, &mut status];
             let sides = [&query, &picked];
@@ -832,16 +922,15 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
                 turns.attend(own, sides, (places, BLOCK), listed, to, 9),
             );
             clean(&status);
-            let wanted = &answers[first * SIDES * SIDE_WIDTH..][..count * SIDES * SIDE_WIDTH];
+            let wanted = &answers[from * SIDES * SIDE_WIDTH..][..count * SIDES * SIDE_WIDTH];
             assert_eq!(
-                apart(&halves_of(&out), &halves(wanted)),
+                apart(&alone(&out, SIDES * SIDE_WIDTH * 2), &half_bytes(wanted)),
                 0,
-                "{count} rows from {base}"
+                "{count} rows from {base} at {first}"
             );
-            let mut out = empty(device, count * SIDES * SIDE_WIDTH * 4);
-            let turned = own.end().min(LIMIT).div_ceil(128) * SIDES * 4;
-            let mut scores = empty(device, count * turned * 129);
-            let mut sums = empty(device, count * turned * (SIDE_WIDTH + 1));
+            let mut out = empty(device, all * SIDES * SIDE_WIDTH * 4);
+            let mut scores = empty(device, all * TURNED);
+            let mut sums = empty(device, all * TURNED);
             let places = (extents.iter_mut().collect(), BLOCK);
             run(device, turns.weigh(own, sides, places, listed, &mut scores));
             let places = (extents.iter_mut().collect(), BLOCK);
@@ -849,11 +938,11 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             run(device, turns.gather(own, sides, places, listed, &mut sums));
             run(device, turns.join(own, &sums, [&mut out, &mut status], 9));
             clean(&status);
-            let wanted = &in_turns[first * SIDES * SIDE_WIDTH..][..count * SIDES * SIDE_WIDTH];
+            let wanted = &in_turns[from * SIDES * SIDE_WIDTH..][..count * SIDES * SIDE_WIDTH];
             assert_eq!(
-                apart(&words_of(&out), &bits(wanted)),
+                apart(&alone(&out, SIDES * SIDE_WIDTH * 4), &float_bytes(wanted)),
                 0,
-                "{count} decode rows from {base}"
+                "{count} decode rows from {base} at {first}"
             );
         }
     }
@@ -912,7 +1001,7 @@ fn the_streams_advance_and_are_read_as_defined() {
     let mixes = [(); 2].map(|()| <[f32; STREAMS]>::try_from(few(STREAMS)).expect("three"));
     let held_updates = updates.each_ref().map(|own| floats_of(device, own));
     let held_gains = gains.each_ref().map(|own| floats_of(device, own));
-    let mut status = held(device, &CLEAN).expect("a word");
+    let mut status = silent(device, rows);
     // no update with one row read, then one or two of each
     let cases = [(0, 1), (1, 1), (1, 2), (2, 1), (2, 2)];
     let ranges = [(0, rows, 0), (4, 1, 4), (rows - 1, 1, 0)];
@@ -979,23 +1068,23 @@ fn the_streams_advance_and_are_read_as_defined() {
             }
         }
     }
-    // a stream that is no number is reported by the write, one the read alone overflows by the read
-    let mut own = floats_of(device, &vec![f32::MAX; STREAMS * MODEL_WIDTH]);
-    let mut out = empty(device, ROW);
-    let reading = ResidualReading {
-        mix: [1., 0., 0.],
-        gain: MetalView::new(&held_gains[0], 0, ROW).expect("a view"),
-        out: &mut out,
-        site: 5,
-    };
-    let job = turns.advance(
-        (0, 1),
-        &mut own,
-        &mut status,
-        None,
-        vec![reading],
-        RowKind::Prompt,
-    );
-    run(device, job);
-    assert_eq!(words_of(&status)[0], 5);
+    // a row the read alone overflows is reported by the read: a prompt's to the pass's one word, a decode row's to its own
+    for kind in [RowKind::Prompt, RowKind::Decode] {
+        let mut large = vec![1.; 3 * STREAMS * MODEL_WIDTH];
+        large[STREAMS * MODEL_WIDTH..][..STREAMS * MODEL_WIDTH].fill(f32::MAX);
+        let mut own = floats_of(device, &large);
+        let mut out = empty(device, 3 * ROW);
+        let mut status = silent(device, 3);
+        let reading = ResidualReading {
+            mix: [1., 0., 0.],
+            gain: MetalView::new(&held_gains[0], 0, ROW).expect("a view"),
+            out: &mut out,
+            site: 5,
+        };
+        let job = turns.advance((0, 3), &mut own, &mut status, None, vec![reading], kind);
+        run(device, job);
+        let mut wanted = [u32::MAX; 3];
+        wanted[usize::from(kind == RowKind::Decode)] = 5;
+        assert_eq!(words_of(&status), wanted, "{kind:?}");
+    }
 }
