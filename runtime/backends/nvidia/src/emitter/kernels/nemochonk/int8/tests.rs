@@ -30,8 +30,8 @@ const ALL: [Int8Weights; 12] = [
     Int8Weights::Iq1S,
 ];
 
-fn dense(weights: Int8Weights, tiles: u32) -> Int8Matrix {
-    let form = Int8Form::Dense { tiles };
+fn dense(weights: Int8Weights, tiles: u32, ahead: bool) -> Int8Matrix {
+    let form = Int8Form::Dense { tiles, ahead };
     Int8Matrix { weights, form }
 }
 
@@ -196,9 +196,10 @@ fn the_codes_and_scales_are_the_files_own_values() {
 fn every_program_runs_on_the_matrix_unit_without_local_memory() {
     for target in TARGETS {
         for weights in ALL {
-            let matrices = TILES.map(|tiles| (dense(weights, tiles), 3072));
+            let forms = [false, true];
+            let matrices = forms.map(|ahead| TILES.map(|n| (dense(weights, n, ahead), 3072)));
             let banks = [768, 4096].map(|columns| (routed(weights), columns));
-            for (matrix, columns) in matrices.into_iter().chain(banks) {
+            for (matrix, columns) in matrices.into_iter().flatten().chain(banks) {
                 if matrix.form.tiles() > weights.widest(target) {
                     assert!(int8_product(target, matrix, columns, Int8Out::Plain).is_err());
                     continue;
@@ -212,6 +213,8 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
                     assert!(shared[0] + shared[1] <= 96 << 10, "{matrix:?} {shared:?}");
                     let text = kernel.image.text();
                     assert!(text.contains(".row.col.s32.s8.s8.s32"));
+                    let asks = !matches!(matrix.form, Int8Form::Dense { ahead: false, .. });
+                    assert_eq!(text.contains("prefetch.global.L2"), asks, "{matrix:?}");
                 }
             }
         }
@@ -219,7 +222,12 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
     }
     for columns in [0, 128, 260, 1 << 17] {
         for weights in ALL {
-            let program = int8_product(Target::Sm121a, dense(weights, 2), columns, Int8Out::Plain);
+            let program = int8_product(
+                Target::Sm121a,
+                dense(weights, 2, false),
+                columns,
+                Int8Out::Plain,
+            );
             assert!(program.is_err());
         }
     }
@@ -303,7 +311,7 @@ fn dense_answer(
     [rows, columns]: [usize; 2],
     x: &[f32],
 ) -> Vec<u8> {
-    let Int8Form::Dense { tiles } = matrix.form else {
+    let Int8Form::Dense { tiles, .. } = matrix.form else {
         unreachable!()
     };
     let weights = matrix.weights;
@@ -349,20 +357,23 @@ fn a_dense_program_answers_the_definition_in_every_tile() {
                 x[2 * columns + 40] = f32::NAN;
                 x[3 * columns + 100] = f32::NEG_INFINITY;
             }
-            let run = |tiles, x: &[f32]| {
-                dense_answer(dense(weights, tiles), out, &bank, [rows, columns], x)
+            let run = |tiles, ahead, x: &[f32]| {
+                let matrix = dense(weights, tiles, ahead);
+                dense_answer(matrix, out, &bank, [rows, columns], x)
             };
             let case = format!("{weights:?} [{rows}, {columns}]");
-            let first = run(2, &x);
+            let first = run(2, false, &x);
             for (t, line) in first.chunks_exact(out.line(rows)).enumerate() {
                 let token = &x[t * columns..][..columns];
                 holds(line, out, &own, token, &format!("{case} token {t}"));
             }
-            for tiles in [4, weights.widest(Target::Sm86)] {
-                assert!(run(tiles, &x) == first, "{case} in tiles of {tiles}");
+            let widest = weights.widest(Target::Sm86);
+            for (tiles, ahead) in [(4, false), (widest, false), (2, true), (widest, true)] {
+                let same = run(tiles, ahead, &x) == first;
+                assert!(same, "{case} in tiles of {tiles}, ahead {ahead}");
             }
             let last = (tokens - 1) * columns;
-            let alone = run(2, &x[last..]);
+            let alone = run(2, true, &x[last..]);
             assert!(first.ends_with(&alone), "{case} alone");
         }
     }

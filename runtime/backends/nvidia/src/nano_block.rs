@@ -97,17 +97,29 @@ pub(super) struct CodedPrograms {
     /// For each entry of [`WIDE`] the program and the eights of tokens of its tile, which may be fewer.
     tiles: [(Arc<LoadedKernel>, u32); WIDE.len()],
 }
-/// Eights of tokens of those programs' tiles.
-const WIDE: [u32; 4] = [16, 8, 4, 2];
+/// Eights of tokens of those programs' tiles, and whether a block of the entry is one of them. Such a block has one reader
+/// of each byte of a matrix and waits for memory, so its programs read ahead. Two readers already lose by that.
+const WIDE: [(u32, bool); 5] = [(16, false), (16, true), (8, true), (4, true), (2, true)];
+
+/// The dense form of an entry of [`WIDE`] for weights whose widest tile is `widest`. Where the entry's tile is wider, its
+/// blocks are several.
+const fn dense_form((tiles, one): (u32, bool), widest: u32) -> Int8Form {
+    let whole = tiles <= widest;
+    Int8Form::Dense {
+        tiles: if whole { tiles } else { widest },
+        ahead: one && whole,
+    }
+}
 
 /// The entry of [`WIDE`] for a block of `tokens`: the first tile that holds them, because every tile reads the whole
 /// matrix again and the reads bound the product. A tile past the block's end multiplies rows that nobody stores. The
 /// bits of a row are the same in every tile.
 const fn wide(tokens: usize) -> usize {
     match tokens {
-        0..=16 => 3,
-        17..=32 => 2,
-        33..=64 => 1,
+        0..=16 => 4,
+        17..=32 => 3,
+        33..=64 => 2,
+        65..=128 => 1,
         _ => 0,
     }
 }
@@ -235,14 +247,14 @@ pub(super) fn coded_programs(
     up: bool,
 ) -> Result<CodedPrograms, EngineError> {
     let out = coded_out(up);
-    let load = |tiles: u32| {
-        let tiles = tiles.min(weights.widest(target));
+    let load = |entry: (u32, bool)| {
+        let form = dense_form(entry, weights.widest(target));
+        let tiles = form.tiles();
         let named = |e: String| {
             EngineError(format!(
                 "Nano INT8 product {weights:?} [{columns}] over {tiles}: {e}"
             ))
         };
-        let form = Int8Form::Dense { tiles };
         let kernel = int8_product(target, Int8Matrix { weights, form }, columns, out)
             .map_err(|e| named(format!("{e:?}")))?;
         modules
@@ -250,10 +262,10 @@ pub(super) fn coded_programs(
             .map(|program| (program, tiles))
             .map_err(|e| named(e.to_string()))
     };
-    let [a, b, c, d] = WIDE;
+    let [a, b, c, d, e] = WIDE;
     Ok(CodedPrograms {
         weights,
-        tiles: [load(a)?, load(b)?, load(c)?, load(d)?],
+        tiles: [load(a)?, load(b)?, load(c)?, load(d)?, load(e)?],
     })
 }
 
@@ -500,7 +512,7 @@ impl<'a> Planes<'a> {
             .map(|coding| Ok((coding, row, scratch.view(codes, line * tokens)?)))
             .transpose()
             .map_err(|e: crate::driver::DriverError| EngineError::from(e))?;
-        let reads = line * int8_dense_tokens(WIDE[tile], tokens);
+        let reads = line * int8_dense_tokens(WIDE[tile].0, tokens);
         let codes = any.then(|| scratch.view(codes, reads)).transpose()?;
         let mut end = start;
         let mut jobs = Vec::with_capacity(matrices.len());
@@ -1049,6 +1061,19 @@ fn pair<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_of_one_tile_reads_ahead_and_a_longer_one_does_not() {
+        for (tokens, widest) in (1..=MOST_TOKENS).flat_map(|n| [(n, 8), (n, 16)]) {
+            let Int8Form::Dense { tiles, ahead } = dense_form(WIDE[wide(tokens)], widest) else {
+                unreachable!()
+            };
+            let most = 8 * tiles as usize;
+            assert_eq!(ahead, tokens <= most, "{tokens} in {widest}");
+            // the narrowest tile that holds the block
+            assert!(!ahead || tiles == 2 || tokens > most / 2);
+        }
+    }
 
     #[test]
     fn every_block_layout_ends_inside_the_scratch() {

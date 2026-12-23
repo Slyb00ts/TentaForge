@@ -120,8 +120,8 @@ fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
                 rows.resize(rows.len() + 128 * step, 0xff);
                 let input = bench.buffer(&rows);
                 let line = out.line(n);
-                let run = |tiles: u32, first: usize, count: usize| {
-                    let matrix = dense(weights, tiles);
+                let run = |(tiles, ahead): (u32, bool), first: usize, count: usize| {
+                    let matrix = dense(weights, tiles, ahead);
                     let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
                     let module = bench.load(&kernel);
                     let grid = int8_dense_grid(weights, tiles, out, [n as u32, count as u32]);
@@ -142,17 +142,22 @@ fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
                     })
                 };
                 let case = format!("{weights:?} [{n}, {k}] over {tokens} {out:?}");
-                let first = run(2, 0, tokens);
+                let first = run((2, false), 0, tokens);
                 for (t, line) in first.chunks_exact(line).enumerate() {
                     let token = &x[t * k..][..k];
                     holds_some(line, out, (&own, 0), n, token, &format!("{case} token {t}"));
                 }
-                for tiles in [4, 8, weights.widest(bench.target)] {
-                    assert!(run(tiles, 0, tokens) == first, "{case} {tiles}");
+                let widest = weights.widest(bench.target);
+                for tile in [2, 4, 8, widest].map(|n| [(n, false), (n, true)]).concat() {
+                    assert!(run(tile, 0, tokens) == first, "{case} {tile:?}");
                 }
-                for t in [0, tokens / 2, tokens - 1] {
-                    let alone = run(2, t, 1);
-                    assert!(alone == first[t * line..][..line], "{case} {t} alone");
+                // blocks of one tile, short and full, from a token inside the longer one
+                for (n, count) in [(2, 1), (4, 25), (8, 39), (8, 64), (widest, 8 * widest)] {
+                    let count = (count as usize).min(tokens);
+                    for t in [0, (tokens - count) / 2, tokens - count] {
+                        let own = &first[t * line..][..count * line];
+                        assert!(run((n, true), t, count) == own, "{case} {count} from {t}");
+                    }
                 }
             }
         }
@@ -270,14 +275,16 @@ fn time(bench: &Bench, runs: usize, run: &dyn Fn(usize)) -> f64 {
     started.elapsed().as_secs_f64() * 1e3 / runs as f64
 }
 
+/// Bytes no cache of a card or its host holds together.
+const COLD: usize = 96 << 20;
+
 /// A diagnostic for choosing a tile, never a gate result: kernel time alone, on noise. Every launch reads a copy of the
-/// matrix that no cache holds.
+/// matrix that no cache holds: the copies together pass [`COLD`] bytes.
 #[test]
 #[ignore = "opens card 0"]
 fn dense_tiles_are_timed_beside_the_exact_product() {
     use crate::emitter::kernels::nano_prefill::prefill_product;
     let mut bench = Bench::open();
-    let runs = 4;
     for (weights, k, n) in [
         (Int8Weights::Q8_0, 3072, 9216),
         (Int8Weights::Q6K, 3072, 9216),
@@ -288,18 +295,21 @@ fn dense_tiles_are_timed_beside_the_exact_product() {
         (Int8Weights::Q4K, 12288, 3072),
         (Int8Weights::Iq4Xs, 3072, 9216),
     ] {
-        let tokens = 1024;
+        let most = 1024;
         let stored = bench.noise.matrix(weights, [n, k]);
+        let runs = COLD.div_ceil(stored.len()).max(4);
         let copies: Vec<_> = (0..runs).map(|_| bench.buffer(&stored)).collect();
-        let x = bench.noise.row(tokens * k);
+        let x = bench.noise.row(most * k);
         let input = bench.buffer(&coded(&x, k));
-        let out = bench.card.alloc(4 * n * tokens).unwrap();
-        let [rows, count] = [n, tokens].map(|n| n as u32);
-        let products = 2e-9 * (n * k * tokens) as f64;
-        let case = format!("{weights:?} [{n}, {k}] over {tokens}");
+        let out = bench.card.alloc(4 * n * most).unwrap();
         let widest = weights.widest(bench.target);
-        for tiles in TILES.into_iter().filter(|&tiles| tiles <= widest) {
-            let matrix = dense(weights, tiles);
+        // short blocks in the tile that holds them, a long one in every tile
+        let short = [(1, 2), (16, 2), (32, 4), (39, 8), (64, 8), (128, widest)];
+        let long = TILES.into_iter().filter(|&tiles| tiles <= widest);
+        let blocks = short.into_iter().chain(long.map(|tiles| (most, tiles)));
+        for (tokens, tiles, ahead) in blocks.flat_map(|(n, t)| [(n, t, false), (n, t, true)]) {
+            let [rows, count] = [n, tokens].map(|n| n as u32);
+            let matrix = dense(weights, tiles, ahead);
             let kernel = int8_product(bench.target, matrix, k as u32, Int8Out::Plain).unwrap();
             let module = bench.load(&kernel);
             let grid = int8_dense_grid(weights, tiles, Int8Out::Plain, [rows, count]).unwrap();
@@ -314,9 +324,17 @@ fn dense_tiles_are_timed_beside_the_exact_product() {
                 module.launch(&grid, &args, None).unwrap();
             });
             let registers = module.attributes().registers;
-            let rate = products / ms;
-            eprintln!("{case} tiles {tiles}: {ms:.3} ms, {rate:.1} TOP/s, {registers} registers");
+            let rate = 2e-9 * (n * k * tokens) as f64 / ms;
+            let read = stored.len() as f64 * 1e-6 / ms;
+            eprintln!(
+                "{weights:?} [{n}, {k}] over {tokens} tiles {tiles} ahead {ahead}: {ms:.4} ms, {rate:.1} TOP/s, \
+                 the matrix at {read:.0} GB/s, {registers} registers"
+            );
         }
+        let tokens = most;
+        let [rows, count] = [n, tokens].map(|n| n as u32);
+        let products = 2e-9 * (n * k * tokens) as f64;
+        let case = format!("{weights:?} [{n}, {k}] over {tokens}");
         let plain: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let input = bench.buffer(&plain);
         let sizes = [stored.len(), plain.len(), 4 * n * tokens].map(|n| n as u64);

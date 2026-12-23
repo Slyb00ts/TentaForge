@@ -36,8 +36,8 @@
 //! (`tenta_quant::packed_lanes`), a device allocation of its own, which starts at a multiple of 256.
 //!
 //! **Reading ahead.** A warp holds the bytes of the next blocks while it multiplies the current ones, so the wait for
-//! memory lies behind that work. The up projections pass the largest magnitudes between two warps in shared memory. No
-//! local memory.
+//! memory lies behind that work. Where few blocks read a matrix, they also ask the second cache for what comes later. The
+//! up projections pass the largest magnitudes between two warps in shared memory. No local memory.
 //!
 //! **Bounds.** The last tile of rows starts early enough to end with the matrix and stores only its own rows. A dense
 //! launch reads whole tiles of tokens ([`int8_dense_tokens`]) and a routed tile reads its last token again, and no token
@@ -70,6 +70,10 @@ const LONG: u32 = 48;
 /// Spans of a routed block's weights that it asks the second cache for together, so that neighbouring bytes of a row
 /// leave the memory at once.
 const BURST: u32 = 8;
+/// Stages behind a weight's copy that a dense program with `ahead` asks the second cache for, whole pairs of them. Few blocks
+/// read the matrix of a short prompt, so what is on its way bounds the product. A long one has many readers of the same
+/// bytes, and there the asks only cost.
+const LEAD: u32 = 2;
 /// Most static shared memory of a block. Two stages that pass it are dynamic.
 const SHARED: u32 = 48 << 10;
 /// Warps of a block, over consecutive rows. They read the same tokens.
@@ -87,8 +91,9 @@ const MOST_BLOCKS: u32 = 65_535;
 /// Which matrices a program reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Int8Form {
-    /// One matrix over consecutive tokens, `8 tiles` of them a block.
-    Dense { tiles: u32 },
+    /// One matrix over consecutive tokens, `8 tiles` of them a block. With `ahead` it asks the second cache for weights
+    /// before it copies them, which is faster where the launch is one tile of tokens.
+    Dense { tiles: u32, ahead: bool },
     /// Picked matrices of a bank, each over the tokens that picked it.
     Routed,
 }
@@ -127,9 +132,9 @@ impl Int8Out {
 
 impl Int8Form {
     /// `mma` widths of tokens of a block.
-    const fn tiles(self) -> u32 {
+    pub(crate) const fn tiles(self) -> u32 {
         match self {
-            Self::Dense { tiles } => tiles,
+            Self::Dense { tiles, .. } => tiles,
             Self::Routed => ROUTED_WIDE,
         }
     }
@@ -214,7 +219,10 @@ pub fn int8_dense_grid(
             block: [32, WARPS, 1],
             dynamic_shared_bytes: Int8Matrix {
                 weights,
-                form: Int8Form::Dense { tiles },
+                form: Int8Form::Dense {
+                    tiles,
+                    ahead: false,
+                },
             }
             .shared()[1],
         },
@@ -700,6 +708,22 @@ struct Copy {
     step: [u32; 2],
     /// Bytes from behind the last stage to the first one of the next block of rows.
     back: i64,
+    /// How far behind a copy the bytes lie that the lane asks the second cache for beside it, in a program that does.
+    ahead: Option<u32>,
+}
+
+/// The predicate that something waits for, or none.
+#[derive(Clone, Copy)]
+struct Guard(Option<Reg>);
+
+/// Whether both hold, where there are both.
+fn both(k: &mut KernelBuilder, a: Option<Reg>, b: Option<Reg>) -> Option<Reg> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.or(b);
+    };
+    let both = k.reg(RegClass::Pred);
+    k.line(format!("and.pred {both}, {a}, {b};"));
+    Some(both)
 }
 
 /// Integer sums of the lane's two rows over its two tokens.
@@ -758,8 +782,9 @@ struct Tile {
 }
 
 impl Tile {
-    /// Queue the next stage into the shared memory at `buffer`.
-    fn ask(&self, k: &mut KernelBuilder, guard: Option<Reg>, buffer: Reg) {
+    /// Queue the next stage into the shared memory at `buffer`, where `guard` holds. Where `later` does, the stage that the
+    /// weights' copies name behind it goes to the second cache.
+    fn ask(&self, k: &mut KernelBuilder, guard: Option<Reg>, later: Option<Guard>, buffer: Reg) {
         for copy in &self.copies {
             let reached = copy.spare.map(|(least, earlier)| {
                 let skew = k.reg(RegClass::B32);
@@ -774,14 +799,8 @@ impl Tile {
                 });
                 reached
             });
-            let asks = [guard, copy.asks, reached]
-                .into_iter()
-                .flatten()
-                .reduce(|a, b| {
-                    let both = k.reg(RegClass::Pred);
-                    k.line(format!("and.pred {both}, {a}, {b};"));
-                    both
-                });
+            let asks = both(k, guard, copy.asks);
+            let asks = both(k, asks, reached);
             let asks = asks.map_or(String::new(), |asks| format!("@{asks} "));
             let to = k.reg(RegClass::B32);
             k.line(format!("add.u32 {to}, {buffer}, {};", copy.to));
@@ -796,6 +815,16 @@ impl Tile {
                 k.line(format!(
                     "{asks}cp.async.cg.shared.global [{to}+{here}], [{from}+{there}], 16;"
                 ));
+            }
+            if let (Some(ahead), Some(later)) = (copy.ahead, later) {
+                let asks = both(k, later.0, copy.asks);
+                let asks = asks.map_or(String::new(), |asks| format!("@{asks} "));
+                for [there, _] in &copy.behind {
+                    k.line(format!(
+                        "{asks}prefetch.global.L2 [{from}+{}];",
+                        there + ahead
+                    ));
+                }
             }
             let [first, second] = copy.step;
             if let Some([odd, _]) = self.odd.filter(|_| first != second) {
@@ -1026,7 +1055,8 @@ impl Tile {
             if stage < count {
                 k.line(format!("mov.u32 {buffer}, smem;"));
                 k.line(format!("add.u32 {buffer}, {buffer}, {};", stage * size));
-                self.ask(k, None, buffer);
+                let later = (stage + LEAD < count).then_some(Guard(None));
+                self.ask(k, None, later, buffer);
             } else {
                 k.line("cp.async.commit_group;");
             }
@@ -1074,7 +1104,16 @@ impl Tile {
         // no warp multiplies the stage before any more, and every lane's part of this one is here
         k.line("bar.sync 0;");
         k.line(format!("setp.ge.u32 {more}, {left}, {depth};"));
-        self.ask(k, Some(more), next);
+        let later = self
+            .copies
+            .iter()
+            .any(|copy| copy.ahead.is_some())
+            .then(|| {
+                let later = k.reg(RegClass::Pred);
+                k.line(format!("setp.ge.u32 {later}, {left}, {};", depth + LEAD));
+                Guard(Some(later))
+            });
+        self.ask(k, Some(more), later, next);
         if let Some((far, _)) = self.far {
             // the burst behind the one that the copies have begun
             let (burst, skip) = (self.burst_stages(count), format!("asked_{wide}"));
@@ -1153,7 +1192,10 @@ pub fn int8_product(
     }
     let rounds = form.rounds(columns);
     let family = match form {
-        Int8Form::Dense { .. } => format!("nano_int8_{}_{}", own.name(), 8 * tiles),
+        Int8Form::Dense { ahead, .. } => {
+            let ahead = if ahead { "_ahead" } else { "" };
+            format!("nano_int8_{}_{}{ahead}", own.name(), 8 * tiles)
+        }
         Int8Form::Routed => format!("nano_int8_{}_routed", own.name()),
     };
     let up = if out == Int8Out::Activated { "_up" } else { "" };
@@ -1169,6 +1211,7 @@ pub fn int8_product(
     }
     k.param("rows", ArgKind::U32)?;
     let dense = matches!(form, Int8Form::Dense { .. });
+    let ahead = matches!(form, Int8Form::Dense { ahead: true, .. });
     let read = int8_row_bytes(columns as usize) as u32;
     if dense {
         k.param("tokens", ArgKind::U32)?;
@@ -1267,6 +1310,7 @@ pub fn int8_product(
             behind,
             step: [stage; 2],
             back: -i64::from(columns),
+            ahead: None,
         });
     }
     // and of its scales one
@@ -1293,6 +1337,7 @@ pub fn int8_product(
             .collect(),
         step: [stage / 8; 2],
         back: -i64::from(columns / 8),
+        ahead: None,
     });
     // a field of a row is powers of two of pieces, each copied by neighbouring lanes
     let pitch = own.pitch();
@@ -1375,6 +1420,7 @@ pub fn int8_product(
                     .collect(),
                 step: own.steps(field),
                 back: down,
+                ahead: ahead.then(|| own.steps(field).iter().sum::<u32>() * LEAD / 2),
             });
             done += many * most;
         }
