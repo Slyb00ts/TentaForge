@@ -11,9 +11,7 @@ use super::{
     BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS, refused,
 };
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES, Program};
-use crate::kernels::qwen::{
-    ElementwiseOp, conv_arguments, elementwise_arguments, elementwise_flat, norm_arguments,
-};
+use crate::kernels::qwen::{ElementwiseOp, elementwise_arguments, elementwise_flat};
 use crate::kernels::stream::{self, NormStrides};
 use std::io;
 use std::ops::Range;
@@ -70,6 +68,9 @@ pub(super) const HEAD_UNIT: usize = 4;
 /// Words of a query or a key of one head, and of a value, which is also the head's part of a delta row.
 const KEY_WORDS: usize = 128;
 pub(super) const HEAD_WORDS: usize = 64;
+/// Rows of one wave of the convolution (`SLICE_ROWS` of its generator), and value words of one group of the delta rule.
+const MIX_ROWS: usize = 32;
+const DELTA_VALUES: usize = 8;
 /// Bands of all heads in q, k, v, beta and gate, and the words of a head in each band.
 pub(super) const HEAD_BANDS: [(usize, usize); 5] = [
     (1, KEY_WORDS),
@@ -123,6 +124,8 @@ pub(super) fn channel_runs(heads: &Range<usize>) -> Vec<Range<usize>> {
 pub(super) struct RowPlane {
     pub(super) first: usize,
     pub(super) stride: usize,
+    /// The rows it has room for.
+    rows: usize,
 }
 
 impl RowPlane {
@@ -130,10 +133,11 @@ impl RowPlane {
         Self {
             first: self.end(),
             stride,
+            rows: self.rows,
         }
     }
     pub(super) const fn end(self) -> usize {
-        self.first + BLOCK_ROWS * self.stride
+        self.first + self.rows * self.stride
     }
     /// The word a row starts at.
     pub(super) const fn row(self, row: usize) -> usize {
@@ -159,11 +163,17 @@ pub(super) struct HeadPlanes {
 }
 
 impl HeadPlanes {
+    /// The planes of a block the host leads.
     pub(super) const fn of(heads: &Range<usize>) -> Self {
+        Self::over(heads, BLOCK_ROWS)
+    }
+    /// The planes of a block of up to `rows`.
+    pub(super) const fn over(heads: &Range<usize>, rows: usize) -> Self {
         let own = heads.end - heads.start;
         let projected = RowPlane {
             first: 0,
             stride: own * HEAD_LANES,
+            rows,
         };
         let beta = projected.behind(128);
         let gate = beta.behind(own * HEAD_WORDS);
@@ -512,13 +522,13 @@ fn tiled(
 
 /// Where the rows of a product start, and the words from one row to the next.
 #[derive(Clone, Copy, Debug)]
-struct Lines {
-    first: u64,
-    stride: usize,
+pub(super) struct Lines {
+    pub(super) first: u64,
+    pub(super) stride: usize,
 }
 
 /// Runs of one matrix over `rows` token rows. The answers of the runs lie side by side in a row.
-fn over_rows(
+pub(super) fn over_rows(
     sheet: &mut Sheet,
     runs: &[ProductMatrix],
     rows: usize,
@@ -700,139 +710,153 @@ pub(super) fn recurrent_stages(
         return Err(refused("a card steps no whole units of heads"));
     }
     let planes = HeadPlanes::of(&home.heads);
-    let at = |plane: RowPlane| past(home.planes, plane.first);
     let from = Lines {
         first: buffers.rows(),
         stride: STREAM_WORDS,
     };
-    let lines = |plane: RowPlane, column: usize| Lines {
-        first: past(at(plane), column),
-        stride: plane.stride,
-    };
-    let places = [
-        lines(planes.projected, 0),
-        lines(planes.projected, heads * KEY_WORDS),
-        lines(planes.projected, heads * 4 * KEY_WORDS),
-        lines(planes.beta, 0),
-        lines(planes.gate, 0),
-    ];
-    let mut first = Vec::with_capacity(places.len());
-    for ((runs, to), (bands, width)) in home.inputs.iter().zip(places).zip(HEAD_BANDS) {
+    let mut first = Vec::with_capacity(HEAD_BANDS.len());
+    for ((runs, to), (bands, width)) in home
+        .inputs
+        .iter()
+        .zip(home.projections(&planes))
+        .zip(HEAD_BANDS)
+    {
         if runs.iter().map(|run| run.rows).sum::<usize>() != bands * heads * width {
             return Err(refused("a matrix without the rows of its heads"));
         }
         first.extend(over_rows(sheet, runs, rows, from, to, false)?);
     }
-    let mix = packet(
-        Program::ConvCausal,
-        planes.projected.stride / 128,
-        conv_arguments(
-            at(planes.convolved),
-            at(planes.projected),
-            home.history,
-            home.conv,
-            planes.projected.stride,
-            NANO_TAPS,
-            rows,
-            0.,
-            1.,
-            0,
-            0,
-        ),
-    )?;
-    // The query and the three keys of each head and row become x / sqrt(sum + 1e-6), in place.
-    let unit = packet(
-        Program::RmsRow,
-        rows * 4 * heads,
-        norm_arguments(
-            at(planes.convolved),
-            at(planes.convolved),
-            0,
-            KEY_WORDS,
-            1e-6,
-            1.,
-            0,
-            0,
-            4 * heads,
-            planes.convolved.stride,
-            0,
-            0,
-        ),
-    )?;
-    // One group a row: three strengths a head behind the row's exponents.
-    let strengths = packet(
-        Program::Elementwise,
-        rows,
-        elementwise_arguments(
-            past(at(planes.rates), heads),
-            past(home.planes, planes.ones),
-            at(planes.beta),
-            0,
-            rows * 3 * heads,
-            ElementwiseOp::SigmoidGate,
-            3 * heads,
-            [planes.rates.stride, 0, planes.beta.stride, 0],
-        ),
-    )?;
-    let delta = packet(
-        Program::NanoDelta,
-        planes.delta.stride,
-        vec![
-            (0, at(planes.convolved)),
-            (8, at(planes.rates)),
-            (16, home.state),
-            (24, at(planes.delta)),
-            (32, heads as u64 | ((rows as u64) << 32)),
-        ],
-    )?;
-    let count = rows * planes.delta.stride;
-    let gated = packet(
-        Program::Elementwise,
-        count / 256,
-        elementwise_flat(
-            at(planes.gated),
-            at(planes.delta),
-            at(planes.gate),
-            0,
-            count,
-            ElementwiseOp::SiluGate,
-        ),
-    )?;
     let to = if home.heads.start == 0 {
-        lines(planes.normed, 0)
+        Lines {
+            first: past(home.planes, planes.normed.first),
+            stride: planes.normed.stride,
+        }
     } else {
         Lines {
             first: buffers.results,
             stride: planes.gated.stride,
         }
     };
-    // Heads of 64, each with its own part of the gain.
-    let strides = |row: usize| NormStrides {
-        row,
-        group: HEAD_WORDS,
-    };
-    let norm = stream::norm(
-        to.first,
-        at(planes.gated),
-        home.gain,
-        HEAD_WORDS,
-        heads,
-        rows,
-        strides(planes.gated.stride),
-        strides(to.stride),
-        heads,
-        1e-5,
-        None,
-    )?;
-    let norm = packet(
-        Program::StreamNorm,
-        norm.workgroups as usize,
-        norm.arguments,
-    )?;
     Ok(RecurrentStages {
-        mixed: vec![first, vec![mix], vec![unit]],
-        stepped: vec![vec![strengths], vec![delta], vec![gated], vec![norm]],
+        mixed: vec![first, vec![home.mixing(rows, &planes)?]],
+        stepped: home
+            .stepping(rows, &planes, to)?
+            .map(|packet| vec![packet])
+            .into(),
     })
+}
+
+impl RecurrentHome {
+    /// Where the rows of q, k, v, beta and gate go in the card's planes.
+    pub(super) fn projections(&self, planes: &HeadPlanes) -> [Lines; 5] {
+        let heads = self.heads.len();
+        let lines = |plane: RowPlane, column: usize| Lines {
+            first: past(self.planes, plane.first + column),
+            stride: plane.stride,
+        };
+        [
+            lines(planes.projected, 0),
+            lines(planes.projected, heads * KEY_WORDS),
+            lines(planes.projected, heads * 4 * KEY_WORDS),
+            lines(planes.beta, 0),
+            lines(planes.gate, 0),
+        ]
+    }
+
+    /// The convolution of the projected rows, with the unit norm of their queries and keys. It reads no rate.
+    pub(super) fn mixing(&self, rows: usize, planes: &HeadPlanes) -> io::Result<Dispatch> {
+        let at = |plane: RowPlane| past(self.planes, plane.first);
+        let channels = planes.projected.stride;
+        let word = |low: usize, high: usize| low as u64 | ((high as u64) << 32);
+        let slices = rows.div_ceil(MIX_ROWS).next_power_of_two();
+        packet(
+            Program::NanoRowsMix,
+            channels / KEY_WORDS * slices,
+            vec![
+                (0x00, at(planes.convolved)),
+                (0x08, at(planes.projected)),
+                (0x10, self.history),
+                (0x18, self.conv),
+                (0x20, word(channels, rows)),
+                (0x28, word(4 * self.heads.len(), slices.ilog2() as usize)),
+            ],
+        )
+    }
+
+    /// The strengths, the delta rule, its gate, and the norm, whose rows go to `to`. Each reads what the one before it
+    /// wrote, and the first two the row's exponents.
+    pub(super) fn stepping(
+        &self,
+        rows: usize,
+        planes: &HeadPlanes,
+        to: Lines,
+    ) -> io::Result<[Dispatch; 4]> {
+        let heads = self.heads.len();
+        let at = |plane: RowPlane| past(self.planes, plane.first);
+        // One group a row: three strengths a head behind the row's exponents.
+        let strengths = packet(
+            Program::Elementwise,
+            rows,
+            elementwise_arguments(
+                past(at(planes.rates), heads),
+                past(self.planes, planes.ones),
+                at(planes.beta),
+                0,
+                rows * 3 * heads,
+                ElementwiseOp::SigmoidGate,
+                3 * heads,
+                [planes.rates.stride, 0, planes.beta.stride, 0],
+            ),
+        )?;
+        let delta = packet(
+            Program::NanoDelta,
+            planes.delta.stride / DELTA_VALUES,
+            vec![
+                (0, at(planes.convolved)),
+                (8, at(planes.rates)),
+                (16, self.state),
+                (24, at(planes.delta)),
+                (32, heads as u64 | ((rows as u64) << 32)),
+            ],
+        )?;
+        let count = rows * planes.delta.stride;
+        let gated = packet(
+            Program::Elementwise,
+            count / 256,
+            elementwise_flat(
+                at(planes.gated),
+                at(planes.delta),
+                at(planes.gate),
+                0,
+                count,
+                ElementwiseOp::SiluGate,
+            ),
+        )?;
+        // Heads of 64, each with its own part of the gain.
+        let strides = |row: usize| NormStrides {
+            row,
+            group: HEAD_WORDS,
+        };
+        let norm = stream::norm(
+            to.first,
+            at(planes.gated),
+            self.gain,
+            HEAD_WORDS,
+            heads,
+            rows,
+            strides(planes.gated.stride),
+            strides(to.stride),
+            heads,
+            1e-5,
+            None,
+        )?;
+        let norm = packet(
+            Program::StreamNorm,
+            norm.workgroups as usize,
+            norm.arguments,
+        )?;
+        Ok([strengths, delta, gated, norm])
+    }
 }
 
 /// The output product of a recurrent block over the normed rows of all heads, which lie on the first card.

@@ -9,18 +9,24 @@
 //! positions for its eight sparse blocks, taken as it is promised or grows. The state folds every row it saw, so a seat
 //! starts at position zero or goes on where it stands.
 //!
-//! **Every row has one definition**, a prompt's and a decode step's alike: its products are the serial chain's bits in
-//! every form, its recurrence advances a row at a time, and its sparse attention runs on the host in binary64. So a
-//! row's bits follow from its seat's tokens alone, wherever a run is cut and whatever stands beside it, and the plan's
-//! `lone-decode-row` orders nothing here: an `f32` attention on the device told another token at the sixtieth of a
-//! 39-token prompt's answer, where the best two logits lie 2e-5 apart.
+//! **The exact rows have one definition**, a prompt's and a decode step's alike ([`pass`]): their products are the serial
+//! chain's bits in every form, the recurrence advances a row at a time, and the sparse attention runs on the host in
+//! binary64. Where the plan asks for FP16 prompts and the matrix units read the file, **no pass has a turn of the host**
+//! ([`on_device`]): a prompt row's matrices are the units' answers, a decode row's stay the chain's, and both route and
+//! attend in `f32` on the device. Either way a row's bits follow from its seat's tokens and which of them are a prompt's,
+//! wherever a run is cut and whatever stands beside it; the plan's `lone-decode-row` orders nothing here.
 
 mod embed;
+mod on_device;
 mod pass;
 mod plan;
 mod products;
 mod rows;
 mod sparse;
+mod turns;
+#[cfg(test)]
+mod turns_device_tests;
+mod units;
 
 use std::ops::Range;
 
@@ -42,11 +48,13 @@ use crate::refusal::{AppleRefusal, AppleResult};
 use crate::seats::{RecordRoom, SeatPool};
 
 use embed::Embedding;
+use on_device::NanoOnDevice;
 use pass::{Asked, NanoHeld, Parts, Stop};
 use plan::NanoPlan;
 use products::NanoTiles;
 use rows::NanoRows;
 use sparse::Codes;
+use turns::RowKind;
 
 /// The blocks of sixteen positions the host counts, in an extent.
 const EXTENT_BLOCKS: usize = LIMIT / METAL_BLOCK_POSITIONS as usize;
@@ -99,9 +107,9 @@ struct Seat {
     standing: Standing,
 }
 
-/// The passes `first..end` runs in, each up to the next multiple of [`ROWS`].
-fn cuts(first: usize, end: usize) -> Vec<Range<usize>> {
-    prompt_cuts(first..end, ROWS)
+/// The passes `first..end` runs in, each up to the next multiple of `rows`.
+fn cuts(first: usize, end: usize, rows: usize) -> Vec<Range<usize>> {
+    prompt_cuts(first..end, rows)
         .into_iter()
         .flatten()
         .collect()
@@ -121,6 +129,18 @@ const fn is_short(refusal: &AppleRefusal) -> bool {
     matches!(
         refusal,
         AppleRefusal::BudgetShort { .. } | AppleRefusal::PoolShrunk { .. }
+    )
+}
+
+/// Whether a device refused the units themselves, and not their memory.
+const fn no_units(why: &MetalError) -> bool {
+    matches!(
+        why,
+        MetalError::Compile(_)
+            | MetalError::MissingFunction(_)
+            | MetalError::Pipeline { .. }
+            | MetalError::InvalidThreadgroup { .. }
+            | MetalError::KernelSelfTest { .. }
     )
 }
 
@@ -151,12 +171,30 @@ fn take_record(
     Ok(made)
 }
 
+/// How a load's passes run, and their slots. Passes run one at a time.
+enum Passes {
+    /// The exact rows', by [`slot`].
+    Exact(Vec<MetalBuffer>),
+    OnDevice(Box<NanoOnDevice>),
+}
+
+impl Passes {
+    /// The logits the last pass left.
+    fn logits(&self) -> &[u8] {
+        match self {
+            Self::Exact(room) => room[slot::LOGITS].as_bytes(),
+            Self::OnDevice(own) => own.logits(),
+        }
+    }
+}
+
 /// One resident NemoChonk Nano model and its seats.
 pub(crate) struct NanoEngine {
     parts: Parts,
     embedding: Embedding,
-    /// The slots of a pass ([`slot`]). Passes run one at a time.
-    room: Vec<MetalBuffer>,
+    passes: Passes,
+    /// Whether the rows that follow are a prompt's.
+    prompt_rows: bool,
     seats: Vec<Seat>,
     /// The seats' ids, held positions and step times, and the budget their records are charged to.
     pool: SeatPool,
@@ -171,7 +209,7 @@ pub(crate) struct NanoEngine {
 
 impl NanoEngine {
     /// **Cuts the engine** over a sealed arena whose weights and constants spans begin at `bases`. The arena is handed
-    /// to every step again.
+    /// to every step again. `units` asks the prompt on the matrix units and says whether it must run there.
     ///
     /// # Errors
     ///
@@ -184,6 +222,7 @@ impl NanoEngine {
         bases: (usize, usize),
         arena: &MetalBuffer,
         seats: SeatPlan,
+        units: Option<bool>,
     ) -> AppleResult<Self> {
         if seats.cache != CacheKind::Fp8 {
             return Err(AppleRefusal::PrecisionRefused(
@@ -201,9 +240,28 @@ impl NanoEngine {
             codes: Codes::new(),
             plan,
         };
-        let room = (0..slot::COUNT)
-            .map(|slot| device.allocate(slot_words(slot) * 4))
-            .collect::<Result<Vec<_>, MetalError>>()?;
+        let on_device = match units {
+            None => None,
+            Some(required) => match NanoOnDevice::compile(device, &parts.plan) {
+                Ok(own) => Some(Passes::OnDevice(Box::new(own))),
+                Err(why) if !required && no_units(&why) => {
+                    eprintln!(
+                        "tenta-backend-apple-gpu: NemoChonk Nano's prompt does not run on this device's matrix units \
+                         ({why}); the exact products run"
+                    );
+                    None
+                }
+                Err(why) => return Err(why.into()),
+            },
+        };
+        let passes = match on_device {
+            Some(passes) => passes,
+            None => Passes::Exact(
+                (0..slot::COUNT)
+                    .map(|slot| device.allocate(slot_words(slot) * 4))
+                    .collect::<Result<_, MetalError>>()?,
+            ),
+        };
         // the pool keeps ids and the budget alone: a seat's positions lie in its records
         let mut pool = SeatPool::new(
             device,
@@ -222,7 +280,8 @@ impl NanoEngine {
         Ok(Self {
             parts,
             embedding,
-            room,
+            passes,
+            prompt_rows: false,
             seats: (0..seats.seats).map(|_| Seat::default()).collect(),
             pool,
             window: seats.window,
@@ -239,6 +298,16 @@ impl NanoEngine {
 
     pub(crate) const fn pool(&self) -> &SeatPool {
         &self.pool
+    }
+
+    /// Marks the rows that follow as a prompt's, or as decode rows.
+    pub(crate) fn set_prompt_rows(&mut self, prompt: bool) {
+        self.prompt_rows = prompt;
+    }
+
+    /// Whether the load's prompts run on the matrix units.
+    pub(crate) const fn prompts_on_units(&self) -> bool {
+        matches!(self.passes, Passes::OnDevice(_))
     }
 
     pub(crate) fn set_suppressed(&mut self, tokens: &[u32]) {
@@ -556,11 +625,20 @@ impl NanoEngine {
         }
         let end = first + tokens.len();
         let mut seconds = 0.;
-        for cut in cuts(first, end) {
+        let kind = if self.prompt_rows {
+            RowKind::Prompt
+        } else {
+            RowKind::Decode
+        };
+        let rows = match &self.passes {
+            Passes::Exact(_) => ROWS,
+            Passes::OnDevice(_) => on_device::most_rows(kind),
+        };
+        for cut in cuts(first, end, rows) {
             let Self {
                 parts,
                 embedding,
-                room,
+                passes,
                 seats,
                 ..
             } = self;
@@ -576,16 +654,19 @@ impl NanoEngine {
                 head: head && cut.end == end,
             };
             let rows = &tokens[cut.start - first..cut.end - first];
-            let streams = room[slot::STREAMS].as_bytes_mut();
-            let ended = embedding
-                .start_streams(arena.as_bytes(), rows, streams, &Workers)
-                .and_then(|()| {
-                    let held = NanoHeld {
-                        state: &mut own.state,
-                        extents: &mut own.extents,
-                    };
-                    pass::run(device, parts, arena, room, held, asked, &Workers)
-                });
+            let streams = match passes {
+                Passes::Exact(room) => room[slot::STREAMS].as_bytes_mut(),
+                Passes::OnDevice(own) => own.streams(),
+            };
+            let started = embedding.start_streams(arena.as_bytes(), rows, streams, &Workers);
+            let held = NanoHeld {
+                state: &mut own.state,
+                extents: &mut own.extents,
+            };
+            let ended = started.and_then(|()| match passes {
+                Passes::Exact(room) => pass::run(device, parts, arena, room, held, asked, &Workers),
+                Passes::OnDevice(own) => own.run(device, parts, arena, held, asked, kind),
+            });
             match ended {
                 Ok(spent) => {
                     seconds += spent;
@@ -612,7 +693,7 @@ impl NanoEngine {
         if self.seats[seat].standing == Standing::NoNumber {
             return vec![f32::NAN; VOCABULARY];
         }
-        let mut row = floats(self.room[slot::LOGITS].as_bytes());
+        let mut row = floats(self.passes.logits());
         for &token in &self.suppressed {
             if let Some(logit) = row.get_mut(token as usize) {
                 *logit = f32::NEG_INFINITY;
@@ -679,10 +760,11 @@ mod tests {
     #[test]
     fn a_run_is_cut_at_positions() {
         // where a chunk begins moves no cut behind it
-        assert_eq!(cuts(0, 600), [0..256, 256..512, 512..600]);
-        assert_eq!(cuts(100, 600), [100..256, 256..512, 512..600]);
-        assert_eq!(cuts(255, 258), [255..256, 256..258]);
-        assert_eq!(cuts(256, 257).len(), 1);
+        assert_eq!(cuts(0, 600, 256), [0..256, 256..512, 512..600]);
+        assert_eq!(cuts(100, 600, 256), [100..256, 256..512, 512..600]);
+        assert_eq!(cuts(255, 258, 256), [255..256, 256..258]);
+        assert_eq!(cuts(256, 257, 256).len(), 1);
+        assert_eq!(cuts(100, 1030, 1024), [100..1024, 1024..1030]);
     }
 
     #[test]

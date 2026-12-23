@@ -6734,6 +6734,16 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoProductTiles
         | Program::NanoExpertTiles
         | Program::NanoWideTiles
+        | Program::NanoInt8Quantize
+        | Program::NanoInt8Q8
+        | Program::NanoInt8Q8Up
+        | Program::NanoInt8Mxfp4
+        | Program::NanoInt8Mxfp4Up
+        | Program::NanoRowsVisit
+        | Program::NanoRowsCombine
+        | Program::NanoRowsMix
+        | Program::NanoRowsAttend
+        | Program::NanoRowsFold
         | Program::DeltaRule
         | Program::DeltaRuleSigmoid
         | Program::DeltaRuleF16

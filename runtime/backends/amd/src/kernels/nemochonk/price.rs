@@ -9,14 +9,16 @@
 //! (its queue, its code and its argument blocks) belongs to the caller, and so do the file and the upload's chunks.
 
 use super::decode::PLAN_BYTES;
+use super::lead::unit_bytes;
+use super::matrix::Order;
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS, MIXED_WORDS,
     NANO_TAPS, ProductPair, QUAD_BYTES, RECURRENT_MATRICES, RESULT_WORDS, TILE_LIMIT, TILE_RECORD,
     TileStorage, channel_runs, head_runs,
 };
 use super::{
-    BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS,
-    malformed, other, refused,
+    BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, SEAT_POSITIONS,
+    STREAM_WORDS, malformed, other, refused,
 };
 use crate::kernels::qwen::allocation_bytes;
 use crate::memory::{PAGE_BYTES, mapping_overhead_bytes};
@@ -98,6 +100,37 @@ impl Directory {
             ))
         })?;
         Ok((stored, storage))
+    }
+    /// Whether the integer matrix unit has a product for every matrix of a prompt block but four that stay with the
+    /// tiles: the last row's readout, the router, and the strengths and decays of a recurrent layer, which are too few.
+    pub(super) fn takes_units(&self) -> io::Result<bool> {
+        let mut all = true;
+        for (name, rows, columns) in matrices()? {
+            let (_, storage) = self.matrix(&name, rows, columns)?;
+            let bank = EXPERT_BANKS.iter().any(|(key, ..)| name.contains(key));
+            let router = name.ends_with(".ffn_gate_inp.weight");
+            all &= if name == READOUT.0 || router {
+                true
+            } else if name.ends_with(".ssm_beta.weight") {
+                let decays = name.replace("ssm_beta", "ssm_alpha");
+                let decays = self.matrix(&decays, DECAYS, STREAM_WORDS);
+                // A type with a lane table would need it on the card for these rows alone.
+                !storage.indexed() && decays.is_ok_and(|(_, storage)| !storage.indexed())
+            } else {
+                Order::of(storage.code).is_some_and(|order| bank || order == Order::Halves)
+            };
+        }
+        // An up leaves its activations in the order of its own type, which its down has to read.
+        for layer in 0..NANO.layers {
+            if nemochonk_branches(layer).is_some_and(|(_, forward)| forward == 2) {
+                let [up, down] = EXPERT_BANKS.map(|(key, ..)| {
+                    self.get(&named(layer, &format!("{key}.weight")))
+                        .map(|stored| stored.geometry.ggml_type)
+                });
+                all &= up? == down?;
+            }
+        }
+        Ok(all)
     }
     /// Refuses, by name, a tensor the host reads in a type it does not decode.
     pub(super) fn readable(&self) -> io::Result<()> {
@@ -243,6 +276,8 @@ pub(super) fn pieces(rank: usize, heads: &Range<usize>) -> io::Result<Vec<Piece>
 /// The one seat of a target, and the precision its cache was asked for and answered with.
 pub(crate) struct NemochonkSeat<'a> {
     pub(crate) positions: usize,
+    /// Whether the prompt is asked for `Q8B32` activations on the integer matrix unit.
+    pub(crate) units: bool,
     pub(crate) requested: &'a [PrecisionRoleRepr],
     pub(crate) effective: &'a [PrecisionRoleRepr],
 }
@@ -276,8 +311,8 @@ pub(crate) struct NemochonkWorking {
     pub(crate) exchange: [u64; 2],
     /// The records that name a launch's tiles.
     pub(crate) table: u64,
-    /// The rows between two products, and the planes of a recurrent block.
-    pub(crate) scratch: [u64; 2],
+    /// The rows between two products, the planes of a recurrent block, and those of a block on the matrix units.
+    pub(crate) scratch: [u64; 3],
 }
 
 impl NemochonkHolding {
@@ -313,6 +348,8 @@ pub(super) struct CardPrice {
     pub(super) sparse: [u64; 3],
     /// The planes of a recurrent block, the state matrices and the convolution's past rows.
     pub(super) recurrence: [u64; 3],
+    /// The planes of a prompt block on the matrix units, or zero.
+    pub(super) units: u64,
 }
 
 /// What the allocator maps for a buffer of `bytes`.
@@ -350,6 +387,7 @@ impl CardPrice {
             scratch: [
                 mapped_bytes(self.hidden)?,
                 mapped_bytes(self.recurrence[0])?,
+                mapped_bytes(self.units)?,
             ],
         })
     }
@@ -367,7 +405,7 @@ impl CardPrice {
         let NemochonkWorking {
             exchange: [input, staged],
             table,
-            scratch: [hidden, planes],
+            scratch: [hidden, planes, units],
         } = self.working()?;
         let held = NemochonkHolding {
             weights: mapped(&[self.arena, self.copies])?
@@ -380,7 +418,7 @@ impl CardPrice {
                 mapped_bytes(states)?,
                 mapped_bytes(history)?,
             ],
-            working: mapped(&[input, hidden, staged, table, planes])?,
+            working: mapped(&[input, hidden, staged, table, planes, units])?,
             tables: 0,
         };
         Ok(NemochonkHolding {
@@ -401,6 +439,9 @@ impl CardPrice {
 /// and the lists that name a routed launch's products.
 const HOST_ROW_WORDS: usize = 8 * STREAM_WORDS + 20_000;
 
+/// A bound on the host memory of the scripts of a block on the matrix units.
+const UNIT_SCRIPT_BYTES: u64 = 4 << 20;
+
 /// The bytes one seat of a target holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Price {
@@ -414,9 +455,31 @@ pub(super) struct Price {
 }
 
 impl Price {
+    /// Whether the prompt runs on the matrix units.
+    pub(super) fn units(&self) -> bool {
+        self.cards.iter().any(|card| card.units > 0)
+    }
+
+    /// The price with the planes of the blocks on the matrix units, which take a pair of cards that both step heads.
+    pub(super) fn with_units(mut self) -> io::Result<Self> {
+        let [first, second] = self.cards.as_mut_slice() else {
+            return Err(refused("blocks on the matrix units off a pair of cards"));
+        };
+        if first.heads.is_empty() || second.heads.is_empty() {
+            return Err(refused(
+                "blocks on the matrix units with all heads on one card",
+            ));
+        }
+        let (cards, host) = unit_bytes([&first.heads, &second.heads]);
+        [first.units, second.units] = cards;
+        self.host += host + UNIT_SCRIPT_BYTES;
+        Ok(self)
+    }
+
     /// The price with the recurrent heads on as many cards as have room for their part, `most` at the most. A start
     /// that fits with all heads on the first card is never refused for the others. The second card then also takes its
     /// part of the readout, if that still fits: the heads are placed first, and no start is refused for the readout.
+    /// Blocks on the matrix units are priced where the seat asks for them, the file has the types and they fit.
     ///
     /// # Errors
     ///
@@ -429,6 +492,15 @@ impl Price {
         most: usize,
     ) -> io::Result<Self> {
         let most = most.min(arena.len()).min(DECAYS / HEAD_UNIT);
+        if seat.units
+            && (most, arena.len()) == (PAIR_CARDS, PAIR_CARDS)
+            && directory.takes_units()?
+        {
+            let price = Self::of(directory, arena, seat, PAIR_CARDS)?.with_units()?;
+            if price.admit(allowance).is_ok() {
+                return price.widened(directory, allowance);
+            }
+        }
         for stepping in (2..=most).rev() {
             let price = Self::of(directory, arena, seat, stepping)?;
             if price.admit(allowance).is_ok() {
@@ -531,6 +603,7 @@ impl Price {
                 table: single(TILE_LIMIT * TILE_RECORD),
                 sparse: [sparse.keys, sparse.values, sparse.index],
                 recurrence,
+                units: 0,
             });
         }
         let results = single(RESULT_WORDS);
@@ -641,6 +714,12 @@ impl NemochonkQuote {
             price,
             positions: seat.positions,
         })
+    }
+
+    /// Whether the load runs its prompt on the integer matrix unit. It does not where the file, the cards or their room
+    /// do not allow it.
+    pub(crate) fn units(&self) -> bool {
+        self.price.units()
     }
 
     /// What the load takes of each card.

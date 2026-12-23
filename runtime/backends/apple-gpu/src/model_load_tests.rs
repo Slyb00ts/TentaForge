@@ -481,6 +481,73 @@ fn a_manifest_is_admitted_only_as_declared_and_computed() {
     .expect("the hybrid class under the hybrid profile");
 }
 
+/// **NemoChonk Nano's FP16 prompt is honoured by what the file stores**: every dense matrix in `Q8_0` and both expert
+/// banks in MXFP4. Any other type of a prompt's matrix declines a preferred entry and refuses a required one by name; the
+/// head's and the router's types are the exact products' and decide nothing.
+#[test]
+fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
+    use crate::precision::resolve_plan;
+    use tenta_device::plugin::repr::{
+        ModelShapeRepr, PrecisionRoleRepr as Role, precision_role as role,
+    };
+    // the registry's encodings
+    const Q8_0: u32 = 9;
+    const MXFP4: u32 = 180;
+    const Q6_K: u32 = 4;
+    const Q5_K: u32 = 120;
+    let of = |name: &str, encoding: u32| {
+        let stride = match encoding {
+            Q8_0 => 272,
+            MXFP4 => 136,
+            Q6_K => 210,
+            _ => 176,
+        };
+        let mut own = tensor(name, encoding, 0, 0, &vec![0; 2 * stride]);
+        own.dimensions = vec![256, 2];
+        own
+    };
+    let read = [
+        ("blk.0.attn_k.weight", Q8_0),
+        ("blk.0.ffn_up.weight", Q8_0),
+        ("blk.4.ffn_latent_down.weight", Q8_0),
+        ("blk.4.ffn_up_exps.weight", MXFP4),
+        ("blk.4.ffn_down_exps.weight", MXFP4),
+        ("output.weight", Q5_K),
+    ];
+    let shape = ModelShapeRepr::nemochonk_nano();
+    let decided = |requirement: u32, swapped: Option<(usize, u32)>| {
+        let mut manifest = a_manifest("nemochonk-nano", &[], &[]);
+        let tensors = read.iter().enumerate().map(|(at, &(name, encoding))| {
+            of(
+                name,
+                swapped
+                    .filter(|own| own.0 == at)
+                    .map_or(encoding, |own| own.1),
+            )
+        });
+        manifest.tensors = tensors.collect();
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let entry = Role::request(role::PROMPT_ACTIVATION, requirement, fp16, [1, 0, 0, 0]);
+        let mut plan = resolve_plan(&[entry], Some(&shape)).expect("an entry the kernels have");
+        plan.decide_nano_units(&manifest)
+            .map(|()| (plan.nano_units(), plan.answers[0]))
+    };
+    for (requirement, required) in [(Role::PREFERRED, false), (Role::REQUIRED, true)] {
+        let (units, answer) = decided(requirement, None).expect("types the units read");
+        assert_eq!(units, Some(required));
+        assert!(answer.honoured());
+    }
+    // a dense matrix in another type, and an expert bank in one
+    for swapped in [(0, Q6_K), (4, Q8_0)] {
+        let (units, answer) = decided(Role::PREFERRED, Some(swapped)).expect("a declined entry");
+        assert_eq!(units, None);
+        assert_eq!((answer.encoding, answer.parameters), (Role::NATIVE, [0; 4]));
+        assert_eq!(answer.reason, Role::REASON_NOT_COMPUTED);
+        let refused = decided(Role::REQUIRED, Some(swapped)).expect_err("a required entry");
+        assert!(refused.contains("prompt-activation"), "{refused}");
+    }
+}
+
 /// Exercise all target formats and reject invalid metadata after a valid prefix.
 #[test]
 fn nano_products_cover_the_manifest_and_price_every_lookup_table() {

@@ -653,7 +653,12 @@ mod metal {
 
         /// Compiles Metal Shading Language source with `MTLMathModeSafe` and, where the option exists,
         /// precise library functions; before macOS 15 / iOS 18, with fast math off.
-        pub(crate) fn new_library(&self, source: &str) -> Result<MtlLibrary, String> {
+        /// `language` is an `MTLLanguageVersion`; none is the default of the system the binary was linked for.
+        pub(crate) fn new_library(
+            &self,
+            source: &str,
+            language: Option<usize>,
+        ) -> Result<MtlLibrary, String> {
             let _pool = Pool::push();
             let text =
                 string(source).ok_or_else(|| "the source is not a valid NSString".to_owned())?;
@@ -679,6 +684,11 @@ mod metal {
             } else {
                 // SAFETY: `-setFastMathEnabled:` takes `BOOL` on every system that lacks `setMathMode:`.
                 unsafe { send::<_, ()>(options.raw(), c"setFastMathEnabled:", (false,)) };
+            }
+            if let Some(language) = language {
+                // SAFETY: `-setLanguageVersion:` takes an `NSUInteger`, on every system this backend opens. The compiler
+                // refuses a version it does not know, in the error below.
+                unsafe { send::<_, ()>(options.raw(), c"setLanguageVersion:", (language,)) };
             }
             let mut error: RawId = ptr::null_mut();
             // SAFETY: `-newLibraryWithSource:options:error:` answers an owned library or nil and, on
@@ -1262,6 +1272,9 @@ mod metal {
         /// writes them: marked used by the dispatch (`useResource:usage:`), so they are resident and ordered.
         pub(crate) used: Vec<(&'a MtlBuffer, bool)>,
         pub(crate) threadgroups: MtlSize,
+        /// **A grid the device wrote**: three words at a byte of a buffer, read when the dispatch starts, in place of
+        /// `threadgroups`.
+        pub(crate) grid: Option<(&'a MtlBuffer, usize)>,
         pub(crate) threads_per_threadgroup: MtlSize,
     }
 
@@ -1446,11 +1459,18 @@ mod metal {
                         (buffer.0.raw(), usage),
                     );
                 }
-                send::<_, ()>(
-                    self.encoder.raw(),
-                    c"dispatchThreadgroups:threadsPerThreadgroup:",
-                    (dispatch.threadgroups, dispatch.threads_per_threadgroup),
-                );
+                match dispatch.grid {
+                    None => send::<_, ()>(
+                        self.encoder.raw(),
+                        c"dispatchThreadgroups:threadsPerThreadgroup:",
+                        (dispatch.threadgroups, dispatch.threads_per_threadgroup),
+                    ),
+                    Some((buffer, at)) => send::<_, ()>(
+                        self.encoder.raw(),
+                        c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+                        (buffer.0.raw(), at, dispatch.threads_per_threadgroup),
+                    ),
+                }
             }
         }
 

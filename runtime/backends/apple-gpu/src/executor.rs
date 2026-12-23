@@ -1055,11 +1055,15 @@ impl AppleBackend {
             .get(&workspace_raw)
             .map(|record| record.policy)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?;
-        let precision =
+        let mut precision =
             match crate::precision::resolve_plan_of(plan, Some(&shape), Some(schedule_class)) {
                 Ok(precision) => precision,
                 Err(why) => return Ok(Err(why)),
             };
+        let session = self.load_mut(load, context, GroupFunction::SetPrecisionPlan)?;
+        if let Err(why) = precision.decide_nano_units(session.manifest()) {
+            return Ok(Err(why));
+        }
         if let Some(pass) = precision.pass
             && pass < policy.prefill_chunk_tokens
         {
@@ -1118,10 +1122,18 @@ impl AppleBackend {
                 .ok()
                 .map(|manifest| manifest.schedule_class)
         });
-        let precision = match crate::precision::resolve_plan_of(plan, Some(shape), schedule_class) {
-            Ok(precision) => precision,
-            Err(why) => return Ok(Err(why)),
-        };
+        let mut precision =
+            match crate::precision::resolve_plan_of(plan, Some(shape), schedule_class) {
+                Ok(precision) => precision,
+                Err(why) => return Ok(Err(why)),
+            };
+        if precision.prompt_fp16
+            && let Some((manifest, _)) = model
+            && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
+            && let Err(why) = precision.decide_nano_units(&manifest)
+        {
+            return Ok(Err(why));
+        }
         let chunk = precision.pass.unwrap_or(placement::METAL_PROMPT_PASS);
         // **A wide word is the Stream program's** (`prompt-pass` `parameters[2]`): asked beside a manifest of any other
         // schedule class, or beside none (nothing to price it for), it is refused by name
@@ -1150,6 +1162,16 @@ impl AppleBackend {
             positions,
             chunk,
         )?;
+        // **NemoChonk Nano's prompt on the matrix units** holds a wide pass's rows beside its decode rows'
+        if precision.prompt_fp16 {
+            let page = self
+                .figures(self.record(device)?)
+                .page
+                .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
+            let units = crate::nano_price::PromptUnits::Half;
+            (working, _) =
+                crate::nano_price::working_set(precision.pool_mode(), seats, page, units)?;
+        }
         // **A routed-stream model's weights are the Metal Stream program's own arena** (schedule class 5,
         // `crate::stream_program`): the buffer its load reserves at the first weights write, the plan's arena and its
         // vector arena (ABI 57 `device_weight_bytes`), not the manifest's arena of the file's tensors as stored. **Its
@@ -3749,10 +3771,16 @@ fn cut_engine(
                     .to_owned(),
             ));
         }
+        // a pool of seats is fitted beside the prompt pass's rows too
+        let units = model.precision.nano_units();
+        let extra = match units {
+            Some(_) => crate::nano_price::units_extra(fit.page)?,
+            None => 0,
+        };
         let mut seats = placement::seat_plan(
             policy,
             &placement::shape_repr(&model.metadata.shape),
-            fit.free,
+            fit.free.map(|free| free.saturating_sub(extra)),
             fit.headroom,
             fit.page,
             model.precision.cache,
@@ -3766,6 +3794,7 @@ fn cut_engine(
             (weights_base, constants_base),
             &model.arena,
             seats,
+            units,
         )?;
         engine.set_suppressed(device, &model.suppressed)?;
         return Ok(EngineRecord {

@@ -191,7 +191,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 195 * 65_536; // Includes the Nano programs, 345 slots.
+pub const CODE_BYTES: u64 = 200 * 65_536; // Includes the Nano programs, 355 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1166,11 +1166,31 @@ pub enum Program {
     NanoExpertTiles,
     /// `NanoExpertTiles` over `Q6_K` and `Q8_0`, the types of the large matrices beside the experts.
     NanoWideTiles,
+    /// FP32 rows as the token tiles of sixteen `Q8B32` rows the products below read.
+    NanoInt8Quantize,
+    /// `Q8_0` rows by token tiles on the integer matrix unit: 32 matrix rows by up to 64 token rows a wave.
+    NanoInt8Q8,
+    /// `NanoInt8Q8` whose sums are activated and stored as token tiles again.
+    NanoInt8Q8Up,
+    /// `NanoInt8Q8` over MXFP4 rows.
+    NanoInt8Mxfp4,
+    /// `NanoInt8Q8Up` over MXFP4 rows.
+    NanoInt8Mxfp4Up,
+    /// The update of Nano's three residual streams and one or two normalized reads of them, a lane a row.
+    NanoRowsVisit,
+    /// The weighted and normalized sum of a row's ten expert rows.
+    NanoRowsCombine,
+    /// The causal convolution of a recurrent layer's projected rows, and the unit norm of its queries and keys.
+    NanoRowsMix,
+    /// One head of an attention row over a card's E4M3 positions, folded over its tiles.
+    NanoRowsAttend,
+    /// One head of an attention row folded over the cards.
+    NanoRowsFold,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 345;
+    pub const COUNT: usize = 355;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1523,6 +1543,16 @@ impl Program {
         Self::NanoProductTiles,
         Self::NanoExpertTiles,
         Self::NanoWideTiles,
+        Self::NanoInt8Quantize,
+        Self::NanoInt8Q8,
+        Self::NanoInt8Q8Up,
+        Self::NanoInt8Mxfp4,
+        Self::NanoInt8Mxfp4Up,
+        Self::NanoRowsVisit,
+        Self::NanoRowsCombine,
+        Self::NanoRowsMix,
+        Self::NanoRowsAttend,
+        Self::NanoRowsFold,
     ];
 
     /// Where this program's descriptor sits.
@@ -1696,6 +1726,16 @@ impl Program {
             Self::NanoProductTiles => "emit_nano_product_tiles",
             Self::NanoExpertTiles => "emit_nano_expert_tiles",
             Self::NanoWideTiles => "emit_nano_wide_tiles",
+            Self::NanoInt8Quantize => "emit_nano_int8_quantize",
+            Self::NanoInt8Q8 => "emit_nano_int8_q8",
+            Self::NanoInt8Q8Up => "emit_nano_int8_q8_up",
+            Self::NanoInt8Mxfp4 => "emit_nano_int8_mxfp4",
+            Self::NanoInt8Mxfp4Up => "emit_nano_int8_mxfp4_up",
+            Self::NanoRowsVisit => "emit_nano_rows_visit",
+            Self::NanoRowsCombine => "emit_nano_rows_combine",
+            Self::NanoRowsMix => "emit_nano_rows_mix",
+            Self::NanoRowsAttend => "emit_nano_rows_attend",
+            Self::NanoRowsFold => "emit_nano_rows_fold",
             Self::DeltaRule => "emit_delta_rule",
             Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
@@ -2095,6 +2135,16 @@ impl Program {
             Self::NanoProductTiles => emitter.emit_nano_product_tiles(),
             Self::NanoExpertTiles => emitter.emit_nano_expert_tiles(),
             Self::NanoWideTiles => emitter.emit_nano_wide_tiles(),
+            Self::NanoInt8Quantize => emitter.emit_nano_int8_quantize(),
+            Self::NanoInt8Q8 => emitter.emit_nano_int8_q8(),
+            Self::NanoInt8Q8Up => emitter.emit_nano_int8_q8_up(),
+            Self::NanoInt8Mxfp4 => emitter.emit_nano_int8_mxfp4(),
+            Self::NanoInt8Mxfp4Up => emitter.emit_nano_int8_mxfp4_up(),
+            Self::NanoRowsVisit => emitter.emit_nano_rows_visit(),
+            Self::NanoRowsCombine => emitter.emit_nano_rows_combine(),
+            Self::NanoRowsMix => emitter.emit_nano_rows_mix(),
+            Self::NanoRowsAttend => emitter.emit_nano_rows_attend(),
+            Self::NanoRowsFold => emitter.emit_nano_rows_fold(),
             Self::DeltaRule => emitter.emit_delta_rule(),
             Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
@@ -2504,6 +2554,16 @@ impl Program {
             Self::NanoProductTiles => Some("nano_product_tiles_gfx1201_v1.s"),
             Self::NanoExpertTiles => Some("nano_expert_tiles_gfx1201_v1.s"),
             Self::NanoWideTiles => Some("nano_wide_tiles_gfx1201_v1.s"),
+            Self::NanoInt8Quantize => Some("nano_int8_quantize_gfx1201_v1.s"),
+            Self::NanoInt8Q8 => Some("nano_int8_q8_gfx1201_v1.s"),
+            Self::NanoInt8Q8Up => Some("nano_int8_q8_up_gfx1201_v1.s"),
+            Self::NanoInt8Mxfp4 => Some("nano_int8_mxfp4_gfx1201_v1.s"),
+            Self::NanoInt8Mxfp4Up => Some("nano_int8_mxfp4_up_gfx1201_v1.s"),
+            Self::NanoRowsVisit => Some("nano_rows_visit_gfx1201_v1.s"),
+            Self::NanoRowsCombine => Some("nano_rows_combine_gfx1201_v1.s"),
+            Self::NanoRowsMix => Some("nano_rows_mix_gfx1201_v1.s"),
+            Self::NanoRowsAttend => Some("nano_rows_attend_gfx1201_v1.s"),
+            Self::NanoRowsFold => Some("nano_rows_fold_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
             Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
@@ -2905,13 +2965,24 @@ impl Program {
             Self::RotaryPartial => 256,
             Self::RotaryImrope => 256,
             Self::ConvCausal => 128,
-            Self::NanoDelta => 32,
+            // Eight values of one head.
+            Self::NanoDelta => 256,
             Self::NanoProduct => 32,
             Self::NanoPartial => 32,
             Self::NanoIndex => 32,
             Self::NanoProductTiles => 32,
             Self::NanoExpertTiles => 32,
             Self::NanoWideTiles => 32,
+            Self::NanoInt8Quantize => 32,
+            Self::NanoInt8Q8 => 32,
+            Self::NanoInt8Q8Up => 32,
+            Self::NanoInt8Mxfp4 => 32,
+            Self::NanoInt8Mxfp4Up => 32,
+            Self::NanoRowsVisit => 32,
+            Self::NanoRowsCombine => 32,
+            Self::NanoRowsMix => 32,
+            Self::NanoRowsAttend => 32,
+            Self::NanoRowsFold => 32,
             Self::DeltaRule => 128,
             Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
@@ -3274,6 +3345,16 @@ impl Program {
             Self::NanoProductTiles => 0,
             Self::NanoExpertTiles => 0,
             Self::NanoWideTiles => 0,
+            Self::NanoInt8Quantize => 0,
+            Self::NanoInt8Q8 => 0,
+            Self::NanoInt8Q8Up => 0,
+            Self::NanoInt8Mxfp4 => 0,
+            Self::NanoInt8Mxfp4Up => 0,
+            Self::NanoRowsVisit => 0,
+            Self::NanoRowsCombine => 0,
+            Self::NanoRowsMix => 0,
+            Self::NanoRowsAttend => 0,
+            Self::NanoRowsFold => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,

@@ -36,12 +36,65 @@ pub(crate) const LATENT_CHANNELS: usize = 768;
 pub(crate) const WIDE: usize = 4096;
 pub(crate) const DENSE_WIDE: usize = 12_288;
 
-/// Rows of one pass. A multiple of eight, so a product's last tile walks rows its slot holds.
+/// Rows of one exact pass. A multiple of eight, so a product's last tile walks rows its slot holds.
 pub(crate) const ROWS: usize = 256;
+/// **Rows of a prompt pass on the matrix units.** Every expert a pass names is read whole, whatever jobs it has, so a
+/// longer pass reads fewer weights a token. A divisor of [`LIMIT`]: a pass's positions lie in one extent, and its rows
+/// all attend to every position or all to the index's best.
+pub(crate) const PROMPT_ROWS: usize = 1024;
+
+/// Rows of a pass of decode rows beside such prompts.
+pub(crate) const STEP_ROWS: usize = 8;
+/// **How a load's prompts are multiplied** (plan role `prompt-activation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PromptUnits {
+    /// The ordered `f32` chain of every other row.
+    #[default]
+    Exact,
+    /// FP16 inputs on the matrix units.
+    Half,
+}
+
+/// The GGUF types the units read where they lie: a block's matrices in `Q8_0`, its experts in MXFP4.
+pub(crate) const ROWS_CODE: u32 = 8;
+pub(crate) const JOBS_CODE: u32 = 39;
+
+/// **Whether the units read every matrix a prompt pass gives them**, by the types `manifest` stores them in.
+pub(crate) fn units_read(manifest: &tenta_execution_artifact::ExecutionManifest) -> bool {
+    const ROWS: [&str; 11] = [
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_gate.weight",
+        "attn_output.weight",
+        "ffn_up.weight",
+        "ffn_down.weight",
+        "ffn_up_shexp.weight",
+        "ffn_down_shexp.weight",
+        "ffn_latent_down.weight",
+        "ffn_latent_up.weight",
+    ];
+    const JOBS: [&str; 2] = ["ffn_up_exps.weight", "ffn_down_exps.weight"];
+    manifest.tensors.iter().all(|tensor| {
+        // `blk.<block>.<matrix>`
+        let part = tensor.name.splitn(3, '.').nth(2).unwrap_or_default();
+        let wanted = if ROWS.contains(&part) {
+            ROWS_CODE
+        } else if JOBS.contains(&part) {
+            JOBS_CODE
+        } else {
+            return true;
+        };
+        let geometry = tensor.nano_row_geometry();
+        geometry.is_ok_and(|geometry| geometry.ggml_type == wanted)
+    })
+}
+
 /// Words of an expert tile: the expert, its jobs and their eight slots.
 pub(crate) const TILE_WORDS: usize = 10;
 
-/// **The buffers of a pass, by slot in its set.** A slot holds [`ROWS`] rows of its width, but for the last two.
+/// **The buffers of an exact pass, by slot in its set.** A slot holds the pass's rows of its width, but for the last
+/// two.
 pub(crate) mod slot {
     pub(crate) const STREAMS: usize = 0;
     pub(crate) const INPUT: usize = 1;
@@ -111,10 +164,121 @@ pub(crate) const fn slot_words(slot: usize) -> usize {
     ROWS * row
 }
 
+/// **The buffers of a pass with no turn of the host, by slot in its set**, [`PROMPT_ROWS`] rows each but for the lists and
+/// the last two. A slot named `_HALF` holds a prompt's FP16 rows; a decode pass has few rows, and keeps `f32` ones there.
+/// A sparse block writes no convolution, so its scores lie in `MIXED`; its index's normalized rows and picks are read
+/// before the slots they lie in are written.
+pub(crate) mod wide {
+    pub(crate) const STREAMS: usize = 0;
+    pub(crate) const INPUT: usize = 1;
+    pub(crate) const INPUT_HALF: usize = 2;
+    pub(crate) const SHORTCUT: usize = 3;
+    pub(crate) const SHORTCUT_HALF: usize = 4;
+    pub(crate) const FEED_HALF: usize = 5;
+    pub(crate) const QUERY: usize = 6;
+    pub(crate) const KEY: usize = 7;
+    pub(crate) const VALUE: usize = 8;
+    pub(crate) const BETA: usize = 9;
+    pub(crate) const ALPHA: usize = 10;
+    pub(crate) const GATE: usize = 11;
+    pub(crate) const MIXED: usize = 12;
+    pub(crate) const SCORED: usize = MIXED;
+    /// A decode pass's attention: the heads' scores, and their turns' sums.
+    pub(crate) const WEIGHED: usize = MIXED;
+    pub(crate) const GATHERED: usize = CORRECTED;
+    pub(crate) const RATES: usize = 13;
+    pub(crate) const CORRECTED: usize = 14;
+    /// The attention's answer, either kind's, as its output projection reads it.
+    pub(crate) const ATTENDED_HALF: usize = 15;
+    pub(crate) const UPDATE: usize = 16;
+    pub(crate) const PICKED: usize = UPDATE;
+    pub(crate) const INDEX: usize = 17;
+    pub(crate) const INDEX_QUERY: usize = 18;
+    pub(crate) const INDEX_GATE: usize = 19;
+    pub(crate) const SHARED_UP_HALF: usize = 20;
+    pub(crate) const SHARED: usize = 21;
+    pub(crate) const NORMED: usize = SHARED;
+    pub(crate) const ROUTER: usize = 22;
+    pub(crate) const LATENT: usize = 23;
+    pub(crate) const ORDER: usize = 24;
+    pub(crate) const WEIGHTS: usize = 25;
+    /// A row's ten jobs, by where they were laid.
+    pub(crate) const PLACES: usize = 26;
+    pub(crate) const JOBS_HALF: usize = 27;
+    pub(crate) const EXPERT_UP_HALF: usize = 28;
+    pub(crate) const EXPERT_DOWN: usize = 29;
+    pub(crate) const MERGED_HALF: usize = 30;
+    pub(crate) const EXPANDED: usize = 31;
+    /// How many jobs an expert has, and where they begin.
+    pub(crate) const COUNTS: usize = 32;
+    pub(crate) const STARTS: usize = 33;
+    /// The tiles of 32 jobs, then those of 16.
+    pub(crate) const TILES: usize = 34;
+    /// The grids of the four dispatches that answer the tiles.
+    pub(crate) const GRIDS: usize = 35;
+    /// One row for a whole pass, and one word.
+    pub(crate) const LOGITS: usize = 36;
+    pub(crate) const STATUS: usize = 37;
+    pub(crate) const COUNT: usize = 38;
+}
+
+/// Extents whose index scores a row holds at once, beside the best of those before.
+pub(crate) const WAVE: usize = 4;
+/// The most tiles of either height a pass lists: every expert may end in one that is not full.
+pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / 32;
+
+/// The bytes of a prompt pass's `slot`.
+pub(crate) const fn wide_bytes(slot: usize) -> usize {
+    let row = match slot {
+        wide::LOGITS => return VOCABULARY * 4,
+        wide::STATUS => return 4,
+        wide::COUNTS | wide::STARTS => return EXPERTS * 4,
+        wide::TILES => return 2 * LISTED * 12,
+        wide::GRIDS => return 4 * 12,
+        wide::STREAMS => STREAMS * MODEL_WIDTH * 4,
+        wide::INPUT_HALF | wide::SHORTCUT_HALF | wide::FEED_HALF => MODEL_WIDTH * 2,
+        wide::QUERY => SIDES * SIDE_WIDTH * 4,
+        wide::KEY => 9216 * 4,
+        wide::VALUE => 4608 * 4,
+        wide::BETA => 3 * RECURRENT_HEADS * 4,
+        wide::ALPHA => RECURRENT_HEADS * 4,
+        wide::GATE | wide::CORRECTED => RECURRENT_HEADS * 64 * 4,
+        wide::MIXED => CHANNELS * 4,
+        wide::RATES => 4 * RECURRENT_HEADS * 4,
+        wide::ATTENDED_HALF => SIDES * SIDE_WIDTH * 2,
+        wide::INDEX => INDEX * 4,
+        wide::INDEX_QUERY => INDEX_SIDES * INDEX * 4,
+        wide::INDEX_GATE => INDEX_SIDES * 4,
+        wide::SHARED_UP_HALF => WIDE * 2,
+        wide::ROUTER => EXPERTS * 4,
+        wide::LATENT => LATENT_CHANNELS * 4,
+        wide::ORDER | wide::WEIGHTS | wide::PLACES => ROUTE_PICKS * 4,
+        // a tile reads its whole height, past the last job too
+        wide::JOBS_HALF => return (PROMPT_ROWS * ROUTE_PICKS + 32) * LATENT_CHANNELS * 2,
+        wide::EXPERT_UP_HALF => return (PROMPT_ROWS * ROUTE_PICKS + 32) * WIDE * 2,
+        wide::EXPERT_DOWN => ROUTE_PICKS * LATENT_CHANNELS * 4,
+        wide::MERGED_HALF => LATENT_CHANNELS * 2,
+        _ => MODEL_WIDTH * 4,
+    };
+    PROMPT_ROWS * row
+}
+
+/// The gain and the bias of every sparse block's query norm, as a prompt pass binds them.
+pub(crate) const NORM_BYTES: usize = SPARSE_BLOCKS * 2 * MODEL_WIDTH * 4;
+
 const _: () = {
     // A pass notes the slots a dispatch touches in 64 bits. A dense branch borrows the experts' slot.
     assert!(slot::COUNT <= 64 && ROWS.is_multiple_of(8));
     assert!(ROWS * DENSE_WIDE <= slot_words(slot::EXPERT_UP));
+    assert!(LIMIT.is_multiple_of(PROMPT_ROWS) && PROMPT_ROWS.is_multiple_of(64));
+    assert!(DENSE_WIDE <= ROUTE_PICKS * WIDE);
+    // a decode pass keeps `f32` rows in slots of half their width, and a tile a job in the list
+    assert!(
+        PROMPT_ROWS.is_multiple_of(STEP_ROWS) && 2 * STEP_ROWS.next_multiple_of(16) <= PROMPT_ROWS
+    );
+    assert!(STEP_ROWS * ROUTE_PICKS * TILE_WORDS * 4 <= wide_bytes(wide::TILES));
+    // the slots that share a buffer: a sparse block's scores, picks and normalized rows
+    assert!((WAVE + 1) * LIMIT <= CHANNELS && LIMIT <= MODEL_WIDTH);
 };
 
 /// **The GGUF types a product decodes**, the bytes of 256 columns, and the alignment its loads need.
@@ -223,13 +387,21 @@ pub(crate) fn kv_block_bytes(
     })
 }
 
+/// **The buffers a load's passes hold.**
+pub(crate) fn pass_buffers(prompt: PromptUnits) -> Vec<usize> {
+    match prompt {
+        PromptUnits::Exact => (0..slot::COUNT).map(|slot| slot_words(slot) * 4).collect(),
+        PromptUnits::Half => (0..wide::COUNT).map(wide_bytes).collect(),
+    }
+}
+
 /// The buffers a seat's recurrent state is made of, a matrix and a history for every recurrent block.
 pub(crate) fn state_buffers() -> Vec<u64> {
     [MATRIX_BYTES as u64, HISTORY_BYTES as u64].repeat(RECURRENT_BLOCKS)
 }
 
 /// **Nano's working set on the Apple GPU** for `seats` seat ids, whatever the window, and the parts it is priced from:
-/// the pass slots as pass scratch, the books and the ids' table as code, each allocation at `page`'s grain. Under the
+/// the passes' slots as pass scratch, the books, the norms and the ids' table as code, each allocation at `page`'s grain. Under the
 /// one budget a seat's state and its extents are records of `P`; under a pool of seats every seat's state is charged
 /// beside the parts, as the hybrid engine's is. The weights are read where the arena holds them.
 ///
@@ -240,14 +412,20 @@ pub(crate) fn working_set(
     mode: PoolMode,
     seats: u64,
     page: u64,
+    prompt: PromptUnits,
 ) -> AppleResult<(WorkingSetRepr, WorkingParts)> {
     let past = || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
     let table = block_table_bytes(seats, 1).ok_or_else(past)?.max(4);
     let parts = WorkingParts {
-        code: BOOKED.iter().map(|&(_, size)| size as u64).collect(),
+        code: BOOKED
+            .iter()
+            .map(|&(_, size)| size as u64)
+            .chain((prompt == PromptUnits::Half).then_some(NORM_BYTES as u64))
+            .collect(),
         tables: vec![table],
-        pass_scratch: (0..slot::COUNT)
-            .map(|slot| slot_words(slot) as u64 * 4)
+        pass_scratch: pass_buffers(prompt)
+            .into_iter()
+            .map(|bytes| bytes as u64)
             .collect(),
         ..WorkingParts::default()
     };
@@ -270,6 +448,17 @@ pub(crate) fn working_set(
     Ok((priced, parts))
 }
 
+/// What the passes beside prompts on the matrix units take past the exact working set, at `page`'s grain.
+///
+/// # Errors
+///
+/// As [`working_set`].
+pub(crate) fn units_extra(page: u64) -> AppleResult<u64> {
+    let price = |prompt| working_set(PoolMode::OneBudget, 1, page, prompt);
+    let (half, exact) = (price(PromptUnits::Half)?.0, price(PromptUnits::Exact)?.0);
+    Ok(half.budgeted.saturating_sub(exact.budgeted))
+}
+
 /// **The blocks of a pool of seats that `room` bytes hold** beside the working set, in whole extents.
 ///
 /// # Errors
@@ -281,7 +470,7 @@ pub(crate) fn fitted_blocks(
     page: u64,
     window_blocks: u64,
 ) -> AppleResult<u64> {
-    let (held, _) = working_set(PoolMode::Seats, seats, page)?;
+    let (held, _) = working_set(PoolMode::Seats, seats, page, PromptUnits::Exact)?;
     let available = room.saturating_sub(held.budgeted) / extent_record_bytes(page);
     let per_extent = LIMIT as u64 / METAL_BLOCK_POSITIONS;
     // A short final extent cannot back the start of another seat. Pack
@@ -316,10 +505,11 @@ mod tests {
             index_at(SPARSE_BLOCKS - 1) + INDEX_PLANE_BYTES,
             EXTENT_BYTES
         );
-        let scratch = (0..slot::COUNT)
-            .map(|slot| slot_words(slot) * 4)
-            .sum::<usize>();
-        assert!(scratch < 136 << 20, "{scratch}");
+        let scratch = |prompt| pass_buffers(prompt).into_iter().sum::<usize>();
+        let exact = scratch(PromptUnits::Exact);
+        assert!(exact < 136 << 20, "{exact}");
+        let half = scratch(PromptUnits::Half);
+        assert!((380 << 20..440 << 20).contains(&half), "{half}");
     }
 
     #[test]
@@ -374,7 +564,8 @@ mod tests {
                 Some(state_record_bytes(16_384))
             );
         }
-        let (held, _) = working_set(PoolMode::Seats, 2, 16_384).expect("a price");
+        let (held, _) =
+            working_set(PoolMode::Seats, 2, 16_384, PromptUnits::Exact).expect("a price");
         let extent = extent_record_bytes(16_384);
         for (windows, count, expected) in [
             (64, 1, 64),

@@ -193,7 +193,7 @@ mod device_side {
         let residency = residency
             .filter(|set| queue.add_residency_set(set))
             .cloned();
-        let library = device.new_library(TICK_SOURCE).ok()?;
+        let library = device.new_library(TICK_SOURCE, None).ok()?;
         let function = library.function("tenta_keep_warm")?;
         let (pipeline, _) = device.new_pipeline(&function).ok()?;
         drop(function);
@@ -269,6 +269,7 @@ mod device_side {
                         arguments: Vec::new(),
                         used: Vec::new(),
                         threadgroups: one,
+                        grid: None,
                         threads_per_threadgroup: one,
                     }]);
                     ticks += 1;

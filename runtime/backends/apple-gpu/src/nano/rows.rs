@@ -10,8 +10,8 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    CHANNELS, HISTORY_BYTES, LATENT_CHANNELS, MODEL_WIDTH, RECURRENT_HEADS, ROUTE_PICKS, ROWS,
-    STREAMS,
+    CHANNELS, HISTORY_BYTES, LATENT_CHANNELS, MODEL_WIDTH, PROMPT_ROWS, RECURRENT_HEADS,
+    ROUTE_PICKS, STREAMS,
 };
 
 use super::plan::StreamsWrite;
@@ -21,7 +21,10 @@ use super::words;
 const ROW: usize = MODEL_WIDTH * 4;
 
 /// Refuses a buffer below what its kernel walks: `(argument, held, needed)`.
-fn hold(kernel: &'static str, ranges: &[(&'static str, usize, usize)]) -> Result<(), MetalError> {
+pub(super) fn hold(
+    kernel: &'static str,
+    ranges: &[(&'static str, usize, usize)],
+) -> Result<(), MetalError> {
     match ranges.iter().find(|(_, held, needed)| held < needed) {
         None => Ok(()),
         Some((argument, held, needed)) => Err(MetalError::InvalidShape {
@@ -32,13 +35,13 @@ fn hold(kernel: &'static str, ranges: &[(&'static str, usize, usize)]) -> Result
 }
 
 /// The rows of a pass a kernel is asked for.
-fn admit_rows(kernel: &'static str, rows: usize) -> Result<(), MetalError> {
-    if (1..=ROWS).contains(&rows) {
+pub(super) fn admit_rows(kernel: &'static str, rows: usize) -> Result<(), MetalError> {
+    if (1..=PROMPT_ROWS).contains(&rows) {
         return Ok(());
     }
     Err(MetalError::InvalidShape {
         kernel,
-        reason: format!("{rows} rows, a pass takes 1 to {ROWS}"),
+        reason: format!("{rows} rows, a pass takes 1 to {PROMPT_ROWS}"),
     })
 }
 
@@ -47,12 +50,14 @@ fn bits(values: impl IntoIterator<Item = f32>) -> impl Iterator<Item = u32> {
 }
 
 pub(super) struct NanoRows {
-    read: MetalPipeline,
+    /// In `f32` alone, and in FP16 beside it.
+    read: [MetalPipeline; 2],
     write: MetalPipeline,
     write_sum: MetalPipeline,
     convolution: MetalPipeline,
     rates: MetalPipeline,
-    gate: MetalPipeline,
+    /// In `f32`, or in FP16.
+    gate: [MetalPipeline; 2],
     latent: MetalPipeline,
 }
 
@@ -61,10 +66,14 @@ impl NanoRows {
     ///
     /// A device that compiles no such kernel, or not at the threads its groups have.
     pub(super) fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
-        let library = device.compile(include_str!("../nano_rows.metal"))?;
+        let library = device.compile(concat!(
+            include_str!("../nano_math.metal"),
+            "\n",
+            include_str!("../nano_rows.metal")
+        ))?;
         // a kernel shares its threadgroup rows among exactly these threads
-        let kernel = |name: &str, threads: usize| {
-            let pipeline = device.pipeline(&library, name)?;
+        let kernel = |name: &str, constants: &[u32], threads: usize| {
+            let pipeline = device.pipeline_with(&library, name, constants)?;
             let maximum = pipeline.max_threads_per_threadgroup();
             if maximum < threads {
                 return Err(MetalError::InvalidThreadgroup {
@@ -75,17 +84,24 @@ impl NanoRows {
             Ok(pipeline)
         };
         Ok(Self {
-            read: kernel("nano_read_rows", 256)?,
-            write: kernel("nano_write_rows", 32)?,
-            write_sum: kernel("nano_write_sum_rows", 32)?,
-            convolution: kernel("nano_convolution_rows", 32)?,
-            rates: kernel("nano_rates_rows", 32)?,
-            gate: kernel("nano_gate_rows", 32)?,
-            latent: kernel("nano_latent_rows", 256)?,
+            read: [
+                kernel("nano_read_rows", &[0], 256)?,
+                kernel("nano_read_rows", &[1], 256)?,
+            ],
+            write: kernel("nano_write_rows", &[], 32)?,
+            write_sum: kernel("nano_write_sum_rows", &[], 32)?,
+            convolution: kernel("nano_convolution_rows", &[], 32)?,
+            rates: kernel("nano_rates_rows", &[], 32)?,
+            gate: [
+                kernel("nano_gate_rows", &[0], 32)?,
+                kernel("nano_gate_rows", &[1], 32)?,
+            ],
+            latent: kernel("nano_latent_rows", &[], 256)?,
         })
     }
 
-    /// Every row's three streams mixed into one, normalized and gained.
+    /// Every row's three streams mixed into one, normalized and gained; in FP16 too where `narrow` is given.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read<'a>(
         &'a self,
         rows: usize,
@@ -94,6 +110,7 @@ impl NanoRows {
         gain: MetalView<'a>,
         site: u32,
         [out, status]: [&'a mut MetalBuffer; 2],
+        narrow: Option<&'a mut MetalBuffer>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_read_rows";
         admit_rows(NAME, rows)?;
@@ -106,15 +123,21 @@ impl NanoRows {
                 ("status", status.byte_len(), 4),
             ],
         )?;
+        let pipeline = &self.read[usize::from(narrow.is_some())];
+        let mut bindings = vec![
+            MetalBinding::Read(streams),
+            MetalBinding::ReadAt(gain),
+            MetalBinding::Write(out),
+            MetalBinding::Write(status),
+            MetalBinding::Inline(words(bits(mix).chain([site]))),
+        ];
+        if let Some(narrow) = narrow {
+            hold(NAME, &[("narrow", narrow.byte_len(), rows * ROW / 2)])?;
+            bindings.push(MetalBinding::Write(narrow));
+        }
         Ok(MetalDispatch::checked(
-            &self.read,
-            vec![
-                MetalBinding::Read(streams),
-                MetalBinding::ReadAt(gain),
-                MetalBinding::Write(out),
-                MetalBinding::Write(status),
-                MetalBinding::Inline(words(bits(mix).chain([site]))),
-            ],
+            pipeline,
+            bindings,
             [rows, 1, 1],
             [256, 1, 1],
         ))
@@ -238,13 +261,14 @@ impl NanoRows {
         ))
     }
 
-    /// The gated row, a norm a head.
+    /// The gated row, a norm a head: in `f32`, or in FP16 where a `watch` is given for a value it does not hold.
     pub(super) fn gate<'a>(
         &'a self,
         rows: usize,
         [row, gate]: [&'a MetalBuffer; 2],
         gain: MetalView<'a>,
         out: &'a mut MetalBuffer,
+        watch: Option<(&'a mut MetalBuffer, u32)>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_gate_rows";
         const WIDTH: usize = RECURRENT_HEADS * 64 * 4;
@@ -255,17 +279,27 @@ impl NanoRows {
                 ("row", row.byte_len(), rows * WIDTH),
                 ("gate", gate.byte_len(), rows * WIDTH),
                 ("gain", gain.byte_len(), WIDTH),
-                ("out", out.byte_len(), rows * WIDTH),
+                (
+                    "out",
+                    out.byte_len(),
+                    rows * WIDTH / if watch.is_some() { 2 } else { 1 },
+                ),
             ],
         )?;
+        let pipeline = &self.gate[usize::from(watch.is_some())];
+        let mut bindings = vec![
+            MetalBinding::Read(row),
+            MetalBinding::Read(gate),
+            MetalBinding::ReadAt(gain),
+            MetalBinding::Write(out),
+        ];
+        if let Some((status, site)) = watch {
+            bindings.push(MetalBinding::Write(status));
+            bindings.push(MetalBinding::Inline(words([site])));
+        }
         Ok(MetalDispatch::checked(
-            &self.gate,
-            vec![
-                MetalBinding::Read(row),
-                MetalBinding::Read(gate),
-                MetalBinding::ReadAt(gain),
-                MetalBinding::Write(out),
-            ],
+            pipeline,
+            bindings,
             [rows * RECURRENT_HEADS, 1, 1],
             [32, 1, 1],
         ))

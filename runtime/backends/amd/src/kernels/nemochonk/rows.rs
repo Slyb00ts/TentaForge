@@ -1,0 +1,233 @@
+// =============================================================================
+// File: rows.rs
+// Description: The packets of a NemoChonk prompt block between its products: the residual streams, the experts' reduction, the dots of the decays, and the attention of a row with its fold over the cards.
+// Example: plan.push(Visit { rows, change, reads, .. }.packet()?);
+// =============================================================================
+
+//! Each program walks a row in the order of the host's own steps (`tenta_schedule::nemochonk`, [`super::host`]) with the
+//! same rounding, so a row has the bits it has there. No row reads another one.
+
+use super::matrix::low_high;
+use super::plan::PARTIAL_HEADS;
+use super::{LATENT_WORDS, QUERY_WORDS, STREAM_WORDS, refused};
+use crate::kernels::program::{Dispatch, Program};
+use std::io;
+
+/// Rows of one wave of the streams and of the reduction.
+const WAVE_ROWS: usize = 8;
+/// Bytes a walk may read behind the last row of a plane.
+pub(super) const READ_BEHIND: usize = 16 * 1024;
+/// Words of the constants of a visit: the mix, the gains of the update, and the coefficients of two reads.
+pub(super) const VISIT_WORDS: usize = 9 + 3 + 3 + 3;
+
+/// `2^(i / 32)` in binary64 less its share `i << 47` of the exponent: the table of the C library's `exp2f`, by which the
+/// tiles of an attended row are weighed.
+pub(super) const POWERS: [u64; 32] = [
+    0x3ff0_0000_0000_0000,
+    0x3fef_d9b0_d315_8574,
+    0x3fef_b558_6cf9_890f,
+    0x3fef_9301_d012_5b51,
+    0x3fef_72b8_3c7d_517b,
+    0x3fef_5487_3168_b9aa,
+    0x3fef_387a_6e75_6238,
+    0x3fef_1e9d_f51f_dee1,
+    0x3fef_06fe_0a31_b715,
+    0x3fee_f1a7_373a_a9cb,
+    0x3fee_dea6_4c12_3422,
+    0x3fee_ce08_6061_892d,
+    0x3fee_bfda_d536_2a27,
+    0x3fee_b42b_569d_4f82,
+    0x3fee_ab07_dd48_5429,
+    0x3fee_a47e_b03a_5585,
+    0x3fee_a09e_667f_3bcd,
+    0x3fee_9f75_e8ec_5f74,
+    0x3fee_a114_73eb_0187,
+    0x3fee_a589_994c_ce13,
+    0x3fee_ace5_422a_a0db,
+    0x3fee_b737_b0cd_c5e5,
+    0x3fee_c491_82a3_f090,
+    0x3fee_d503_b23e_255d,
+    0x3fee_e89f_995a_d3ad,
+    0x3fee_ff76_f2fb_5e47,
+    0x3fef_199b_dd85_529c,
+    0x3fef_3720_dcef_9069,
+    0x3fef_5818_dcfb_a487,
+    0x3fef_7c97_337b_9b5f,
+    0x3fef_a4af_a2a4_90da,
+    0x3fef_d076_5b6e_4540,
+];
+
+/// Bytes of the three streams of `rows`.
+pub(super) const fn stream_bytes(rows: usize) -> usize {
+    rows * 3 * STREAM_WORDS * 4
+}
+
+fn packet(
+    program: Program,
+    workgroups: usize,
+    arguments: Vec<(usize, u64)>,
+) -> io::Result<Dispatch> {
+    if workgroups == 0 {
+        return Err(refused("a packet over no rows"));
+    }
+    Ok(Dispatch {
+        program,
+        barrier: true,
+        workgroups: u32::try_from(workgroups).map_err(super::other)?,
+        arguments,
+    })
+}
+
+/// What a visit does to the three streams before it reads them.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Change {
+    /// All three start as the update.
+    Start,
+    /// They mix, and each adds the update, or the sum of it and another row, by its own gain.
+    Update { second: Option<u64> },
+}
+
+/// A normalized read of the streams: where it goes, and the gains of its norm.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Read {
+    pub(super) to: u64,
+    pub(super) gain: u64,
+}
+
+/// One visit of the residual streams of a block: rows of 3,072 words by address.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Visit {
+    pub(super) streams: u64,
+    pub(super) update: u64,
+    pub(super) change: Change,
+    pub(super) read: Read,
+    pub(super) shortcut: Option<Read>,
+    /// [`VISIT_WORDS`] words.
+    pub(super) constants: u64,
+    pub(super) fault: u64,
+    pub(super) rows: usize,
+}
+
+impl Visit {
+    pub(super) fn packet(&self) -> io::Result<Dispatch> {
+        let (start, second) = match self.change {
+            Change::Start => (1, 0),
+            Change::Update { second } => (0, second.unwrap_or(0)),
+        };
+        let shortcut = self.shortcut.unwrap_or(Read { to: 0, gain: 0 });
+        packet(
+            Program::NanoRowsVisit,
+            self.rows.div_ceil(WAVE_ROWS),
+            vec![
+                (0x00, self.streams),
+                (0x08, self.update),
+                (0x10, second),
+                (0x18, self.read.to),
+                (0x20, shortcut.to),
+                (0x28, self.constants),
+                (0x30, self.read.gain),
+                (0x38, shortcut.gain),
+                (0x40, self.fault),
+                (0x48, low_high(self.rows, start)?),
+            ],
+        )
+    }
+}
+
+/// The reduction of each row's experts to one normalized latent row.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExpertReduction {
+    /// Expert rows of 768 words.
+    pub(super) picks: u64,
+    /// Ten row numbers of `picks` for each token row, and as many weights, in the order they are summed.
+    pub(super) places: u64,
+    pub(super) weights: u64,
+    pub(super) output: u64,
+    pub(super) gain: u64,
+    pub(super) fault: u64,
+    pub(super) rows: usize,
+}
+
+impl ExpertReduction {
+    pub(super) fn packet(&self) -> io::Result<Dispatch> {
+        packet(
+            Program::NanoRowsCombine,
+            self.rows.div_ceil(WAVE_ROWS),
+            vec![
+                (0x00, self.picks),
+                (0x08, self.places),
+                (0x10, self.weights),
+                (0x18, self.output),
+                (0x20, self.gain),
+                (0x28, self.fault),
+                (0x30, self.rows as u64),
+            ],
+        )
+    }
+}
+
+/// What a card leaves of attended rows: each head's sums, `[rows, 4096]`, and its peak and mass, `[rows, 16, 2]`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExpertSums {
+    pub(super) values: u64,
+    pub(super) marks: u64,
+}
+
+impl ExpertSums {
+    pub(super) const ROW_BYTES: usize = QUERY_WORDS * 4;
+    pub(super) const MARK_BYTES: usize = PARTIAL_HEADS * 8;
+}
+
+/// The attention of `count` rows over one card's stored positions. `seen` holds how many of them each row sees, and
+/// `powers` the table [`POWERS`].
+#[allow(clippy::similar_names)]
+pub(super) fn attended(
+    queries: u64,
+    (keys, values): (u64, u64),
+    seen: u64,
+    to: ExpertSums,
+    powers: u64,
+    count: usize,
+) -> io::Result<Dispatch> {
+    packet(
+        Program::NanoRowsAttend,
+        count * PARTIAL_HEADS,
+        vec![
+            (0x00, queries),
+            (0x08, keys),
+            (0x10, values),
+            (0x18, seen),
+            (0x20, to.values),
+            (0x28, to.marks),
+            (0x30, powers),
+        ],
+    )
+}
+
+/// The heads of `count` rows from what one or two cards left.
+pub(super) fn folded(
+    first: ExpertSums,
+    second: Option<ExpertSums>,
+    heads: u64,
+    powers: u64,
+    count: usize,
+) -> io::Result<Dispatch> {
+    let second = second.unwrap_or(ExpertSums {
+        values: 0,
+        marks: 0,
+    });
+    packet(
+        Program::NanoRowsFold,
+        count * PARTIAL_HEADS,
+        vec![
+            (0x00, first.values),
+            (0x08, first.marks),
+            (0x10, second.values),
+            (0x18, second.marks),
+            (0x20, heads),
+            (0x28, powers),
+        ],
+    )
+}
+
+const _: () = assert!(LATENT_WORDS == 768 && STREAM_WORDS == 3072 && QUERY_WORDS == 4096);

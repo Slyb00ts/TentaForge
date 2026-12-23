@@ -167,6 +167,36 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     assert!(answers.iter().all(|it| it.reason == Role::REASON_HONOURED));
 }
 
+/// INT8 prompt activations are the plan's to ask. A load that has no products for them refuses the plan that requires
+/// them, and answers the one that prefers them with its own arithmetic.
+#[test]
+fn a_prompts_codes_are_taken_where_the_load_has_their_products() {
+    let codes = |ask: fn(u32, u32, [u64; 4]) -> Role, parameters| {
+        plan_with(&[ask(role::PROMPT_ACTIVATION, PLAN_Q8_BLOCKS, parameters)])
+    };
+    for ask in [required, preferred] {
+        let (_, answers) = resolve_plan(&codes(ask, [0; 4])).unwrap();
+        assert!(codes_a_prompt(&answers[2]));
+        assert_eq!(answers[2].reason, Role::REASON_HONOURED);
+        assert_eq!(settled(answers.clone(), true).unwrap(), answers);
+        let other = settled(answers.clone(), false);
+        if answers[2].requirement == Role::REQUIRED {
+            assert!(other.unwrap_err().contains("requires INT8"));
+            continue;
+        }
+        let other = other.unwrap();
+        assert_eq!(other[..2], answers[..2]);
+        assert_eq!(
+            (other[2].encoding, other[2].parameters, other[2].reason),
+            (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+        );
+    }
+    // a parameter the encoding does not have
+    assert!(resolve_plan(&codes(required, [1, 0, 0, 0])).is_err());
+    let (_, answers) = resolve_plan(&codes(preferred, [1, 0, 0, 0])).unwrap();
+    assert!(!codes_a_prompt(&answers[2]));
+}
+
 /// The capability names the types the engine has a program or a decoder for, and the profile's other types stay out.
 #[test]
 fn the_capability_is_what_the_engine_reads() {

@@ -19,7 +19,8 @@ kernel-forge --emit <kernel> <asm-directory> <emitter-directory> <module>\nkerne
 
 Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, rotary-imrope,
          head-norm-rotary, conv-causal, nano-delta, nano-product, nano-product-tiles,
-         nano-expert-tiles, nano-wide-tiles, delta-rule,
+         nano-expert-tiles, nano-wide-tiles, nano-int8-{quantize,q8,q8-up,mxfp4,mxfp4-up},
+         nano-rows-{visit,combine,mix,attend,fold}, delta-rule,
          attention-wide, attention-wide-tiled, attention-wide-rows, attention-flash,
          attention-decode-fused, attention-decode-rows, gemm-q4, gemm-q6,
          gemm-q8, gemm-nvfp4, a -t1 variant of each matrix product for a single-token step,
@@ -508,7 +509,29 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::small::kv_append_batched_int4_fp8_values(),
             "kv_append_batched_int4k_fp8v_gfx1201_v1.s",
         ),
-        "nano-delta" => (kernels::nano_delta::write(), "nano_delta_gfx1201_v1.s"),
+        "nano-delta" => (kernels::nano_recurrent::delta(), "nano_delta_gfx1201_v1.s"),
+        "nano-int8-quantize" => (
+            kernels::nano_int8::quantize(),
+            "nano_int8_quantize_gfx1201_v1.s",
+        ),
+        "nano-int8-q8" => (kernels::nano_int8::q8(), "nano_int8_q8_gfx1201_v1.s"),
+        "nano-int8-q8-up" => (kernels::nano_int8::q8_up(), "nano_int8_q8_up_gfx1201_v1.s"),
+        "nano-int8-mxfp4" => (kernels::nano_int8::mxfp4(), "nano_int8_mxfp4_gfx1201_v1.s"),
+        "nano-int8-mxfp4-up" => (
+            kernels::nano_int8::mxfp4_up(),
+            "nano_int8_mxfp4_up_gfx1201_v1.s",
+        ),
+        "nano-rows-visit" => (kernels::nano_rows::visit(), "nano_rows_visit_gfx1201_v1.s"),
+        "nano-rows-combine" => (
+            kernels::nano_rows::combine(),
+            "nano_rows_combine_gfx1201_v1.s",
+        ),
+        "nano-rows-mix" => (kernels::nano_recurrent::mix(), "nano_rows_mix_gfx1201_v1.s"),
+        "nano-rows-attend" => (
+            kernels::nano_rows::attend(),
+            "nano_rows_attend_gfx1201_v1.s",
+        ),
+        "nano-rows-fold" => (kernels::nano_rows::fold(), "nano_rows_fold_gfx1201_v1.s"),
         "nano-index" => (kernels::nano_index::write(), "nano_index_gfx1201_v1.s"),
         "nano-partial" => (kernels::nano_partial::write(), "nano_partial_gfx1201_v1.s"),
         "nano-product" => (kernels::nano_product::write(), "nano_product_gfx1201_v1.s"),
@@ -1704,6 +1727,16 @@ const EVERY: &[(&str, &str)] = &[
         "kv_append_batched_int4_keys_fp8_values",
     ),
     ("nano-delta", "nano_delta"),
+    ("nano-int8-quantize", "nano_int8_quantize"),
+    ("nano-int8-q8", "nano_int8_q8"),
+    ("nano-int8-q8-up", "nano_int8_q8_up"),
+    ("nano-int8-mxfp4", "nano_int8_mxfp4"),
+    ("nano-int8-mxfp4-up", "nano_int8_mxfp4_up"),
+    ("nano-rows-visit", "nano_rows_visit"),
+    ("nano-rows-combine", "nano_rows_combine"),
+    ("nano-rows-mix", "nano_rows_mix"),
+    ("nano-rows-attend", "nano_rows_attend"),
+    ("nano-rows-fold", "nano_rows_fold"),
     ("nano-index", "nano_index"),
     ("nano-partial", "nano_partial"),
     ("nano-product", "nano_product"),
@@ -4004,9 +4037,15 @@ fn unbound_geometry(directory: &Path, generated: &[&str]) -> io::Result<Vec<Stri
     for source in generated {
         let text = std::fs::read_to_string(directory.join(source))?;
         for (instruction, carries) in GEOMETRY_INSTRUCTIONS {
+            // an operand that is a register is an argument of the launch, not a number of the program
             let present = text
                 .lines()
-                .any(|line| line.trim_start().starts_with(instruction));
+                .filter_map(|line| line.trim_start().strip_prefix(instruction))
+                .any(|operand| {
+                    operand
+                        .trim_start()
+                        .starts_with(|c: char| c.is_ascii_digit())
+                });
             if !present {
                 continue;
             }

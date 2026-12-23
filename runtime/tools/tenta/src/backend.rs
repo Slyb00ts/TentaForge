@@ -3828,8 +3828,13 @@ pub(crate) fn int8_activation_listed(classes: &[tenta_serving::ModelClass]) -> b
 /// | backend | activations |
 /// |---|---|
 /// | NVIDIA | `fp16`, one term an operand |
-pub(crate) const NANO_PROMPT_ROWS: &[(&str, crate::precision::Prompt)] =
-    &[("nvidia", crate::precision::Prompt::Fp16)];
+/// | AMD | `q8`, INT8 codes with a scale a block of 32 |
+/// | Apple GPU | `fp16`, one term an operand |
+pub(crate) const NANO_PROMPT_ROWS: &[(&str, crate::precision::Prompt)] = &[
+    ("nvidia", crate::precision::Prompt::Fp16),
+    ("amd", crate::precision::Prompt::Q8),
+    ("apple-gpu", crate::precision::Prompt::Fp16),
+];
 
 /// The row of [`NANO_PROMPT_ROWS`] a load of NemoChonk Nano alone takes on `backend`, named by its CLI name.
 pub(crate) fn nano_prompt(

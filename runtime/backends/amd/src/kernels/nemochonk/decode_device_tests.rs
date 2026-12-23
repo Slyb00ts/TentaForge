@@ -86,7 +86,7 @@ fn greedy_steps_give_the_retained_texts() {
 #[test]
 #[ignore = "opens /dev/kfd on every RDNA4 card and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn steps_with_the_heads_on_one_card_give_the_retained_texts() {
-    let (mut target, _) = loaded_over(FILE, 1);
+    let (mut target, _) = loaded_over(FILE, 1, false);
     assert_eq!(target.stepping(), 1);
     texts(&mut target);
 }

@@ -77,7 +77,8 @@ fn replay(
         let dispatch = Dispatch {
             program: Program::NanoDelta,
             barrier: true,
-            workgroups: (heads * 64) as u32,
+            // eight of a head's 64 values a group
+            workgroups: (heads * 8) as u32,
             arguments: vec![
                 (0, x.va() + offset * 704),
                 (8, r.va() + offset * 4),

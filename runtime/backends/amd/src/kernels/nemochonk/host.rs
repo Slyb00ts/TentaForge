@@ -121,22 +121,34 @@ impl Decays {
         }
         Ok(Self { alpha, bias, decay })
     }
-    /// `decay * softplus(alpha . x + bias)` of each head: the exponents `NanoDelta` reads.
-    pub(super) fn exponents(&self, x: &[f32]) -> [f32; DECAYS] {
+    /// `alpha . x` of each head.
+    fn dots(&self, x: &[f32]) -> [f64; DECAYS] {
         let mut row = [0.; DECAYS];
         let heads = self.alpha.as_chunks::<STREAM_WORDS>().0.iter();
-        let scales = self.bias.iter().zip(&self.decay);
-        for (out, (head, (&bias, &decay))) in row.iter_mut().zip(heads.zip(scales)) {
+        for (out, head) in row.iter_mut().zip(heads) {
             let mut lanes = [0f64; 8];
             for (a, b) in head.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
                 for ((sum, &a), &b) in lanes.iter_mut().zip(a).zip(b) {
                     *sum += f64::from(a) * f64::from(b);
                 }
             }
-            let z = lanes.iter().sum::<f64>() + f64::from(bias);
+            *out = lanes.iter().sum::<f64>();
+        }
+        row
+    }
+    /// `decay * softplus(dot + bias)` of each head: the exponents `NanoDelta` reads.
+    pub(super) fn exponents_of(&self, dots: &[f64; DECAYS]) -> [f32; DECAYS] {
+        let mut row = [0.; DECAYS];
+        let scales = self.bias.iter().zip(&self.decay);
+        for (out, (&dot, (&bias, &decay))) in row.iter_mut().zip(dots.iter().zip(scales)) {
+            let z = dot + f64::from(bias);
             *out = (f64::from(decay) * (z.max(0.) + (-z.abs()).exp().ln_1p())) as f32;
         }
         row
+    }
+    /// [`Self::exponents_of`] the row's own dots.
+    pub(super) fn exponents(&self, x: &[f32]) -> [f32; DECAYS] {
+        self.exponents_of(&self.dots(x))
     }
 }
 
@@ -440,6 +452,7 @@ pub(super) fn add_rows(crew: &impl Crew, shared: &mut [f32], expanded: &[f32]) -
 pub(super) enum StoredRowDecoder {
     Single,
     Bfloat,
+    Eights,
     Sixes,
     Blocks(Box<Blocks>),
 }
@@ -458,8 +471,8 @@ impl StoredRowDecoder {
         let (name, elements, bytes) = match code {
             0 => return Ok(Some(Self::Single)),
             30 => return Ok(Some(Self::Bfloat)),
+            8 => return Ok(Some(Self::Eights)),
             14 => return Ok(Some(Self::Sixes)),
-            8 => ("gguf-q8-0", 32, 34),
             12 => ("gguf-q4-k", 256, 144),
             13 => ("gguf-q5-k", 256, 176),
             23 => ("gguf-iq4-xs", 256, 136),
@@ -489,11 +502,29 @@ impl StoredRowDecoder {
                     *value = f32::from_bits(u32::from(u16::from_le_bytes(word)) << 16);
                 }
             }
+            Self::Eights => decode_eights(stored, out)?,
             Self::Sixes => decode_sixes(stored, out)?,
             Self::Blocks(form) => form.decode(stored, out)?,
         }
         finite(out).then_some(())
     }
+}
+
+/// Whole `Q8_0` blocks: one FP16 step and 32 signed codes. As with `Q6_K`, the registry takes far longer for the same
+/// bits.
+fn decode_eights(stored: &[u8], out: &mut [f32]) -> Option<()> {
+    let (blocks, bytes) = stored.as_chunks::<34>();
+    let (rows, values) = out.as_chunks_mut::<32>();
+    if blocks.len() != rows.len() || !bytes.is_empty() || !values.is_empty() {
+        return None;
+    }
+    for ([low, high, codes @ ..], row) in blocks.iter().zip(rows) {
+        let step = half_value(u16::from_le_bytes([*low, *high]));
+        for (value, &code) in row.iter_mut().zip(codes) {
+            *value = step * f32::from(code as i8);
+        }
+    }
+    Some(())
 }
 
 /// Whole `Q6_K` blocks: in each 256 low halves, 256 high pairs, 16 signed scales and one FP16 step. The registry walks

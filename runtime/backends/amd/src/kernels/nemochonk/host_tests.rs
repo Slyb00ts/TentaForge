@@ -419,6 +419,11 @@ fn a_stored_position_is_the_shared_cache_row() {
     assert!(IndexNorm::checked(gain, bad.to_vec()).is_err());
 }
 
+/// FP16 steps of a block: ordinary, subnormal, zero and the largest of either sign, and one that is no number.
+const STEPS: [u16; 8] = [
+    0x3800, 0xb8a7, 0x0001, 0x83ff, 0x0000, 0x8000, 0x7bff, 0x7e00,
+];
+
 /// The rows the host decodes, against the layouts of their GGUF types.
 #[test]
 fn stored_rows_decode_to_their_values() {
@@ -457,6 +462,23 @@ fn stored_rows_decode_to_their_values() {
     decoder(8).decode(&block, &mut out).unwrap();
     assert!(same(&out, &codes.map(|code| f32::from(code) * 0.5)));
     assert!(decoder(8).decode(&block[1..], &mut out).is_none());
+    // Every code has the registry's bits under any step.
+    let registered = Blocks::of("gguf-q8-0", 32, 34).unwrap();
+    for step in STEPS {
+        for codes in 0..8u8 {
+            block[..2].copy_from_slice(&step.to_le_bytes());
+            for (byte, i) in block[2..].iter_mut().zip(0..32) {
+                *byte = codes * 32 + i;
+            }
+            let number = decoder(8).decode(&block, &mut out).is_some();
+            assert_eq!(number, step != 0x7e00);
+            if number {
+                let mut want = [0.; 32];
+                registered.decode(&block, &mut want).unwrap();
+                assert!(same(&out, &want), "step {step:#x}");
+            }
+        }
+    }
     // Q6_K: 128 bytes of low bits, 64 of high ones, 16 signed scales and an FP16 one, two blocks of it.
     let mut noise = Noise(0x6b);
     let mut stored = (0..420).map(|_| noise.next() as u8).collect::<Vec<_>>();
@@ -476,9 +498,7 @@ fn stored_rows_decode_to_their_values() {
     assert!(out == want, "a sign of zero may differ, a value may not");
     // The registry has the signs as well, under steps that are negative, subnormal, zero or no number.
     let registered = Blocks::of("gguf-q6-k", 256, 210).unwrap();
-    for step in [
-        0x3800, 0xb8a7, 0x0001, 0x83ff, 0x0000, 0x8000, 0x7bff, 0x7e00,
-    ] {
+    for step in STEPS {
         for block in stored.as_chunks_mut::<210>().0.iter_mut() {
             block[208..].copy_from_slice(&u16::to_le_bytes(step));
         }
@@ -547,6 +567,30 @@ fn a_tensor_name_gives_its_layer_and_key() {
 
 /// A file of the target's shapes: the experts in two types, everything else in a third.
 fn made_directory() -> Directory {
+    directory_of(|name| {
+        if name.ends_with("ffn_up_exps.weight") {
+            39
+        } else if name.ends_with("ffn_down_exps.weight") {
+            21
+        } else {
+            14
+        }
+    })
+}
+
+/// The types of the MXFP4 release: its experts and routers aside, every matrix is `Q8_0`.
+fn mxfp4_release(name: &str) -> u32 {
+    if name.ends_with("_exps.weight") {
+        39
+    } else if name.ends_with("ffn_gate_inp.weight") {
+        0
+    } else {
+        8
+    }
+}
+
+/// A file of the target's shapes whose matrices have the types `code` gives their names.
+fn directory_of(code: impl Fn(&str) -> u32) -> Directory {
     let stored = |code: u32, rows: usize, columns: usize| {
         let storage = TileStorage::of(code).unwrap();
         PlacedTensor {
@@ -564,22 +608,19 @@ fn made_directory() -> Directory {
         .unwrap()
         .into_iter()
         .map(|(name, rows, columns)| {
-            let code = if name.ends_with("ffn_up_exps.weight") {
-                39
-            } else if name.ends_with("ffn_down_exps.weight") {
-                21
-            } else {
-                14
-            };
-            (name, stored(code, rows, columns))
+            let matrix = stored(code(&name), rows, columns);
+            (name, matrix)
         });
     let recurrent = (0..NANO.layers)
         .filter(|&layer| nemochonk_branches(layer).is_some_and(|(sparse, _)| !sparse))
         .flat_map(|layer| {
-            [TAPS, GAIN].map(|(key, rows, columns)| {
+            let decays = named(layer, "ssm_alpha.weight");
+            let alpha = stored(code(&decays), DECAYS, STREAM_WORDS);
+            let others = [TAPS, GAIN].map(|(key, rows, columns)| {
                 let name = named(layer, &format!("{key}.weight"));
                 (name, stored(0, rows, columns))
-            })
+            });
+            others.into_iter().chain([(decays, alpha)])
         });
     let vector = ("output_norm.weight".to_owned(), stored(0, 1, STREAM_WORDS));
     Directory::made(made.chain(recurrent).chain([vector]))
@@ -595,6 +636,7 @@ fn cache_plan() -> [PrecisionRoleRepr; 2] {
 pub(crate) fn made_quote(positions: usize) -> NemochonkQuote {
     let (directory, plan, arena) = (made_directory(), cache_plan(), vec![1 << 30, 3 << 28]);
     let seat = NemochonkSeat {
+        units: false,
         positions,
         requested: &plan,
         effective: &plan,
@@ -618,6 +660,7 @@ pub(crate) fn made_quote(positions: usize) -> NemochonkQuote {
 fn a_start_is_admitted_at_its_price_and_not_below_it() {
     let (directory, plan) = (made_directory(), cache_plan());
     let seat = |positions: usize| NemochonkSeat {
+        units: false,
         positions,
         requested: &plan,
         effective: &plan,
@@ -686,6 +729,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
     let seat = NemochonkSeat {
+        units: false,
         positions: 64,
         requested: &half,
         effective: &half,
@@ -699,6 +743,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
 fn the_recurrent_heads_go_where_there_is_room() {
     let (directory, plan) = (made_directory(), cache_plan());
     let seat = NemochonkSeat {
+        units: false,
         positions: SEAT_POSITIONS,
         requested: &plan,
         effective: &plan,
@@ -766,11 +811,60 @@ fn the_recurrent_heads_go_where_there_is_room() {
     assert_eq!(placed(&[alone[0] - 1, shared[1] - 1], 2), None);
 }
 
+/// The prompt goes to the matrix units where it is asked to, the file's types have a product there and both cards have
+/// the room. Everywhere else the start is the one of the exact products.
+#[test]
+fn a_prompt_goes_to_the_units_where_they_take_the_file() {
+    let (release, plan) = (directory_of(mxfp4_release), cache_plan());
+    let seat = |units: bool| NemochonkSeat {
+        units,
+        positions: SEAT_POSITIONS,
+        requested: &plan,
+        effective: &plan,
+    };
+    let arena = [1 << 30, 3 << 28];
+    let ample = [u64::MAX; 2];
+    let admitted = |directory: &Directory, asked: bool, cards: &[u64], most: usize| {
+        let allowance = NemochonkAllowance {
+            cards: cards.to_vec(),
+            weights: None,
+            host: u64::MAX,
+        };
+        Price::admitted(directory, &arena, &seat(asked), &allowance, most).unwrap()
+    };
+    assert!(release.takes_units().unwrap());
+    let (exact, coded) = (
+        admitted(&release, false, &ample, 2),
+        admitted(&release, true, &ample, 2),
+    );
+    assert!(!exact.units() && coded.units() && coded.host > exact.host);
+    assert!(coded.cards.iter().all(|card| card.units > 0));
+    // They start at their price, and a byte below it on either card the exact products do.
+    let least = Price::of(&release, &arena, &seat(true), 2).unwrap();
+    let least = least.with_units().unwrap();
+    let least = [0, 1].map(|rank| least.cards[rank].total().unwrap());
+    assert!(admitted(&release, true, &least, 2).units());
+    for rank in 0..2 {
+        let mut cards = least;
+        cards[rank] -= 1;
+        assert!(!admitted(&release, true, &cards, 2).units());
+    }
+    // One card, heads on one card, and a matrix no unit takes.
+    assert!(!admitted(&release, true, &ample, 1).units());
+    assert!(!made_directory().takes_units().unwrap());
+    for odd in ["blk.3.attn_output.weight", "blk.9.ffn_down_exps.weight"] {
+        let other = directory_of(|name| if name == odd { 14 } else { mxfp4_release(name) });
+        assert!(!other.takes_units().unwrap(), "{odd}");
+        assert!(!admitted(&other, true, &ample, 2).units());
+    }
+}
+
 /// The second card's rows of the readout lie behind its other copies, and a lone card keeps the whole matrix.
 #[test]
 fn a_shared_readout_moves_no_other_copy() {
     let (directory, plan) = (made_directory(), cache_plan());
     let seat = NemochonkSeat {
+        units: false,
         positions: SEAT_POSITIONS,
         requested: &plan,
         effective: &plan,
@@ -882,6 +976,7 @@ fn cold_host_refusal_does_not_start_workers() {
     use tenta_cpu_simd::WorkerPool;
     let (directory, plan) = (made_directory(), cache_plan());
     let seat = NemochonkSeat {
+        units: false,
         positions: SEAT_POSITIONS,
         requested: &plan,
         effective: &plan,

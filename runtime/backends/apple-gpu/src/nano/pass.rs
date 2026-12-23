@@ -16,8 +16,8 @@ use crate::device::{
 use crate::error::MetalError;
 use crate::kernels::NanoDelta;
 use crate::nano_price::{
-    BLOCKS, EXPERTS, INDEX, INDEX_SIDES, LIMIT, MODEL_WIDTH, RECURRENT_HEADS, ROUTE_PICKS, ROWS,
-    SIDE_WIDTH, SIDES, VOCABULARY, slot,
+    BLOCKS, EXPERTS, INDEX, INDEX_SIDES, LIMIT, MODEL_WIDTH, RECURRENT_HEADS, ROUTE_PICKS,
+    SIDE_WIDTH, SIDES, STREAMS, VOCABULARY, slot,
 };
 use crate::refusal::AppleRefusal;
 
@@ -41,16 +41,16 @@ const OPERATIONS: [&str; 5] = [
     "feed-forward read",
     "feed-forward write",
 ];
-const ATTENTION_READ: usize = 0;
-const EXPERT_READ: usize = 1;
-const ATTENTION_WRITE: usize = 2;
-const FEED_READ: usize = 3;
-const FEED_WRITE: usize = 4;
+pub(super) const ATTENTION_READ: usize = 0;
+pub(super) const EXPERT_READ: usize = 1;
+pub(super) const ATTENTION_WRITE: usize = 2;
+pub(super) const FEED_READ: usize = 3;
+pub(super) const FEED_WRITE: usize = 4;
 
 /// Fewer rows than this would leave host threads idle, so each one's pairs of heads are attended for apart.
 const FEW: usize = 8;
 
-const fn site(block: usize, operation: usize) -> u32 {
+pub(super) const fn site(block: usize, operation: usize) -> u32 {
     (block * 8 + operation) as u32
 }
 
@@ -91,8 +91,8 @@ pub(super) struct Parts {
 /// What a pass reads and writes of its seat: a matrix and a convolution history for every recurrent block, and its
 /// positions' extents.
 pub(super) struct NanoHeld<'a> {
-    pub(super) state: &'a mut [[MetalBuffer; 2]],
-    pub(super) extents: &'a mut [MetalBuffer],
+    pub(super) state: &'a mut Vec<[MetalBuffer; 2]>,
+    pub(super) extents: &'a mut Vec<MetalBuffer>,
 }
 
 /// The rows of one pass: `rows` of them behind `base` positions, and whether the last one's logits are asked for.
@@ -273,7 +273,9 @@ impl<'s> Pass<'s> {
         let gain = reading.gain.view(self.arena)?;
         self.place(beside, move |loan| {
             let ([streams], out) = loan.slots([slot::STREAMS], [out, slot::STATUS])?;
-            parts.rows.read(rows, streams, reading.mix, gain, site, out)
+            parts
+                .rows
+                .read(rows, streams, reading.mix, gain, site, out, None)
         })
     }
 
@@ -338,7 +340,7 @@ impl<'s> Pass<'s> {
         })?;
         self.place(false, move |loan| {
             let (inputs, [out]) = loan.slots([slot::CORRECTED, slot::GATE], [slot::GATED])?;
-            parts.rows.gate(rows, inputs, norm, out)
+            parts.rows.gate(rows, inputs, norm, out, None)
         })?;
         self.product(false, own.output, [slot::GATED, slot::UPDATE], false)
     }
@@ -522,15 +524,27 @@ pub(super) fn run(
     crew: &impl Crew,
 ) -> Result<f64, Stop> {
     let end = asked.base + asked.rows;
-    if !(1..=ROWS).contains(&asked.rows)
+    if asked.rows == 0
         || room.len() != slot::COUNT
+        || room[slot::STREAMS].byte_len() < asked.rows * STREAMS * MODEL_WIDTH * 4
         || held.extents.len() < crate::nano_price::extents(end)
     {
         return Err(Stop::Refused(AppleRefusal::OutOfRange));
     }
-    room[slot::STATUS].write(&CLEAN.to_le_bytes())?;
-    let ended = walk(device, parts, arena, room, held, asked, crew);
-    let word = room[slot::STATUS].as_bytes().first_chunk::<4>();
+    watched(room, slot::STATUS, |room| {
+        walk(device, parts, arena, room, held, asked, crew)
+    })
+}
+
+/// **Runs `pass` with the word at slot `status` clean**, and reads there the first of its sites that was not finite.
+pub(super) fn watched(
+    room: &mut [MetalBuffer],
+    status: usize,
+    pass: impl FnOnce(&mut [MetalBuffer]) -> Result<f64, Stop>,
+) -> Result<f64, Stop> {
+    room[status].write(&CLEAN.to_le_bytes())?;
+    let ended = pass(room);
+    let word = room[status].as_bytes().first_chunk::<4>();
     let first = word.map(|&word| u32::from_le_bytes(word));
     let first = first.filter(|&word| word != CLEAN).map(named);
     match (ended, first) {

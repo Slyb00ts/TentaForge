@@ -16195,6 +16195,24 @@ fn nemochonk_nano_mxfp4_answers_its_oracle() {
 }
 
 #[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
+fn nemochonk_nano_mxfp4_prompts_on_the_matrix_units_have_one_rows_bits() {
+    nemochonk_group31::mxfp4_prompts_on_the_matrix_units();
+}
+
+#[test]
+#[ignore = "a clock: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
+fn nemochonk_nano_mxfp4_prompt_clock() {
+    nemochonk_group31::mxfp4_prompt_clock(false);
+}
+
+#[test]
+#[ignore = "a profile: opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file; run it alone"]
+fn nemochonk_nano_mxfp4_prompt_profile_by_kernel() {
+    nemochonk_group31::mxfp4_prompt_clock(true);
+}
+
+#[test]
 #[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano UD-Q4_K_XL pair through the plugin's words"]
 fn nemochonk_nano_q4_k_xl_answers_its_oracle() {
     nemochonk_group31::q4_k_xl_against_its_oracle();

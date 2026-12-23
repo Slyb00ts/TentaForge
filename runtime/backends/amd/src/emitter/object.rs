@@ -194,15 +194,19 @@ use super::{
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
     mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program,
-    nano_expert_tiles_program, nano_index_program, nano_partial_program, nano_product_program,
-    nano_product_tiles_program, nano_wide_tiles_program, nucleus_sampling_program,
-    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
-    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
-    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
-    phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
-    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
-    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
-    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
+    nano_expert_tiles_program, nano_index_program, nano_int8_mxfp4_program,
+    nano_int8_mxfp4_up_program, nano_int8_q8_program, nano_int8_q8_up_program,
+    nano_int8_quantize_program, nano_partial_program, nano_product_program,
+    nano_product_tiles_program, nano_rows_attend_program, nano_rows_combine_program,
+    nano_rows_fold_program, nano_rows_mix_program, nano_rows_visit_program,
+    nano_wide_tiles_program, nucleus_sampling_program, nvfp4_gemm_f16_program,
+    nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program,
+    nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program, phase_conv_causal_program,
+    phase_elementwise_program, phase_exchange_flags_program, phase_moe_route_e256_shared_program,
+    phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
+    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
+    phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
+    prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t128_program,
     q4_0_w4a8_t256_program, q4_decode_program, q4_gemm_f16_experts_glu_program,
@@ -2676,6 +2680,36 @@ pub(super) fn build_nano_expert_tiles(emitter: Emitter) -> Result<NativeModule, 
 }
 pub(super) fn build_nano_wide_tiles(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_wide_tiles_spec())
+}
+pub(super) fn build_nano_int8_quantize(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int8_quantize_spec())
+}
+pub(super) fn build_nano_int8_q8(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int8_q8_spec())
+}
+pub(super) fn build_nano_int8_q8_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int8_q8_up_spec())
+}
+pub(super) fn build_nano_int8_mxfp4(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int8_mxfp4_spec())
+}
+pub(super) fn build_nano_int8_mxfp4_up(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int8_mxfp4_up_spec())
+}
+pub(super) fn build_nano_rows_visit(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_rows_visit_spec())
+}
+pub(super) fn build_nano_rows_combine(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_rows_combine_spec())
+}
+pub(super) fn build_nano_rows_mix(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_rows_mix_spec())
+}
+pub(super) fn build_nano_rows_attend(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_rows_attend_spec())
+}
+pub(super) fn build_nano_rows_fold(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_rows_fold_spec())
 }
 
 pub(super) fn build_delta_rule(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -6914,13 +6948,13 @@ fn conv_causal_spec() -> ModuleSpec {
 fn nano_delta_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanogdp1");
-    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
+    source_bytes[16..18].copy_from_slice(&256_u16.to_le_bytes());
     source_bytes[18..20].copy_from_slice(&40_u16.to_le_bytes());
     ModuleSpec {
         instruction_set_version: "gfx1201-nano-delta-v1",
         kernel_abi_version: 1,
         kernarg_bytes: 40,
-        compute_pgm_rsrc1: 0xe00c_0002,
+        compute_pgm_rsrc1: 0xe00c_000f,
         source_bytes,
         program: nano_delta_program().to_vec(),
     }
@@ -7015,6 +7049,92 @@ fn nano_wide_tiles_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0011,
         source_bytes,
         program: nano_wide_tiles_program().to_vec(),
+    }
+}
+/// What the programs of the Nano prompt block share: 32 lanes and 80 argument bytes. Each states its own registers.
+fn nano_block_spec(instruction_set_version: &'static str, name: &[u8; 16]) -> ModuleSpec {
+    let mut source_bytes = [0; 24];
+    source_bytes[..16].copy_from_slice(name);
+    source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
+    source_bytes[18..20].copy_from_slice(&80_u16.to_le_bytes());
+    ModuleSpec {
+        instruction_set_version,
+        kernel_abi_version: 1,
+        kernarg_bytes: 80,
+        compute_pgm_rsrc1: 0,
+        source_bytes,
+        program: Vec::new(),
+    }
+}
+fn nano_int8_quantize_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0017,
+        program: nano_int8_quantize_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int8-quantize-v1", b"gfx1201-nanoi8qz")
+    }
+}
+fn nano_int8_q8_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001c,
+        program: nano_int8_q8_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int8-q8-v1", b"gfx1201-nanoi8q8")
+    }
+}
+fn nano_int8_q8_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001c,
+        program: nano_int8_q8_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int8-q8-up-v1", b"gfx1201-nanoi8qu")
+    }
+}
+fn nano_int8_mxfp4_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001c,
+        program: nano_int8_mxfp4_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int8-mxfp4-v1", b"gfx1201-nanoi8mx")
+    }
+}
+fn nano_int8_mxfp4_up_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001c,
+        program: nano_int8_mxfp4_up_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int8-mxfp4-up-v1", b"gfx1201-nanoi8mu")
+    }
+}
+fn nano_rows_visit_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001d,
+        program: nano_rows_visit_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-rows-visit-v1", b"gfx1201-nanorwvi")
+    }
+}
+fn nano_rows_combine_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001b,
+        program: nano_rows_combine_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-rows-combine-v1", b"gfx1201-nanorwco")
+    }
+}
+fn nano_rows_mix_spec() -> ModuleSpec {
+    ModuleSpec {
+        // Subnormals are flushed, as every convolution of this backend does.
+        compute_pgm_rsrc1: 0xe00c_0016,
+        program: nano_rows_mix_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-rows-mix-v1", b"gfx1201-nanorwmi")
+    }
+}
+fn nano_rows_attend_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001a,
+        program: nano_rows_attend_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-rows-attend-v1", b"gfx1201-nanorwat")
+    }
+}
+fn nano_rows_fold_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0007,
+        program: nano_rows_fold_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-rows-fold-v1", b"gfx1201-nanorwfo")
     }
 }
 
@@ -8764,6 +8884,16 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-product-tiles-v1" => Ok(nano_product_tiles_spec()),
         "gfx1201-nano-expert-tiles-v1" => Ok(nano_expert_tiles_spec()),
         "gfx1201-nano-wide-tiles-v1" => Ok(nano_wide_tiles_spec()),
+        "gfx1201-nano-int8-quantize-v1" => Ok(nano_int8_quantize_spec()),
+        "gfx1201-nano-int8-q8-v1" => Ok(nano_int8_q8_spec()),
+        "gfx1201-nano-int8-q8-up-v1" => Ok(nano_int8_q8_up_spec()),
+        "gfx1201-nano-int8-mxfp4-v1" => Ok(nano_int8_mxfp4_spec()),
+        "gfx1201-nano-int8-mxfp4-up-v1" => Ok(nano_int8_mxfp4_up_spec()),
+        "gfx1201-nano-rows-visit-v1" => Ok(nano_rows_visit_spec()),
+        "gfx1201-nano-rows-combine-v1" => Ok(nano_rows_combine_spec()),
+        "gfx1201-nano-rows-mix-v1" => Ok(nano_rows_mix_spec()),
+        "gfx1201-nano-rows-attend-v1" => Ok(nano_rows_attend_spec()),
+        "gfx1201-nano-rows-fold-v1" => Ok(nano_rows_fold_spec()),
         "gfx1201-delta-rule-v1" => Ok(delta_rule_spec()),
         "gfx1201-delta-rule-sigmoid-v1" => Ok(delta_rule_sigmoid_spec()),
         "gfx1201-delta-rule-f16-v1" => Ok(delta_rule_f16_spec()),

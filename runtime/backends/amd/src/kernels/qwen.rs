@@ -32,7 +32,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 277] = [
+pub const COMPARED_ELSEWHERE: [&str; 287] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // examples/nano-product.rs exercises the four Nano matrix formats.
@@ -43,6 +43,18 @@ pub const COMPARED_ELSEWHERE: [&str; 277] = [
     "NanoExpertTiles",
     // TF-P02-142 amd448: the same test, for Q6_K and Q8_0.
     "NanoWideTiles",
+    // `kernels::nemochonk::matrix_device_tests` holds each to the host's `Q8B32` definition bit for bit.
+    "NanoInt8Quantize",
+    "NanoInt8Q8",
+    "NanoInt8Q8Up",
+    "NanoInt8Mxfp4",
+    "NanoInt8Mxfp4Up",
+    // `kernels::nemochonk::rows_device_tests` holds each to the host's rows bit for bit.
+    "NanoRowsVisit",
+    "NanoRowsCombine",
+    "NanoRowsMix",
+    "NanoRowsAttend",
+    "NanoRowsFold",
     // The separate Nano attention probe checks both cache formats and invalid positions.
     "NanoPartial",
     // TF-P02-142 sparse/amd.rs compares each visible score and a poisoned tail.
@@ -1712,17 +1724,20 @@ impl DispatchRunner {
     /// [`Self::submit`]; a turn after the plan's last dispatch is refused there (the last dispatch
     /// carries the completion signal, and nothing would read what the host wrote).
     ///
+    /// A signal of zero is none: a turn that only says where the queue is has no `done`, and one that only waits has no
+    /// `posted`. A turn's signals may also be another card's. Several turns behind one dispatch follow each other.
+    ///
     /// # Errors
     ///
-    /// A signal address that is not eight-byte aligned, or a turn not after the previous one.
+    /// A signal address that is not eight-byte aligned, or a turn before the previous one.
     pub fn turn_to_host_after(&mut self, after: usize, posted: u64, done: u64) -> io::Result<()> {
         if !posted.is_multiple_of(8)
             || !done.is_multiple_of(8)
-            || self.turns.last().is_some_and(|turn| turn.after >= after)
+            || self.turns.last().is_some_and(|turn| turn.after > after)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a turn to the host names aligned signals, after the previous turn",
+                "a turn to the host names aligned signals, not before the previous turn",
             ));
         }
         self.turns.push(HostTurn {
@@ -2183,8 +2198,15 @@ impl DispatchRunner {
                 self.note_stamp(dispatch);
             }
             while let Some(turn) = turns.get(next_turn).filter(|turn| turn.after == index) {
+                // A stamp in front of a wait prices it apart from the dispatches before it.
+                if stamping && turn.done != 0 {
+                    self.publish_stamp(0)?;
+                }
                 for barrier in turn.packets()? {
                     submitted = self.queue.publish_barrier_deferred(barrier)?;
+                }
+                if let (true, Some(stamps)) = (stamping && turn.done != 0, self.stamps.as_mut()) {
+                    stamps.note_gate();
                 }
                 next_turn += 1;
             }
@@ -2696,7 +2718,7 @@ impl DispatchRunner {
                 "a turn to the host after a plan's last dispatch",
             ));
         }
-        let mut next_turn = 0usize;
+        let (mut next_turn, mut turn_packets) = (0usize, 0u64);
         let mut submitted = 0u64;
         // Diagnostic (`--diagnostics gpu-stamps`): a stamp after the gate, before every dispatch that waits
         // and after the last, which then carries the completion signal.
@@ -2761,8 +2783,16 @@ impl DispatchRunner {
                 self.note_stamp(dispatch);
             }
             while let Some(turn) = turns.get(next_turn).filter(|turn| turn.after == index) {
+                // A stamp in front of a wait prices it apart from the dispatches before it.
+                if stamping && turn.done != 0 {
+                    self.publish_stamp(0)?;
+                }
                 for barrier in turn.packets()? {
                     submitted = self.queue.publish_barrier_deferred(barrier)?;
+                    turn_packets += 1;
+                }
+                if let (true, Some(stamps)) = (stamping && turn.done != 0, self.stamps.as_mut()) {
+                    stamps.note_gate();
                 }
                 next_turn += 1;
             }
@@ -2801,7 +2831,7 @@ impl DispatchRunner {
             index: submitted,
             handed,
             started,
-            turn_packets: 2 * turns.len() as u64,
+            turn_packets,
         })
     }
 
@@ -2894,17 +2924,20 @@ struct HostTurn {
 }
 
 impl HostTurn {
-    /// The turn's two barrier packets: the posted barrier (no dependency, released at system scope,
-    /// its barrier bit holding it behind every earlier packet), then the done gate (one dependency,
+    /// The turn's barrier packets, one for each signal it names: the posted barrier (no dependency, released at
+    /// system scope, its barrier bit holding it behind every earlier packet), then the done gate (one dependency,
     /// acquired at system scope).
-    fn packets(self) -> io::Result<[BarrierAndPacket; 2]> {
-        let invalid = |error| io::Error::other(format!("invalid turn packet: {error:?}"));
-        Ok([
-            BarrierAndPacket::new(&[], self.posted, FenceScope::None, FenceScope::System)
-                .map_err(invalid)?,
-            BarrierAndPacket::new(&[self.done], 0, FenceScope::System, FenceScope::None)
-                .map_err(invalid)?,
-        ])
+    fn packets(self) -> io::Result<impl Iterator<Item = BarrierAndPacket>> {
+        let packet = |signal: u64, depends: &[u64], posts: u64, scopes: [FenceScope; 2]| {
+            (signal != 0)
+                .then(|| BarrierAndPacket::new(depends, posts, scopes[0], scopes[1]))
+                .transpose()
+                .map_err(|error| io::Error::other(format!("invalid turn packet: {error:?}")))
+        };
+        let (none, system) = (FenceScope::None, FenceScope::System);
+        let posted = packet(self.posted, &[], self.posted, [none, system])?;
+        let done = packet(self.done, &[self.done], 0, [system, none])?;
+        Ok(posted.into_iter().chain(done))
     }
 }
 

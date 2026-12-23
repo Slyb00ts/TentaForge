@@ -4,8 +4,10 @@
 // Example: let mut target = upload.finish()?; let logits = target.prompt_block(&tokens, true)?;
 // =============================================================================
 
+use super::block::{ExpertBank, UNIT_ROWS, UnitLayer, VISIT_STRIDE, VISITS, VisitPlace};
 use super::decode::{self, Cards, Desk, Lone, Model};
 use super::host::{self, Decays, IndexNorm, Landed, StoredRowDecoder, Team};
+use super::lead::{UnitRoom, Units};
 use super::plan::{
     self, BlockBuffers, DECAYS, HEAD_BANDS, HEAD_WORDS, HeadPlanes, ProductMatrix, ProductPair,
     RECURRENT_MATRICES, RecurrentHome, Sheet, SparseHome, Stages, TILE_TOKENS,
@@ -15,9 +17,10 @@ use super::price::{
     PlacedTensor, READOUT, ROUTED_MATRICES, SHARED_PAIR, SPARSE_MATRICES, TAPS, copy_end,
     mapped_bytes, named, residual_vectors,
 };
+use super::rows::VISIT_WORDS;
 use super::{
-    BLOCK_ROWS, LATENT_WORDS, NANO, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS, malformed, other,
-    refused,
+    BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, SEAT_POSITIONS, STREAM_WORDS,
+    malformed, other, refused,
 };
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::{DispatchRunner, SubmittedPlan};
@@ -41,7 +44,7 @@ use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, slice_positions};
 const SENT_WORDS: usize = TILE_TOKENS * STREAM_WORDS;
 
 /// One card of the target. Each buffer has the size of its price.
-struct Card {
+pub(super) struct PairCard {
     /// The heads of the recurrent layers it steps.
     heads: Range<usize>,
     /// The rows of the readout it takes in a one-token step, from its copy.
@@ -59,7 +62,7 @@ struct Card {
     sparse: Option<[MemoryBuffer; 3]>,
     /// The recurrent planes, state matrices and past rows of the card's heads, where it has any.
     recurrence: Option<[MemoryBuffer; 3]>,
-    runner: DispatchRunner,
+    pub(super) runner: DispatchRunner,
     /// The plan a one-token step has in flight.
     flight: Option<SubmittedPlan>,
 }
@@ -76,12 +79,16 @@ fn priced(
     Ok(buffer)
 }
 
-impl Card {
+impl PairCard {
     /// The prompt and decode paths share a queue. Poll both so a prompt
     /// does not immediately sleep on an event left by a previous step.
     /// The normal wait still checks retirement, handles faults and drains
     /// the pending plan on every exit, including a failed signal read.
-    fn finish_plan(&mut self, ticket: &SubmittedPlan, plan: &[Dispatch]) -> io::Result<()> {
+    pub(super) fn finish_plan(
+        &mut self,
+        ticket: &SubmittedPlan,
+        plan: &[Dispatch],
+    ) -> io::Result<()> {
         let start = std::time::Instant::now();
         let observed = loop {
             match self.runner.deferred_done(ticket) {
@@ -204,6 +211,19 @@ impl Card {
         values.write(local * 256, &codes[256..512])?;
         index.write(local * 128, &codes[512..])
     }
+    /// [`Self::store`] for consecutive rows from `local`. No packet in flight reads them.
+    pub(super) fn store_run(&mut self, local: usize, codes: &[[u8; 640]]) -> io::Result<()> {
+        let Some([keys, values, index]) = &mut self.sparse else {
+            return Err(refused("a position on no card"));
+        };
+        let part = |run: Range<usize>| {
+            let rows = codes.iter().flat_map(|row| &row[run.clone()]);
+            rows.copied().collect::<Vec<u8>>()
+        };
+        keys.write(local * 256, &part(0..256))?;
+        values.write(local * 256, &part(256..512))?;
+        index.write(local * 128, &part(512..640))
+    }
     /// Writes each row's exponents of the card's heads. A launch that reads no rate may run.
     fn write_exponents(&mut self, exponents: &[[f32; DECAYS]]) -> io::Result<()> {
         let rates = HeadPlanes::of(&self.heads).rates;
@@ -286,9 +306,11 @@ fn located(
 
 /// The destinations of a load.
 struct Arenas {
-    cards: Vec<Card>,
+    cards: Vec<PairCard>,
     /// Each card's copies.
     twins: Vec<Vec<Twin>>,
+    /// The planes of the blocks on the matrix units, where they are priced.
+    room: Option<UnitRoom>,
     fault: Fault,
 }
 
@@ -395,11 +417,19 @@ impl NemochonkUpload {
             let cards = cards
                 .into_iter()
                 .zip(price.cards.iter().zip(seats))
-                .map(|(runner, (card, &seat))| Card::open(runner, card, price.results, seat))
+                .map(|(runner, (card, &seat))| PairCard::open(runner, card, price.results, seat))
                 .collect::<io::Result<Vec<_>>>()?;
+            let room = match cards.as_slice() {
+                [first, second] if price.units() => Some(UnitRoom::open(
+                    [&first.runner, &second.runner],
+                    [first.heads.clone(), second.heads.clone()],
+                )?),
+                _ => None,
+            };
             Ok(Arenas {
                 cards,
                 twins,
+                room,
                 fault: Arc::clone(&fault),
             })
         };
@@ -449,7 +479,10 @@ impl NemochonkUpload {
     ///
     /// Missing chunks, a malformed vector, or a card's refusal.
     pub(crate) fn finish(self) -> io::Result<NemochonkTarget> {
-        let (layout, Arenas { cards, twins, .. }) = self.receiver.finish().map_err(malformed)?;
+        let (layout, arenas) = self.receiver.finish().map_err(malformed)?;
+        let Arenas {
+            cards, twins, room, ..
+        } = arenas;
         let mut grid = Grid { cards };
         let vectors = grid.vectors(&layout, &self.directory)?;
         let decays = grid.decays(&layout, &self.directory, &vectors)?;
@@ -462,14 +495,16 @@ impl NemochonkUpload {
             positions: self.positions,
         };
         let layers = binder.layers(decays)?;
+        let units = room.map(|room| binder.units(room, &layers)).transpose()?;
         let (name, rows, columns) = READOUT;
         let output = binder.matrix(name, rows, columns)?;
         let readout = binder.readout()?;
         let embedding = binder.embedding()?;
-        let desks = grid.cards.iter().map(Card::desk).collect();
+        let desks = grid.cards.iter().map(PairCard::desk).collect();
         let lone = Lone::of(&layers, desks, &readout)?;
         Ok(NemochonkTarget {
             grid,
+            units,
             layers,
             lone,
             vectors,
@@ -566,7 +601,7 @@ pub(super) struct EmbeddingRows {
 
 /// What the layers are bound from, once the weights lie on their cards.
 struct Binder<'a> {
-    cards: &'a [Card],
+    cards: &'a [PairCard],
     layout: &'a NanoRankLayout,
     directory: &'a Directory,
     twins: &'a [Vec<Twin>],
@@ -575,7 +610,7 @@ struct Binder<'a> {
 }
 
 impl Binder<'_> {
-    fn card(&self, rank: usize) -> io::Result<&Card> {
+    fn card(&self, rank: usize) -> io::Result<&PairCard> {
         self.cards
             .get(rank)
             .ok_or_else(|| refused("a tensor on no card"))
@@ -900,6 +935,105 @@ impl Binder<'_> {
             .map(|(rank, run)| self.matrix_on(rank, name, (rows, columns), run))
             .collect()
     }
+    /// The blocks on the matrix units: what they read beside the layers goes to its place on the first card.
+    fn units(&self, mut room: UnitRoom, layers: &[TargetLayer]) -> io::Result<Units> {
+        let first = *room.first();
+        let mut end = first.constants + (VISITS * VISIT_STRIDE) as u64;
+        let mut gain = |room: &mut UnitRoom, words: &[f32]| {
+            let at = end;
+            room.write_words(0, at, words)?;
+            end += (words.len() * 4) as u64;
+            Ok::<_, io::Error>(at)
+        };
+        let hidden = |id: usize, key: &str| vector(self.vectors, id, key, STREAM_WORDS);
+        // What a branch reads: its coefficients and gain, and those of the experts' row beside an attention.
+        let mut reads = Vec::with_capacity(VISITS);
+        let mut units = Vec::with_capacity(layers.len());
+        for (id, layer) in layers.iter().enumerate() {
+            let routed = matches!(layer.forward, Forward::Routed(_));
+            let own = |key| vector(self.vectors, id, key, 3);
+            let shortcut = if routed {
+                let at = gain(&mut room, hidden(id, "ffn_pre_exp_norm.weight")?)?;
+                Some((own("hc_moe_read.weight")?, at))
+            } else {
+                None
+            };
+            let at = gain(&mut room, hidden(id, "attn_norm.weight")?)?;
+            reads.push(((own("hc_attn_read.weight")?, at), shortcut));
+            if !matches!(layer.forward, Forward::None) {
+                let at = gain(&mut room, hidden(id, "ffn_norm.weight")?)?;
+                reads.push(((own("hc_ffn_read.weight")?, at), None));
+            }
+            let (mut betas, mut decays) = (Vec::new(), None);
+            if matches!(layer.attention, TokenMixer::Recurrent(_)) {
+                let name = named(id, "ssm_alpha.weight");
+                let shape = (DECAYS, STREAM_WORDS);
+                decays = Some(self.matrix_on(0, &name, shape, 0..DECAYS)?);
+                let (key, rows, columns) = RECURRENT_MATRICES[3];
+                let name = named(id, &format!("{key}.weight"));
+                let (bands, width) = HEAD_BANDS[3];
+                for card in self.cards {
+                    let runs = plan::head_runs(bands, width, &card.heads).into_iter();
+                    let runs = runs.map(|run| self.matrix_on(0, &name, (rows, columns), run));
+                    betas.push(runs.collect::<io::Result<Vec<_>>>()?);
+                }
+            }
+            units.push(match &layer.forward {
+                Forward::Routed(layer) => UnitLayer {
+                    betas,
+                    decays,
+                    gain: gain(&mut room, &layer.gain)?,
+                    banks: (0..PAIR_CARDS)
+                        .map(|rank| ExpertBank::of(rank, &layer.experts))
+                        .collect::<io::Result<_>>()?,
+                },
+                _ => UnitLayer {
+                    betas,
+                    decays,
+                    gain: 0,
+                    banks: Vec::new(),
+                },
+            });
+        }
+        let last = NANO.layers;
+        let at = gain(&mut room, hidden(last, "output_norm.weight")?)?;
+        reads.push((
+            (vector(self.vectors, last, "hc_head_read.weight", 3)?, at),
+            None,
+        ));
+        // The start adds nothing. Behind a branch the streams mix, and then the next branch reads them.
+        let mut changes = vec![None];
+        for (id, layer) in layers.iter().enumerate() {
+            changes.push(Some((id, "hc_attn_mix.weight", "hc_attn_write.weight")));
+            if !matches!(layer.forward, Forward::None) {
+                changes.push(Some((id, "hc_ffn_mix.weight", "hc_ffn_write.weight")));
+            }
+        }
+        if changes.len() != reads.len() || reads.len() > VISITS {
+            return Err(refused("branches and reads that do not pair up"));
+        }
+        let mut visits = Vec::with_capacity(reads.len());
+        for (change, ((read, gain), shortcut)) in changes.into_iter().zip(reads) {
+            let mut words = Vec::with_capacity(VISIT_WORDS);
+            match change {
+                Some((id, mix, write)) => {
+                    words.extend_from_slice(vector(self.vectors, id, mix, 9)?);
+                    words.extend_from_slice(vector(self.vectors, id, write, 3)?);
+                }
+                None => words.resize(12, 0.),
+            }
+            words.extend_from_slice(read);
+            words.extend_from_slice(shortcut.map_or(&[0.; 3], |(words, _)| words));
+            let constants = first.constants + (visits.len() * VISIT_STRIDE) as u64;
+            room.write_words(0, constants, &words)?;
+            visits.push(VisitPlace {
+                constants,
+                gain,
+                shortcut: shortcut.map(|(_, gain)| gain),
+            });
+        }
+        Units::of(room, units, visits, layers)
+    }
     fn embedding(&self) -> io::Result<EmbeddingRows> {
         let name = "token_embd.weight";
         let stored = self.directory.shaped(name, NANO.vocabulary, STREAM_WORDS)?;
@@ -983,17 +1117,17 @@ fn retained_rows_stay_inside_the_plan_after_a_short_cut() {
 
 /// The cards, in rank order. No launch is in flight between two calls.
 struct Grid {
-    cards: Vec<Card>,
+    cards: Vec<PairCard>,
 }
 
 impl Grid {
-    fn first(&mut self) -> io::Result<&mut Card> {
+    fn first(&mut self) -> io::Result<&mut PairCard> {
         self.cards
             .first_mut()
             .ok_or_else(|| refused("a target on no card"))
     }
 
-    fn card(&mut self, rank: usize) -> io::Result<&mut Card> {
+    fn card(&mut self, rank: usize) -> io::Result<&mut PairCard> {
         self.cards
             .get_mut(rank)
             .ok_or_else(|| refused("a rank without its card"))
@@ -1009,7 +1143,7 @@ impl Grid {
     fn launch_beside(
         &mut self,
         plans: &[(usize, Vec<Dispatch>)],
-        work: impl FnOnce(&mut [Card]) -> io::Result<()>,
+        work: impl FnOnce(&mut [PairCard]) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut outcome = Ok(());
         let mut pending = Vec::with_capacity(plans.len());
@@ -1055,7 +1189,7 @@ impl Grid {
             .cards
             .split_first_mut()
             .ok_or_else(|| refused("a target on no card"))?;
-        let Card { input, results, .. } = first;
+        let PairCard { input, results, .. } = first;
         let rows: &[f32] = results
             .f32_window_mut(0, words.end)?
             .get(words)
@@ -1328,7 +1462,7 @@ impl Grid {
             let own = share.rows.start * STREAM_WORDS..share.rows.end * STREAM_WORDS;
             card.write_rows(narrow.len(), &y[own])?;
         }
-        let buffers = self.cards.iter().map(Card::buffers).collect::<Vec<_>>();
+        let buffers = self.cards.iter().map(PairCard::buffers).collect::<Vec<_>>();
         let picks = plan::routed_picks(rows, &order, &shares, &layer.experts, &buffers)?;
         let mut plans = Vec::with_capacity(picks.len());
         for (rank, (card, picks)) in self.cards.iter_mut().zip(&picks).enumerate() {
@@ -1549,6 +1683,9 @@ impl RowOperators<io::Error> for Hands<'_> {
 /// A loaded target with one seat.
 pub(crate) struct NemochonkTarget {
     grid: Grid,
+    /// The prompt blocks on the integer matrix unit, where the plan asked for them. Without them a prompt runs the exact
+    /// products in the blocks the host leads.
+    units: Option<Units>,
     layers: Vec<TargetLayer>,
     /// The packets of a one-token step over those layers.
     lone: Lone,
@@ -1594,8 +1731,8 @@ impl NemochonkTarget {
         self.failed
     }
 
-    /// Consumes consecutive prompt tokens in blocks of up to 256 rows that end at multiples of 256. The answer is
-    /// the last token's vocabulary row where `last` asks for it. The seat's bits do not depend on how a prompt is
+    /// Consumes consecutive prompt tokens in blocks of up to 256 rows that end at multiples of 256, or of 1,024 on the
+    /// matrix units. The answer is the last token's vocabulary row where `last` asks for it. The seat's bits do not depend on how a prompt is
     /// cut between calls.
     ///
     /// # Errors
@@ -1608,7 +1745,17 @@ impl NemochonkTarget {
         tokens: &[u32],
         last: bool,
     ) -> io::Result<Option<Vec<f32>>> {
-        self.prompt_blocks_of(tokens, last, BLOCK_ROWS)
+        self.prompt_blocks_of(tokens, last, self.most_rows())
+    }
+
+    /// Whether a prompt runs on the integer matrix unit.
+    pub(crate) fn codes_prompt(&self) -> bool {
+        self.units.is_some()
+    }
+
+    /// The most rows of one block.
+    pub(crate) fn most_rows(&self) -> usize {
+        self.units.as_ref().map_or(BLOCK_ROWS, |_| UNIT_ROWS)
     }
 
     /// [`Self::prompt_block`] in blocks of at most `most` rows, which a test cuts smaller.
@@ -1622,10 +1769,12 @@ impl NemochonkTarget {
         let start = self.position;
         let end = start + tokens.len();
         let cuts = Some(most)
-            .filter(|&most| most <= BLOCK_ROWS)
+            .filter(|&most| most <= self.most_rows())
             .and_then(|most| prompt_cuts(start..end, most))
             .ok_or_else(|| refused("a block of no or too many rows"))?;
-        self.retained.reserve(tokens.len().min(most))?;
+        if self.units.is_none() {
+            self.retained.reserve(tokens.len().min(most))?;
+        }
         // A worker can unwind after a state write. Only a completed pass may reopen the seat.
         self.failed = true;
         let team = Team::lease();
@@ -1698,6 +1847,16 @@ impl NemochonkTarget {
     /// One block at the seat's position.
     fn block(&mut self, team: &Team, tokens: &[u32], last: bool) -> io::Result<Option<Vec<f32>>> {
         let embeddings = self.embedding.rows(team, &mut self.grid, tokens)?;
+        if let Some(units) = &mut self.units {
+            let seat = (self.position, self.positions);
+            let cards = &mut self.grid.cards;
+            let hidden = units.run(cards, team, &self.layers, seat, &embeddings)?;
+            if !last {
+                return Ok(None);
+            }
+            let [logits] = self.grid.project(team, &[self.output], &hidden)?;
+            return Ok(Some(logits.to_vec()));
+        }
         let rows = tokens.len();
         let vectors = &self.vectors;
         let mut hands = Hands {
@@ -1753,6 +1912,11 @@ impl NemochonkTarget {
 
 #[cfg(test)]
 impl NemochonkTarget {
+    /// Takes the blocks on the matrix units out, so prompts run the exact products, or puts them back.
+    pub(super) fn with_units(&mut self, units: Option<Units>) -> Option<Units> {
+        std::mem::replace(&mut self.units, units)
+    }
+
     /// How many cards step heads of the recurrent layers.
     pub(super) fn stepping(&self) -> usize {
         let cards = self.grid.cards.iter();

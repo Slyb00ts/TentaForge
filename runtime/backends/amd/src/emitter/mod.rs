@@ -336,9 +336,19 @@ mod mxfp4_w4a8_t256;
 mod nano_delta;
 mod nano_expert_tiles;
 mod nano_index;
+mod nano_int8_mxfp4;
+mod nano_int8_mxfp4_up;
+mod nano_int8_q8;
+mod nano_int8_q8_up;
+mod nano_int8_quantize;
 mod nano_partial;
 mod nano_product;
 mod nano_product_tiles;
+mod nano_rows_attend;
+mod nano_rows_combine;
+mod nano_rows_fold;
+mod nano_rows_mix;
+mod nano_rows_visit;
 mod nano_wide_tiles;
 mod nucleus_sampling;
 mod nvfp4_gemm_f16;
@@ -826,6 +836,16 @@ pub enum Instruction {
     NanoProductTilesProgram,
     NanoExpertTilesProgram,
     NanoWideTilesProgram,
+    NanoInt8QuantizeProgram,
+    NanoInt8Q8Program,
+    NanoInt8Q8UpProgram,
+    NanoInt8Mxfp4Program,
+    NanoInt8Mxfp4UpProgram,
+    NanoRowsVisitProgram,
+    NanoRowsCombineProgram,
+    NanoRowsMixProgram,
+    NanoRowsAttendProgram,
+    NanoRowsFoldProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
@@ -9335,6 +9355,46 @@ impl Emitter {
                 output.extend_from_slice(&nano_wide_tiles::program());
                 return Ok(());
             }
+            Instruction::NanoInt8QuantizeProgram => {
+                output.extend_from_slice(&nano_int8_quantize::program());
+                return Ok(());
+            }
+            Instruction::NanoInt8Q8Program => {
+                output.extend_from_slice(&nano_int8_q8::program());
+                return Ok(());
+            }
+            Instruction::NanoInt8Q8UpProgram => {
+                output.extend_from_slice(&nano_int8_q8_up::program());
+                return Ok(());
+            }
+            Instruction::NanoInt8Mxfp4Program => {
+                output.extend_from_slice(&nano_int8_mxfp4::program());
+                return Ok(());
+            }
+            Instruction::NanoInt8Mxfp4UpProgram => {
+                output.extend_from_slice(&nano_int8_mxfp4_up::program());
+                return Ok(());
+            }
+            Instruction::NanoRowsVisitProgram => {
+                output.extend_from_slice(&nano_rows_visit::program());
+                return Ok(());
+            }
+            Instruction::NanoRowsCombineProgram => {
+                output.extend_from_slice(&nano_rows_combine::program());
+                return Ok(());
+            }
+            Instruction::NanoRowsMixProgram => {
+                output.extend_from_slice(&nano_rows_mix::program());
+                return Ok(());
+            }
+            Instruction::NanoRowsAttendProgram => {
+                output.extend_from_slice(&nano_rows_attend::program());
+                return Ok(());
+            }
+            Instruction::NanoRowsFoldProgram => {
+                output.extend_from_slice(&nano_rows_fold::program());
+                return Ok(());
+            }
             Instruction::DeltaRuleProgram => {
                 output.extend_from_slice(&delta_rule::program());
                 return Ok(());
@@ -11585,6 +11645,36 @@ impl Emitter {
     pub fn emit_nano_wide_tiles(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_wide_tiles(self)
     }
+    pub fn emit_nano_int8_quantize(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_quantize(self)
+    }
+    pub fn emit_nano_int8_q8(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_q8(self)
+    }
+    pub fn emit_nano_int8_q8_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_q8_up(self)
+    }
+    pub fn emit_nano_int8_mxfp4(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_mxfp4(self)
+    }
+    pub fn emit_nano_int8_mxfp4_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int8_mxfp4_up(self)
+    }
+    pub fn emit_nano_rows_visit(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_rows_visit(self)
+    }
+    pub fn emit_nano_rows_combine(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_rows_combine(self)
+    }
+    pub fn emit_nano_rows_mix(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_rows_mix(self)
+    }
+    pub fn emit_nano_rows_attend(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_rows_attend(self)
+    }
+    pub fn emit_nano_rows_fold(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_rows_fold(self)
+    }
 
     pub fn emit_delta_rule(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_rule(self)
@@ -13472,6 +13562,36 @@ fn nano_expert_tiles_program() -> [Instruction; 1] {
 }
 fn nano_wide_tiles_program() -> [Instruction; 1] {
     [Instruction::NanoWideTilesProgram]
+}
+fn nano_int8_quantize_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8QuantizeProgram]
+}
+fn nano_int8_q8_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Q8Program]
+}
+fn nano_int8_q8_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Q8UpProgram]
+}
+fn nano_int8_mxfp4_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Mxfp4Program]
+}
+fn nano_int8_mxfp4_up_program() -> [Instruction; 1] {
+    [Instruction::NanoInt8Mxfp4UpProgram]
+}
+fn nano_rows_visit_program() -> [Instruction; 1] {
+    [Instruction::NanoRowsVisitProgram]
+}
+fn nano_rows_combine_program() -> [Instruction; 1] {
+    [Instruction::NanoRowsCombineProgram]
+}
+fn nano_rows_mix_program() -> [Instruction; 1] {
+    [Instruction::NanoRowsMixProgram]
+}
+fn nano_rows_attend_program() -> [Instruction; 1] {
+    [Instruction::NanoRowsAttendProgram]
+}
+fn nano_rows_fold_program() -> [Instruction; 1] {
+    [Instruction::NanoRowsFoldProgram]
 }
 
 fn delta_rule_program() -> [Instruction; 1] {

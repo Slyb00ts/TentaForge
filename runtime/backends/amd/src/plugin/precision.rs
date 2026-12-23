@@ -44,6 +44,7 @@ const F32: u32 = 0;
 const BF16: u32 = 1;
 use tenta_core_types::encoding_code::{
     PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8, PLAN_MXFP4 as MXFP4,
+    PLAN_Q8_BLOCKS as Q8_BLOCKS,
 };
 /// The BF16 rerank's candidates a slice (TF-P02-095 S19).
 const RERANK_CANDIDATES: u64 = 16;
@@ -52,9 +53,11 @@ const RERANK_CANDIDATES: u64 = 16;
 pub(crate) fn capability_rows() -> Vec<Row> {
     vec![
         Row::native(role::WEIGHT_STORAGE),
+        // `Q8_BLOCKS` is NemoChonk Nano's alone (`super::nano`)
         Row::native(role::PROMPT_ACTIVATION)
             .with(FP8_E4M3)
-            .with(INT8),
+            .with(INT8)
+            .with(Q8_BLOCKS),
         Row::native(role::DECODE_ACTIVATION)
             .with(FP8_E4M3)
             .with(INT8),
@@ -856,6 +859,9 @@ pub(crate) struct ModelReport {
     /// **Which passes' products read Muse Glimmer's per-token eight-bit activations** (ADR-0050 amendment of 2026-12-19):
     /// what its engine admitted over its planes, set by the model; neither for any other model.
     pub token_int8: TokenInt8,
+    /// Whether NemoChonk Nano's prompt runs on INT8 activations with a scale a block of 32 (ADR-0050 amendment of
+    /// 2026-12-23 on Nano's prompt units).
+    pub coded_prompt: bool,
 }
 
 impl ModelReport {
@@ -894,6 +900,7 @@ impl ModelReport {
             attention_exact: false,
             verify_lanes: None,
             token_int8: TokenInt8::NONE,
+            coded_prompt: false,
         }
     }
 }
@@ -1043,6 +1050,9 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                 // **Muse Glimmer's eight-bit activations** (ADR-0050 amendment of 2026-12-19): each pass's as its engine
                 // runs it; asked of a model that runs it not (another model, or a plane off the trained grid), not in
                 // the model
+                role::PROMPT_ACTIVATION if report.coded_prompt => {
+                    settle(Q8_BLOCKS, [0; 4], Role::REASON_NOT_COMPUTED)
+                }
                 role::PROMPT_ACTIVATION if report.token_int8.prompt => {
                     settle(INT8, [0; 4], Role::REASON_NOT_COMPUTED)
                 }

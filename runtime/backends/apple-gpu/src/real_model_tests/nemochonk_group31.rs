@@ -306,6 +306,21 @@ fn model(release: &Release) -> PathBuf {
 
 /// The model bound under one budget as the server binds it, with [`SEATS`] seats taken. `lone` names `lone-decode-row`.
 fn open(path: &Path, lone: bool) -> Stepping {
+    open_with(path, lone, None, WINDOW)
+}
+
+/// The same with its prompts on the matrix units in FP16.
+fn open_on_units(path: &Path, window: u64) -> Stepping {
+    let halves = PrecisionRoleRepr::request(
+        precision_role::PROMPT_ACTIVATION,
+        PrecisionRoleRepr::REQUIRED,
+        tenta_core_types::encoding_code::PLAN_FP16,
+        [1, 0, 0, 0],
+    );
+    open_with(path, true, Some(halves), window)
+}
+
+fn open_with(path: &Path, lone: bool, prompts: Option<PrecisionRoleRepr>, window: u64) -> Stepping {
     let native = |role, parameters| {
         PrecisionRoleRepr::request(
             role,
@@ -314,7 +329,8 @@ fn open(path: &Path, lone: bool) -> Stepping {
             parameters,
         )
     };
-    let mut plan = fp8_cache_plan();
+    // a plan names its roles in order, and the prompt's comes first
+    let mut plan: Vec<_> = prompts.into_iter().chain(fp8_cache_plan()).collect();
     plan.push(native(precision_role::POOL_ACCOUNTING, [1, 0, 0, 0]));
     if lone {
         plan.push(native(precision_role::LONE_DECODE_ROW, [0; 4]));
@@ -325,7 +341,7 @@ fn open(path: &Path, lone: bool) -> Stepping {
         Seating::OneBudgetWindowed {
             seats: SEATS,
             bytes: BUDGET,
-            window: WINDOW,
+            window,
         },
         &plan,
     );
@@ -779,6 +795,99 @@ fn against_its_oracle(release: &Release) {
     drop(stepping);
     executor::reset();
     report.end(release.file);
+}
+
+// ---- prompts on the matrix units -----------------------------------------------------------------
+
+/// **A row's bits are its own under the FP16 prompt plan**: a prompt's cut anywhere, inside a tile, a pass and an extent;
+/// beside other requests; and on both sides of 2,048 positions, where the index picks what a row attends to. A prompt's
+/// row is not a decode step's here, so each is held to its own kind. The oracle's rows are held as the exact plan's are.
+///
+/// **Mutation:** let a pass begin where its chunk does, or give the narrow tile another order of sums: the cut prompts
+/// differ.
+pub(super) fn mxfp4_prompts_on_the_matrix_units() {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let (path, oracle) = (model(&MXFP4), oracle_rows(&MXFP4));
+    let mut stepping = open_on_units(&path, WINDOW);
+    let mut report = Report::default();
+    hold_to_the_oracle(&mut stepping, &mut report, &MXFP4.inputs, &oracle);
+
+    let told = tell(&mut stepping, 0, &GREETING, TEXT_ANSWERS, Some(END));
+    eprintln!("nano greeting ids={:?}", told.ids);
+    report.holds(told.ids.last() == Some(&END), || {
+        format!("the greeting's answer does not end in {TEXT_ANSWERS} tokens")
+    });
+
+    let prompts = [PROMPT.to_vec(), extended(700), extended(LIMIT + 90)];
+    let alone = prompts
+        .each_ref()
+        .map(|tokens| Alone::of(&mut stepping, 0, tokens, STEPS));
+    for (one, cuts) in alone
+        .iter()
+        .zip([&[1, 7][..], &[33, 256], &[511, WINDOW as usize]])
+    {
+        for &cut in cuts {
+            let what = format!("cut every {cut}");
+            one.again(&mut stepping, &mut report, 1, cut, &what);
+        }
+    }
+    together(&mut stepping, &mut report, &alone.each_ref(), &[3, 0, 2]);
+    drop(stepping);
+    executor::reset();
+    report.end("mxfp4_prompts_on_the_matrix_units");
+}
+
+/// **Where a prompt of 8,192 tokens spends its time, a word of 2,048 at a time** (diagnostic, `sustained`, never a gate).
+/// `by_kernel` runs every dispatch in a command buffer of its own (`--diagnostics apple-profile`) and prints the device
+/// time of each kernel behind each word; without it a word's wall time is the served pass's.
+pub(super) fn mxfp4_prompt_clock(by_kernel: bool) {
+    const TOKENS: usize = 8_192;
+    const WORD: usize = 2_048;
+    let set = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+        profile: by_kernel.then_some(None),
+        ..Default::default()
+    });
+    assert!(set.is_ok(), "run alone: {set:?}");
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let mut stepping = open_on_units(&model(&MXFP4), 2 * TOKENS as u64);
+    // a repeated text asks few experts for many rows, the spread tokens many for few
+    let spread = (0..TOKENS as u32).map(|at| 1_000 + at.wrapping_mul(7_919) % 60_000);
+    let texts = [("repeated", extended(TOKENS)), ("spread", spread.collect())];
+    let rounds = if by_kernel { 1 } else { 3 };
+    for (round, (text, tokens)) in
+        (0..rounds).flat_map(|round| texts.iter().map(move |text| (round, text)))
+    {
+        let mut spent = Vec::new();
+        for (word, part) in tokens.chunks(WORD).enumerate() {
+            let first = (word * WORD) as u64;
+            let ends = first + part.len() as u64 == TOKENS as u64;
+            crate::device::profile_clear();
+            let started = Instant::now();
+            ran(
+                "a prompt's word",
+                stepping.prefill_rows_ending(
+                    &[(0, ends, first, part.to_vec())],
+                    &[Some(TOKENS as u64)],
+                ),
+            );
+            spent.push(started.elapsed().as_secs_f64() * 1e3);
+            crate::device::profile_report(&format!("{text}, {WORD} rows from {first}"));
+        }
+        eprintln!(
+            "nano prompt clock text={text} round={round} by_kernel={by_kernel} words_ms={spent:.1?} tokens_a_s={:.1}",
+            TOKENS as f64 * 1e3 / spent.iter().sum::<f64>()
+        );
+    }
+    drop(stepping);
+    executor::reset();
 }
 
 // ---- one order for every row --------------------------------------------------------------------

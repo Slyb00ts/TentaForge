@@ -869,7 +869,8 @@ mod imp {
         }
 
         /// **Cuts NemoChonk Nano's engine** (schedule class 7): its weights and constants spans, at `bases`, are read in
-        /// place from the sealed arena, its seat ids are `seats`'.
+        /// place from the sealed arena, its seat ids are `seats`'; `units` asks its prompt on the matrix units, and says
+        /// whether the plan requires them.
         pub(crate) fn cut_nano(
             device: &PlatformDevice,
             geometry: &[tenta_execution_artifact::NanoRowGeometry],
@@ -877,6 +878,7 @@ mod imp {
             bases: (usize, usize),
             arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
             seats: crate::placement::SeatPlan,
+            units: Option<bool>,
         ) -> crate::refusal::AppleResult<Self> {
             if arena.stream().is_some() {
                 return Err(crate::refusal::AppleRefusal::StreamedEngine(
@@ -890,6 +892,7 @@ mod imp {
                 bases,
                 arena.resident().metal(),
                 seats,
+                units,
             )
             .map(|engine| Self::Nano(Box::new(engine)))
         }
@@ -1120,6 +1123,9 @@ mod imp {
                         }
                         _ => crate::precision::PromptProduct::Native,
                     },
+                    Self::Nano(engine) if engine.prompts_on_units() => {
+                        crate::precision::PromptProduct::Fp16
+                    }
                     _ => crate::precision::PromptProduct::Native,
                 }
             }
@@ -3250,12 +3256,13 @@ mod imp {
         }
 
         /// **Marks the passes that follow as a prompt chunk's** (a group 31/33 chunk not marked a decode row) or not: the
-        /// dense and the hybrid engine's W8A8 product reads it (`prompt_rows`); no other engine has a prompt product
-        /// that a short pass would leave.
+        /// dense and the hybrid engine's W8A8 product reads it (`prompt_rows`), and NemoChonk Nano's prompt pass; no other
+        /// engine has a prompt product that a short pass would leave.
         pub(crate) fn set_prompt_rows(&mut self, prompt: bool) {
             match self {
                 Self::Dense(engine) => engine.set_prompt_rows(prompt),
                 Self::Hybrid(engine) => engine.set_prompt_rows(prompt),
+                Self::Nano(engine) => engine.set_prompt_rows(prompt),
                 _ => {}
             }
         }
@@ -4195,6 +4202,7 @@ mod imp {
             _bases: (usize, usize),
             _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
             _seats: crate::placement::SeatPlan,
+            _units: Option<bool>,
         ) -> crate::refusal::AppleResult<Self> {
             match *device {}
         }

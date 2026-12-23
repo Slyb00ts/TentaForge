@@ -24,18 +24,19 @@ use crate::kernels::chunk::{
 };
 use crate::kernels::nemochonk::{
     NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeat, NemochonkTarget,
-    NemochonkUpload, SEAT_POSITIONS,
+    NemochonkUpload, PAIR_CARDS, SEAT_POSITIONS,
 };
 use crate::kernels::precision::{GroupExchange, ModelPrecision};
 use crate::kernels::qwen::DispatchRunner;
 use crate::kernels::schedule::{LedgerShare, pool_account};
+use crate::kernels::working::CHUNK_TOKENS;
 use crate::memory::{ChargedAs, PoolLedger, RetentionReport};
 use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, load_refusal};
 use crate::submit::NativeContext;
 use std::io;
 use std::time::{Duration, Instant};
 use tenta_core_types::ContentHash;
-use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
+use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
     PrecisionRoleRepr as Role, WorkspacePolicyRepr as Policy, precision_role as role,
 };
@@ -45,8 +46,6 @@ use tenta_execution_artifact::{
 
 /// The schedule class of the target, which only its own profile carries.
 pub(crate) const PAIR_SCHEDULE_CLASS: u32 = 7;
-/// The cards of the one placement this backend has run the target on.
-const PAIR_CARDS: usize = 2;
 /// Host memory a load leaves to the rest of the machine.
 const HOST_RESERVE_BYTES: u64 = 2 << 30;
 
@@ -140,8 +139,10 @@ pub(crate) fn admit_policy(policy: &Policy) -> AmdPluginResult<()> {
 /// What the engine computes under `plan`, and the answer to each of its entries.
 ///
 /// The cache pair has to be asked for and required, since no other precision of it exists here and a reader of FP8
-/// keys and values must not get them unasked. The rest of the arithmetic is the model's own. A preferred entry for
-/// anything else falls back to it and says so.
+/// keys and values must not get them unasked. A prompt's linear projections read INT8 activations, a scale a block of 32,
+/// where the plan asks for it and the file allows it, which [`settled`] says once the file is priced (ADR-0050 amendment
+/// of 2026-12-23 on Nano's prompt units). The rest of the arithmetic is the model's own. A preferred entry for anything
+/// else falls back to it and says so.
 ///
 /// # Errors
 ///
@@ -176,6 +177,7 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<(ModelPrecision, Vec<Role>),
         );
         let answer = match entry.role {
             role::KV_CACHE_KEY | role::KV_CACHE_VALUE => Some(same),
+            role::PROMPT_ACTIVATION if codes_a_prompt(entry) => Some(same),
             role::POOL_ACCOUNTING => super::precision::names_one_budget(entry).then_some(same),
             role::PROMPT_PASS => {
                 let asked = usize::try_from(entry.parameters[0]).unwrap_or(usize::MAX);
@@ -221,6 +223,36 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<(ModelPrecision, Vec<Role>),
         answers.push(answer.unwrap_or_else(|| Role::answer(entry, Role::NATIVE, [0; 4], reason)));
     }
     Ok((precision, answers))
+}
+
+/// Whether an entry is the prompt's INT8 activations, a scale a block of 32.
+fn codes_a_prompt(entry: &Role) -> bool {
+    entry.role == role::PROMPT_ACTIVATION
+        && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
+}
+
+/// The answers of [`resolve_plan`] for a load that runs its prompt on INT8 activations where `coded` says so. A file with
+/// a matrix of another type than `Q8_0` or MXFP4 has no such product, and neither has a pair without room for its planes.
+///
+/// # Errors
+///
+/// Such a load under a plan that requires them.
+fn settled(answers: Vec<Role>, coded: bool) -> Result<Vec<Role>, String> {
+    let answers = answers.into_iter().map(|answer| {
+        if coded || !codes_a_prompt(&answer) {
+            return Ok(answer);
+        }
+        if answer.requirement == Role::REQUIRED {
+            return Err(
+                "the plan requires INT8 prompt activations, which NemoChonk Nano computes for a file of Q8_0 and MXFP4 \
+                 matrices on a pair with room for a block of them"
+                    .to_owned(),
+            );
+        }
+        let reason = Role::REASON_NOT_COMPUTED;
+        Ok(Role::answer(&answer, Role::NATIVE, [0; 4], reason))
+    });
+    answers.collect()
 }
 
 /// The bytes a card's byte budget grants for the seat: each buffer in whole granules, as the driver charges it.
@@ -323,6 +355,7 @@ fn priced(
     };
     let seat = NemochonkSeat {
         positions: usize::try_from(positions).unwrap_or(usize::MAX),
+        units: answers.iter().any(codes_a_prompt),
         requested: &cache(plan),
         effective: &cache(answers),
     };
@@ -375,6 +408,7 @@ impl NanoLoad {
             policy.selected_context,
             (plan, &answers),
         )?;
+        settled(answers, quote.units()).map_err(AmdPluginRefusal::PrecisionRefused)?;
         let bytes = quote.cards().map_err(|error| load_refusal(&error))?;
         let mut budgets = Vec::with_capacity(cards.len());
         let mut grants = Vec::with_capacity(cards.len());
@@ -495,6 +529,18 @@ pub struct NanoResidentPair {
 }
 
 impl NanoResidentPair {
+    /// Whether prompts run on INT8 activations.
+    pub(crate) fn codes_prompt(&self) -> bool {
+        self.target.codes_prompt()
+    }
+
+    /// The words of a lone prompt that run as one block, and the most rows of one: a block on the matrix units reads each
+    /// picked expert once, and 256 rows already pick most of them. The exact products have no wider block.
+    pub(crate) fn joined_prompt_words(&self) -> Option<(usize, usize)> {
+        let (word, most) = (CHUNK_TOKENS, self.target.most_rows());
+        (most > word).then_some((word, most))
+    }
+
     /// The positions the seat holds.
     pub(crate) fn position(&self) -> u64 {
         self.target.position() as u64

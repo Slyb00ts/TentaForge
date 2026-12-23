@@ -26,17 +26,26 @@
 //! - `plan` builds the packets. It opens no card, and its tests run them over a checked memory.
 //! - `host` is the host's arithmetic between two launches, on a lease of the process's worker pool.
 //! - `decode` is the one-token step.
+//! - `matrix`, `rows`, `block` and `lead` are the prompt on the integer matrix unit, where the plan asks for it and the
+//!   file's types allow it: blocks of up to 1,024 rows that stay on the two cards (ADR-0050 amendment of 2026-12-23 on
+//!   Nano's prompt units).
 //! - `target` loads the weights, binds every matrix and runs the blocks and the steps.
 //!
 //! The Plugin ABI's road to it is `crate::plugin::nano`. Not here: more than one seat, and a seat past
 //! [`SEAT_POSITIONS`], where the attention starts to select positions through its index.
 
+mod block;
 mod decode;
 mod host;
+mod lead;
+mod matrix;
 mod plan;
 mod price;
+mod rows;
 mod target;
 
+#[cfg(test)]
+mod block_device_tests;
 #[cfg(test)]
 mod decode_device_tests;
 #[cfg(test)]
@@ -46,7 +55,11 @@ pub(crate) mod device_tests;
 #[cfg(test)]
 pub(crate) mod host_tests;
 #[cfg(test)]
+mod matrix_device_tests;
+#[cfg(test)]
 mod plan_tests;
+#[cfg(test)]
+mod rows_device_tests;
 
 use std::io;
 use tenta_core_types::ModelShape;
@@ -67,6 +80,8 @@ const GATES: usize = 10;
 /// Words of one attention query: sixteen heads of 256.
 const QUERY_WORDS: usize = NANO.query_heads * NANO.head_dim;
 
+/// The cards of the one placement this backend has run the target on.
+pub(crate) const PAIR_CARDS: usize = 2;
 /// The most rows of one block. The buffers follow it, a row's bits do not.
 const BLOCK_ROWS: usize = 256;
 /// The most positions of a seat. Up to here a row attends to every position before it. Past it the model selects

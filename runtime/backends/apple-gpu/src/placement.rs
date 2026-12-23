@@ -1948,7 +1948,12 @@ fn working_set_and_parts_of(
     stream: Option<&StreamHeld>,
 ) -> AppleResult<(WorkingSetRepr, tenta_pool_runtime::WorkingParts)> {
     if crate::nano_price::is_nano(shape) {
-        return crate::nano_price::working_set(mode, seats, page);
+        return crate::nano_price::working_set(
+            mode,
+            seats,
+            page,
+            crate::nano_price::PromptUnits::Exact,
+        );
     }
     let past_sixty_four =
         || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");

@@ -3,19 +3,14 @@
 // Description: NemoChonk Nano rows between products: residual streams, recurrent rates, gates, expert sums.
 // Example: compiled by NanoRows::compile in nano/rows.rs.
 // =============================================================================
-#include <metal_stdlib>
-using namespace metal;
-
 // tenta_schedule::nemochonk rounds every product and every sum apart, in the
-// order written here, and writes every fused multiply-add as fma. A contraction
-// would answer other bits.
-#pragma METAL fp contract(off)
+// order written here, and writes every fused multiply-add as fma.
 
-// nano_delta's order over a SIMD group: a fixed butterfly.
-inline float nano_total(float sum) {
-    for (ushort d = 16; d != 0; d >>= 1) sum += simd_shuffle_xor(sum, d);
-    return sum;
-}
+// Whether a row is written in FP16 too, for the product behind it. A value FP16
+// does not hold is reported as one that is not finite.
+constant uint nano_halves [[function_constant(0)]];
+constant bool nano_narrows = is_function_constant_defined(nano_halves) && nano_halves != 0;
+constant bool nano_plain = !nano_narrows;
 
 // x * sigmoid(x). A large negative x divides by infinity and answers -0.
 inline float nano_silu(float x) {
@@ -50,12 +45,6 @@ struct NanoWrite {
     uint site;
 };
 
-// The lowest site wins, and sites grow in execution order: the host reads the
-// first operation of the pass that left the finite numbers.
-inline void nano_report(device atomic_uint *status, uint site) {
-    atomic_fetch_min_explicit(status, site, memory_order_relaxed);
-}
-
 // write_streams in place. A thread owns channels 4i to 4i + 3 of every plane
 // and loads all three before it stores one, so each destination sees the same
 // snapshot, as the shared schedule's separate result does.
@@ -89,6 +78,7 @@ kernel void nano_read_rows(device const packed_float4 *streams [[buffer(0)]],
                            device packed_float4 *out [[buffer(2)]],
                            device atomic_uint *status [[buffer(3)]],
                            constant NanoRead &args [[buffer(4)]],
+                           device half4 *narrow [[buffer(5), function_constant(nano_narrows)]],
                            uint token [[threadgroup_position_in_grid]],
                            uint thread_id [[thread_index_in_threadgroup]]) {
     threadgroup float4 row[768];
@@ -119,6 +109,11 @@ kernel void nano_read_rows(device const packed_float4 *streams [[buffer(0)]],
         const float4 value = row[i] * scale * float4(gain[i]);
         out[768 * token + i] = packed_float4(value);
         finite = finite && all(isfinite(value));
+        if (nano_narrows) {
+            const half4 rounded = half4(value);
+            narrow[768 * token + i] = rounded;
+            finite = finite && all(isfinite(rounded));
+        }
     }
     if (!finite) nano_report(status, args.site);
 }
@@ -232,7 +227,10 @@ kernel void nano_rates_rows(device const float *alpha [[buffer(0)]],
 kernel void nano_gate_rows(device const float *row [[buffer(0)]],
                            device const float *gate [[buffer(1)]],
                            device const float *gain [[buffer(2)]],
-                           device float *out [[buffer(3)]],
+                           device float *out [[buffer(3), function_constant(nano_plain)]],
+                           device half *narrow [[buffer(3), function_constant(nano_narrows)]],
+                           device atomic_uint *status [[buffer(4), function_constant(nano_narrows)]],
+                           constant uint &site [[buffer(5), function_constant(nano_narrows)]],
                            uint group [[threadgroup_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
     const uint base = group * 64 + lane;
@@ -245,7 +243,18 @@ kernel void nano_gate_rows(device const float *row [[buffer(0)]],
     }
     energy = nano_total(energy);
     const float scale = nano_root(energy / 64.0f + 1e-5f);
-    for (uint i = 0; i < 2; ++i) out[base + i * 32] = z[i] / scale * gain[own + i * 32];
+    bool finite = true;
+    for (uint i = 0; i < 2; ++i) {
+        const float value = z[i] / scale * gain[own + i * 32];
+        if (nano_narrows) {
+            const half rounded = half(value);
+            narrow[base + i * 32] = rounded;
+            finite = finite && isfinite(rounded);
+        } else {
+            out[base + i * 32] = value;
+        }
+    }
+    if (nano_narrows && !finite) nano_report(status, site);
 }
 
 // ---- experts ----------------------------------------------------------------------

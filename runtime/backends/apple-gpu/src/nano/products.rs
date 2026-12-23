@@ -187,6 +187,17 @@ pub(super) struct Run {
     tiles: usize,
 }
 
+impl Run {
+    /// `jobs` tiles of one job each, from the list's first record on.
+    pub(super) const fn single(jobs: usize) -> Self {
+        Self {
+            form: Form::JOB,
+            first: 0,
+            tiles: jobs,
+        }
+    }
+}
+
 /// How many of an expert's `left` jobs its next tile takes.
 fn next_tile(left: usize) -> usize {
     match left {

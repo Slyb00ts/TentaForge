@@ -793,8 +793,26 @@ impl MetalDevice {
     /// mode with precise library functions. This is how the backend obtains a program it was not
     /// built with.
     pub fn compile(&self, source: &str) -> Result<MetalLibrary, MetalError> {
+        self.library_of(source, None)
+    }
+
+    /// [`Self::compile`] in **Metal Shading Language 4.1**, whose tensors hold packed numeric formats (`MXFP4`'s among
+    /// them).
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::Compile`], on a system before macOS 27 and iOS 27 too.
+    pub(crate) fn compile_packed_numeric(&self, source: &str) -> Result<MetalLibrary, MetalError> {
+        self.library_of(source, Some((4 << 16) + 1))
+    }
+
+    fn library_of(
+        &self,
+        source: &str,
+        language: Option<usize>,
+    ) -> Result<MetalLibrary, MetalError> {
         self.device
-            .new_library(source)
+            .new_library(source, language)
             .map(|library| MetalLibrary { library })
             .map_err(MetalError::Compile)
     }
@@ -1995,6 +2013,8 @@ pub struct MetalDispatch<'a> {
     pipeline: &'a MetalPipeline,
     bindings: Vec<MetalBinding<'a>>,
     threadgroups: [usize; 3],
+    /// The grid the device wrote, in place of `threadgroups` ([`MetalDispatch::counted`]).
+    grid: Option<(&'a MetalBuffer, usize)>,
     threads_per_threadgroup: [usize; 3],
     /// Made by a `KernelSet` constructor: its inline parameter blocks are held to the sizes the
     /// compiler reflected for them.
@@ -2014,9 +2034,30 @@ impl<'a> MetalDispatch<'a> {
             pipeline,
             bindings,
             threadgroups,
+            grid: None,
             threads_per_threadgroup,
             checked: true,
         }
+    }
+
+    /// [`Self::checked`] over **a grid an earlier dispatch wrote**: three `u32`s of threadgroups at byte `at` of `grid`,
+    /// read as the dispatch starts. A grid of none runs nothing. Its constructor has checked the bindings against the
+    /// largest grid the writer makes.
+    ///
+    /// # Errors
+    ///
+    /// Words that lie outside the buffer or on no boundary of four.
+    pub(crate) fn counted(
+        pipeline: &'a MetalPipeline,
+        bindings: Vec<MetalBinding<'a>>,
+        (grid, at): (&'a MetalBuffer, usize),
+        threads_per_threadgroup: [usize; 3],
+    ) -> Result<Self, MetalError> {
+        admit_view(grid.byte_len(), at, 12)?;
+        Ok(Self {
+            grid: Some((grid, at)),
+            ..Self::checked(pipeline, bindings, [1; 3], threads_per_threadgroup)
+        })
     }
 
     /// A dispatch of any pipeline, for a program compiled at run time.
@@ -2047,6 +2088,7 @@ impl<'a> MetalDispatch<'a> {
             pipeline,
             bindings,
             threadgroups,
+            grid: None,
             threads_per_threadgroup,
             checked: false,
         }
@@ -2140,6 +2182,7 @@ impl MetalDispatch<'_> {
             arguments,
             used,
             threadgroups: size(self.threadgroups),
+            grid: self.grid.map(|(grid, at)| (&grid.buffer, at)),
             threads_per_threadgroup: size(self.threads_per_threadgroup),
         })
     }

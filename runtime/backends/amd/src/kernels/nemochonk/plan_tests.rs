@@ -325,11 +325,13 @@ impl Memory {
                     self.put(past(out, r), value);
                 }
             }
-            Program::ConvCausal => {
-                let (out, input, history, taps) = (long(0), long(8), long(16), long(32));
-                let (channels, rows) = (word(24), word(40));
-                assert!(word(56) == 0 && word(60) == 0 && word(76) == 0);
-                for c in 0..channels.min(groups * 128) {
+            Program::NanoRowsMix => {
+                let (out, input, history, taps) = (long(0), long(8), long(16), long(24));
+                let (channels, rows, normed, slices) = (word(32), word(36), word(40), word(44));
+                let vectors = channels / 128;
+                assert!(channels.is_multiple_of(128) && normed <= vectors);
+                assert!(groups == vectors << slices && rows <= 32 << slices);
+                for c in 0..channels {
                     let taps = self.row(past(taps, 4 * c), 4);
                     let mut lags: [f32; 3] =
                         std::array::from_fn(|i| self.get(past(history, i * channels + c)));
@@ -340,6 +342,14 @@ impl Memory {
                     }
                     for (i, lag) in lags.into_iter().enumerate() {
                         self.put(past(history, i * channels + c), lag);
+                    }
+                }
+                for at in
+                    (0..rows).flat_map(|row| (0..normed).map(move |v| row * channels + v * 128))
+                {
+                    let row = self.row(past(out, at), 128);
+                    for (i, v) in normalized(&row, 1., 1e-6).into_iter().enumerate() {
+                        self.put(past(out, at + i), v);
                     }
                 }
             }
@@ -360,24 +370,11 @@ impl Memory {
                     }
                 }
             }
-            Program::RmsRow => {
-                let (out, input, width) = (long(0), long(8), word(24));
-                let (first, group, apart) = (word(44), word(48), word(52));
-                assert!(group > 0 && long(16) == 0 && long(56) == 0 && long(64) == 0);
-                for g in 0..groups {
-                    let at = first + g % group * width + g / group * apart;
-                    let row = self.row(past(input, at), width);
-                    let row = normalized(&row, single(36), single(32));
-                    for (i, v) in row.into_iter().enumerate() {
-                        self.put(past(out, at + i), v);
-                    }
-                }
-            }
             Program::NanoDelta => {
                 let (mixed, rates, state, out) = (long(0), long(8), long(16), long(24));
                 let (heads, rows) = (word(32), word(36));
                 // A row of the program holds its own heads alone, in every plane.
-                assert!((1..=DECAYS).contains(&heads) && groups == heads * HEAD_WORDS);
+                assert!((1..=DECAYS).contains(&heads) && groups == heads * HEAD_WORDS / 8);
                 let lanes = heads * (4 * 128 + 3 * HEAD_WORDS);
                 let mut held = self.row(state, heads * HEAD_STATE);
                 for row in 0..rows {
@@ -385,7 +382,7 @@ impl Memory {
                     let rates = self.row(past(rates, row * 4 * heads), 4 * heads);
                     let answer = stepped(&mut held, &mixed, &rates);
                     for (i, v) in answer.into_iter().enumerate() {
-                        self.put(past(out, row * groups + i), v);
+                        self.put(past(out, row * heads * HEAD_WORDS + i), v);
                     }
                 }
                 for (i, v) in held.into_iter().enumerate() {

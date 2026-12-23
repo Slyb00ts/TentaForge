@@ -15,7 +15,7 @@
 use super::{
     AmdPluginRefusal, AmdPluginResult, DEVICE_ALLOCATION_GRANULE_BYTES, NemochonkAllowance,
     NemochonkQuote, PAIR_CARDS, Role, admit_ranks, admit_target, admit_window, load_refusal,
-    priced, resolve_plan, role, runner_allocations, unanswered,
+    priced, resolve_plan, role, runner_allocations, settled, unanswered,
 };
 use crate::plugin::placement::amd_charge;
 use crate::plugin::precision::pool_mode_of;
@@ -133,7 +133,8 @@ fn quoted(
         weights: None,
         host: u64::MAX,
     };
-    priced(&manifest, &room, positions, (plan, &answers)).map(Ok)
+    let quote = priced(&manifest, &room, positions, (plan, &answers))?;
+    Ok(settled(answers, quote.units()).map(|_| quote))
 }
 
 /// The allocations of the busier card beside its weights and its cache. A host reads one working set for the whole

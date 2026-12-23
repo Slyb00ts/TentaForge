@@ -206,13 +206,14 @@ fn alone(product: &Product, activated: bool) -> Dispatch {
 /// The target of a file over every card this machine has, through the producer and the engine's own upload. Every card
 /// has to step its part of the recurrent heads.
 pub(super) fn loaded(file: &str) -> NemochonkTarget {
-    let (target, cards) = loaded_over(file, usize::MAX);
+    let (target, cards) = loaded_over(file, usize::MAX, false);
     assert_eq!(target.stepping(), cards, "a card has no room for its heads");
     target
 }
 
-/// [`loaded`] with the recurrent heads on at most `most` cards, and the cards the target lies on.
-pub(super) fn loaded_over(file: &str, most: usize) -> (NemochonkTarget, usize) {
+/// [`loaded`] with the recurrent heads on at most `most` cards and, where `units` asks for it, the prompt on the integer
+/// matrix unit; and the cards the target lies on.
+pub(super) fn loaded_over(file: &str, most: usize, units: bool) -> (NemochonkTarget, usize) {
     use tenta_serving::ManifestProducer;
     use tenta_serving::producer::{OriginalModelProduction, WeightBridges};
     let path = std::path::Path::new(tenta_test_models::path(file));
@@ -274,6 +275,7 @@ pub(super) fn loaded_over(file: &str, most: usize) -> (NemochonkTarget, usize) {
     });
     let seat = NemochonkSeat {
         positions: SEAT_POSITIONS,
+        units,
         requested: &plan,
         effective: &plan,
     };
@@ -480,7 +482,7 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
 #[ignore = "opens /dev/kfd on every RDNA4 card and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn heads_on_one_card_answer_alike() {
     let file = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
-    let (mut target, _) = loaded_over(file, 1);
+    let (mut target, _) = loaded_over(file, 1, false);
     assert_eq!(target.stepping(), 1);
     for (length, known) in ANSWERS {
         target.reset().unwrap();

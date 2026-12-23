@@ -1958,6 +1958,8 @@ impl LoadedModel {
                 }),
             _ => crate::kernels::precision::TokenInt8::NONE,
         };
+        report.coded_prompt =
+            matches!(&self.engine, ResidentEngine::Nano(pair) if pair.codes_prompt());
         report.drafter_split = matches!(
             self.stages.last(),
             Some(ResidentEngine::Mixed(engine)) if engine.drafts_split_only()
@@ -7778,7 +7780,8 @@ impl LoadedModel {
     /// [`Self::prefill_chunk_run`]'s chunks, whole words and the chunk after them joined, up to the widest word, where
     /// every card runs them as one wave: Gemma 4's pairs on the dense engine, and on the mixed engine's routed stream
     /// (Qwen4-35B-A3B on one card or every rank of an in-process group) up to eight 256-row words a pass
-    /// (`ScheduleEngine::joined_prompt_words`).
+    /// (`ScheduleEngine::joined_prompt_words`), and four of them on NemoChonk Nano's matrix units, where a row's bits do
+    /// not depend on its block (`a_block_on_the_units_does_not_depend_on_its_cut`).
     fn prefill_chunk_run_joined(
         &mut self,
         chunks: &[SeatPrefillChunk],
@@ -7794,6 +7797,7 @@ impl LoadedModel {
                 .map(|card| match card {
                     ResidentEngine::Dense(engine) => engine.joined_prompt_words(),
                     ResidentEngine::Mixed(engine) => engine.joined_prompt_words(),
+                    ResidentEngine::Nano(pair) => pair.joined_prompt_words(),
                     _ => None,
                 });
             let first = words.next().flatten();
@@ -7851,8 +7855,9 @@ impl LoadedModel {
                                 engine.promises_joined_run(chunk.slot as usize, rows)
                                     && engine.takes_pass_scratch().unwrap_or(false)
                             }
-                            // (the mixed engine's buffers are cut for its joined pass, and the pass makes its own room)
-                            ResidentEngine::Mixed(_) => true,
+                            // (the mixed engine's buffers are cut for its joined pass, and the pass makes its own room;
+                            // NemoChonk Nano's block is priced at its widest)
+                            ResidentEngine::Mixed(_) | ResidentEngine::Nano(_) => true,
                             _ => false,
                         };
                         all && granted
