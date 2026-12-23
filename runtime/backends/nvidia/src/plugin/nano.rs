@@ -331,6 +331,8 @@ pub(crate) struct NanoHolding {
     pub(crate) state: u64,
     pub(crate) scratch: u64,
     pub(crate) host: u64,
+    /// Whether the prompt runs on INT8 activations, which the sealed model's plan names.
+    pub(crate) coded_prompt: bool,
 }
 
 impl NanoHolding {
@@ -367,6 +369,7 @@ impl NanoHolding {
             state,
             scratch,
             host,
+            coded_prompt: seat.coded_prompt,
         })
     }
 

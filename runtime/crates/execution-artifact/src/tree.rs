@@ -63,6 +63,17 @@ pub fn chunk_leaves(bytes: &[u8]) -> Vec<ChunkDigest> {
         .collect()
 }
 
+/// The most threads that hash leaves at once: a 16 MiB write is 16 leaves.
+const MAX_LEAF_THREADS: usize = 16;
+
+/// How many threads of this host hash leaves at once.
+#[must_use]
+pub fn leaf_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(MAX_LEAF_THREADS)
+}
+
 /// The leaves of `bytes`, hashed on up to `threads` scoped threads. The answer is the same as
 /// [`chunk_leaves`]; only the wall time differs.
 #[must_use]
@@ -349,7 +360,7 @@ impl LeafLedger {
         if marks.iter().any(|done| *done) {
             return Err(LeafRefusal::AlreadyWritten);
         }
-        let leaves = chunk_leaves(bytes);
+        let leaves = chunk_leaves_parallel(bytes, leaf_threads());
         if leaves.len() != range.leaves {
             return Err(LeafRefusal::OutsideSpan);
         }

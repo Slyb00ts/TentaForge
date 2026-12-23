@@ -12,6 +12,7 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 pub mod block;
 pub mod int8;
 pub mod residual;
+mod serial;
 pub mod sparse;
 
 /// One warp owns one complete state row. Each lane holds four contiguous keys.

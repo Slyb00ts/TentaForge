@@ -47,7 +47,7 @@ use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_CONSTANTS, COMPONENT_METADATA,
     COMPONENT_WEIGHTS, ExecutionManifest, MAX_RESIDENT_PROFILE_METADATA_BYTES, ResidentMetadata,
     ResidentMetadataContext, ResidentMetadataSource, ResidentProfile, TREE_CHUNK_BYTES, chunk_hash,
-    chunk_leaves, chunk_leaves_parallel, resident_profiles, write_tree_hash,
+    chunk_leaves, chunk_leaves_parallel, leaf_threads, resident_profiles, write_tree_hash,
 };
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
@@ -240,9 +240,6 @@ pub(crate) fn schedule_class_of(profile: &ResidentProfile) -> u32 {
 /// The weights and constants span ordinals of ADR-0016's arena.
 pub(crate) const WEIGHTS_SPAN_ORDINAL: u32 = 0;
 pub(crate) const CONSTANTS_SPAN_ORDINAL: u32 = 1;
-
-/// The most threads one weights write is hashed on: a 16 MiB write is 16 leaves.
-const MAX_LEAF_HASHERS: usize = 16;
 
 /// Whether a kernel of this backend reads `code` as a destination.
 #[must_use]
@@ -1275,10 +1272,7 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
     ) -> NvidiaResult<()> {
         let (index, first) = self.locate(offset, bytes.len() as u64)?;
         let (base, _) = self.span(WEIGHTS_SPAN_ORDINAL)?;
-        let threads = std::thread::available_parallelism()
-            .map_or(4, std::num::NonZeroUsize::get)
-            .min(MAX_LEAF_HASHERS);
-        let leaves = chunk_leaves_parallel(bytes, threads);
+        let leaves = chunk_leaves_parallel(bytes, leaf_threads());
         let node = write_tree_hash(bytes.len() as u64, &leaves)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
         if hash_repr(&node)? != hash {

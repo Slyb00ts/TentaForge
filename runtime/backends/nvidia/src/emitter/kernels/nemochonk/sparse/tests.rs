@@ -16,6 +16,10 @@ fn every_program_builds_without_other_memory() {
             assert_eq!(bounds.max_local_bytes, 0);
             assert!(bounds.static_shared_bytes <= 1088);
         }
+        // The squares of the widest row, and what the lanes find in them.
+        let bounds = index_mean_wide(target).unwrap().descriptor.bounds;
+        assert_eq!(bounds.max_local_bytes, 0);
+        assert_eq!(bounds.static_shared_bytes, 24_576 + 1_536);
     }
 }
 
@@ -23,6 +27,13 @@ fn every_program_builds_without_other_memory() {
 fn a_launch_covers_every_row_and_position() {
     let grids = index_norm_grids(33, 3072).unwrap().map(|g| g.grid);
     assert_eq!(grids, [[2, 1, 1], [24, 33, 1]]);
+    assert_eq!(index_mean_wide_grid(64, 3072).unwrap().grid, [64, 1, 1]);
+    for (rows, width) in [(0, 128), (65, 128), (1, 64), (1, 200), (1, 3200)] {
+        assert!(
+            index_mean_wide_grid(rows, width).is_none(),
+            "{rows} {width}"
+        );
+    }
     assert_eq!(cache_rows_grid(7).unwrap().grid, [5, 7, 1]);
     assert_eq!(index_scan_grid(9, 2049).unwrap().grid, [65, 2, 1]);
     assert_eq!(index_pick_grid(3).unwrap().grid, [3, 1, 1]);
@@ -204,6 +215,50 @@ mod card {
             values.write(&bytes(x.iter().map(|v| v.to_bits()))).unwrap();
             run();
             assert_eq!(bench.words(&raised)[0], 1);
+        }
+    }
+
+    /// The lanes that share a row leave the words of the lane that has it alone, whatever its values are: a range that
+    /// one sum cannot take without rounding, a few large ones, ties, zeros, and what has no exponent of its own.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_shared_row_has_the_mean_and_the_deviation_of_one_lane() {
+        let mut bench = Bench::open();
+        let [alone, shared] = [index_mean, index_mean_wide].map(|build| bench.load(build));
+        let rows = 40;
+        for width in [128, 3072] {
+            let mut x = bench.row(width * rows);
+            for (kind, row) in x.chunks_mut(width).enumerate() {
+                for (i, v) in row.iter_mut().enumerate() {
+                    let bits = bench.next();
+                    *v = match kind % 10 {
+                        0 => *v,
+                        1 => *v * if bits.is_multiple_of(400) { 300. } else { 1. },
+                        2 => *v * f32::exp2((bits % 200) as f32 - 100.),
+                        3 => -0.,
+                        4 => [0., -0., 1.5, -2.25][(bits & 3) as usize],
+                        5 => f32::from_bits((bits % 10) as u32 | (bits as u32 & (1 << 31))),
+                        6 => (bits % 7) as f32 * 0.5 - 1.5,
+                        7 => 5. + *v * 1e-3,
+                        8 => *v * f32::exp2(-((i / 64) as f32)),
+                        _ => 3e38_f32.copysign(*v),
+                    };
+                }
+            }
+            let values = bench.floats(&x);
+            let spread = [0, 1].map(|fill| bench.buffer(&vec![fill; SPREAD * rows]));
+            let [width, count] = [width, rows].map(|n| n as u32);
+            let [grid, _] = index_norm_grids(count, width).unwrap();
+            let args = [Arg::Ptr(&values), Arg::Ptr(&spread[0]), Arg::U32(width)];
+            let own = [args.as_slice(), &[Arg::U32(count)]].concat();
+            alone.launch(&grid, &own, None).unwrap();
+            let grid = index_mean_wide_grid(count, width).unwrap();
+            let args = [Arg::Ptr(&values), Arg::Ptr(&spread[1]), Arg::U32(width)];
+            shared.launch(&grid, &args, None).unwrap();
+            let [alone, shared] = spread.each_ref().map(|b| bench.words(b));
+            for (row, (a, b)) in alone.chunks(4).zip(shared.chunks(4)).enumerate() {
+                assert_eq!(a, b, "row {row} of width {width}");
+            }
         }
     }
 

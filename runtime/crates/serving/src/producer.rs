@@ -3896,6 +3896,185 @@ struct Converted {
     length: usize,
 }
 
+impl Converted {
+    fn bytes(&self) -> ServingResult<&[u8]> {
+        self.buffer
+            .get(..self.length)
+            .ok_or_else(|| refusal("converted write length"))
+    }
+}
+
+/// What the workers of one load share: the tensors still to take, the word to stop, the buffers and
+/// the way back.
+struct UploadLine<'a> {
+    order: &'a [usize],
+    next: &'a AtomicUsize,
+    stop: &'a AtomicBool,
+    pool: &'a std::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    converted: mpsc::SyncSender<ServingResult<Converted>>,
+}
+
+impl UploadLine<'_> {
+    /// The next tensor to read, none once every one is taken or the load stopped.
+    fn tensor(&self) -> Option<usize> {
+        if self.stop.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
+        self.order
+            .get(self.next.fetch_add(1, AtomicOrdering::Relaxed))
+            .copied()
+    }
+
+    /// An empty buffer of one write, waited for.
+    fn buffer(&self) -> ServingResult<Vec<u8>> {
+        self.pool
+            .lock()
+            .map_err(|_| refusal("upload buffer pool poisoned"))?
+            .recv()
+            .map_err(|_| refusal("upload buffer pool closed"))
+    }
+
+    fn send(&self, converted: Converted) -> ServingResult<()> {
+        self.converted
+            .send(Ok(converted))
+            .map_err(|_| refusal("upload stopped"))
+    }
+}
+
+/// Reads and converts the tensors of `order` on worker threads while the calling thread makes the
+/// writes. `sources` is one past the highest index a write names; a tensor's writes ascend.
+fn pipelined<E: From<ServingRefusal>>(
+    order: &[usize],
+    sources: usize,
+    report: &mut UploadReport,
+    work: impl Fn(&UploadLine<'_>) -> ServingResult<()> + Sync,
+    mut write: impl FnMut(&Converted) -> Result<(), E>,
+) -> Result<(), E> {
+    let workers = worker_count(order.len()).min(8);
+    let mut written = TensorWriteOrder::new(sources);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
+    let pool_rx = std::sync::Mutex::new(pool_rx);
+    std::thread::scope(|scope| -> Result<(), E> {
+        // Both ends a worker could block on are owned by this closure, so they close when it
+        // returns — on success or on the first refusal — and every worker ends before the join.
+        let pool_tx = pool_tx;
+        let (converted_tx, converted_rx) =
+            mpsc::sync_channel::<ServingResult<Converted>>(workers * 2);
+        for _ in 0..workers * 2 {
+            pool_tx
+                .send(bounded_buffer(UPLOAD_CHUNK_BYTES)?)
+                .map_err(|_| refusal("upload buffer pool closed"))?;
+        }
+        for _ in 0..workers {
+            let line = UploadLine {
+                order,
+                next: &next,
+                stop: &stop,
+                pool: &pool_rx,
+                converted: converted_tx.clone(),
+            };
+            let work = &work;
+            scope.spawn(move || {
+                if let Err(error) = work(&line) {
+                    line.stop.store(true, AtomicOrdering::Relaxed);
+                    let _ = line.converted.send(Err(error));
+                }
+            });
+        }
+        drop(converted_tx);
+        loop {
+            let begun = std::time::Instant::now();
+            let Ok(received) = converted_rx.recv() else {
+                break;
+            };
+            report.waited += begun.elapsed();
+            let converted = match received {
+                Ok(converted) => converted,
+                Err(error) => {
+                    stop.store(true, AtomicOrdering::Relaxed);
+                    return Err(error.into());
+                }
+            };
+            let outcome = written
+                .admit(converted.source, converted.offset, converted.length)
+                .map_err(E::from)
+                .and_then(|()| write(&converted));
+            if outcome.is_err() {
+                stop.store(true, AtomicOrdering::Relaxed);
+                return outcome;
+            }
+            report.chunks += 1;
+            report.weight_bytes += converted.length as u64;
+            let _ = pool_tx.send(converted.buffer);
+        }
+        Ok(())
+    })
+}
+
+/// Reads whole tensors of the file as they lie into write-sized buffers.
+fn retained_worker(
+    original_source: FrozenPayloadSource<'_>,
+    tensors: &[ManifestTensorDescriptor],
+    line: &UploadLine<'_>,
+) -> ServingResult<()> {
+    while let Some(source) = line.tensor() {
+        let tensor = tensors
+            .get(source)
+            .ok_or_else(|| refusal("tensor index".to_owned()))?;
+        let payload = AdmittedTensor::of(original_source, &tensor.name)?;
+        let mut offset = 0_u64;
+        while offset != tensor.length {
+            let mut buffer = line.buffer()?;
+            let length = (tensor.length - offset).min(UPLOAD_CHUNK_BYTES as u64) as usize;
+            let target = buffer
+                .get_mut(..length)
+                .ok_or_else(|| refusal("upload buffer"))?;
+            payload.read_into(offset, target)?;
+            line.send(Converted {
+                source,
+                offset,
+                buffer,
+                length,
+            })?;
+            offset += length as u64;
+        }
+    }
+    Ok(())
+}
+
+/// The write of a part of a tensor that keeps the file's encoding.
+fn retained_chunk<'a>(
+    tensor: &ManifestTensorDescriptor,
+    part: &'a Converted,
+) -> ServingResult<ModelChunk<'a>> {
+    let bytes = part.bytes()?;
+    let (component, hash) = if tensor.span == 0 {
+        let first =
+            usize::try_from(part.offset / TREE_CHUNK_BYTES).map_err(|_| refusal("leaf index"))?;
+        let leaves = tensor
+            .chunks
+            .get(first..first + part.length.div_ceil(LEAF_BYTES))
+            .ok_or_else(|| refusal("a Nano write reaches past its leaves"))?;
+        (
+            COMPONENT_WEIGHTS,
+            write_tree_hash(part.length as u64, leaves),
+        )
+    } else {
+        (COMPONENT_CONSTANTS, chunk_hash(bytes))
+    };
+    Ok(ModelChunk {
+        component,
+        offset: tensor
+            .offset
+            .checked_add(part.offset)
+            .ok_or_else(|| refusal("Nano write offset overflow"))?,
+        bytes,
+        hash: hash.map_err(|error| refusal(error.to_string()))?,
+    })
+}
+
 impl ProducedManifest {
     /// Streams the model's destination bytes to `write` as the writes this manifest describes:
     /// the resident metadata (component 2), then the constants span (component 1), then every
@@ -3967,129 +4146,53 @@ impl ProducedManifest {
                 .get(*index)
                 .map_or(0, |source| source.destination_offset)
         });
-        let workers = worker_count(order.len()).min(8);
-        let mut written = TensorWriteOrder::new(self.resident.sources.len());
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
-        let pool_rx = std::sync::Mutex::new(pool_rx);
         let original_source = model.source().payload_source();
-        std::thread::scope(|scope| -> Result<(), E> {
-            // Both ends a worker could block on are owned by this closure, so they close when it
-            // returns — on success or on the first refusal — and every worker ends before the join.
-            let pool_tx = pool_tx;
-            let (converted_tx, converted_rx) =
-                mpsc::sync_channel::<ServingResult<Converted>>(workers * 2);
-            for _ in 0..workers * 2 {
-                pool_tx
-                    .send(bounded_buffer(UPLOAD_CHUNK_BYTES)?)
-                    .map_err(|_| refusal("upload buffer pool closed"))?;
-            }
-            for _ in 0..workers {
-                let converted_tx = converted_tx.clone();
-                let (order, next, stop, pool_rx) = (&order, &next, &stop, &pool_rx);
-                scope.spawn(move || {
-                    let outcome = upload_worker(
-                        original_source,
-                        &self.resident.sources,
-                        order,
-                        next,
-                        stop,
-                        pool_rx,
-                        &converted_tx,
-                    );
-                    if let Err(error) = outcome {
-                        stop.store(true, AtomicOrdering::Relaxed);
-                        let _ = converted_tx.send(Err(error));
-                    }
-                });
-            }
-            drop(converted_tx);
-            loop {
-                let begun = std::time::Instant::now();
-                let Ok(received) = converted_rx.recv() else {
-                    break;
-                };
-                report.waited += begun.elapsed();
-                let converted = match received {
-                    Ok(converted) => converted,
-                    Err(error) => {
-                        stop.store(true, AtomicOrdering::Relaxed);
-                        return Err(error.into());
-                    }
-                };
-                let outcome = written
-                    .admit(converted.source, converted.offset, converted.length)
-                    .map_err(E::from)
-                    .and_then(|()| self.write_converted(&tensors, &converted, &mut write));
-                if outcome.is_err() {
-                    stop.store(true, AtomicOrdering::Relaxed);
-                    return outcome;
-                }
-                report.chunks += 1;
-                report.weight_bytes += converted.length as u64;
-                let _ = pool_tx.send(converted.buffer);
-            }
-            Ok(())
-        })?;
+        pipelined(
+            &order,
+            self.resident.sources.len(),
+            &mut report,
+            |line| upload_worker(original_source, &self.resident.sources, line),
+            |converted| self.write_converted(&tensors, converted, &mut write),
+        )?;
         Ok(report)
     }
 
-    // Nano preserves every encoding. Authenticate the bytes of each retained
-    // tensor before they leave the host, including the plain-hash constants.
+    /// Nano's bytes keep the file's encodings, so its workers only read. The constants go first, each
+    /// write under its plain hash; the receiver holds every byte of either span to the manifest's
+    /// leaves, so a byte that changed in the file is refused there.
     fn upload_nano<E: From<ServingRefusal>>(
         &self,
         model: &AdmittedModel,
         write: &mut impl FnMut(ModelChunk<'_>) -> Result<(), E>,
         mut report: UploadReport,
     ) -> Result<UploadReport, E> {
-        let mut buffer = bounded_buffer(UPLOAD_CHUNK_BYTES)?;
+        let tensors = &self.manifest.tensors;
+        let of_span = |span| {
+            (0..tensors.len())
+                .filter(|index| {
+                    tensors
+                        .get(*index)
+                        .is_some_and(|tensor| tensor.span == span)
+                })
+                .collect::<Vec<_>>()
+        };
+        let original_source = model.source().payload_source();
         for span in [1, 0] {
-            for tensor in self.manifest.tensors.iter().filter(|t| t.span == span) {
-                let source = model.tensor(&tensor.name)?;
-                let mut offset = 0u64;
-                for leaves in tensor.chunks.chunks(UPLOAD_CHUNK_BYTES / LEAF_BYTES) {
-                    let left = tensor
-                        .length
-                        .checked_sub(offset)
-                        .ok_or_else(|| refusal("invalid Nano leaf offset"))?;
-                    let len = left.min(UPLOAD_CHUNK_BYTES as u64) as usize;
-                    let data = buffer
-                        .get_mut(..len)
-                        .ok_or_else(|| refusal("invalid Nano upload buffer"))?;
-                    source.read_into(offset, data)?;
-                    if data
-                        .chunks(LEAF_BYTES)
-                        .map(|piece| <[u8; 32]>::from(Sha256::digest(piece)))
-                        .ne(leaves.iter().copied())
-                    {
-                        return Err(
-                            refusal(format!("Nano source changed for {}", tensor.name)).into()
-                        );
-                    }
-                    let (component, hash) = if span == 0 {
-                        (COMPONENT_WEIGHTS, write_tree_hash(len as u64, leaves))
-                    } else {
-                        (COMPONENT_CONSTANTS, chunk_hash(data))
-                    };
-                    write(ModelChunk {
-                        component,
-                        offset: tensor
-                            .offset
-                            .checked_add(offset)
-                            .ok_or_else(|| refusal("Nano write offset overflow"))?,
-                        bytes: data,
-                        hash: hash.map_err(|error| refusal(error.to_string()))?,
-                    })?;
-                    report.chunks += 1;
-                    if span == 0 {
-                        report.weight_bytes += len as u64;
-                    }
-                    offset += len as u64;
-                }
-                if offset != tensor.length {
-                    return Err(refusal("incomplete Nano tensor upload").into());
-                }
+            pipelined(
+                &of_span(span),
+                tensors.len(),
+                &mut report,
+                |line| retained_worker(original_source, tensors, line),
+                |converted| {
+                    let tensor = tensors
+                        .get(converted.source)
+                        .ok_or_else(|| refusal("a Nano write names no tensor"))?;
+                    write(retained_chunk(tensor, converted)?)
+                },
+            )?;
+            if span == 1 {
+                // The report counts the weights span alone.
+                report.weight_bytes = 0;
             }
         }
         Ok(report)
@@ -4114,17 +4217,13 @@ impl ProducedManifest {
             .chunks
             .get(first..first + count)
             .ok_or_else(|| refusal("converted write reaches past its leaves"))?;
-        let bytes = converted
-            .buffer
-            .get(..converted.length)
-            .ok_or_else(|| refusal("converted write length"))?;
         write(ModelChunk {
             component: COMPONENT_WEIGHTS,
             offset: source
                 .destination_offset
                 .checked_add(converted.offset)
                 .ok_or_else(|| refusal("weights offset overflow"))?,
-            bytes,
+            bytes: converted.bytes()?,
             hash: write_tree_hash(converted.length as u64, leaves)
                 .map_err(|error| refusal(error.to_string()))?,
         })
@@ -4232,26 +4331,10 @@ impl TensorWriteOrder {
 fn upload_worker(
     original_source: FrozenPayloadSource<'_>,
     sources: &[ResidentMetadataSource],
-    order: &[usize],
-    next: &AtomicUsize,
-    stop: &AtomicBool,
-    pool: &std::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
-    converted: &mpsc::SyncSender<ServingResult<Converted>>,
+    line: &UploadLine<'_>,
 ) -> ServingResult<()> {
-    let take = || -> ServingResult<Vec<u8>> {
-        pool.lock()
-            .map_err(|_| refusal("upload buffer pool poisoned"))?
-            .recv()
-            .map_err(|_| refusal("upload buffer pool closed"))
-    };
     let mut scratch = Scratch::new()?;
-    loop {
-        if stop.load(AtomicOrdering::Relaxed) {
-            return Ok(());
-        }
-        let Some(&index) = order.get(next.fetch_add(1, AtomicOrdering::Relaxed)) else {
-            return Ok(());
-        };
+    while let Some(index) = line.tensor() {
         let source = sources
             .get(index)
             .ok_or_else(|| refusal("source index".to_owned()))?;
@@ -4280,7 +4363,7 @@ fn upload_worker(
         let mut emit = |mut bytes: &[u8]| -> ServingResult<()> {
             while !bytes.is_empty() {
                 if buffer.is_none() {
-                    buffer = Some(take()?);
+                    buffer = Some(line.buffer()?);
                 }
                 let target = buffer
                     .as_mut()
@@ -4297,14 +4380,12 @@ fn upload_worker(
                     let full = buffer
                         .take()
                         .ok_or_else(|| refusal("upload buffer".to_owned()))?;
-                    converted
-                        .send(Ok(Converted {
-                            source: index,
-                            offset,
-                            buffer: full,
-                            length: filled,
-                        }))
-                        .map_err(|_| refusal("upload stopped"))?;
+                    line.send(Converted {
+                        source: index,
+                        offset,
+                        buffer: full,
+                        length: filled,
+                    })?;
                     offset += filled as u64;
                     filled = 0;
                 }
@@ -4341,16 +4422,15 @@ fn upload_worker(
             )));
         }
         if let Some(rest) = buffer.take() {
-            converted
-                .send(Ok(Converted {
-                    source: index,
-                    offset,
-                    buffer: rest,
-                    length: filled,
-                }))
-                .map_err(|_| refusal("upload stopped"))?;
+            line.send(Converted {
+                source: index,
+                offset,
+                buffer: rest,
+                length: filled,
+            })?;
         }
     }
+    Ok(())
 }
 
 fn round_up(value: u64, multiple: u64) -> ServingResult<u64> {

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 #[cfg(test)]
 use std::io::{Seek, SeekFrom};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeMap, io::Read};
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_ngram::PositionalRead;
@@ -17,6 +18,8 @@ use tenta_ngram::PositionalRead;
 const LEAF_BYTES: usize = 1024 * 1024;
 
 type Layout = BTreeMap<String, Vec<u64>>;
+/// The SHA-256 of every MiB of one tensor.
+type Leaves = Vec<[u8; 32]>;
 
 fn layer_widths(layer: usize) -> [i32; 3] {
     let kv = i32::from(matches!(layer, 3 | 7 | 12 | 17 | 22 | 27 | 32 | 36 | 40));
@@ -543,7 +546,7 @@ pub struct NanoGgufSet<'a> {
     length: u64,
     digest: ContentHash,
     members: Vec<(u64, [u8; 32])>,
-    chunks: Option<Vec<Vec<[u8; 32]>>>,
+    chunks: Option<Vec<Leaves>>,
     inputs: Vec<(&'a File, u64)>,
     entries: BTreeMap<&'a str, NanoTensorSource<'a>>,
 }
@@ -686,39 +689,54 @@ impl<'a> NanoGgufSet<'a> {
             .ok_or_else(|| "tensor binding mismatch".into())
     }
 
-    /// One-MiB SHA-256 leaves of the exact tensor bytes, in name order.
+    /// One-MiB SHA-256 leaves of the exact tensor bytes, in name order, read and hashed on up to
+    /// `threads` threads, a whole tensor each.
     /// No leaf escapes if a payload or the retained length changes.
-    pub fn verified_leaves(&mut self, scratch: &mut [u8]) -> Result<Vec<Vec<[u8; 32]>>, String> {
+    pub fn verified_leaves(&mut self, threads: usize) -> Result<Vec<Leaves>, String> {
         self.chunks = None;
-        let buffer = scratch
-            .get_mut(..LEAF_BYTES)
-            .ok_or("Nano requires a one-MiB leaf buffer")?;
         for (input, length) in &self.inputs {
             check_length(input, *length)?;
         }
-        let mut result = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.values() {
-            let (input, _) = self
-                .inputs
-                .get_mut(entry.member)
-                .ok_or("missing Nano member")?;
-            let mut chunks = Vec::new();
-            let mut digest = Sha256::new();
-            let mut left = entry.tensor.byte_len;
-            while left != 0 {
-                let take = left.min(buffer.len() as u64) as usize;
-                let data = buffer.get_mut(..take).ok_or("invalid Nano leaf size")?;
-                input
-                    .read_exact_at(data, entry.local + (entry.tensor.byte_len - left))
-                    .map_err(|e| e.to_string())?;
-                digest.update(&*data);
-                chunks.push(Sha256::digest(&*data).into());
-                left -= take as u64;
+        let entries = self.entries.values().collect::<Vec<_>>();
+        let inputs = &self.inputs;
+        let next = AtomicUsize::new(0);
+        let work = || -> Result<Vec<(usize, Leaves)>, String> {
+            let mut buffer = vec![0; LEAF_BYTES];
+            let mut done = Vec::new();
+            while let Some((at, entry)) = {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                entries.get(at).map(|entry| (at, entry))
+            } {
+                let (input, _) = inputs.get(entry.member).ok_or("missing Nano member")?;
+                match entry.leaves(input, &mut buffer) {
+                    Ok(leaves) => done.push((at, leaves)),
+                    Err(error) => {
+                        // The other threads take no further tensor.
+                        next.store(entries.len(), Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
             }
-            if <[u8; 32]>::from(digest.finalize()) != entry.digest {
-                return Err("Nano leaf source changed".into());
+            Ok(done)
+        };
+        let replies = std::thread::scope(|scope| {
+            let handles = (0..threads.clamp(1, entries.len().max(1)))
+                .map(|_| scope.spawn(work))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("a Nano leaf thread panicked".into()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut result = vec![Vec::new(); entries.len()];
+        for reply in replies {
+            for (at, leaves) in reply? {
+                *result.get_mut(at).ok_or("a Nano leaf names no tensor")? = leaves;
             }
-            result.push(chunks);
         }
         for (input, length) in &self.inputs {
             check_length(input, *length)?;
@@ -842,6 +860,27 @@ impl NanoTensorSource<'_> {
         };
         verify(&mut reader, self.tensor.byte_len, self.digest, scratch)
     }
+
+    /// The leaves of this tensor's bytes, which must still be the bytes admission hashed.
+    fn leaves(&self, file: &File, buffer: &mut [u8]) -> Result<Leaves, String> {
+        let mut leaves = Vec::new();
+        let mut digest = Sha256::new();
+        let mut left = self.tensor.byte_len;
+        while left != 0 {
+            let take = left.min(LEAF_BYTES as u64) as usize;
+            let data = buffer.get_mut(..take).ok_or("invalid Nano leaf size")?;
+            file.read_exact_at(data, self.local + (self.tensor.byte_len - left))
+                .map_err(|e| e.to_string())?;
+            digest.update(&*data);
+            leaves.push(Sha256::digest(&*data).into());
+            left -= take as u64;
+        }
+        if <[u8; 32]>::from(digest.finalize()) != self.digest {
+            return Err("Nano leaf source changed".into());
+        }
+        Ok(leaves)
+    }
+
     pub fn tensor(&self) -> &TensorDescriptor {
         self.tensor
     }
@@ -872,14 +911,9 @@ fn retained_member_length_must_still_match() {
         entries: BTreeMap::new(),
     };
     set.verify_all(&mut [0; 4]).unwrap();
-    let mut scratch = vec![0; 1024 * 1024];
-    assert!(set.verified_leaves(&mut scratch[1..]).is_err());
     for wrong in [len - 1, len + 1] {
         set.inputs[0].1 = wrong;
-        assert_eq!(
-            set.verified_leaves(&mut scratch).unwrap_err(),
-            "member length changed"
-        );
+        assert_eq!(set.verified_leaves(2).unwrap_err(), "member length changed");
         assert_eq!(
             set.verify_all(&mut [0; 4]).unwrap_err(),
             "member length changed"
@@ -1051,7 +1085,15 @@ fn upload_rechecks_the_bytes_and_stops_before_a_changed_second_leaf() {
         set.stream_authenticated(&mut buf, || false, |_, _, _| unreachable!())
             .is_err()
     );
-    let _ = set.verified_leaves(&mut buf).unwrap();
+    let one = set.verified_leaves(1).unwrap();
+    assert_eq!(
+        one,
+        [data
+            .chunks(LEAF_BYTES)
+            .map(|leaf| Sha256::digest(leaf).into())
+            .collect::<Vec<[u8; 32]>>()]
+    );
+    assert_eq!(set.verified_leaves(8).unwrap(), one);
     let mut out = vec![];
     set.stream_authenticated(
         &mut buf,
@@ -1100,7 +1142,8 @@ fn upload_rechecks_the_bytes_and_stops_before_a_changed_second_leaf() {
         "Nano upload source changed"
     );
     assert_eq!(seen, LEAF_BYTES);
-    assert!(set.verified_leaves(&mut buf).is_err());
+    assert!(set.verified_leaves(1).is_err());
+    assert!(set.verified_leaves(8).is_err());
     assert!(
         set.stream_authenticated(&mut buf, || false, |_, _, _| unreachable!())
             .is_err()

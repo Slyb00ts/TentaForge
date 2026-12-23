@@ -73,13 +73,20 @@ fn residual_and_latent_keep_the_host_operations() {
             let text = module.image.text();
             assert!(!text.contains("fma.") && !text.contains(".ftz"));
             assert_eq!(text.matches("bar.sync 0;").count(), 2);
-            assert_eq!(text.matches("ld.shared.v4.f32").count(), 16);
+            // A lane reads its run once, or twice where no lines tell about it, and the first lane may read any run again.
+            let runs = (if lanes == 512 { 2 } else { 3 }) * lanes_of(lanes) / 4;
+            assert_eq!(text.matches("ld.shared.v4.f32").count(), runs);
             assert_eq!(text.matches("sqrt.rn.f32").count(), 1);
             assert_eq!(text.matches("st.global.f32").count(), stores);
             assert_eq!(module.descriptor.bounds.exact_block, Some([lanes, 1, 1]));
             assert_eq!(module.descriptor.bounds.max_local_bytes, 0);
         }
     }
+}
+
+/// The squares of one lane's run in the program of `lanes` lanes.
+fn lanes_of(lanes: u32) -> usize {
+    (if lanes == 512 { HIDDEN } else { LATENT }) as usize / 32
 }
 
 /// Memory of the interpreter. An access must lie whole in one buffer and on its own alignment. Shared memory is
@@ -126,18 +133,30 @@ fn compute(op: &str, a: [u64; 3]) -> u64 {
     let [p, q] = [a[0], a[1]].map(|v| v & 0xffff_ffff);
     let bits = |v: f32| u64::from(v.to_bits());
     match op {
-        "mov.u32" | "mov.u64" | "mov.f32" => a[0],
+        "mov.u32" | "mov.b32" | "mov.u64" | "mov.f32" => a[0],
         "add.u64" => a[0].wrapping_add(a[1]),
+        "add.s32" => (p + q) & 0xffff_ffff,
+        "sub.s32" => p.wrapping_sub(q) & 0xffff_ffff,
+        "abs.s32" => u64::from((p as i32).unsigned_abs()),
+        "min.s32" => u64::from((p as i32).min(q as i32) as u32),
+        "setp.gt.s32" => u64::from(p as i32 > q as i32),
+        "add.u32" => (p + q) & 0xffff_ffff,
         "sub.u32" => p.wrapping_sub(q) & 0xffff_ffff,
+        "shr.u32" => p >> q,
+        "and.b32" => p & q,
+        "or.b32" => p | q,
         "mad.wide.u32" => (p * q).wrapping_add(a[2]),
-        "selp.b64" => a[usize::from(a[2] == 0)],
+        "selp.b32" | "selp.b64" | "selp.f32" => a[usize::from(a[2] == 0)],
         "setp.eq.u32" => u64::from(p == q),
         "setp.ne.u32" => u64::from(p != q),
+        "setp.gt.u32" => u64::from(p > q),
         "setp.lt.u32" => u64::from(p < q),
+        "setp.lt.and.u32" => u64::from(p < q) & a[2],
         "setp.ge.u32" => u64::from(p >= q),
         "and.pred" => a[0] & a[1],
         "testp.finite.f32" => u64::from(x.is_finite()),
         "add.rn.f32" => bits(x + y),
+        "sub.rn.f32" => bits(x - y),
         "mul.rn.f32" => bits(x * y),
         "div.rn.f32" => bits(x / y),
         "sqrt.rn.f32" => bits(x.sqrt()),
@@ -145,9 +164,19 @@ fn compute(op: &str, a: [u64; 3]) -> u64 {
     }
 }
 
+/// Where a lane waits: for its group, or with the line before its place for its warp.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stop {
+    Runs,
+    Group,
+    Warp,
+    Ended,
+}
+
 struct Lane<'a> {
     held: HashMap<&'a str, u64>,
     at: usize,
+    stop: Stop,
 }
 
 impl<'a> Lane<'a> {
@@ -155,14 +184,14 @@ impl<'a> Lane<'a> {
         if name.starts_with('%') || name == "smem" {
             return self.held[name];
         }
-        match name.strip_prefix("0f") {
+        match name.strip_prefix("0f").or_else(|| name.strip_prefix("0x")) {
             Some(digits) => u64::from_str_radix(digits, 16).unwrap(),
             None => name.parse().unwrap(),
         }
     }
 
-    /// Run to the next barrier (true) or to the return (false).
-    fn run(&mut self, lines: &[&'a str], args: &HashMap<&str, u64>, memory: &mut Memory) -> bool {
+    /// Run to the next place where other lanes are waited for, or to the return.
+    fn run(&mut self, lines: &[&'a str], args: &HashMap<&str, u64>, memory: &mut Memory) -> Stop {
         loop {
             let line = lines[self.at];
             self.at += 1;
@@ -180,8 +209,9 @@ impl<'a> Lane<'a> {
             }
             let (op, rest) = code.split_once(' ').unwrap_or((code, ""));
             match op {
-                "ret" => return false,
-                "bar.sync" => return true,
+                "ret" => return Stop::Ended,
+                "bar.sync" => return Stop::Group,
+                "bar.warp.sync" | "shfl.sync.up.b32" | "shfl.sync.bfly.b32" => return Stop::Warp,
                 "bra" => {
                     let label = |line: &&str| line.strip_suffix(':') == Some(rest);
                     self.at = lines.iter().position(label).unwrap();
@@ -200,10 +230,14 @@ impl<'a> Lane<'a> {
             };
             if op.starts_with("ld.param") {
                 self.held.insert(names[0], args[names[1]]);
-            } else if matches!(op, "st.global.f32" | "st.shared.f32") {
-                let (to, value) = (reach(self, names[0]), self.value(names[1]) as u32);
-                assert_eq!(to >> 32 == 1, op == "st.shared.f32", "{line}");
-                memory.at(to, 4).copy_from_slice(&value.to_le_bytes());
+            } else if op.starts_with("st.") {
+                let (to, words) = (reach(self, names[0]), &names[1..]);
+                assert_eq!(to >> 32 == 1, op.starts_with("st.shared"), "{line}");
+                let words = words
+                    .iter()
+                    .flat_map(|name| (self.value(name) as u32).to_le_bytes());
+                let words: Vec<u8> = words.collect();
+                memory.at(to, words.len() as u64).copy_from_slice(&words);
             } else if op.starts_with("ld.") {
                 let (&from, to) = names.split_last().unwrap();
                 let from = reach(self, from);
@@ -220,6 +254,38 @@ impl<'a> Lane<'a> {
                 self.held.insert(names[0], compute(op, taken));
             }
         }
+    }
+}
+
+/// Let the lanes of a warp, of which each stopped at one line, go on: past a warp barrier, or with what a shuffle brings
+/// from `n` lanes below. A lane with no such neighbour gets its own value back.
+fn meet<'a>(warp: &mut [Lane<'a>], lines: &[&'a str]) {
+    let at = warp[0].at;
+    assert!(
+        warp.iter()
+            .all(|lane| (lane.stop, lane.at) == (Stop::Warp, at))
+    );
+    let line = lines[at - 1].trim_end_matches(';');
+    if let Some((form, rest)) = line
+        .strip_prefix("shfl.sync.")
+        .and_then(|l| l.split_once(".b32 "))
+    {
+        let names: Vec<&'a str> = rest.split(", ").collect();
+        let distance: usize = names[2].parse().unwrap();
+        let up = form == "up";
+        assert_eq!(names[3..], [if up { "0" } else { "0x1f" }, "0xffffffff"]);
+        let values: Vec<u64> = warp.iter().map(|lane| lane.value(names[1])).collect();
+        for (i, lane) in warp.iter_mut().enumerate() {
+            let from = if up {
+                i.checked_sub(distance).unwrap_or(i)
+            } else {
+                i ^ distance
+            };
+            lane.held.insert(names[0], values[from]);
+        }
+    }
+    for lane in warp {
+        lane.stop = Stop::Runs;
     }
 }
 
@@ -258,20 +324,34 @@ fn interpret(
             .map(|lane| Lane {
                 held: special.into_iter().chain([("%tid.x", lane)]).collect(),
                 at: 0,
+                stop: Stop::Runs,
             })
             .collect();
-        if backwards {
-            lanes.reverse();
-        }
         loop {
-            let waiting = lanes
-                .iter_mut()
-                .filter_map(|lane| lane.run(&lines, &args, memory).then_some(()))
-                .count();
-            if waiting == 0 {
+            for step in 0..lanes.len() {
+                let last = lanes.len() - 1;
+                let lane = &mut lanes[if backwards { last - step } else { step }];
+                if lane.stop == Stop::Runs {
+                    lane.stop = lane.run(&lines, &args, memory);
+                }
+            }
+            let mut met = false;
+            for warp in lanes.chunks_mut(32) {
+                if warp.iter().any(|lane| lane.stop == Stop::Warp) {
+                    meet(warp, &lines);
+                    met = true;
+                }
+            }
+            if met {
+                continue;
+            }
+            if lanes.iter().all(|lane| lane.stop == Stop::Ended) {
                 break;
             }
-            assert_eq!(waiting, lanes.len(), "a barrier some lanes never reach");
+            for lane in &mut lanes {
+                let stop = std::mem::replace(&mut lane.stop, Stop::Runs);
+                assert_eq!(stop, Stop::Group, "a barrier some lanes never reach");
+            }
         }
     }
 }
@@ -319,7 +399,7 @@ impl Turn {
     fn new(streams: &[f32], constants: [&[f32]; 2], places: [usize; 2], shape: [u32; 2]) -> Self {
         let [write, read] = constants;
         let tokens = streams.len() / (3 * WIDTH);
-        let mut memory = Memory::new(2 * ROW);
+        let mut memory = Memory::new((LINES_AT + 2 * LINES) as usize);
         let streams = memory.add(bytes(streams));
         let scratch = memory.add(vec![0xaa; tokens * (KEPT + ROW)]);
         let write = memory.add(bytes(write));
@@ -431,6 +511,45 @@ fn a_residual_turn_has_the_schedules_bits() {
                 assert_eq!(kept, [0xaa; 4], "one read writes one row");
             }
         }
+    }
+}
+
+/// The runs of a row's squares join to the host's serial sum where it is hardest: squares that lie half way between two
+/// sums, whose choice is the parity of the sum before, and sums that change their binade inside a run or skip many.
+#[test]
+fn the_runs_of_a_row_join_to_the_serial_sum() {
+    let mut noise = Noise(31);
+    let mut odd = |count: usize| -> Vec<f32> {
+        let row = noise.row(count, 3.);
+        row.iter().map(|v| 2. * v.floor() + 1.).collect()
+    };
+    // From 2^24 on a sum is even, so each of these squares is a tie or next to one.
+    let ties = [vec![4096.], odd(WIDTH - 1)].concat();
+    let mut late = odd(WIDTH);
+    late[..1000].fill(0.);
+    late[1700] = 4096.;
+    late[1701] = 5000.;
+    let mut steps = odd(WIDTH);
+    for (i, v) in steps.iter_mut().enumerate() {
+        *v *= [1., 64., 1., 4096.][i * 4 / WIDTH];
+    }
+    let mut thirds = odd(WIDTH);
+    for (i, v) in thirds.iter_mut().enumerate() {
+        *v /= (3 + i % 5) as f32;
+    }
+    let ones = vec![1.; WIDTH];
+    for (case, row) in [ties, late, steps, thirds, vec![0.; WIDTH], ones.clone()]
+        .iter()
+        .enumerate()
+    {
+        let record = (vec![1., 0., 0.], ones.clone());
+        let expected = schedule::read_streams([row.as_slice(); 3], &record.0, &record.1).unwrap();
+        let constants = read_records(&[record]);
+        let mut turn = Turn::new(&[0.; 3 * WIDTH], [&[0.; 12], &constants], [0; 2], [0, 1]);
+        turn.memory.write(turn.args[1], row);
+        turn.run(TARGETS[case % 3], case % 2 == 1);
+        let found = turn.memory.row(turn.args[5], WIDTH);
+        assert_same(&found, &expected, &format!("sum {case}"));
     }
 }
 
@@ -580,7 +699,7 @@ fn latent(rows: &[Picks], weights: &[[f32; 10]], gain: &[f32], own: u32) -> Vec<
     local.resize(tokens * 10 * LATENT_ROW, 0xff);
     let grid = nano_latent_grid(latent_views(tokens)).unwrap();
     let mut answers = [false, true].map(|backwards| {
-        let mut memory = Memory::new(LATENT_ROW);
+        let mut memory = Memory::new(LATENT_ROW + PARTS as usize);
         let args = [&packet, &local, &bytes(gain)].map(|data| memory.add(data.clone()));
         let out = memory.add(vec![0xaa; tokens * LATENT_ROW]);
         let args = [args[0], args[1], args[2], out];

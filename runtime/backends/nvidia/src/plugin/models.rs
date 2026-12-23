@@ -2809,6 +2809,14 @@ impl Models {
         {
             entry.encoding = crate::plugin::precision::PLAN_BF16;
         }
+        // Nano's INT8 prompt products (ADR-0050 amendment of 2026-12-23) are echoed the same way, its decode's are exact
+        if record.nano.is_some_and(|nano| nano.coded_prompt)
+            && let Some(entry) = plan.iter_mut().find(|entry| {
+                entry.role == tenta_device::plugin::repr::precision_role::PROMPT_ACTIVATION
+            })
+        {
+            entry.encoding = crate::plugin::precision::PLAN_Q8_BLOCKS;
+        }
         // the load-time `Q8_0` copy the load honoured (role 26) is echoed with its scope, so the host reads what the
         // sealed model computes (the operator's `q8-copy` names the layers' copy a lossy decode)
         if record.weight_copy != 0

@@ -7,9 +7,11 @@
 use super::NanoArenas;
 use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::sparse::{
-    SPREAD, index_mean, index_norm, index_norm_grids,
+    FEW_INDEX_ROWS, SPREAD, index_mean, index_mean_wide, index_mean_wide_grid, index_norm,
+    index_norm_grids,
 };
 use crate::engine::{EngineError, target_of};
+use crate::kernel::LaunchConfig;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tenta_execution_artifact::{ExecutionManifest, nemochonk_branches};
@@ -38,6 +40,8 @@ struct Place {
 
 pub(super) struct Norms {
     mean: Arc<LoadedKernel>,
+    /// The mean of a few rows, for the same bits.
+    mean_wide: Arc<LoadedKernel>,
     scale: Arc<LoadedKernel>,
     places: BTreeMap<(usize, IndexSide), Place>,
 }
@@ -93,6 +97,7 @@ impl Norms {
         };
         Ok(Self {
             mean: load(index_mean)?,
+            mean_wide: load(index_mean_wide)?,
             scale: load(index_norm)?,
             places,
         })
@@ -119,16 +124,18 @@ impl Norms {
             arena.view(starts[0], 4 * width)?,
             arena.view(starts[1], 4 * width)?,
         ];
-        let launch = |program: &LoadedKernel, grid, args: &[Arg<'_>]| {
+        let launch = |program: &LoadedKernel, grid: &LaunchConfig, args: &[Arg<'_>]| {
             let queued = program.launch(grid, args, None);
             queued.map_err(|e| EngineError(e.to_string()))
         };
         let (values, spread) = (Arg::View(rows), Arg::View(spread));
-        launch(
-            &self.mean,
-            &mean,
-            &[values, spread, Arg::U32(wide), Arg::U32(many)],
-        )?;
+        if many <= FEW_INDEX_ROWS {
+            let grid = index_mean_wide_grid(many, wide).ok_or_else(invalid)?;
+            launch(&self.mean_wide, &grid, &[values, spread, Arg::U32(wide)])?;
+        } else {
+            let args = [values, spread, Arg::U32(wide), Arg::U32(many)];
+            launch(&self.mean, &mean, &args)?;
+        }
         let [gain, bias, raised] = [&gain, &bias, raised].map(Arg::View);
         launch(
             &self.scale,

@@ -5,14 +5,14 @@
 // =============================================================================
 
 //! Both programs repeat functions of `tenta_schedule::nemochonk` on the coordinator, so the residual streams
-//! of a decode row or a prompt block stay there. Every product and every sum rounds on its own, in the host's
-//! order, and one lane adds the energy serially. Finite rows have the host's bits. The bits of a NaN are not
-//! part of this.
+//! of a decode row or a prompt block stay there. Every product and every sum rounds on its own, and the energy of
+//! a row is the host's serial sum. Finite rows have the host's bits. The bits of a NaN are not part of this.
 //!
 //! A launch has one workgroup a token, and no workgroup reads or writes another token's rows. A row therefore
 //! has the same bits alone and inside any block.
 
 use super::block::MOST_TOKENS;
+use super::serial::{Add, Real, emit_serial_sum};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
@@ -83,7 +83,7 @@ pub fn nano_residual_grid(bytes: [usize; 7], terms: u32, reads: u32) -> Option<L
 pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "nano_residual")?;
     k.exact_block([512, 1, 1])?;
-    k.shared(2 * 4 * HIDDEN, 0);
+    k.shared(LINES_AT + 2 * LINES, 0);
     for name in ["streams", "update", "extra", "write", "read", "row", "kept"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -100,22 +100,25 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
     let terms = k.ld_param("terms")?;
     let reads = k.ld_param("reads")?;
     let [lane, token] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let [shared, own, gains] = std::array::from_fn(|_| k.reg(RegClass::B64));
-    let [test, single, good] = std::array::from_fn(|_| k.reg(RegClass::Pred));
-    let [value, part, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let mix: [Reg; 9] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let gain: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let [shared, own, line, gains] = std::array::from_fn(|_| k.reg(RegClass::B64));
+    let [test, single, good, none, both, leads] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    let [part, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let mix: [Reg; 12] = std::array::from_fn(|_| k.reg(RegClass::F32));
     // Six columns a lane, 512 apart. No lane reads another lane's column.
-    let delta: [Reg; 6] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let cells: [[Reg; 3]; 6] =
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
-    let next: [[Reg; 3]; 6] =
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
-    let rows: [[Reg; 6]; 2] =
+    let mut six = || -> [Reg; 6] { std::array::from_fn(|_| k.reg(RegClass::F32)) };
+    let [delta, second] = [six(), six()];
+    let [cells, next] = [(); 2].map(|()| [six(), six(), six()]);
+    let [rows, norms] = [(); 2].map(|()| [six(), six()]);
+    let squares = six();
+    let weights: [[Reg; 3]; 2] =
         std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u64 {shared}, smem;"));
     k.line(format!("mad.wide.u32 {own}, {lane}, 4, {shared};"));
+    k.line(format!("shr.u32 {token}, {lane}, 5;"));
+    k.line(format!("mad.wide.u32 {line}, {token}, 4, {shared};"));
+    k.line(format!("and.b32 {token}, {lane}, 31;"));
+    k.line(format!("setp.eq.u32 {leads}, {token}, 0;"));
     k.line(format!("mad.wide.u32 {gains}, {lane}, 4, {read};"));
     k.line(format!("mov.u32 {token}, %ctaid.x;"));
     for (p, rows) in [(streams, 3), (update, 1), (extra, 1), (row, 1), (kept, 1)] {
@@ -123,84 +126,118 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mad.wide.u32 {p}, {token}, {pitch}, {p};"));
         k.line(format!("mad.wide.u32 {p}, {lane}, 4, {p};"));
     }
+    k.line(format!("setp.eq.u32 {none}, {terms}, 0;"));
+    k.line(format!("setp.gt.u32 {both}, {terms}, 1;"));
     k.line(format!("setp.lt.u32 {single}, {reads}, 2;"));
-    for (i, d) in delta.iter().enumerate() {
-        k.line(format!("ld.global.f32 {d}, [{update}+{}];", 2048 * i));
-        for v in next[i] {
-            k.line(format!("mov.f32 {v}, {d};"));
+    // Every load goes out before the first of them is waited for: a lone row is mostly the memory's latency.
+    let load = |k: &mut KernelBuilder, guard: &str, to: Reg, from: Reg, at: usize| {
+        k.line(format!("{guard}ld.global.f32 {to}, [{from}+{at}];"));
+    };
+    let [some, two, pair] = [
+        format!("@!{none} "),
+        format!("@{both} "),
+        format!("@!{single} "),
+    ];
+    for (i, &c) in mix.iter().enumerate() {
+        load(&mut k, &some, c, write, 4 * i);
+    }
+    for (r, guard) in ["", &pair].into_iter().enumerate() {
+        let from = NANO_READ_BYTES * r;
+        for (s, &c) in weights[r].iter().enumerate() {
+            load(&mut k, guard, c, read, from + 4 * s);
         }
-    }
-    k.line(format!("setp.eq.u32 {test}, {terms}, 0;"));
-    k.line(format!("@{test} bra store_streams;"));
-    k.line(format!("setp.lt.u32 {test}, {terms}, 2;"));
-    k.line(format!("@{test} bra mix_streams;"));
-    for (i, d) in delta.iter().enumerate() {
-        k.line(format!("ld.global.f32 {value}, [{extra}+{}];", 2048 * i));
-        k.line(format!("add.rn.f32 {d}, {d}, {value};"));
-    }
-    k.label("mix_streams")?;
-    for (i, c) in mix.iter().chain(&gain).enumerate() {
-        k.line(format!("ld.global.f32 {c}, [{write}+{}];", 4 * i));
+        for (i, &c) in norms[r].iter().enumerate() {
+            load(&mut k, guard, c, gains, from + 16 + 2048 * i);
+        }
     }
     for i in 0..6 {
-        for (s, c) in cells[i].iter().enumerate() {
-            k.line(format!(
-                "ld.global.f32 {c}, [{streams}+{}];",
-                12288 * s + 2048 * i
-            ));
+        let column = 2048 * i;
+        load(&mut k, "", delta[i], update, column);
+        load(&mut k, &two, second[i], extra, column);
+        for (s, stream) in cells.iter().enumerate() {
+            load(&mut k, &some, stream[i], streams, 12288 * s + column);
         }
-        for (s, out) in next[i].iter().enumerate() {
+    }
+    for stream in &next {
+        for (out, d) in stream.iter().zip(delta) {
+            k.line(format!("mov.f32 {out}, {d};"));
+        }
+    }
+    k.line(format!("@{none} bra read_streams;"));
+    for (d, value) in delta.iter().zip(second) {
+        k.line(format!("@{both} add.rn.f32 {d}, {d}, {value};"));
+    }
+    for (s, stream) in next.iter().enumerate() {
+        for (i, out) in stream.iter().enumerate() {
             k.line(format!(
                 "mul.rn.f32 {out}, {}, {};",
                 mix[3 * s],
-                cells[i][0]
+                cells[0][i]
             ));
             for (a, b) in [
-                (mix[3 * s + 1], cells[i][1]),
-                (mix[3 * s + 2], cells[i][2]),
-                (gain[s], delta[i]),
+                (mix[3 * s + 1], cells[1][i]),
+                (mix[3 * s + 2], cells[2][i]),
+                (mix[9 + s], delta[i]),
             ] {
                 k.line(format!("mul.rn.f32 {part}, {a}, {b};"));
                 k.line(format!("add.rn.f32 {out}, {out}, {part};"));
             }
         }
     }
-    k.label("store_streams")?;
-    for (i, column) in next.iter().enumerate() {
-        for (s, v) in column.iter().enumerate() {
+    k.label("read_streams")?;
+    for (r, (columns, weights)) in rows.iter().zip(weights).enumerate() {
+        if r == 1 {
+            k.line(format!("@{single} bra sum_rows;"));
+        }
+        for (i, out) in columns.iter().enumerate() {
+            k.line(format!("mul.rn.f32 {out}, {}, {};", weights[0], next[0][i]));
+            for s in 1..3 {
+                k.line(format!(
+                    "mul.rn.f32 {part}, {}, {};",
+                    weights[s], next[s][i]
+                ));
+                k.line(format!("add.rn.f32 {out}, {out}, {part};"));
+            }
+            let square = squares[i];
+            k.line(format!("mul.rn.f32 {square}, {out}, {out};"));
+            k.line(format!(
+                "st.shared.f32 [{own}+{}], {square};",
+                12288 * r + 2048 * i
+            ));
+        }
+        // What the lines of 32 squares come to tells the summing warp about where each of its runs starts.
+        for distance in [16, 8, 4, 2, 1] {
+            for square in squares {
+                k.line(format!(
+                    "shfl.sync.bfly.b32 {part}, {square}, {distance}, 0x1f, 0xffffffff;"
+                ));
+                k.line(format!("add.rn.f32 {square}, {square}, {part};"));
+            }
+        }
+        for (i, square) in squares.iter().enumerate() {
+            let at = LINES_AT + LINES * r as u32 + 64 * i as u32;
+            k.line(format!("@{leads} st.shared.f32 [{line}+{at}], {square};"));
+        }
+    }
+    k.label("sum_rows")?;
+    k.line("bar.sync 0;");
+    emit_serial_scale(
+        &mut k,
+        shared,
+        lane,
+        (&reads.to_string(), 2),
+        Some(LINES_AT),
+        HIDDEN,
+    )?;
+    // The other warps store the streams in the meantime.
+    for (s, stream) in next.iter().enumerate() {
+        for (i, v) in stream.iter().enumerate() {
             k.line(format!(
                 "st.global.f32 [{streams}+{}], {v};",
                 12288 * s + 2048 * i
             ));
         }
     }
-    for (r, columns) in rows.iter().enumerate() {
-        if r == 1 {
-            k.line(format!("@{single} bra sum_rows;"));
-        }
-        for (s, c) in gain.iter().enumerate() {
-            k.line(format!(
-                "ld.global.f32 {c}, [{read}+{}];",
-                NANO_READ_BYTES * r + 4 * s
-            ));
-        }
-        for (i, out) in columns.iter().enumerate() {
-            let [a, b, c] = next[i];
-            k.line(format!("mul.rn.f32 {out}, {}, {a};", gain[0]));
-            for (weight, v) in [(gain[1], b), (gain[2], c)] {
-                k.line(format!("mul.rn.f32 {part}, {weight}, {v};"));
-                k.line(format!("add.rn.f32 {out}, {out}, {part};"));
-            }
-            k.line(format!("mul.rn.f32 {part}, {out}, {out};"));
-            k.line(format!(
-                "st.shared.f32 [{own}+{}], {part};",
-                12288 * r + 2048 * i
-            ));
-        }
-    }
-    k.label("sum_rows")?;
-    k.line("bar.sync 0;");
-    emit_serial_scale(&mut k, shared, lane, &reads.to_string(), HIDDEN)?;
     k.line("bar.sync 0;");
     k.line(format!("setp.eq.u32 {good}, {lane}, {lane};"));
     for (r, (columns, out)) in rows.iter().zip([row, kept]).enumerate() {
@@ -209,65 +246,99 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
         }
         k.line(format!("ld.shared.f32 {scale}, [{shared}+{}];", 12288 * r));
         for (i, v) in columns.iter().enumerate() {
-            k.line(format!(
-                "ld.global.f32 {value}, [{gains}+{}];",
-                NANO_READ_BYTES * r + 16 + 2048 * i
-            ));
             k.line(format!("mul.rn.f32 {v}, {v}, {scale};"));
-            k.line(format!("mul.rn.f32 {v}, {v}, {value};"));
+            k.line(format!("mul.rn.f32 {v}, {v}, {};", norms[r][i]));
             k.line(format!("testp.finite.f32 {test}, {v};"));
             k.line(format!("and.pred {good}, {good}, {test};"));
             k.line(format!("st.global.f32 [{out}+{}], {v};", 2048 * i));
         }
     }
     k.label("check_rows")?;
-    k.line(format!("mov.f32 {value}, 0f7fc00000;"));
-    k.line(format!("@!{good} st.global.f32 [{streams}], {value};"));
+    k.line(format!("mov.f32 {part}, 0f7fc00000;"));
+    k.line(format!("@!{good} st.global.f32 [{streams}], {part};"));
     k.line("ret;");
     k.finish()
 }
 
-/// Lanes below `rows` each add the `width` squares of one shared row in index
-/// order and replace its first word by 1 / sqrt(sum / width + 1e-5), all in
-/// FP32 as the host norm does. A nonfinite sum becomes a NaN scale, where the
-/// host refuses the row. The squares must be complete behind a barrier and
-/// the scales need another one.
+/// Shared bytes that the lanes of one warp hand over in [`emit_serial_scale`].
+const PARTS: u32 = Real::F32.table();
+/// Where [`nano_residual`] leaves the sums of the lines of 32 squares of its two rows, and their bytes a row.
+const LINES_AT: u32 = 2 * (4 * HIDDEN + PARTS);
+const LINES: u32 = 4 * HIDDEN / 32;
+
+/// Replace the first word of each of `rows` shared rows of `width` squares by 1 / sqrt(sum / width + 1e-5), all in
+/// FP32 as the host norm does. The sum is the host's, which adds the squares in index order and rounds every step. A
+/// nonfinite sum becomes a NaN scale, where the host refuses the row. The squares must be complete behind a
+/// barrier and the scales need another one. Behind the `room` rows of squares lie [`PARTS`] bytes for each. A warp has a
+/// row, and the warps that have none pass by. About what each run comes to is summed from the lines at `lines`, or from
+/// the squares themselves.
 fn emit_serial_scale(
     k: &mut KernelBuilder,
     shared: Reg,
     lane: Reg,
-    rows: &str,
+    (rows, room): (&str, u32),
+    lines: Option<u32>,
     width: u32,
 ) -> Result<(), EmitError> {
-    let [idle, again, finite] = std::array::from_fn(|_| k.reg(RegClass::Pred));
-    let [first, at] = std::array::from_fn(|_| k.reg(RegClass::B64));
-    let left = k.reg(RegClass::B32);
-    let [total, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
-    let words: [[Reg; 4]; 16] =
-        std::array::from_fn(|_| std::array::from_fn(|_| k.reg(RegClass::F32)));
-    k.line(format!("setp.ge.u32 {idle}, {lane}, {rows};"));
+    let run = width / 32;
+    let [idle, finite] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    let [first, table] = std::array::from_fn(|_| k.reg(RegClass::B64));
+    let [row, part] = std::array::from_fn(|_| k.reg(RegClass::B32));
+    let scale = k.reg(RegClass::F32);
+    k.line(format!("shr.u32 {row}, {lane}, 5;"));
+    k.line(format!("setp.ge.u32 {idle}, {row}, {rows};"));
     k.line(format!("@{idle} bra scale_ready;"));
+    k.line(format!("and.b32 {part}, {lane}, 31;"));
     k.line(format!(
-        "mad.wide.u32 {first}, {lane}, {}, {shared};",
+        "mad.wide.u32 {first}, {row}, {}, {shared};",
         4 * width
     ));
-    k.line(format!("mov.u64 {at}, {first};"));
-    k.line(format!("mov.f32 {total}, 0f00000000;"));
-    k.line(format!("mov.u32 {left}, {};", width / 64));
-    k.label("sum_squares")?;
-    for (i, [a, b, c, d]) in words.iter().enumerate() {
+    k.line(format!("mad.wide.u32 {table}, {row}, {PARTS}, {shared};"));
+    k.line(format!("add.u64 {table}, {table}, {};", room * 4 * width));
+    let walk = |k: &mut KernelBuilder, _: &str, which: Reg, add: Add<'_>| {
+        let from = k.reg(RegClass::B64);
         k.line(format!(
-            "ld.shared.v4.f32 {{{a}, {b}, {c}, {d}}}, [{at}+{}];",
-            16 * i
+            "mad.wide.u32 {from}, {which}, {}, {first};",
+            4 * run
         ));
+        for i in 0..run / 4 {
+            let four: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::F32));
+            let [a, b, c, d] = four;
+            k.line(format!(
+                "ld.shared.v4.f32 {{{a}, {b}, {c}, {d}}}, [{from}+{}];",
+                16 * i
+            ));
+            for (column, v) in four.into_iter().enumerate() {
+                add(k, column, v);
+            }
+        }
+        Ok(())
+    };
+    let about: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::F32));
+    let mut terms = 4;
+    if let Some(lines) = lines {
+        // A run is three lines.
+        terms = run as usize / 32;
+        let from = k.reg(RegClass::B64);
+        k.line(format!("mad.wide.u32 {from}, {row}, {LINES}, {shared};"));
+        k.line(format!("mad.wide.u32 {from}, {part}, {}, {from};", run / 8));
+        for (i, line) in about.iter().enumerate().take(terms) {
+            let at = lines as usize + 4 * i;
+            k.line(format!("ld.shared.f32 {line}, [{from}+{at}];"));
+        }
+    } else {
+        for sum in about {
+            k.line(format!("mov.f32 {sum}, 0f00000000;"));
+        }
+        walk(k, "about", part, &|k, column, v| {
+            k.line(format!("add.rn.f32 {0}, {0}, {v};", about[column]));
+        })?;
     }
-    for v in words.iter().flatten() {
-        k.line(format!("add.rn.f32 {total}, {total}, {v};"));
+    for line in &about[1..terms] {
+        k.line(format!("add.rn.f32 {0}, {0}, {line};", about[0]));
     }
-    k.line(format!("add.u64 {at}, {at}, 256;"));
-    k.line(format!("sub.u32 {left}, {left}, 1;"));
-    k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
-    k.line(format!("@{again} bra sum_squares;"));
+    let place = (part, table);
+    let total = emit_serial_sum(k, Real::F32, place, about[0], &walk, "scale_ready")?;
     k.line(format!("testp.finite.f32 {finite}, {total};"));
     k.line(format!(
         "div.rn.f32 {scale}, {total}, 0f{:08X};",
@@ -313,7 +384,7 @@ pub fn nano_latent_grid(bytes: [usize; 4]) -> Option<LaunchConfig> {
 pub fn nano_latent(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "nano_latent")?;
     k.exact_block([256, 1, 1])?;
-    k.shared(4 * LATENT, 0);
+    k.shared(4 * LATENT + PARTS, 0);
     for name in ["packet", "local", "gain", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -363,7 +434,7 @@ pub fn nano_latent(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("st.shared.f32 [{own}+{}], {value};", 1024 * j));
     }
     k.line("bar.sync 0;");
-    emit_serial_scale(&mut k, shared, lane, "1", LATENT)?;
+    emit_serial_scale(&mut k, shared, lane, ("1", 1), None, LATENT)?;
     k.line("bar.sync 0;");
     k.line(format!("ld.shared.f32 {scale}, [{shared}];"));
     for (j, sum) in sums.iter().enumerate() {

@@ -1967,10 +1967,7 @@ pub fn prepare_nano_target(
         .encode(&ctx)
         .map_err(|e| model_identity_refusal(e.to_string()))?;
     let leaves = set
-        .verified_leaves(&mut vec![
-            0;
-            tenta_execution_artifact::TREE_CHUNK_BYTES as usize
-        ])
+        .verified_leaves(tenta_execution_artifact::leaf_threads())
         .map_err(model_identity_refusal)?;
     let manifest = nemochonk_manifest(&metadata, &bytes, &ctx, leaves)
         .map_err(|e| model_identity_refusal(e.to_string()))?;
