@@ -6592,6 +6592,14 @@ fn highest_vector_register(text: &str) -> u32 {
     highest
 }
 
+/// **Whether a source moves vector registers by `m0` and does not say how far.** Such a move names its first register
+/// only, so [`highest_vector_register`] would stop there and the module would be handed fewer registers than it writes:
+/// `nano_rows_attend` answered another text at 1,024 tokens, and no error rose. The source states the reach as
+/// `m0 reaches v[first:last]`, which the walk reads as it reads any other range.
+fn hides_its_reach(text: &str) -> bool {
+    text.contains("v_movrel") && !text.contains("m0 reaches v[")
+}
+
 /// The granule the register file is handed out in: eight registers, counted from zero.
 fn vgpr_granule(highest: u32) -> u32 {
     (highest + 1).div_ceil(8) - 1
@@ -6683,6 +6691,11 @@ fn granule_mismatches(
         }));
     for (module, name) in named {
         let source = std::fs::read_to_string(Path::new(directory).join(name))?;
+        if hides_its_reach(&source) {
+            mismatched.push(format!(
+                "{name} moves registers by m0 and states no `m0 reaches v[first:last]`"
+            ));
+        }
         let floor = vgpr_granule(highest_vector_register(&source));
         let needs = required_granule(module, floor);
         match declared_granule(object, module) {
@@ -7351,6 +7364,23 @@ mod tests {
             assert_eq!(source(kernel).map(|(_, name)| name), Some(file));
             assert_eq!(format!("{module}_gfx1201_v1.s"), file);
         }
+    }
+
+    /// **A source that moves registers by `m0` says how far**, and the reach counts for its granule.
+    ///
+    /// **Mutation caught:** the move accepted without the statement, or the statement left out of the floor (granule
+    /// 0x1a for the attention's scores in `v208` to `v239`, a wrong answer that no error reported).
+    #[test]
+    fn a_relative_move_states_its_reach() {
+        let bare = "        v_movreld_b32 v208, v12\n";
+        assert!(hides_its_reach(bare));
+        assert_eq!(vgpr_granule(highest_vector_register(bare)), 0x1a);
+        let stated = format!("        // m0 reaches v[208:239]\n{bare}");
+        assert!(!hides_its_reach(&stated));
+        assert_eq!(vgpr_granule(highest_vector_register(&stated)), 0x1d);
+        assert!(!hides_its_reach(
+            "        s_movrels_b64 s[24:25], s[40:41]\n"
+        ));
     }
 
     fn workspace_root() -> std::path::PathBuf {

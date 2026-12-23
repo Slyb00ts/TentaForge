@@ -957,6 +957,7 @@
         s_mov_b32 exec_lo, -1
 .Lkeys0_scored:
         s_mov_b32 m0, s21
+        // m0 reaches v[208:239]
         v_movreld_b32 v208, v12
         s_add_u32 s6, s6, 8192
         s_addc_u32 s7, s7, 0
@@ -1837,6 +1838,7 @@
         s_mov_b32 exec_lo, -1
 .Lkeys1_scored:
         s_mov_b32 m0, s21
+        // m0 reaches v[208:239]
         v_movreld_b32 v208, v12
         s_add_u32 s6, s6, 8192
         s_addc_u32 s7, s7, 0
@@ -1925,6 +1927,7 @@
 .Lvalues0_issued:
 .Lvalues_alone0:
         // v14 the scores of the tile's first sixteen positions in both halves, v15 of the others
+        // m0 reaches v[208:239]
         s_mov_b32 m0, s21
         v_movrels_b32 v12, v208
         v_permlanex16_b32 v16, v12, s24, s25
@@ -3041,6 +3044,7 @@
 .Lvalues1_issued:
 .Lvalues_alone1:
         // v14 the scores of the tile's first sixteen positions in both halves, v15 of the others
+        // m0 reaches v[208:239]
         s_mov_b32 m0, s21
         v_movrels_b32 v12, v208
         v_permlanex16_b32 v16, v12, s24, s25

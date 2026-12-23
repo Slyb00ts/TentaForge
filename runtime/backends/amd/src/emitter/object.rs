@@ -7125,7 +7125,7 @@ fn nano_rows_mix_spec() -> ModuleSpec {
 }
 fn nano_rows_attend_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001a,
+        compute_pgm_rsrc1: 0xe00f_001d,
         program: nano_rows_attend_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-rows-attend-v1", b"gfx1201-nanorwat")
     }

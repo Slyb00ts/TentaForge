@@ -562,6 +562,7 @@ v_cvt_f32_f64 v{result}, {d_}",
 /// Registers of the attention: the keys or values of two tiles, and the scores of 1,024 positions.
 const TILE: u32 = 64;
 const SCORES: u32 = 208;
+const SCORES_END: u32 = SCORES + 1024 / 32 - 1;
 
 /// The eight values of a position a lane has, as FP32 in `v[24:31]`.
 fn unpack(out: &mut Source, from: u32) {
@@ -701,10 +702,12 @@ s_mov_b32 exec_lo, -1",
         }
         out.label(&format!(".L{name}_scored"));
         out.line("s_mov_b32 m0, s21");
+        out.comment(&format!("m0 reaches v[{SCORES}:{SCORES_END}]"));
         out.line(&format!("v_movreld_b32 v{SCORES}, v12"));
     });
     walk(&mut out, "values", 8, &|out, set, name| {
         out.comment("v14 the scores of the tile's first sixteen positions in both halves, v15 of the others");
+        out.comment(&format!("m0 reaches v[{SCORES}:{SCORES_END}]"));
         ops(
             out,
             &format!(
