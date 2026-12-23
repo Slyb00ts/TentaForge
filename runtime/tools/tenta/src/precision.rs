@@ -2657,6 +2657,10 @@ fn holds_no_cache(profile: &str) -> bool {
 ///   a tower beside a decoder asked `--prompt-precision exact --decode-activation-precision q8` would be refused for a
 ///   word that is not about it. Any other `decode-activation` entry is kept as it was.
 ///
+/// - **No side model is offered a wide prompt word** (`prompt-pass` `parameters[2]`): it is a text seat's, and a backend
+///   refuses it for a load whose engine runs none of its words, as the Apple GPU refused a tower beside a text model whose
+///   seats are offered one. The entry's rows stay.
+///
 /// Every other entry is kept, in order: the roles a side model does read (its activations, its attention's operands
 /// and accumulation) are the plan's, and the roles it has no use for but its backend may still size by (the verify
 /// lanes, the prompt pass) are left for each backend to say.
@@ -2680,13 +2684,20 @@ pub(crate) fn side_load_plan<'a>(
             // a backend that honours the entry by its spelling would answer it for a load that holds no such matrix
             || entry.role == role::WEIGHT_COPY
     };
-    if !plan.iter().any(dropped) {
+    let offers = |entry: &Role| entry.role == role::PROMPT_PASS && entry.parameters[2] != 0;
+    if !plan.iter().any(|entry| dropped(entry) || offers(entry)) {
         return std::borrow::Cow::Borrowed(plan);
     }
     std::borrow::Cow::Owned(
         plan.iter()
             .filter(|entry| !dropped(entry))
-            .copied()
+            .map(|entry| {
+                let mut own = *entry;
+                if offers(entry) {
+                    own.parameters[2] = 0;
+                }
+                own
+            })
             .collect(),
     )
 }
@@ -3200,6 +3211,27 @@ mod tests {
             roles(&side_load_plan(&plan, VISION_PROFILE, true)),
             roles(&plan_under(&plan, &own, VISION_PROFILE))
         );
+    }
+
+    /// **A side model is offered no wide prompt word** (`prompt-pass` `parameters[2]`): the word is a text seat's, and the
+    /// Apple GPU refused a tower beside NemoChonk Nano for it. The pass's rows stay.
+    ///
+    /// **Mutation.** Send the plan's entry as it is: the tower's row fails.
+    #[test]
+    fn a_side_load_is_offered_no_prompt_word() {
+        let pass = Role::request(
+            role::PROMPT_PASS,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [256, 0, 1024, 0],
+        );
+        let offered = |profile: &str| side_load_plan(&[pass], profile, true)[0].parameters;
+        for tower in [
+            tenta_serving::vision_artifact::VISION_PROFILE,
+            tenta_serving::vision_artifact::NEMOCHONK_VISION_PROFILE_NAME,
+        ] {
+            assert_eq!(offered(tower), [256, 0, 0, 0]);
+        }
     }
 
     /// **A side load in its own pool is never told the one-budget entries, a text load always keeps its plan** (ABI 50:
