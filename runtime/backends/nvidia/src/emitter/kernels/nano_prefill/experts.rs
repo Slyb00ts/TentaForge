@@ -538,7 +538,11 @@ fn picks(sign: u32) -> [u32; 2] {
 
 // The FP32 weights of one MXFP4 word under its scale's bits. The low nibble of byte `i` is the lane's column `i`
 // and the high one its column `4 + i`.
-fn minifloats(k: &mut KernelBuilder, word: Reg, bits: Reg) -> Vec<Reg> {
+pub(in crate::emitter::kernels) fn minifloats(
+    k: &mut KernelBuilder,
+    word: Reg,
+    bits: Reg,
+) -> Vec<Reg> {
     let scale = k.reg(RegClass::F32);
     k.line(format!("mov.b32 {scale}, {bits};"));
     k.line(format!("fma.rn.f32 {scale}, {scale}, 0f00000000, {scale};"));

@@ -5,7 +5,9 @@
 // =============================================================================
 
 use super::*;
-use crate::emitter::kernels::nano_product::{nano_product, nano_up, product_grid, product_table};
+use crate::emitter::kernels::nano_product::{
+    coordinator_group, coordinator_product, nano_product, nano_up, product_grid, product_table,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod experts;
@@ -160,6 +162,10 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "shr.u32" => low(0) >> a[1],
         "popc.b32" => u64::from((a[0] as u32).count_ones()),
         "bfe.u32" => (low(0) >> a[1]) & ((1 << a[2]) - 1),
+        "bfe.s32" => {
+            let top = low(0) << (64 - a[1] - a[2]);
+            u64::from((top as i64 >> (64 - a[2])) as u32)
+        }
         "prmt.b32" => {
             let source: [u8; 8] = (low(0) | (low(1) << 32)).to_le_bytes();
             let bytes: [u8; 4] = std::array::from_fn(|i| {
@@ -170,7 +176,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
             });
             u64::from(u32::from_le_bytes(bytes))
         }
-        "selp.b32" | "selp.f32" => a[usize::from(a[2] == 0)],
+        "selp.b32" | "selp.b64" | "selp.f32" => a[usize::from(a[2] == 0)],
         "cvt.f32.f16" => bits(tenta_quant::fp16_to_f32(a[0] as u16)),
         "cvt.rn.f32.s32" => bits(a[0] as u32 as i32 as f32),
         "cvt.rn.f32.u32" => bits(a[0] as u32 as f32),
@@ -201,6 +207,7 @@ fn element(op: &str) -> (u64, bool) {
         "s8" => (1, true),
         "u8" => (1, false),
         "b16" | "u16" => (2, false),
+        "u64" => (8, false),
         _ => (4, false),
     }
 }
@@ -303,12 +310,13 @@ fn warp(lines: &[&str], args: &HashMap<&str, u64>, place: [u64; 4], memory: &mut
             }
             for (i, &name) in to.iter().enumerate() {
                 let value = loaded.map(|value| {
-                    let value = (value >> (8 * bytes * i as u64)) as u32;
+                    let value = value >> (8 * bytes * i as u64);
                     match (bytes, sign) {
+                        (8, _) => value as u64,
                         (1, true) => u64::from(value as u8 as i8 as i32 as u32),
                         (1, false) => u64::from(value as u8),
                         (2, _) => u64::from(value as u16),
-                        _ => u64::from(value),
+                        _ => u64::from(value as u32),
                     }
                 });
                 put(&mut held, name, &on, value);
@@ -415,6 +423,79 @@ fn one_token_at_a_time(
         interpret(&kernel, &launch, &args, &mut memory);
     }
     words(&memory.buffers[2].1)
+}
+
+/// An RTX 3090 launches a whole `Q8_0` matrix with two rows to a warp, and several matrices the same way. Their answers are
+/// those of the one-row program, over fewer turns than a lane holds, as many and more.
+#[test]
+fn q8_rows_that_share_a_warp_answer_the_one_row_bits() {
+    const GAP: u32 = 3;
+    let mut random = Random(34);
+    let target = Target::Sm86;
+    // Two, four, six and eight turns: fewer than a lane holds, then each remainder of three.
+    for width in [256, 512, 768, 1024] {
+        for tame in [false, true] {
+            let counts = [6, 2, 8];
+            let input = random.activations(width);
+            let files = counts.map(|rows| random.matrix(8, sizes(8, width, [rows, 1])[0], tame));
+            let mut alone = Vec::new();
+            for (file, rows) in files.iter().zip(counts) {
+                let of = [file.as_slice(), &input];
+                let expected = one_token_at_a_time(target, 8, width, [rows, 1], of, false);
+                alone.push(expected);
+            }
+
+            let file = files[2].as_slice();
+            for activate in [false, true] {
+                let of = [file, &input];
+                let expected = one_token_at_a_time(target, 8, width, [8, 1], of, activate);
+                let bytes = file.len() as u64;
+                let (kernel, launch) =
+                    coordinator_product(target, 8, width, 8, bytes, activate).unwrap();
+                assert_eq!((launch.grid, launch.block), ([2, 1, 1], [32, 2, 1]));
+                let mut memory = Memory::default();
+                // A row lies at any even byte and the activations at any eighth one.
+                let mut args = vec![
+                    memory.add(file.to_vec(), 2),
+                    memory.add(input.clone(), 8),
+                    memory.add(vec![0; 32], 4),
+                ];
+                args.push(u64::from(width));
+                interpret(&kernel, &launch, &args, &mut memory);
+                assert!(memory.stores.len() == 8 && memory.stores.values().all(|&n| n == 1));
+                let name = format!("{width} columns up {activate}");
+                assert_same(&words(&memory.buffers[2].1), &expected, &name);
+            }
+
+            let parts: Vec<_> = counts
+                .iter()
+                .zip(&files)
+                .map(|(&rows, file)| (rows, file.len() as u64))
+                .collect();
+            let (kernel, launch) = coordinator_group(target, 8, width, &parts).unwrap();
+            assert_eq!((launch.grid, launch.block), ([4, 1, 1], [32, 2, 1]));
+            let mut memory = Memory::default();
+            let blank = u32::from_le_bytes([0xa5; 4]);
+            let mut args = vec![
+                memory.add(files[0].clone(), 0),
+                memory.add(input.clone(), 0),
+                memory.add(vec![0xa5; 4 * (16 + 2 * GAP as usize)], 0),
+            ];
+            args.push(u64::from(width));
+            let mut first = counts[0];
+            let mut expected = alone[0].clone();
+            for part in 1..counts.len() {
+                args.push(memory.add(files[part].clone(), 0));
+                args.extend([first, GAP * part as u32].map(u64::from));
+                first += counts[part];
+                expected.extend([blank; GAP as usize]);
+                expected.extend(&alone[part]);
+            }
+            interpret(&kernel, &launch, &args, &mut memory);
+            let name = format!("{width} columns of three matrices");
+            assert_same(&words(&memory.buffers[2].1), &expected, &name);
+        }
+    }
 }
 
 /// The registered storage of every K and IQ type in the published files, with its block bytes and the place

@@ -6,8 +6,13 @@
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+// Only the expert banks of a loaded target launch these.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+mod expert_rows;
 mod grid_rows;
 pub use grid_rows::product_table;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+mod q8_rows;
 
 /// Physical GGUF block width in bytes, consumed by a warp per iteration.
 fn step(ggml: u32) -> Option<u32> {
@@ -786,7 +791,7 @@ fn expert_descriptors(
         return None;
     }
     let mut launch = product_grid(ggml, width, rows, bytes)?;
-    launch.grid[0] /= expert_rows(target, ggml);
+    cut_experts(target, ggml, &mut launch)?;
     launch.grid[1] = count as u32;
     for (slot, (desc, &id)) in descriptors
         .as_chunks_mut::<16>()
@@ -812,8 +817,19 @@ fn expert_descriptors(
 /// from the model or the client. Keep the packet unchanged until completion.
 /// # Errors
 /// Unsupported physical format or invalid PTX.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
-    product_program(target, ggml, Form::Experts, false, 1)
+    picked(target, ggml, false)
+}
+
+/// The program of a target's cut of the picked experts.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+fn picked(target: Target, ggml: u32, activate: bool) -> Result<PtxKernel, EmitError> {
+    let cut = expert_cut(target, ggml);
+    if ggml == 39 && cut[1] == expert_rows::ROWS {
+        return expert_rows::expert_rows(target, activate, cut[0]);
+    }
+    product_program(target, ggml, Form::Experts, activate, cut[0])
 }
 
 /// Emit the bounded squared ReLU directly into the next projection's input.
@@ -822,9 +838,12 @@ pub fn experts(target: Target, ggml: u32) -> Result<PtxKernel, EmitError> {
 /// respective unactivated product. Never apply this to a down projection.
 /// # Errors
 /// Unsupported physical format or invalid PTX.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub fn nano_up(target: Target, ggml: u32, grouped: bool) -> Result<PtxKernel, EmitError> {
-    let form = if grouped { Form::Experts } else { Form::Matrix };
-    product_program(target, ggml, form, true, 1)
+    if grouped {
+        return picked(target, ggml, true);
+    }
+    product_program(target, ggml, Form::Matrix, true, 1)
 }
 
 /// Keep the row mapping and its exact block size together. On SM86 a
@@ -841,6 +860,10 @@ pub(crate) fn coordinator_product(
 ) -> Result<(PtxKernel, LaunchConfig), EmitError> {
     let mut grid = product_grid(ggml, width, rows, bytes)
         .ok_or(EmitError::BadOperand("invalid Nano projection grid"))?;
+    if q8_rows::takes(target, ggml, width, &[rows]) {
+        let kernel = q8_rows::q8_rows(target, Form::Matrix, activate)?;
+        return Ok((kernel, q8_rows::launch(rows)));
+    }
     let warps = grid.grid[0];
     tile(target, &mut grid, warps.is_multiple_of(4));
     let kernel = product_program(target, ggml, Form::Matrix, activate, grid.block[1])?;
@@ -885,13 +908,18 @@ pub(crate) fn coordinator_group(
             .ok_or(EmitError::BadOperand("invalid Nano projection group"))?;
         whole &= part.is_multiple_of(4);
     }
+    let form = Form::Group(parts.len());
+    let rows: Vec<u32> = parts.iter().map(|part| part.0).collect();
+    if q8_rows::takes(target, ggml, width, &rows) {
+        let kernel = q8_rows::q8_rows(target, form, false)?;
+        return Ok((kernel, q8_rows::launch(warps)));
+    }
     let mut grid = LaunchConfig {
         grid: [warps, 1, 1],
         block: [32, 1, 1],
         dynamic_shared_bytes: 0,
     };
     tile(target, &mut grid, whole);
-    let form = Form::Group(parts.len());
     let kernel = product_program(target, ggml, form, false, grid.block[1])?;
     Ok((kernel, grid))
 }
@@ -911,16 +939,29 @@ enum Form {
     Experts,
 }
 
-/// Consecutive rows of an expert that one warp of its one-row program adds, one after another. The rows of an `MXFP4`
-/// expert are short, so a warp of the GB10 spends more on its start than on one of them: four take an eighth less time
-/// than four warps of one. The other types gain nothing or lose.
+/// How a type's one-row program cuts the rows of an expert: the warps of a workgroup, and the consecutive rows that each
+/// warp adds, one after another. The rows of an `MXFP4` expert are short, so a warp of the GB10 spends more on its start
+/// than on one of them: four take an eighth less time than four warps of one. The other types gain nothing or lose there.
+/// On an RTX 3090 a one-row warp reads them at 200 to 260 GB/s of 936, so there a warp takes eight rows at once with a
+/// program of its own ([`expert_rows`]), which reads fewer words a weight.
 #[must_use]
-pub const fn expert_rows(target: Target, ggml: u32) -> u32 {
-    if matches!(target, Target::Sm121a) && ggml == 39 {
-        4
-    } else {
-        1
+pub const fn expert_cut(target: Target, ggml: u32) -> [u32; 2] {
+    match (target, ggml) {
+        (Target::Sm121a, 39) => [1, 4],
+        (Target::Sm86, 39) => [4, 8],
+        _ => [1, 1],
     }
+}
+
+/// Cut the launch of one row a workgroup as [`expert_cut`] says; none for rows that it does not divide.
+fn cut_experts(target: Target, ggml: u32, launch: &mut LaunchConfig) -> Option<()> {
+    let [warps, rows] = expert_cut(target, ggml);
+    if !launch.grid[0].is_multiple_of(warps * rows) {
+        return None;
+    }
+    launch.grid[0] /= warps * rows;
+    launch.block[1] = warps;
+    Some(())
 }
 
 /// Take the launch row of a group to its matrix: point `w` at its weights and `y` at its output, and make `row` its own.
@@ -947,30 +988,24 @@ fn part_of_row(
     Ok(())
 }
 
-fn product_program(
-    target: Target,
-    ggml: u32,
-    form: Form,
-    activate: bool,
-    warps: u32,
-) -> Result<PtxKernel, EmitError> {
-    let bytes = step(ggml).ok_or(EmitError::BadOperand("Nano matrix encoding"))?;
-    let name = match (form, activate) {
+/// What the launch of a form is called.
+fn program_name(form: Form, activate: bool) -> Result<String, EmitError> {
+    Ok(match (form, activate) {
         (Form::Matrix, false) => "nano_product".to_owned(),
         (Form::Group(parts), false) => format!("nano_products{parts}"),
         (Form::Experts, false) => "nano_experts".to_owned(),
         (Form::Matrix, true) => "nano_up".to_owned(),
         (Form::Experts, true) => "nano_experts_up".to_owned(),
         (Form::Group(_), true) => return Err(EmitError::BadOperand("Nano activation of a group")),
-    };
-    let tile = if warps == 1 { "" } else { "_wide" };
-    let mut k = KernelBuilder::new(target, &format!("{name}{tile}_{ggml}"))?;
-    k.exact_block([32, warps, 1])?;
+    })
+}
+
+/// State the arguments of a form, with a table for a type that is `mapped`.
+fn arguments(k: &mut KernelBuilder, form: Form, mapped: bool) -> Result<(), EmitError> {
     for name in ["weights", "input", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("width", ArgKind::U32)?;
-    let mapped = (12..=23).contains(&ggml);
     if mapped {
         k.param("table", ArgKind::Ptr)?;
     }
@@ -981,6 +1016,23 @@ fn product_program(
             k.param(&format!("skip{part}"), ArgKind::U32)?;
         }
     }
+    Ok(())
+}
+
+fn product_program(
+    target: Target,
+    ggml: u32,
+    form: Form,
+    activate: bool,
+    warps: u32,
+) -> Result<PtxKernel, EmitError> {
+    let bytes = step(ggml).ok_or(EmitError::BadOperand("Nano matrix encoding"))?;
+    let name = program_name(form, activate)?;
+    let tile = if warps == 1 { "" } else { "_wide" };
+    let mut k = KernelBuilder::new(target, &format!("{name}{tile}_{ggml}"))?;
+    k.exact_block([32, warps, 1])?;
+    let mapped = (12..=23).contains(&ggml);
+    arguments(&mut k, form, mapped)?;
     let w = k.ld_param("weights")?;
     let x = k.ld_param("input")?;
     let y = k.ld_param("out")?;
@@ -1025,7 +1077,7 @@ fn product_program(
     k.line(format!("@{p} ret;"));
     k.line(format!("mul.lo.u32 {stride}, {n}, {bytes};"));
     let several = match form {
-        Form::Experts => expert_rows(target, ggml),
+        Form::Experts => expert_cut(target, ggml)[1],
         _ => 1,
     };
     if several > 1 {
@@ -1191,10 +1243,7 @@ pub(crate) fn block_descriptors(
     let stride = (width / group).checked_mul(step(ggml)?)?;
     let bytes = u64::from(stride) * u64::from(rows);
     let mut launch = product_grid(ggml, width, rows, bytes)?;
-    if !rows.is_multiple_of(expert_rows(target, ggml)) {
-        return None;
-    }
-    launch.grid[0] /= expert_rows(target, ggml);
+    cut_experts(target, ggml, &mut launch)?;
     let input = width as usize * 4;
     let output = rows as usize * 4;
     let header = jobs.len().checked_mul(16)?;
@@ -1271,7 +1320,9 @@ mod tests {
                     let bytes = u64::from(rows) * stride;
                     let (program, grid) =
                         coordinator_product(target, code, 256, rows, bytes, up).unwrap();
-                    assert_eq!(grid.block, [32, warps, 1]);
+                    // A tile has four rows of any type, and two of them share a warp of `Q8_0`.
+                    let shared = 1 + u32::from(warps == 4 && code == 8);
+                    assert_eq!(grid.block, [32, warps / shared, 1]);
                     assert_eq!(grid.grid, [rows / warps, 1, 1]);
                     let text = program.image.text();
                     assert_eq!(text.contains("%tid.y"), warps == 4);
@@ -1470,7 +1521,9 @@ mod tests {
                         assert_eq!(desc, reference[..count * 16]);
                     }
                 }
-                assert_eq!(grid.grid, [rows / warp_rows(code), 10, 1]);
+                let [warps, own] = expert_cut(Target::Sm86, code);
+                assert_eq!(grid.grid, [rows / (warps * own * warp_rows(code)), 10, 1]);
+                assert_eq!(grid.block, [32, warps, 1]);
                 for (i, id) in ids.into_iter().enumerate() {
                     let at = i * 16;
                     assert_eq!(&packet[at..at + 8], &(matrix * id as u64).to_le_bytes());
@@ -1719,6 +1772,24 @@ mod tests {
                     };
                     let module = module.unwrap();
                     let text = module.image.text();
+                    if grouped && code == 39 && target == Target::Sm86 {
+                        // A turn reads seven words of its row and its inputs in eight pieces, and a word of codes takes
+                        // an FMA for its scale and eight for its products.
+                        let fused = 4 * (1 + 8);
+                        let (start, turns) = text.split_once("turn_loop:").unwrap();
+                        assert!(!start.contains("fma.rn.f32"));
+                        // The first turn stands behind the two reads of the descriptor.
+                        assert_eq!(start.matches("ld.global").count(), 2 + 15);
+                        let (ahead, sums) = turns.split_once("fma.rn.f32").unwrap();
+                        assert_eq!(ahead.matches("ld.global").count(), 15);
+                        let (even, odd) = sums.split_once("ld.global").unwrap();
+                        assert_eq!(even.matches("fma.rn.f32").count(), fused - 1);
+                        let (ahead, odd) = odd.split_once("fma.rn.f32").unwrap();
+                        assert_eq!(ahead.matches("ld.global").count(), 14);
+                        assert!(!odd.contains("ld.global"));
+                        assert_eq!(odd.matches("fma.rn.f32").count(), fused - 1);
+                        continue;
+                    }
                     let (tile, rest) = text.split_once("block_loop:").unwrap();
                     assert_eq!(rest.matches("fma.rn.f32").count(), 1);
                     assert_eq!(rest.matches("ld.global").count(), reads / 8);
@@ -1950,7 +2021,8 @@ mod tests {
         let part = |rows: u32| (rows, u64::from(rows) * 8 * 34);
         for (target, rows, grid, warps) in [
             (Target::Sm121a, vec![12, 4, 72], 88, 1),
-            (Target::Sm86, vec![12, 4, 72], 22, 4),
+            (Target::Sm86, vec![12, 4, 72], 22, 2),
+            (Target::Sm86, vec![10, 6], 4, 2),
             (Target::Sm86, vec![12, 5], 17, 1),
         ] {
             let parts: Vec<_> = rows.iter().map(|&n| part(n)).collect();
@@ -2069,28 +2141,95 @@ mod tests {
         }
     }
 
+    /// `Q8_0` matrices in the shapes of a decoded row, against the program of one row a warp.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    #[ignore = "opens card 0"]
+    fn q8_rows_that_share_a_warp_have_the_one_row_bits_on_a_card() {
+        use crate::driver::{Arg, Driver, ModuleMap};
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let target = crate::engine::target_of(&card).unwrap();
+        let modules = ModuleMap::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for [width, rows] in [[3072, 18_528], [3072, 4096], [4096, 3072], [768, 3072]] {
+            let bytes = u64::from(width / 32 * 34) * u64::from(rows);
+            let mut file: Vec<u8> = (0..bytes.div_ceil(8))
+                .flat_map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed.to_le_bytes()
+                })
+                .take(bytes as usize)
+                .collect();
+            // Every eighth scale is any half at all, and the others are near 2^-7.
+            for (i, block) in file.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                if i % 8 > 0 {
+                    block[1] = block[1] & 0x83 | 0x20;
+                }
+            }
+            let row: Vec<u8> = (0..width)
+                .flat_map(|i| (0.37 * i as f32 - 90.).to_le_bytes())
+                .collect();
+            let [file, row] = [&file, &row].map(|bytes| {
+                let buffer = card.alloc(bytes.len()).unwrap();
+                buffer.write(bytes).unwrap();
+                buffer
+            });
+            for up in [false, true] {
+                let one = if up {
+                    nano_up(target, 8, false)
+                } else {
+                    nano_product(target, 8)
+                };
+                let grid = product_grid(8, width, rows, bytes).unwrap();
+                let shared = coordinator_product(target, 8, width, rows, bytes, up).unwrap();
+                let answers = [(one.unwrap(), grid), shared].map(|(kernel, grid)| {
+                    let loaded = modules.load(&card, &kernel.descriptor, &kernel.image);
+                    let out = card.alloc(4 * rows as usize).unwrap();
+                    let args = [
+                        Arg::Ptr(&file),
+                        Arg::Ptr(&row),
+                        Arg::Ptr(&out),
+                        Arg::U32(width),
+                    ];
+                    loaded.unwrap().launch(&grid, &args, None).unwrap();
+                    let mut read = vec![0; 4 * rows as usize];
+                    out.read(&mut read).unwrap();
+                    read
+                });
+                assert!(answers[0].iter().any(|&byte| byte != 0));
+                assert!(answers[0] == answers[1], "{width} x {rows} up {up}");
+            }
+        }
+    }
+
     #[test]
     fn only_short_expert_rows_share_a_warp() {
         for target in [Target::Sm86, Target::Sm121a] {
             for code in [8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 39] {
-                let several = expert_rows(target, code);
-                assert_eq!(several == 4, target == Target::Sm121a && code == 39);
+                let short = code == 39;
+                assert_eq!(expert_cut(target, code) != [1, 1], short);
                 let text = experts(target, code).unwrap().image.text().to_owned();
-                assert_eq!(text.contains("row_loop"), several > 1);
+                // The GB10 adds a warp's rows one after another, the RTX 3090 all at once.
+                assert_eq!(text.contains("row_loop"), short && target == Target::Sm121a);
+                assert_eq!(text.contains("turn_loop"), short && target == Target::Sm86);
                 let single = nano_product(target, code).unwrap();
                 assert!(!single.image.text().contains("row_loop"));
             }
         }
         // The rows of a launch are whole warps.
         let jobs = [(0, 0)];
-        let grid = |rows: u32| {
+        let grid = |target, rows: u32| {
             let bytes = u64::from(rows) * 24 * 17;
             let shape = (768, rows);
             let out = 4 * rows as usize;
-            let kind = (Target::Sm121a, 39);
+            let kind = (target, 39);
             block_descriptors(kind, shape, bytes, &jobs, 3072, out, &mut [0; 16])
         };
-        assert_eq!(grid(4096).unwrap().grid, [1024, 1, 1]);
-        assert!(grid(4094).is_none());
+        assert_eq!(grid(Target::Sm121a, 4096).unwrap().grid, [1024, 1, 1]);
+        assert!(grid(Target::Sm121a, 4094).is_none());
+        assert_eq!(grid(Target::Sm86, 4096).unwrap().grid, [128, 1, 1]);
+        assert!(grid(Target::Sm86, 4080).is_none());
     }
 }

@@ -9,6 +9,7 @@ use crate::emitter::kernels::nano_prefill::experts::{
     CUT, ExpertTileShape, Matrices, TILE, expert_tiles, pack, program, shares_tiles, side_by_side,
     tile_descriptors, tile_header, tile_views, tiles,
 };
+use crate::emitter::kernels::nano_product::{block_descriptors, experts};
 use crate::nano_cache::{MIN_SLOTS, Unbound};
 
 /// Every encoding of an expert bank in the UD-Q3_K_XL and UD-IQ2_XXS files.
@@ -235,6 +236,70 @@ fn an_mxfp4_tile_never_reads_past_its_last_turn() {
                     assert_same(&answers, &expected, &name);
                 }
             }
+        }
+    }
+}
+
+/// The interpreted one-row program of a target over every pick, each a job of the grouped launch.
+fn picked(target: Target, case: &Case, activate: bool) -> Vec<u32> {
+    let Matrices {
+        ggml,
+        columns,
+        rows,
+        bytes,
+    } = case.from;
+    let mut packet = vec![0; 16 * case.jobs.len()];
+    let launch = block_descriptors(
+        (target, ggml),
+        (columns, rows),
+        bytes,
+        &case.jobs,
+        case.inputs.len(),
+        case.output(),
+        &mut packet,
+    )
+    .unwrap();
+    packet.extend(&case.inputs);
+    let kernel = if activate {
+        nano_up(target, ggml, true)
+    } else {
+        experts(target, ggml)
+    }
+    .unwrap();
+    let mut memory = Memory::default();
+    let mut args = vec![
+        memory.add(case.bank.clone(), block(ggml)[2] as u64),
+        memory.add(packet, 16),
+        memory.add(vec![0xaa; case.output()], 4),
+    ];
+    args.push(u64::from(columns));
+    interpret(&kernel, &launch, &args, &mut memory);
+    assert_eq!(4 * memory.stores.len(), case.output());
+    assert!(memory.stores.values().all(|&count| count == 1));
+    words(&memory.buffers[2].1)
+}
+
+// The one-row program that gives a warp eight rows, over one, two and three pairs of its turns and every scale. The
+// smallest and largest scales also stand alone: beside others a sum hides or ends them. The sources end with their last
+// turn here too.
+#[test]
+fn picked_mxfp4_rows_of_a_shared_warp_answer_the_one_token_kernels_bits() {
+    let mut random = Random(86);
+    let every: Vec<u8> = (0..=255).collect();
+    let short = [&[][..], &[0], &[1], &[254], &[255], &every];
+    for (columns, scales) in [(256, &short[..]), (512, &short[5..]), (768, &short[5..])] {
+        for (scales, i) in scales.iter().zip(0..) {
+            let shape = [columns, 64];
+            let mut case = Case::new(&mut random, 39, shape, &[1, 2, 1], true);
+            let blocks = case.bank.as_chunks_mut::<17>().0.iter_mut();
+            for (block, &scale) in blocks.zip(scales.iter().cycle()) {
+                block[0] = scale;
+            }
+            let activate = i % 2 == 1;
+            let expected = one_pick_at_a_time(&case, activate);
+            let name = format!("{columns} columns scales {scales:?} up {activate}");
+            let answers = picked(Target::Sm86, &case, activate);
+            assert_same(&answers, &expected, &name);
         }
     }
 }
@@ -605,7 +670,9 @@ mod card {
     use super::super::card::Bench;
     use super::*;
     use crate::driver::{Arg, DeviceBuffer, LoadedKernel};
-    use crate::emitter::kernels::nano_product::{block_descriptors, experts};
+    use crate::emitter::kernels::nano_product::{
+        block_descriptors, expert_cut, experts, nano_product, product_grid,
+    };
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -677,6 +744,68 @@ mod card {
                 args.push(Arg::Ptr(table));
             }
             self.module.launch(&self.launch, &args, None).unwrap();
+        }
+    }
+
+    /// The program of one row a warp, launched for one pick after another.
+    fn one_pick_a_launch(bench: &Bench, case: &Case, activate: bool) -> Vec<u32> {
+        let Matrices {
+            ggml,
+            columns,
+            rows,
+            bytes,
+        } = case.from;
+        let matrices = case.jobs.iter().map(|&(id, _)| id + 1).max().unwrap();
+        let matrix = bytes / matrices as u64;
+        let kernel = if activate {
+            nano_up(bench.target, ggml, false)
+        } else {
+            nano_product(bench.target, ggml)
+        };
+        let module = bench.try_load(&kernel.unwrap()).unwrap();
+        let launch = product_grid(ggml, columns, rows, matrix).unwrap();
+        let [bank, inputs] = [&case.bank, &case.inputs].map(|bytes| bench.buffer(bytes, 0));
+        let out = bench.card.alloc(case.output()).unwrap();
+        for (i, &(id, row)) in case.jobs.iter().enumerate() {
+            let args = [
+                Arg::U64(bank.address() + id as u64 * matrix),
+                Arg::U64(inputs.address() + u64::from(4 * columns) * row as u64),
+                Arg::U64(out.address() + u64::from(4 * rows) * i as u64),
+                Arg::U32(columns),
+            ];
+            module.launch(&launch, &args, None).unwrap();
+        }
+        let mut read = vec![0; case.output()];
+        out.read(&mut read).unwrap();
+        words(&read)
+    }
+
+    /// The picks of a decoded row are the bits of a launch a pick whatever rows a warp has, at both shapes of an expert.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn picked_mxfp4_rows_answer_one_launch_a_pick_on_a_card() {
+        let bench = Bench::open();
+        let table = bench.table(39);
+        let mut random = Random(1024);
+        let [_, rows] = expert_cut(bench.target, 39);
+        for (shape, activate) in SHAPES {
+            for (picks, tame) in [(&[1; 10][..], true), (&[1; 10], false), (&[3, 1, 2], false)] {
+                let case = Case::new(&mut random, 39, shape, picks, tame);
+                let bank = bench.buffer(&case.bank, 0);
+                let out = bench.card.alloc(case.output()).unwrap();
+                let pass = Pass::new(&bench, &case, None, activate).unwrap();
+                pass.run(39, &bank, out.address(), &table);
+                let mut read = vec![0; case.output()];
+                out.read(&mut read).unwrap();
+                let registers = pass.module.attributes().registers;
+                let name = format!("{shape:?} {picks:?} {rows} rows a warp, {registers} registers");
+                eprintln!("{name}");
+                assert_same(
+                    &words(&read),
+                    &one_pick_a_launch(&bench, &case, activate),
+                    &name,
+                );
+            }
         }
     }
 
