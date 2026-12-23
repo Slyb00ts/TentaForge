@@ -91,14 +91,14 @@ fn lanes_of(lanes: u32) -> usize {
 
 /// Memory of the interpreter. An access must lie whole in one buffer and on its own alignment. Shared memory is
 /// the first buffer.
-struct Memory(Vec<(u64, Vec<u8>)>);
+pub(in super::super) struct Memory(Vec<(u64, Vec<u8>)>);
 
 impl Memory {
-    fn new(shared: usize) -> Self {
+    pub(in super::super) fn new(shared: usize) -> Self {
         Self(vec![(1 << 32, vec![0xaa; shared])])
     }
 
-    fn add(&mut self, data: Vec<u8>) -> u64 {
+    pub(in super::super) fn add(&mut self, data: Vec<u8>) -> u64 {
         let base = (self.0.len() as u64 + 1) << 32;
         self.0.push((base, data));
         base
@@ -113,7 +113,7 @@ impl Memory {
         hit.unwrap_or_else(|| panic!("{bytes} bytes at {address:#x} are in no buffer"))
     }
 
-    fn row(&mut self, address: u64, count: usize) -> Vec<f32> {
+    pub(in super::super) fn row(&mut self, address: u64, count: usize) -> Vec<f32> {
         (0..count as u64)
             .map(|i| f32::from_le_bytes(self.at(address + 4 * i, 4).try_into().unwrap()))
             .collect()
@@ -292,7 +292,7 @@ fn meet<'a>(warp: &mut [Lane<'a>], lines: &[&'a str]) {
 /// Interpret every workgroup. Between two barriers the lanes run one after another, in either order, so a program
 /// that needs an order inside a phase answers differently for the two. The workgroups run whole and in the same
 /// order as the lanes, each with shared memory of its own.
-fn interpret(
+pub(in super::super) fn interpret(
     kernel: &PtxKernel,
     launch: &LaunchConfig,
     args: &[u64],

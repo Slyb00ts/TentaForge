@@ -417,7 +417,8 @@ impl<R: Read> GgufReadConstruction<R> {
         };
         let result = (|| -> io::Result<_> {
             if !path.path.metadata()?.is_dir() {
-                return Ok(None);
+                return Ok(super::nano_pair::names_two_members(&path.path)
+                    .then(|| (path.path.clone(), self.limits, false)));
             }
             let release = match path.path.join("config.json").metadata() {
                 Ok(metadata) => metadata.is_file(),

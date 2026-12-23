@@ -47,6 +47,7 @@ pub use gguf::frozen::{
     FrozenDirectoryReceiver, FrozenDirectoryView, FrozenGgufConstruction, FrozenInterrupted,
     FrozenOutcome, FrozenRefusalView, OriginalFrozenDirectoryTarget,
 };
+pub use gguf::nano_pair::names_two_members;
 pub use gguf::{
     DirectoryInterrupted, DirectoryReceiverRefused, GgufDirectoryReceiver, GgufDirectoryView,
     GgufReadConstruction, GgufReadInput, GgufReadInterrupted, GgufReadOutcome, GgufReadReady,

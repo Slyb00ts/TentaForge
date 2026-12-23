@@ -1518,7 +1518,7 @@ fn read_header(path: &std::path::Path) -> HeaderAnswer {
         let target = class.draft_target(&model);
         return Ok((class, target));
     }
-    if path.is_dir() {
+    if tenta_model_formats::names_two_members(path) {
         let header = GgufHeader::nano_pair(path, GgufLimits::default())?;
         let model = tenta_model_formats::recognise(&header).map_err(|e| e.to_string())?;
         let class = ModelClass::of(&model, &header);
@@ -4354,7 +4354,7 @@ fn nano_target_admission() {
         ("", "UD-IQ2_XXS", true),
         ("", "MXFP4", true),
         ("", "UD-Q3_K_XL", true),
-        ("", "UD-Q4_K_XL-00001-of-00002", false),
+        ("", "UD-Q4_K_XL-00001-of-00002", true),
         ("", "UD-Q4_K_XL-00002-of-00002", false),
         ("mtp-", "MXFP4", false),
     ] {

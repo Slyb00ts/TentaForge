@@ -10,9 +10,9 @@
 //! Two starts that lie a multiple of four last places apart take the same steps through a run, that distance apart, while
 //! both change their binade at the same term and do so once at most: every rounding, to the even one of two included, sees
 //! the same last bits. So a lane adds its run to four starts near the true one, one for each value of the last two bits. It
-//! also finds how far from them a start may lie: as far as its sums stay clear of the ends of the binades, less what the
-//! four can drift apart. The first lane then walks the runs. Each takes the true sum to the end of the start with its last
-//! bits, plus their distance. A run whose start lies too far off is added one by one.
+//! also finds how far from them a start may lie: as far as the start itself and each of its sums stay clear of the ends of
+//! the binades, less what the four can drift apart. The first lane then walks the runs. Each takes the true sum to the end
+//! of the start with its last bits, plus their distance. A run whose start lies too far off is added one by one.
 
 use crate::emitter::{EmitError, KernelBuilder, Reg, RegClass};
 
@@ -162,6 +162,9 @@ pub(super) fn emit_serial_sum(
     k.line(format!("and.b32 {foot}, {top}, {};", !(real.binade() - 1)));
     k.line(format!("sub.s32 {room}, {top}, {foot};"));
     k.line(format!("add.s32 {end}, {foot}, {};", real.binade()));
+    // A true start on the other side of either end has last places of another size.
+    k.line(format!("sub.s32 {tmp}, {end}, {top};"));
+    k.line(format!("min.s32 {room}, {room}, {tmp};"));
     let ends: [Reg; 4] = std::array::from_fn(|last| {
         let bits = k.reg(RegClass::B32);
         k.line(format!("or.b32 {bits}, {low}, {last};"));
@@ -270,3 +273,6 @@ pub(super) fn emit_serial_sum(
     k.label("serial_sum")?;
     Ok(total)
 }
+
+#[cfg(test)]
+mod tests;

@@ -448,4 +448,4 @@ pub fn nano_latent(target: Target) -> Result<PtxKernel, EmitError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

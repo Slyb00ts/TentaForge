@@ -1550,14 +1550,16 @@ impl Arguments {
 }
 
 /// **The name a bare `--model <path>` is served under**: the file stem reduced to
-/// `[A-Za-z0-9._-]` (anything else becomes `-`, the ends are trimmed of `-`), or the old
-/// [`serve::LOCAL_MODEL`] when nothing is left. Two bare paths with one stem collide, and the
+/// `[A-Za-z0-9._-]` (anything else becomes `-`, the ends are trimmed of `-`), or
+/// [`serve::LOCAL_MODEL`] when nothing is left. A file kept in two members, named by its first, is served without the
+/// member's number. Two bare paths with one stem collide, and the
 /// existing duplicate-name refusal says so.
 fn served_name_of(path: &std::path::Path) -> String {
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or_default();
+    let stem = stem.strip_suffix("-00001-of-00002").unwrap_or(stem);
     let safe: String = stem
         .chars()
         .map(|letter| {
@@ -23879,6 +23881,7 @@ mod tests {
             ("/m/qwen38-27b-Q4_K_M.gguf", "qwen38-27b-Q4_K_M"),
             ("/m/My Model (v2).gguf", "My-Model--v2"),
             ("/m/a.b_c.gguf", "a.b_c"),
+            ("/m/a-Q4-00001-of-00002.gguf", "a-Q4"),
             ("/m/---.gguf", serve::LOCAL_MODEL),
             ("/m/ą.gguf", serve::LOCAL_MODEL),
             ("/m/", "m"),

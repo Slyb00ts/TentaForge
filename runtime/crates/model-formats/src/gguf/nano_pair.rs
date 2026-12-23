@@ -17,8 +17,43 @@ use tenta_ngram::PositionalRead;
 type Read = GgufReadConstruction<io::Empty>;
 type Ready = GgufReadReady<io::Empty>;
 
-// The directory itself is the requested set. Never infer siblings from a file path.
+const FIRST_MEMBER: &str = "-00001-of-00002.gguf";
+const SECOND_MEMBER: &str = "-00002-of-00002.gguf";
+
+/// The name that the two members share, where `path` ends as a first member's name does.
+fn shared_name(path: &Path) -> Option<&str> {
+    path.file_name()?
+        .to_str()?
+        .strip_suffix(FIRST_MEMBER)
+        .filter(|name| !name.is_empty())
+}
+
+/// Whether a path names a file kept in two members: the directory that holds them and nothing else, or the first member,
+/// which has the second beside it.
+#[must_use]
+pub fn names_two_members(path: &Path) -> bool {
+    path.is_dir() || shared_name(path).is_some()
+}
+
 fn members(directory: &Path) -> io::Result<[(PathBuf, std::fs::Metadata); 2]> {
+    if let Some(name) = shared_name(directory).filter(|_| !directory.is_dir()) {
+        let found = |path: PathBuf| {
+            let metadata = path.metadata().map_err(|cause| {
+                io::Error::new(cause.kind(), format!("{}: {cause}", path.display()))
+            })?;
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected two regular Nano GGUF members",
+                ));
+            }
+            Ok((path, metadata))
+        };
+        return Ok([
+            found(directory.to_owned())?,
+            found(directory.with_file_name(format!("{name}{SECOND_MEMBER}")))?,
+        ]);
+    }
     let mut paths = Vec::with_capacity(2);
     for result in directory.read_dir()?.take(3) {
         let entry = result?;
@@ -46,13 +81,9 @@ fn members(directory: &Path) -> io::Result<[(PathBuf, std::fs::Metadata); 2]> {
     })?;
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let [(first, _), (second, _)] = &paths;
-    let stem = first
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|name| name.strip_suffix("-00001-of-00002.gguf"))
-        .filter(|s| !s.is_empty())
+    let name = shared_name(first)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing first Nano member"))?;
-    if *second != directory.join(format!("{stem}-00002-of-00002.gguf")) {
+    if *second != directory.join(format!("{name}{SECOND_MEMBER}")) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "mismatched second Nano member",
@@ -401,10 +432,16 @@ mod tests {
         };
         assert_eq!(discovery(&moved), raw);
         assert!(members(&directory).is_err());
+        assert!(members(&first).is_err());
         fs::write(&second, b"invalid").unwrap();
         let extra = directory.join("extra");
         fs::write(&extra, []).unwrap();
         assert!(members(&directory).is_err());
+        // The first member names the two whatever else lies beside them, and the second names nothing.
+        let named = members(&first).unwrap().map(|(path, _)| path);
+        assert_eq!(named, [first.clone(), second.clone()]);
+        assert!(names_two_members(&first) && !names_two_members(&second));
+        assert!(crate::GgufHeader::nano_pair(&first, GgufLimits::default()).is_err());
         fs::remove_file(extra).unwrap();
         for panic_on_entry in [false, true] {
             let mut receiver = Reject {
