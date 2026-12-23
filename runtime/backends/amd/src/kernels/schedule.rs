@@ -6729,6 +6729,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::ConvCausal
         | Program::NanoDelta
         | Program::NanoProduct
+        | Program::NanoGridProduct
         | Program::NanoProductTiles
         | Program::NanoExpertTiles
         | Program::NanoWideTiles
@@ -6752,6 +6753,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoSparseDots
         | Program::NanoSparseShares
         | Program::NanoSparseSums
+        | Program::NanoSparseJoin
         | Program::DeltaRule
         | Program::DeltaRuleSigmoid
         | Program::DeltaRuleF16

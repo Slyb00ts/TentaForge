@@ -196,35 +196,31 @@ pub(super) const fn past(base: u64, words: usize) -> u64 {
     base + (words * 4) as u64
 }
 
-/// A matrix storage the tile program reads: elements and bytes of a block, and the instructions a wave issues
-/// for each turn, counted in `nano_product_tiles_gfx1201_v1.s`. The count only chooses which card runs a shared
-/// row, and no bit follows from that.
+/// A matrix storage the programs read: elements and bytes of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TileStorage {
     pub(super) code: u32,
     pub(super) elements: usize,
     pub(super) bytes: usize,
-    turn: u64,
 }
 
-const fn storage(code: u32, elements: usize, bytes: usize, turn: u64) -> TileStorage {
+const fn storage(code: u32, elements: usize, bytes: usize) -> TileStorage {
     TileStorage {
         code,
         elements,
         bytes,
-        turn,
     }
 }
 
 /// By GGUF type: F32, `Q8_0`, BF16, MXFP4, `Q6_K`, `IQ3_XXS` and `IQ3_S`.
 pub(super) const TILE_STORAGES: [TileStorage; 7] = [
-    storage(0, 32, 128, 242),
-    storage(8, 32, 34, 357),
-    storage(30, 32, 64, 274),
-    storage(39, 32, 17, 533),
-    storage(14, 256, 210, 420),
-    storage(18, 256, 98, 677),
-    storage(21, 256, 110, 657),
+    storage(0, 32, 128),
+    storage(8, 32, 34),
+    storage(30, 32, 64),
+    storage(39, 32, 17),
+    storage(14, 256, 210),
+    storage(18, 256, 98),
+    storage(21, 256, 110),
 ];
 /// Instructions of a tile's wave outside its turns.
 const AROUND_TURNS: u64 = 270;
@@ -232,7 +228,11 @@ const AROUND_TURNS: u64 = 270;
 const AROUND_WIDE_TURNS: [u64; 2] = [260, 440];
 
 /// Only the last hidden row reaches this projection. The single-row kernel reads Q5_K.
-pub(super) const Q5_HEAD: TileStorage = storage(13, 256, 176, 0);
+pub(super) const Q5_HEAD: TileStorage = storage(13, 256, 176);
+
+/// `Q4_K`, which only the program of a lone row reads. No matrix of a file served today has it.
+#[cfg(test)]
+pub(super) const Q4_LONE: TileStorage = storage(12, 256, 144);
 
 impl TileStorage {
     pub(super) fn of(code: u32) -> Option<Self> {
@@ -241,6 +241,19 @@ impl TileStorage {
     /// Whether the program reads the type through its lane table.
     pub(super) const fn indexed(self) -> bool {
         self.elements == TURN_COLUMNS
+    }
+    /// Whether an index of the type names four of its columns, which `nano_grid_product` looks up.
+    const fn grid(self) -> bool {
+        matches!(self.code, 18 | 21)
+    }
+    /// The instructions of a turn of `nano_product_tiles`, whose tiles take up to eight token rows. The counts of a wave
+    /// only choose which card runs a shared row, and no bit follows from them.
+    const fn narrow(self) -> Option<u64> {
+        match self.code {
+            0 => Some(242),
+            30 => Some(274),
+            _ => None,
+        }
     }
     /// The program whose tiles take up to sixteen token rows of the type, and the instructions of its turn over eight
     /// and over sixteen of them.
@@ -302,7 +315,8 @@ impl ProductMatrix {
         let quads = (self.rows / TILE_ROWS) as u64;
         let Some((_, turn)) = self.storage.wide() else {
             let tiles = count.div_ceil(TILE_TOKENS) as u64;
-            return quads * tiles * (turns * self.storage.turn + AROUND_TURNS);
+            let turn = self.storage.narrow().unwrap_or(0);
+            return quads * tiles * (turns * turn + AROUND_TURNS);
         };
         // A tile of up to eight rows runs the narrow loop. Only the last one of a matrix can.
         let rest = count % WIDE_TOKENS;
@@ -396,7 +410,7 @@ fn counted(bytes: u32) -> io::Result<u32> {
 }
 
 /// The products of one tensor in one stage as one packet. Neighbours with equal weights share tiles of up to
-/// sixteen rows in the types [`TileStorage::wide`] names a program for, else of up to eight. The bits are the same.
+/// sixteen rows in the types [`TileStorage::wide`] names a program for, and of up to eight in F32 and BF16.
 /// Their results lie a fixed pitch apart, the same for all weights. Other weights may leave theirs anywhere behind
 /// the first result.
 pub(super) fn products(
@@ -404,31 +418,14 @@ pub(super) fn products(
     list: &[Product],
     activated: bool,
 ) -> io::Result<Option<Dispatch>> {
-    let wide = list.first().and_then(|first| first.matrix.storage.wide());
-    let program = wide.map_or(Program::NanoProductTiles, |(program, _)| program);
-    tiled(sheet, list, activated, program)
-}
-
-/// [`products`] in tiles of up to eight rows, whatever the type.
-pub(super) fn narrow_products(
-    sheet: &mut Sheet,
-    list: &[Product],
-    activated: bool,
-) -> io::Result<Option<Dispatch>> {
-    tiled(sheet, list, activated, Program::NanoProductTiles)
-}
-
-fn tiled(
-    sheet: &mut Sheet,
-    list: &[Product],
-    activated: bool,
-    program: Program,
-) -> io::Result<Option<Dispatch>> {
-    if list.iter().any(|product| product.matrix.storage == Q5_HEAD) {
-        return Err(refused("Q5_K requires the single-row output projection"));
-    }
     let Some(first) = list.first() else {
         return Ok(None);
+    };
+    let kind = first.matrix.storage;
+    let program = match (kind.wide(), kind.narrow()) {
+        (Some((program, _)), _) => program,
+        (None, Some(_)) => Program::NanoProductTiles,
+        (None, None) => return Err(refused("a type only a lone row is multiplied by")),
     };
     let ProductMatrix {
         rows,
@@ -575,23 +572,12 @@ pub(super) fn product_stage(
             {
                 return Err(refused("invalid Q5_K output geometry"));
             }
-            matrix.checked()?;
-            stage.push(Dispatch {
-                program: Program::NanoProduct,
-                barrier: true,
-                workgroups: u32::try_from(matrix.rows).map_err(super::other)?,
-                arguments: vec![
-                    (0, matrix.weights),
-                    (8, buffers.rows()),
-                    (16, buffers.results),
-                    (
-                        24,
-                        (matrix.columns / Q5_HEAD.elements) as u64
-                            | (u64::from(Q5_HEAD.code) << 32),
-                    ),
-                    (32, matrix.map),
-                ],
-            });
+            let product = Product {
+                matrix,
+                input: buffers.rows(),
+                output: buffers.results,
+            };
+            stage.push(lone_product(product, false)?);
             return Ok((stage, matrix.rows));
         }
         let from = Lines {
@@ -1133,48 +1119,57 @@ pub(super) fn fetch(ranges: &[(u64, usize)], results: u64) -> io::Result<Fetch> 
     Ok(fetch)
 }
 
-/// The types whose lone token row the tile program serves faster, taken over whole one-token steps. `Q6_K` stays with
-/// `nano_product`: its lone tiles are faster by themselves, and a step with them was slower. No tile reads `Q5_K`.
-/// Both programs give a row the same bits.
-const LONE_TILED: [u32; 6] = [0, 8, 18, 21, 30, 39];
-/// The record of one tile with one live row, whose weights, input and output are the packet's own.
-pub(super) const LONE_RECORD: [u32; TILE_RECORD] = [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-
-impl Sheet {
-    /// Records for a table at `address` that begins with [`LONE_RECORD`], which every [`lone_product`] there names.
-    pub(super) fn lone(address: u64) -> Self {
-        Self {
-            address,
-            words: LONE_RECORD.to_vec(),
-        }
-    }
+/// One matrix over one token row: a wave for every [`TILE_ROWS`] matrix rows, whatever the type.
+pub(super) fn lone_product(product: Product, activated: bool) -> io::Result<Dispatch> {
+    lone_runs(&[product.matrix], product.input, product.output, activated)
 }
 
-/// One matrix over one token row, for a card whose table at `table` begins with [`LONE_RECORD`].
-pub(super) fn lone_product(table: u64, product: Product, activated: bool) -> io::Result<Dispatch> {
-    let Product {
-        matrix,
-        input,
-        output,
-    } = product;
-    let TileStorage { code, elements, .. } = matrix.storage;
-    if LONE_TILED.contains(&code) {
-        let mut sheet = Sheet::at(table);
-        return narrow_products(&mut sheet, &[product], activated)?
-            .filter(|_| sheet.words == LONE_RECORD)
-            .ok_or_else(|| refused("a lone row of another record"));
-    }
-    let blocks = (matrix.columns / elements) as u64;
+/// The same over runs of one matrix, whose answers lie side by side. The runs are of one length and evenly apart, as
+/// [`head_runs`] cuts them.
+pub(super) fn lone_runs(
+    runs: &[ProductMatrix],
+    input: u64,
+    output: u64,
+    activated: bool,
+) -> io::Result<Dispatch> {
+    let &[matrix, ..] = runs else {
+        return Err(refused("a product of no matrix"));
+    };
+    let matrix = matrix.checked()?;
+    let own = (matrix.rows * matrix.stride()) as u64;
+    let step = match runs {
+        [first, second, ..] => second.weights.wrapping_sub(first.weights),
+        _ => own,
+    };
+    let even = runs.iter().zip(0..).all(|(&run, index)| {
+        run == ProductMatrix {
+            weights: matrix.weights.wrapping_add(index * step),
+            ..matrix
+        }
+    });
+    let skip = step
+        .checked_sub(own)
+        .and_then(|skip| u32::try_from(skip).ok())
+        .filter(|_| even)
+        .ok_or_else(|| refused("runs of a matrix that are not evenly apart"))?;
+    let waves = matrix.rows / TILE_ROWS;
+    let run = if runs.len() > 1 { waves } else { 0 };
+    let turns = (matrix.columns / TURN_COLUMNS) as u64;
     let flag = if activated { ACTIVATED } else { 0 };
+    let program = match matrix.storage.grid() {
+        true => Program::NanoGridProduct,
+        false => Program::NanoProduct,
+    };
     packet(
-        Program::NanoProduct,
-        matrix.rows,
+        program,
+        waves * runs.len(),
         vec![
             (0, matrix.weights),
             (8, input),
             (16, output),
-            (24, blocks | (u64::from(code) << 32) | flag),
+            (24, turns | (u64::from(matrix.storage.code) << 32) | flag),
             (32, matrix.map),
+            (40, u64::from(skip) | ((run as u64) << 32)),
         ],
     )
 }

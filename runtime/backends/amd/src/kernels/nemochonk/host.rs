@@ -124,6 +124,28 @@ impl Decays {
     }
     /// `alpha . x` of each head.
     fn dots(&self, x: &[f32]) -> [f64; DECAYS] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has the feature the function is compiled for.
+                return unsafe { self.dots_wide(x) };
+            }
+        }
+        self.dots_plain(x)
+    }
+    /// The same steps, compiled for registers of four. A product of two binary32 numbers is exact in binary64, and the
+    /// lanes are the same ones.
+    ///
+    /// # Safety
+    ///
+    /// The processor has AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn dots_wide(&self, x: &[f32]) -> [f64; DECAYS] {
+        self.dots_plain(x)
+    }
+    #[inline(always)]
+    fn dots_plain(&self, x: &[f32]) -> [f64; DECAYS] {
         let mut row = [0.; DECAYS];
         let heads = self.alpha.as_chunks::<STREAM_WORDS>().0.iter();
         for (out, head) in row.iter_mut().zip(heads) {
@@ -225,25 +247,24 @@ pub(super) fn blend_plain(weight: f32, values: &[f32; HEAD_VALUES], sums: &mut [
     }
 }
 
-/// What a card leaves of an attended row: each head's peak and mass, then the sums of all heads for each run of the listed
-/// positions.
+/// What a card leaves of an attended row: each head's peak and mass, then its sums.
 #[derive(Clone, Copy)]
 pub(super) struct Attended<'a> {
     marks: &'a [f32; 2 * HEADS],
-    runs: &'a [[f32; QUERY_WORDS]],
+    sums: &'a [[f32; HEAD_VALUES]],
 }
 
 impl<'a> Attended<'a> {
     /// The row in the words a card left of it alone.
     pub(super) fn of(words: &'a [f32]) -> Option<Self> {
-        let (marks, runs) = words.split_first_chunk::<{ 2 * HEADS }>()?;
-        Self::apart(marks, runs)
+        let (marks, sums) = words.split_first_chunk::<{ 2 * HEADS }>()?;
+        Self::apart(marks, sums)
     }
-    /// The row whose marks and runs lie apart.
-    pub(super) fn apart(marks: &'a [f32], runs: &'a [f32]) -> Option<Self> {
-        let (runs, rest) = runs.as_chunks();
+    /// The row whose marks and sums lie apart.
+    pub(super) fn apart(marks: &'a [f32], sums: &'a [f32]) -> Option<Self> {
+        let (sums, rest) = sums.as_chunks();
         let marks = marks.try_into().ok()?;
-        (!runs.is_empty() && rest.is_empty()).then_some(Self { marks, runs })
+        (sums.len() == HEADS && rest.is_empty()).then_some(Self { marks, sums })
     }
 }
 
@@ -264,15 +285,9 @@ pub(super) fn fold_row(cards: &[Attended<'_>], out: &mut [f32]) -> Option<()> {
         let mut total = 0f32;
         row.fill(0.);
         for (card, peak) in cards.iter().zip(peaks) {
-            let mut sums = [0f32; HEAD_VALUES];
-            for run in card.runs {
-                for (sum, value) in sums.iter_mut().zip(&run[head * HEAD_VALUES..]) {
-                    *sum += value;
-                }
-            }
             let weight = ((peak - largest) * LOG2_E).exp2();
             total = weight.mul_add(card.marks[2 * head + 1], total);
-            blend(weight, &sums, row);
+            blend(weight, &card.sums[head], row);
         }
         let share = total.recip();
         for value in row.iter_mut() {

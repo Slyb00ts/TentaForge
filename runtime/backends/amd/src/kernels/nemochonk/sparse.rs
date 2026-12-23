@@ -12,6 +12,7 @@
 //! The index keys of all positions lie on the second card, which chooses for both. The keys and values lie on the card
 //! that owns the position, so each card walks its own list and leaves its heads' sums, peaks and masses, which
 //! [`super::rows::folded`] joins.
+//! A lone row's sums are made in runs beside one another, which the card joins in their order before the host reads them.
 
 use super::matrix::low_high;
 use super::plan::{BlockBuffers, HIDDEN_WORDS, RESULT_WORDS, SparseHome, Stages, past, tile_magic};
@@ -198,15 +199,28 @@ pub(super) struct ListedAttention {
     pub(super) rows: usize,
     /// The longest a list can be.
     pub(super) longest: usize,
-    /// Whether each run of [`NANO_SUM_RUN`] positions leaves its own sums, one behind the other in `to`, for the host to
-    /// add up ([`Self::parts`]). A lone row is done sooner so.
+    /// Whether the runs of [`NANO_SUM_RUN`] positions are summed beside one another ([`Self::parts`]), each to a row of its
+    /// own in `to`, and joined in the first one behind that. Only a lone row can be, and it is done sooner so.
     pub(super) apart: bool,
 }
 
 impl ListedAttention {
-    /// The runs each row leaves its sums in.
+    /// The runs a lone row's sums take rows for.
     pub(super) const fn parts(longest: usize) -> usize {
         longest.div_ceil(NANO_SUM_RUN).next_power_of_two()
+    }
+    /// [`Self::packets`], each a stage, and the join of the runs where they lie apart.
+    pub(super) fn stages(&self) -> io::Result<Stages> {
+        let mut stages = Stages::from(self.packets()?.map(|packet| vec![packet]));
+        let parts = Self::parts(self.longest);
+        if self.apart && parts > 1 {
+            stages.push(vec![packet(
+                Program::NanoSparseJoin,
+                HEADS,
+                vec![(0x00, self.to.values), (0x08, parts as u64)],
+            )?]);
+        }
+        Ok(stages)
     }
     /// The dots, the weights, and the sums. Each waits for the one before it.
     pub(super) fn packets(&self) -> io::Result<[Dispatch; 3]> {
@@ -215,6 +229,9 @@ impl ListedAttention {
         } = *self;
         if !(1..=NANO_CHOSEN_POSITIONS).contains(&self.longest) {
             return Err(refused("a list of no or too many positions"));
+        }
+        if self.apart && rows != 1 {
+            return Err(refused("the runs of several rows apart"));
         }
         let parts = if self.apart {
             Self::parts(self.longest)
@@ -274,13 +291,16 @@ const SOUGHT: usize = WEIGHTS + BLOCK_ROWS * NANO_INDEX_HEADS;
 const SCORES: usize = SOUGHT + BLOCK_ROWS * INDEX_WORDS;
 /// Room for the scores of the longest seat's row.
 const SCORE_WORDS: usize = HIDDEN_WORDS - SCORES;
-const _: () = assert!(SCORE_WORDS >= WINDOW && attended_words(BLOCK_ROWS, 1) <= RESULT_WORDS);
+const _: () = assert!(SCORE_WORDS >= WINDOW && attended_words(BLOCK_ROWS) <= RESULT_WORDS);
 
-/// The words an attention of `rows` rows leaves in a card's results: each head's peak and mass, then its sums over
-/// `parts` runs.
-pub(super) const fn attended_words(rows: usize, parts: usize) -> usize {
-    rows * (2 * HEADS + parts * QUERY_WORDS)
+/// The words an attention of `rows` rows leaves in a card's results: each head's peak and mass, then its sums.
+pub(super) const fn attended_words(rows: usize) -> usize {
+    rows * (2 * HEADS + QUERY_WORDS)
 }
+
+/// The words the attention of a lone row takes of a card's results while it runs.
+pub(super) const LONE_ATTENDED_WORDS: usize =
+    2 * HEADS + ListedAttention::parts(NANO_CHOSEN_POSITIONS) * QUERY_WORDS;
 
 /// Where the lists begin in the results of a choice for `rows` rows. How many positions each names lies before them.
 pub(super) const fn listed_at(rows: usize) -> usize {
@@ -374,13 +394,6 @@ impl LedPlanes {
         if !chosen {
             (listed.lists, listed.stride) = (self.0.input, 0);
         }
-        // The bits of a sum are the same either way, and a lone row is done sooner with its runs apart.
-        let apart = rows == 1;
-        let parts = if apart {
-            ListedAttention::parts(longest)
-        } else {
-            1
-        };
         let attention = ListedAttention {
             queries: self.0.rows(),
             home: (home.keys, home.values),
@@ -392,9 +405,9 @@ impl LedPlanes {
             },
             rows,
             longest,
-            apart,
+            // The bits of a sum are the same either way.
+            apart: rows == 1,
         };
-        let stages = attention.packets()?.map(|packet| vec![packet]);
-        Ok((stages.into(), attended_words(rows, parts)))
+        Ok((attention.stages()?, attended_words(rows)))
     }
 }

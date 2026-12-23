@@ -7,9 +7,9 @@
 //! A step computes what a prompt block of one row computes: the same sums in the same order over the same seat, so its
 //! bits are the block's. It differs in how the work reaches the cards:
 //!
-//! - The router reads the streams from before the attention. So it runs beside the attention's first products, and the
-//!   other cards start their experts while the first card still finishes the attention.
-//! - One row fills no tile. A matrix takes the program that serves its type's lone row faster ([`lone_product`]).
+//! - The router reads the streams from before the attention. So it runs beside the attention's first products, the host
+//!   picks the experts while the attention runs, and the other cards start theirs while the first card still finishes it.
+//! - One row fills no tile, so a matrix has a program of its own for it ([`lone_product`]).
 //! - Every packet that does not follow from the token is built once, at the load ([`Lone`]).
 //! - The shared pair runs on the card whose experts end first, and two cards share the readout where the second one had
 //!   room for its rows of it.
@@ -23,11 +23,11 @@ use super::host::{Attended, finite, fold_row, turned_row};
 use super::plan::{
     BlockBuffers, DELTA_WORDS, FAULT, HEAD_WORDS, HIDDEN_WORDS, HeadPlanes, INPUT_WORDS, Product,
     ProductMatrix, ProductPair, RESULT_WORDS, RecurrentHome, RecurrentStages, Sheet, Stages,
-    copied_quads, kept, landed, lone_product, narrow_products, past, recurrent_stages,
+    copied_quads, kept, landed, lone_product, lone_runs, past, recurrent_stages,
 };
 use super::sparse::{
-    self, INDEX_WORDS, LedPlanes, ListedAttention, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS,
-    attended_words, listed_at,
+    self, INDEX_WORDS, LONE_ATTENDED_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS,
+    listed_at,
 };
 use super::target::{
     EmbeddingRows, ExpertLayer, Forward, NO_NUMBER, RecurrentLayer, SparseLayer, TargetLayer,
@@ -83,7 +83,7 @@ const SOUGHT: usize = STORED + STORED_WORDS;
 const SOUGHT_WORDS: usize = INDEX_WORDS + NANO_INDEX_HEADS;
 /// What a card leaves of the attention, and before it the second one's choice of positions.
 const SUMS: usize = SOUGHT + SOUGHT_WORDS.next_multiple_of(16);
-const LOGITS: usize = SUMS + attended_words(1, ListedAttention::parts(NANO_CHOSEN_POSITIONS));
+const LOGITS: usize = SUMS + LONE_ATTENDED_WORDS;
 /// The result words of a step.
 pub(super) const STEP_RESULTS: usize = LOGITS + NANO.vocabulary;
 const _: () = assert!(STEP_RESULTS <= RESULT_WORDS);
@@ -107,7 +107,6 @@ pub(super) struct Desk {
     pub(super) buffers: BlockBuffers,
     /// The results in host memory.
     pub(super) host: u64,
-    pub(super) table: u64,
 }
 
 impl Desk {
@@ -133,14 +132,6 @@ impl Desk {
         let plan = landed(stages, self.host(SUMS), from, words)?;
         Ok((plan, SUMS..SUMS + words))
     }
-    fn lone(&self, matrix: ProductMatrix, input: u64, output: u64) -> io::Result<Dispatch> {
-        let product = Product {
-            matrix,
-            input,
-            output,
-        };
-        lone_product(self.table, product, false)
-    }
     /// An up projection with its activation at word `middle` of the activations, and its down projection.
     fn pair(
         &self,
@@ -155,10 +146,7 @@ impl Desk {
             input,
             output: middle,
         };
-        Ok([
-            lone_product(self.table, up, true)?,
-            self.lone(pair.down, middle, output)?,
-        ])
+        Ok([lone_product(up, true)?, lone(pair.down, middle, output)?])
     }
     /// The packets of a plan whose results lie where the host or a later plan reads them. The last packet waits for
     /// all others: where the last stage has several, that is one more that copies four words.
@@ -169,6 +157,16 @@ impl Desk {
         }
         kept(stages)
     }
+}
+
+/// One matrix over one row, without an activation.
+fn lone(matrix: ProductMatrix, input: u64, output: u64) -> io::Result<Dispatch> {
+    let product = Product {
+        matrix,
+        input,
+        output,
+    };
+    lone_product(product, false)
 }
 
 /// The plans of a recurrent layer.
@@ -216,16 +214,13 @@ struct Readout {
 /// The packets of a step that do not follow from its token or its position.
 pub(super) struct Lone {
     desks: Vec<Desk>,
-    /// The tile records those packets name, for each card's table. A prompt writes over them.
-    records: Vec<Vec<u8>>,
     turns: Vec<Turn>,
     readout: Vec<Readout>,
 }
 
-/// What [`Lone`] is built with: each card's addresses and the records its packets name.
+/// What [`Lone`] is built with: each card's addresses.
 struct Builder<'a> {
     desks: &'a [Desk],
-    sheets: Vec<Sheet>,
 }
 
 impl Builder<'_> {
@@ -243,57 +238,40 @@ impl Builder<'_> {
         let [router, narrow] = layer.inputs;
         let (from, to) = (desk.input(SHORTCUT), desk.host(ROUTED));
         Ok(vec![
-            desk.lone(router, from, to)?,
-            desk.lone(narrow, from, past(to, router.rows))?,
+            lone(router, from, to)?,
+            lone(narrow, from, past(to, router.rows))?,
         ])
     }
-    /// The products of one card's heads over the residual row. Each run of matrix rows is a packet of its own.
-    fn heads(&mut self, rank: usize, home: &RecurrentHome) -> io::Result<Vec<Dispatch>> {
+    /// The products of one card's heads over the residual row, a packet a matrix.
+    fn heads(&self, rank: usize, home: &RecurrentHome) -> io::Result<Vec<Dispatch>> {
         let desk = *self.desk(rank)?;
         let planes = HeadPlanes::of(&home.heads);
         let [query, key, value, beta, gate] = &home.inputs;
-        let placed = |runs: &[&Vec<ProductMatrix>], mut word: usize| {
-            let mut list = Vec::new();
-            for &matrix in runs.iter().copied().flatten() {
-                list.push(Product {
-                    matrix,
-                    input: desk.input(ROW),
-                    output: past(home.planes, word),
-                });
-                word += matrix.rows;
-            }
-            list
-        };
-        let mixed = placed(&[query, key, value], planes.projected.first);
-        let gate = placed(&[gate], planes.gate.first);
-        let mut stage = Vec::new();
-        for product in mixed.into_iter().chain(gate) {
-            stage.push(lone_product(desk.table, product, false)?);
+        let mut stage = Vec::with_capacity(home.inputs.len());
+        let mut word = planes.projected.first;
+        for runs in [query, key, value] {
+            stage.push(lone_runs(
+                runs,
+                desk.input(ROW),
+                past(home.planes, word),
+                false,
+            )?);
+            word += runs.iter().map(|run| run.rows).sum::<usize>();
         }
-        // The runs of the strengths are a few words long and share a line, so they are tiles of one packet.
-        let strengths = placed(&[beta], planes.beta.first);
-        stage.push(if let &[whole] = strengths.as_slice() {
-            lone_product(desk.table, whole, false)?
-        } else {
-            self.sheets
-                .get_mut(rank)
-                .and_then(|sheet| narrow_products(sheet, &strengths, false).transpose())
-                .ok_or_else(|| refused("a card without its strengths"))??
-        });
+        for (runs, plane) in [(gate, planes.gate), (beta, planes.beta)] {
+            let output = past(home.planes, plane.first);
+            stage.push(lone_runs(runs, desk.input(ROW), output, false)?);
+        }
         Ok(stage)
     }
-    fn recurrent(
-        &mut self,
-        layer: &RecurrentLayer,
-        forward: &Forward,
-    ) -> io::Result<RecurrentTurn> {
+    fn recurrent(&self, layer: &RecurrentLayer, forward: &Forward) -> io::Result<RecurrentTurn> {
         let near = *self.desk(0)?;
         let first = layer
             .homes
             .first()
             .ok_or_else(|| refused("a recurrent layer on no card"))?;
         let normed = past(first.planes, HeadPlanes::of(&first.heads).normed.first);
-        let output = near.lone(layer.output, normed, near.host(ANSWER))?;
+        let output = lone(layer.output, normed, near.host(ANSWER))?;
         let shared = layer.homes.len() > 1;
         let mut early = None;
         let mut steps = Vec::with_capacity(layer.homes.len());
@@ -305,7 +283,7 @@ impl Builder<'_> {
                 ..desk.buffers
             };
             let RecurrentStages { mixed, stepped } =
-                recurrent_stages(1, buffers, home, &mut Sheet::at(desk.table))?;
+                recurrent_stages(1, buffers, home, &mut Sheet::at(0))?;
             let mut products = self.heads(rank, home)?;
             let router = if rank == 0 {
                 self.router(forward)?
@@ -342,7 +320,7 @@ impl Builder<'_> {
         let mut stage = Vec::with_capacity(layer.inputs.len() + 4);
         let mut word = ANSWER;
         for matrix in layer.inputs {
-            stage.push(desk.lone(matrix, desk.input(ROW), desk.host(word))?);
+            stage.push(lone(matrix, desk.input(ROW), desk.host(word))?);
             word += matrix.rows;
         }
         if word != ANSWER + PROJECTED {
@@ -351,9 +329,9 @@ impl Builder<'_> {
         stage.extend(self.router(forward)?);
         let mut asking = stage.clone();
         let weights = desk.host(SOUGHT + INDEX_WORDS);
-        asking.push(desk.lone(layer.asked, desk.input(ASKING), desk.host(SOUGHT))?);
-        asking.push(desk.lone(layer.weights, desk.input(ROW), weights)?);
-        let output = desk.lone(layer.output, desk.input(HEADS), desk.host(ANSWER))?;
+        asking.push(lone(layer.asked, desk.input(ASKING), desk.host(SOUGHT))?);
+        asking.push(lone(layer.weights, desk.input(ROW), weights)?);
+        let output = lone(layer.output, desk.input(HEADS), desk.host(ANSWER))?;
         Ok(SparseTurn {
             front: desk.closed(vec![stage])?,
             asking: desk.closed(vec![asking])?,
@@ -380,7 +358,7 @@ impl Builder<'_> {
                     return Err(refused("a card without the shared pair"));
                 }
                 let desk = self.desk(0)?;
-                let widen = desk.lone(layer.widen, desk.input(REDUCED), desk.host(WIDE))?;
+                let widen = lone(layer.widen, desk.input(REDUCED), desk.host(WIDE))?;
                 Rear::Routed(shared, desk.closed(vec![vec![widen]])?)
             }
         })
@@ -399,11 +377,7 @@ impl Lone {
         desks: Vec<Desk>,
         readout: &[ProductMatrix],
     ) -> io::Result<Self> {
-        let sheets = desks.iter().map(|desk| Sheet::lone(desk.table)).collect();
-        let mut builder = Builder {
-            desks: &desks,
-            sheets,
-        };
+        let builder = Builder { desks: &desks };
         let mut turns = Vec::with_capacity(layers.len());
         for TargetLayer { attention, forward } in layers {
             let front = match attention {
@@ -420,7 +394,7 @@ impl Lone {
         }
         let readout = readout.iter().map(|&matrix| {
             let desk = builder.desk(matrix.rank)?;
-            let packet = desk.lone(matrix, desk.input(HIDDEN), desk.host(LOGITS))?;
+            let packet = lone(matrix, desk.input(HIDDEN), desk.host(LOGITS))?;
             Ok::<_, io::Error>(Readout {
                 rank: matrix.rank,
                 words: matrix.rows,
@@ -428,10 +402,8 @@ impl Lone {
             })
         });
         let readout = readout.collect::<io::Result<Vec<_>>>()?;
-        let records = builder.sheets.iter().map(Sheet::bytes).collect();
         let lone = Self {
             desks,
-            records,
             turns,
             readout,
         };
@@ -460,23 +432,20 @@ impl Lone {
         turns.chain(self.readout.iter().map(|part| &part.plan))
     }
 
-    /// The host memory the packets and their records take.
+    /// The host memory the packets take.
     pub(super) fn bytes(&self) -> u64 {
-        let packets = self.plans().map(|plan| {
+        let bytes = self.plans().map(|plan| {
             let arguments = plan.iter().map(|packet| packet.arguments.capacity());
             plan.capacity() * size_of::<Dispatch>()
                 + arguments.sum::<usize>() * size_of::<(usize, u64)>()
         });
-        let records = self.records.iter().map(Vec::capacity);
-        (packets.sum::<usize>() + records.sum::<usize>()) as u64
+        bytes.sum::<usize>() as u64
     }
 }
 
 /// What a step needs of the cards. A card has one plan in flight at most, and it is idle whenever the host writes to
 /// it.
 pub(super) trait Cards {
-    /// Puts tile records at the start of a card's table.
-    fn record(&mut self, rank: usize, records: &[u8]) -> io::Result<()>;
     /// Writes a card's input, `word` words behind the positions.
     fn write(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()>;
     /// Writes words of a card's recurrent planes.
@@ -534,6 +503,9 @@ pub(super) fn step<C: Cards>(
     }
     outcome
 }
+
+/// A routed block and what its router answered. None in front of any other block.
+type Answered<'a> = Option<(&'a ExpertLayer, Vec<f32>)>;
 
 /// The picks of a step, over the cards that hold them.
 struct Picked {
@@ -620,9 +592,6 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
             lone,
             ..
         } = self.model;
-        for (rank, records) in lone.records.iter().enumerate() {
-            self.cards.record(rank, records)?;
-        }
         let mut streams = [self.embedding(token)?; 3];
         for (id, (layer, turn)) in layers.iter().zip(&lone.turns).enumerate() {
             let residual = Residual { vectors, id };
@@ -719,11 +688,20 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
         Ok(row)
     }
 
-    /// Reads the router's answer and builds each card's experts: all ups, then all downs.
-    fn pick(&mut self, layer: &ExpertLayer) -> io::Result<Picked> {
-        let Model { lone, .. } = self.model;
-        let desks = &lone.desks;
+    /// The router's answer in front of a routed block, once the first card is idle: the scores and the latent row.
+    fn answered<'l>(&mut self, routed: Option<&'l ExpertLayer>) -> io::Result<Answered<'l>> {
+        let Some(layer) = routed else {
+            return Ok(None);
+        };
         let row = self.row(0, ROUTED, NEMOCHONK_EXPERTS + LATENT_WORDS)?;
+        Ok(Some((layer, row.to_vec())))
+    }
+    /// Builds each card's experts behind the router's answer: all ups, then all downs. No card is waited for.
+    fn pick(&self, answered: Answered<'_>) -> io::Result<Option<Picked>> {
+        let Some((layer, row)) = answered else {
+            return Ok(None);
+        };
+        let desks = &self.model.lone.desks;
         let (scores, latent) = row.split_at(NEMOCHONK_EXPERTS);
         let (experts, weights) = expert_route(scores, &layer.bias)
             .ok_or_else(|| refused("a row without its experts"))?;
@@ -750,13 +728,22 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
             let any = !stages[0].is_empty();
             any.then(|| desk.closed(stages.into())).transpose()
         });
-        Ok(Picked {
+        Ok(Some(Picked {
             weights,
             latent,
             places,
             counts,
             plans: plans.collect::<io::Result<_>>()?,
-        })
+        }))
+    }
+    /// Starts the experts of every card that has nothing left to do for the attention: all but the first.
+    fn ahead(&mut self, picked: &mut Option<Picked>) -> io::Result<()> {
+        if let Some(picked) = picked {
+            for rank in 1..self.flights.len() {
+                self.experts(picked, rank)?;
+            }
+        }
+        Ok(())
     }
     /// Starts a card's experts, if it has any that have not started.
     fn experts(&mut self, picked: &mut Picked, rank: usize) -> io::Result<()> {
@@ -785,6 +772,10 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
         }
         // Beside the early products, where there are any.
         let exponents = layer.decays.exponents(x);
+        let mut answered = None;
+        if turn.early.is_some() {
+            answered = self.answered(routed)?;
+        }
         for (rank, (plan, home)) in turn.steps.iter().zip(&layer.homes).enumerate() {
             self.idle(rank)?;
             let rates = HeadPlanes::of(&home.heads).rates.first;
@@ -802,27 +793,17 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
                 self.cards
                     .plane(0, normed + home.heads.start * HEAD_WORDS, &row)?;
             }
+            // The router ran beside the heads, and the host picks beside the output product.
+            answered = self.answered(routed)?;
             self.send(0, &[], output)?;
         } else if turn.early.is_none() {
             // One plan holds the router and the whole attention.
-            self.idle(0)?;
+            answered = self.answered(routed)?;
         }
-        let picked = self.ahead(routed)?;
+        let mut picked = self.pick(answered)?;
+        self.ahead(&mut picked)?;
         self.idle(0)?;
         Ok((self.row(0, ANSWER, STREAM_WORDS)?.to_vec(), picked))
-    }
-
-    /// The picks behind the router's answer, with the experts of every other card started. Those cards have nothing
-    /// left to do for the attention.
-    fn ahead(&mut self, routed: Option<&ExpertLayer>) -> io::Result<Option<Picked>> {
-        let Some(layer) = routed else {
-            return Ok(None);
-        };
-        let mut picked = self.pick(layer)?;
-        for rank in 1..self.flights.len() {
-            self.experts(&mut picked, rank)?;
-        }
-        Ok(Some(picked))
     }
 
     /// The positions the row attends to, on the last card, which has the index. Its own list stays there, and the first
@@ -894,6 +875,7 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
             .norm
             .stored_row(&rest[..256], &rest[256..512], &rest[512..])
             .ok_or_else(|| refused("a cache row is no number"))?;
+        let answered = self.answered(routed)?;
         for rank in 1..ranks {
             self.idle(rank)?;
         }
@@ -923,8 +905,8 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
             self.send(rank, &[(QUERY_AT, &query)], plan)?;
             spans.push(words);
         }
-        // Finish each result buffer before borrowing the sums. Start
-        // experts on the other cards as soon as the fold releases the rows.
+        // The host picks while the cards attend. The sums are read before a card's experts start.
+        let mut picked = self.pick(answered)?;
         for rank in 0..ranks {
             self.idle(rank)?;
         }
@@ -936,7 +918,7 @@ impl<'a, C: Cards> Walk<'a, '_, C> {
             .collect::<Option<Vec<_>>>()
             .and_then(|parts| fold_row(&parts, &mut heads))
             .ok_or_else(|| refused("the attention of a card is malformed"))?;
-        let picked = self.ahead(routed)?;
+        self.ahead(&mut picked)?;
         self.send(0, &[(HEADS, &heads)], &turn.output)?;
         self.idle(0)?;
         Ok((self.row(0, ANSWER, STREAM_WORDS)?.to_vec(), picked))

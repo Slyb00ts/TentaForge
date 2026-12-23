@@ -10,7 +10,7 @@ use super::matrix::{
     SourceRows, TILE_ROWS, TokenTiles, column, lane_table, matrix_products, quantized,
     recorded_products, tile_bytes, unit_programs,
 };
-use super::plan::{ProductMatrix, TileStorage, copied_quads};
+use super::plan::{Product, ProductMatrix, TileStorage, copied_quads, lone_product};
 use super::plan_tests::Noise;
 use crate::discovery::Device;
 use crate::kernels::program::Dispatch;
@@ -472,33 +472,35 @@ fn products_hold_the_definition() {
 
 /// The activation of sums by `NanoProduct`, whose bits the activated products take: a unit matrix row over each sum.
 fn activations(runner: &mut DispatchRunner, sums: &[f32]) -> Vec<f32> {
-    use crate::kernels::program::Program;
-    let columns = 32;
+    let columns = 256;
     let mut one = runner.allocate_device(columns * 4).unwrap();
     let mut unit = vec![0_f32; columns as usize];
     unit[0] = 1.;
     one.write_f32(0, &unit).unwrap();
     // Row r of the matrix is the sum in its first column, so the product with the unit row is the sum itself.
-    let mut matrix = vec![0_f32; sums.len() * columns as usize];
+    let rows = sums.len().next_multiple_of(4);
+    let mut matrix = vec![0_f32; rows * columns as usize];
     for (row, sum) in matrix.chunks_exact_mut(columns as usize).zip(sums) {
         row[0] = *sum;
     }
     let mut weights = runner.allocate_device((matrix.len() * 4) as u64).unwrap();
     weights.write_f32(0, &matrix).unwrap();
-    let out = runner.allocate_device((sums.len() * 4) as u64).unwrap();
-    let packet = Dispatch {
-        program: Program::NanoProduct,
-        barrier: true,
-        workgroups: sums.len() as u32,
-        arguments: vec![
-            (0, weights.va()),
-            (8, one.va()),
-            (16, out.va()),
-            (24, 1 | (1 << 63)),
-            (32, 0),
-        ],
+    let out = runner.allocate_device((rows * 4) as u64).unwrap();
+    let product = Product {
+        matrix: ProductMatrix {
+            rank: 0,
+            rows,
+            columns: columns as usize,
+            weights: weights.va(),
+            map: 0,
+            storage: storage(0),
+        },
+        input: one.va(),
+        output: out.va(),
     };
-    runner.submit(&[packet]).unwrap();
+    runner
+        .submit(&[lone_product(product, true).unwrap()])
+        .unwrap();
     floats(&read(runner, &out, sums.len() * 4))
 }
 

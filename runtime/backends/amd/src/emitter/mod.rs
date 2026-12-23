@@ -335,6 +335,7 @@ mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
 mod nano_delta;
 mod nano_expert_tiles;
+mod nano_grid_product;
 mod nano_int8_iq3s;
 mod nano_int8_iq3xxs;
 mod nano_int8_mxfp4;
@@ -351,6 +352,7 @@ mod nano_rows_fold;
 mod nano_rows_mix;
 mod nano_rows_visit;
 mod nano_sparse_dots;
+mod nano_sparse_join;
 mod nano_sparse_norm;
 mod nano_sparse_scores;
 mod nano_sparse_select;
@@ -839,6 +841,7 @@ pub enum Instruction {
     KvAppendFp8R256Program,
     NanoDeltaProgram,
     NanoProductProgram,
+    NanoGridProductProgram,
     NanoProductTilesProgram,
     NanoExpertTilesProgram,
     NanoWideTilesProgram,
@@ -862,6 +865,8 @@ pub enum Instruction {
     NanoSparseDotsProgram,
     NanoSparseSharesProgram,
     NanoSparseSumsProgram,
+    /// The runs of a lone Nano row's attention, added up.
+    NanoSparseJoinProgram,
     DeltaRuleProgram,
     DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
@@ -9347,6 +9352,10 @@ impl Emitter {
                 output.extend_from_slice(&nano_delta::program());
                 return Ok(());
             }
+            Instruction::NanoGridProductProgram => {
+                output.extend_from_slice(&nano_grid_product::program());
+                return Ok(());
+            }
             Instruction::NanoProductProgram => {
                 output.extend_from_slice(&nano_product::program());
                 return Ok(());
@@ -9437,6 +9446,10 @@ impl Emitter {
             }
             Instruction::NanoSparseSharesProgram => {
                 output.extend_from_slice(&nano_sparse_shares::program());
+                return Ok(());
+            }
+            Instruction::NanoSparseJoinProgram => {
+                output.extend_from_slice(&nano_sparse_join::program());
                 return Ok(());
             }
             Instruction::NanoSparseSumsProgram => {
@@ -11675,6 +11688,9 @@ impl Emitter {
     pub fn emit_nano_delta(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_delta(self)
     }
+    pub fn emit_nano_grid_product(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_grid_product(self)
+    }
     pub fn emit_nano_product(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_product(self)
     }
@@ -11743,6 +11759,9 @@ impl Emitter {
     }
     pub fn emit_nano_sparse_shares(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_shares(self)
+    }
+    pub fn emit_nano_sparse_join(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sparse_join(self)
     }
     pub fn emit_nano_sparse_sums(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_sums(self)
@@ -13617,6 +13636,9 @@ fn conv_causal_program() -> [Instruction; 1] {
 fn nano_delta_program() -> [Instruction; 1] {
     [Instruction::NanoDeltaProgram]
 }
+fn nano_grid_product_program() -> [Instruction; 1] {
+    [Instruction::NanoGridProductProgram]
+}
 fn nano_product_program() -> [Instruction; 1] {
     [Instruction::NanoProductProgram]
 }
@@ -13685,6 +13707,9 @@ fn nano_sparse_dots_program() -> [Instruction; 1] {
 }
 fn nano_sparse_shares_program() -> [Instruction; 1] {
     [Instruction::NanoSparseSharesProgram]
+}
+fn nano_sparse_join_program() -> [Instruction; 1] {
+    [Instruction::NanoSparseJoinProgram]
 }
 fn nano_sparse_sums_program() -> [Instruction; 1] {
     [Instruction::NanoSparseSumsProgram]

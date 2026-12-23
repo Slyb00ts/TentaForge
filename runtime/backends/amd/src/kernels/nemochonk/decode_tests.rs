@@ -7,10 +7,9 @@
 use super::decode::{Cards, Desk, Lone, Model, PLAN_BYTES, STEP_INPUT, STEP_RESULTS, step};
 use super::host::{Decays, IndexNorm, QueryNorm, StoredRowDecoder};
 use super::plan::{
-    BlockBuffers, DECAYS, DELTA_WORDS, FAULT, HIDDEN_WORDS, HeadPlanes, LANDED_WORDS, LONE_RECORD,
-    MIXED_WORDS, NANO_TAPS, Product, ProductMatrix, ProductPair, Q5_HEAD, RECURRENT_MATRICES,
-    Sheet, SparseHome, TILE_RECORD, TILE_STORAGES, TileStorage, lone_product, narrow_products,
-    past,
+    BlockBuffers, DECAYS, DELTA_WORDS, FAULT, HIDDEN_WORDS, HeadPlanes, LANDED_WORDS, MIXED_WORDS,
+    NANO_TAPS, Product, ProductMatrix, ProductPair, Q5_HEAD, RECURRENT_MATRICES, SparseHome,
+    TILE_STORAGES, TileStorage, lone_product, lone_runs, past,
 };
 use super::plan_tests::{
     Memory, Noise, Recurrence, expert_pair, homes, made, made_pair, matrix, run_of, same,
@@ -36,8 +35,6 @@ use tenta_tensor_parallel::partition::{block_slice, slice_compact_row, slice_pos
 const MAP: u64 = 1 << 20;
 /// Rows of the made-up embeddings.
 const TOKENS: usize = 4;
-/// Tile records of a card's table.
-const RECORDS: usize = 128;
 
 struct Card {
     desk: Desk,
@@ -75,11 +72,7 @@ impl Bench {
             let host = memory.space("host", LANDED_WORDS);
             memory.host_bits(past(host, FAULT), [0]);
             Card {
-                desk: Desk {
-                    buffers,
-                    host,
-                    table: memory.space("table", RECORDS * TILE_RECORD),
-                },
+                desk: Desk { buffers, host },
                 planes: 0,
                 seat: [0; 2],
                 flight: None,
@@ -113,13 +106,6 @@ fn counted(left: &mut usize, what: &str) -> io::Result<()> {
 }
 
 impl Cards for Bench {
-    fn record(&mut self, rank: usize, records: &[u8]) -> io::Result<()> {
-        let table = self.at_rest(rank).desk.table;
-        let words = records.as_chunks::<4>().0.iter();
-        let words = words.map(|&word| u32::from_le_bytes(word));
-        self.memory.host_bits(table, words);
-        Ok(())
-    }
     fn write(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()> {
         let input = self.at_rest(rank).desk.buffers.input;
         self.memory
@@ -734,40 +720,49 @@ fn the_packets_of_every_layer_stay_below_their_price() {
     }
 }
 
-/// A lone row takes tiles where its type is faster in them, all of them over the same record, and the one-row program
-/// elsewhere.
+/// A lone row runs one program over every type, and the runs of a matrix are one packet where they are evenly apart.
 #[test]
-fn a_lone_row_names_one_record() {
+fn a_lone_row_is_one_packet() {
     for storage in TILE_STORAGES.into_iter().chain([Q5_HEAD]) {
+        let map = if storage.indexed() { MAP } else { 0 };
         let matrix = ProductMatrix {
             storage,
-            map: if storage.indexed() { MAP } else { 0 },
+            map,
             ..matrix(0, 256, 4096, 12)
         };
-        let product = Product {
-            matrix,
-            input: 1 << 30,
-            output: 1 << 31,
-        };
         for activated in [false, true] {
-            let packet = lone_product(1 << 29, product, activated).unwrap();
-            if matches!(storage.code, 13 | 14) {
-                assert_eq!(packet.program, Program::NanoProduct);
-                assert_eq!(packet.workgroups, 256);
-                let kind = 16 | (u64::from(storage.code) << 32) | (u64::from(activated) << 63);
-                let places = [(0, 48), (8, 1 << 30), (16, 1 << 31), (24, kind), (32, MAP)];
-                assert_eq!(packet.arguments, places);
-                continue;
+            let kind = 16 | (u64::from(storage.code) << 32) | (u64::from(activated) << 63);
+            let places = |runs: u64| {
+                let list = [48, 1 << 30, 1 << 31, kind, map, runs];
+                (0..).step_by(8).zip(list).collect::<Vec<_>>()
+            };
+            let product = Product {
+                matrix,
+                input: 1 << 30,
+                output: 1 << 31,
+            };
+            let packet = lone_product(product, activated).unwrap();
+            let program = match storage.code {
+                18 | 21 => Program::NanoGridProduct,
+                _ => Program::NanoProduct,
+            };
+            assert_eq!((packet.program, packet.workgroups), (program, 64));
+            assert_eq!(packet.arguments, places(0));
+            let run = |at: usize| ProductMatrix {
+                weights: 48 + (at * matrix.stride()) as u64,
+                ..matrix
+            };
+            let runs = |ats: &[usize]| {
+                let runs = ats.iter().map(|&at| run(at)).collect::<Vec<_>>();
+                lone_runs(&runs, 1 << 30, 1 << 31, activated)
+            };
+            let packet = runs(&[0, 512, 1024]).unwrap();
+            assert_eq!(packet.workgroups, 3 * 64);
+            let skip = (256 * matrix.stride()) as u64;
+            assert_eq!(packet.arguments, places(skip | (64 << 32)));
+            for odd in [&[0, 512, 1025][..], &[0, 255], &[512, 0], &[]] {
+                assert!(runs(odd).is_err(), "{odd:?}");
             }
-            let mut sheet = Sheet::at(1 << 29);
-            let tile = narrow_products(&mut sheet, &[product], activated)
-                .unwrap()
-                .unwrap();
-            assert_eq!(packet.program, tile.program);
-            assert_eq!(packet.workgroups, tile.workgroups);
-            assert_eq!(packet.arguments, tile.arguments);
-            assert_eq!(sheet.words(), LONE_RECORD);
         }
     }
-    assert_eq!(Sheet::lone(0).words(), LONE_RECORD);
 }

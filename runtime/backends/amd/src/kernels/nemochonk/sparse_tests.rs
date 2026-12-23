@@ -302,27 +302,14 @@ fn the_hosts_rows_follow_the_definitions() {
             .each_ref()
             .map(|list| attended(&query, &planes[0], &planes[1], list));
         let want = folded(&whole);
-        // the runs of a card one behind the other, or its row summed already
-        let mut apart = Vec::new();
-        for list in &lists {
-            let mut words = whole[apart.len()].1.clone();
-            for run in list.chunks(NANO_SUM_RUN) {
-                for query in query.chunks(COLUMNS) {
-                    let shares = shares(&dots(query, listed(&planes[0], list))).0;
-                    // the lists here name their positions in order
-                    let own = &shares[run[0] as usize..];
-                    words.extend(run_sum(own, listed(&planes[1], run)));
-                }
-            }
-            if list.is_empty() {
-                words.extend([0.; QUERY_WORDS]);
-            }
-            apart.push(words);
-        }
+        // the marks and the sums of a card one behind the other, or apart
+        let words = whole
+            .each_ref()
+            .map(|(sums, marks)| [marks.as_slice(), sums].concat());
         let mut row = vec![f32::NAN; QUERY_WORDS];
-        let parts = [0, 1].map(|card| Attended::of(&apart[card]).unwrap());
+        let parts = [0, 1].map(|card| Attended::of(&words[card]).unwrap());
         fold_row(&parts, &mut row).unwrap();
-        assert!(same(&row, &want), "the runs of {counts:?}");
+        assert!(same(&row, &want), "the words of {counts:?}");
         row.fill(f32::NAN);
         let parts = [0, 1].map(|card| Attended::apart(&whole[card].1, &whole[card].0).unwrap());
         fold_row(&parts, &mut row).unwrap();
@@ -335,7 +322,7 @@ fn the_hosts_rows_follow_the_definitions() {
             (2 * HEADS + QUERY_WORDS - 1, f32::NAN),
         ] {
             let card = usize::from(counts[0] == 0);
-            let mut bad = apart.clone();
+            let mut bad = words.clone();
             bad[card][word] = value;
             let parts = [0, 1].map(|card| Attended::of(&bad[card]).unwrap());
             assert!(fold_row(&parts, &mut row).is_none(), "{word}: {value}");
@@ -347,6 +334,7 @@ fn the_hosts_rows_follow_the_definitions() {
     assert!(fold_row(&[none, none], &mut row).is_none() && fold_row(&[], &mut row).is_none());
     assert!(Attended::of(&[0.; 2 * HEADS]).is_none());
     assert!(Attended::of(&[0.; 2 * HEADS + 1]).is_none());
+    assert!(Attended::of(&[0.; 2 * HEADS + 2 * QUERY_WORDS]).is_none());
 }
 
 /// The lists, the counts, what the index is asked with and the scores of the longest seat's row share the activations

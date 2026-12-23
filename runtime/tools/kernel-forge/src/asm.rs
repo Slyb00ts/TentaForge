@@ -315,6 +315,11 @@ impl LoadQueue {
         self.loads.push((tag.to_string(), count));
     }
 
+    /// The loads that may still be in flight.
+    pub fn count(&self) -> usize {
+        self.loads.iter().map(|(_, count)| count).sum()
+    }
+
     /// The wait for the loads named `tag`, if they may still be in flight.
     pub fn wait(&mut self, out: &mut Source, tag: &str) {
         if let Some(at) = self.loads.iter().position(|(name, _)| name == tag) {

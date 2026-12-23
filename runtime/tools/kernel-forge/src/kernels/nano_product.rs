@@ -1,99 +1,774 @@
 // =============================================================================
 // File: nano_product.rs
-// Description: One wave per matrix row for Nano direct-product controls.
+// Description: NemoChonk Nano's matrix products over one token row on gfx1201: four matrix rows a wave over unmodified F32, BF16, Q8_0, MXFP4 and K blocks.
 // Example: kernel-forge nano-product backends/amd/asm/nano_product_gfx1201_v1.s
 // =============================================================================
+//! **The definition.** A result is 32 sums and their reduction. Sum `l` starts at `+0.0` and takes the products of the
+//! columns `l`, `l + 32`, ... in that order, each with one FMA. The reduction adds the sums that lie sixteen, eight,
+//! four, two and one apart. A weight is the exact FP32 value of its stored code; that of a K block with a minimum is
+//! rounded once, `fma(code, scale * multiplier, -(minimum * its multiplier))`. The sign of a zero weight changes no bit,
+//! because a sum is never `-0.0`.
+//!
+//! **One token row leaves a wave short of work, not of registers.** What bounds it is how long a load takes, so a wave
+//! keeps two to four turns of 256 columns on their way: a ring of slots, each loaded again as soon as it is summed. Where
+//! the row ends the wave waits for all that is in flight, and from there on every other wait is met.
+//!
+//! **Four matrix rows share a register.** The four lanes of a quad each load four bytes of one matrix row and exchange
+//! them, so a lane then holds the bytes of its own column in all four rows. The same decode serves four weights.
+
 use crate::asm::{LoadQueue, Source};
 
-/// Blocks of 32 values a wave keeps in flight for F32, BF16, Q8_0 and MXFP4.
-const RING: usize = 8;
-/// First registers of the inputs, the stored codes and the scales of a ring.
-const INPUT: usize = 16;
-const CODE: usize = 24;
-const SCALE: usize = 32;
-/// First registers of a K block's header or scales, code pairs and multipliers.
-const HEAD: usize = 30;
-const PAIR: usize = 35;
-const FACTOR: usize = 39;
+/// Matrix rows of one wave, and columns of one step.
+const ROWS: usize = 4;
+const STEP_COLUMNS: usize = 32;
+
+/// A register of `-0.0`, the shifts and byte picks of a lane, the weights of a step, scratch, the sums and the ring.
+pub(super) const ZERO: usize = 4;
+pub(super) const SHIFT: usize = 5;
+const PICKS: [usize; 2] = [6, 7];
+/// No weight shares a register bank with an input, so two rows are summed in one instruction.
+const WEIGHT: [usize; ROWS] = [8, 9, 12, 13];
+pub(super) const FREE: [usize; 4] = [10, 11, 14, 15];
+const SUM: usize = 16;
+const RING: usize = 20;
+
+/// Scalars vector instructions read, each written once, before its first reader: gfx12 has a hazard on a scalar that a
+/// vector instruction read and a scalar one writes again.
+const CROSS: usize = 76;
+const UPPER: usize = 78;
+
+/// How a type lies in the ring.
+#[derive(Clone, Copy)]
+pub(super) struct RingStored {
+    pub(super) code: u32,
+    /// Bytes of one matrix row in a turn, and the steps of 32 columns in it.
+    pub(super) bytes: usize,
+    steps: usize,
+    /// Slots of the ring, and the registers of one.
+    ring: usize,
+    slot: usize,
+}
+
+pub(super) const fn stored(
+    code: u32,
+    bytes: usize,
+    steps: usize,
+    ring: usize,
+    slot: usize,
+) -> RingStored {
+    RingStored {
+        code,
+        bytes,
+        steps,
+        ring,
+        slot,
+    }
+}
+
+const TYPES: [RingStored; 7] = [
+    stored(39, 136, 8, 4, 16),
+    stored(8, 272, 8, 3, 20),
+    stored(14, 210, 8, 3, 20),
+    stored(13, 176, 8, 3, 20),
+    stored(12, 144, 8, 3, 20),
+    stored(30, 256, 4, 3, 24),
+    stored(0, 512, 4, 3, 24),
+];
 
 pub fn write() -> String {
-    let mut out = Source::new(
+    program(
         "nano_product_gfx1201_v1.s",
-        "Nano matrix vector product over unmodified F32, BF16, Q8_0, MXFP4, K and IQ blocks.",
+        "Nano matrix products of four matrix rows a wave over one token row and unmodified F32, BF16, Q8_0, MXFP4 and K blocks.",
+        &TYPES,
+    )
+}
+
+/// The packet and the wave over the types of one module.
+pub(super) fn program(file: &str, description: &str, types: &[RingStored]) -> String {
+    let mut out = Source::new(file, description);
+    out.comment(
+        "weights, input, output, turns of 256 columns, GGUF type, table of an indexed type",
     );
-    out.comment("weights, input, output, block count, GGUF type, indexed lane table");
+    out.comment("bytes between two runs of matrix rows, waves of a run or zero: the results lie side by side");
     out.comment("type bit 31 stores (16 * tanh(max(sum, 0) / 16))^2 instead of the row sum");
-    for op in [
-        "s_load_dwordx8 s[4:11], s[0:1], 0x0",
-        "s_mov_b32 s12, ttmp9",
-        "s_lshl_b32 s13, s12, 2",
-        "v_mov_b32 v1, s13",
-        "v_lshlrev_b32 v2, 2, v0",
-        "v_mov_b32 v3, 0",
-        "v_and_b32 v4, 15, v0",
-        "v_lshrrev_b32 v5, 4, v0",
-        "v_lshlrev_b32 v5, 2, v5",
-        "s_mov_b32 s16, 0x76543210",
-        "s_mov_b32 s17, 0xfedcba98",
-        "s_waitcnt lgkmcnt(0)",
-        "s_cmp_eq_u32 s10, 0",
-        "s_cbranch_scc1 .Ldone",
-        "s_lshr_b32 s24, s11, 31",
-        "s_and_b32 s11, s11, 0x7fffffff",
-    ] {
-        out.line(op);
-    }
-    for (code, stride) in [(0, 128), (8, 34), (30, 64), (39, 17)] {
-        enter(&mut out, code, stride);
-        ring(&mut out, code, stride);
-        out.label(&format!(".Lnext{code}"));
-    }
-    for (code, stride) in [(12, 144), (13, 176), (14, 210)] {
-        enter(&mut out, code, stride);
-        k_blocks(&mut out, code, stride);
-        out.label(&format!(".Lnext{code}"));
-    }
-    indexed(&mut out);
-    out.label(".Lreduce");
-    out.line("v_permlanex16_b32 v9, v3, s16, s17");
-    out.line("v_add_f32 v3, v3, v9");
-    for mask in [8, 4, 2, 1] {
+    ops(
+        &mut out,
+        "s_load_dwordx8 s[4:11], s[0:1], 0x0
+s_load_dwordx4 s[28:31], s[0:1], 0x20
+s_mov_b32 s12, ttmp9
+s_mov_b32 s76, 0x76543210
+s_mov_b32 s77, 0xfedcba98
+s_mov_b32 s78, 0xffff0000
+s_mov_b32 s79, 0xcccccccc
+s_mov_b32 s80, 0xaaaaaaaa
+s_mov_b32 s81, 0xff00ff00
+v_lshlrev_b32 v1, 2, v0
+v_mov_b32 v4, 0x80000000
+v_mov_b32 v6, 0x05040100
+v_mov_b32 v7, 0x06020400
+v_cndmask_b32 v6, v6, 0x03020706, s79
+v_cndmask_b32 v7, v7, 0x03070105, s80",
+    );
+    for sum in (SUM..SUM + ROWS).step_by(2) {
         out.line(&format!(
-            "v_add_f32_dpp v3, v3, v3 row_xmask:{mask} row_mask:0xf bank_mask:0xf"
+            "v_dual_mov_b32 v{sum}, 0 :: v_dual_mov_b32 v{}, 0",
+            sum + 1
         ));
     }
-    out.line("s_mov_b32 exec_lo, 1");
+    ops(
+        &mut out,
+        "s_waitcnt lgkmcnt(0)
+s_cmp_eq_u32 s10, 0
+s_cbranch_scc1 .Ldone
+s_lshr_b32 s24, s11, 31
+s_and_b32 s11, s11, 0x7fffffff
+s_lshl_b32 s14, s12, 4
+s_add_u32 s8, s8, s14
+s_addc_u32 s9, s9, 0
+s_cmp_eq_u32 s31, 0
+s_cbranch_scc1 .Lplaced
+s_mov_b32 s13, s12",
+    );
+    out.label(".Lrun");
+    ops(
+        &mut out,
+        "s_cmp_lt_u32 s13, s31
+s_cbranch_scc1 .Lplaced
+s_sub_u32 s13, s13, s31
+s_add_u32 s4, s4, s30
+s_addc_u32 s5, s5, 0
+s_branch .Lrun",
+    );
+    out.label(".Lplaced");
+    for kind in types {
+        out.line(&format!("s_cmp_eq_u32 s11, {}", kind.code));
+        out.line(&format!("s_cbranch_scc1 .Ltype{}", kind.code));
+    }
+    out.line("s_branch .Ldone");
+    for &kind in types {
+        turns(&mut out, kind);
+    }
+    out.label(".Lreduce");
+    reduce(&mut out);
     out.line("s_cmp_eq_u32 s24, 0");
     out.line("s_cbranch_scc1 .Lstore");
-    activation(&mut out, 3, 4);
+    activation(&mut out, SUM, 4);
     out.label(".Lstore");
-    out.line("global_store_dword v1, v3, s[8:9]");
-    out.line("s_wait_storecnt 0x0");
+    // Lane 8 r holds the sum of matrix row r.
+    ops(
+        &mut out,
+        "v_lshrrev_b32 v1, 1, v0
+s_mov_b32 exec_lo, 0x01010101
+global_store_dword v1, v16, s[8:9]
+s_wait_storecnt 0x0",
+    );
     out.label(".Ldone");
     out.line("s_endpgm");
     out.finish()
 }
 
-// Skip another format, or move the weight base to this workgroup's row. The
-// loads name a lane in the vector offset and a block in the immediate.
-fn enter(out: &mut Source, code: u32, stride: usize) {
-    out.line(&format!("s_cmp_eq_u32 s11, {code}"));
-    out.line(&format!("s_cbranch_scc0 .Lnext{code}"));
-    out.line(&format!("s_mul_i32 s14, s10, {stride}"));
-    ops(
-        out,
-        "s_mul_i32 s14, s14, s12
-s_add_u32 s4, s4, s14
-s_addc_u32 s5, s5, 0
-v_mov_b32 v6, 0",
-    );
+impl RingStored {
+    /// Whether its columns are looked up in a table.
+    const fn indexed(self) -> bool {
+        matches!(self.code, 18 | 21)
+    }
+    fn base(self, slot: usize) -> usize {
+        RING + slot * self.slot
+    }
+    /// The input of a step. Every group of four registers of a slot keeps its upper two for inputs.
+    pub(super) fn input(self, slot: usize, step: usize) -> usize {
+        self.base(slot) + 4 * (step / 2) + 2 + step % 2
+    }
+    /// The register of a slot's code word, beside the inputs.
+    pub(super) fn word(self, slot: usize, word: usize) -> usize {
+        self.base(slot) + 4 * (word / 2) + word % 2
+    }
+    /// The registers behind the words and the inputs.
+    pub(super) fn more(self, slot: usize) -> usize {
+        self.base(slot) + 2 * self.steps
+    }
+    /// The register behind the ring.
+    pub(super) fn behind(self) -> usize {
+        self.base(self.ring)
+    }
+
+    /// Issues the loads of a slot, `ahead` turns behind the offsets.
+    fn fetch(self, out: &mut Source, queue: &mut LoadQueue, slot: usize, ahead: usize) {
+        let skip = ahead * self.bytes;
+        if self.indexed() {
+            self.indexed_fetch(out, queue, slot, ahead);
+            return;
+        }
+        let x = |out: &mut Source, queue: &mut LoadQueue, step: usize| {
+            let at = ahead * self.steps * 4 * STEP_COLUMNS + step * 4 * STEP_COLUMNS;
+            load(out, "dword", self.input(slot, step), 1, "s[6:7]", at);
+            queue.issue(&format!("x{step}"), 1);
+        };
+        let word = |out: &mut Source, queue: &mut LoadQueue, word: usize, at: usize| {
+            load(out, "dword", self.word(slot, word), 2, "s[4:5]", skip + at);
+            queue.issue(&format!("w{word}"), 1);
+        };
+        match self.code {
+            39 => {
+                for part in 0..2 {
+                    let to = self.word(slot, 4 + part);
+                    load(out, "ubyte", to, 3, "s[4:5]", skip + 68 * part);
+                }
+                queue.issue("scales", 2);
+                for pair in 0..4 {
+                    word(out, queue, pair, 34 * pair);
+                    x(out, queue, 2 * pair);
+                    x(out, queue, 2 * pair + 1);
+                }
+            }
+            8 => {
+                for part in 0..2 {
+                    let to = self.more(slot) + part;
+                    load(out, "ushort", to, 3, "s[4:5]", skip + 136 * part);
+                }
+                queue.issue("scales", 2);
+                for step in 0..8 {
+                    word(out, queue, step, 2 + 34 * step);
+                    x(out, queue, step);
+                }
+            }
+            14 => {
+                for part in 0..2 {
+                    let to = self.word(slot, 6 + part);
+                    load(out, "sbyte", to, 3, "s[4:5]", skip + 192 + 8 * part);
+                }
+                let behind = self.behind();
+                load(out, "ushort", self.more(slot), behind, "s[4:5]", skip + 208);
+                queue.issue("scales", 3);
+                for half in 0..2 {
+                    word(out, queue, 4 + half, 128 + 32 * half);
+                    for run in 2 * half..2 * half + 2 {
+                        word(out, queue, run, 32 * run);
+                    }
+                    for step in 4 * half..4 * half + 4 {
+                        x(out, queue, step);
+                    }
+                }
+            }
+            12 | 13 => {
+                load(out, "dwordx4", self.more(slot), 3, "s[4:5]", skip);
+                queue.issue("scales", 1);
+                let codes = if self.code == 13 {
+                    word(out, queue, 4, 16);
+                    48
+                } else {
+                    16
+                };
+                for run in 0..4 {
+                    word(out, queue, run, codes + 32 * run);
+                    x(out, queue, 2 * run);
+                    x(out, queue, 2 * run + 1);
+                }
+            }
+            _ => {
+                let (kind, step) = if self.code == 30 {
+                    ("ushort", 64)
+                } else {
+                    ("dword", 128)
+                };
+                for at in 0..self.steps {
+                    for row in 0..ROWS {
+                        let base = format!("s[{0}:{1}]", 68 + 2 * row, 69 + 2 * row);
+                        load(
+                            out,
+                            kind,
+                            self.plain(slot, at, row),
+                            2,
+                            &base,
+                            skip + at * step,
+                        );
+                    }
+                    queue.issue(&format!("w{at}"), ROWS);
+                    x(out, queue, at);
+                }
+            }
+        }
+    }
+    /// The register of a 16-bit or a full weight, behind four inputs.
+    fn plain(self, slot: usize, step: usize, row: usize) -> usize {
+        self.more(slot) + ROWS * step + row
+    }
 }
 
-fn advance(out: &mut Source, weights: usize, inputs: usize) {
-    out.line(&format!("s_add_u32 s4, s4, {weights}"));
-    out.line("s_addc_u32 s5, s5, 0");
-    out.line(&format!("s_add_u32 s6, s6, {inputs}"));
-    out.line("s_addc_u32 s7, s7, 0");
+/// The row loop of one type. `s10` counts the turns left. The offsets are those of the ring's first slot and move on
+/// once around.
+fn turns(out: &mut Source, kind: RingStored) {
+    let RingStored {
+        code, bytes, ring, ..
+    } = kind;
+    out.label(&format!(".Ltype{code}"));
+    if kind.steps == 4 {
+        out.line("s_lshl_b32 s10, s10, 1");
+    }
+    ops(
+        out,
+        &format!(
+            "s_mul_i32 s15, s10, {bytes}
+s_mul_i32 s14, s15, s12
+s_lshl_b32 s14, s14, 2
+s_add_u32 s4, s4, s14
+s_addc_u32 s5, s5, 0"
+        ),
+    );
+    constants(out, kind);
+    for slot in 0..ring {
+        kind.fetch(out, &mut LoadQueue::default(), slot, slot);
+        if slot + 1 < ring {
+            out.line(&format!("s_cmp_eq_u32 s10, {}", slot + 1));
+            out.line(&format!("s_cbranch_scc1 .Lshort{code}"));
+        }
+    }
+    for slot in 0..ring {
+        out.label(&format!(".Lslot{code}x{slot}"));
+        // This slot's loads are the oldest in flight, and those of all others follow them.
+        let mut queue = LoadQueue::default();
+        let mut own = LoadQueue::default();
+        kind.fetch(&mut Source::deferred(), &mut queue, slot, 0);
+        kind.fetch(&mut Source::deferred(), &mut own, slot, 0);
+        for _ in 1..ring {
+            queue.issue("later", own.count());
+        }
+        assert!(queue.count() < 64, "more loads than their counter holds");
+        kind.sum(out, &mut queue, slot);
+        ops(
+            out,
+            &format!(
+                "s_sub_u32 s10, s10, 1
+s_cmp_eq_u32 s10, 0
+s_cbranch_scc1 .Lreduce
+s_cmp_lt_u32 s10, {ring}
+s_cbranch_scc1 .Lend{code}x{slot}"
+            ),
+        );
+        kind.fetch(out, &mut own, slot, slot + ring);
+        if slot + 1 == ring {
+            out.line(&format!(
+                "v_add_u32 v1, {}, v1",
+                ring * kind.steps * 4 * STEP_COLUMNS
+            ));
+            let behind = kind.behind();
+            let offsets: &[usize] = match code {
+                14 | 21 => &[2, 3, behind],
+                18 => &[2, 3, behind, behind + 1],
+                0 | 30 => &[2],
+                _ => &[2, 3],
+            };
+            for offset in offsets {
+                out.line(&format!("v_add_u32 v{offset}, {}, v{offset}", ring * bytes));
+            }
+            out.line(&format!("s_branch .Lslot{code}x0"));
+        }
+    }
+    for slot in 0..ring {
+        out.label(&format!(".Lend{code}x{slot}"));
+        if slot + 1 == ring {
+            out.label(&format!(".Lshort{code}"));
+        }
+        out.line("s_waitcnt vmcnt(0)");
+        out.line(&format!("s_branch .Lslot{code}x{}", (slot + 1) % ring));
+    }
+}
+
+/// The offsets and constants of a type. Lane `4 q + i` of `v2` loads the bytes of quad `q` in matrix row `i`. Lane
+/// `4 r + i` of `v3` loads what belongs to matrix row `r` and step `i` of four, in both halves of the wave.
+fn constants(out: &mut Source, kind: RingStored) {
+    let behind = kind.behind();
+    if kind.indexed() {
+        kind.indexed_constants(out);
+        return;
+    }
+    if matches!(kind.code, 0 | 30) {
+        // Every lane loads its own column of all four rows.
+        ops(out, "s_mov_b32 s68, s4\ns_mov_b32 s69, s5");
+        for row in 1..ROWS {
+            let to = 68 + 2 * row;
+            out.line(&format!("s_add_u32 s{to}, s{}, s15", to - 2));
+            out.line(&format!("s_addc_u32 s{}, s{}, 0", to + 1, to - 1));
+        }
+        let size = if kind.code == 30 { 1 } else { 2 };
+        out.line(&format!("v_lshlrev_b32 v2, {size}, v0"));
+        return;
+    }
+    ops(
+        out,
+        "v_and_b32 v10, 3, v0
+v_mul_u32_u24 v2, s15, v10
+v_bfe_u32 v3, v0, 2, 2
+v_mul_u32_u24 v3, s15, v3",
+    );
+    match kind.code {
+        // The lower half of the wave loads the first of two blocks, the upper half the second. SHIFT brings the lane's
+        // digit down, the register behind the ring its sign up.
+        39 => ops(
+            out,
+            &format!(
+                "v_mul_u32_u24 v11, 17, v10
+v_add_u32 v3, v3, v11
+v_and_b32 v11, 12, v0
+v_lshrrev_b32 v14, 4, v0
+v_mul_u32_u24 v15, 17, v14
+v_add3_u32 v2, v2, v11, v15
+v_add_u32 v2, 1, v2
+v_lshlrev_b32 v5, 2, v14
+v_sub_u32 v{behind}, 4, v5
+s_mov_b32 s84, 0x07070707
+s_mov_b32 s85, 0x46444240
+s_mov_b32 s86, 0x3e3c3800
+s_mov_b32 s87, 0x80808080
+s_mov_b32 s88, 0x010c000c
+s_mov_b32 s89, 0x030c020c
+s_mov_b32 s90, 0x00400000"
+            ),
+        ),
+        8 => ops(
+            out,
+            "v_mul_u32_u24 v11, 34, v10
+v_add_u32 v3, v3, v11
+v_and_b32 v11, 28, v0
+v_add_u32 v2, v2, v11
+s_mov_b32 s84, 0x80808080
+s_mov_b32 s85, 0x64646464
+s_mov_b32 s86, 0x04010400
+s_mov_b32 s87, 0x04030402
+s_mov_b32 s88, 0xe480e480",
+        ),
+        // Two multipliers a step, the second one for the upper sixteen lanes.
+        14 => ops(
+            out,
+            &format!(
+                "v_mov_b32 v{behind}, v3
+v_lshrrev_b32 v11, 4, v0
+v_lshl_add_u32 v11, v10, 1, v11
+v_add_u32 v3, v3, v11
+v_and_b32 v11, 28, v0
+v_add_u32 v2, v2, v11
+s_mov_b32 s84, 0x0f0f0f0f
+s_mov_b32 s85, 0x64646464
+s_mov_b32 s86, 0x04010400
+s_mov_b32 s87, 0x04030402
+s_mov_b32 s88, 0xe420e420
+s_mov_b32 s89, 0x3f3f3f3f"
+            ),
+        ),
+        // SHIFT brings the byte of the lane's step down.
+        _ => ops(
+            out,
+            "v_lshlrev_b32 v5, 3, v10
+v_and_b32 v11, 28, v0
+v_add_u32 v2, v2, v11
+s_mov_b32 s84, 0x0f0f0f0f
+s_mov_b32 s85, 0x64646464
+s_mov_b32 s86, 0x04010400
+s_mov_b32 s87, 0x04030402
+s_mov_b32 s88, 0xe400e400
+s_mov_b32 s89, 0x3f3f3f3f
+s_mov_b32 s90, 0x30303030
+s_mov_b32 s91, 0x1f1f1f1f",
+        ),
+    }
+}
+
+/// Turns a quad's four words around: byte `r` of a lane's word becomes the byte of its own column in matrix row `r`.
+pub(super) fn exchange(out: &mut Source, word: usize) {
+    for (distance, pick) in [(2, PICKS[0]), (1, PICKS[1])] {
+        out.line(&format!(
+            "v_perm_b32_e64_dpp v{word}, v{word}, v{word}, v{pick} row_xmask:{distance} row_mask:0xf bank_mask:0xf"
+        ));
+    }
+}
+
+/// Four unsigned bytes of a word as two pairs of FP16 integers under the exponent of 1,024, less the bias in `s88`.
+fn halves(out: &mut Source, word: usize) {
+    for (to, pick) in [(FREE[2], 86), (FREE[3], 87)] {
+        out.line(&format!("v_perm_b32 v{to}, s85, v{word}, s{pick}"));
+        out.line(&format!("v_pk_add_f16 v{to}, v{to}, s88"));
+    }
+}
+
+/// The weights of a step: the FP16 pairs times the scale that lane `4 r + i` of `scales` holds for matrix row `r`. The
+/// term is `-0.0`, or what the weight's register holds.
+pub(super) fn weights(out: &mut Source, scales: usize, half: bool, step: usize, minimum: bool) {
+    for (row, to) in WEIGHT.into_iter().enumerate() {
+        let (pair, upper) = (FREE[2 + row / 2], row % 2);
+        let term = if minimum { to } else { ZERO };
+        out.line(&format!(
+            "v_fma_mix_f32_e64_dpp v{to}, v{scales}, v{pair}, v{term} op_sel:[0,{upper},0] op_sel_hi:[{},1,0] row_share:{} row_mask:0xf bank_mask:0xf",
+            u8::from(half),
+            4 * row + step % 4
+        ));
+    }
+}
+
+/// Every weight of a step times the token's input. Two rows share an instruction, whose halves name the input in
+/// different places: it reads a register bank once.
+pub(super) fn products(out: &mut Source, queue: &mut LoadQueue, x: usize, step: usize) {
+    queue.wait(out, &format!("x{step}"));
+    for row in (0..ROWS).step_by(2) {
+        out.line(&format!(
+            "v_dual_fmac_f32 v{}, v{}, v{x} :: v_dual_fmac_f32 v{}, v{x}, v{}",
+            SUM + row,
+            WEIGHT[row],
+            SUM + row + 1,
+            WEIGHT[row + 1]
+        ));
+    }
+}
+
+impl RingStored {
+    /// Adds the products of a slot in the order of its steps.
+    fn sum(self, out: &mut Source, queue: &mut LoadQueue, slot: usize) {
+        match self.code {
+            18 | 21 => self.indexed_sum(out, queue, slot),
+            39 => self.digits(out, queue, slot),
+            8 => self.bytes(out, queue, slot),
+            14 => self.six_bits(out, queue, slot),
+            12 | 13 => self.above_minimum(out, queue, slot),
+            _ => {
+                for step in 0..self.steps {
+                    queue.wait(out, &format!("w{step}"));
+                    queue.wait(out, &format!("x{step}"));
+                    for row in 0..ROWS {
+                        let weight = self.plain(slot, step, row);
+                        if self.code == 30 {
+                            out.line(&format!("v_lshlrev_b32 v{weight}, 16, v{weight}"));
+                        }
+                        out.line(&format!(
+                            "v_fmac_f32 v{}, v{weight}, v{}",
+                            SUM + row,
+                            self.input(slot, step)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // MXFP4. A word holds the digits of two steps: the lower sixteen lanes have the first step's block, the upper ones
+    // the second's. The low three bits of a digit choose the high byte of an FP16 magnitude, whose low byte is zero.
+    // E8M0 bytes 0 and 255 also need the top fraction bit.
+    fn digits(self, out: &mut Source, queue: &mut LoadQueue, slot: usize) {
+        let [other, first, value, _] = FREE;
+        let sign = self.behind();
+        for step in 0..8 {
+            let scale = self.word(slot, 4 + step / 4);
+            if step == 0 {
+                queue.wait(out, "scales");
+            }
+            if step % 4 == 0 {
+                ops(
+                    out,
+                    &format!(
+                        "v_lshlrev_b32 v{scale}, 23, v{scale}
+v_cmp_class_f32 vcc_lo, v{scale}, 0x240
+v_cndmask_b32 v{other}, 0, s90, vcc_lo
+v_or_b32 v{scale}, v{scale}, v{other}"
+                    ),
+                );
+            }
+            let word = self.word(slot, step / 2);
+            if step % 2 == 0 {
+                queue.wait(out, &format!("w{}", step / 2));
+                exchange(out, word);
+                ops(
+                    out,
+                    &format!(
+                        "v_permlanex16_b32 v{other}, v{word}, s{CROSS}, s{}
+v_cndmask_b32 v{first}, v{word}, v{other}, s{UPPER}
+v_cndmask_b32 v{word}, v{other}, v{word}, s{UPPER}",
+                        CROSS + 1
+                    ),
+                );
+            }
+            let codes = [first, word][step % 2];
+            ops(
+                out,
+                &format!(
+                    "v_lshrrev_b32 v{value}, v{SHIFT}, v{codes}
+v_lshlrev_b32 v{codes}, v{sign}, v{codes}
+v_and_b32 v{value}, s84, v{value}
+v_perm_b32 v{value}, s85, s86, v{value}
+v_and_or_b32 v{value}, v{codes}, s87, v{value}
+v_perm_b32 v{}, v{value}, v{value}, s89
+v_perm_b32 v{value}, v{value}, v{value}, s88",
+                    FREE[3]
+                ),
+            );
+            weights(out, scale, false, step, false);
+            products(out, queue, self.input(slot, step), step);
+        }
+    }
+
+    // Q8_0: a signed byte times the FP16 scale of its 32 columns.
+    fn bytes(self, out: &mut Source, queue: &mut LoadQueue, slot: usize) {
+        queue.wait(out, "scales");
+        for step in 0..8 {
+            let word = self.word(slot, step);
+            queue.wait(out, &format!("w{step}"));
+            out.line(&format!("v_xor_b32 v{word}, s84, v{word}"));
+            exchange(out, word);
+            halves(out, word);
+            weights(out, self.more(slot) + step / 4, true, step, false);
+            products(out, queue, self.input(slot, step), step);
+        }
+    }
+
+    // Q6_K: four low bits and two upper ones, times a signed multiplier of sixteen columns and the scale of 256.
+    fn six_bits(self, out: &mut Source, queue: &mut LoadQueue, slot: usize) {
+        queue.wait(out, "scales");
+        let scale = self.more(slot);
+        for part in 0..2 {
+            let to = self.word(slot, 6 + part);
+            out.line(&format!("v_cvt_f32_i32 v{to}, v{to}"));
+            out.line(&format!(
+                "v_fma_mix_f32 v{to}, v{scale}, v{to}, v{ZERO} op_sel_hi:[1,0,0]"
+            ));
+        }
+        for step in 0..8 {
+            let (half, own) = (step / 4, step % 4);
+            let (low, upper) = (
+                self.word(slot, 2 * half + own % 2),
+                self.word(slot, 4 + half),
+            );
+            if own == 0 {
+                for word in [4 + half, 2 * half, 2 * half + 1] {
+                    queue.wait(out, &format!("w{word}"));
+                    exchange(out, self.word(slot, word));
+                }
+            }
+            self.code_of(out, low, own / 2, upper, 4 - 2 * own as i32);
+            out.line(&format!("v_and_b32 v{0}, s89, v{0}", FREE[0]));
+            halves(out, FREE[0]);
+            weights(out, self.word(slot, 6 + half), false, step, false);
+            products(out, queue, self.input(slot, step), step);
+        }
+    }
+
+    /// The low or the high digits of `low` under the bits of `upper`, moved left by `by`. What lies above the code stays.
+    fn code_of(self, out: &mut Source, low: usize, high: usize, upper: usize, by: i32) {
+        let [to, digits, ..] = FREE;
+        let mut from = [low, upper];
+        if high == 1 {
+            out.line(&format!("v_lshrrev_b32 v{digits}, 4, v{low}"));
+            from[0] = digits;
+        }
+        if by != 0 {
+            let (name, by) = if by > 0 {
+                ("v_lshlrev_b32", by)
+            } else {
+                ("v_lshrrev_b32", -by)
+            };
+            out.line(&format!("{name} v{to}, {by}, v{upper}"));
+            from[1] = to;
+        }
+        out.line(&format!("v_bfi_b32 v{to}, s84, v{}, v{}", from[0], from[1]));
+    }
+
+    // Q5_K and Q4_K: a code times its scale, less a minimum, rounded once. A lane computes both for one matrix row and one
+    // step of each half.
+    fn above_minimum(self, out: &mut Source, queue: &mut LoadQueue, slot: usize) {
+        queue.wait(out, "scales");
+        let [one, two, ..] = FREE;
+        let head = self.more(slot);
+        // The registers of the scales of the two halves, then those of the minimums.
+        let [scales, minimums] = [[head + 1, head + 3], [head + 2, self.behind()]];
+        ops(
+            out,
+            &format!(
+                "v_lshrrev_b32 v{one}, 2, v{0}
+v_lshrrev_b32 v{two}, 2, v{1}
+v_and_b32 v{one}, s90, v{one}
+v_and_b32 v{two}, s90, v{two}
+v_lshrrev_b32 v{3}, 4, v{2}
+v_and_or_b32 v{2}, v{2}, s84, v{one}
+v_and_or_b32 v{3}, v{3}, s84, v{two}
+v_and_b32 v{0}, s89, v{0}
+v_and_b32 v{1}, s89, v{1}",
+                scales[0], minimums[0], scales[1], minimums[1]
+            ),
+        );
+        for (list, upper, sign) in [(scales, 0, ""), (minimums, 1, "-")] {
+            for to in list {
+                out.line(&format!("v_lshrrev_b32 v{to}, v{SHIFT}, v{to}"));
+                out.line(&format!("v_cvt_f32_ubyte0 v{to}, v{to}"));
+                out.line(&format!(
+                    "v_fma_mix_f32 v{to}, {sign}v{head}, v{to}, v{ZERO} op_sel:[{upper},0,0] op_sel_hi:[1,0,0]"
+                ));
+            }
+        }
+        if self.code == 13 {
+            queue.wait(out, "w4");
+            exchange(out, self.word(slot, 4));
+        }
+        for step in 0..8 {
+            let low = self.word(slot, step / 2);
+            if step % 2 == 0 {
+                queue.wait(out, &format!("w{}", step / 2));
+                exchange(out, low);
+            }
+            if self.code == 13 {
+                self.code_of(out, low, step % 2, self.word(slot, 4), 4 - step as i32);
+                out.line(&format!("v_and_b32 v{one}, s91, v{one}"));
+            } else if step % 2 == 0 {
+                out.line(&format!("v_and_b32 v{one}, s84, v{low}"));
+            } else {
+                out.line(&format!("v_lshrrev_b32 v{one}, 4, v{low}"));
+                out.line(&format!("v_and_b32 v{one}, s84, v{one}"));
+            }
+            halves(out, one);
+            for (row, to) in WEIGHT.into_iter().enumerate() {
+                out.line(&format!(
+                    "v_mov_b32_dpp v{to}, v{} row_share:{} row_mask:0xf bank_mask:0xf",
+                    minimums[step / 4],
+                    4 * row + step % 4
+                ));
+            }
+            weights(out, scales[step / 4], false, step, true);
+            products(out, queue, self.input(slot, step), step);
+        }
+    }
+}
+
+// The five additions of the definition. After the addition at a distance both lanes of a pair hold the same value, so
+// the lanes with that bit set can carry the sum of another row. At the end lane 8 r holds the sum of matrix row r.
+fn reduce(out: &mut Source) {
+    for row in 0..ROWS {
+        out.line(&format!(
+            "v_permlanex16_b32 v{}, v{}, s{CROSS}, s{}",
+            8 + row,
+            SUM + row,
+            CROSS + 1
+        ));
+    }
+    for row in (0..ROWS).step_by(2) {
+        out.line(&format!(
+            "v_dual_add_f32 v{0}, v{0}, v{1} :: v_dual_add_f32 v{2}, v{2}, v{3}",
+            SUM + row,
+            8 + row,
+            SUM + row + 1,
+            9 + row
+        ));
+    }
+    let add = |out: &mut Source, sum: usize, distance: usize| {
+        out.line(&format!(
+            "v_add_f32_dpp v{sum}, v{sum}, v{sum} row_xmask:{distance} row_mask:0xf bank_mask:0xf"
+        ));
+    };
+    for sum in [SUM, SUM + 1] {
+        out.line(&format!(
+            "v_cndmask_b32 v{sum}, v{sum}, v{}, s{UPPER}",
+            sum + 2
+        ));
+        add(out, sum, 8);
+    }
+    out.line(&format!("v_cndmask_b32 v{SUM}, v{SUM}, v{}, s81", SUM + 1));
+    for distance in [4, 2, 1] {
+        add(out, SUM, distance);
+    }
 }
 
 pub(super) fn load(out: &mut Source, kind: &str, to: usize, lane: usize, base: &str, at: usize) {
@@ -108,343 +783,6 @@ pub(super) fn load(out: &mut Source, kind: &str, to: usize, lane: usize, base: &
         format!(" offset:{at}")
     };
     out.line(&format!("global_load_{kind} {to}, v{lane}, {base}{offset}"));
-}
-
-fn input(out: &mut Source, queue: &mut LoadQueue, column: usize, turn: &str) {
-    load(out, "dword", INPUT + column, 2, "s[6:7]", column * 128);
-    queue.issue(&format!("{turn}{column}"), 1);
-}
-
-// A slot holds one block. Its registers are loaded again as soon as its product
-// is summed, so the wave always has blocks on their way. The last blocks of a
-// row that is no whole number of rings go one at a time.
-fn ring(out: &mut Source, code: u32, stride: usize) {
-    if code == 30 {
-        out.line("v_lshlrev_b32 v13, 1, v0");
-    }
-    if code == 39 {
-        // v5 becomes the shift that moves this lane's digit to bit 8.
-        ops(
-            out,
-            "v_sub_u32 v5, 8, v5
-v_mov_b32 v11, 0x00400000
-v_mov_b32 v12, 0x80000000
-s_mov_b32 s26, 0x07000700
-s_mov_b32 s27, 0x46444240
-s_mov_b32 s28, 0x3e3c3800
-s_mov_b32 s29, 0x80008000",
-        );
-    }
-    out.line(&format!("s_lshr_b32 s15, s10, {}", RING.trailing_zeros()));
-    out.line(&format!("s_and_b32 s10, s10, {}", RING - 1));
-    out.line("s_cmp_eq_u32 s15, 0");
-    out.line(&format!("s_cbranch_scc1 .Lrest{code}"));
-    let mut queue = LoadQueue::default();
-    for slot in 0..RING {
-        fetch(out, &mut queue, (code, stride), slot, "");
-    }
-    out.label(&format!(".Lring{code}"));
-    out.line("s_sub_u32 s15, s15, 1");
-    out.line("s_cmp_eq_u32 s15, 0");
-    out.line(&format!("s_cbranch_scc1 .Ldrain{code}"));
-    advance(out, RING * stride, RING * 128);
-    let mut last = queue.clone();
-    revolve(out, &mut queue, (code, stride), true);
-    queue.next_step();
-    assert_eq!(queue, last, "a turn must leave the loads it found");
-    out.line(&format!("s_branch .Lring{code}"));
-    out.label(&format!(".Ldrain{code}"));
-    revolve(out, &mut last, (code, stride), false);
-    advance(out, RING * stride, RING * 128);
-    out.label(&format!(".Lrest{code}"));
-    out.line("s_cmp_eq_u32 s10, 0");
-    out.line("s_cbranch_scc1 .Lreduce");
-    fetch(out, &mut last, (code, stride), 0, "");
-    last.wait(out, "0");
-    sum(out, code, 0, 1);
-    advance(out, stride, 128);
-    out.line("s_sub_u32 s10, s10, 1");
-    out.line(&format!("s_branch .Lrest{code}"));
-}
-
-fn revolve(out: &mut Source, queue: &mut LoadQueue, format: (u32, usize), again: bool) {
-    // MXFP4 decodes two blocks at once.
-    let count = if format.0 == 39 { 2 } else { 1 };
-    for group in 0..RING / count {
-        let first = group * count;
-        queue.wait(out, &format!("{}", first + count - 1));
-        sum(out, format.0, first, count);
-        if again {
-            for slot in first..first + count {
-                fetch(out, queue, format, slot, "next ");
-            }
-        }
-    }
-}
-
-fn fetch(
-    out: &mut Source,
-    queue: &mut LoadQueue,
-    (code, stride): (u32, usize),
-    slot: usize,
-    turn: &str,
-) {
-    let at = slot * stride;
-    // The kind and lane register of the codes, then of the scale and its bytes.
-    let (kind, lane, scale, skip) = match code {
-        0 => ("dword", 2, "", 0),
-        30 => ("ushort", 13, "", 0),
-        8 => ("sbyte", 0, "ushort", 2),
-        39 => ("ubyte", 4, "ubyte", 1),
-        _ => unreachable!(),
-    };
-    if skip != 0 {
-        load(out, scale, SCALE + slot, 6, "s[4:5]", at);
-    }
-    load(out, kind, CODE + slot, lane, "s[4:5]", at + skip);
-    load(out, "dword", INPUT + slot, 2, "s[6:7]", slot * 128);
-    queue.issue(&format!("{turn}{slot}"), if skip == 0 { 2 } else { 3 });
-}
-
-// Add the products of `count` slots in block order.
-fn sum(out: &mut Source, code: u32, first: usize, count: usize) {
-    let (codes, scale, input) = (CODE + first, SCALE + first, INPUT + first);
-    match code {
-        0 => out.line(&format!("v_fmac_f32 v3, v{codes}, v{input}")),
-        30 => {
-            out.line(&format!("v_lshlrev_b32 v7, 16, v{codes}"));
-            out.line(&format!("v_fmac_f32 v3, v7, v{input}"));
-        }
-        8 => {
-            out.line(&format!("v_cvt_f32_f16 v7, v{scale}"));
-            out.line(&format!("v_cvt_f32_i32 v8, v{codes}"));
-            out.line("v_mul_f32 v8, v7, v8");
-            out.line(&format!("v_fmac_f32 v3, v8, v{input}"));
-        }
-        39 => mxfp4(out, first, count),
-        _ => unreachable!(),
-    }
-}
-
-// A digit's low three bits choose the high byte of an FP16 magnitude, whose low
-// byte is always zero. v8 holds the values of one or two blocks. E8M0 bytes 0
-// and 255 also need the top fraction bit, for 2^-127 and for NaN.
-fn mxfp4(out: &mut Source, first: usize, count: usize) {
-    let low = CODE + first;
-    if count == 2 {
-        out.line(&format!("v_lshl_or_b32 v7, v{}, 16, v{low}", low + 1));
-        out.line("v_lshlrev_b32 v7, v5, v7");
-    } else {
-        out.line(&format!("v_lshlrev_b32 v7, v5, v{low}"));
-    }
-    ops(
-        out,
-        "v_and_or_b32 v8, v7, s26, 0x000c000c
-v_perm_b32 v8, s27, s28, v8
-v_lshlrev_b32 v7, 4, v7
-v_and_or_b32 v8, v7, s29, v8",
-    );
-    for half in 0..count {
-        let slot = first + half;
-        out.line(&format!("v_lshlrev_b32 v9, 23, v{}", SCALE + slot));
-        out.line("v_cmp_class_f32 vcc_lo, v9, 0x240");
-        out.line("v_cndmask_b32 v10, v6, v11, vcc_lo");
-        out.line("v_or_b32 v9, v9, v10");
-        widen(out, 9, 8, half, 9, 12);
-        out.line(&format!("v_fmac_f32 v3, v9, v{}", INPUT + slot));
-    }
-}
-
-// One FP16 half times an FP32 factor, plus an FP32 term, rounded once to FP32.
-// A term of -0.0 leaves the product as it is, with the sign of a zero.
-pub(super) fn widen(
-    out: &mut Source,
-    to: usize,
-    pair: usize,
-    half: usize,
-    factor: usize,
-    term: usize,
-) {
-    out.line(&format!(
-        "v_fma_mix_f32 v{to}, v{pair}, v{factor}, v{term} op_sel:[{half},0,0] op_sel_hi:[1,0,0]"
-    ));
-}
-
-// Blocks of 256 values in eight steps of 32. The stored registers are free once
-// a block is decoded, so the next block loads while this one is summed.
-fn k_blocks(out: &mut Source, code: u32, stride: usize) {
-    out.line("s_mov_b32 s26, 0x000f000f");
-    out.line("s_mov_b32 s27, 0x00f000f0");
-    let constants = if code == 14 {
-        // s28 and s29 take the FP16 bias and 32 away, s32 the bias and 128.
-        // v45 and v46 pick the multipliers of this lane's half of a step.
-        "s_mov_b32 s28, 0xe420e420
-s_mov_b32 s29, 0xd600d600
-s_mov_b32 s30, 0x00300030
-s_mov_b32 s31, 0x03000300
-s_mov_b32 s32, 0xe480e480
-v_mov_b32 v44, 0x80000000
-v_lshrrev_b32 v7, 4, v0
-v_mul_u32_u24 v7, 0x00010001, v7
-v_add_u32 v45, 0x0c020c00, v7
-v_add_u32 v46, 0x0c060c04, v7"
-    } else {
-        "s_mov_b32 s28, 0xe400e400
-s_mov_b32 s29, 0xd400d400
-s_mov_b32 s30, 0x00100010
-s_mov_b32 s31, 0x01000100"
-    };
-    ops(out, constants);
-    let mut queue = LoadQueue::default();
-    k_fetch(out, &mut queue, code, "");
-    for column in 0..8 {
-        input(out, &mut queue, column, "");
-    }
-    out.label(&format!(".Lblock{code}"));
-    out.line("s_sub_u32 s10, s10, 1");
-    out.line("s_cmp_eq_u32 s10, 0");
-    out.line(&format!("s_cbranch_scc1 .Llast{code}"));
-    advance(out, stride, 1024);
-    let mut last = queue.clone();
-    k_block(out, &mut queue, code, true);
-    queue.next_step();
-    assert_eq!(queue, last, "a block must leave the loads it found");
-    out.line(&format!("s_branch .Lblock{code}"));
-    out.label(&format!(".Llast{code}"));
-    k_block(out, &mut last, code, false);
-    out.line("s_branch .Lreduce");
-}
-
-fn k_fetch(out: &mut Source, queue: &mut LoadQueue, code: u32, turn: &str) {
-    // Lane bytes in the order k_block names them, then the shared bytes.
-    let bytes: &[usize] = match code {
-        12 => &[16, 48, 80, 112],
-        13 => &[48, 80, 112, 144, 16],
-        14 => &[0, 32, 64, 96, 128, 160],
-        _ => unreachable!(),
-    };
-    for (i, &at) in bytes.iter().enumerate() {
-        load(out, "ubyte", CODE + i, 0, "s[4:5]", at);
-    }
-    if code == 14 {
-        load(out, "dwordx4", HEAD, 6, "s[4:5]", 192);
-        load(out, "ushort", HEAD + 4, 6, "s[4:5]", 208);
-        queue.issue(&format!("{turn}block"), bytes.len() + 2);
-    } else {
-        load(out, "dwordx4", HEAD, 6, "s[4:5]", 0);
-        queue.issue(&format!("{turn}block"), bytes.len() + 1);
-    }
-}
-
-fn k_block(out: &mut Source, queue: &mut LoadQueue, code: u32, again: bool) {
-    queue.wait(out, "block");
-    if code == 14 {
-        six_bits(out);
-    } else {
-        scale_and_minimum(out, code == 13);
-    }
-    if again {
-        k_fetch(out, queue, code, "next ");
-    }
-    for step in 0..8 {
-        if code == 14 {
-            // The block scale times the multiplier, then times the code.
-            widen(out, 10, FACTOR + step / 2, step % 2, 43, 44);
-            widen(out, 10, PAIR + step / 2, step % 2, 10, 44);
-        } else {
-            // The code times its scale, less the minimum, rounded once.
-            let (group, byte) = (step / 4, step % 4);
-            for (to, at) in [(11, FACTOR), (12, FACTOR + 2)] {
-                out.line(&format!("v_cvt_f32_ubyte{byte} v{to}, v{}", at + group));
-            }
-            out.line("v_dual_mul_f32 v11, v43, v11 :: v_dual_mul_f32 v12, v44, v12");
-            widen(out, 10, PAIR + 2 * group + step % 2, byte / 2, 11, 12);
-        }
-        queue.wait(out, &format!("{step}"));
-        out.line(&format!("v_fmac_f32 v3, v10, v{}", INPUT + step));
-        if again {
-            input(out, queue, step, "next ");
-        }
-    }
-}
-
-// Two digits of v7 and their upper bits as an FP16 fraction. The low digits sit
-// under the exponent of 1024. The high digits stay in place under that of 64.
-fn pair(out: &mut Source, to: usize, high: usize, upper: Option<usize>) {
-    let one = ["0x64006400", "0x54005400"][high];
-    if let Some(upper) = upper {
-        out.line(&format!("v_and_or_b32 v9, v{upper}, s{}, {one}", 30 + high));
-        out.line(&format!("v_and_or_b32 v{to}, v7, s{}, v9", 26 + high));
-    } else {
-        out.line(&format!("v_and_or_b32 v{to}, v7, s{}, {one}", 26 + high));
-    }
-    out.line(&format!("v_pk_add_f16 v{to}, v{to}, s{}", 28 + high));
-}
-
-fn six_bits(out: &mut Source) {
-    for half in 0..2 {
-        let (bytes, scales) = (CODE + 2 * half, HEAD + 2 * half);
-        out.line(&format!("v_lshl_or_b32 v7, v{}, 16, v{bytes}", bytes + 1));
-        // Copies of the upper bits at bits 4 and 18 serve all four codes.
-        out.line(&format!(
-            "v_mul_u32_u24 v8, 0x00040010, v{}",
-            CODE + 4 + half
-        ));
-        for high in 0..2 {
-            pair(out, PAIR + 2 * half + high, high, Some(8));
-        }
-        for (i, pick) in [45, 46].into_iter().enumerate() {
-            let to = FACTOR + 2 * half + i;
-            out.line(&format!(
-                "v_perm_b32 v{to}, v{}, v{scales}, v{pick}",
-                scales + 1
-            ));
-            out.line(&format!("v_xor_b32 v{to}, 0x64806480, v{to}"));
-            out.line(&format!("v_pk_add_f16 v{to}, v{to}, s32"));
-        }
-    }
-    out.line(&format!("v_cvt_f32_f16 v43, v{}", HEAD + 4));
-}
-
-fn scale_and_minimum(out: &mut Source, five: bool) {
-    if five {
-        // The upper bits of steps 4 and 6 are in place, the others move left.
-        out.line(&format!("v_mul_u32_u24 v8, 0x00004001, v{}", CODE + 4));
-    }
-    for half in 0..2 {
-        let bytes = CODE + 2 * half;
-        out.line(&format!("v_lshl_or_b32 v7, v{}, 16, v{bytes}", bytes + 1));
-        for high in 0..2 {
-            let shift = [[4, 7], [0, 3]][half][high];
-            let upper = if five && shift != 0 {
-                out.line(&format!("v_lshlrev_b32 v9, {shift}, v8"));
-                Some(9)
-            } else if five {
-                Some(8)
-            } else {
-                None
-            };
-            pair(out, PAIR + 2 * half + high, high, upper);
-        }
-    }
-    // Six-bit multipliers of steps 0 to 7 as bytes, then those of the minimum.
-    // The FP16 minimum is negated once.
-    ops(
-        out,
-        "v_cvt_f32_f16 v43, v30
-v_lshrrev_b32 v44, 16, v30
-v_cvt_f32_f16 v44, v44
-v_xor_b32 v44, 0x80000000, v44
-v_lshrrev_b32 v7, 2, v31
-v_lshrrev_b32 v8, 2, v32
-v_and_b32 v7, 0x30303030, v7
-v_and_b32 v8, 0x30303030, v8
-v_lshrrev_b32 v9, 4, v33
-v_and_b32 v39, 0x3f3f3f3f, v31
-v_and_or_b32 v40, v33, 0x0f0f0f0f, v7
-v_and_b32 v41, 0x3f3f3f3f, v32
-v_and_or_b32 v42, v9, 0x0f0f0f0f, v8",
-    );
 }
 
 // The feed-forward activation of the row sums in v{sum}, a sum in each active lane. The series
@@ -477,161 +815,6 @@ v_cndmask_b32 v{sum}, {ratio}, {series}, vcc_lo
 v_mul_f32 v{sum}, 0x41800000, v{sum}
 v_mul_f32 v{sum}, v{sum}, v{sum}"
         ),
-    );
-}
-
-// Unpack one signed or unsigned parameter from two bit runs. Each run
-// spans at most two bytes. Clamp the second byte to the last block byte
-// even when the final field occupies only part of the last byte.
-fn field(out: &mut Source, src: u32, dst: u32) {
-    for half in [0, 16] {
-        out.line(&format!("v_bfe_u32 v16, v{src}, {}, 8", half + 3));
-        out.line("v_add_u32 v17, 1, v16");
-        out.line("v_min_u32 v17, s19, v17");
-        out.line("v_add_u32 v16, v14, v16");
-        out.line("v_add_u32 v17, v14, v17");
-        out.line("global_load_ubyte v18, v16, s[4:5]");
-        out.line("global_load_ubyte v19, v17, s[4:5]");
-        out.line(&format!("v_bfe_u32 v20, v{src}, {half}, 3"));
-        out.line(&format!("v_bfe_u32 v21, v{src}, {}, 4", half + 11));
-        out.line("s_waitcnt vmcnt(0)");
-        out.line("v_lshlrev_b32 v19, 8, v19");
-        out.line("v_or_b32 v18, v18, v19");
-        out.line("v_bfe_u32 v18, v18, v20, v21");
-        if half == 0 {
-            out.line(&format!("v_mov_b32 v{dst}, v18"));
-            out.line("v_mov_b32 v22, v21");
-        } else {
-            out.line("v_lshlrev_b32 v18, v22, v18");
-            out.line(&format!("v_or_b32 v{dst}, v{dst}, v18"));
-        }
-    }
-}
-
-fn indexed(out: &mut Source) {
-    for (code, stride) in [
-        (16, 66),
-        (17, 74),
-        (18, 98),
-        (19, 50),
-        (21, 110),
-        (22, 82),
-        (23, 136),
-    ] {
-        out.line(&format!("s_cmp_eq_u32 s11, {code}"));
-        out.line(&format!("s_cbranch_scc0 .Lskip{code}"));
-        out.line(&format!("s_mov_b32 s18, {stride}"));
-        out.line("s_branch .Lindexed");
-        out.label(&format!(".Lskip{code}"));
-    }
-    out.line("s_branch .Ldone");
-    out.label(".Lindexed");
-    ops(
-        out,
-        "s_load_dwordx2 s[20:21], s[0:1], 0x20
-s_sub_u32 s19, s18, 1
-s_mul_i32 s14, s10, s18
-s_mul_i32 s14, s14, s12
-v_mov_b32 v14, s14
-s_waitcnt lgkmcnt(0)",
-    );
-    out.label(".Lkblock");
-    ops(
-        out,
-        "s_mov_b32 s15, 8
-v_lshlrev_b32 v15, 4, v0
-global_load_ushort v11, v14, s[4:5]
-s_waitcnt vmcnt(0)
-v_cvt_f32_f16_e32 v11, v11",
-    );
-    out.label(".Lsub");
-    ops(
-        out,
-        "global_load_dwordx4 v[4:7], v15, s[20:21]
-global_load_dword v13, v2, s[6:7]
-s_waitcnt vmcnt(0)",
-    );
-    field(out, 4, 8);
-    field(out, 5, 9);
-    field(out, 6, 10);
-    ops(
-        out,
-        "s_cmp_lg_u32 s11, 23
-s_cbranch_scc1 .Lgrid
-v_add_u32 v8, 4224, v8
-global_load_sbyte v8, v8, s[20:21]
-v_add_u32 v9, -32, v9
-s_waitcnt vmcnt(0)
-v_cvt_f32_i32 v9, v9
-v_cvt_f32_i32 v8, v8
-v_mul_f32 v9, v11, v9
-v_mul_f32 v8, v9, v8
-s_branch .Lacc",
-    );
-    out.label(".Lgrid");
-    ops(
-        out,
-        "s_cmp_eq_u32 s11, 18
-s_cselect_b32 s22, 2, 3
-s_cmp_eq_u32 s11, 21
-s_cselect_b32 s22, 2, s22
-v_lshlrev_b32 v8, s22, v8
-v_and_b32 v16, 255, v7
-v_add_u32 v8, v16, v8
-v_add_u32 v8, 4224, v8
-global_load_ubyte v8, v8, s[20:21]
-v_add_u32 v9, v9, v9
-v_add_u32 v9, 1, v9
-v_cvt_f32_i32 v9, v9
-v_mul_f32 v9, v11, v9
-s_cmp_gt_u32 s11, 18
-s_cbranch_scc1 .Lliteral
-v_add_u32 v10, 4096, v10
-global_load_ubyte v10, v10, s[20:21]
-v_lshrrev_b32 v7, 8, v7
-s_waitcnt vmcnt(0)
-v_bfe_u32 v10, v10, v7, 1",
-    );
-    out.label(".Lliteral");
-    ops(
-        out,
-        "s_waitcnt vmcnt(0)
-v_lshlrev_b32 v10, 31, v10
-s_cmp_lg_u32 s11, 19
-s_cbranch_scc1 .Lsign
-v_bfe_i32 v8, v8, 0, 8
-v_cvt_f32_i32 v8, v8
-v_or_b32 v10, 0x3e000000, v10
-v_add_f32 v8, v8, v10
-s_branch .Lapply",
-    );
-    out.label(".Lsign");
-    ops(
-        out,
-        "s_cmp_eq_u32 s11, 18
-s_mov_b32 s23, 0x3e000000
-s_cselect_b32 s23, 0x3e800000, s23
-s_cmp_eq_u32 s11, 21
-s_cselect_b32 s23, 0x3f800000, s23
-v_or_b32 v10, s23, v10
-v_cvt_f32_i32 v8, v8
-v_mul_f32 v8, v8, v10",
-    );
-    out.label(".Lapply");
-    out.line("v_mul_f32 v8, v9, v8");
-    out.label(".Lacc");
-    ops(
-        out,
-        "v_fma_f32 v3, v8, v13, v3
-v_add_u32 v2, 128, v2
-v_add_u32 v15, 512, v15
-s_sub_u32 s15, s15, 1
-s_cmp_lg_u32 s15, 0
-s_cbranch_scc1 .Lsub
-v_add_u32 v14, s18, v14
-s_sub_u32 s10, s10, 1
-s_cmp_lg_u32 s10, 0
-s_cbranch_scc1 .Lkblock",
     );
 }
 

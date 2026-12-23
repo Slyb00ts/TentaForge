@@ -194,18 +194,18 @@ use super::{
     mxfp4_gemm_f16_t64_glu_program, mxfp4_gemm_f16_t64_program, mxfp4_gemm_f16_t256_glu_program,
     mxfp4_gemm_f16_t256_program, mxfp4_w4a8_r32_t16_program, mxfp4_w4a8_r64_t16_program,
     mxfp4_w4a8_r64_t64_program, mxfp4_w4a8_t256_program, nano_delta_program,
-    nano_expert_tiles_program, nano_int8_iq3s_program, nano_int8_iq3xxs_program,
-    nano_int8_mxfp4_program, nano_int8_mxfp4_up_program, nano_int8_q6k_program,
-    nano_int8_q6k_up_program, nano_int8_q8_program, nano_int8_q8_up_program,
+    nano_expert_tiles_program, nano_grid_product_program, nano_int8_iq3s_program,
+    nano_int8_iq3xxs_program, nano_int8_mxfp4_program, nano_int8_mxfp4_up_program,
+    nano_int8_q6k_program, nano_int8_q6k_up_program, nano_int8_q8_program, nano_int8_q8_up_program,
     nano_int8_quantize_program, nano_product_program, nano_product_tiles_program,
     nano_rows_combine_program, nano_rows_fold_program, nano_rows_mix_program,
-    nano_rows_visit_program, nano_sparse_dots_program, nano_sparse_norm_program,
-    nano_sparse_scores_program, nano_sparse_select_program, nano_sparse_shares_program,
-    nano_sparse_sums_program, nano_sparse_turn_program, nano_wide_tiles_program,
-    nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
-    nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
-    phase_bf16_gemm_f16_t1_program, phase_conv_causal_program, phase_elementwise_program,
-    phase_exchange_flags_program, phase_moe_route_e256_shared_program,
+    nano_rows_visit_program, nano_sparse_dots_program, nano_sparse_join_program,
+    nano_sparse_norm_program, nano_sparse_scores_program, nano_sparse_select_program,
+    nano_sparse_shares_program, nano_sparse_sums_program, nano_sparse_turn_program,
+    nano_wide_tiles_program, nucleus_sampling_program, nvfp4_gemm_f16_program,
+    nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program,
+    nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program, phase_conv_causal_program,
+    phase_elementwise_program, phase_exchange_flags_program, phase_moe_route_e256_shared_program,
     phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
     phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
     phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
@@ -2666,6 +2666,9 @@ pub(super) fn build_delta_rule_f16(emitter: Emitter) -> Result<NativeModule, Emi
 pub(super) fn build_nano_delta(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_delta_spec())
 }
+pub(super) fn build_nano_grid_product(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_grid_product_spec())
+}
 pub(super) fn build_nano_product(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_product_spec())
 }
@@ -2734,6 +2737,9 @@ pub(super) fn build_nano_sparse_dots(emitter: Emitter) -> Result<NativeModule, E
 }
 pub(super) fn build_nano_sparse_shares(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_shares_spec())
+}
+pub(super) fn build_nano_sparse_join(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_sparse_join_spec())
 }
 pub(super) fn build_nano_sparse_sums(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_sparse_sums_spec())
@@ -6990,16 +6996,29 @@ fn nano_product_spec() -> ModuleSpec {
     let mut source_bytes = [0; 24];
     source_bytes[..16].copy_from_slice(b"gfx1201-nanodot1");
     source_bytes[16..18].copy_from_slice(&32_u16.to_le_bytes());
-    source_bytes[18..20].copy_from_slice(&40_u16.to_le_bytes());
+    source_bytes[18..20].copy_from_slice(&48_u16.to_le_bytes());
     ModuleSpec {
         instruction_set_version: "gfx1201-nano-product-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: 40,
+        kernarg_bytes: 48,
         // Preserve FP32 denormals on input and output for E8M0 scale byte zero.
-        // Six granules hold v0 to v46.
-        compute_pgm_rsrc1: 0xe00f_0005,
+        // Twelve granules hold v0 to v91.
+        compute_pgm_rsrc1: 0xe00f_000b,
         source_bytes,
         program: nano_product_program().to_vec(),
+    }
+}
+fn nano_grid_product_spec() -> ModuleSpec {
+    let product = nano_product_spec();
+    let mut source_bytes = product.source_bytes;
+    source_bytes[..16].copy_from_slice(b"gfx1201-nanogrid");
+    ModuleSpec {
+        instruction_set_version: "gfx1201-nano-grid-product-v1",
+        // Eleven granules hold v0 to v83.
+        compute_pgm_rsrc1: 0xe00f_000a,
+        source_bytes,
+        program: nano_grid_product_program().to_vec(),
+        ..product
     }
 }
 /// Four matrix rows over eight token rows a wave, with v0 through v143 in eighteen granules.
@@ -7013,7 +7032,7 @@ fn nano_product_tiles_spec() -> ModuleSpec {
         kernel_abi_version: 1,
         kernarg_bytes: 64,
         // The denormal modes of `nano_product_spec`, or the bits would differ from its rows'.
-        compute_pgm_rsrc1: 0xe00f_0011,
+        compute_pgm_rsrc1: 0xe00f_000b,
         source_bytes,
         program: nano_product_tiles_program().to_vec(),
     }
@@ -7197,6 +7216,13 @@ fn nano_sparse_shares_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0017,
         program: nano_sparse_shares_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-sparse-shares-v1", b"gfx1201-nanospsh")
+    }
+}
+fn nano_sparse_join_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0011,
+        program: nano_sparse_join_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-sparse-join-v1", b"gfx1201-nanospjo")
     }
 }
 fn nano_sparse_sums_spec() -> ModuleSpec {
@@ -8948,6 +8974,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-nano-delta-v1" => Ok(nano_delta_spec()),
         "gfx1201-nano-product-v1" => Ok(nano_product_spec()),
+        "gfx1201-nano-grid-product-v1" => Ok(nano_grid_product_spec()),
         "gfx1201-nano-product-tiles-v1" => Ok(nano_product_tiles_spec()),
         "gfx1201-nano-expert-tiles-v1" => Ok(nano_expert_tiles_spec()),
         "gfx1201-nano-wide-tiles-v1" => Ok(nano_wide_tiles_spec()),
@@ -8971,6 +8998,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-sparse-dots-v1" => Ok(nano_sparse_dots_spec()),
         "gfx1201-nano-sparse-shares-v1" => Ok(nano_sparse_shares_spec()),
         "gfx1201-nano-sparse-sums-v1" => Ok(nano_sparse_sums_spec()),
+        "gfx1201-nano-sparse-join-v1" => Ok(nano_sparse_join_spec()),
         "gfx1201-delta-rule-v1" => Ok(delta_rule_spec()),
         "gfx1201-delta-rule-sigmoid-v1" => Ok(delta_rule_sigmoid_spec()),
         "gfx1201-delta-rule-f16-v1" => Ok(delta_rule_f16_spec()),

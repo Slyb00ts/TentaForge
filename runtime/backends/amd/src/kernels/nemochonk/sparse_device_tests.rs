@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::matrix_device_tests::{floats, read, runner};
+use super::plan::past;
 use super::plan_tests::Noise;
 use super::rows::{ExpertSums, READ_BEHIND};
 use super::sparse::{
@@ -322,29 +323,28 @@ fn an_attended_row_has_the_bits_of_the_host() {
             same(&what, &marks[row * 2 * HEADS..][..2 * HEADS], &host_marks);
             same(&what, &sums[row * QUERY_WORDS..][..QUERY_WORDS], &host);
         }
-        // the same rows with their runs apart
-        let parts = ListedAttention::parts(attention.longest);
-        let runs = plane(&runner, rows * parts * ExpertSums::ROW_BYTES);
-        let apart = ListedAttention {
-            to: ExpertSums {
-                values: runs.va(),
-                ..attention.to
-            },
-            apart: true,
-            ..attention
-        };
-        runner.submit(&apart.packets().unwrap()).unwrap();
-        let runs = floats(&read(
-            &mut runner,
-            &runs,
-            rows * parts * ExpertSums::ROW_BYTES,
-        ));
-        for (row, runs) in runs.chunks(parts * QUERY_WORDS).enumerate() {
-            let mut whole = vec![0f32; QUERY_WORDS];
-            for run in runs.chunks(QUERY_WORDS) {
-                whole.iter_mut().zip(run).for_each(|(sum, run)| *sum += run);
-            }
-            let what = format!("the runs of a list of {}", lengths[row]);
+        // each row alone, its runs summed beside one another and joined on the card
+        for (row, &length) in lengths.iter().enumerate() {
+            let longest = length.max(1);
+            let parts = ListedAttention::parts(longest);
+            let runs = plane(&runner, parts * ExpertSums::ROW_BYTES);
+            let lone = ListedAttention {
+                queries: past(attention.queries, row * QUERY_WORDS),
+                listed: attention.listed.behind(row),
+                to: ExpertSums {
+                    values: runs.va(),
+                    ..attention.to
+                },
+                rows: 1,
+                longest,
+                apart: true,
+                ..attention
+            };
+            let plan = lone.stages().unwrap().concat();
+            assert_eq!(plan.len(), 3 + usize::from(parts > 1));
+            runner.submit(&plan).unwrap();
+            let whole = floats(&read(&mut runner, &runs, ExpertSums::ROW_BYTES));
+            let what = format!("the runs of a list of {length}");
             same(&what, &whole, &sums[row * QUERY_WORDS..][..QUERY_WORDS]);
         }
     }
@@ -425,12 +425,12 @@ fn rates_of_the_sparse_attention() {
             longest: NANO_CHOSEN_POSITIONS,
             apart: rows == 1,
         };
-        let plan = attention.packets().unwrap();
+        let plan = attention.stages().unwrap().concat();
         for (name, part) in [
             ("dots", &plan[..1]),
             ("weights", &plan[1..2]),
-            ("sums", &plan[2..]),
-            ("all three", &plan[..]),
+            ("sums", &plan[2..3]),
+            ("all", &plan[..]),
         ] {
             time(&mut runner, &format!("  {name} of {rows} rows"), part);
         }

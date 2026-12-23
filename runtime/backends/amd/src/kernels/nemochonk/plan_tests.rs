@@ -333,10 +333,19 @@ impl Memory {
                 let code = (word(28) & 0x7fff_ffff) as u32;
                 let storage = TileStorage::of(code).unwrap_or(Q5_HEAD);
                 assert!(storage.code == code && storage.indexed() == (long(32) != 0));
-                let row = self.row(x, word(24) * storage.elements);
-                for r in 0..groups {
-                    let value = made_word((weights / 4) as usize, r, &row, word(28) >> 31 == 1);
-                    self.put(past(out, r), value);
+                let row = self.row(x, word(24) * 256);
+                let stride = word(24) * 256 / storage.elements * storage.bytes;
+                let (skip, run) = (word(40), word(44));
+                let own = if run == 0 { groups } else { run };
+                assert!(groups.is_multiple_of(own) && (run > 0 || skip == 0));
+                for group in 0..groups {
+                    let from = weights + (group / own * (own * 4 * stride + skip)) as u64;
+                    for r in 0..4 {
+                        let place = (from / 4) as usize;
+                        let value =
+                            made_word(place, group % own * 4 + r, &row, word(28) >> 31 == 1);
+                        self.put(past(out, group * 4 + r), value);
+                    }
                 }
             }
             Program::NanoRowsMix => {
@@ -535,6 +544,18 @@ impl Memory {
                     }
                 }
             }
+            Program::NanoSparseJoin => {
+                let (sums, parts) = (long(0), word(8));
+                assert!(groups == HEADS && parts.is_power_of_two() && parts <= 16);
+                let mut whole = vec![0f32; QUERY_WORDS];
+                for part in 0..parts {
+                    let run = self.row(past(sums, part * QUERY_WORDS), QUERY_WORDS);
+                    whole.iter_mut().zip(run).for_each(|(sum, run)| *sum += run);
+                }
+                for (i, sum) in whole.into_iter().enumerate() {
+                    self.put(past(sums, i), sum);
+                }
+            }
             Program::CopyFlat => {
                 let quads = long(16) as usize;
                 assert_eq!(groups, quads.div_ceil(512));
@@ -698,14 +719,12 @@ impl Recurrence {
     }
 }
 
-/// The `run` of a made-up matrix on the card `rank`. Its address gives each row the words the whole matrix has there.
+/// The `run` of a made-up matrix on the card `rank`. Its address gives each row the words the whole matrix has there, and
+/// runs evenly apart have addresses evenly apart, with room for each run's bytes.
 pub(super) fn run_of(whole: &ProductMatrix, rank: usize, run: Range<usize>) -> ProductMatrix {
-    let key = (whole.weights / 4) as usize;
-    let scale = (key + 3 * run.start) % 13;
-    let key = (0..13)
-        .map(|turn| key + 31 * run.start + turn * whole.columns)
-        .find(|key| key % 13 == scale)
-        .unwrap();
+    let turns = (1..=13).find(|turns| (28 + turns * whole.columns).is_multiple_of(13));
+    let row = 31 + turns.unwrap() * whole.columns;
+    let key = (whole.weights / 4) as usize + run.start * row;
     ProductMatrix {
         storage: whole.storage,
         map: whole.map,
@@ -1185,17 +1204,10 @@ fn a_led_attention_follows_the_definition() {
                 let list = &lists[row][card];
                 let own = [0, 1].map(|plane| codes[2 * card + plane].as_slice());
                 let want = sparse_tests::attended(query, own[0], own[1], list);
-                let mut sum = vec![0f32; QUERY_WORDS];
-                let runs = sums.len() / (rows * QUERY_WORDS);
-                assert!(runs == 1 || rows == 1);
-                for run in
-                    sums[row * runs * QUERY_WORDS..][..runs * QUERY_WORDS].chunks(QUERY_WORDS)
-                {
-                    sum.iter_mut().zip(run).for_each(|(sum, run)| *sum += run);
-                }
+                let sum = &sums[row * QUERY_WORDS..][..QUERY_WORDS];
                 let marks = &marks[row * 2 * HEADS..][..2 * HEADS];
                 assert!(
-                    same(&sum, &want.0),
+                    same(sum, &want.0),
                     "row {row} behind {first} on card {card}"
                 );
                 let bits = |row: &[f32]| row.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
@@ -1276,8 +1288,7 @@ fn dense_pairs_and_products_follow_the_definition() {
     }
 }
 
-/// What a packet of tiles names: equal weights share tiles, results keep their places, and an indexed type keeps
-/// its table.
+/// What a packet of tiles names: equal weights share tiles, and results keep their places.
 #[test]
 fn tiles_name_every_row_once() {
     let one = |weights: usize| ProductMatrix {
@@ -1285,8 +1296,8 @@ fn tiles_name_every_row_once() {
         rows: 768,
         columns: 4096,
         weights: 4096 * weights as u64,
-        map: 1 << 40,
-        storage: TileStorage::of(14).unwrap(),
+        map: 0,
+        storage: TileStorage::of(30).unwrap(),
     };
     let picks = [
         (3, 5),
@@ -1313,11 +1324,9 @@ fn tiles_name_every_row_once() {
         })
         .collect::<Vec<_>>();
     let mut sheet = Sheet::at(1 << 30);
-    assert!(narrow_products(&mut sheet, &[], true).unwrap().is_none());
-    narrow_products(&mut sheet, &list[..1], false)
-        .unwrap()
-        .unwrap();
-    let packet = narrow_products(&mut sheet, &list, true).unwrap().unwrap();
+    assert!(products(&mut sheet, &[], true).unwrap().is_none());
+    products(&mut sheet, &list[..1], false).unwrap().unwrap();
+    let packet = products(&mut sheet, &list, true).unwrap().unwrap();
     assert_eq!(
         (packet.program, packet.workgroups),
         (Program::NanoProductTiles, 4 * 192)
@@ -1329,8 +1338,8 @@ fn tiles_name_every_row_once() {
             (0, 3 << 12),
             (8, 1 << 20),
             (16, 2 << 20),
-            (24, 16 | (14 << 32) | (1 << 63)),
-            (32, 1 << 40),
+            (24, 16 | (30 << 32) | (1 << 63)),
+            (32, 0),
             (40, (1 << 30) + 64),
             (48, 4 | quarter),
             (56, 3072),
@@ -1393,22 +1402,19 @@ fn a_wide_tile_takes_sixteen_rows() {
         let rest = (16..32).map(|i| rows[i.min(20)]).collect::<Vec<_>>();
         assert_eq!(records, [(0, 16, rows[..16].to_vec()), (16 * 32, 5, rest)]);
     }
-    let taken = |inputs: &[u64]| {
-        let list = list(39, inputs);
-        assert!(narrow_products(&mut Sheet::at(0), &list, false).is_ok());
-        products(&mut Sheet::at(0), &list, false).is_ok()
-    };
-    assert!(taken(&[0, 1024 * 0xffff]) && !taken(&[0, 1024 * 0x1_0000]) && !taken(&[0, 512]));
-    let (mut one, mut two) = (Sheet::at(0), Sheet::at(0));
-    let same = list(30, &rows);
-    assert_eq!(
-        products(&mut one, &same, true).unwrap().unwrap().arguments,
-        narrow_products(&mut two, &same, true)
-            .unwrap()
-            .unwrap()
-            .arguments
-    );
-    assert_eq!(one.words(), two.words());
+    let taken =
+        |code: u32, inputs: &[u64]| products(&mut Sheet::at(0), &list(code, inputs), false).is_ok();
+    for (inputs, wide) in [
+        ([0, 1024 * 0xffff], true),
+        ([0, 1024 * 0x1_0000], false),
+        ([0, 512], false),
+    ] {
+        assert!(taken(30, &inputs) && taken(39, &inputs) == wide);
+    }
+    let mut sheet = Sheet::at(0);
+    let packet = products(&mut sheet, &list(30, &rows), true);
+    assert_eq!(packet.unwrap().unwrap().program, Program::NanoProductTiles);
+    assert_eq!(sheet.words().len(), 3 * TILE_RECORD);
 }
 
 /// The cost of a matrix steps where its tiles do, and a wide tile costs less than two of the others.

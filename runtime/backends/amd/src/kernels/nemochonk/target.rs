@@ -185,7 +185,6 @@ impl PairCard {
         Desk {
             buffers: self.buffers(),
             host: self.results.va(),
-            table: self.table.va(),
         }
     }
     fn sheet(&self) -> Sheet {
@@ -1537,10 +1536,9 @@ impl Grid {
             let mut parts = Vec::with_capacity(ranks);
             for words in raw.iter().filter(|words| !words.is_empty()) {
                 let (marks, sums) = words.split_at_checked(rows * 2 * HEADS)?;
-                let runs = sums.len() / rows;
                 parts.push(Attended::apart(
                     &marks[row * 2 * HEADS..][..2 * HEADS],
-                    &sums[row * runs..][..runs],
+                    sums.get(row * QUERY_WORDS..)?.get(..QUERY_WORDS)?,
                 )?);
             }
             host::fold_row(&parts, out)
@@ -1684,9 +1682,6 @@ impl Grid {
 }
 
 impl Cards for Grid {
-    fn record(&mut self, rank: usize, records: &[u8]) -> io::Result<()> {
-        self.card(rank)?.table.write(0, records)
-    }
     fn write(&mut self, rank: usize, word: usize, row: &[f32]) -> io::Result<()> {
         self.card(rank)?.write_rows(word, row)
     }

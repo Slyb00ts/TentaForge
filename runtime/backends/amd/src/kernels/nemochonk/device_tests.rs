@@ -4,21 +4,23 @@
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib kernels::nemochonk::device_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
+use super::host::{Blocks, StoredRowDecoder};
+use super::matrix::lane_table;
 use super::plan::{
-    Product, ProductMatrix, Sheet, TILE_STORAGES, TileStorage, landed, narrow_products, past,
-    products,
+    Product, ProductMatrix, Q4_LONE, Q5_HEAD, Sheet, TILE_STORAGES, TileStorage, landed,
+    lone_product, lone_runs, past, products,
 };
 use super::plan_tests::Noise;
 use super::price::{NemochonkAllowance, NemochonkQuote, NemochonkSeat};
 use super::target::{NemochonkTarget, NemochonkUpload};
 use super::{BLOCK_ROWS, NANO};
 use crate::discovery::Device;
-use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::{ChargedAs, MemoryBuffer};
 use crate::submit::NativeContext;
 use sha2::{Digest, Sha256};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
@@ -31,9 +33,6 @@ fn runner(card: Device) -> DispatchRunner {
     let context = NativeContext::open(card).expect("a card");
     DispatchRunner::open_unprobed_on(context).expect("its queue")
 }
-
-/// [`products`] or [`narrow_products`].
-type Tiling = fn(&mut Sheet, &[Product], bool) -> std::io::Result<Option<Dispatch>>;
 
 /// Rows of one made-up matrix, how many of them there are, and the token rows they are multiplied with.
 const HEIGHT: usize = 8;
@@ -60,13 +59,16 @@ fn made_blocks(noise: &mut Noise, storage: TileStorage, bytes: usize, smallest: 
             39 if smallest => block[0] %= 3,
             39 => block[0] = 112 + block[0] % 16,
             14 => small(&mut block[209], 0x14),
+            12 | 13 => [1, 3]
+                .into_iter()
+                .for_each(|at| small(&mut block[at], 0x14)),
             _ => small(&mut block[1], 0x14),
         }
     }
     stored
 }
 
-/// A tile of either program gives each of its rows the bits `NanoProduct` gives that row alone, for every type, and
+/// A tile of any program gives each of its rows the bits `NanoProduct` gives that row alone, for every type, and
 /// writes nothing else.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
@@ -148,16 +150,15 @@ fn a_tile_has_the_bits_of_its_rows_alone() {
                         })
                         .collect::<Vec<_>>()
                 };
-                // Five types have a program of wide tiles beside the one of all tiles.
-                let own = storage.wide().map(|_| products as Tiling);
-                let ways = [Some(narrow_products as Tiling), own].into_iter().flatten();
-                let ways = ways.flat_map(|way| [(way, false), (way, true)]);
-                for (tile, activated) in ways {
+                for activated in [false, true] {
                     // A word nothing writes stays no number.
                     staged.write_f32(0, &vec![f32::NAN; 3 * span]).unwrap();
-                    let single = list(0).iter().map(|p| alone(p, activated)).collect();
+                    let single = list(0)
+                        .into_iter()
+                        .map(|product| lone_product(product, activated).unwrap())
+                        .collect();
                     let mut sheet = Sheet::at(table.va());
-                    let tiled = tile(&mut sheet, &list(span), activated).unwrap();
+                    let tiled = products(&mut sheet, &list(span), activated).unwrap();
                     table.write(0, &sheet.bytes()).unwrap();
                     let stages = vec![single, tiled.into_iter().collect()];
                     let plan = landed(stages, results.va(), to, 3 * span).unwrap();
@@ -184,22 +185,206 @@ fn a_tile_has_the_bits_of_its_rows_alone() {
     }
 }
 
-/// One matrix over one row by the older program, the reference of the tiles.
-fn alone(product: &Product, activated: bool) -> Dispatch {
-    let matrix = product.matrix;
-    let blocks = (matrix.columns / matrix.storage.elements) as u64;
-    let flag = u64::from(activated) << 63;
-    Dispatch {
-        program: Program::NanoProduct,
-        barrier: true,
-        workgroups: matrix.rows as u32,
-        arguments: vec![
-            (0, matrix.weights),
-            (8, product.input),
-            (16, product.output),
-            (24, blocks | (u64::from(matrix.storage.code) << 32) | flag),
-            (32, matrix.map),
-        ],
+/// The definition of a result over a decoded matrix row: 32 fused chains, then five additions of neighbours.
+fn defined(weights: &[f32], x: &[f32]) -> f32 {
+    let mut sums = [0_f32; 32];
+    for (weights, x) in weights.chunks(32).zip(x.chunks(32)) {
+        for ((sum, w), x) in sums.iter_mut().zip(weights).zip(x) {
+            *sum = w.mul_add(*x, *sum);
+        }
+    }
+    for distance in [16, 8, 4, 2, 1] {
+        sums = std::array::from_fn(|lane| sums[lane] + sums[lane ^ distance]);
+    }
+    sums[0]
+}
+
+/// The weights of whole stored rows of any type a program reads.
+fn weights_of(code: u32, stored: &[u8], out: &mut [f32]) {
+    match code {
+        18 | 21 => {
+            let (name, bytes) =
+                [("gguf-iq3-xxs", 98), ("gguf-iq3-s", 110)][usize::from(code == 21)];
+            let form = Blocks::of(name, 256, bytes).unwrap();
+            form.decode(stored, out).unwrap();
+        }
+        39 => {
+            for (block, out) in stored
+                .as_chunks::<17>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0)
+            {
+                let scale = (f64::from(block[0]) - 127.).exp2() as f32;
+                for (i, value) in out.iter_mut().enumerate() {
+                    let digit = usize::from(block[1 + i % 16] >> (i / 16 * 4) & 15);
+                    let size = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][digit % 8];
+                    *value = scale * if digit < 8 { size } else { -size };
+                }
+            }
+        }
+        _ => StoredRowDecoder::of(code)
+            .unwrap()
+            .unwrap()
+            .decode(stored, out)
+            .unwrap(),
+    }
+}
+
+/// A lane table on the card, where a program reads the type by one.
+fn table_of(runner: &mut DispatchRunner, storage: TileStorage) -> Option<MemoryBuffer> {
+    let registry = tenta_quant::NumericRegistry::with_standard_formats().unwrap();
+    storage.indexed().then(|| {
+        let table = lane_table(&registry, storage.code).unwrap();
+        let mut map = runner.allocate_device(table.len() as u64).unwrap();
+        map.write(0, &table).unwrap();
+        map
+    })
+}
+
+/// Every row of a matrix over one token row has the bits of the host's definition, for every type, for rows shorter than
+/// the loads a wave keeps in flight and longer ones, and for runs of a matrix in one packet.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_lone_row_holds_the_definition() {
+    let mut runner = runner(Device::First);
+    let mut noise = Noise(0x51ed_270b);
+    for storage in TILE_STORAGES.into_iter().chain([Q5_HEAD, Q4_LONE]) {
+        let map = table_of(&mut runner, storage);
+        for (columns, rows) in [
+            (256, 8),
+            (512, 4),
+            (768, 36),
+            (1024, 8),
+            (1280, 12),
+            (3072, 24),
+            (4096, 20),
+        ] {
+            let one = ProductMatrix {
+                rank: 0,
+                rows,
+                columns,
+                weights: 0,
+                map: map.as_ref().map_or(0, MemoryBuffer::va),
+                storage,
+            };
+            // Three runs of the rows with two rows between them.
+            let apart = (rows + 2) * one.stride();
+            let smallest = storage.code == 39 && columns == 1024;
+            let bytes = made_blocks(&mut noise, storage, 3 * apart, smallest);
+            let mut weights = runner.allocate_device(bytes.len() as u64).unwrap();
+            weights.write(0, &bytes).unwrap();
+            let x = noise.row(columns, 4.);
+            let mut input = runner.allocate_device((columns * 4) as u64).unwrap();
+            input.write_f32(0, &x).unwrap();
+            let results = runner.allocate(1 << 16).unwrap();
+            let mut staged = runner.allocate_device(1 << 16).unwrap();
+            staged.write_f32(0, &vec![f32::NAN; 3 * rows + 4]).unwrap();
+            let runs = [0, 1, 2].map(|run| ProductMatrix {
+                weights: weights.va() + (run * apart) as u64,
+                ..one
+            });
+            let stage = vec![lone_runs(&runs, input.va(), staged.va(), false).unwrap()];
+            let words = (3 * rows + 4).next_multiple_of(4);
+            let plan = landed(vec![stage], results.va(), staged.va(), words).unwrap();
+            runner.submit(&plan).unwrap();
+            let got = results.read_f32(0, words).unwrap();
+            let mut row = vec![0_f32; columns];
+            for (i, got) in got.iter().enumerate() {
+                let place = format!("type {}, {columns} columns, row {i}", storage.code);
+                if i >= 3 * rows {
+                    assert!(got.is_nan(), "{place}: written past the runs");
+                    continue;
+                }
+                let at = i / rows * apart + i % rows * one.stride();
+                weights_of(storage.code, &bytes[at..][..one.stride()], &mut row);
+                let want = defined(&row, &x);
+                assert!(want.is_finite(), "{place}: {want}");
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{place}: {got:e} for {want:e}"
+                );
+            }
+        }
+        eprintln!("type {}: the definition's bits", storage.code);
+    }
+}
+
+/// Rates of the products of a one-token step, each over a matrix of its shape.
+#[test]
+#[ignore = "a rate: opens /dev/kfd, the R9700, under the card's lock"]
+fn lone_row_rates() {
+    let mut runner = runner(Device::First);
+    let mut noise = Noise(11);
+    for (name, code, rows, columns, count, activated) in [
+        ("expert ups", 39, 4096, 768, 5, true),
+        ("expert downs", 39, 768, 4096, 5, false),
+        ("expert downs", 21, 768, 4096, 5, false),
+        ("expert downs", 18, 768, 4096, 5, false),
+        ("one expert's down", 39, 768, 4096, 1, false),
+        ("keys of half the heads", 8, 4608, 3072, 1, false),
+        ("keys of half the heads", 14, 4608, 3072, 1, false),
+        ("shared up", 8, 4096, 3072, 1, true),
+        ("shared up", 14, 4096, 3072, 1, true),
+        ("output", 8, 3072, 1536, 1, false),
+        ("strengths", 30, 36, 3072, 1, false),
+        ("router", 0, 512, 3072, 1, false),
+        ("readout", 8, 131_072, 3072, 1, false),
+        ("readout", 13, 131_072, 3072, 1, false),
+    ] {
+        let storage = TileStorage::of(code).unwrap_or(Q5_HEAD);
+        let map = table_of(&mut runner, storage);
+        let one = ProductMatrix {
+            rank: 0,
+            rows,
+            columns,
+            weights: 0,
+            map: map.as_ref().map_or(0, MemoryBuffer::va),
+            storage,
+        };
+        // Sixteen sets of matrices in turn, so none is in the card's caches.
+        let sets = (16 / count).max(2);
+        let bytes = rows * one.stride();
+        let sets = if bytes > 1 << 26 { 1 } else { sets };
+        let part = made_blocks(&mut noise, storage, bytes, false);
+        let mut weights = runner
+            .allocate_device((sets * count * bytes) as u64)
+            .unwrap();
+        for index in 0..sets * count {
+            weights.write(index * bytes, &part).unwrap();
+        }
+        let mut input = runner.allocate_device((columns * 4) as u64).unwrap();
+        input.write_f32(0, &noise.row(columns, 4.)).unwrap();
+        let output = runner.allocate_device((count * rows * 4) as u64).unwrap();
+        const TURNS: usize = 32;
+        let plan = (0..TURNS * count)
+            .map(|index| {
+                let at = index % (sets * count) * bytes;
+                let product = Product {
+                    matrix: ProductMatrix {
+                        weights: weights.va() + at as u64,
+                        ..one
+                    },
+                    input: input.va(),
+                    output: past(output.va(), index % count * rows),
+                };
+                Dispatch {
+                    barrier: index % count == 0,
+                    ..lone_product(product, activated).unwrap()
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut times = (0..8)
+            .map(|_| runner.submit(&plan).unwrap())
+            .collect::<Vec<_>>();
+        times.sort();
+        let turn = times[times.len() / 2].as_secs_f64() / TURNS as f64;
+        eprintln!(
+            "{name}, type {code}, {count} of {rows} x {columns}: {:.1} us, {:.0} GB/s",
+            turn * 1e6,
+            (count * bytes) as f64 / turn / 1e9
+        );
     }
 }
 
@@ -266,7 +451,7 @@ pub(super) fn loaded_over(
         .into_iter()
         .map(runner)
         .collect::<Vec<_>>();
-    let allowance = NemochonkAllowance {
+    let allowance = || NemochonkAllowance {
         cards: cards
             .iter()
             .map(|card| {
@@ -288,8 +473,16 @@ pub(super) fn loaded_over(
         effective: &plan,
     };
     let count = cards.len();
-    let quote =
-        NemochonkQuote::over(manifest, &allowance, &seat, most).expect("room for the target");
+    // the driver wipes what the test before this one held, and gives it back behind that test's end
+    let asked = Instant::now();
+    let quote = loop {
+        match NemochonkQuote::over(manifest, &allowance(), &seat, most) {
+            Err(_) if asked.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            quote => break quote.expect("room for the target"),
+        }
+    };
     let mut upload = NemochonkUpload::open(
         cards,
         &context,

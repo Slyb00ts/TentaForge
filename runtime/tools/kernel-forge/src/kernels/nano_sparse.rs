@@ -1275,3 +1275,74 @@ v_add_nc_u32 v1, s19, v1",
     out.line("s_endpgm");
     out.finish()
 }
+
+/// The most runs a list falls into.
+const RUNS: usize = NANO_CHOSEN_POSITIONS / NANO_SUM_RUN;
+
+/// **A lone row's runs, added up.** Arguments: `0x00` the sums `[runs][4096]` the program before leaves, `0x08` how many
+/// runs there are, a power of two of at most 16. A wave is a head, a lane eight neighbouring columns of it. The runs are
+/// added in their order from zero, and the first one takes the sum.
+pub fn join() -> String {
+    let mut out = Source::new(
+        "nano_sparse_join_gfx1201_v1.s",
+        "The runs of a lone Nano row's attention, added up in their order.",
+    );
+    const RUN: usize = 16;
+    const TOTAL: usize = 4;
+    let row = 16 * ATTENDED_COLUMNS * 4;
+    ops(
+        &mut out,
+        &format!(
+            "s_load_dwordx4 s[4:7], s[0:1], 0x0
+v_and_b32 v0, 31, v0
+s_mul_i32 s8, ttmp9, {}
+v_lshlrev_b32 v1, 5, v0
+v_add_nc_u32 v1, s8, v1",
+            ATTENDED_COLUMNS * 4
+        ),
+    );
+    for i in 0..8 {
+        out.line(&format!("v_mov_b32 v{}, 0", TOTAL + i));
+    }
+    out.line("s_waitcnt lgkmcnt(0)");
+    let each = |out: &mut Source, name: &str, body: &dyn Fn(&mut Source, usize)| {
+        for run in 0..RUNS {
+            if run.is_power_of_two() {
+                out.line(&format!("s_cmp_le_u32 s6, {run}"));
+                out.line(&format!("s_cbranch_scc1 .L{name}"));
+            }
+            body(out, run);
+        }
+        out.label(&format!(".L{name}"));
+    };
+    each(&mut out, "loaded", &|out, run| {
+        for half in 0..2 {
+            let to = RUN + 8 * run + 4 * half;
+            out.line(&format!(
+                "global_load_dwordx4 v[{to}:{}], v1, s[4:5] offset:{}",
+                to + 3,
+                run * row + 16 * half
+            ));
+        }
+    });
+    out.line("s_waitcnt vmcnt(0)");
+    each(&mut out, "added", &|out, run| {
+        for i in 0..8 {
+            out.line(&format!(
+                "v_add_f32 v{0}, v{0}, v{1}",
+                TOTAL + i,
+                RUN + 8 * run + i
+            ));
+        }
+    });
+    for half in 0..2 {
+        let from = TOTAL + 4 * half;
+        out.line(&format!(
+            "global_store_dwordx4 v1, v[{from}:{}], s[4:5] offset:{}",
+            from + 3,
+            16 * half
+        ));
+    }
+    out.line("s_endpgm");
+    out.finish()
+}

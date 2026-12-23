@@ -69,6 +69,8 @@ pub const NANO_SPARSE_SELECT_THREADS: u16 = 512;
 pub const NANO_SPARSE_SELECT_GROUP_SEGMENT: u32 = 8_192;
 /// Bytes of the table of `nano_int8_iq3s` and `nano_int8_iq3xxs`, which each of their waves keeps in local memory.
 pub const NANO_INT8_TABLE_BYTES: u32 = 4_096;
+/// Bytes of the table of `nano_grid_product`, which each of its waves keeps in local memory.
+pub const NANO_GRID_TABLE_BYTES: u32 = 4_096;
 /// The most complete blocks a row's selection ranks (a word of 32 a thread): a window of 131,072 positions.
 pub const QSA_SELECT_MOST_BLOCKS: u32 = 32_768;
 /// **The gather into the half-precision tile and the combine**: `PrefillHalf`'s workgroup, and two
@@ -196,7 +198,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 205 * 65_536; // Includes the Nano programs, 363 slots.
+pub const CODE_BYTES: u64 = 206 * 65_536; // Includes the Nano programs, 365 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1115,7 +1117,11 @@ pub enum Program {
     MoeCombine,
     /// One wave per value and local Nano GDP head.
     NanoDelta,
+    /// NemoChonk Nano's matrix over one token row: a wave for every four matrix rows, several turns of columns on their
+    /// way at once. `F32`, `BF16`, `Q8_0`, MXFP4, `Q6_K`, `Q5_K` and `Q4_K` blocks as the file holds them.
     NanoProduct,
+    /// `NanoProduct` over `IQ3_S` and `IQ3_XXS`, whose grid each wave keeps in local memory.
+    NanoGridProduct,
     /// `NanoProduct` for four matrix rows and eight token rows a wave, over a table of tiles. A
     /// result has the bits `NanoProduct` gives for its row alone.
     NanoProductTiles,
@@ -1163,11 +1169,13 @@ pub enum Program {
     NanoSparseShares,
     /// The weighted sums of a row's listed values, 128 columns a wave.
     NanoSparseSums,
+    /// The runs of a lone row's sums, added up in their order.
+    NanoSparseJoin,
 }
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 363;
+    pub const COUNT: usize = 365;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1515,6 +1523,7 @@ impl Program {
         Self::MoeCombine,
         Self::NanoDelta,
         Self::NanoProduct,
+        Self::NanoGridProduct,
         Self::NanoProductTiles,
         Self::NanoExpertTiles,
         Self::NanoWideTiles,
@@ -1538,6 +1547,7 @@ impl Program {
         Self::NanoSparseDots,
         Self::NanoSparseShares,
         Self::NanoSparseSums,
+        Self::NanoSparseJoin,
     ];
 
     /// Where this program's descriptor sits.
@@ -1706,6 +1716,7 @@ impl Program {
             Self::ConvCausal => "emit_conv_causal",
             Self::NanoDelta => "emit_nano_delta",
             Self::NanoProduct => "emit_nano_product",
+            Self::NanoGridProduct => "emit_nano_grid_product",
             Self::NanoProductTiles => "emit_nano_product_tiles",
             Self::NanoExpertTiles => "emit_nano_expert_tiles",
             Self::NanoWideTiles => "emit_nano_wide_tiles",
@@ -1729,6 +1740,7 @@ impl Program {
             Self::NanoSparseDots => "emit_nano_sparse_dots",
             Self::NanoSparseShares => "emit_nano_sparse_shares",
             Self::NanoSparseSums => "emit_nano_sparse_sums",
+            Self::NanoSparseJoin => "emit_nano_sparse_join",
             Self::DeltaRule => "emit_delta_rule",
             Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
@@ -2123,6 +2135,7 @@ impl Program {
             Self::ConvCausal => emitter.emit_conv_causal(),
             Self::NanoDelta => emitter.emit_nano_delta(),
             Self::NanoProduct => emitter.emit_nano_product(),
+            Self::NanoGridProduct => emitter.emit_nano_grid_product(),
             Self::NanoProductTiles => emitter.emit_nano_product_tiles(),
             Self::NanoExpertTiles => emitter.emit_nano_expert_tiles(),
             Self::NanoWideTiles => emitter.emit_nano_wide_tiles(),
@@ -2146,6 +2159,7 @@ impl Program {
             Self::NanoSparseDots => emitter.emit_nano_sparse_dots(),
             Self::NanoSparseShares => emitter.emit_nano_sparse_shares(),
             Self::NanoSparseSums => emitter.emit_nano_sparse_sums(),
+            Self::NanoSparseJoin => emitter.emit_nano_sparse_join(),
             Self::DeltaRule => emitter.emit_delta_rule(),
             Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
@@ -2550,6 +2564,7 @@ impl Program {
             Self::ConvCausal => Some("conv_causal_gfx1201_v1.s"),
             Self::NanoDelta => Some("nano_delta_gfx1201_v1.s"),
             Self::NanoProduct => Some("nano_product_gfx1201_v1.s"),
+            Self::NanoGridProduct => Some("nano_grid_product_gfx1201_v1.s"),
             Self::NanoProductTiles => Some("nano_product_tiles_gfx1201_v1.s"),
             Self::NanoExpertTiles => Some("nano_expert_tiles_gfx1201_v1.s"),
             Self::NanoWideTiles => Some("nano_wide_tiles_gfx1201_v1.s"),
@@ -2573,6 +2588,7 @@ impl Program {
             Self::NanoSparseDots => Some("nano_sparse_dots_gfx1201_v1.s"),
             Self::NanoSparseShares => Some("nano_sparse_shares_gfx1201_v1.s"),
             Self::NanoSparseSums => Some("nano_sparse_sums_gfx1201_v1.s"),
+            Self::NanoSparseJoin => Some("nano_sparse_join_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
             Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
@@ -2977,6 +2993,7 @@ impl Program {
             // Eight values of one head.
             Self::NanoDelta => 256,
             Self::NanoProduct => 32,
+            Self::NanoGridProduct => 32,
             Self::NanoProductTiles => 32,
             Self::NanoExpertTiles => 32,
             Self::NanoWideTiles => 32,
@@ -3000,6 +3017,7 @@ impl Program {
             Self::NanoSparseDots => 32,
             Self::NanoSparseShares => 32,
             Self::NanoSparseSums => 32,
+            Self::NanoSparseJoin => 32,
             Self::DeltaRule => 128,
             Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
@@ -3357,6 +3375,7 @@ impl Program {
             Self::ConvCausal => 32,
             Self::NanoDelta => 0,
             Self::NanoProduct => 0,
+            Self::NanoGridProduct => NANO_GRID_TABLE_BYTES,
             Self::NanoProductTiles => 0,
             Self::NanoExpertTiles => 0,
             Self::NanoWideTiles => 0,
@@ -3380,6 +3399,7 @@ impl Program {
             Self::NanoSparseDots => 0,
             Self::NanoSparseShares => 0,
             Self::NanoSparseSums => 0,
+            Self::NanoSparseJoin => 0,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
             Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,
