@@ -2453,9 +2453,10 @@ extern "C" fn plan_working_set_bytes(
 
 /// **ABI 56 group 23 `plan_stage_working_set`**: one working set a stage of a span by layers, before any load, the
 /// question admitted whole before any figure is read and every answer written into the caller's destination of one a
-/// stage. Only the `qwen4-exp` stream spans by layers here (`placement::stream_stage_working_sets`); a plan under the one
-/// budget is refused, as the span's seal refuses it. The manifest and the resident metadata are verified against their
-/// addresses and not read: a stage's weights are the host ledger's (`stage_weights`), its device weights zero.
+/// stage. The `qwen4-exp` stream and NemoChonk Nano span by layers here (`placement::stage_working_sets`); a plan under the
+/// one budget is refused, as the span's seal refuses it. The manifest and the resident metadata are verified against their
+/// addresses, and Nano is priced from its manifest: a stage's weights are the host ledger's (`stage_weights`), its device
+/// weights zero.
 pub(crate) extern "C" fn plan_stage_working_set(
     device: tenta_device::plugin::repr::DeviceHandle,
     shape: *const tenta_device::plugin::repr::ModelShapeRepr,
@@ -2489,6 +2490,12 @@ pub(crate) extern "C" fn plan_stage_working_set(
         {
             return Status::INVALID;
         }
+        let manifest = asked.map(|(manifest, _)| manifest);
+        let manifest = match manifest.map(tenta_execution_artifact::ExecutionManifest::decode) {
+            None => None,
+            Some(Ok(manifest)) => Some(manifest),
+            Some(Err(_)) => return Status::INVALID,
+        };
         let Ok(plan) = core_ffi::with_slice_bounded(
             GroupFunction::PlanStageWorkingSet,
             plan,
@@ -2530,12 +2537,18 @@ pub(crate) extern "C" fn plan_stage_working_set(
                 ),
                 Err(refusal) => return refusal.cross(),
             };
-        let Ok((state, _)) = crate::plugin::precision::resolve(
-            &plan,
-            flash_attention,
-            crate::plugin::precision::ActivationChoice::Priced,
-        ) else {
-            return Status::UNSUPPORTED;
+        // NemoChonk Nano answers a plan by its own rule
+        let state = if crate::plugin::nano::is_nano(&shape) {
+            crate::emitter::kernels::recurrence::StateFormat::F32
+        } else {
+            let Ok((state, _)) = crate::plugin::precision::resolve(
+                &plan,
+                flash_attention,
+                crate::plugin::precision::ActivationChoice::Priced,
+            ) else {
+                return Status::UNSUPPORTED;
+            };
+            state
         };
         if crate::plugin::precision::one_budget(&plan) {
             return NvidiaRefusal::PlacementUnanswered(
@@ -2564,14 +2577,17 @@ pub(crate) extern "C" fn plan_stage_working_set(
             compute_capability: Some(capability),
             streamed: None,
             integrated,
-            beside: None,
+            beside: manifest.map(|manifest| crate::plugin::placement::PricedBeside {
+                manifest,
+                metadata: None,
+                plan: plan.clone(),
+            }),
         };
-        let answers = match crate::plugin::placement::stream_stage_working_sets(
-            &shape, &query, &plan, &ranges,
-        ) {
-            Ok(answers) => answers,
-            Err(refusal) => return refusal.cross(),
-        };
+        let answers =
+            match crate::plugin::placement::stage_working_sets(&shape, &query, &plan, &ranges) {
+                Ok(answers) => answers,
+                Err(refusal) => return refusal.cross(),
+            };
         ffi::with_out_values(out, |into| {
             if into.len() != answers.len() {
                 return Status::INVALID;

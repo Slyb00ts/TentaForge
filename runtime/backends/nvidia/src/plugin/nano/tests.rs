@@ -61,7 +61,7 @@ fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
 #[test]
 fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
     let window = WINDOW / BLOCK as u64;
-    let beside = state_bytes().unwrap() + CACHE_PLANES * CLASS_GRANULE;
+    let beside = state_bytes(&LAYERS).unwrap() + CACHE_PLANES * CLASS_GRANULE;
     let block = block_bytes().unwrap();
     // 64 bytes of keys, 512 of values and 64 of index a position, over eight sparse layers
     assert_eq!(block, 5_120 * BLOCK as u64);
@@ -81,6 +81,27 @@ fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
     }
     let whole = limits(&policy(Policy::POOL_WHOLE, 0)).unwrap();
     assert_eq!(whole.pool_blocks as u64, window);
+    // The host cuts a span by layers to whole blocks of positions.
+    let cut = |positions| limits(&policy(Policy::POOL_POSITIONS, positions));
+    assert_eq!(cut(40 * BLOCK as u64).unwrap().pool_blocks, 40);
+    assert_eq!(cut(2 * WINDOW).unwrap().pool_blocks as u64, window);
+    assert!(cut(0).is_err());
+}
+
+/// The stages of a span hold the state and the cache of one card between them.
+#[test]
+fn stages_divide_the_seat() {
+    for ends in [&[20, 40][..], &[13, 27, 40], &[8, 18, 28, 40]] {
+        let stages = stage_layers(Some(ends));
+        let cache = |layers| cache_bytes(layers, BLOCK, 1).unwrap().iter().sum::<u64>();
+        assert_eq!(
+            stages.iter().map(cache).sum::<u64>(),
+            block_bytes().unwrap()
+        );
+        let state = |layers| state_bytes(layers).unwrap();
+        assert!(stages.iter().map(state).sum::<u64>() >= state(&LAYERS));
+    }
+    assert_eq!(stage_layers(None), [LAYERS]);
 }
 
 /// The price of a block is the cache's own planes, and only the FP8 pair has one.
@@ -90,7 +111,7 @@ fn a_block_is_priced_as_the_cache_is_cut() {
     let price = kv_block_bytes(FP8, FP8).unwrap();
     let layer = price.key_bytes_per_block + price.value_bytes_per_block;
     assert_eq!(layer * price.cache_layers, block_bytes().unwrap());
-    let planes = cache_bytes(WINDOW as usize, 1).unwrap();
+    let planes = cache_bytes(&LAYERS, WINDOW as usize, 1).unwrap();
     assert_eq!(
         planes.iter().sum::<u64>(),
         layer * price.cache_layers * (WINDOW / BLOCK as u64)
@@ -180,7 +201,7 @@ fn a_prompt_reads_codes_only_where_the_plan_asks_for_them() {
         let answers = resolve_plan(plan).unwrap();
         (
             answers[2..].to_vec(),
-            seat_plan(BLOCK, (plan, &answers)).coded_prompt,
+            seat_plan(BLOCK, (plan, &answers), None).coded_prompt,
         )
     };
     let plan = asked(Role::REQUIRED, [0; 4]);
@@ -208,4 +229,19 @@ fn the_model_is_named_by_its_whole_shape() {
     other.gdp[0] ^= 1;
     assert!(!is_nano(&other));
     assert!(engine_shape(&other).is_err());
+}
+
+/// The host fences an answer whose weights pass the card, so a model that spans cards must not answer one.
+#[test]
+fn a_model_past_one_card_leaves_its_weights_to_the_manifest() {
+    let card = 24 << 30;
+    for (weights, answered) in [
+        (card - 1, card - 1),
+        (card, card),
+        (card + 1, 0),
+        (53 << 30, 0),
+    ] {
+        assert_eq!(one_cards_weights(weights, Some(card)), answered);
+        assert_eq!(one_cards_weights(weights, None), weights);
+    }
 }

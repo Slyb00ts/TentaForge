@@ -5014,7 +5014,7 @@ impl BackendAdapter for InProcessAdapter {
             .device_span_table()?
             .plan_stage_working_set
             .ok_or(PluginRefusal::MissingOutput { function })?;
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         admit_working_set_artifacts(manifest, metadata, function)?;
         if seats == 0 || positions == 0 {
             return Err(PluginRefusal::MalformedBuffer { function });

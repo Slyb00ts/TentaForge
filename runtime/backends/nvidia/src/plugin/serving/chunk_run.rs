@@ -541,4 +541,30 @@ mod tests {
         let passes = passes_of(&pieces_of(&sixteen, 128), 2048);
         assert_eq!(passes, vec![0..16, 16..20]);
     }
+
+    /// **A run of NemoChonk Nano reaches its engine in whole blocks**, through the enum that every served word crosses: its
+    /// eight chunks of 1,024 rows are four passes, taken in one call. The engine stands on no card, and only its own words
+    /// refuse a run whose first pass asks for its scores.
+    ///
+    /// **Mutation caught:** an arm that leaves the engine out of one of the four words, after which every chunk runs alone
+    /// and answers the same bits.
+    #[test]
+    fn a_run_of_nano_reaches_its_engine_in_whole_blocks() {
+        use crate::plugin::nano::CudaNanoEngine;
+        use crate::plugin::span::NvidiaResidentEngine;
+        let mut engine = NvidiaResidentEngine::Nano(Box::new(CudaNanoEngine::on_no_card()));
+        let widest = StepEngine::wide_pass_rows(&engine).unwrap();
+        assert_eq!(widest, crate::plugin::NANO_BLOCK_ROWS);
+        assert!(StepEngine::runs_wide_runs(&engine));
+        let chunks: Vec<_> = (0..8).map(|i| chunk(1024 * i, 1024)).collect();
+        let pieces = pieces_of(&chunks, 1024);
+        assert_eq!(passes_of(&pieces, widest), vec![0..2, 2..4, 4..6, 6..8]);
+        let pass = |headless| crate::plugin::WidePass {
+            rows: &[],
+            pieces: &[],
+            headless,
+        };
+        let refused = StepEngine::step_wide_run(&mut engine, &[pass(false), pass(true)]);
+        assert!(refused.unwrap_err().0.contains("before its end"));
+    }
 }

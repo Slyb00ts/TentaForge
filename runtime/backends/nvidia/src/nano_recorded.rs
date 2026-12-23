@@ -38,7 +38,7 @@ impl RowPart {
         cache: &SparseContext,
         layers: &Range<usize>,
     ) -> Result<Vec<Self>, EngineError> {
-        let parts = residual::parts(layers)
+        let parts = residual::parts(layers.clone())
             .ok_or("invalid Nano parts")?
             .into_iter();
         let mut parts: Vec<_> = parts
@@ -96,7 +96,7 @@ mod tests {
     use crate::emitter::{KernelBuilder, RegClass};
     use crate::engine::{EngineError, target_of};
     use crate::kernel::{ArgKind, LaunchConfig};
-    use crate::nano_arena::{NanoSeatPlan, NanoSession, NanoTargetUpload};
+    use crate::nano_arena::{NanoSeatPlan, NanoSpan, NanoTargetUpload};
     use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
     use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role};
     use tenta_execution_artifact::{
@@ -182,12 +182,22 @@ mod tests {
 
     /// The model on card 0 behind the host's own reading of its file, or nothing where the file or the memory for it is
     /// not here.
-    fn session(capacity: usize) -> Option<NanoSession> {
+    fn session(capacity: usize) -> Option<NanoSpan> {
         let path = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
         let path = std::path::PathBuf::from(tenta_test_models::path(path));
         let card = Driver::load().unwrap().open(0).unwrap();
-        if !path.exists() || card.free_memory().unwrap() < 60 << 30 {
-            skipped!("{} or the memory for it is not here", path.display());
+        let (free, least) = (card.free_memory().unwrap() >> 30, 60);
+        if !path.exists() {
+            skipped!(
+                "nothing was compared, the model file {} is not on this machine",
+                path.display()
+            );
+            return None;
+        }
+        if free < least {
+            skipped!(
+                "nothing was compared, card 0 has {free} GiB free and the whole model takes {least}"
+            );
             return None;
         }
         let mut admission = ModelAdmissionBody::prepare();
@@ -220,6 +230,7 @@ mod tests {
             capacity,
             verification: false,
             coded_prompt: true,
+            ends: None,
             requested: cache.to_vec(),
             effective: answers.to_vec(),
         };
@@ -236,7 +247,7 @@ mod tests {
             Ok(())
         });
         sent.unwrap();
-        Some(upload.finish(manifest).unwrap().0)
+        Some(upload.finish(manifest).unwrap())
     }
 
     /// Every score of every decode step of the whole model has the bits that the same launches leave one by one. The
@@ -248,7 +259,7 @@ mod tests {
         let Some(mut session) = session(4096) else {
             return;
         };
-        let run = |count: usize, session: &mut NanoSession| {
+        let run = |count: usize, session: &mut NanoSpan| {
             if session.position() > 0 {
                 session.reset().unwrap();
             }
@@ -264,10 +275,12 @@ mod tests {
             };
             (0..STEPS).map(step).collect::<Vec<(u32, Vec<u32>)>>()
         };
-        assert!(session.parts.iter().all(|part| part.graph.is_some()));
+        for stage in session.sessions() {
+            assert!(stage.parts.iter().all(|part| part.graph.is_some()));
+        }
         let recorded = [39, 2100].map(|count| run(count, &mut session));
-        for part in &mut session.parts {
-            part.graph = None;
+        for stage in session.sessions() {
+            stage.parts.iter_mut().for_each(|part| part.graph = None);
         }
         let queued = [39, 2100].map(|count| run(count, &mut session));
         for (recorded, queued) in recorded.iter().zip(&queued) {

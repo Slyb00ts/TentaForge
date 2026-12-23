@@ -7265,7 +7265,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
     ) -> PluginResult<Vec<WorkingSetRepr>> {
         let function = GroupFunction::PlanStageWorkingSet;
         self.admit_placement_word(function, device)?;
-        shape.admit_for(function)?;
+        shape.admit_placement_shape(function)?;
         crate::plugin::hosting::admit_working_set_artifacts(manifest, metadata, function)?;
         admit_working_set_frame(
             function,

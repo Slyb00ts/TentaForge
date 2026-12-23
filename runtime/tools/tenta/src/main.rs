@@ -10555,6 +10555,11 @@ fn span_cards(
             return Err(io::Error::other("this GDP span requires the AMD Nano pair"));
         }
         None
+    } else if shape.gdp != [0; 4] && !arguments.backend.is_nvidia() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NemoChonk Nano spans several cards by its layers on NVIDIA alone; AMD's pair is --span tensor",
+        ));
     } else {
         Some(stage_layers_of_manifest(manifest, &shape)?)
     };
@@ -10571,6 +10576,15 @@ fn span_cards(
         .map(|(block, _)| (block.most_pool_bytes, block.cache_layers))
         .filter(|(reach, _)| *reach > 0)
         .map(|(reach, cached)| reach / cached.saturating_mul(per_block).max(1));
+    // ... nor past the whole windows of its seats, which is all a start serves: a balanced split keeps those
+    let served_blocks = first_reports
+        .as_ref()
+        .map(|reports| reports.whole_pool_blocks(seats, context))
+        .transpose()?;
+    let span_reach = match (span_reach, served_blocks) {
+        (Some(reach), Some(served)) => Some(reach.min(served)),
+        (reach, served) => reach.or(served),
+    };
     // **What every rank of a group of each size holds, answered by the backend** (ABI 23 group 25
     // `get_tensor_placement`): the attention layout, the key heads and slices each rank caches, a
     // pool block's cost to it, its weights, its exchange and its working set — by the residency
@@ -11072,7 +11086,8 @@ fn span_plan(
             arguments,
             host,
             host_store_of(
-                arguments.command.answers_requests(),
+                arguments.command.answers_requests()
+                    && !nano_budget(arguments.backend, &artifact.shape()),
                 mixed,
                 artifact.shape().recurrence_present != 0,
             ),
@@ -13076,8 +13091,9 @@ enum CountedException {
     /// `--span tensor` on NVIDIA: its backend refuses `POOL_ONE_BUDGET` beside a group by name (the 3090 session's
     /// "TP under one budget" removes it).
     NvidiaTensorGroup,
-    /// A span by layers on NVIDIA (`--devices` of several cards, no `--span`): its routed stream engine's stages are cut
-    /// outside the one budget, a fixed pool each (its backend refuses `POOL_ONE_BUDGET` beside a span by name).
+    /// A span by layers on NVIDIA (`--devices` of several cards, no `--span`): the stages of its routed stream engine and
+    /// of its Nano engine are cut outside the one budget, a fixed pool each (its backend refuses `POOL_ONE_BUDGET` beside
+    /// a span by name).
     NvidiaLayerSpan,
     /// `--member` on a backend other than AMD (AMD's members state their `P` and cut the least, 2026-11-16).
     MemberAcrossProcesses,
@@ -24161,14 +24177,16 @@ mod tests {
         // group's store reads what they hold, over what the ceiling leaves past what the reports hold (a planned
         // drafter's tables among it, so neither the cut nor the store takes them off again), the store weighed by
         // the one answer that asks it. **Mutations:** the cut taken out; the weight zero whatever the answer; the
-        // drafter's tables taken off the group's store a second time.
+        // drafter's tables taken off the group's store a second time. NemoChonk Nano keeps no seat image, so its span
+        // weighs no swap store.
         assert_eq!(group.matches("let asks_a_kv_host_store = ").count(), 1);
         let cut = group
-            .find("cut_the_host_stores_past( arguments, host, host_store_of( arguments.command.answers_requests(),")
+            .find("cut_the_host_stores_past( arguments, host, host_store_of( arguments.command.answers_requests() && !nano_budget(")
             .expect("the span's cut");
         let the_cut = &group[cut..];
         assert!(the_cut.starts_with(
-            "cut_the_host_stores_past( arguments, host, host_store_of( arguments.command.answers_requests(), mixed, \
+            "cut_the_host_stores_past( arguments, host, host_store_of( arguments.command.answers_requests() && \
+             !nano_budget(arguments.backend, &artifact.shape()), mixed, \
              artifact.shape().recurrence_present != 0, ), reports, HostPartsBeforeStores::default(), \
              match reports.models.first() { Some((blocks, _)) if asks_a_kv_host_store => kv_host_store_weight( \
              window_store_need(context, blocks, store_lanes(host, artifact)?.as_ref()), ), _ => 0, }, \

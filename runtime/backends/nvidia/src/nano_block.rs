@@ -305,7 +305,7 @@ impl RowCoding {
     }
 
     /// Wait for the queued work and refuse a pass that met values with no finite magnitude.
-    fn check(&self) -> Result<(), EngineError> {
+    pub(super) fn check(&self) -> Result<(), EngineError> {
         let mut word = [0; 4];
         self.raised.view(0, 4)?.read(&mut word)?;
         if word != [0; 4] {
@@ -967,6 +967,15 @@ impl NanoFeedForward {
     ) -> Result<DeviceView<'_>, EngineError> {
         let streams = tokens * STREAMS_AT..tokens * TOKEN;
         Ok(self.block.scratch.view(streams.start, streams.len())?)
+    }
+
+    /// [`Self::streams`] as a buffer, which must not outlive this one.
+    pub(in crate::nano_arena) fn streams_alias(
+        &self,
+        tokens: usize,
+    ) -> Result<DeviceBuffer, EngineError> {
+        let bytes = self.streams(tokens)?.len();
+        Ok(self.block.scratch.alias(tokens * STREAMS_AT, bytes)?)
     }
 
     /// Wait for the block and return the last row at the scratch start. Refuse a nonfinite value of it. One of an earlier

@@ -104,6 +104,10 @@ mod stream;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod engine;
 
+// the hand-offs and the wave of a span by layers, for every engine that has one
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod span_wave;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod nano_state;
 

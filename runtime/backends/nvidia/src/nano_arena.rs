@@ -10,12 +10,15 @@ use crate::driver::{
 use crate::engine::EngineError;
 use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
 use crate::plugin::runtime_overhead::{registration_growth_bytes, registration_table_bytes};
+use crate::span_wave::SPAN_HANDOFF_SLOTS;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
     COMPONENT_METADATA, MAX_CHUNK_BYTES, ResidentMetadataContext, chunk_hash,
 };
+use tenta_tensor_parallel::TensorParallelResult;
 use tenta_tensor_parallel::nemochonk::{NanoRankLayout, NanoUpload};
 
 type Writer = fn(&mut Arenas, usize, u64, &[u8]) -> Result<(), String>;
@@ -111,6 +114,75 @@ impl Arenas {
     }
 }
 
+/// The layers of the model.
+const fn every_layer() -> Range<usize> {
+    0..tenta_core_types::ModelShape::nemochonk_nano().layers
+}
+
+/// The part of a target that one session runs: `ranks` cards from rank `origin` of the layout on, and the layers of the
+/// model that they run. Cards that share the experts are one part. A span by layers has a part a stage, on one card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NanoPart {
+    origin: usize,
+    ranks: usize,
+    layers: Range<usize>,
+}
+
+impl NanoPart {
+    /// The parts of a target over `ranks` cards, whose stages end at `ends` where it is a span.
+    fn of(ranks: usize, ends: Option<&[usize]>) -> Vec<Self> {
+        let Some(ends) = ends else {
+            return vec![Self {
+                origin: 0,
+                ranks,
+                layers: every_layer(),
+            }];
+        };
+        let starts = std::iter::once(0).chain(ends.iter().copied());
+        starts
+            .zip(ends)
+            .enumerate()
+            .map(|(origin, (start, &end))| Self {
+                origin,
+                ranks: 1,
+                layers: start..end,
+            })
+            .collect()
+    }
+
+    /// Whether the part embeds the tokens.
+    const fn first(&self) -> bool {
+        self.layers.start == 0
+    }
+
+    /// Whether the part holds the head behind the last layer.
+    const fn last(&self) -> bool {
+        self.layers.end == every_layer().end
+    }
+
+    /// The part's own number of a rank of the layout.
+    fn rank(&self, rank: usize) -> Option<usize> {
+        rank.checked_sub(self.origin)
+            .filter(|&rank| rank < self.ranks)
+    }
+}
+
+/// What a session is priced from.
+#[derive(Clone, Copy)]
+struct NanoScope<'a> {
+    manifest: &'a ExecutionManifest,
+    layout: &'a NanoRankLayout,
+    part: &'a NanoPart,
+}
+
+impl NanoScope<'_> {
+    /// Whether the part holds the tensor that starts at `offset`.
+    fn holds(&self, span: u32, offset: u64) -> bool {
+        let place = self.layout.locate(span, offset);
+        place.is_ok_and(|(rank, ..)| self.part.rank(rank).is_some())
+    }
+}
+
 /// Internal receiver constructed only after pricing the target and seat.
 struct NanoArenaUpload {
     receiver: Receiver,
@@ -122,19 +194,20 @@ impl NanoArenaUpload {
         context: &ResidentMetadataContext<'_>,
         address: &ContentHash,
         metadata: &[u8],
-        limits: &[u64],
+        cut: impl FnOnce(&ExecutionManifest) -> TensorParallelResult<NanoRankLayout>,
         allocate: impl FnOnce(&NanoRankLayout) -> Result<(Arenas, T), EngineError>,
     ) -> Result<(Self, T), EngineError> {
         let mut price = None;
         let writer: Writer = |arenas, rank, offset, bytes| {
             arenas.write(rank, offset, bytes).map_err(|e| e.to_string())
         };
-        let mut receiver = NanoUpload::open(context, address, metadata, limits, writer, |layout| {
-            let (arenas, charge) = allocate(layout).map_err(|e| e.to_string())?;
-            price = Some(charge);
-            Ok(arenas)
-        })
-        .map_err(error)?;
+        let mut receiver =
+            NanoUpload::open_with(context, address, metadata, cut, writer, |layout| {
+                let (arenas, charge) = allocate(layout).map_err(|e| e.to_string())?;
+                price = Some(charge);
+                Ok(arenas)
+            })
+            .map_err(error)?;
         for (i, piece) in metadata.chunks(MAX_CHUNK_BYTES).enumerate() {
             receiver
                 .put(
@@ -166,20 +239,38 @@ impl NanoArenaUpload {
             .map_err(error)
     }
 
-    /// Seal the weights. `coded` is the plan's choice of the prompt arithmetic.
-    fn finish(self, coded: bool) -> Result<NanoArenas, EngineError> {
+    /// Seal the weights, each part with its own. `coded` is the plan's choice of the prompt arithmetic.
+    fn finish(
+        self,
+        coded: bool,
+        parts: impl IntoIterator<Item = NanoPart>,
+    ) -> Result<Vec<NanoArenas>, EngineError> {
         let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
         for buffer in &buffers {
             buffer.card().synchronize()?;
         }
-        Ok(NanoArenas {
-            prompt: PromptShape::of(experts.is_some(), coded),
-            layout,
-            buffers,
-            experts,
-            address: self.address,
-            narrowed: Mutex::default(),
-        })
+        let layout = Arc::new(layout);
+        let prompt = PromptShape::of(experts.is_some(), coded);
+        // A cached target is one part, which takes the only store.
+        let (mut buffers, mut experts) = (buffers.into_iter(), experts);
+        parts
+            .into_iter()
+            .map(|part| {
+                let own: Vec<_> = buffers.by_ref().take(part.ranks).collect();
+                if own.len() != part.ranks {
+                    return Err("a Nano part without its cards".into());
+                }
+                Ok(NanoArenas {
+                    prompt,
+                    layout: Arc::clone(&layout),
+                    part,
+                    buffers: own,
+                    experts: experts.take(),
+                    address: self.address.clone(),
+                    narrowed: Mutex::default(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -192,9 +283,11 @@ fn upper_halves(words: &[u8]) -> Option<Vec<u8>> {
 
 /// Only a complete, authenticated load can expose a rank-local view. The
 /// layout addresses logical arenas. A cached target keeps those addresses, and
-/// `home` alone knows where their bytes stand.
+/// `home` alone knows where their bytes stand. Ranks count from the first of
+/// the part whose buffers these are.
 pub struct NanoArenas {
-    layout: NanoRankLayout,
+    layout: Arc<NanoRankLayout>,
+    part: NanoPart,
     address: ContentHash,
     buffers: Vec<DeviceBuffer>,
     experts: Option<ExpertStore>,
@@ -213,9 +306,42 @@ impl NanoArenas {
         self.prompt
     }
 
+    /// The layers that these weights are of.
+    fn layers(&self) -> Range<usize> {
+        self.part.layers.clone()
+    }
+
+    fn scope<'a>(&'a self, manifest: &'a ExecutionManifest) -> NanoScope<'a> {
+        NanoScope {
+            manifest,
+            layout: &self.layout,
+            part: &self.part,
+        }
+    }
+
+    /// Rank, offset and byte count of complete rows of a tensor in its rank's logical arena.
+    fn locate_rows(
+        &self,
+        (span, start): (u32, u64),
+        first: u64,
+        count: u64,
+    ) -> Result<(usize, u64, u64), EngineError> {
+        let rows = self.layout.locate_rows(span, start, first, count);
+        let (rank, local, bytes) = rows.map_err(error)?;
+        let rank = self
+            .part
+            .rank(rank)
+            .ok_or("a Nano tensor of another part")?;
+        Ok((rank, local, bytes))
+    }
+
     /// Copy an authenticated interval without granting write access to weights.
     pub fn read(&self, span: u32, offset: u64, output: &mut [u8]) -> Result<usize, EngineError> {
         let (rank, local, available) = self.layout.locate(span, offset).map_err(error)?;
+        let rank = self
+            .part
+            .rank(rank)
+            .ok_or("a Nano tensor of another part")?;
         let length = output.len();
         if length == 0 || length as u64 > available {
             return Err("Nano view crosses a rank cut".into());
@@ -275,10 +401,7 @@ impl NanoArenas {
     /// Rank, buffer offset and byte count of a whole tensor that a kernel
     /// reads from its rank's arena. A cached expert bank is not one.
     fn resident(&self, span: u32, start: u64, rows: u64) -> Result<(usize, u64, u64), EngineError> {
-        let (rank, local, bytes) = self
-            .layout
-            .locate_rows(span, start, 0, rows)
-            .map_err(error)?;
+        let (rank, local, bytes) = self.locate_rows((span, start), 0, rows)?;
         match self.home(local, bytes)? {
             Home::Card(at) => Ok((rank, at, bytes)),
             Home::Bank(..) => Err("Nano expert bank is not resident".into()),
@@ -291,7 +414,7 @@ mod tests {
     use super::*;
     use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
 
-    fn retained_target() -> OriginalModelProduction {
+    pub(super) fn retained_target() -> OriginalModelProduction {
         let path = std::path::Path::new(tenta_test_models::path(
             "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
         ));
@@ -311,7 +434,7 @@ mod tests {
         original
     }
 
-    fn seat(capacity: usize) -> NanoSeatPlan {
+    pub(super) fn seat(capacity: usize) -> NanoSeatPlan {
         use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
         let modes = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
             PrecisionRoleRepr::request(
@@ -327,6 +450,7 @@ mod tests {
             capacity,
             verification: true,
             coded_prompt: false,
+            ends: None,
         }
     }
 
@@ -449,7 +573,8 @@ mod tables;
 
 #[path = "nano_operators.rs"]
 mod operators;
-pub use operators::{NanoOperators, NanoSession};
+use operators::STREAMS;
+pub use operators::{NanoOperators, NanoSession, NanoSpan};
 
 /// Every loaded form is `Send` and `Sync`. A part that is only `Send`, such as
 /// the stream of a cached target, must not take either away from callers.
@@ -472,12 +597,95 @@ pub struct NanoSeatPlan {
     /// Whether the linear projections of a prompt read INT8 activations (ADR-0050 amendment of 2026-12-22). The rows
     /// of a decode step never do.
     pub coded_prompt: bool,
+    /// The layers that the stages of a span by layers end at, a card each. `None` shares the experts over the cards and
+    /// runs every layer on the first.
+    pub ends: Option<Vec<usize>>,
     pub requested: Vec<PrecisionRoleRepr>,
     pub effective: Vec<PrecisionRoleRepr>,
 }
 
+/// What one part takes of its cards beside the weights and of the host: the allowances before it, and after.
+struct Reserve {
+    part: NanoPart,
+    before: (Vec<u64>, u64),
+    after: (Vec<u64>, u64),
+}
+
+/// The card bytes that a later stage of a span takes for the streams of the stage before.
+const fn inbox_bytes(prompt: PromptShape) -> u64 {
+    let slot = (STREAMS * prompt.rows) as u64;
+    SPAN_HANDOFF_SLOTS as u64 * slot.next_multiple_of(CLASS_GRANULE)
+}
+
 impl NanoSeatPlan {
-    /// Host bytes that the seat registers with the card.
+    /// The layout of the plan's cards, each within its limit.
+    fn layout(
+        &self,
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+    ) -> TensorParallelResult<NanoRankLayout> {
+        match &self.ends {
+            None => NanoRankLayout::new(manifest, limits),
+            Some(ends) => NanoRankLayout::of_stages(manifest, ends, limits),
+        }
+    }
+
+    /// The bytes of each card's weights.
+    pub(crate) fn weight_bytes(
+        &self,
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+    ) -> Result<Vec<u64>, EngineError> {
+        let layout = self.layout(manifest, limits).map_err(error)?;
+        Ok(layout.arena_bytes().to_vec())
+    }
+
+    /// The bytes that a later stage takes for the streams of the stage before.
+    pub(crate) const fn inbox_bytes(&self) -> u64 {
+        inbox_bytes(PromptShape::of(false, self.coded_prompt))
+    }
+
+    /// Price the seat's work of every part over `device`, what the weights leave of each card. The parts share the host.
+    fn reserve(
+        &self,
+        manifest: &ExecutionManifest,
+        layout: &NanoRankLayout,
+        device: &[u64],
+        mut host: u64,
+        prompt: PromptShape,
+    ) -> Result<Vec<Reserve>, EngineError> {
+        NanoPart::of(device.len(), self.ends.as_deref())
+            .into_iter()
+            .map(|part| {
+                let cards = device.get(part.origin..part.origin + part.ranks);
+                let mut before = (cards.ok_or("a Nano part without its cards")?.to_vec(), host);
+                if !part.first() {
+                    before.0 = debit(&[inbox_bytes(prompt)], &before.0)?;
+                }
+                let scope = NanoScope {
+                    manifest,
+                    layout,
+                    part: &part,
+                };
+                let after = NanoSession::workspace(
+                    scope,
+                    (&before.0, host),
+                    self.capacity,
+                    self.verification,
+                    (&self.requested, &self.effective),
+                    prompt,
+                )?;
+                host = after.1;
+                Ok(Reserve {
+                    part,
+                    before,
+                    after,
+                })
+            })
+            .collect()
+    }
+
+    /// Host bytes that the seat registers with a card.
     pub(crate) const fn registered_bytes(&self) -> u64 {
         handoff_bytes(PromptShape::of(false, self.coded_prompt).rows) as u64
     }
@@ -492,17 +700,12 @@ impl NanoSeatPlan {
         limits: &[u64],
         host: u64,
     ) -> Result<(Vec<u64>, u64), EngineError> {
-        let layout = NanoRankLayout::new(manifest, limits).map_err(error)?;
+        let layout = self.layout(manifest, limits).map_err(error)?;
         let after_weights = debit(layout.arena_bytes(), limits)?;
-        let (after, free) = NanoSession::workspace(
-            manifest,
-            &after_weights,
-            host,
-            self.capacity,
-            self.verification,
-            (&self.requested, &self.effective),
-            PromptShape::of(false, self.coded_prompt),
-        )?;
+        let prompt = PromptShape::of(false, self.coded_prompt);
+        let parts = self.reserve(manifest, &layout, &after_weights, host, prompt)?;
+        let free = parts.last().ok_or("a Nano target of no part")?.after.1;
+        let after = parts.into_iter().flat_map(|part| part.after.0);
         let charges = limits
             .iter()
             .zip(after)
@@ -532,8 +735,7 @@ pub(crate) struct NanoCachedPlan {
 /// One price of a cached target and its seat, and the placement it pays for.
 struct CachedPrice {
     placement: CachedArenaLayout,
-    workspace: (Vec<u64>, u64),
-    remaining: (Vec<u64>, u64),
+    parts: Vec<Reserve>,
     charge: (u64, u64),
 }
 
@@ -615,27 +817,26 @@ impl NanoCachedPlan {
         // owed once, because this card is the only one the process sees.
         let tables = registration_growth_bytes(banks());
         let (device, vectors) = placement.debit(limit, host, tables)?;
-        let workspace = (vec![device], vectors);
-        let remaining = NanoSession::workspace(
-            manifest,
-            &workspace.0,
-            workspace.1,
-            self.seat.capacity,
-            self.seat.verification,
-            (&self.seat.requested, &self.seat.effective),
-            PromptShape::of(true, self.seat.coded_prompt),
-        )?;
-        let charge = remaining
-            .0
-            .first()
-            .and_then(|&left| limit.checked_sub(left))
-            .zip(host.checked_sub(remaining.1))
-            .ok_or("cached Nano reservation exceeds its allowances")?;
+        let prompt = PromptShape::of(true, self.seat.coded_prompt);
+        let parts = self
+            .seat
+            .reserve(manifest, layout, &[device], vectors, prompt)?;
+        let charge = match &parts[..] {
+            [
+                Reserve {
+                    after: (left, vectors),
+                    ..
+                },
+            ] => left
+                .first()
+                .and_then(|&left| limit.checked_sub(left))
+                .zip(host.checked_sub(*vectors)),
+            _ => None,
+        };
         Ok(CachedPrice {
             placement,
-            workspace,
-            remaining,
-            charge,
+            parts,
+            charge: charge.ok_or("cached Nano reservation exceeds its allowances")?,
         })
     }
 }
@@ -659,9 +860,7 @@ fn physical_room(card: &Card, (device, host): (u64, u64)) -> Result<(), EngineEr
 pub struct NanoTargetUpload {
     upload: NanoArenaUpload,
     plan: NanoSeatPlan,
-    workspace: Vec<u64>,
-    host: u64,
-    remaining: (Vec<u64>, u64),
+    parts: Vec<Reserve>,
 }
 
 impl NanoTargetUpload {
@@ -684,19 +883,13 @@ impl NanoTargetUpload {
         {
             return Err("invalid Nano arena card set".into());
         }
-        let (upload, (workspace, remaining)) =
-            NanoArenaUpload::open_checked(context, address, metadata, limits, |layout| {
+        let cut = |manifest: &ExecutionManifest| plan.layout(manifest, limits);
+        let (upload, parts) =
+            NanoArenaUpload::open_checked(context, address, metadata, cut, |layout| {
                 let sizes = layout.arena_bytes();
                 let left = debit(sizes, limits)?;
-                let remaining = NanoSession::workspace(
-                    manifest,
-                    &left,
-                    host,
-                    plan.capacity,
-                    plan.verification,
-                    (&plan.requested, &plan.effective),
-                    PromptShape::of(false, plan.coded_prompt),
-                )?;
+                let prompt = PromptShape::of(false, plan.coded_prompt);
+                let parts = plan.reserve(manifest, layout, &left, host, prompt)?;
                 let mut buffers = Vec::with_capacity(cards.len());
                 for (card, &length) in cards.iter().zip(sizes) {
                     buffers.push(zeroed(card, length)?);
@@ -705,14 +898,12 @@ impl NanoTargetUpload {
                     buffers,
                     experts: None,
                 };
-                Ok((arenas, (left, remaining)))
+                Ok((arenas, parts))
             })?;
         Ok(Self {
             upload,
             plan,
-            workspace,
-            host,
-            remaining,
+            parts,
         })
     }
 
@@ -733,19 +924,18 @@ impl NanoTargetUpload {
         let manifest = context.manifest.ok_or("missing Nano target manifest")?;
         let visible = card.driver().device_count()?;
         // The layout holds logical addresses, so its own limit is open.
-        let (upload, (workspace, remaining)) =
-            NanoArenaUpload::open_checked(context, address, metadata, &[u64::MAX], |layout| {
+        let cut = |manifest: &ExecutionManifest| NanoRankLayout::new(manifest, &[u64::MAX]);
+        let (upload, parts) =
+            NanoArenaUpload::open_checked(context, address, metadata, cut, |layout| {
                 let price = plan.price(manifest, layout, card.info(), visible, limit, host)?;
                 physical_room(card, price.charge)?;
                 let arenas = Arenas::cached(card, price.placement)?;
-                Ok((arenas, (price.workspace, price.remaining)))
+                Ok((arenas, price.parts))
             })?;
         Ok(Self {
             upload,
             plan: plan.seat,
-            workspace: workspace.0,
-            host: workspace.1,
-            remaining,
+            parts,
         })
     }
 
@@ -759,26 +949,30 @@ impl NanoTargetUpload {
         self.upload.put(component, offset, bytes, hash)
     }
 
-    pub fn finish(
-        self,
-        manifest: &ExecutionManifest,
-    ) -> Result<(NanoSession, Vec<u64>, u64), EngineError> {
+    /// Bind the seat over its parts, in the order of their layers: one, or one a stage of a span.
+    pub fn finish(self, manifest: &ExecutionManifest) -> Result<NanoSpan, EngineError> {
         if manifest.content_address().map_err(error)? != self.upload.address {
             return Err("wrong Nano target seal address".into());
         }
-        let weights = Arc::new(self.upload.finish(self.plan.coded_prompt)?);
-        let (session, left, host) = NanoSession::bind(
-            weights,
-            manifest,
-            &self.workspace,
-            self.host,
-            self.plan.capacity,
-            self.plan.verification,
-            (&self.plan.requested, &self.plan.effective),
-        )?;
-        if (left.as_slice(), host) != (self.remaining.0.as_slice(), self.remaining.1) {
-            return Err("Nano target reservation changed at seal".into());
+        let cuts: Vec<_> = self.parts.iter().map(|part| part.part.clone()).collect();
+        let weights = self.upload.finish(self.plan.coded_prompt, cuts)?;
+        let mut sessions = Vec::with_capacity(weights.len());
+        for (weights, part) in weights.into_iter().zip(&self.parts) {
+            let (device, host) = &part.before;
+            let (session, left, host) = NanoSession::bind(
+                Arc::new(weights),
+                manifest,
+                device,
+                *host,
+                self.plan.capacity,
+                self.plan.verification,
+                (&self.plan.requested, &self.plan.effective),
+            )?;
+            if (left, host) != part.after {
+                return Err("Nano target reservation changed at seal".into());
+            }
+            sessions.push(session);
         }
-        Ok((session, left, host))
+        NanoSpan::new(sessions)
     }
 }

@@ -983,13 +983,14 @@ impl ModelShapeRepr {
     }
 
     // Only the Nano placement words know this nonperiodic schedule.
-    // Generic engines and layer splits still require admit_for.
+    // Generic engines still require admit_for.
     pub(crate) fn admit_placement_shape(&self, function: GroupFunction) -> PluginResult<()> {
         if self.gdp != [0; 4]
             && matches!(
                 function,
                 GroupFunction::GetKvBlockBytes
                     | GroupFunction::PlanWorkingSetBytes
+                    | GroupFunction::PlanStageWorkingSet
                     | GroupFunction::GetTensorPlacement
                     | GroupFunction::StreamingWindowBytes
             )
@@ -10843,6 +10844,7 @@ mod nano_placement_tests {
         for word in [
             GroupFunction::GetKvBlockBytes,
             GroupFunction::PlanWorkingSetBytes,
+            GroupFunction::PlanStageWorkingSet,
             GroupFunction::GetTensorPlacement,
             GroupFunction::StreamingWindowBytes,
         ] {
@@ -10852,11 +10854,7 @@ mod nano_placement_tests {
             changed.gdp[0] ^= 1;
             assert!(changed.admit_placement_shape(word).is_err());
         }
-        for word in [
-            GroupFunction::WorkingSetBytes,
-            GroupFunction::PlanStageWorkingSet,
-            GroupFunction::PlanUnitTiers,
-        ] {
+        for word in [GroupFunction::WorkingSetBytes, GroupFunction::PlanUnitTiers] {
             assert!(shape.admit_placement_shape(word).is_err());
         }
     }

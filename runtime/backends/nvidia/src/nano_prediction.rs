@@ -1518,9 +1518,15 @@ mod tests {
             let seats: Vec<_> = (0..ranks)
                 .map(|rank| {
                     let free = 1 << 30;
-                    let (seat, _) =
-                        NanoSparse::allocate(&card, rank, ranks, CAPACITY, (&plan, &plan), free)
-                            .unwrap();
+                    let (seat, _) = NanoSparse::allocate(
+                        &card,
+                        [rank, ranks],
+                        &(0..40),
+                        CAPACITY,
+                        (&plan, &plan),
+                        free,
+                    )
+                    .unwrap();
                     for (block, rows) in rows.chunks(64).enumerate() {
                         seat.store_rows(12, 64 * block, rows).unwrap();
                     }

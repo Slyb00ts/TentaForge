@@ -412,7 +412,8 @@ pub(crate) enum NvidiaResidentEngine {
     /// **VoxCPM2** (`voxcpm2`, ADR-0071): a seated speech model spoken a patch a step through group 51; its seats' keys and
     /// values are blocks of the pool, its stream state a record of `P`.
     VoxCpm2(Box<crate::voxcpm2::VoxEngine>),
-    /// **NemoChonk Nano** (`nemochonk-nano`, schedule class 7): one card, one seat whose cache and state it holds whole.
+    /// **NemoChonk Nano** (`nemochonk-nano`, schedule class 7): one seat whose cache and state it holds whole, on one
+    /// card or a span by layers.
     Nano(Box<crate::plugin::nano::CudaNanoEngine>),
     /// The gated-residual routed engine (`qwen4-exp` version 3 in llama.cpp's form, a `qwen4exp` GGUF): one card.
     Stream(Box<crate::stream::NvidiaStreamEngine>),
@@ -1928,6 +1929,7 @@ impl NvidiaResidentEngine {
                 )
                 .map(Some)
             }
+            Self::Nano(engine) => engine.stage_ledger(stage as usize),
             _ => Ok(None),
         }
     }
@@ -2137,10 +2139,20 @@ impl StepEngine for NvidiaResidentEngine {
 
     fn wide_pass_rows(&self) -> Option<usize> {
         match self {
+            Self::Nano(engine) => StepEngine::wide_pass_rows(&**engine),
             Self::Stream(engine) => StepEngine::wide_pass_rows(&**engine),
             Self::StreamSpan(engine) => StepEngine::wide_pass_rows(&**engine),
             Self::StreamGroup(engine) => StepEngine::wide_pass_rows(&engine.engine),
-            _ => None,
+            // named one by one: an engine whose answer is left out here runs a chunk run a chunk at a time, unnoticed
+            Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Vision(_)
+            | Self::Group(_)
+            | Self::DenseGroup(_) => None,
         }
     }
 
@@ -2151,6 +2163,7 @@ impl StepEngine for NvidiaResidentEngine {
         headless: bool,
     ) -> Result<(), EngineError> {
         match self {
+            Self::Nano(engine) => StepEngine::step_wide(&mut **engine, rows, pieces, headless),
             Self::Stream(engine) => StepEngine::step_wide(&mut **engine, rows, pieces, headless),
             Self::StreamSpan(engine) => {
                 StepEngine::step_wide(&mut **engine, rows, pieces, headless)
@@ -2158,23 +2171,53 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => {
                 StepEngine::step_wide(&mut engine.engine, rows, pieces, headless)
             }
-            _ => Err(EngineError("this engine runs no wide prompt pass".into())),
+            Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Vision(_)
+            | Self::Group(_)
+            | Self::DenseGroup(_) => {
+                Err(EngineError("this engine runs no wide prompt pass".into()))
+            }
         }
     }
 
     fn runs_wide_runs(&self) -> bool {
         match self {
+            Self::Nano(engine) => StepEngine::runs_wide_runs(&**engine),
             Self::StreamSpan(span) => StepEngine::runs_wide_runs(&**span),
             Self::StreamGroup(span) => StepEngine::runs_wide_runs(&span.engine),
-            _ => false,
+            Self::Stream(_)
+            | Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Vision(_)
+            | Self::Group(_)
+            | Self::DenseGroup(_) => false,
         }
     }
 
     fn step_wide_run(&mut self, passes: &[crate::plugin::WidePass<'_>]) -> Result<(), EngineError> {
         match self {
+            Self::Nano(engine) => StepEngine::step_wide_run(&mut **engine, passes),
             Self::StreamSpan(span) => StepEngine::step_wide_run(&mut **span, passes),
             Self::StreamGroup(span) => span.told(|group| StepEngine::step_wide_run(group, passes)),
-            _ => {
+            Self::Stream(_)
+            | Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Vision(_)
+            | Self::Group(_)
+            | Self::DenseGroup(_) => {
                 for pass in passes {
                     StepEngine::step_wide(self, pass.rows, pass.pieces, pass.headless)?;
                 }
@@ -5238,7 +5281,8 @@ fn named<T>(word: &str, result: NvidiaResult<T>) -> NvidiaResult<T> {
 }
 
 /// `span_model` (group 23): the routed stream engine's load split by layers over the stages' cards
-/// ([`crate::stream::span::NvidiaStreamSpan`]); every other model is refused by name at the load's record.
+/// ([`crate::stream::span::NvidiaStreamSpan`]), or NemoChonk Nano's ([`crate::nano_arena::NanoSpan`]); every other model is
+/// refused by name at the load's record.
 extern "C" fn span_model(
     load: ModelLoadHandle,
     context: *const ModelLoadContextRepr,

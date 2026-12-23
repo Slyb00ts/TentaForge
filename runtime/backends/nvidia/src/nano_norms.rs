@@ -74,7 +74,7 @@ impl Norms {
             Ok((size(start)?, size(g.columns)?))
         };
         let mut places = BTreeMap::new();
-        for layer in (0..).take_while(|&layer| nemochonk_branches(layer).is_some()) {
+        for layer in arenas.layers() {
             if !nemochonk_branches(layer).is_some_and(|(sparse, _)| sparse) {
                 continue;
             }

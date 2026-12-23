@@ -2354,7 +2354,11 @@ impl Models {
         let shape = crate::plugin::nano::engine_shape(&session.snapshot().shape)?;
         let suppressed = session.snapshot().shape.suppressed;
         let engine = nano.finish(session.manifest(), &limits, suppressed.ids())?;
-        let held = *engine.held();
+        // a span's own words answer its later stages
+        let held = *engine
+            .held()
+            .first()
+            .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
         let (served, _) = crate::plugin::span::served_for_seal(
             NvidiaResidentEngine::Nano(Box::new(engine)),
             &shape,
@@ -2478,7 +2482,7 @@ impl Models {
     }
 
     /// `span_model` (group 23): the load runs as a span of layer stages over the stages' cards, declared once, before its
-    /// first chunk; only the routed stream engine runs one. A refusal changes nothing.
+    /// first chunk; the routed stream engine and NemoChonk Nano run one. A refusal changes nothing.
     pub(crate) fn span_model(
         &mut self,
         device: &ModelDevice,
@@ -2491,6 +2495,10 @@ impl Models {
             || record.chunked
             || record.tensor.is_some()
             || record.span.is_some()
+            || record
+                .nano
+                .as_ref()
+                .is_some_and(crate::plugin::nano::CudaNanoLoad::spans)
         {
             return Err(NvidiaRefusal::NotComputed(
                 "a span after the load's first chunk, a second span, or a span beside a tensor group".to_owned(),
@@ -2500,10 +2508,10 @@ impl Models {
             .session
             .as_ref()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
-        if !session.runs_stream() {
+        if !session.runs_stream() && !session.runs_nano() {
             return Err(NvidiaRefusal::NotComputed(
-                "a span of layer stages: the routed stream engine (qwen4-exp) runs one; every other model splits by \
-                 heads across cards (span_tensor)"
+                "a span of layer stages: the routed stream engine (qwen4-exp) and NemoChonk Nano run one; every other \
+                 model splits by heads across cards (span_tensor)"
                     .to_owned(),
             ));
         }
@@ -2518,6 +2526,10 @@ impl Models {
                 "a span by layers runs outside the one byte budget (a counted exception, as a tensor group)"
                     .to_owned(),
             ));
+        }
+        // its upload writes every stage's card as the chunks arrive
+        if let Some(nano) = record.nano.as_mut() {
+            return nano.spread(&span);
         }
         // the stages read their layers whole from the load: a whole arena in host memory
         if record.streams {

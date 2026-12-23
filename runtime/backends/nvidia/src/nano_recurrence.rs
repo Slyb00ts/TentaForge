@@ -73,7 +73,8 @@ impl Recurrence {
         let target = target_of(card)?;
         let mut layers = [None; MODEL.layers];
         let mut constants = Vec::with_capacity(GDP_LAYERS * LAYER_GAINS);
-        for (i, slot) in layers.iter_mut().enumerate() {
+        for i in weights.layers() {
+            let slot = layers.get_mut(i).ok_or("missing Nano layer")?;
             if nemochonk_branches(i).ok_or("missing Nano layer")?.0 {
                 continue;
             }
@@ -110,7 +111,8 @@ impl Recurrence {
                 constants.extend(gain.iter().flat_map(|v| v.to_le_bytes()));
             }
         }
-        if TOKEN + constants.len() != GDP {
+        // A stage of a span leaves the room of the other layers' constants unused.
+        if TOKEN + constants.len() > GDP {
             return Err("unexpected Nano GDP layer count".into());
         }
         debit(left, WORK)?;

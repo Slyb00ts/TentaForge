@@ -2391,10 +2391,31 @@ fn stream_working_parts(
     Ok(parts)
 }
 
+/// **Each stage's working set of a span by layers** (ABI 56 `plan_stage_working_set`): NemoChonk Nano's from its manifest,
+/// and the routed stream's.
+///
+/// # Errors
+/// As [`stream_stage_working_sets`] and `nano::stage_working_parts`.
+pub(crate) fn stage_working_sets(
+    shape: &ModelShapeRepr,
+    query: &NvidiaCardQuery,
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    stages: &[std::ops::Range<usize>],
+) -> NvidiaResult<Vec<tenta_device::plugin::repr::WorkingSetRepr>> {
+    if !crate::plugin::nano::is_nano(shape) {
+        return stream_stage_working_sets(shape, query, plan, stages);
+    }
+    let ends: Vec<_> = stages.iter().map(|layers| layers.end).collect();
+    crate::plugin::nano::stage_working_parts(query, &ends)?
+        .iter()
+        .map(|parts| Ok(tenta_pool_runtime::price(parts, nvidia_charge())?))
+        .collect()
+}
+
 /// **Each stage's working set of a `qwen4-exp` span by layers** (ABI 56 `plan_stage_working_set`): a stage's own engine
 /// (`stream::stage_working_parts`) with the card's runtime overhead and its decode graphs; no weights (the host's ledger
-/// charges each stage its layers' own, `stage_weights`). Only the routed stream spans by layers on this backend; every
-/// other model is refused by name, as the seal refuses its span.
+/// charges each stage its layers' own, `stage_weights`). Every model that spans no layers is refused by name, as the seal
+/// refuses its span.
 ///
 /// # Errors
 /// A model that is not a stream, a plan the stream refuses, or a figure past the host width.
@@ -2406,7 +2427,7 @@ pub(crate) fn stream_stage_working_sets(
 ) -> NvidiaResult<Vec<tenta_device::plugin::repr::WorkingSetRepr>> {
     if shape.stream.stream_present == 0 {
         return Err(NvidiaRefusal::PlacementUnanswered(
-            "a span by layers runs only the qwen4-exp stream engine on this backend",
+            "a span by layers runs only the qwen4-exp stream engine and NemoChonk Nano on this backend",
         ));
     }
     if let Some(why) = stream_plan_refusal(plan, true) {

@@ -61,6 +61,7 @@ use crate::engine::{
     FlashDecode, e, fail, load_kernel,
 };
 use crate::kernel::Target;
+use crate::span_wave::SPAN_HANDOFF_SLOTS;
 use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use tenta_device::plugin::repr::StepSideRows;
 use tenta_execution_artifact::{
@@ -1111,7 +1112,7 @@ pub(crate) fn working_parts(
 /// **A stage's working parts on a span by layers** (`span::NvidiaStreamSpan`, ABI 56 `plan_stage_working_set`): the
 /// stage's own engine (`shape` cut to its layers) outside the one budget, every step buffer mapped for good at the stage's
 /// widest word (a span takes no pass scratch record of `P`), and, on every stage but the first, its inbox of
-/// [`span::SPAN_HANDOFF_SLOTS`] hand-off slots of the widest word's stream rows as the exchange part.
+/// [`SPAN_HANDOFF_SLOTS`] hand-off slots of the widest word's stream rows as the exchange part.
 #[must_use]
 pub(crate) fn stage_working_parts(
     shape: &StreamEngineShape,
@@ -1141,7 +1142,7 @@ pub(crate) fn stage_working_parts(
     let exchange = if shape.first_stage() {
         Vec::new()
     } else {
-        vec![(wide * shape.stream_width() as usize * 4) as u64; span::SPAN_HANDOFF_SLOTS]
+        vec![(wide * shape.stream_width() as usize * 4) as u64; SPAN_HANDOFF_SLOTS]
     };
     let e = &shape.engine;
     tenta_pool_runtime::WorkingParts {

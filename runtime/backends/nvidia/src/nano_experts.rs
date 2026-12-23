@@ -254,7 +254,8 @@ impl Cache {
         let Some(store) = &arenas.experts else {
             return Ok(None);
         };
-        let layers = (0..tenta_core_types::ModelShape::nemochonk_nano().layers)
+        let layers = arenas
+            .layers()
             .filter(|&layer| nemochonk_branches(layer).is_some_and(|(_, branch)| branch == 2));
         let slots = store
             .slots
@@ -526,7 +527,7 @@ impl NanoExperts {
             let target = target_of(card)?;
             price(&mut left[rank], work(most))?;
             let mut layers = BTreeMap::new();
-            for layer in 0..tenta_core_types::ModelShape::nemochonk_nano().layers {
+            for layer in arenas.layers() {
                 if nemochonk_branches(layer).ok_or("missing Nano layer")?.1 != 2 {
                     continue;
                 }
@@ -557,15 +558,11 @@ impl NanoExperts {
                     if shape.columns != cols as u64 || shape.rows != (512 * rows) as u64 {
                         return Err("wrong Nano expert shape".into());
                     }
-                    let (owner, start, length) = arenas
-                        .layout
-                        .locate_rows(
-                            t.span,
-                            t.offset,
-                            (cut.start * rows) as u64,
-                            (cut.len() * rows) as u64,
-                        )
-                        .map_err(super::error)?;
+                    let (owner, start, length) = arenas.locate_rows(
+                        (t.span, t.offset),
+                        (cut.start * rows) as u64,
+                        (cut.len() * rows) as u64,
+                    )?;
                     if owner != rank {
                         return Err("wrong expert owner".into());
                     }

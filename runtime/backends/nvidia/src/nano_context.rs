@@ -56,11 +56,12 @@ impl SparseContext {
             return Err(invalid());
         }
         let lanes = ops.weights.prompt().lanes;
+        let layers = ops.weights.layers();
         for (i, (arena, left)) in ops.weights.buffers.iter().zip(free).enumerate() {
             let card = arena.card();
 
             let (cache, remainder) =
-                NanoSparse::allocate(card, i, count, capacity, precision, *left)?;
+                NanoSparse::allocate(card, [i, count], &layers, capacity, precision, *left)?;
             *left = remainder;
             let bytes = scratch(capacity, i, count, lanes);
             debit(left, bytes)?;

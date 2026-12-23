@@ -4,7 +4,8 @@
 // Example: load.nano.put(&session, &cards, room, (COMPONENT_WEIGHTS, offset, bytes, &hash))?;
 // =============================================================================
 
-//! One seat over [`NanoSession`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA). Its key/value
+//! One seat over [`NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
+//! several (ADR-0049 amendment of 2026-12-23 on Nano's span). Its key/value
 //! cache is FP8 E4M3 alone and the plan has to require it. The seat's cache and its recurrent state are allocated whole at
 //! the seal, inside the workspace's byte budget; nothing of them is mapped later. A seat is not rewound, copied, parked,
 //! verified or given images, and every such word is refused by name.
@@ -15,11 +16,12 @@ use crate::driver::{CLASS_GRANULE, Card};
 use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, EngineShape, SpeculativeRun, StepRow,
 };
-use crate::nano_arena::{NanoSeatPlan, NanoSession, NanoTargetUpload};
+use crate::nano_arena::{NanoSeatPlan, NanoSpan, NanoTargetUpload};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::model_load::{NvidiaArena, NvidiaModelLoad};
 use crate::plugin::placement;
-use crate::plugin::serving::StepEngine;
+use crate::plugin::serving::{StepEngine, WidePass};
+use std::ops::Range;
 use std::sync::Arc;
 use tenta_core_types::ContentHash;
 use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_Q8_BLOCKS};
@@ -29,7 +31,7 @@ use tenta_device::plugin::repr::{
 };
 use tenta_execution_artifact::{DFlashEncoding, DFlashShape, ExecutionManifest};
 use tenta_pool_runtime::{SeatRecords, WorkingParts};
-use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, sparse_backing};
+use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, stage_backing};
 
 /// Positions of a pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
@@ -110,13 +112,13 @@ fn admit_window(seats: u64, positions: u64) -> NvidiaResult<()> {
     Ok(())
 }
 
-/// The bytes of the seat's cache of `positions` on one card, its planes in whole `granule`s.
-fn cache_bytes(positions: usize, granule: u64) -> NvidiaResult<[u64; 3]> {
+/// Every layer of the model.
+const LAYERS: Range<usize> = 0..tenta_core_types::ModelShape::nemochonk_nano().layers;
+
+/// The bytes of the seat's cache of `positions` on the card of `layers`, its planes in whole `granule`s.
+fn cache_bytes(layers: &Range<usize>, positions: usize, granule: u64) -> NvidiaResult<[u64; 3]> {
     let pair = cache_pair();
-    let planes = sparse_backing(positions, 0, &[granule], (&pair, &pair), None).map_err(refused)?;
-    let [(planes, _)] = planes[..] else {
-        return Err(unanswered("one card with no cache planes"));
-    };
+    let planes = stage_backing(positions, layers, granule, (&pair, &pair)).map_err(refused)?;
     Ok([planes.keys, planes.values, planes.index])
 }
 
@@ -126,13 +128,15 @@ fn cache_pair() -> [Role; 2] {
         .map(|id| Role::request(id, Role::REQUIRED, PLAN_FP8_E4M3, [0; 4]))
 }
 
-/// The recurrent state of the seat, in whole granules: a record of the byte budget where there is one.
-fn state_bytes() -> NvidiaResult<u64> {
+/// The recurrent state of the seat on the card of `layers`, in whole granules: a record of the byte budget where there is one.
+fn state_bytes(layers: &Range<usize>) -> NvidiaResult<u64> {
     let layouts = NanoGdpLayout::for_ranks(1).map_err(refused)?;
     let [layout] = &layouts[..] else {
         return Err(unanswered("one card with no recurrent state"));
     };
     Ok(layout
+        .stage(layers)
+        .map_err(refused)?
         .lengths()
         .into_iter()
         .map(|bytes| (bytes as u64).next_multiple_of(CLASS_GRANULE))
@@ -141,7 +145,7 @@ fn state_bytes() -> NvidiaResult<u64> {
 
 /// The records of the byte budget a seat takes beside its blocks. It takes no verify lane.
 pub(crate) fn seat_records() -> Option<SeatRecords> {
-    let state = state_bytes().ok()?;
+    let state = state_bytes(&LAYERS).ok()?;
     Some(SeatRecords { state, verify: 0 })
 }
 
@@ -157,7 +161,7 @@ pub(crate) fn kv_block_bytes(key: u32, value: u32) -> NvidiaResult<KvBlockBytesR
         ));
     }
     let layers = tenta_core_types::ModelShape::nemochonk_nano().attention_layers() as u64;
-    let [keys, values, index] = cache_bytes(BLOCK, 1)?;
+    let [keys, values, index] = cache_bytes(&LAYERS, BLOCK, 1)?;
     Ok(KvBlockBytesRepr {
         struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
         key_encoding: key,
@@ -175,7 +179,7 @@ pub(crate) fn kv_block_bytes(key: u32, value: u32) -> NvidiaResult<KvBlockBytesR
 
 /// The bytes of a pool block over every sparse layer.
 fn block_bytes() -> NvidiaResult<u64> {
-    Ok(cache_bytes(BLOCK, 1)?.iter().sum())
+    Ok(cache_bytes(&LAYERS, BLOCK, 1)?.iter().sum())
 }
 
 /// What the engine computes of each entry of `plan`.
@@ -268,9 +272,14 @@ fn cache_entries(plan: &[Role]) -> Vec<Role> {
     plan.iter().filter(pair).copied().collect()
 }
 
-/// The seat that a plan and its answers ask for.
-fn seat_plan(capacity: usize, (plan, answers): (&[Role], &[Role])) -> NanoSeatPlan {
+/// The seat that a plan and its answers ask for, over stages that end at `ends` where it is a span.
+fn seat_plan(
+    capacity: usize,
+    (plan, answers): (&[Role], &[Role]),
+    ends: Option<&[usize]>,
+) -> NanoSeatPlan {
     NanoSeatPlan {
+        ends: ends.map(<[usize]>::to_vec),
         capacity,
         verification: false,
         coded_prompt: answers.iter().any(codes_a_prompt),
@@ -279,8 +288,15 @@ fn seat_plan(capacity: usize, (plan, answers): (&[Role], &[Role])) -> NanoSeatPl
     }
 }
 
-/// **The limits of a workspace of the model**: one seat whose blocks are its window, or what the byte budget holds of it
-/// beside the recurrent state.
+/// The layers of each stage that ends at one of `ends`, or of the one card.
+fn stage_layers(ends: Option<&[usize]>) -> Vec<Range<usize>> {
+    let ends = ends.unwrap_or(&[LAYERS.end]);
+    let starts = std::iter::once(0).chain(ends.iter().copied());
+    starts.zip(ends).map(|(start, &end)| start..end).collect()
+}
+
+/// **The limits of a workspace of the model**: one seat whose blocks are its window, what the byte budget holds of it
+/// beside the recurrent state, or the positions that the host cut a span by layers to.
 ///
 /// # Errors
 /// More than one seat, a window the model does not have, a cache in host memory, a pool cut any other way, or a budget with
@@ -296,19 +312,20 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
     let window = policy.selected_context.div_ceil(BLOCK as u64);
     let blocks = match policy.pool_kind {
         Policy::POOL_WHOLE => window,
+        Policy::POOL_POSITIONS => (policy.pool_value / BLOCK as u64).min(window),
         Policy::POOL_ONE_BUDGET => {
-            let beside = state_bytes()?.saturating_add(CACHE_PLANES * CLASS_GRANULE);
+            let beside = state_bytes(&LAYERS)?.saturating_add(CACHE_PLANES * CLASS_GRANULE);
             (policy.pool_value.saturating_sub(beside) / block_bytes()?).min(window)
         }
         other => {
             return Err(unanswered(&format!(
-                "a pool of kind {other}, and the seat is cut whole or under the one byte budget"
+                "a pool of kind {other}, and the seat is cut whole, to positions or under the one byte budget"
             )));
         }
     };
     if blocks == 0 {
         return Err(unanswered(
-            "a byte budget with no room for the recurrent state and one block",
+            "a pool with no room for the recurrent state and one block",
         ));
     }
     Ok(EngineLimits {
@@ -322,8 +339,8 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
     })
 }
 
-/// What a target and its seat hold: on the card the weights, the cache, the recurrent state and the pass buffers, and in host
-/// memory the vectors and the attention's lists.
+/// What a target and its seat hold: on a card the weights, the cache, the recurrent state and the pass buffers, and in host
+/// memory the vectors and the attention's lists. The host's part of a whole span stands with its first stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NanoHolding {
     pub(crate) weights: u64,
@@ -336,41 +353,48 @@ pub(crate) struct NanoHolding {
 }
 
 impl NanoHolding {
-    /// The price of `manifest` with a seat of `capacity` positions on one card that may take `card` bytes, and `host` bytes
-    /// of host memory. It reads the manifest alone and allocates nothing.
+    /// The price of `manifest` with the seat of `seat` on the cards of its stages, each of which may take its own of `cards`
+    /// bytes, and all of them `host` bytes of host memory. It reads the manifest alone and allocates nothing.
     ///
     /// # Errors
-    /// A manifest that is not the model's, or the card or the host short of room.
+    /// A manifest that is not the model's, or a card or the host short of room.
     fn of(
         manifest: &ExecutionManifest,
-        capacity: usize,
-        (card, host): (u64, u64),
-        plan: (&[Role], &[Role]),
-    ) -> NvidiaResult<Self> {
-        let seat = seat_plan(capacity, plan);
-        let (cards, host) = seat
-            .required_bytes(manifest, &[card], host)
+        seat: &NanoSeatPlan,
+        (cards, host): (&[u64], u64),
+    ) -> NvidiaResult<Vec<Self>> {
+        let stages = stage_layers(seat.ends.as_deref());
+        let (held, host) = seat
+            .required_bytes(manifest, cards, host)
             .map_err(|error| unanswered(&error.0))?;
-        let layout = NanoRankLayout::new(manifest, &[card]).map_err(refused)?;
-        let ([held], [weights]) = (&cards[..], layout.arena_bytes()) else {
-            return Err(unanswered("a price of no card"));
-        };
-        let weights = weights.next_multiple_of(CLASS_GRANULE);
-        let cache = cache_bytes(capacity, CLASS_GRANULE)?.iter().sum();
-        let state = state_bytes()?;
-        let scratch = held
-            .checked_sub(weights)
-            .and_then(|left| left.checked_sub(cache))
-            .and_then(|left| left.checked_sub(state))
-            .ok_or_else(|| unanswered("a price below its own parts"))?;
-        Ok(Self {
-            weights,
-            cache,
-            state,
-            scratch,
-            host,
-            coded_prompt: seat.coded_prompt,
-        })
+        let weights = seat
+            .weight_bytes(manifest, cards)
+            .map_err(|error| unanswered(&error.0))?;
+        if [stages.len(), weights.len()] != [held.len(); 2] {
+            return Err(unanswered("a price of other cards than the stages'"));
+        }
+        let mut answers = Vec::with_capacity(stages.len());
+        for (stage, ((layers, held), weights)) in stages.iter().zip(held).zip(weights).enumerate() {
+            let weights = weights.next_multiple_of(CLASS_GRANULE);
+            let cache = cache_bytes(layers, seat.capacity, CLASS_GRANULE)?
+                .iter()
+                .sum();
+            let state = state_bytes(layers)?;
+            let scratch = held
+                .checked_sub(weights)
+                .and_then(|left| left.checked_sub(cache))
+                .and_then(|left| left.checked_sub(state))
+                .ok_or_else(|| unanswered("a price below its own parts"))?;
+            answers.push(Self {
+                weights,
+                cache,
+                state,
+                scratch,
+                host: if stage == 0 { host } else { 0 },
+                coded_prompt: seat.coded_prompt,
+            });
+        }
+        Ok(answers)
     }
 
     /// Every byte on the card.
@@ -393,36 +417,116 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
     let capacity = usize::try_from(query.positions)
         .map_err(refused)?
         .next_multiple_of(BLOCK);
-    let held = NanoHolding::of(
-        &beside.manifest,
-        capacity,
-        (u64::MAX, u64::MAX),
-        (&beside.plan, &answers),
-    )?;
+    let seat = seat_plan(capacity, (&beside.plan, &answers), None);
+    let held = NanoHolding::of(&beside.manifest, &seat, (&[u64::MAX], u64::MAX))?;
+    let [held] = held[..] else {
+        return Err(unanswered("a price of no card"));
+    };
     let state = match query.mode {
         tenta_cache::one_budget::PoolMode::OneBudget => Vec::new(),
         tenta_cache::one_budget::PoolMode::Seats => vec![held.state],
     };
     Ok(WorkingParts {
-        device_weights: held.weights,
-        code: Some(crate::plugin::runtime_overhead::runtime_overhead_bytes(
-            query.compute_capability,
-        ))
-        .filter(|bytes| *bytes > 0)
-        .into_iter()
-        .collect(),
+        device_weights: one_cards_weights(held.weights, query.card_total),
+        code: code_bytes(query),
         pass_scratch: vec![held.scratch],
         unattributed: state,
         host_held: held.host,
-        tables: placement::registration_tables(
-            vec![seat_plan(capacity, (&beside.plan, &answers)).registered_bytes()],
-            Some(&beside.plan),
-            query.compute_capability,
-        )
-        .into_iter()
-        .collect(),
+        tables: tables(&seat, &beside.plan, query),
         ..WorkingParts::default()
     })
+}
+
+/// The weights that a card of `total` bytes is said to hold of the whole model. A host takes a figure past the card for a
+/// broken answer, so a model that only a span holds is left at the manifest's own figure, which zero stands for.
+fn one_cards_weights(weights: u64, total: Option<u64>) -> u64 {
+    if total.is_some_and(|total| weights > total) {
+        0
+    } else {
+        weights
+    }
+}
+
+/// What the driver keeps on a card beside every allocation.
+fn code_bytes(query: &placement::NvidiaCardQuery) -> Vec<u64> {
+    let bytes = crate::plugin::runtime_overhead::runtime_overhead_bytes(query.compute_capability);
+    Some(bytes).filter(|bytes| *bytes > 0).into_iter().collect()
+}
+
+/// A card's page tables of the host memory that a stage of the seat registers.
+fn tables(seat: &NanoSeatPlan, plan: &[Role], query: &placement::NvidiaCardQuery) -> Vec<u64> {
+    let registered = vec![seat.registered_bytes()];
+    placement::registration_tables(registered, Some(plan), query.compute_capability)
+        .into_iter()
+        .collect()
+}
+
+/// The weights that the host charges to the stage of `layers`: its layers' tensors, the embedding with the first and the
+/// head with the last, and every other tensor of the weights with each.
+fn charged_weights(manifest: &ExecutionManifest, layers: &Range<usize>) -> u64 {
+    let charged = |name: &str| match name {
+        "token_embd.weight" => layers.start == LAYERS.start,
+        "output.weight" => layers.end == LAYERS.end,
+        _ => name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(layer, _)| layer.parse().ok())
+            .is_none_or(|layer| layers.contains(&layer)),
+    };
+    let weights = |t: &&tenta_execution_artifact::ManifestTensorDescriptor| {
+        t.span == tenta_execution_artifact::COMPONENT_WEIGHTS && charged(&t.name)
+    };
+    manifest
+        .tensors
+        .iter()
+        .filter(weights)
+        .map(|t| t.length)
+        .sum()
+}
+
+/// **What each stage of a span by layers opens beside its cache**, whose stages end at `ends`. A stage's weights are the
+/// host's figure. What its arena holds past them (the constants, the metadata, the rounding) and its recurrent state stand
+/// in no named part.
+///
+/// # Errors
+/// As [`working_parts`], or stages that do not cover the model.
+pub(crate) fn stage_working_parts(
+    query: &placement::NvidiaCardQuery,
+    ends: &[usize],
+) -> NvidiaResult<Vec<WorkingParts>> {
+    admit_window(query.seats, query.positions)?;
+    let beside = query.beside.as_ref().ok_or_else(|| {
+        unanswered("its working set is priced from its manifest, and none was handed over")
+    })?;
+    let answers = resolve_plan(&beside.plan).map_err(NvidiaRefusal::NotComputed)?;
+    let capacity = usize::try_from(query.positions)
+        .map_err(refused)?
+        .next_multiple_of(BLOCK);
+    let seat = seat_plan(capacity, (&beside.plan, &answers), Some(ends));
+    let cards = vec![u64::MAX; ends.len()];
+    let held = NanoHolding::of(&beside.manifest, &seat, (&cards, u64::MAX))?;
+    let stages = stage_layers(Some(ends));
+    Ok(held
+        .iter()
+        .zip(&stages)
+        .map(|(held, layers)| {
+            let inbox = if layers.start == 0 {
+                0
+            } else {
+                seat.inbox_bytes()
+            };
+            let charged = charged_weights(&beside.manifest, layers);
+            WorkingParts {
+                code: code_bytes(query),
+                pass_scratch: vec![held.scratch - inbox],
+                exchange: Some(inbox).filter(|bytes| *bytes > 0).into_iter().collect(),
+                unattributed: vec![held.state, held.weights.saturating_sub(charged)],
+                host_held: held.host,
+                tables: tables(&seat, &beside.plan, query),
+                ..WorkingParts::default()
+            }
+        })
+        .collect())
 }
 
 /// The ledger of a sealed model against what its card says.
@@ -495,13 +599,38 @@ pub(crate) type ComponentChunk<'a> = (u32, u64, &'a [u8], &'a ContentHash);
 pub(crate) struct CudaNanoLoad {
     /// The plan and its answers.
     plan: Option<(Vec<Role>, Vec<Role>)>,
-    upload: Option<(Box<NanoTargetUpload>, NanoHolding)>,
+    /// The cards of a span by layers, each with the layer that its stage ends at.
+    span: Option<Vec<(Arc<Card>, usize)>>,
+    upload: Option<(Box<NanoTargetUpload>, Vec<NanoHolding>)>,
 }
 
 impl CudaNanoLoad {
     /// Keeps a plan [`resolve_plan`] answered.
     pub(crate) fn plan(&mut self, plan: &[Role], answers: &[Role]) {
         self.plan = Some((plan.to_vec(), answers.to_vec()));
+    }
+
+    /// Whether the load runs as a span.
+    pub(crate) const fn spans(&self) -> bool {
+        self.span.is_some()
+    }
+
+    /// Cuts the load by layers over the stages' cards, before its first chunk.
+    ///
+    /// # Errors
+    /// Stages that do not cover the model, or one without a recurrent and a sparse layer.
+    pub(crate) fn spread(&mut self, stages: &[(Arc<Card>, u32)]) -> NvidiaResult<()> {
+        let ends: Vec<_> = stages.iter().map(|(_, end)| *end as usize).collect();
+        if ends.last() != Some(&LAYERS.end) || !ends.is_sorted() {
+            return Err(unanswered("the stages of a span do not cover its layers"));
+        }
+        for layers in stage_layers(Some(&ends)) {
+            state_bytes(&layers)?;
+            cache_bytes(&layers, BLOCK, 1)?;
+        }
+        let cards = stages.iter().map(|(card, _)| Arc::clone(card));
+        self.span = Some(cards.zip(ends).collect());
+        Ok(())
     }
 
     /// Takes one chunk past the metadata: checked against the manifest, then placed. The first one prices the target and its
@@ -533,32 +662,39 @@ impl CudaNanoLoad {
         session: &NvidiaModelLoad<A>,
         card: &Arc<Card>,
         limits: &EngineLimits,
-    ) -> NvidiaResult<(Box<NanoTargetUpload>, NanoHolding)> {
+    ) -> NvidiaResult<(Box<NanoTargetUpload>, Vec<NanoHolding>)> {
         let (plan, answers) = self.plan.as_ref().ok_or_else(|| {
             unanswered("a load without the plan that requires its FP8 E4M3 cache")
         })?;
         let capacity = limits.pool_blocks * BLOCK;
         let manifest = session.manifest();
-        let room = Room::of(card)?;
-        let held = NanoHolding::of(manifest, capacity, (room.card, room.host), (plan, answers))?;
-        eprintln!(
-            "tenta-backend-nvidia nano weights={} cache={} state={} scratch={} host={} room={}",
-            held.weights, held.cache, held.state, held.scratch, held.host, room.card
-        );
-        room.hold(&held)?;
+        let (cards, ends): (Vec<_>, Option<Vec<_>>) = match &self.span {
+            Some(stages) => {
+                let (cards, ends) = stages.iter().cloned().unzip();
+                (cards, Some(ends))
+            }
+            None => (vec![Arc::clone(card)], None),
+        };
+        let rooms = cards
+            .iter()
+            .map(|card| Room::of(card))
+            .collect::<NvidiaResult<Vec<_>>>()?;
+        let free: Vec<_> = rooms.iter().map(|room| room.card).collect();
+        let host = rooms.iter().map(|room| room.host).min();
+        let host = host.ok_or_else(|| unanswered("a load on no card"))?;
+        let seat = seat_plan(capacity, (plan, answers), ends.as_deref());
+        let held = NanoHolding::of(manifest, &seat, (&free, host))?;
+        for (stage, (held, room)) in held.iter().zip(&rooms).enumerate() {
+            eprintln!(
+                "tenta-backend-nvidia nano stage={stage} weights={} cache={} state={} scratch={} host={} room={}",
+                held.weights, held.cache, held.state, held.scratch, held.host, room.card
+            );
+            room.hold(held)?;
+        }
         let address = manifest.content_address().map_err(refused)?;
-        let seat = seat_plan(capacity, (plan, answers));
         let upload = session.with_metadata(|context, metadata| {
-            NanoTargetUpload::open(
-                context,
-                &address,
-                metadata,
-                std::slice::from_ref(card),
-                &[room.card],
-                room.host,
-                seat,
-            )
-            .map_err(|error| NvidiaRefusal::ModelManifest(error.0))
+            NanoTargetUpload::open(context, &address, metadata, &cards, &free, host, seat)
+                .map_err(|error| NvidiaRefusal::ModelManifest(error.0))
         })?;
         Ok((Box::new(upload), held))
     }
@@ -576,14 +712,13 @@ impl CudaNanoLoad {
         let (upload, held) = self
             .upload
             .ok_or_else(|| NvidiaRefusal::ModelManifest("the load wrote no weights".to_owned()))?;
-        let (mut session, ..) = upload
+        let mut seat = upload
             .finish(manifest)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
-        session
-            .suppress(suppressed)
+        seat.suppress(suppressed)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
         Ok(CudaNanoEngine {
-            session,
+            seat,
             held,
             blocks: limits.pool_blocks,
             block_bytes: block_bytes()?,
@@ -594,22 +729,52 @@ impl CudaNanoLoad {
 
 /// **The seat behind the serving words.** The seat pool counts its blocks, and the engine holds them whole.
 pub(crate) struct CudaNanoEngine {
-    session: NanoSession,
-    held: NanoHolding,
+    seat: NanoSpan,
+    /// What each stage holds, one on a card alone.
+    held: Vec<NanoHolding>,
     blocks: usize,
     block_bytes: u64,
-    /// The index of the last step's last row, where its scores were asked for. The session holds them on its card.
+    /// The index of the last step's last row, where its scores were asked for. The seat holds them on its last card.
     last: Option<usize>,
 }
 
 impl CudaNanoEngine {
-    pub(crate) fn held(&self) -> &NanoHolding {
+    /// An engine that stands on no card and holds nothing, for what the serving words ask before a step.
+    #[cfg(test)]
+    pub(crate) fn on_no_card() -> Self {
+        Self {
+            seat: NanoSpan::of_no_stage(NANO_BLOCK_ROWS),
+            held: Vec::new(),
+            blocks: 0,
+            block_bytes: 0,
+            last: None,
+        }
+    }
+
+    pub(crate) fn held(&self) -> &[NanoHolding] {
         &self.held
+    }
+
+    /// The recurrent state over every stage.
+    fn state(&self) -> u64 {
+        self.held.iter().map(|held| held.state).sum()
+    }
+
+    /// The ledger of a stage against what its card says, and `None` past the last.
+    ///
+    /// # Errors
+    /// A card that reports no memory, or a figure past 64 bits.
+    pub(crate) fn stage_ledger(&self, stage: usize) -> NvidiaResult<Option<PlacementLedgerRepr>> {
+        let (Some(held), Some(card)) = (self.held.get(stage), self.seat.card(stage)) else {
+            return Ok(None);
+        };
+        let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
+        ledger(held, (report.device_total, report.device_free)).map(Some)
     }
 
     /// Runs consecutive rows of the seat from where it stands, or from zero over whatever it holds. The rows of a prompt
     /// take its arithmetic whatever their number, and a row of a step the decode's.
-    fn run(&mut self, rows: &[StepRow], scores: bool, prompt: bool) -> Result<(), EngineError> {
+    fn run(&mut self, rows: &[&StepRow], scores: bool, prompt: bool) -> Result<(), EngineError> {
         let first = rows.first().ok_or("a step of no rows")?;
         let consecutive = rows
             .iter()
@@ -618,9 +783,9 @@ impl CudaNanoEngine {
         if !consecutive {
             return Err("the rows of a step are not one run of the one seat".into());
         }
-        let stands = self.session.position();
+        let stands = self.seat.position();
         match first.position as usize {
-            0 if stands != 0 => self.session.reset()?,
+            0 if stands != 0 => self.seat.reset()?,
             at if at != stands => {
                 return Err(EngineError(format!(
                     "a run from position {at} on a seat that stands at {stands}: its recurrence goes on where it stands or \
@@ -631,10 +796,10 @@ impl CudaNanoEngine {
         }
         self.last = None;
         if let ([row], false) = (rows, prompt) {
-            self.session.step(row.token as usize, scores)?;
+            self.seat.step(row.token as usize, scores)?;
         } else {
             let tokens: Vec<u32> = rows.iter().map(|row| row.token).collect();
-            self.session.prompt_block(&tokens, scores)?;
+            self.seat.prompt_block(&tokens, scores)?;
         }
         self.last = scores.then_some(rows.len() - 1);
         Ok(())
@@ -660,7 +825,7 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn step(&mut self, rows: &[StepRow], _per_seat: usize) -> Result<(), EngineError> {
-        self.run(rows, true, rows.len() > 1)
+        self.run(&rows.iter().collect::<Vec<_>>(), true, rows.len() > 1)
     }
 
     fn step_prompt(
@@ -669,17 +834,17 @@ impl StepEngine for CudaNanoEngine {
         _per_seat: usize,
         headless: bool,
     ) -> Result<(), EngineError> {
-        self.run(rows, !headless, true)
+        self.run(&rows.iter().collect::<Vec<_>>(), !headless, true)
     }
 
     fn step_headless(&mut self, rows: &[StepRow], _per_seat: usize) -> Result<(), EngineError> {
-        self.run(rows, false, true)
+        self.run(&rows.iter().collect::<Vec<_>>(), false, true)
     }
 
     /// The rows of a block where they pass the host's chunk. A row's bits do not depend on the block it runs in, so the
     /// pieces of a run need no cut of their own.
     fn wide_pass_rows(&self) -> Option<usize> {
-        let rows = self.session.block_rows();
+        let rows = self.seat.block_rows();
         (rows > placement::NVIDIA_LONGEST_PROMPT_PASS as usize).then_some(rows)
     }
 
@@ -694,14 +859,28 @@ impl StepEngine for CudaNanoEngine {
         _pieces: &[usize],
         headless: bool,
     ) -> Result<(), EngineError> {
-        self.run(rows, !headless, true)
+        self.run(&rows.iter().collect::<Vec<_>>(), !headless, true)
+    }
+
+    /// The rows of every pass as one run, which the seat cuts itself: a span overlaps its passes across the cards.
+    fn step_wide_run(&mut self, passes: &[WidePass<'_>]) -> Result<(), EngineError> {
+        let Some((last, before)) = passes.split_last() else {
+            return Ok(());
+        };
+        if before.iter().any(|pass| !pass.headless) {
+            return Err("a run whose scores are asked for before its end".into());
+        }
+        let rows: Vec<_> = passes.iter().flat_map(|pass| pass.rows).collect();
+        self.run(&rows, !last.headless, true)?;
+        self.last = (!last.headless).then(|| last.rows.len() - 1);
+        Ok(())
     }
 
     fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
         if self.last != Some(row) {
             return Err(no_road("logits of a row that is not a step's last"));
         }
-        self.session.scores()
+        self.seat.scores()
     }
 
     /// A step of one row, which is every decode step of the one seat.
@@ -709,7 +888,7 @@ impl StepEngine for CudaNanoEngine {
         if (rows, self.last) != (1, Some(0)) {
             return Ok(None);
         }
-        Ok(Some(vec![self.session.greedy()?]))
+        Ok(Some(vec![self.seat.greedy()?]))
     }
 
     fn sampled_picks(
@@ -722,7 +901,7 @@ impl StepEngine for CudaNanoEngine {
         if self.last != Some(row as usize) {
             return Ok(None);
         }
-        Ok(Some(vec![self.session.sampled(params)?]))
+        Ok(Some(vec![self.seat.sampled(params)?]))
     }
 
     fn kv_e4m3(&self) -> bool {
@@ -739,16 +918,18 @@ impl StepEngine for CudaNanoEngine {
 
     /// The cache's planes in the whole granules that the seal took.
     fn pool_mapped_bytes(&self, _block_bytes: u64) -> u64 {
-        self.held.cache
+        self.held.iter().map(|held| held.cache).sum()
     }
 
+    /// Of a span, the placement of each stage names what its own card has free.
     fn card_free_now(&self) -> Option<u64> {
-        self.session.card().reported_free().ok()
+        let card = self.seat.card(0).filter(|_| self.held.len() == 1)?;
+        card.reported_free().ok()
     }
 
     /// The state the seat folds its positions into: a seat that has one is never rewound.
     fn snapshot_page_bytes(&self) -> u64 {
-        self.held.state
+        self.state()
     }
 
     fn snapshot_slot(&self, _slot: usize) -> Result<Vec<u8>, EngineError> {
@@ -773,11 +954,11 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn state_page_bytes(&self) -> u64 {
-        self.held.state
+        self.state()
     }
 
     fn one_budget_state_mapped(&self) -> u64 {
-        self.held.state
+        self.state()
     }
 
     /// The cache's planes end inside a granule each.
@@ -786,7 +967,7 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn seat_record_bytes(&self, _slot: usize) -> u64 {
-        self.held.state
+        self.state()
     }
 
     fn kv_image_bytes(&self, _blocks: usize) -> u64 {

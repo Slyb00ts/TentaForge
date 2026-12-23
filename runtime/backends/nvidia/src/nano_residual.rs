@@ -9,8 +9,8 @@ use super::super::products::{NanoTurn, ROW_AT, shortcut_at};
 use super::{Gains, MODEL, NanoOperators, Update, WIDTH};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::residual::{
-    EXPERT_WIDTH as LATENT, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES, nano_latent,
-    nano_latent_grid, nano_residual, nano_residual_grid,
+    EXPERT_WIDTH as LATENT, NANO_KEEP, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES,
+    nano_latent, nano_latent_grid, nano_residual, nano_residual_grid,
 };
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
@@ -24,7 +24,8 @@ const ROW: usize = 4 * WIDTH;
 const TURNS: usize = 73;
 const READS: usize = 101;
 const ROUTED: usize = 28;
-const STREAMS: usize = 3 * ROW;
+/// The bytes of one row's streams, which are all that crosses from a stage of a span to the next.
+pub(in crate::nano_arena) const STREAMS: usize = 3 * ROW;
 const CONSTANTS: usize = STREAMS + NANO_PACKET_BYTES;
 
 /// The streams and the reduction packet of one row, then the constants. A
@@ -49,13 +50,15 @@ struct Turn {
     reads: Vec<Pair>,
 }
 
-/// Every turn of one row in order. A routed layer reads its expert shortcut
-/// beside the attention input, before the attention update.
-fn turns() -> Option<Vec<Turn>> {
+/// Every turn of one row through `layers` in order. A routed layer reads its expert shortcut
+/// beside the attention input, before the attention update. Where the layers end before the model's do, the last turn
+/// writes the streams and leaves the read to the stage that runs the next layer.
+fn turns(layers: Range<usize>) -> Option<Vec<Turn>> {
     let mut turns = Vec::with_capacity(TURNS);
     let mut source = None;
     let mut write = None;
-    for id in 0..MODEL.layers {
+    let last = layers.end == MODEL.layers;
+    for id in layers {
         let (_, branch) = nemochonk_branches(id)?;
         let mut reads = vec![(Some(id), ["hc_attn_read.weight", "attn_norm.weight"])];
         if branch == 2 {
@@ -78,28 +81,22 @@ fn turns() -> Option<Vec<Turn>> {
             write = Some((Some(id), ["hc_ffn_mix.weight", "hc_ffn_write.weight"]));
         }
     }
+    let head = last.then_some((None, ["hc_head_read.weight", "output_norm.weight"]));
     turns.push(Turn {
         source,
         write,
-        reads: vec![(None, ["hc_head_read.weight", "output_norm.weight"])],
+        reads: head.into_iter().collect(),
     });
     Some(turns)
 }
 
-/// The parts of a decode row between its attentions over some of the layers, as turns, and the layer whose attention
-/// follows each. Every operator of these layers has the turn behind it here, and the first layer has the one in front too.
-/// A part behind an attention begins with the turn that takes its update. Layers that begin with an attention begin with a
-/// part of no turn.
-pub(super) fn parts(layers: &Range<usize>) -> Option<Vec<(Range<usize>, Option<usize>)>> {
-    let turns = turns()?;
-    let own = |turn: &Turn| match turn.source {
-        Some((id, _)) => layers.contains(&id),
-        None => layers.contains(&0),
-    };
-    let mut start = turns.iter().position(own)?;
-    let end = start + turns[start..].iter().take_while(|turn| own(turn)).count();
+/// The parts of a decode row between its attentions through `layers`, as places in [`turns`], and the layer whose
+/// attention follows each. A part behind an attention begins with the turn that takes its update.
+pub(super) fn parts(layers: Range<usize>) -> Option<Vec<(Range<usize>, Option<usize>)>> {
+    let turns = turns(layers)?;
     let mut parts = Vec::new();
-    for (index, turn) in turns.iter().enumerate().take(end).skip(start) {
+    let mut start = 0;
+    for (index, turn) in turns.iter().enumerate() {
         if let Some((id, false)) = turn.source
             && nemochonk_branches(id)?.0
         {
@@ -107,7 +104,7 @@ pub(super) fn parts(layers: &Range<usize>) -> Option<Vec<(Range<usize>, Option<u
             start = index;
         }
     }
-    parts.push((start..end, None));
+    parts.push((start..turns.len(), None));
     Some(parts)
 }
 
@@ -127,6 +124,8 @@ pub(super) struct Residual {
     turn: Arc<LoadedKernel>,
     latent: Arc<LoadedKernel>,
     work: DeviceBuffer,
+    /// Whether the last turn leaves the row of the head.
+    head: bool,
 }
 
 fn invalid() -> EngineError {
@@ -150,12 +149,16 @@ fn append(
 }
 
 impl Residual {
-    /// Copy every stream coefficient and gain that the turns use. The host
+    /// Copy every stream coefficient and gain that the turns through `layers` use. The host
     /// vectors were decoded and checked before.
-    pub(super) fn bind(work: DeviceBuffer, vectors: &Gains) -> Result<Self, EngineError> {
+    pub(super) fn bind(
+        work: DeviceBuffer,
+        vectors: &Gains,
+        layers: Range<usize>,
+    ) -> Result<Self, EngineError> {
         let mut constants = Vec::with_capacity(WORK - CONSTANTS);
         let mut steps = Vec::with_capacity(TURNS);
-        for turn in turns().ok_or_else(invalid)? {
+        for turn in turns(layers.clone()).ok_or_else(invalid)? {
             let write = CONSTANTS + constants.len();
             if let Some((layer, [mix, gain])) = turn.write {
                 append(&mut constants, vectors, layer, mix, 9)?;
@@ -178,7 +181,7 @@ impl Residual {
         }
         let mut gains = [None; MODEL.layers];
         for (id, slot) in gains.iter_mut().enumerate() {
-            if nemochonk_branches(id).ok_or_else(invalid)?.1 == 2 {
+            if layers.contains(&id) && nemochonk_branches(id).ok_or_else(invalid)?.1 == 2 {
                 *slot = Some(CONSTANTS + constants.len());
                 append(
                     &mut constants,
@@ -196,7 +199,10 @@ impl Residual {
                 )?;
             }
         }
-        if work.len() != WORK || CONSTANTS + constants.len() != WORK || steps.len() != TURNS {
+        // A stage of a span leaves the room of the other layers' constants unused.
+        let whole = layers == (0..MODEL.layers);
+        let full = CONSTANTS + constants.len() == WORK && steps.len() == TURNS;
+        if work.len() != WORK || CONSTANTS + constants.len() > WORK || whole != full {
             return Err(invalid());
         }
         let card = work.card();
@@ -217,6 +223,7 @@ impl Residual {
             turn,
             latent,
             work,
+            head: layers.end == MODEL.layers,
         })
     }
 
@@ -282,9 +289,37 @@ impl Residual {
 /// it. An error leaves the operators failed. The caller must invalidate the
 /// seat then.
 impl NanoOperators {
+    /// Take the token of one row, whose parts follow. A later stage of a span starts from the streams that the stage
+    /// before left, whatever the token is.
+    pub(super) fn open(&mut self, token: usize) -> Result<(), EngineError> {
+        if self.lookup.is_some() {
+            return self.look_up(token);
+        }
+        if self.failed {
+            return Err(invalid());
+        }
+        self.failed = true;
+        Ok(())
+    }
+
+    /// Queue the first operator inputs from streams that stand.
+    fn resume(&self, pass: NanoTurn) -> Result<(), EngineError> {
+        let row = self.products.rows(ROW_AT, pass)?;
+        self.queue_turn(0, pass, [&row; 2], NANO_KEEP)
+    }
+
+    /// The streams of a pass as a buffer, for the copies between the stages of a span. It must not outlive these
+    /// operators.
+    pub(super) fn pass_streams(&self, pass: NanoTurn) -> Result<DeviceBuffer, EngineError> {
+        match pass {
+            NanoTurn::Row => Ok(self.residual.work.alias(0, STREAMS)?),
+            NanoTurn::Block(tokens) => self.products.streams_alias(tokens),
+        }
+    }
+
     /// Queue one part of a decode row: the turn that its first operator waits for, then every operator with the turn
-    /// behind it, up to the next attention. The update that the first turn takes is the token's row or what the attention
-    /// before the part left. The launches are the same ones for every token and every position.
+    /// behind it, up to the next attention. The update that the first turn takes is the token's row, the streams of the
+    /// stage before or what the attention before the part left. The launches are the same ones for every token and every position.
     pub(super) fn queue_part(
         &mut self,
         part: &Range<usize>,
@@ -295,8 +330,13 @@ impl NanoOperators {
         for (index, source) in part.clone().zip(sources.ok_or_else(invalid)?) {
             let update = match source {
                 None => {
-                    let row = self.lookup.output.view(0, ROW)?;
-                    self.queue_turn(index, NanoTurn::Row, [&row; 2], 0)?;
+                    match &self.lookup {
+                        Some(lookup) => {
+                            let row = lookup.output.view(0, ROW)?;
+                            self.queue_turn(index, NanoTurn::Row, [&row; 2], 0)?;
+                        }
+                        None => self.resume(NanoTurn::Row)?,
+                    }
                     continue;
                 }
                 Some((id, true)) => self.queue_feed_forward(id)?,
@@ -325,10 +365,17 @@ impl NanoOperators {
 
     /// `open` for the consecutive tokens of a prompt block.
     pub(super) fn open_rows(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
-        self.look_up_rows(tokens)?;
         let pass = NanoTurn::Block(tokens.len());
-        let source = self.products.rows(ROW_AT, pass)?;
-        self.queue_turn(0, pass, [&source; 2], 0)?;
+        if self.lookup.is_some() {
+            self.look_up_rows(tokens)?;
+            let source = self.products.rows(ROW_AT, pass)?;
+            self.queue_turn(0, pass, [&source; 2], 0)?;
+        } else if self.failed {
+            return Err(invalid());
+        } else {
+            self.resume(pass)?;
+            self.failed = true;
+        }
         self.turn = Some((0, pass));
         Ok(())
     }
@@ -370,9 +417,20 @@ impl NanoOperators {
         Ok(())
     }
 
+    /// The rows of a pass whose turns are all queued.
+    fn ended(&mut self) -> Option<NanoTurn> {
+        let (turn, pass) = self.turn.take()?;
+        (turn + 1 == self.residual.steps.len()).then_some(pass)
+    }
+
     /// End the row behind its last part. Its scores stay on the coordinator for the picks, unwaited, and carry every
-    /// earlier nonfinite value. A row without scores is waited for and checked.
+    /// earlier nonfinite value. A row without scores is waited for and checked. A stage of a span before the last leaves
+    /// the streams, unwaited.
     pub(super) fn close(&mut self, scores: bool) -> Result<(), EngineError> {
+        if !self.residual.head {
+            self.failed = false;
+            return Ok(());
+        }
         if scores {
             self.score()?;
         } else {
@@ -384,10 +442,13 @@ impl NanoOperators {
 
     /// Wait for a prompt block, check its last row and leave the scores of that row as `close` does.
     pub(super) fn close_rows(&mut self, scores: bool) -> Result<(), EngineError> {
-        let tokens = match self.turn.take() {
-            Some((turn, NanoTurn::Block(tokens))) if turn == TURNS - 1 => tokens,
-            _ => return Err(invalid()),
+        let Some(NanoTurn::Block(tokens)) = self.ended() else {
+            return Err(invalid());
         };
+        if !self.residual.head {
+            self.failed = false;
+            return Ok(());
+        }
         let last = self.products.fetch_last(tokens)?;
         if scores {
             self.products.load(ROW_AT, &last)?;
@@ -399,7 +460,7 @@ impl NanoOperators {
 
     fn score(&mut self) -> Result<(), EngineError> {
         self.products.queue_scores()?;
-        self.picks.mask()
+        self.picks()?.mask()
     }
 }
 
@@ -427,10 +488,40 @@ mod tests {
         }
     }
 
+    fn whole() -> Vec<Turn> {
+        turns(0..MODEL.layers).unwrap()
+    }
+
+    /// The stages of a span take the turns of one card: the turn at a boundary is written by one stage and read by the
+    /// next.
+    #[test]
+    fn stages_split_a_turn_at_every_boundary() {
+        for ends in [&[1, 2, 40][..], &[13, 27, 40], &[10, 20, 30, 40]] {
+            let mut joined: Vec<Turn> = Vec::new();
+            let mut start = 0;
+            for &end in ends {
+                let mut stage = turns(start..end).unwrap().into_iter();
+                let first = stage.next().unwrap();
+                assert!(first.source.is_none() && first.write.is_none());
+                assert!(!first.reads.is_empty());
+                match joined.last_mut() {
+                    Some(last) => {
+                        assert!(last.reads.is_empty() && last.write.is_some());
+                        last.reads = first.reads;
+                    }
+                    None => joined.push(first),
+                }
+                joined.extend(stage);
+                start = end;
+            }
+            assert_eq!(joined, whole(), "{ends:?}");
+        }
+    }
+
     /// The constants and the operators in the order of the device pass.
     fn planned() -> Vec<Event> {
         let mut planned = Vec::new();
-        for turn in turns().unwrap() {
+        for turn in whole() {
             planned.extend(turn.source.map(Event::Operator));
             for (layer, keys) in turn.write.into_iter().chain(turn.reads) {
                 planned.extend(keys.map(|key| Event::Vector(layer, key)));
@@ -497,17 +588,16 @@ mod tests {
         assert_eq!(planned(), events.into_inner());
     }
 
-    /// The parts and the attentions between them are the turns in their order, however the layers are cut, and no part
-    /// holds an attention.
+    /// The parts and the attentions between them are the turns of a stage in their order, however the layers are cut, and
+    /// no part holds an attention.
     #[test]
     fn the_parts_of_a_row_are_its_turns_between_the_attentions() {
-        let turns = turns().unwrap();
         let sparse = |id: usize| nemochonk_branches(id).unwrap().0;
         for cuts in [vec![0, 40], vec![0, 14, 27, 40], (0..=40).collect()] {
-            let mut next = 0;
             for layers in cuts.windows(2).map(|cut| cut[0]..cut[1]) {
-                let parts = parts(&layers).unwrap();
-                let mut attention = None;
+                let turns = turns(layers.clone()).unwrap();
+                let parts = parts(layers.clone()).unwrap();
+                let (mut next, mut attention) = (0, None);
                 for (part, following) in &parts {
                     assert_eq!(part.start, next);
                     for (index, turn) in turns.iter().enumerate().take(part.end).skip(part.start) {
@@ -523,17 +613,16 @@ mod tests {
                     (next, attention) = (part.end, *following);
                 }
                 assert!(attention.is_none());
+                assert_eq!(next, turns.len());
                 let attentions = parts.iter().filter_map(|(_, id)| *id);
                 assert!(attentions.eq(layers.filter(|&id| sparse(id))));
             }
-            assert_eq!(next, TURNS);
         }
-        assert!(parts(&(40..41)).is_none());
     }
 
     #[test]
     fn the_work_holds_every_record_of_the_turns() {
-        let turns = turns().unwrap();
+        let turns = whole();
         assert_eq!(turns.len(), TURNS);
         assert_eq!(turns.iter().map(|t| t.reads.len()).sum::<usize>(), READS);
         assert!(turns.iter().all(|t| (1..=2).contains(&t.reads.len())));
@@ -584,7 +673,7 @@ mod tests {
 
     fn vectors(noise: &mut Noise) -> Gains {
         let mut gains = vec![std::collections::BTreeMap::new(); MODEL.layers + 1];
-        for turn in turns().unwrap() {
+        for turn in whole() {
             for (layer, keys) in turn.write.into_iter().chain(turn.reads) {
                 for key in keys {
                     gains[layer.unwrap_or(MODEL.layers)]
@@ -627,7 +716,7 @@ mod tests {
         } else {
             [[61_440; 2], [0; 2], [16_384; 2], [33_792, 49_152]]
         };
-        for (index, turn) in turns().unwrap().iter().enumerate() {
+        for (index, turn) in whole().iter().enumerate() {
             let place = places[index % 4];
             let updates = place.map(|at| {
                 let update = noise.row(tokens * WIDTH, 3.);
@@ -720,7 +809,8 @@ mod tests {
         let card = Driver::load().unwrap().open(0).unwrap();
         let mut noise = Noise(142);
         let gains = vectors(&mut noise);
-        let residual = Residual::bind(card.alloc(WORK).unwrap(), &gains).unwrap();
+        let work = card.alloc(WORK).unwrap();
+        let residual = Residual::bind(work, &gains, 0..MODEL.layers).unwrap();
         for tokens in [1, 2, 7, 64] {
             check_pass(&residual, &gains, &mut noise, tokens);
         }
@@ -734,7 +824,8 @@ mod tests {
         let card = Driver::load().unwrap().open(0).unwrap();
         let mut noise = Noise(7);
         let gains = vectors(&mut noise);
-        let residual = Residual::bind(card.alloc(WORK).unwrap(), &gains).unwrap();
+        let work = card.alloc(WORK).unwrap();
+        let residual = Residual::bind(work, &gains, 0..MODEL.layers).unwrap();
         let streams = residual.streams().unwrap();
         let scratch = card.alloc(shortcut_at(NanoTurn::Row) + ROW).unwrap();
         let row = scratch.view(ROW_AT, ROW).unwrap();

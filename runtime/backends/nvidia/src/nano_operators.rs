@@ -27,6 +27,7 @@ use recurrence::Recurrence;
 #[path = "nano_residual.rs"]
 mod residual;
 use residual::Residual;
+pub(super) use residual::STREAMS;
 
 #[path = "nano_picks.rs"]
 mod picks;
@@ -130,10 +131,12 @@ fn row_fits(row: &[f32]) -> bool {
 pub struct NanoOperators {
     weights: Arc<NanoArenas>,
     gains: Gains,
-    lookup: Lookup,
+    /// The embedding, on the card of the first layer.
+    lookup: Option<Lookup>,
     residual: Residual,
     recurrence: Recurrence,
-    picks: CardPicks,
+    /// The picks, on the card of the head.
+    picks: Option<CardPicks>,
     products: NanoFeedForward,
     experts: NanoExperts,
     turn: Option<(usize, NanoTurn)>,
@@ -156,9 +159,10 @@ fn vectors(
     left: &mut u64,
 ) -> Result<Gains, EngineError> {
     let mut gains = vec![BTreeMap::new(); MODEL.layers + 1];
+    let scope = weights.scope(m);
     for t in &m.tensors {
         let g = t.nano_row_geometry().map_err(error)?;
-        if !gain(g.rows, &t.name) {
+        if !gain(g.rows, &t.name) || !scope.holds(t.span, t.offset) {
             continue;
         }
         let (layer, key) = if let Some(rest) = t.name.strip_prefix("blk.") {
@@ -225,17 +229,29 @@ impl NanoOperators {
         let mut left = device.to_vec();
         let cards = weights.buffers.iter().zip(&mut left).enumerate();
         let tables = cards.map(|(rank, (buffer, left))| {
-            LaneTables::bind(buffer.card(), &tables::encodings(m, rank)?, left)
+            LaneTables::bind(
+                buffer.card(),
+                &tables::encodings(weights.scope(m), rank)?,
+                left,
+            )
         });
         let tables = tables.collect::<Result<Vec<_>, _>>()?;
         let (experts, mut left) = NanoExperts::bind(weights.clone(), m, &left, &tables)?;
         let recurrence = Recurrence::bind(&weights, m, &gains, &mut left[0])?;
-        let residual = Residual::bind(recurrence.residual_room()?, &gains)?;
-        let lookup = Lookup::bind(&weights, m, &mut left[0], &tables[0])?;
+        let residual = Residual::bind(recurrence.residual_room()?, &gains, weights.layers())?;
+        let lookup = if weights.part.first() {
+            Some(Lookup::bind(&weights, m, &mut left[0], &tables[0])?)
+        } else {
+            None
+        };
         let (products, remainder) = NanoFeedForward::bind(weights.clone(), m, left[0], &tables[0])?;
         left[0] = remainder;
-        debit(&mut left[0], picks::WORK)?;
-        let picks = CardPicks::bind(products.scores()?)?;
+        let picks = if weights.part.last() {
+            debit(&mut left[0], picks::WORK)?;
+            Some(CardPicks::bind(products.scores()?)?)
+        } else {
+            None
+        };
         Ok((
             Self {
                 weights,
@@ -254,10 +270,20 @@ impl NanoOperators {
         ))
     }
 
+    fn lookup(&self) -> Result<&Lookup, EngineError> {
+        let lookup = self.lookup.as_ref();
+        lookup.ok_or_else(|| "this Nano stage embeds no token".into())
+    }
+
+    fn picks(&self) -> Result<&CardPicks, EngineError> {
+        let picks = self.picks.as_ref();
+        picks.ok_or_else(|| "this Nano stage has no head".into())
+    }
+
     pub fn embedding(&mut self, token: usize) -> Result<[f32; WIDTH], EngineError> {
         self.look_up(token)?;
         let mut bytes = [0u8; WIDTH * 4];
-        self.lookup.output.view(0, 4 * WIDTH)?.read(&mut bytes)?;
+        self.lookup()?.output.view(0, 4 * WIDTH)?.read(&mut bytes)?;
         let out: [f32; WIDTH] =
             std::array::from_fn(|i| f32::from_le_bytes(bytes.as_chunks::<4>().0[i]));
         if !row_fits(&out) {
@@ -269,7 +295,7 @@ impl NanoOperators {
 
     /// Queue one lookup and leave its row on the coordinator.
     fn look_up(&mut self, token: usize) -> Result<(), EngineError> {
-        let l = &self.lookup;
+        let l = self.lookup()?;
         if self.failed || token >= l.rows {
             return Err("invalid Nano lookup".into());
         }
@@ -282,8 +308,9 @@ impl NanoOperators {
         let mut args = vec![Arg::View(&src), Arg::View(&dst)];
         let map = l.map.as_ref().map(LaneTable::view).transpose()?;
         args.extend(map.as_ref().map(Arg::View));
+        let queued = l.function.launch(&l.grid, &args, None).map_err(error);
         self.failed = true;
-        l.function.launch(&l.grid, &args, None).map_err(error)
+        queued
     }
 
     pub fn vector(&self, layer: Option<usize>, key: &str) -> Result<&[f32], EngineError> {
@@ -374,7 +401,7 @@ impl NanoOperators {
 impl Drop for NanoOperators {
     fn drop(&mut self) {
         // Scores may be queued and unread.
-        let _ = self.lookup.output.card().synchronize();
+        let _ = self.weights.buffers[0].card().synchronize();
     }
 }
 
@@ -383,12 +410,15 @@ mod context;
 #[path = "nano_session.rs"]
 mod session;
 pub use session::NanoSession;
+#[path = "nano_span.rs"]
+mod span;
+pub use span::NanoSpan;
 
 impl NanoOperators {
     /// `look_up` for the consecutive tokens of a prompt block. Their rows go to the start of the block
     /// scratch.
     fn look_up_rows(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
-        let l = &self.lookup;
+        let l = self.lookup()?;
         if self.failed
             || !self.products.admits(tokens.len())
             || tokens.iter().any(|&t| t as usize >= l.rows)
@@ -405,13 +435,13 @@ impl NanoOperators {
             places.push((src, self.products.block_row(i)?));
         }
         let map = l.map.as_ref().map(LaneTable::view).transpose()?;
-        self.failed = true;
-        for (src, dst) in &places {
+        let queued = places.iter().try_for_each(|(src, dst)| {
             let mut args = vec![Arg::View(src), Arg::View(dst)];
             args.extend(map.as_ref().map(Arg::View));
-            l.function.launch(&l.grid, &args, None).map_err(error)?;
-        }
-        Ok(())
+            l.function.launch(&l.grid, &args, None).map_err(error)
+        });
+        self.failed = true;
+        queued
     }
 
     /// Queue the router of a routed layer's block, whose rows are there before its attention operator. The host then

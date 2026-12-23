@@ -7,8 +7,8 @@ use super::{NanoRankLayout, refuse};
 use crate::TensorParallelResult;
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{
-    COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, LeafLedger, MAX_CHUNK_BYTES,
-    ResidentMetadata, ResidentMetadataContext, chunk_hash,
+    COMPONENT_CONSTANTS, COMPONENT_METADATA, COMPONENT_WEIGHTS, ExecutionManifest, LeafLedger,
+    MAX_CHUNK_BYTES, ResidentMetadata, ResidentMetadataContext, chunk_hash,
 };
 
 /// One private set of destinations. The allocating closure must bind its
@@ -35,6 +35,19 @@ impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUploa
         writer: W,
         allocate: impl FnOnce(&NanoRankLayout) -> Result<A, String>,
     ) -> TensorParallelResult<Self> {
+        let cut = |manifest: &ExecutionManifest| NanoRankLayout::new(manifest, limits);
+        Self::open_with(context, address, metadata, cut, writer, allocate)
+    }
+
+    /// [`Self::open`] over the layout that `cut` makes of the checked manifest.
+    pub fn open_with(
+        context: &ResidentMetadataContext<'_>,
+        address: &ContentHash,
+        metadata: &'a [u8],
+        cut: impl FnOnce(&ExecutionManifest) -> TensorParallelResult<NanoRankLayout>,
+        writer: W,
+        allocate: impl FnOnce(&NanoRankLayout) -> Result<A, String>,
+    ) -> TensorParallelResult<Self> {
         let manifest = context
             .manifest
             .ok_or_else(|| refuse("missing Nano manifest"))?;
@@ -46,7 +59,7 @@ impl<'a, A, W: FnMut(&mut A, usize, u64, &[u8]) -> Result<(), String>> NanoUploa
             return Err(refuse("wrong Nano content address"));
         }
         ResidentMetadata::decode(metadata, context).map_err(|e| refuse(&e.to_string()))?;
-        let layout = NanoRankLayout::new(manifest, limits)?;
+        let layout = cut(manifest)?;
         let [section] = manifest.sections.as_slice() else {
             return Err(refuse("invalid Nano section count"));
         };

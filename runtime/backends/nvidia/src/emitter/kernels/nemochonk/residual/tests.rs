@@ -26,22 +26,31 @@ fn latent_views(tokens: usize) -> [usize; 4] {
 fn residual_and_latent_views_are_exact() {
     for tokens in [1, 2, 63, MOST_TOKENS] {
         let grid = [tokens as u32, 1, 1];
-        for reads in [1, 2] {
+        for reads in 0..=2 {
             let views = residual_views(tokens, reads);
-            for terms in 0..=2 {
+            // No turn neither writes the streams nor reads them.
+            let (turns, never) = if reads == 0 {
+                (1..=2, [0, NANO_KEEP])
+            } else {
+                (0..=NANO_KEEP, [NANO_KEEP + 1, u32::MAX])
+            };
+            for terms in turns {
                 let shape = nano_residual_grid(views, terms, reads).unwrap();
                 assert_eq!([shape.grid, shape.block], [grid, [512, 1, 1]]);
                 for (i, &size) in views.iter().enumerate() {
-                    for wrong in [0, size - 1, size + 1, size + ROW, usize::MAX] {
+                    let below = size.wrapping_sub(1);
+                    for wrong in [0, below, size + 1, size + ROW, usize::MAX] {
                         let mut bad = views;
                         bad[i] = wrong;
-                        assert!(nano_residual_grid(bad, terms, reads).is_none());
+                        assert!(wrong == size || nano_residual_grid(bad, terms, reads).is_none());
                     }
                 }
             }
-            assert!(nano_residual_grid(views, 3, reads).is_none());
-            for wrong in [0, 3 - reads, 3, u32::MAX] {
-                assert!(nano_residual_grid(views, 1, wrong).is_none());
+            for terms in never {
+                assert!(nano_residual_grid(views, terms, reads).is_none());
+            }
+            for wrong in [0, 1, 2, 3, u32::MAX] {
+                assert!(wrong == reads || nano_residual_grid(views, 1, wrong).is_none());
             }
         }
         let views = latent_views(tokens);
@@ -509,6 +518,28 @@ fn a_residual_turn_has_the_schedules_bits() {
             if reads == 1 {
                 let kept = turn.memory.at(second, 4);
                 assert_eq!(kept, [0xaa; 4], "one read writes one row");
+            }
+            if terms == 0 {
+                continue;
+            }
+            // Two stages of a span share the turn: one writes the streams and the next reads them.
+            let mut stage = Turn::new(&old, [constants[0], &[]], places, [terms, 0]);
+            for (at, update) in [stage.args[1], stage.args[2]].into_iter().zip(&updates) {
+                stage.memory.write(at, update);
+            }
+            let left = stage.memory.row(stage.args[5], WIDTH);
+            stage.run(TARGETS[case % 3], backwards);
+            let handed = stage.memory.row(stage.args[0], expected.len());
+            assert_same(&handed, &expected, &format!("handed streams {case}"));
+            let after = stage.memory.row(stage.args[5], WIDTH);
+            assert_same(&after, &left, &format!("a turn without reads {case}"));
+            let mut stage = Turn::new(&handed, constants, places, [NANO_KEEP, reads]);
+            stage.run(TARGETS[case % 3], backwards);
+            let found = stage.memory.row(stage.args[0], expected.len());
+            assert_same(&found, &expected, &format!("kept streams {case}"));
+            for (at, row) in [stage.args[5], stage.args[6]].into_iter().zip(&rows) {
+                let found = stage.memory.row(at, row.len());
+                assert_same(&found, row, &format!("row of the next stage {case}"));
             }
         }
     }

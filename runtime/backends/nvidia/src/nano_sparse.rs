@@ -6,10 +6,13 @@
 
 use crate::driver::{CLASS_GRANULE, Card, DeviceBuffer, DeviceView};
 use crate::engine::EngineError;
+use std::ops::Range;
 use std::slice::from_ref;
 use std::sync::Arc;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
-use tenta_tensor_parallel::nemochonk::{seat_state, sparse_backing, target_sparse_row};
+use tenta_tensor_parallel::nemochonk::{
+    SparsePlanes, seat_state, sparse_backing, sparse_before, stage_backing, target_sparse_row,
+};
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, slice_positions};
 
 /// Normalize one row of the index in binary64: its mean and its variance are summed in the order of the row. The program
@@ -60,6 +63,23 @@ fn own_run(
     Ok((start, own))
 }
 
+/// The planes that each rank holds of the sparse layers among `layers`. Only a card that holds every position is cut by
+/// layers.
+pub(crate) fn planes(
+    layers: &Range<usize>,
+    ranks: usize,
+    capacity: usize,
+    precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+) -> Result<Vec<SparsePlanes>, EngineError> {
+    if ranks == 1 {
+        let one = stage_backing(capacity, layers, CLASS_GRANULE, precision);
+        return one.map(|p| vec![p]).map_err(|e| EngineError(e.to_string()));
+    }
+    let all = sparse_backing(capacity, 0, &vec![CLASS_GRANULE; ranks], precision, None);
+    let all = all.map_err(|e| EngineError(e.to_string()))?;
+    Ok(all.into_iter().map(|(target, _)| target).collect())
+}
+
 /// One rank of a single seat. The caller owns the visible prefix and must
 /// invalidate the group on a failed transfer before publishing any row.
 pub struct NanoSparse {
@@ -67,14 +87,16 @@ pub struct NanoSparse {
     ranks: usize,
     capacity: usize,
     stride: usize,
+    /// The plane rows of the sparse layers before those that the card holds.
+    before: usize,
     planes: Option<[DeviceBuffer; 3]>,
 }
 
 impl NanoSparse {
     pub fn allocate(
         card: &Arc<Card>,
-        rank: usize,
-        ranks: usize,
+        [rank, ranks]: [usize; 2],
+        layers: &Range<usize>,
         capacity: usize,
         precision: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
         free: u64,
@@ -86,9 +108,9 @@ impl NanoSparse {
             .ok_or_else(invalid)?
             .positions
             .next_multiple_of(GRID_BLOCK_POSITIONS);
-        let prices = sparse_backing(capacity, 0, &vec![CLASS_GRANULE; ranks], precision, None)
-            .map_err(|e| EngineError(e.to_string()))?;
-        let price = prices[rank].0;
+        let before = sparse_before(layers.start).map_err(|e| EngineError(e.to_string()))? * stride;
+        let prices = planes(layers, ranks, capacity, precision)?;
+        let price = *prices.get(rank).ok_or_else(invalid)?;
         let left = price.debit(free).map_err(|e| EngineError(e.to_string()))?;
         let planes = if stride == 0 {
             None
@@ -105,6 +127,7 @@ impl NanoSparse {
                 ranks,
                 capacity,
                 stride,
+                before,
                 planes,
             },
             left,
@@ -115,6 +138,12 @@ impl NanoSparse {
         self.planes
             .as_ref()
             .ok_or_else(|| EngineError("empty Nano sparse rank".into()))
+    }
+
+    /// Where a plane row of the whole target lies in the planes of the card.
+    fn held(&self, row: usize) -> Result<usize, EngineError> {
+        row.checked_sub(self.before)
+            .ok_or_else(|| EngineError("a Nano layer of another stage".into()))
     }
 
     pub fn store(&self, layer: usize, position: usize, row: &[u8; 640]) -> Result<(), EngineError> {
@@ -142,6 +171,7 @@ impl NanoSparse {
         if own.is_empty() {
             return Ok(());
         }
+        let start = self.held(start)?;
         let [k, v, index] = self.buffers()?;
         for (plane, from, width) in [(k, 0, 256), (v, 256, 256), (index, 512, 128)] {
             let mut bytes = Vec::with_capacity(own.len() * width);
@@ -183,6 +213,7 @@ impl NanoSparse {
         if count > self.stride {
             return Err(EngineError("Nano prefix exceeds slice".into()));
         }
+        let base = self.held(base)?;
         let [k, v, index] = self.buffers()?;
         Ok(Some([
             k.view(base * 256, count * 256)?,
@@ -369,7 +400,7 @@ mod tests {
             for rank in 0..ranks {
                 let make = || {
                     let free = 3 * CLASS_GRANULE;
-                    NanoSparse::allocate(&card, rank, ranks, 150, (&plan, &plan), free)
+                    NanoSparse::allocate(&card, [rank, ranks], &(0..40), 150, (&plan, &plan), free)
                         .unwrap()
                         .0
                 };
@@ -407,7 +438,8 @@ mod tests {
         let plan = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
             PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
         });
-        let make = |rank, free| NanoSparse::allocate(&card, rank, 4, 33, (&plan, &plan), free);
+        let make =
+            |rank, free| NanoSparse::allocate(&card, [rank, 4], &(0..40), 33, (&plan, &plan), free);
         let price = 3 * CLASS_GRANULE;
         assert!(make(0, price - 1).is_err());
         assert!(make(4, price).is_err());

@@ -2999,10 +2999,17 @@ pub(crate) const fn run_word(
 /// **The rows a lone prompt's chunk run fills on a span by layers** ([`run_word`]'s rule for a pipeline): NVIDIA's routed
 /// stream engine runs a run's wide passes as a wavefront over its stages (`tenta_schedule::pipeline::wavefront`), its
 /// fill and drain a stage's pass less than a pass a stage, so a run cut by the hold at two passes runs half its stages
-/// idle. Four wide passes of 2,048 rows a stage: a run of `stages · 4 · 2,048` tokens, held to the ABI's run bound. Zero on one
-/// card, a tensor group and every other backend.
-pub(crate) const fn span_run_word(backend: Backend, stages: usize) -> usize {
-    if backend.is_nvidia() && stages >= 2 {
+/// idle. Four wide passes of 2,048 rows a stage: a run of `stages · 4 · 2,048` tokens, held to the ABI's run bound.
+/// NemoChonk Nano's engine runs its passes the same way, but it has one seat: a request that arrives waits for the seat
+/// whatever the run, so its run is [`NVIDIA_NANO_SPAN_RUN`]. Zero on one card, a tensor group and every other backend.
+pub(crate) const fn span_run_word(
+    backend: Backend,
+    stages: usize,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> usize {
+    if backend.is_nvidia() && stages >= 2 && shape.gdp[0] != 0 {
+        NVIDIA_NANO_SPAN_RUN
+    } else if backend.is_nvidia() && stages >= 2 {
         let word = stages * NVIDIA_SPAN_PASSES_A_STAGE * NVIDIA_SPAN_PASS_ROWS;
         if word < tenta_serving::concurrent::CHUNK_RUN_MOST_TOKENS {
             word
@@ -3013,6 +3020,11 @@ pub(crate) const fn span_run_word(backend: Backend, stages: usize) -> usize {
         0
     }
 }
+
+/// The rows of NemoChonk Nano's chunk run on an NVIDIA span by layers. Cut at 24,576 rows on three RTX 3090s, a 32K
+/// prompt drained the stages once more, 0.4 of its 5.1 s (`evidence/TF-P02-142/nvidia-span-20261223.md`). A client that
+/// leaves is noticed between two runs, so the run is held to what the cards write in about ten seconds.
+const NVIDIA_NANO_SPAN_RUN: usize = 65_536;
 
 /// The wide passes a stage of an NVIDIA span by layers runs in one chunk run ([`span_run_word`]).
 const NVIDIA_SPAN_PASSES_A_STAGE: usize = 4;
@@ -3898,23 +3910,47 @@ pub(crate) const RELEASE_CACHE_ROWS: &[ReleaseCacheRow] = &[ReleaseCacheRow {
 ///   1.7 ms); the head of the last stage runs on the last chunk alone. Card 2's 11 layers (3 QSA) ran a pass in 109 to
 ///   130 ms, card 0's 11 (2 QSA) in 114 to 119 ms after a 19 to 31 ms wait for its rows
 ///   (`evidence/TF-P02-104/nvidia-qwen4-span-balance-sm86-20261216.md`).
-const SPAN_STAGE_COSTS: &[SpanCostRow] = &[SpanCostRow {
-    backend: "nvidia",
-    target: "sm86",
-    engine: SpanEngine::RoutedStream,
-    costs: tenta_serving::stages::StageCosts {
-        recurrent: 9_400,
-        cached: 14_800,
-        first: 24_700,
-        last: 0,
+/// - `nvidia`, `sm86`, NemoChonk Nano: microseconds of a 2,048-row prompt pass in the second half of an 8K prompt on three
+///   3090s at 250 W (the host's clock around each layer of a stage's thread, split 13/13/14): a GDP layer 5,100 and a
+///   sparse layer 18,500 beside what a GiB of the layer's weights adds, 8,200 (its experts; a layer without them holds
+///   0.06 GiB, one with them 1.69), the first stage 12,900 (5,700 to embed and upload the pass, and 3,600 more than its
+///   weights say for each of its two dense feed-forwards) and the last 7,900 (its two dense feed-forwards and the
+///   streams' last read). Its stages ran an 8K prompt's passes of 1,024 rows in 133 to 138, 134 to 139 and 126 to
+///   129 ms (`evidence/TF-P02-142/nvidia-span-20261223.md`).
+const SPAN_STAGE_COSTS: &[SpanCostRow] = &[
+    SpanCostRow {
+        backend: "nvidia",
+        target: "sm86",
+        engine: SpanEngine::RoutedStream,
+        costs: tenta_serving::stages::StageCosts {
+            recurrent: 9_400,
+            cached: 14_800,
+            per_gib: 0,
+            first: 24_700,
+            last: 0,
+        },
     },
-}];
+    SpanCostRow {
+        backend: "nvidia",
+        target: "sm86",
+        engine: SpanEngine::Nano,
+        costs: tenta_serving::stages::StageCosts {
+            recurrent: 5_100,
+            cached: 18_500,
+            per_gib: 8_200,
+            first: 12_900,
+            last: 7_900,
+        },
+    },
+];
 
 /// The engine a row of [`SPAN_STAGE_COSTS`] names, as the model's shape tells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpanEngine {
     /// A routed stream (`ModelShapeRepr::stream`, Qwen4-35B-A3B).
     RoutedStream,
+    /// NemoChonk Nano (`ModelShapeRepr::gdp`).
+    Nano,
 }
 
 /// One row of [`SPAN_STAGE_COSTS`].
@@ -3937,7 +3973,13 @@ pub(crate) fn span_costs_in(
     shape: &tenta_serving::plugin::ModelShapeRepr,
     rows: &[SpanCostRow],
 ) -> Option<tenta_serving::stages::StageCosts> {
-    let engine = (shape.stream.stream_present != 0).then_some(SpanEngine::RoutedStream)?;
+    let engine = if shape.stream.stream_present != 0 {
+        SpanEngine::RoutedStream
+    } else if shape.gdp != [0; 4] {
+        SpanEngine::Nano
+    } else {
+        return None;
+    };
     rows.iter()
         .find(|row| row.backend == backend && row.target == target && row.engine == engine)
         .map(|row| row.costs)
@@ -9573,24 +9615,36 @@ mod pass_rules_tests {
 
     /// **An NVIDIA span by layers runs four wide passes a stage in one chunk run** (2026-12-16): the wavefront's fill and
     /// drain cost a pass a stage less one, so the run carries `stages · 4` passes of 2,048 rows, within the ABI's run
-    /// bound; one card, a tensor group (a stage count of one) and every other backend state none.
+    /// bound; NemoChonk Nano, whose one seat nobody waits beside, 65,536 rows; one card, a tensor group (a stage count of
+    /// one) and every other backend state none.
     ///
-    /// **Mutation caught:** a word for one stage, for AMD or the CPU, past the run bound, or not four passes a stage.
+    /// **Mutation caught:** a word for one stage, for AMD or the CPU, past the run bound, not four passes a stage, or
+    /// Nano's run cut like the stream engine's.
     #[test]
     fn an_nvidia_span_runs_four_passes_a_stage() {
+        let stream = qwen38_27b();
+        let mut nano = stream;
+        nano.gdp = [1; 4];
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {
-            assert_eq!(span_run_word(Backend::Nvidia, 1), 0);
-            assert_eq!(span_run_word(Backend::Nvidia, 2), 16_384);
-            assert_eq!(span_run_word(Backend::Nvidia, 4), 32_768);
+            let most = tenta_serving::concurrent::CHUNK_RUN_MOST_TOKENS;
+            for stages in [2, 3, 4] {
+                assert_eq!(span_run_word(Backend::Nvidia, stages, &nano), 65_536);
+            }
+            assert_eq!(span_run_word(Backend::Nvidia, 1, &nano), 0);
+            assert_eq!(span_run_word(Backend::Nvidia, 1, &stream), 0);
+            assert_eq!(span_run_word(Backend::Nvidia, 2, &stream), 16_384);
+            assert_eq!(span_run_word(Backend::Nvidia, 4, &stream), 32_768);
             assert_eq!(
-                span_run_word(Backend::Nvidia, 32),
-                tenta_serving::concurrent::CHUNK_RUN_MOST_TOKENS.min(32 * 4 * 2_048)
+                span_run_word(Backend::Nvidia, 32, &stream),
+                most.min(32 * 4 * 2_048)
             );
         }
         for stages in [1, 2, 4] {
-            assert_eq!(span_run_word(Backend::Amd, stages), 0);
-            assert_eq!(span_run_word(Backend::Cpu, stages), 0);
+            for shape in [&stream, &nano] {
+                assert_eq!(span_run_word(Backend::Amd, stages, shape), 0);
+                assert_eq!(span_run_word(Backend::Cpu, stages, shape), 0);
+            }
         }
     }
 
@@ -10882,9 +10936,9 @@ pub(crate) mod release_classes {
     }
 
     /// **A span's stage costs are a row's of its backend, target and engine** (`SPAN_STAGE_COSTS`): NVIDIA's routed stream
-    /// on sm_86 has one, the first stage paying its embedding beside its layers; another target, another backend or a
-    /// shape without a stream has none (the pool's split). **Mutation caught:** the target or the engine left out of the
-    /// key.
+    /// on sm_86 has one, the first stage paying its embedding beside its layers, and NemoChonk Nano its own, whose experts'
+    /// weights cost too; another target, another backend or a shape of neither engine has none (the pool's split).
+    /// **Mutation caught:** the target or the engine left out of the key.
     #[test]
     fn a_spans_stage_costs_are_its_backend_target_and_engines_row() {
         use super::{SPAN_STAGE_COSTS as ROWS, span_costs_in as costs};
@@ -10898,6 +10952,11 @@ pub(crate) mod release_classes {
         assert!(costs("amd", "sm86", &stream, ROWS).is_none());
         let plain = super::drafter_sizing_tests::qwen38_27b();
         assert!(costs("nvidia", "sm86", &plain, ROWS).is_none());
+        let mut nano = plain;
+        nano.gdp = [1; 4];
+        let own = costs("nvidia", "sm86", &nano, ROWS).expect("the 3090's row of Nano");
+        assert!(own != row && own.per_gib > 0 && own.cached > own.recurrent);
+        assert!(costs("nvidia", "sm121a", &nano, ROWS).is_none());
     }
 
     /// **A release's declared FP8 cache is a listed row's default alone** (ADR-0050 amendment of 2026-12-16,

@@ -2816,9 +2816,10 @@ impl ResidentServing {
                 chunk_run,
             },
         );
-        rules.run_word = rules
-            .run_word
-            .max(crate::backend::span_run_word(chosen, stages));
+        rules.run_word =
+            rules
+                .run_word
+                .max(crate::backend::span_run_word(chosen, stages, &model_shape));
         if let Ok(mut executor) = executor.try_borrow_mut() {
             executor.set_pass_rules(&rules);
             // `W` of a pool of rings: the rows of one seat's prompt word, the chunk the configuration cuts and the

@@ -159,12 +159,14 @@ pub fn stage_split(
 }
 
 /// **What a stage of a span pays a prompt pass**, from the backend's measured row: each layer that keeps no key/value
-/// cache (`recurrent`), each that does (`cached`), and what the first and the last stage pay beside their layers (the
-/// first stage's embedding and its upload, the last's head). One unit throughout (a row's microseconds a pass).
+/// cache (`recurrent`), each that does (`cached`), what a GiB of a layer's weights adds to either (`per_gib`, for a model
+/// whose layers do not all hold experts), and what the first and the last stage pay beside their layers (the first
+/// stage's embedding and its upload, the last's head). One unit throughout (a row's microseconds a pass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageCosts {
     pub recurrent: u64,
     pub cached: u64,
+    pub per_gib: u64,
     pub first: u64,
     pub last: u64,
 }
@@ -176,11 +178,13 @@ impl StageCosts {
         layers
             .iter()
             .map(|layer| {
-                if layer.cached {
+                let own = if layer.cached {
                     self.cached
                 } else {
                     self.recurrent
-                }
+                };
+                let weighed = u128::from(self.per_gib) * u128::from(layer.weight_bytes);
+                own.saturating_add(u64::try_from(weighed >> 30).unwrap_or(u64::MAX))
             })
             .collect()
     }
@@ -351,25 +355,25 @@ pub fn declared_split(boundaries: &[u32], layers: usize, devices: usize) -> io::
 /// group 23). A weights tensor belongs to the layer its name numbers (`blk.N.` or `layers.N.`);
 /// every other weights tensor is the tail: the head (`output.weight`), the embedding
 /// (`token_embd.weight`) and the rest, which every stage keeps ([`StageTail`]). A layer caches when
-/// the shape says it attends.
+/// the shape says it attends. NemoChonk Nano's sparse layers stand in no period, so they are its own schedule's.
 ///
 /// # Errors
 ///
-/// A manifest that does not decode, or a layer the names do not cover.
+/// A manifest that does not decode, a layer the names do not cover, or a GDP shape that is not Nano's.
 pub fn stage_layers_of_manifest(
     manifest: &[u8],
     shape: &tenta_device::plugin::repr::ModelShapeRepr,
 ) -> io::Result<(Vec<StageLayer>, StageTail)> {
     let decoded = tenta_execution_artifact::ExecutionManifest::decode(manifest)
         .map_err(|error| io::Error::other(format!("the manifest: {error}")))?;
-    if shape.gdp != [0; 4] || decoded.schedule_class == 7 {
-        return Err(io::Error::other("GDP requires a dedicated stage schedule"));
+    let nano = decoded.schedule_class == 7;
+    let of_nano = *shape == tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano();
+    if (nano || shape.gdp != [0; 4]) && !(nano && of_nano) {
+        return Err(io::Error::other("GDP requires Nano's own stage schedule"));
     }
     layer_ledger(&decoded, shape)
 }
 
-// Nano has no pipeline split. Only an authenticated tensor pair may use
-// its nonperiodic layer ledger to price the declared group.
 fn layer_ledger(
     decoded: &tenta_execution_artifact::ExecutionManifest,
     shape: &tenta_device::plugin::repr::ModelShapeRepr,
@@ -391,7 +395,8 @@ fn layer_ledger(
         })
         .collect();
     let mut tail = StageTail {
-        embedding_on_last: shape.recurrence_present != 0,
+        // (a hybrid's drafter gathers from the last stage's copy; Nano's gathers nothing there)
+        embedding_on_last: shape.recurrence_present != 0 && nano.is_none(),
         ..StageTail::default()
     };
     for tensor in decoded
@@ -757,11 +762,12 @@ pub fn span_model(
     let nano = decoded.schedule_class == 7;
     if nano || shape.gdp != [0; 4] {
         use tenta_tensor_parallel::partition::AttentionLayout;
+        // no group is a span by layers
         if !nano
             || *shape != tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano()
             || !matches!(
                 groups,
-                [GroupFigures {
+                [] | [GroupFigures {
                     weights: 1..,
                     layout: AttentionLayout::Grid {
                         key_groups: 1,
@@ -771,7 +777,7 @@ pub fn span_model(
             )
         {
             return Err(io::Error::other(
-                "GDP requires the Nano tensor pair and its grid",
+                "GDP requires the Nano tensor pair and its grid, or a span by layers",
             ));
         }
     }
@@ -793,7 +799,7 @@ pub fn span_model(
         },
     };
     let served = if nano {
-        2
+        1 + groups.len()
     } else {
         served_tensor_degree(decoded.schedule_class)
     };
@@ -1399,8 +1405,11 @@ mod tests {
         let plan = |shape: &tenta_device::plugin::repr::ModelShapeRepr, groups: &[GroupFigures]| {
             span_model(&manifest, shape, 4096, 16, 1024, groups)
         };
-        assert!(stage_layers_of_manifest(&manifest, &shape).is_err());
-        assert!(plan(&shape, &[]).is_err());
+        let (layers, tail) = stage_layers_of_manifest(&manifest, &shape).unwrap();
+        assert_eq!(layers.iter().filter(|layer| layer.cached).count(), 8);
+        assert!(layers[36].cached && !layers[39].cached);
+        assert_eq!(stage_weights(&layers, &tail, &(0..10)), (10 * 512, 2));
+        assert_eq!(plan(&shape, &[]).unwrap().served_degree, 1);
         assert!(plan(&shape, &[GroupFigures::UNSPLIT_DEGREE]).is_err());
         assert!(plan(&shape, &[pair, pair]).is_err());
         assert!(
@@ -2608,6 +2617,7 @@ mod tests {
         let costs = StageCosts {
             recurrent: 10,
             cached: 10,
+            per_gib: 0,
             first: 25,
             last: 0,
         };
@@ -2638,6 +2648,14 @@ mod tests {
         assert_eq!(costs.slowest(&layers, &[3, 8]), Some(55));
         assert_eq!(costs.slowest(&layers, &[4, 8]), Some(65));
         assert_eq!(costs.slowest(&layers, &[2, 9]), None);
+        // a layer's weights add to its own figure, a part of a GiB its part
+        let weighed = StageCosts {
+            per_gib: 8,
+            ..costs
+        };
+        let mut light = layers[..2].to_vec();
+        light[1].weight_bytes = 1 << 29;
+        assert_eq!(weighed.of_layers(&light), [18, 14]);
     }
 
     /// **A stage charges each cached layer's two pool arenas a granule of rounding** (2026-11-14, as a

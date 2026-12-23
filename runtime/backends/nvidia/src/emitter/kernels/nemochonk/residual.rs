@@ -30,6 +30,8 @@ pub const NANO_WRITE_BYTES: usize = 48;
 /// token come before the first peer row.
 pub const NANO_PACKET_HEAD: usize = 80;
 pub const NANO_PACKET_BYTES: usize = NANO_PACKET_HEAD + 10 * 4 * LATENT as usize;
+/// The terms of a turn that takes no update: the streams stand as another card left them.
+pub const NANO_KEEP: u32 = 3;
 /// A row index from here on counts the coordinator's own expert rows.
 pub const NANO_LOCAL_ROW: u32 = 1 << 16;
 const _: () = assert!(10 * MOST_TOKENS <= NANO_LOCAL_ROW as usize);
@@ -60,7 +62,13 @@ pub fn nano_residual_grid(bytes: [usize; 7], terms: u32, reads: u32) -> Option<L
         rows,
         rows,
     ];
-    (terms <= 2 && (1..=2).contains(&reads) && bytes == needs).then_some(shape)
+    // A turn without reads ends a stage of a span, and one that keeps its streams begins the next.
+    let turns = match reads {
+        0 => (1..=2).contains(&terms),
+        1 | 2 => terms <= NANO_KEEP,
+        _ => false,
+    };
+    (turns && bytes == needs).then_some(shape)
 }
 
 /// Apply one operator update to the three residual streams of every token and
@@ -68,8 +76,9 @@ pub fn nano_residual_grid(bytes: [usize; 7], terms: u32, reads: u32) -> Option<L
 /// [tokens,3,3072] and the updates and rows as [tokens,3072]. The records are
 /// the same for every token. No terms start a token: every stream becomes the
 /// update. One term writes the update and two terms write the sum
-/// of both updates, as `write_streams` of tenta-schedule does. Each of the one
-/// or two reads then combines the new streams, normalizes and applies its
+/// of both updates, as `write_streams` of tenta-schedule does. [`NANO_KEEP`]
+/// writes nothing and takes the streams as they stand. Each of the up to
+/// two reads then combines the new streams, normalizes and applies its
 /// gain, as `read_streams` does. Every product, every sum and the serial
 /// energy sum follow the host in FP32, so finite rows are the host's bits.
 /// A read that the host would refuse leaves a NaN in the streams. It stays
@@ -101,7 +110,8 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
     let reads = k.ld_param("reads")?;
     let [lane, token] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [shared, own, line, gains] = std::array::from_fn(|_| k.reg(RegClass::B64));
-    let [test, single, good, none, both, leads] = std::array::from_fn(|_| k.reg(RegClass::Pred));
+    let [test, single, good, none, both, leads, keeps, reading] =
+        std::array::from_fn(|_| k.reg(RegClass::Pred));
     let [part, scale] = std::array::from_fn(|_| k.reg(RegClass::F32));
     let mix: [Reg; 12] = std::array::from_fn(|_| k.reg(RegClass::F32));
     // Six columns a lane, 512 apart. No lane reads another lane's column.
@@ -127,21 +137,24 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mad.wide.u32 {p}, {lane}, 4, {p};"));
     }
     k.line(format!("setp.eq.u32 {none}, {terms}, 0;"));
-    k.line(format!("setp.gt.u32 {both}, {terms}, 1;"));
+    k.line(format!("setp.eq.u32 {both}, {terms}, 2;"));
+    k.line(format!("setp.eq.u32 {keeps}, {terms}, {NANO_KEEP};"));
+    k.line(format!("setp.ne.u32 {reading}, {reads}, 0;"));
     k.line(format!("setp.lt.u32 {single}, {reads}, 2;"));
     // Every load goes out before the first of them is waited for: a lone row is mostly the memory's latency.
     let load = |k: &mut KernelBuilder, guard: &str, to: Reg, from: Reg, at: usize| {
         k.line(format!("{guard}ld.global.f32 {to}, [{from}+{at}];"));
     };
-    let [some, two, pair] = [
+    let [some, two, one, pair] = [
         format!("@!{none} "),
         format!("@{both} "),
+        format!("@{reading} "),
         format!("@!{single} "),
     ];
     for (i, &c) in mix.iter().enumerate() {
         load(&mut k, &some, c, write, 4 * i);
     }
-    for (r, guard) in ["", &pair].into_iter().enumerate() {
+    for (r, guard) in [&one, &pair].into_iter().enumerate() {
         let from = NANO_READ_BYTES * r;
         for (s, &c) in weights[r].iter().enumerate() {
             load(&mut k, guard, c, read, from + 4 * s);
@@ -164,6 +177,7 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
         }
     }
     k.line(format!("@{none} bra read_streams;"));
+    k.line(format!("@{keeps} bra keep_streams;"));
     for (d, value) in delta.iter().zip(second) {
         k.line(format!("@{both} add.rn.f32 {d}, {d}, {value};"));
     }
@@ -184,6 +198,7 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
             }
         }
     }
+    k.line(format!("@!{reading} bra store_streams;"));
     k.label("read_streams")?;
     for (r, (columns, weights)) in rows.iter().zip(weights).enumerate() {
         if r == 1 {
@@ -230,6 +245,7 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
         HIDDEN,
     )?;
     // The other warps store the streams in the meantime.
+    k.label("store_streams")?;
     for (s, stream) in next.iter().enumerate() {
         for (i, v) in stream.iter().enumerate() {
             k.line(format!(
@@ -238,6 +254,7 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
             ));
         }
     }
+    k.line(format!("@!{reading} bra left_streams;"));
     k.line("bar.sync 0;");
     k.line(format!("setp.eq.u32 {good}, {lane}, {lane};"));
     for (r, (columns, out)) in rows.iter().zip([row, kept]).enumerate() {
@@ -256,7 +273,13 @@ pub fn nano_residual(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("check_rows")?;
     k.line(format!("mov.f32 {part}, 0f7fc00000;"));
     k.line(format!("@!{good} st.global.f32 [{streams}], {part};"));
+    k.label("left_streams")?;
     k.line("ret;");
+    k.label("keep_streams")?;
+    for (out, cell) in next.iter().flatten().zip(cells.iter().flatten()) {
+        k.line(format!("mov.f32 {out}, {cell};"));
+    }
+    k.line("bra read_streams;");
     k.finish()
 }
 

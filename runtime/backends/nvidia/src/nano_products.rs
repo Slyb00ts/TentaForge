@@ -516,8 +516,9 @@ impl NanoFeedForward {
             }
             Ok(Matrices { list, merged })
         };
-        let layers = tenta_core_types::ModelShape::nemochonk_nano().layers;
-        for id in 0..=layers {
+        let layers = super::every_layer().end;
+        let head = arenas.part.last().then_some(layers);
+        for id in arenas.layers().chain(head) {
             let mut add = |role: Projection, names: &[&str]| -> Result<(), EngineError> {
                 let mut matrices = Vec::new();
                 let mut count = 0usize;
@@ -1046,6 +1047,11 @@ impl NanoFeedForward {
         Group::resolve(matrices, arena, &self.scratch, ROW_AT, EXPANDED_AT)?.submit()?;
         self.failed = false;
         Ok([SHARED_OUT, EXPANDED_AT])
+    }
+
+    /// Wait for the queued blocks and refuse a pass that met an activation with no finite magnitude.
+    pub(super) fn check(&self) -> Result<(), EngineError> {
+        self.block.coding.as_ref().map_or(Ok(()), RowCoding::check)
     }
 
     /// Where [`Self::queue_scores`] leaves its row, as a buffer that must not outlive this one.

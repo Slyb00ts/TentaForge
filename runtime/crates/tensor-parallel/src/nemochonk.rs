@@ -106,6 +106,8 @@ pub fn seat_state(positions: usize, ranks: usize) -> TensorParallelResult<Vec<Na
 /// number of devices storing experts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NanoGdpLayout {
+    /// The GDP layers of the model before the first of these.
+    before: usize,
     layers: usize,
     matrix_stride: usize,
     history_stride: usize,
@@ -128,12 +130,31 @@ impl NanoGdpLayout {
                         .ok_or_else(|| refuse("invalid Nano GDP allocation size"))
                 };
                 Ok(Self {
+                    before: 0,
                     layers,
                     matrix_stride: stride(rank.matrix_elements)?,
                     history_stride: stride(rank.history_elements)?,
                 })
             })
             .collect()
+    }
+
+    /// The image of one stage of a span by layers: the GDP layers among `layers` of the model.
+    ///
+    /// # Errors
+    /// Layers outside the model or without a GDP layer among them.
+    pub fn stage(&self, layers: &Range<usize>) -> TensorParallelResult<Self> {
+        let recurrent = |end: usize| Ok::<_, TensorParallelError>(end - sparse_before(end)?);
+        let before = recurrent(layers.start)?;
+        let count = recurrent(layers.end)?.saturating_sub(before);
+        if count == 0 {
+            return Err(refuse("a Nano stage without a recurrent layer"));
+        }
+        Ok(Self {
+            before,
+            layers: count,
+            ..self.clone()
+        })
     }
 
     /// Matrix and history allocation lengths in bytes before driver rounding.
@@ -154,7 +175,10 @@ impl NanoGdpLayout {
         if layer >= shape.layers || schedule.attends(layer) {
             return Err(refuse("no GDP state for this Nano layer"));
         }
-        let index = layer - schedule.attention_layers(layer);
+        let index = (layer - schedule.attention_layers(layer))
+            .checked_sub(self.before)
+            .filter(|&index| index < self.layers)
+            .ok_or_else(|| refuse("this rank holds no GDP state for the Nano layer"))?;
         Ok([self.matrix_stride, self.history_stride]
             .map(|stride| index * stride..(index + 1) * stride))
     }
@@ -249,6 +273,48 @@ fn cache_roles(
         }
     }
     Ok(())
+}
+
+/// The sparse layers of the target before layer `end`.
+///
+/// # Errors
+/// A layer past the model.
+pub fn sparse_before(end: usize) -> TensorParallelResult<usize> {
+    let shape = tenta_core_types::ModelShape::nemochonk_nano();
+    let schedule = shape
+        .recurrence
+        .ok_or_else(|| refuse("missing Nano recurrence"))?;
+    if end > shape.layers {
+        return Err(refuse("a layer past the Nano model"));
+    }
+    Ok(schedule.attention_layers(end))
+}
+
+/// The planes of [`sparse_backing`] that one rank holds of the sparse layers among `layers`, a stage of a span. The
+/// rank holds every position, and its first plane row is the first position of the first of those layers.
+///
+/// # Errors
+/// Layers without a sparse one among them, or as [`sparse_backing`].
+pub fn stage_backing(
+    window: usize,
+    layers: &Range<usize>,
+    granule: u64,
+    target: (&[PrecisionRoleRepr], &[PrecisionRoleRepr]),
+) -> TensorParallelResult<SparsePlanes> {
+    let count = sparse_before(layers.end)?.saturating_sub(sparse_before(layers.start)?);
+    if count == 0 {
+        return Err(refuse("a Nano stage without a sparse layer"));
+    }
+    cache_roles(
+        target.0,
+        target.1,
+        tenta_core_types::encoding_code::PLAN_FP8_E4M3,
+    )?;
+    if window == 0 || window > WINDOW || !granule.is_power_of_two() {
+        return Err(refuse("invalid Nano sparse geometry"));
+    }
+    let rows = window.next_multiple_of(GRID_BLOCK_POSITIONS) * count;
+    SparsePlanes::new(rows, false, granule)
 }
 
 /// Price one seat including the caller's reserved speculative positions.
@@ -686,6 +752,51 @@ mod tests {
         for ranks in [0, 7, usize::MAX] {
             assert!(NanoGdpLayout::for_ranks(ranks).is_err());
         }
+    }
+
+    /// The images and the planes of a span's stages are the whole seat's, cut between its layers.
+    #[test]
+    fn stages_divide_the_state_of_one_seat() {
+        let whole = NanoGdpLayout::for_ranks(1).unwrap().remove(0);
+        assert_eq!(whole.stage(&(0..40)).unwrap(), whole);
+        let request = cache_request(tenta_core_types::encoding_code::PLAN_FP8_E4M3);
+        let plan = (&request[..], &request[..]);
+        let planes = |layers: Range<usize>| stage_backing(100, &layers, 1, plan);
+        let all = sparse_backing(100, 0, &[1], plan, None).unwrap()[0].0;
+        assert_eq!(planes(0..40).unwrap(), all);
+        for ends in [[9, 20, 31, 40], [4, 8, 24, 40]] {
+            let mut start = 0;
+            let (mut lengths, mut keys) = ([0; 2], 0);
+            for end in ends {
+                let stage = whole.stage(&(start..end)).unwrap();
+                let mut at = [0; 2];
+                for layer in 0..40 {
+                    let sparse = sparse_before(layer + 1).unwrap() > sparse_before(layer).unwrap();
+                    let ranges = stage.ranges(layer);
+                    if sparse || !(start..end).contains(&layer) {
+                        assert!(ranges.is_err(), "layer {layer} of {start}..{end}");
+                        continue;
+                    }
+                    let ranges = ranges.unwrap();
+                    assert_eq!([ranges[0].start, ranges[1].start], at);
+                    at = [ranges[0].end, ranges[1].end];
+                }
+                assert_eq!(at, stage.lengths());
+                for (sum, bytes) in lengths.iter_mut().zip(at) {
+                    *sum += bytes;
+                }
+                keys += planes(start..end).unwrap().keys;
+                start = end;
+            }
+            assert_eq!((lengths, keys), (whole.lengths(), all.keys));
+        }
+        for layers in [3..4, 5..5, 38..41] {
+            assert!(whole.stage(&layers).is_err(), "{layers:?}");
+        }
+        for layers in [4..7, 8..12, 38..41] {
+            assert!(planes(layers.clone()).is_err(), "{layers:?}");
+        }
+        assert!(planes(0..4).is_ok());
     }
 
     fn cache_request(code: u32) -> [PrecisionRoleRepr; 2] {

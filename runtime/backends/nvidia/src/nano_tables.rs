@@ -1,20 +1,19 @@
 // =============================================================================
 // File: nano_tables.rs
 // Description: The lane tables of Nano's indexed matrices, one allocation a card.
-// Example: let tables = LaneTables::bind(card, encodings(manifest, rank)?, &mut left)?;
+// Example: let tables = LaneTables::bind(card, encodings(scope, rank)?, &mut left)?;
 // =============================================================================
 
 //! A table is a few KiB and an allocation of its own is priced at a whole granule, so a card holds the tables of all of its
 //! matrices in one. Matrices of one encoding share a table whatever they belong to.
 
-use super::{error, operators};
+use super::{NanoScope, error, operators};
 use crate::driver::{CLASS_GRANULE, Card, DeviceBuffer, DeviceView};
 use crate::emitter::kernels::nano_product::product_table;
 use crate::engine::EngineError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
-use tenta_execution_artifact::ExecutionManifest;
 
 /// Where a table may start. No program reads more of one at once.
 const ALIGN: usize = 256;
@@ -39,14 +38,14 @@ impl LaneTable {
 /// The tables of a card by encoding.
 pub(super) struct LaneTables(BTreeMap<u32, LaneTable>);
 
-/// The encodings whose tables the card of `rank` reads. The first one owns every matrix but the experts, and its word table
-/// takes one for `Q4_K` alone.
-pub(super) fn encodings(
-    manifest: &ExecutionManifest,
-    rank: usize,
-) -> Result<BTreeSet<u32>, EngineError> {
+/// The encodings whose tables the card of `rank` reads for the layers of its part. The first one owns every matrix but the
+/// experts, and its word table takes one for `Q4_K` alone.
+pub(super) fn encodings(scope: NanoScope<'_>, rank: usize) -> Result<BTreeSet<u32>, EngineError> {
     let mut codes = BTreeSet::new();
-    for t in &manifest.tensors {
+    for t in &scope.manifest.tensors {
+        if !scope.holds(t.span, t.offset) {
+            continue;
+        }
         let shape = t.nano_row_geometry().map_err(error)?;
         let code = shape.ggml_type;
         let read = if t.name.ends_with("_exps.weight") {

@@ -12,8 +12,17 @@ use tenta_execution_artifact::{ExecutionManifest, NEMOCHONK_PROFILE_NAME, NanoRo
 #[derive(Debug)]
 struct Cut {
     end: u64,
-    rank: usize,
-    local: u64,
+    /// The rank and the offset in its arena, or `None` for bytes that no rank holds.
+    place: Option<(usize, u64)>,
+}
+
+/// Who holds a tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holder {
+    One(usize),
+    /// Every rank its share of the experts.
+    Shares,
+    Nobody,
 }
 
 /// Physical destinations of a prepared Nano manifest. This maps bytes only.
@@ -35,13 +44,47 @@ impl NanoRankLayout {
         };
         for (span, start, length, rank) in [(0, 0, 3, 0), (0, 3, 5, 1), (1, 0, 3, 0), (1, 64, 6, 0)]
         {
-            layout.add(span, start, length, rank).unwrap();
+            layout.add(span, start, length, Some(rank)).unwrap();
         }
         layout
     }
 
     /// Each limit covers just this target arena, after reserving other work.
     pub fn new(manifest: &ExecutionManifest, limits: &[u64]) -> TensorParallelResult<Self> {
+        Self::place(manifest, limits, |name| {
+            Ok(if name.ends_with("_exps.weight") {
+                Holder::Shares
+            } else {
+                Holder::One(0)
+            })
+        })
+    }
+
+    /// The layout of a span by layers: rank `i` holds the layers from the end before it to `ends[i]` whole, experts
+    /// included. The first rank also holds the embedding and the metadata, the last the norm and the head behind the
+    /// model's last layer. Ends that stop short of that layer place the layers before them alone, and no rank holds the
+    /// rest.
+    ///
+    /// # Errors
+    /// Ends that are not one strictly increasing layer a limit inside the model, or as [`Self::new`].
+    pub fn of_stages(
+        manifest: &ExecutionManifest,
+        ends: &[usize],
+        limits: &[u64],
+    ) -> TensorParallelResult<Self> {
+        let layers = tenta_core_types::ModelShape::nemochonk_nano().layers;
+        let rising = ends.first().is_some_and(|&end| end > 0) && ends.is_sorted_by(|a, b| a < b);
+        if ends.len() != limits.len() || !rising || ends.last().is_none_or(|&end| end > layers) {
+            return Err(refuse("invalid Nano stage ends"));
+        }
+        Self::place(manifest, limits, |name| stage_of(name, ends, layers))
+    }
+
+    fn place(
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+        holder: impl Fn(&str) -> TensorParallelResult<Holder>,
+    ) -> TensorParallelResult<Self> {
         if !(1..=MAX_TENSOR_RANKS).contains(&limits.len())
             || manifest.profile.name != NEMOCHONK_PROFILE_NAME
             || manifest.schedule_class != 7
@@ -70,7 +113,10 @@ impl NanoRankLayout {
             {
                 return Err(refuse("duplicate Nano tensor address"));
             }
-            if tensor.name.ends_with("_exps.weight") {
+            let experts = tensor.name.ends_with("_exps.weight");
+            banks += usize::from(experts);
+            let holder = holder(&tensor.name)?;
+            if holder == Holder::Shares {
                 let rows = match tensor.dimensions.as_slice() {
                     [4096, 768, 512] | [4096, 768, 512, 1] => 768,
                     [768, 4096, 512] | [768, 4096, 512, 1] => 4096,
@@ -82,17 +128,20 @@ impl NanoRankLayout {
                         .offset
                         .checked_add(part.start)
                         .ok_or_else(|| refuse("Nano rank source overflow"))?;
-                    layout.add(tensor.span, start, part.end - part.start, rank)?;
+                    layout.add(tensor.span, start, part.end - part.start, Some(rank))?;
                 }
-                banks += 1;
             } else {
-                layout.add(tensor.span, tensor.offset, tensor.length, 0)?;
+                let rank = match holder {
+                    Holder::One(rank) => Some(rank),
+                    Holder::Shares | Holder::Nobody => None,
+                };
+                layout.add(tensor.span, tensor.offset, tensor.length, rank)?;
             }
         }
         if banks != 56 {
             return Err(refuse("incomplete Nano expert schedule"));
         }
-        layout.add(metadata.span, metadata.offset, metadata.length, 0)?;
+        layout.add(metadata.span, metadata.offset, metadata.length, Some(0))?;
         if layout
             .totals
             .iter()
@@ -104,7 +153,13 @@ impl NanoRankLayout {
         Ok(layout)
     }
 
-    fn add(&mut self, span: u32, start: u64, length: u64, rank: usize) -> TensorParallelResult<()> {
+    fn add(
+        &mut self,
+        span: u32,
+        start: u64,
+        length: u64,
+        rank: Option<usize>,
+    ) -> TensorParallelResult<()> {
         let end = start
             .checked_add(length)
             .filter(|&v| v > start)
@@ -117,17 +172,23 @@ impl NanoRankLayout {
         {
             return Err(refuse("overlapping Nano source intervals"));
         }
-        let cursor = self
-            .totals
-            .get_mut(rank)
-            .ok_or_else(|| refuse("invalid Nano rank"))?;
-        let local = cursor
-            .checked_next_multiple_of(256)
-            .ok_or_else(|| refuse("Nano alignment overflow"))?;
-        *cursor = local
-            .checked_add(length)
-            .ok_or_else(|| refuse("Nano arena overflow"))?;
-        self.cuts.insert((span, start), Cut { end, rank, local });
+        let place = match rank {
+            Some(rank) => {
+                let cursor = self
+                    .totals
+                    .get_mut(rank)
+                    .ok_or_else(|| refuse("invalid Nano rank"))?;
+                let local = cursor
+                    .checked_next_multiple_of(256)
+                    .ok_or_else(|| refuse("Nano alignment overflow"))?;
+                *cursor = local
+                    .checked_add(length)
+                    .ok_or_else(|| refuse("Nano arena overflow"))?;
+                Some((rank, local))
+            }
+            None => None,
+        };
+        self.cuts.insert((span, start), Cut { end, place });
         Ok(())
     }
 
@@ -137,8 +198,9 @@ impl NanoRankLayout {
     }
 
     /// Deliver an already authenticated logical range to rank-local destinations.
-    /// Check the entire range before the first write. A destination failure
-    /// stops the transfer immediately. The caller must discard the partial load.
+    /// Check the entire range before the first write. Bytes that no rank holds
+    /// go nowhere. A destination failure stops the transfer immediately. The
+    /// caller must discard the partial load.
     pub fn write_verified(
         &self,
         span: u32,
@@ -154,18 +216,20 @@ impl NanoRankLayout {
             .ok_or("Nano transfer offset overflow")?;
         let mut cursor = offset;
         while cursor < end {
-            let (_, _, remaining) = self.locate(span, cursor).map_err(|e| e.to_string())?;
+            let (_, remaining) = self.find(span, cursor).map_err(|e| e.to_string())?;
             cursor += remaining.min(end - cursor);
         }
         let mut cursor = offset;
         let mut rest = data;
         while !rest.is_empty() {
-            let (rank, local, remaining) = self.locate(span, cursor).map_err(|e| e.to_string())?;
+            let (place, remaining) = self.find(span, cursor).map_err(|e| e.to_string())?;
             let n = rest
                 .len()
                 .min(usize::try_from(remaining).unwrap_or(usize::MAX));
             let (part, tail) = rest.split_at(n);
-            put(rank, local, part)?;
+            if let Some((rank, local)) = place {
+                put(rank, local, part)?;
+            }
             cursor += n as u64;
             rest = tail;
         }
@@ -202,16 +266,45 @@ impl NanoRankLayout {
         Ok((rank, local, bytes))
     }
 
-    /// Rank, local offset and contiguous bytes left in this interval.
+    /// Rank, local offset and contiguous bytes left in this interval, which a rank has to hold.
     pub fn locate(&self, span: u32, offset: u64) -> TensorParallelResult<(usize, u64, u64)> {
+        let (place, remaining) = self.find(span, offset)?;
+        let (rank, local) = place.ok_or_else(|| refuse("no rank holds this Nano byte"))?;
+        Ok((rank, local, remaining))
+    }
+
+    /// Rank and local offset of a byte, where a rank holds it, and the contiguous bytes left in its interval.
+    fn find(&self, span: u32, offset: u64) -> TensorParallelResult<(Option<(usize, u64)>, u64)> {
         let (&(_, start), cut) = self
             .cuts
             .range((span, 0)..=(span, offset))
             .next_back()
             .filter(|(_, c)| offset < c.end)
             .ok_or_else(|| refuse("unmapped Nano byte"))?;
-        Ok((cut.rank, cut.local + (offset - start), cut.end - offset))
+        let place = cut
+            .place
+            .map(|(rank, local)| (rank, local + (offset - start)));
+        Ok((place, cut.end - offset))
     }
+}
+
+/// The rank of a span whose stages end at `ends` that holds the tensor `name` of a model of `layers` layers.
+fn stage_of(name: &str, ends: &[usize], layers: usize) -> TensorParallelResult<Holder> {
+    let place = |stage: Option<usize>| stage.map_or(Holder::Nobody, Holder::One);
+    if name == "token_embd.weight" {
+        return Ok(Holder::One(0));
+    }
+    let Some(rest) = name.strip_prefix("blk.") else {
+        let whole = ends.last() == Some(&layers);
+        return Ok(place(whole.then(|| ends.len() - 1)));
+    };
+    let layer = rest
+        .split_once('.')
+        .and_then(|(n, _)| n.parse::<usize>().ok());
+    let layer = layer
+        .filter(|&layer| layer < layers)
+        .ok_or_else(|| refuse("invalid Nano layer name"))?;
+    Ok(place(ends.iter().position(|&end| layer < end)))
 }
 
 #[cfg(test)]
@@ -232,9 +325,9 @@ mod tests {
             stride: 210,
         };
         layout.tensors.insert((1, 256), row);
-        layout.add(1, 256, 420, 0).unwrap();
-        layout.add(1, 676, 630, 1).unwrap();
-        layout.add(1, 1306, 32, 1).unwrap();
+        layout.add(1, 256, 420, Some(0)).unwrap();
+        layout.add(1, 676, 630, Some(1)).unwrap();
+        layout.add(1, 1306, 32, Some(1)).unwrap();
         assert_eq!(layout.geometry(1, 256).unwrap(), row);
         assert_eq!(layout.locate_rows(1, 256, 0, 2).unwrap(), (0, 0, 420));
         assert_eq!(layout.locate_rows(1, 256, 2, 3).unwrap(), (1, 0, 630));
@@ -254,9 +347,9 @@ mod tests {
             cuts: BTreeMap::new(),
             totals: vec![0; 2],
         };
-        layout.add(0, 100, 19, 0).unwrap();
-        layout.add(0, 119, 41, 1).unwrap();
-        layout.add(1, 100, 31, 0).unwrap();
+        layout.add(0, 100, 19, Some(0)).unwrap();
+        layout.add(0, 119, 41, Some(1)).unwrap();
+        layout.add(1, 100, 31, Some(0)).unwrap();
         assert_eq!(layout.arena_bytes(), [287, 41]);
         assert_eq!(layout.locate(0, 118).unwrap(), (0, 18, 1));
         assert_eq!(layout.locate(0, 119).unwrap(), (1, 0, 41));
@@ -273,7 +366,7 @@ mod tests {
             (0, 0),
             (u64::MAX, 1),
         ] {
-            assert!(layout.add(0, start, bytes, 1).is_err());
+            assert!(layout.add(0, start, bytes, Some(1)).is_err());
         }
         assert_eq!(layout.arena_bytes(), [287, 41]);
     }
@@ -285,10 +378,10 @@ mod tests {
             cuts: BTreeMap::new(),
             totals: vec![0; 3],
         };
-        layout.add(0, 10, 4, 0).unwrap();
-        layout.add(0, 14, 3, 1).unwrap();
-        layout.add(0, 17, 1, 2).unwrap();
-        layout.add(0, 19, 3, 0).unwrap();
+        layout.add(0, 10, 4, Some(0)).unwrap();
+        layout.add(0, 14, 3, Some(1)).unwrap();
+        layout.add(0, 17, 1, Some(2)).unwrap();
+        layout.add(0, 19, 3, Some(0)).unwrap();
         let data = [1, 2, 3, 4, 5, 6];
         for (off, count) in [(12, 0), (13, 6), (18, 1), (u64::MAX, 1)] {
             assert!(
@@ -318,15 +411,66 @@ mod tests {
     }
 
     #[test]
+    fn bytes_that_no_rank_holds_are_checked_and_go_nowhere() {
+        let mut layout = NanoRankLayout {
+            tensors: BTreeMap::new(),
+            cuts: BTreeMap::new(),
+            totals: vec![0],
+        };
+        layout.add(0, 0, 2, Some(0)).unwrap();
+        layout.add(0, 2, 3, None).unwrap();
+        layout.add(0, 5, 1, Some(0)).unwrap();
+        assert_eq!(layout.arena_bytes(), [257]);
+        assert!(layout.add(0, 3, 1, Some(0)).is_err());
+        assert!(layout.locate(0, 2).is_err());
+        assert_eq!(layout.locate(0, 5).unwrap(), (0, 256, 1));
+        let mut writes = Vec::new();
+        layout
+            .write_verified(0, 1, &[1, 2, 3, 4, 5], |rank, at, part| {
+                writes.push((rank, at, part.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(writes, [(0, 1, vec![1]), (0, 256, vec![5])]);
+    }
+
+    #[test]
+    fn a_stage_holds_its_layers_and_the_ends_of_the_model() {
+        let of = |name, ends: &[usize]| stage_of(name, ends, 40).unwrap();
+        let ends = [9, 20, 31, 40];
+        for (name, stage) in [
+            ("token_embd.weight", 0),
+            ("blk.0.attn_q.weight", 0),
+            ("blk.8.ffn_up_exps.weight", 0),
+            ("blk.9.ffn_up_exps.weight", 1),
+            ("blk.30.attn_q.weight", 2),
+            ("blk.39.attn_q.weight", 3),
+            ("output_norm.weight", 3),
+            ("output.weight", 3),
+            ("hc_head_read.weight", 3),
+        ] {
+            assert_eq!(of(name, &ends), Holder::One(stage), "{name}");
+        }
+        // A span that stops short holds no head.
+        assert_eq!(of("blk.7.attn_q.weight", &[4, 8]), Holder::One(1));
+        for name in ["blk.8.attn_q.weight", "output.weight"] {
+            assert_eq!(of(name, &[4, 8]), Holder::Nobody, "{name}");
+        }
+        for name in ["blk.40.attn_q.weight", "blk.x.attn_q.weight", "blk.3"] {
+            assert!(stage_of(name, &ends, 40).is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn an_alignment_or_length_overflow_cannot_advance_a_rank() {
         let mut layout = NanoRankLayout {
             tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
             totals: vec![u64::MAX, u64::MAX - 255],
         };
-        assert!(layout.add(0, 0, 1, 0).is_err());
-        assert!(layout.add(0, 0, 256, 1).is_err());
-        assert!(layout.add(0, 0, 1, 2).is_err());
+        assert!(layout.add(0, 0, 1, Some(0)).is_err());
+        assert!(layout.add(0, 0, 256, Some(1)).is_err());
+        assert!(layout.add(0, 0, 1, Some(2)).is_err());
         assert!(layout.cuts.is_empty());
         assert_eq!(layout.arena_bytes(), [u64::MAX, u64::MAX - 255]);
     }
