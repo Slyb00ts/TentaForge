@@ -5,9 +5,10 @@
 // =============================================================================
 
 use super::NanoArenas;
+use super::side::SideRoad;
 use super::tables::{LaneTable, LaneTables};
 use crate::driver::CLASS_GRANULE;
-use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
 use crate::emitter::kernels::nemochonk::int8::{self, Int8Codes, Int8Weights};
 use crate::engine::{EngineError, target_of};
@@ -69,6 +70,8 @@ struct Merged {
     members: Vec<Member>,
     /// The block of a launch in codes that each member starts at.
     starts: Option<Vec<u32>>,
+    /// The turns of its blocks, where its program goes down the rows.
+    turns: Option<u32>,
 }
 
 /// A matrix of the list, the launch row that it starts at and the output row that it writes first.
@@ -150,21 +153,28 @@ pub(super) const fn shortcut_at(pass: NanoTurn) -> usize {
     }
 }
 
-/// Scratch bytes of one routed row: the scores and the latent row, the shared
-/// activation, and the shared output. The reduced latent row takes the place
-/// of the consumed input and its expansion follows it.
 const LATENT_ROW: u32 = 768;
-const EXPANDED_AT: usize = ROW_AT + 4 * LATENT_ROW as usize;
 const ROUTER_ROWS: [u32; 2] = [512, 768];
 const SHARED_ROWS: u32 = 4096;
-const ROUTER_AT: usize = 2 * ROW_BYTES;
-const SHARED_MID: usize = ROUTER_AT + 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
+/// Scratch bytes of the shared branch of a routed row: the activation and the output.
+const SHARED_MID: usize = ROW_BYTES;
 const SHARED_OUT: usize = SHARED_MID + 4 * SHARED_ROWS as usize;
-const _: () = assert!(SHARED_OUT + ROW_BYTES <= WORK_BYTES && EXPANDED_AT + ROW_BYTES <= ROUTER_AT);
+/// Those of the experts' branch, behind its input: the scores and the latent row, the reduced latent row and its
+/// expansion. No other operator of a row uses them, so the branch runs beside the layer's attention.
+const ROUTER_AT: usize = SHORTCUT_AT + ROW_BYTES;
+const REDUCED_AT: usize = ROUTER_AT + 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
+pub(super) const EXPANDED_AT: usize = REDUCED_AT + 4 * LATENT_ROW as usize;
+/// The openings of a GDP layer's gate, in binary64.
+const OPENING_AT: usize = EXPANDED_AT + ROW_BYTES;
+const BRANCH_END: usize = OPENING_AT + 8 * GDP_ROWS[GATE] as usize;
+const _: () = assert!(SHARED_OUT + ROW_BYTES <= WORK_BYTES);
 
 /// Output rows of one GDP input group in manifest projection order: Q, the
 /// key and value planes, three betas and one alpha per head, and the gate.
 const GDP_ROWS: [u32; 6] = [3072, 9216, 4608, 72, 24, 1536];
+/// The matrices of the betas and the alphas among them, and that of the gate.
+const RATED: Range<usize> = 3..5;
+const GATE: usize = 5;
 const GDP_END: usize = ROW_BYTES
     + 4 * (GDP_ROWS[0] + GDP_ROWS[1] + GDP_ROWS[2] + GDP_ROWS[3] + GDP_ROWS[4] + GDP_ROWS[5])
         as usize;
@@ -191,16 +201,19 @@ const _: () = assert!(
 );
 
 /// Device views of one staged GDP row. The gated row takes the place of the
-/// consumed input, where the output projection reads it.
+/// consumed input, where the output projection reads it. The openings of the gate wait for their program.
 pub(super) struct GdpRow<'a> {
     pub(super) qkv: DeviceView<'a>,
     pub(super) rates: DeviceView<'a>,
     pub(super) gate: DeviceView<'a>,
+    pub(super) opening: DeviceView<'a>,
     pub(super) gated: DeviceView<'a>,
 }
 
 /// One launch of a [`Group`].
 struct Job<'a> {
+    /// Which matrices of the group it multiplies, in ascending order.
+    members: Vec<usize>,
     function: &'a LoadedKernel,
     grid: &'a LaunchConfig,
     weights: DeviceView<'a>,
@@ -209,6 +222,8 @@ struct Job<'a> {
     /// The word behind the views.
     word: u32,
     further: Vec<Further<'a>>,
+    /// The word behind the further matrices.
+    turns: Option<u32>,
 }
 
 /// A further matrix of a launch: its weights, and where a launch in codes writes it.
@@ -278,6 +293,7 @@ impl<'a> Group<'a> {
                         });
                     }
                     jobs.push(Job {
+                        members: launch.members.iter().map(|m| m.matrix).collect(),
                         function: &launch.function,
                         grid: &launch.grid,
                         weights: weights(matrix)?,
@@ -285,10 +301,12 @@ impl<'a> Group<'a> {
                         table: table.map(LaneTable::view).transpose()?,
                         word: launch.starts.as_ref().map_or(columns, |_| matrix.rows),
                         further,
+                        turns: launch.turns,
                     });
                 }
                 Some(_) => {}
                 None => jobs.push(Job {
+                    members: vec![i],
                     function: &matrix.function,
                     grid: &matrix.grid,
                     weights: weights(matrix)?,
@@ -296,6 +314,7 @@ impl<'a> Group<'a> {
                     table: matrix.table.as_ref().map(LaneTable::view).transpose()?,
                     word: columns,
                     further: Vec::new(),
+                    turns: None,
                 }),
             }
             row = end;
@@ -309,10 +328,24 @@ impl<'a> Group<'a> {
         })
     }
 
-    /// Queue every matrix on the default stream. A refused launch waits for
-    /// the work already queued.
+    /// Queue every matrix on the default stream.
     fn submit(&self) -> Result<(), EngineError> {
-        for job in &self.jobs {
+        self.submit_on(None)
+    }
+
+    /// Queue every matrix on a stream. A refused launch waits for the work
+    /// already queued.
+    fn submit_on(&self, stream: Option<&Stream>) -> Result<(), EngineError> {
+        self.submit_where(stream, |_| true)
+    }
+
+    /// Queue the launches whose matrices `wanted` takes on a stream.
+    fn submit_where(
+        &self,
+        stream: Option<&Stream>,
+        wanted: impl Fn(&[usize]) -> bool,
+    ) -> Result<(), EngineError> {
+        for job in self.jobs.iter().filter(|job| wanted(&job.members)) {
             let mut args = vec![
                 Arg::View(&job.weights),
                 Arg::View(&self.input),
@@ -325,7 +358,8 @@ impl<'a> Group<'a> {
                 args.extend(further.output.as_ref().map(Arg::View));
                 args.extend(further.words.map(Arg::U32));
             }
-            if let Err(e) = job.function.launch(job.grid, &args, None) {
+            args.extend(job.turns.map(Arg::U32));
+            if let Err(e) = job.function.launch(job.grid, &args, stream) {
                 // A thread that records has nothing to wait for, and its wait is refused.
                 let _ = self.scratch.card().synchronize();
                 return Err(EngineError(e.to_string()));
@@ -412,6 +446,8 @@ pub struct NanoFeedForward {
     norms: norms::Norms,
     arenas: Arc<NanoArenas>,
     staged: Option<(usize, Projection)>,
+    /// The layer whose router is queued and whose latent row is not expanded.
+    routed: Option<usize>,
     failed: bool,
 }
 
@@ -463,7 +499,7 @@ impl NanoFeedForward {
         let mut coded = BTreeMap::new();
         let mut blocks = BTreeMap::new();
         let mut projections = BTreeMap::new();
-        let mut largest = SHORTCUT_AT + ROW_BYTES;
+        let mut largest = BRANCH_END;
         // `codes` is whether the plan lets the matrix read rows of codes in a prompt block, and in a decode row.
         let mut product =
             |name: String, up: bool, codes: [bool; 2]| -> Result<Product, EngineError> {
@@ -558,13 +594,18 @@ impl NanoFeedForward {
                 if let Some(weights) = weights {
                     let rows: Vec<_> = members.iter().map(|m| list[m.matrix].rows).collect();
                     let shape = (weights, of.columns);
-                    let (function, grid, starts) =
-                        block::lone_program(card, target, &modules, shape, &rows, of.up)?;
+                    let block::LoneLaunch {
+                        function,
+                        grid,
+                        starts,
+                        turns,
+                    } = block::lone_program(card, target, &modules, shape, &rows, of.up)?;
                     merged.push(Merged {
                         function,
                         grid,
                         members,
                         starts: Some(starts),
+                        turns,
                     });
                     continue;
                 }
@@ -585,6 +626,7 @@ impl NanoFeedForward {
                     grid,
                     members,
                     starts: None,
+                    turns: None,
                 });
             }
             Ok(Matrices { list, merged })
@@ -700,6 +742,7 @@ impl NanoFeedForward {
                 handoff,
                 arenas,
                 staged: None,
+                routed: None,
                 failed: false,
             },
             left,
@@ -775,7 +818,11 @@ impl NanoFeedForward {
     /// follow, after the caller queued the gated row on the default stream.
     /// Every other product refuses until that call succeeds, and a drop
     /// before it waits for the card.
-    pub(super) fn stage_gdp(&mut self, layer: usize) -> Result<GdpRow<'_>, EngineError> {
+    pub(super) fn stage_gdp(
+        &mut self,
+        layer: usize,
+        side: &SideRoad,
+    ) -> Result<GdpRow<'_>, EngineError> {
         let matrices = self
             .projections
             .get(&(layer, Projection::Attention))
@@ -792,10 +839,16 @@ impl NanoFeedForward {
             qkv: self.scratch.view(ROW_BYTES, q + k + v)?,
             rates: self.scratch.view(rates, beta + alpha)?,
             gate: self.scratch.view(rates + beta + alpha, gate)?,
+            opening: self.scratch.view(OPENING_AT, 2 * gate)?,
             gated: self.scratch.view(0, gate)?,
         };
         self.failed = true;
-        group.submit()?;
+        let opens = |members: &[usize]| members.contains(&GATE);
+        let rates = |members: &[usize]| members.iter().all(|m| RATED.contains(m));
+        group.submit_where(None, opens)?;
+        side.fork()?;
+        group.submit_where(side.stream()?.as_deref(), rates)?;
+        group.submit_where(None, |members| !opens(members) && !rates(members))?;
         self.staged = Some((layer, Projection::Attention));
         Ok(views)
     }
@@ -989,18 +1042,22 @@ impl NanoFeedForward {
         Ok(SPARSE_AT)
     }
 
-    /// Score the shortcut row and queue the shared branch of the row at the
-    /// scratch start behind it. The coordinator computes that branch while the
-    /// scores cross and the host picks the experts under `bias`. Return the
-    /// route and the latent row. Only expand for the same layer may follow.
-    /// Every other product refuses until that call succeeds.
+    /// Score the shortcut row for the host, which picks the experts under
+    /// `bias`, and queue the shared branch of the row at the scratch start
+    /// meanwhile. Return the route, the latent row and the scratch offset of
+    /// the shared row, unread and unchecked.
     pub(super) fn route(
         &mut self,
         layer: usize,
         bias: &[f32],
-    ) -> Result<(GateRoute, Vec<f32>), EngineError> {
-        self.score(layer, |handoff, scores| handoff.send(scores))?;
+    ) -> Result<(GateRoute, Vec<f32>, usize), EngineError> {
+        self.queue_router(layer, None)?;
         let bytes = 4 * (ROUTER_ROWS[0] + ROUTER_ROWS[1]) as usize;
+        self.failed = true;
+        self.handoff.send(&self.scratch.view(ROUTER_AT, bytes)?)?;
+        self.failed = false;
+        let shared = self.queue_shared(layer)?;
+        self.failed = true;
         let words = values_of(self.handoff.take(bytes)?);
         if !is_finite(&words) {
             return Err("nonfinite Nano projection".into());
@@ -1009,31 +1066,38 @@ impl NanoFeedForward {
             .split_at_checked(ROUTER_ROWS[0] as usize)
             .ok_or("missing Nano scores")?;
         let route = expert_route(scores, bias).ok_or("invalid Nano route")?;
-        Ok((route, latent.to_vec()))
+        self.failed = false;
+        Ok((route, latent.to_vec(), shared))
     }
 
-    /// `route` where the card chooses: `choose` queues the choice and the experts from the scores and the latent row
-    /// behind them. Nothing is read back.
-    pub(super) fn route_on_card(
+    /// Queue the router of the shortcut row and return where its scores and
+    /// the latent row behind them lie. Only [`Self::expand`] uses their place
+    /// again, so any other operator may run meanwhile.
+    pub(super) fn queue_router(
         &mut self,
         layer: usize,
-        choose: impl FnOnce(&DeviceView<'_>) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        self.score(layer, |_, scores| choose(scores))
-    }
-
-    /// Queue the router of the shortcut row, what `beside` does with its rows, and the shared branch of the row at the
-    /// scratch start.
-    fn score(
-        &mut self,
-        layer: usize,
-        beside: impl FnOnce(&mut RouterHandoff, &DeviceView<'_>) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
+        stream: Option<&Stream>,
+    ) -> Result<DeviceView<'_>, EngineError> {
         let router = self
             .projections
             .get(&(layer, Projection::Router))
             .filter(|m| shaped(m, WIDTH, &ROUTER_ROWS))
             .ok_or("missing Nano product group")?;
+        if self.failed {
+            return Err("invalid Nano product input".into());
+        }
+        let arena = &self.arenas.buffers[0];
+        let router = Group::resolve(router, arena, &self.scratch, SHORTCUT_AT, ROUTER_AT)?;
+        self.failed = true;
+        router.submit_on(stream)?;
+        self.failed = false;
+        self.routed = Some(layer);
+        Ok(router.output)
+    }
+
+    /// Queue the shared branch of the row at the scratch start and return the
+    /// scratch offset of its output, unread and unchecked.
+    pub(super) fn queue_shared(&mut self, layer: usize) -> Result<usize, EngineError> {
         let [up, down] = self
             .blocks
             .get(&layer)
@@ -1043,29 +1107,29 @@ impl NanoFeedForward {
             return Err("invalid Nano product input".into());
         }
         let arena = &self.arenas.buffers[0];
-        let scores = Group::resolve(router, arena, &self.scratch, SHORTCUT_AT, ROUTER_AT)?;
         let up = Group::resolve(up, arena, &self.scratch, ROW_AT, SHARED_MID)?;
         let down = Group::resolve(down, arena, &self.scratch, SHARED_MID, SHARED_OUT)?;
         self.failed = true;
-        scores.submit()?;
-        beside(&mut self.handoff, &scores.output)?;
         up.submit()?;
         down.submit()?;
-        self.staged = Some((layer, Projection::Router));
-        Ok(())
+        self.failed = false;
+        Ok(SHARED_OUT)
     }
 
-    /// Where the reduced latent row goes between route and expand. The shared
-    /// branch is queued before it and has read this place by then.
+    /// Where the reduced latent row goes between the router and its expansion.
     pub(super) fn latent(&self) -> Result<DeviceView<'_>, EngineError> {
-        Ok(self.scratch.view(ROW_AT, 4 * LATENT_ROW as usize)?)
+        Ok(self.scratch.view(REDUCED_AT, 4 * LATENT_ROW as usize)?)
     }
 
-    /// Queue the expansion of the latent row and return the scratch offsets of
-    /// the shared and the expanded row. Both are unread and unchecked.
-    pub(super) fn expand(&mut self, layer: usize) -> Result<[usize; 2], EngineError> {
-        if self.staged.take() != Some((layer, Projection::Router)) {
-            return Err("unstaged Nano shared branch".into());
+    /// Queue the expansion of the latent row and return the scratch offset of
+    /// the expanded row, unread and unchecked.
+    pub(super) fn expand(
+        &mut self,
+        layer: usize,
+        stream: Option<&Stream>,
+    ) -> Result<usize, EngineError> {
+        if self.failed || self.routed.take() != Some(layer) {
+            return Err("unrouted Nano latent row".into());
         }
         let matrices = self
             .projections
@@ -1073,9 +1137,11 @@ impl NanoFeedForward {
             .filter(|m| shaped(m, LATENT_ROW as usize, &[WIDTH as u32]))
             .ok_or("missing Nano product group")?;
         let arena = &self.arenas.buffers[0];
-        Group::resolve(matrices, arena, &self.scratch, ROW_AT, EXPANDED_AT)?.submit()?;
+        let group = Group::resolve(matrices, arena, &self.scratch, REDUCED_AT, EXPANDED_AT)?;
+        self.failed = true;
+        group.submit_on(stream)?;
         self.failed = false;
-        Ok([SHARED_OUT, EXPANDED_AT])
+        Ok(EXPANDED_AT)
     }
 
     /// Name the words of a pass's rows, each raised by an activation of its row with no finite magnitude, where a prompt

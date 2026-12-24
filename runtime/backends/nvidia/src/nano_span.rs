@@ -33,7 +33,7 @@ use crate::nano_attention::POSITIONS;
 use crate::nano_seats::{NanoSeatPlaces, SeatMaps};
 use crate::nano_seats::{SeatMemory, record_bytes};
 use crate::sampled_picker::SampledPicker;
-use crate::span_queue::{Idle, PassRoad, PassTimes, Passes, Queued, StageQueues, deal};
+use crate::span_queue::{Idle, PassRoad, PassTimes, Passes, Queued, RoundTimes, StageQueues, deal};
 use crate::span_wave::{SPAN_HANDOFF_SLOTS, SpanLane};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -223,6 +223,8 @@ struct Shared {
     picked: Vec<Event>,
     /// The scores that the driver may ask for, on the last card: a round's, and those of a prompt call behind them.
     kept: DeviceBuffer,
+    /// What the rounds took so far.
+    rounds: Mutex<RoundTimes>,
 }
 
 impl Shared {
@@ -246,6 +248,9 @@ const TIMED_ROWS: [usize; POSITIONS] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 20, 26, GROUP_ROWS,
 ];
 
+/// The most times that one of them is timed. The first turn also wakes the cards.
+const TIMED_TURNS: usize = 6;
+
 /// The most groups of a round over so many stages.
 const fn most_groups(stages: usize) -> usize {
     if stages > GROUP_SLOTS {
@@ -268,8 +273,58 @@ struct Group {
     keep: bool,
     /// Whether the stages time their passes.
     timed: bool,
+    /// The groups of the round, and its rows where another round follows it.
+    of: (usize, Option<usize>),
     /// When its first rows come to each stage, if nothing stands before them.
     due: Vec<Instant>,
+}
+
+/// **The ends of the last rounds on the last card**, for what each took behind the one before it.
+struct RoundEnds {
+    ends: Vec<Event>,
+    /// The end of each round that was not read, oldest first, with the rows and the groups of one that ran with nothing but
+    /// rounds beside it.
+    open: VecDeque<(usize, Option<(usize, usize)>)>,
+    /// Whether the stage was asked to walk a prompt since the last round.
+    prompted: bool,
+}
+
+impl RoundEnds {
+    fn new(card: &Arc<Card>) -> Result<Self, EngineError> {
+        // the rounds that may be queued, the one before them, and one to spare
+        let ends = (0..ROUNDS + 2).map(|_| card.create_event());
+        Ok(Self {
+            ends: ends.collect::<Result<_, _>>()?,
+            open: VecDeque::new(),
+            prompted: false,
+        })
+    }
+
+    /// A round ends on `link`. The rounds that have ended are read into `rounds`.
+    fn mark(
+        &mut self,
+        cut: Option<(usize, usize)>,
+        link: &Stream,
+        rounds: &Mutex<RoundTimes>,
+    ) -> Result<(), EngineError> {
+        while let (Some(&(from, before)), Some(&(to, own))) = (self.open.front(), self.open.get(1))
+            && self.ends[to].wait_within(Duration::ZERO)?
+        {
+            if let Some((rows, count)) = own.filter(|_| own == before) {
+                let took = self.ends[to].elapsed_ms_since(&self.ends[from])?;
+                held(rounds).told(rows, count, took);
+            }
+            self.open.pop_front();
+        }
+        if self.open.len() == self.ends.len() {
+            self.open.clear();
+        }
+        let next = self.open.back().map_or(0, |(end, _)| end + 1) % self.ends.len();
+        self.ends[next].record(Some(link))?;
+        let cut = cut.filter(|_| !std::mem::take(&mut self.prompted));
+        self.open.push_back((next, cut));
+        Ok(())
+    }
 }
 
 /// Consecutive rows of one prompt chunk in a pass.
@@ -320,6 +375,8 @@ struct StageCard {
     link: Stream,
     /// What the timed decode passes took, in milliseconds.
     times: Vec<f32>,
+    /// On the last of several stages.
+    rounds: Option<RoundEnds>,
     shared: Arc<Shared>,
 }
 
@@ -342,6 +399,9 @@ impl Stage {
     /// time of a walk behind another one with no group between them runs from when the driver asked for it: both lie in one
     /// gap between two rounds, and each stage would run past it by the walk before.
     fn walk(&mut self, budget: Option<(Duration, Instant)>) -> Result<(), EngineError> {
+        if let Some(rounds) = &mut self.card.rounds {
+            rounds.prompted = true;
+        }
         let Some((budget, asked)) = budget else {
             self.stands = false;
             return self.passes.walk(&mut self.card, None).map(|_| ());
@@ -422,7 +482,17 @@ impl Stage {
         }
         self.gap = !self.card.is_last();
         (self.stands, self.walked) = (false, false);
-        self.card.group(group, number)
+        self.card.group(group, number)?;
+        let (count, rows) = group.of;
+        if let Some(rounds) = &mut self.card.rounds
+            && group.group + 1 == count
+        {
+            // the last stage is the last to end a prompt pass
+            rounds.prompted |= !self.passes.is_empty();
+            let cut = rows.map(|rows| (rows, count));
+            rounds.mark(cut, &self.card.link, &self.card.shared.rounds)?;
+        }
+        Ok(())
     }
 
     /// The seat stands behind its run in pass `last`, which walked a copy of its record.
@@ -725,6 +795,7 @@ impl NanoSpan {
             fed: first.alloc(FED_BYTES)?,
             picked: picked.collect::<Result<_, _>>()?,
             kept: last.alloc(KEPT_BYTES)?,
+            rounds: Mutex::default(),
         });
         let sampler = SampledPicker::new(last, target_of(last)?, ROUND_ROWS)?;
         let drawing = Mutex::new(last.create_stream(StreamKind::blocking())?);
@@ -734,11 +805,14 @@ impl NanoSpan {
             .map(|(index, session)| {
                 let link = session.card().create_stream(StreamKind::blocking())?;
                 let shared = Arc::clone(&shared);
+                let is_last = index > 0 && index + 1 == shared.faults.len();
+                let rounds = is_last.then(|| RoundEnds::new(session.card()));
                 let card = StageCard {
                     index,
                     session,
                     link,
                     times: Vec::new(),
+                    rounds: rounds.transpose()?,
                     shared,
                 };
                 Ok(Stage::new(card))
@@ -1000,8 +1074,10 @@ impl NanoSpan {
 
 /// Decode rounds.
 impl NanoSpan {
-    /// Time the decode passes of every stage once, before any seat is taken, so that a round is cut into groups by what its
-    /// cards take. The seats that ran are given back. A target on one card, whose rounds are not cut, times nothing.
+    /// Time the decode passes of every stage before any seat is taken, so that a round is cut into groups by what its cards
+    /// take. A pass counts with its shortest time, and one is timed again while its two shortest are not alike: of 672 times
+    /// that the shorter of two gave over 14 starts, 16 were more than a tenth too long. The seats that ran are given back. A
+    /// target on one card, whose rounds are not cut, times nothing.
     ///
     /// # Errors
     /// The failure of a stage.
@@ -1012,9 +1088,15 @@ impl NanoSpan {
         if self.queues.len() == 1 || counts.is_empty() {
             return Ok(());
         }
-        let mut best: Vec<Vec<f32>> = Vec::new();
-        // the first turn also wakes the cards, so the shorter time of the two counts
-        for _ in 0..2 {
+        // the two shortest times of every row count on each stage
+        let mut best = vec![vec![[f32::INFINITY; 2]; counts.len()]; self.queues.len()];
+        for _ in 0..TIMED_TURNS {
+            let alike = |[first, second]: [f32; 2]| second - first <= first / 20.0;
+            let open = |&count: &usize| !best.iter().all(|stage| alike(stage[count]));
+            let turn: Vec<_> = (0..counts.len()).filter(open).collect();
+            if turn.is_empty() {
+                break;
+            }
             for seat in 0..seats {
                 let taken = self.take(seat)?;
                 if !matches!(taken, PageTake::Taken(_)) {
@@ -1022,7 +1104,7 @@ impl NanoSpan {
                 }
                 self.place_seat(seat, &[u32::try_from(seat).map_err(|_| invalid())?])?;
             }
-            for &rows in counts {
+            for rows in turn.iter().map(|&count| counts[count]) {
                 let row = |seat: usize| {
                     let position = self.position(seat);
                     // tokens far from each other, whose rows pick experts of their own
@@ -1044,15 +1126,17 @@ impl NanoSpan {
             let times = self
                 .queues
                 .ask(|stage| Ok(std::mem::take(&mut stage.card.times)))?;
-            best = match best.is_empty() {
-                true => times,
-                false => std::iter::zip(best, times)
-                    .map(|(a, b)| std::iter::zip(a, b).map(|(a, b)| a.min(b)).collect())
-                    .collect(),
-            };
+            for (best, times) in std::iter::zip(&mut best, times) {
+                for (&count, took) in std::iter::zip(&turn, times) {
+                    let [first, second] = best[count];
+                    best[count] = [first.min(took), second.min(took.max(first))];
+                }
+            }
         }
         self.rounds = [None, None];
-        self.times = PassTimes::of(counts, &best);
+        let shortest = |stage: Vec<[f32; 2]>| stage.into_iter().map(|[first, _]| first).collect();
+        let times: Vec<Vec<f32>> = best.into_iter().map(shortest).collect();
+        self.times = PassTimes::of(counts, &times);
         Ok(())
     }
 
@@ -1113,7 +1197,11 @@ impl NanoSpan {
             .collect();
         let stages = self.queues.len();
         let over = (stages, most_groups(stages));
-        let count = self.times.groups((rows.len(), GROUP_ROWS), over, chained);
+        let count = {
+            let rounds = held(&shared.rounds);
+            let behind = chained.then_some(&*rounds);
+            self.times.groups((rows.len(), GROUP_ROWS), over, behind)
+        };
         let groups = deal(&kept, count);
         let (mut places, mut group_of) = (vec![0; rows.len()], vec![0; rows.len()]);
         let (mut numbers, mut queue) = (Vec::new(), Vec::new());
@@ -1127,6 +1215,7 @@ impl NanoSpan {
                 after: Vec::new(),
                 keep,
                 timed,
+                of: (groups.len(), chained.then_some(rows.len())),
                 due: (0..stages)
                     .map(|stage| now + self.times.ahead(stage, members.len()))
                     .collect(),
@@ -1865,7 +1954,8 @@ mod tests {
         for span in &mut targets {
             let stages = span.queues.len();
             span.time_passes().unwrap();
-            assert_eq!(span.times.groups((1, 32), (stages, 4), true), 1);
+            let nothing = RoundTimes::default();
+            assert_eq!(span.times.groups((1, 32), (stages, 4), Some(&nothing)), 1);
             assert!(alone(span) == whole, "seats alone over {stages} stages");
             for ms in [None, Some(0), Some(5), Some(20)] {
                 let budget = ms.map(Duration::from_millis);

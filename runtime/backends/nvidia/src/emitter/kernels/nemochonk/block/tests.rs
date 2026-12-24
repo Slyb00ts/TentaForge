@@ -4,7 +4,7 @@
 // Example: cargo test -p tenta-backend-nvidia --features nvidia nemochonk::block
 // =============================================================================
 
-use super::super::{nano_gate, nano_rates};
+use super::super::{nano_gate, nano_opening, nano_rates};
 use super::*;
 
 const TARGETS: [Target; 3] = [Target::Sm86, Target::Sm89, Target::Sm121a];
@@ -83,16 +83,29 @@ fn arithmetic(kernel: &PtxKernel) -> Vec<String> {
 #[test]
 fn a_token_has_the_one_token_programs_arithmetic() {
     for target in TARGETS {
-        for (one, rows) in [
-            (nano_rates(target), nano_rates_rows(target)),
-            (nano_gate(target), nano_gate_rows(target)),
-        ] {
-            let [one, rows] = [one, rows].map(Result::unwrap);
-            let expected = arithmetic(&one);
-            assert!(expected.len() > 20);
-            assert_eq!(arithmetic(&rows), expected);
-            assert_eq!(rows.descriptor.bounds.exact_block, Some([32, 1, 1]));
+        let [one, rows] = [nano_rates(target), nano_rates_rows(target)].map(Result::unwrap);
+        let expected = arithmetic(&one);
+        assert!(expected.len() > 20);
+        assert_eq!(arithmetic(&rows), expected);
+        assert_eq!(rows.descriptor.bounds.exact_block, Some([32, 1, 1]));
+        // A lane of the rows' gate opens its two values itself.
+        let [gate, opening, rows] = [
+            nano_gate(target),
+            nano_opening(target),
+            nano_gate_rows(target),
+        ]
+        .map(Result::unwrap);
+        let mut expected = arithmetic(&gate);
+        let mut opens = arithmetic(&opening);
+        let widened = opens.remove(0);
+        assert!(widened.starts_with("cvt.f64.f32") && opens.len() > 20);
+        expected.extend(opens.iter().chain(&opens).cloned());
+        let mut found = arithmetic(&rows);
+        for list in [&mut expected, &mut found] {
+            list.sort();
         }
+        assert_eq!(found, expected);
+        assert_eq!(rows.descriptor.bounds.exact_block, Some([32, 1, 1]));
     }
 }
 
@@ -263,7 +276,7 @@ fn eight_lanes_meet_as_thirty_two_do() {
 mod card {
     use super::super::super::{
         nano_convolution, nano_convolution_grid, nano_delta_f32, nano_delta_grid, nano_gate_grid,
-        nano_rates_grid,
+        nano_opening_grid, nano_rates_grid,
     };
     use super::*;
     use crate::driver::{Arg, Card, DeviceBuffer, Driver, LoadedKernel, ModuleMap};
@@ -351,6 +364,7 @@ mod card {
         let conv = bench.load(nano_convolution(target));
         let rates = bench.load(nano_rates(target));
         let gate = bench.load(nano_gate(target));
+        let opening = bench.load(nano_opening(target));
         let delta = bench.load(nano_delta_f32(target, 24));
         let recurrence = bench.load(nano_recurrence_rows(target));
         let history_rows = bench.load(nano_history_rows(target));
@@ -406,6 +420,7 @@ mod card {
             };
             let [one, block] = [arm(), arm()];
             let mixed = bench.buffer(&vec![0.; 16896]);
+            let opened = bench.buffer(&vec![0.; 2 * 1536]);
 
             let row_inputs = [&qkv, &projected, &gates].map(|v| bench.buffer(v));
             let [history, rate, state, result, gated] = &one;
@@ -448,11 +463,19 @@ mod card {
                         None,
                     )
                     .unwrap();
+                opening
+                    .launch(
+                        &nano_opening_grid([6144, opened.len()]).unwrap(),
+                        &[row(g, 6144), Arg::Ptr(&opened)],
+                        None,
+                    )
+                    .unwrap();
                 gate.launch(
-                    &nano_gate_grid([6144, 6144, norm.len(), 6144]).unwrap(),
+                    &nano_gate_grid([6144, 6144, opened.len(), norm.len(), 6144]).unwrap(),
                     &[
                         row(result, 6144),
                         row(g, 6144),
+                        Arg::Ptr(&opened),
                         Arg::Ptr(&norm),
                         row(gated, 6144),
                     ],

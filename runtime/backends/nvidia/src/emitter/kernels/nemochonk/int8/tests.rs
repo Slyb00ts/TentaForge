@@ -60,6 +60,16 @@ fn lone(weights: Int8Weights, parts: usize) -> Int8Matrix {
     }
 }
 
+/// The programs of one row over so many matrices of these weights.
+fn lones(weights: Int8Weights, parts: usize) -> Vec<Int8Matrix> {
+    let matrix = lone(weights, parts);
+    let form = Int8Form::Walk {
+        parts: parts as u32,
+    };
+    let walk = (!weights.tabled()).then_some(Int8Matrix { form, ..matrix });
+    [matrix].into_iter().chain(walk).collect()
+}
+
 fn routed(weights: Int8Weights) -> Int8Matrix {
     Int8Matrix {
         weights,
@@ -302,6 +312,7 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
                         Int8Form::Dense { ahead, .. } => ahead,
                         Int8Form::Routed => matrix.codes == Int8Codes::Eight,
                         Int8Form::Lone { .. } => target == Target::Sm121a,
+                        Int8Form::Walk { .. } => false,
                     };
                     assert_eq!(text.contains("prefetch.global.L2"), asks, "{matrix:?}");
                 }
@@ -531,9 +542,13 @@ fn a_lone_row_has_the_bits_of_the_shared_definition_over_every_matrix_of_its_lau
             (256, vec![72], Int8Out::Plain),
             (768, vec![30, 128, 72], Int8Out::Plain),
             (1536, vec![128], Int8Out::Activated),
+            // more blocks of columns than a block has threads
+            (8192, vec![16], Int8Out::Plain),
         ] {
-            let matrix = lone(weights, parts.len());
-            for target in [Target::Sm86, Target::Sm121a] {
+            let programs = lones(weights, parts.len()).into_iter();
+            let programs =
+                programs.flat_map(|matrix| [Target::Sm86, Target::Sm121a].map(|t| (matrix, t)));
+            for (matrix, target) in programs {
                 let banks: Vec<_> = parts
                     .iter()
                     .map(|&rows| noise.matrix(weights, [rows, columns]))
@@ -546,7 +561,9 @@ fn a_lone_row_has_the_bits_of_the_shared_definition_over_every_matrix_of_its_lau
                     .collect();
                 let rows: Vec<_> = parts.iter().map(|&rows| rows as u32).collect();
                 let kernel = int8_product(target, matrix, columns as u32, out).unwrap();
-                let (grid, firsts) = int8_lone_grid(matrix, columns as u32, &rows).unwrap();
+                let units = [2, 5][usize::from(target == Target::Sm121a)];
+                let (grid, firsts, turns) =
+                    int8_lone_grid(matrix, columns as u32, &rows, units).unwrap();
                 let mut memory = Memory::default();
                 let input = x.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let input = memory.add(input);
@@ -563,10 +580,11 @@ fn a_lone_row_has_the_bits_of_the_shared_definition_over_every_matrix_of_its_lau
                     let words = [rows[part], firsts[part]].map(u64::from);
                     args.extend([banks[part], lines[part]].into_iter().chain(words));
                 }
+                args.extend(turns.map(u64::from));
                 run(&kernel, &grid, &args, &mut memory);
                 for (sums, line) in sums.into_iter().zip(lines) {
                     let line = memory.bytes(line).to_vec();
-                    let case = format!("{weights:?} of {columns} on {target:?}");
+                    let case = format!("{matrix:?} of {columns} on {target:?}");
                     if out == Int8Out::Plain {
                         holds_sums(&line, out, Int8Codes::Sixteen, &sums, &case);
                         continue;

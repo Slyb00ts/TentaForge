@@ -314,16 +314,21 @@ fn a_pick_has_the_same_bits_alone_and_in_every_tile() {
 /// The lines of the FP32 row at `input` over `banks`, each with its rows, by one launch of the lone program.
 fn alone(
     bench: &Bench,
-    (weights, columns, out): (Int8Weights, usize, Int8Out),
+    (matrix, columns, out): (Int8Matrix, usize, Int8Out),
     input: &DeviceBuffer,
     banks: &[(DeviceBuffer, usize)],
     table: Option<&DeviceBuffer>,
 ) -> Vec<Vec<u8>> {
-    let matrix = lone(weights, banks.len());
     let kernel = int8_product(bench.target, matrix, columns as u32, out).unwrap();
     let module = bench.load(&kernel);
     let rows: Vec<_> = banks.iter().map(|bank| bank.1 as u32).collect();
-    let (grid, firsts) = int8_lone_grid(matrix, columns as u32, &rows).unwrap();
+    let (grid, firsts, turns) = int8_lone_grid(
+        matrix,
+        columns as u32,
+        &rows,
+        bench.card.info().multiprocessors,
+    )
+    .unwrap();
     let ends: Vec<_> = rows
         .iter()
         .scan(0, |end, &rows| {
@@ -346,6 +351,7 @@ fn alone(
             args.extend([Arg::Ptr(&banks[part].0), of(part)]);
             args.extend(words);
         }
+        args.extend(turns.map(Arg::U32));
         module.launch(&grid, &args, None).unwrap();
     });
     (0..banks.len())
@@ -383,8 +389,17 @@ fn a_lone_row_has_the_bits_that_it_has_among_others() {
                     (bench.buffer(&stored), rows)
                 })
                 .collect();
-            let shape = (weights, columns, out);
-            let lines = alone(&bench, shape, &input, &banks, table.as_ref());
+            let mut answers = lones(weights, banks.len()).into_iter().map(|matrix| {
+                let shape = (matrix, columns, out);
+                alone(&bench, shape, &input, &banks, table.as_ref())
+            });
+            let lines = answers.next().unwrap();
+            for other in answers {
+                assert!(
+                    other == lines,
+                    "{weights:?} {columns} {parts:?} {out:?}: the programs"
+                );
+            }
             let mut among = int16_coded(&x, columns);
             among.resize(4 * codes.row_bytes(columns), 0xff);
             let among = bench.buffer(&among);

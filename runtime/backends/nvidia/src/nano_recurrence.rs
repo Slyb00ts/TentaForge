@@ -5,15 +5,20 @@
 // =============================================================================
 
 use super::super::products::NanoTurn;
+use super::super::side::SideRoad;
 use super::super::{NanoArenas, error};
 use super::{Gains, MODEL, NanoOperators, Update, debit, residual};
-use crate::driver::{Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::driver::{
+    Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream,
+};
 use crate::emitter::kernels::nemochonk::block::{
     MOST_RUNS, RUN, nano_gate_rows, nano_gate_rows_grid, nano_gate_single, nano_gate_single_grid,
     nano_history_rows, nano_history_rows_grid, nano_rates_rows, nano_rates_rows_grid,
     nano_recurrence_rows, nano_recurrence_rows_grid, nano_run,
 };
-use crate::emitter::kernels::nemochonk::{nano_gate, nano_gate_grid, nano_rates, nano_rates_grid};
+use crate::emitter::kernels::nemochonk::{
+    nano_gate, nano_gate_grid, nano_opening, nano_opening_grid, nano_rates, nano_rates_grid,
+};
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
 use crate::nano_seats::{record_layout, record_places};
@@ -51,7 +56,10 @@ pub(super) struct Recurrence {
     layers: [Option<Layer>; MODEL.layers],
     /// How the record of a seat is laid out.
     records: NanoGdpLayout,
+    /// What of a lone row's layer runs beside its large products and its recurrence.
+    side: SideRoad,
     rates: Arc<LoadedKernel>,
+    opening: Arc<LoadedKernel>,
     gate: Arc<LoadedKernel>,
     rates_rows: Arc<LoadedKernel>,
     state_rows: Arc<LoadedKernel>,
@@ -130,6 +138,7 @@ impl Recurrence {
                 .map_err(error)
         };
         let rates = load(nano_rates(target))?;
+        let opening = load(nano_opening(target))?;
         let gate = load(nano_gate(target))?;
         let rates_rows = load(nano_rates_rows(target))?;
         let state_rows = load(nano_recurrence_rows(target))?;
@@ -142,7 +151,9 @@ impl Recurrence {
         Ok(Self {
             layers,
             records: record_layout(&weights.layers())?,
+            side: SideRoad::beside_attention(card)?,
             rates,
+            opening,
             gate,
             rates_rows,
             state_rows,
@@ -155,8 +166,8 @@ impl Recurrence {
         })
     }
 
-    /// Take the rows of a pass into the states of their seats, and then into the histories. Bind the planes of the queries,
-    /// keys and values, the filters, the runs, the rates and the results.
+    /// Take the rows of a pass into the states of their seats. Bind the planes of the queries, keys and values, the filters,
+    /// the runs, the rates and the results.
     fn queue_state(
         &self,
         views: [&DeviceView<'_>; 5],
@@ -171,11 +182,25 @@ impl Recurrence {
         let args = [
             planes, filters, runs, rates, results, count, matrix, history,
         ];
-        self.state_rows.launch(&grid, &args, None).map_err(error)?;
-        let grid = nano_history_rows_grid(rows, [views[0].len(), views[2].len()]);
-        let grid = grid.ok_or_else(invalid)?;
-        let args = [planes, runs, count, history];
-        self.history_rows.launch(&grid, &args, None).map_err(error)
+        self.state_rows.launch(&grid, &args, None).map_err(error)
+    }
+
+    /// Take the planes and the runs of [`Self::queue_state`] into the histories behind it. The planes stay as they are until
+    /// this has read them.
+    fn queue_history(
+        &self,
+        [planes, runs]: [&DeviceView<'_>; 2],
+        history: Arg<'_>,
+        rows: usize,
+        stream: Option<&Stream>,
+    ) -> Result<(), EngineError> {
+        let grid = nano_history_rows_grid(rows, [planes.len(), runs.len()]);
+        let grid = grid.ok_or_else(|| EngineError::from("invalid Nano history"))?;
+        let count = Arg::U32(rows as u32);
+        let args = [Arg::View(planes), Arg::View(runs), count, history];
+        self.history_rows
+            .launch(&grid, &args, stream)
+            .map_err(error)
     }
 
     /// The room behind the GDP work. It must not outlive this value.
@@ -211,8 +236,9 @@ impl NanoOperators {
         Ok(())
     }
 
-    /// Queue one GDP layer of a decode row alone on the default stream and leave its update unread. The input is the row at
-    /// the scratch start. An error after the first submission leaves the operators failed.
+    /// Queue one GDP layer of a decode row alone and leave its update unread. The input is the row at the scratch start. The
+    /// rates and the openings of the gate run beside the large products, and the history moves on beside the gate and the
+    /// output product. An error after the first submission leaves the operators failed.
     pub(super) fn queue_recurrent(&mut self, id: usize) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano recurrence");
         let r = &self.recurrence;
@@ -225,17 +251,33 @@ impl NanoOperators {
         let scales = r.work.view(layer.gains, SCALES)?;
         let norm = r.work.view(layer.gains + SCALES, RESULT)?;
         self.failed = true;
-        let row = self.products.stage_gdp(id)?;
+        let row = self.products.stage_gdp(id, &r.side)?;
         let grid =
             nano_rates_grid([row.rates.len(), scales.len(), rates.len()]).ok_or_else(invalid)?;
         let args = [&row.rates, &scales, &rates].map(Arg::View);
-        r.rates.launch(&grid, &args, None).map_err(error)?;
+        {
+            let side = r.side.stream()?;
+            let on = side.as_deref();
+            r.rates.launch(&grid, &args, on).map_err(error)?;
+            let views = [&row.gate, &row.opening];
+            let grid = nano_opening_grid(views.map(DeviceView::len)).ok_or_else(invalid)?;
+            let opened = r.opening.launch(&grid, &views.map(Arg::View), on);
+            opened.map_err(error)?;
+        }
+        r.side.end()?;
+        r.side.join()?;
+        let [_, history] = places;
         r.queue_state([&row.qkv, &w, &runs, &rates, &result], places, 1)?;
-        let grid = nano_gate_grid([result.len(), row.gate.len(), norm.len(), row.gated.len()])
-            .ok_or_else(invalid)?;
-        let args = [&result, &row.gate, &norm, &row.gated].map(Arg::View);
-        r.gate.launch(&grid, &args, None).map_err(error)?;
+        r.side.fork()?;
+        r.queue_history([&row.qkv, &runs], history, 1, r.side.stream()?.as_deref())?;
+        r.side.end()?;
+        let views = [&result, &row.gate, &row.opening, &norm, &row.gated];
+        let grid = nano_gate_grid(views.map(DeviceView::len)).ok_or_else(invalid)?;
+        r.gate
+            .launch(&grid, &views.map(Arg::View), None)
+            .map_err(error)?;
         let at = self.products.finish_gdp(id)?;
+        self.recurrence.side.join()?;
         Ok(Update { at, extra: None })
     }
 
@@ -289,7 +331,9 @@ impl NanoOperators {
                 None,
             )
             .map_err(error)?;
+        let [_, history] = places;
         r.queue_state([&b.qkv, &w, &runs, &b.rates, &result], places, tokens)?;
+        r.queue_history([&b.qkv, &runs], history, tokens, None)?;
         let mut args = [&result, &b.gate, &norm, &b.gated].map(Arg::View).to_vec();
         args.extend(single.map(|_| count));
         gate.launch(&gate_grid, &args, None).map_err(error)?;

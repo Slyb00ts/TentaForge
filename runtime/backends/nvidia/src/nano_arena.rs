@@ -564,6 +564,8 @@ use products::{PromptShape, handoff_bytes};
 mod routed;
 pub use routed::NanoExperts;
 
+#[path = "nano_side.rs"]
+mod side;
 #[path = "nano_tables.rs"]
 mod tables;
 

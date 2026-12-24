@@ -69,7 +69,7 @@ pub(super) fn read(k: &mut KernelBuilder, fields: &[Reg], [t, odd]: [Reg; 2], do
 
 /// Four codes less 32, times four, a byte each: the nibbles of `low` at the height that block `b` of the stage has them
 /// and its two bits of `tops`.
-fn codes(k: &mut KernelBuilder, low: Reg, tops: Reg, b: u32) -> Reg {
+pub(super) fn codes(k: &mut KernelBuilder, low: Reg, tops: Reg, b: u32) -> Reg {
     let [nibbles, bits, codes] = [0; 3].map(|_| k.reg(RegClass::B32));
     let shift = if b < 2 { "shl.b32" } else { "shr.u32" };
     k.line(format!("{shift} {nibbles}, {low}, 2;"));

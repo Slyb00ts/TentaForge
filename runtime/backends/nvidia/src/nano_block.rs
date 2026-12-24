@@ -30,12 +30,14 @@ use super::{
     NanoTurn, Product, Projection, QUERY_AT, ROUTER_ROWS, ROW_AT, ROW_BYTES, SHARED_ROWS,
     SPARSE_AT, SPARSE_ROWS, WEIGHTS_AT, WIDEST, WIDTH, handoff_bytes, is_finite, shaped, values_of,
 };
-use crate::driver::{Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::driver::{
+    Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream,
+};
 use crate::emitter::kernels::nano_prefill::{BLOCKS, prefill_grid, prefill_product, prefill_views};
 use crate::emitter::kernels::nemochonk::block::{MOST_RUNS, MOST_TOKENS};
 use crate::emitter::kernels::nemochonk::int8::{
-    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_dense_grid, int8_lone_grid,
-    int8_product, int8_rows, int8_rows_grid, int8_views,
+    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_dense_grid, int8_lone_form,
+    int8_lone_grid, int8_product, int8_rows, int8_rows_grid, int8_views,
 };
 use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_BYTES;
 use crate::engine::EngineError;
@@ -220,7 +222,15 @@ pub(in crate::nano_arena) const ROWS_SCORES: usize =
     4 * PromptShape::ROWS.rows * tenta_core_types::ModelShape::nemochonk_nano().vocabulary;
 const SCORES_AT: usize = work(PromptShape::ROWS);
 const RAISED_AT: usize = SCORES_AT + ROWS_SCORES;
-pub(in crate::nano_arena) const ROWS_WORK: usize = RAISED_AT + 4 * PromptShape::ROWS.rows;
+/// What the experts' branch of a pass of decode rows has behind them: its reduced latent rows, their expansion and the packet
+/// of the reduction, and then the codes that its products read. No other operator uses them, so the branch runs beside the
+/// layer's attention.
+const BESIDE_AT: usize = RAISED_AT + 4 * PromptShape::ROWS.rows;
+const BESIDE_CODES_AT: usize =
+    BESIDE_AT + PromptShape::ROWS.rows * (4 * LATENT_ROW as usize + ROW_BYTES + NANO_PACKET_BYTES);
+pub(in crate::nano_arena) const ROWS_WORK: usize =
+    BESIDE_CODES_AT + PromptShape::ROWS.rows * Int8Codes::Sixteen.row_bytes(WIDTH);
+const _: () = assert!(BESIDE_AT.is_multiple_of(16) && BESIDE_CODES_AT.is_multiple_of(16));
 
 /// The granules either form's scratch is charged as.
 const _: () = assert!(
@@ -305,6 +315,16 @@ pub(super) fn coded_programs(
     Ok(CodedPrograms { tiles: tiles? })
 }
 
+/// The launch of a decode row over the matrices of one encoding.
+pub(super) struct LoneLaunch {
+    pub(super) function: Arc<LoadedKernel>,
+    pub(super) grid: LaunchConfig,
+    /// The block that each matrix starts at.
+    pub(super) starts: Vec<u32>,
+    /// The turns of its blocks, where the program goes down the rows.
+    pub(super) turns: Option<u32>,
+}
+
 /// Load the launch of a decode row over `rows` of each matrix of `columns` that stores its weights so, and the block that
 /// each starts at. `up` stores the activation, which the down projection codes itself.
 pub(super) fn lone_program(
@@ -314,7 +334,7 @@ pub(super) fn lone_program(
     (weights, columns): (Int8Weights, u32),
     rows: &[u32],
     up: bool,
-) -> Result<(Arc<LoadedKernel>, LaunchConfig, Vec<u32>), EngineError> {
+) -> Result<LoneLaunch, EngineError> {
     let named = |e: String| {
         EngineError(format!(
             "Nano row over {weights:?} [{rows:?}, {columns}]: {e}"
@@ -322,19 +342,23 @@ pub(super) fn lone_program(
     };
     let matrix = Int8Matrix {
         weights,
-        form: Int8Form::Lone {
-            parts: rows.len() as u32,
-        },
+        form: int8_lone_form(target, weights, columns, rows),
         codes: Int8Codes::Sixteen,
     };
     let kernel = int8_product(target, matrix, columns, coded_out(up))
         .map_err(|e| named(format!("{e:?}")))?;
-    let program = modules
+    let function = modules
         .load(card, &kernel.descriptor, &kernel.image)
         .map_err(|e| named(e.to_string()))?;
-    let (grid, starts) =
-        int8_lone_grid(matrix, columns, rows).ok_or_else(|| named("no launch".to_owned()))?;
-    Ok((program, grid, starts))
+    let units = card.info().multiprocessors;
+    let (grid, starts, turns) = int8_lone_grid(matrix, columns, rows, units)
+        .ok_or_else(|| named("no launch".to_owned()))?;
+    Ok(LoneLaunch {
+        function,
+        grid,
+        starts,
+        turns,
+    })
 }
 
 /// Tokens that a tile of an entry of [`entries`] reads.
@@ -369,6 +393,7 @@ impl RowCoding {
         columns: usize,
         from: &DeviceView<'_>,
         to: &DeviceView<'_>,
+        stream: Option<&Stream>,
     ) -> Result<(), EngineError> {
         let tokens = from.len() / (4 * columns).max(1);
         let grid = [columns, tokens].map(u32::try_from);
@@ -395,7 +420,7 @@ impl RowCoding {
             Arg::U32(columns),
         ];
         self.program
-            .launch(&grid, &args, None)
+            .launch(&grid, &args, stream)
             .map_err(|e| EngineError(e.to_string()))
     }
 }
@@ -420,7 +445,7 @@ impl Block {
     /// The scratch of a pass of decode rows with their scores, whose products read `codes`.
     pub(super) fn rows(card: &Arc<Card>, codes: Option<Int8Codes>) -> Result<Self, EngineError> {
         let scratch = card.alloc(ROWS_WORK)?;
-        let raised = scratch.alias(RAISED_AT, ROWS_WORK - RAISED_AT)?;
+        let raised = scratch.alias(RAISED_AT, BESIDE_AT - RAISED_AT)?;
         let shape = PromptShape {
             codes,
             ..PromptShape::ROWS
@@ -550,6 +575,16 @@ fn routed_places(tokens: usize) -> [usize; 5] {
     })
 }
 
+/// [`routed_places`] of what the experts' branch of a pass of decode rows has to itself: the reduced latent rows, their
+/// expansion and the packet of the reduction.
+fn beside_places(tokens: usize) -> [usize; 3] {
+    let mut end = BESIDE_AT;
+    [4 * LATENT_ROW as usize, ROW_BYTES, NANO_PACKET_BYTES].map(|bytes| {
+        end += tokens * bytes;
+        end - tokens * bytes
+    })
+}
+
 /// Where the input rows of a group lie, as scratch bytes.
 #[derive(Clone, Copy)]
 enum Input {
@@ -558,6 +593,8 @@ enum Input {
     /// The same for some of the rows of a pass of so many. Their codes lie behind the whole pass, whose other rows have planes
     /// that are still to be read.
     Some(usize, usize),
+    /// Those of the experts' branch of a pass of decode rows, whose codes have a place of their own.
+    Beside(usize),
     /// FP32 rows whose codes the group before left behind.
     Coded(usize),
     /// The codes of an activation.
@@ -609,6 +646,7 @@ impl<'a> Planes<'a> {
         let (rows, codes, coding) = match input {
             Input::Rows(at) => (Some(at), Block::coded_at(tokens), block.coding.as_ref()),
             Input::Some(at, pass) => (Some(at), Block::coded_at(pass), block.coding.as_ref()),
+            Input::Beside(at) => (Some(at), BESIDE_CODES_AT, block.coding.as_ref()),
             Input::Coded(at) => (Some(at), Block::coded_at(tokens), None),
             Input::Activated(at) => (None, at, None),
         };
@@ -697,9 +735,14 @@ impl<'a> Planes<'a> {
         })
     }
 
-    /// Queue every matrix on the default stream. A refused launch waits for the work already queued.
+    /// Queue every matrix on the default stream.
     fn submit(&self) -> Result<(), EngineError> {
-        let queued = self.queue();
+        self.submit_on(None)
+    }
+
+    /// Queue every matrix on a stream. A refused launch waits for the work already queued.
+    fn submit_on(&self, stream: Option<&Stream>) -> Result<(), EngineError> {
+        let queued = self.queue(stream);
         if queued.is_err() {
             // A thread that records has nothing to wait for, and its wait is refused.
             let _ = self.scratch.card().synchronize();
@@ -707,9 +750,9 @@ impl<'a> Planes<'a> {
         queued
     }
 
-    fn queue(&self) -> Result<(), EngineError> {
+    fn queue(&self, stream: Option<&Stream>) -> Result<(), EngineError> {
         if let (Some(from), Some((coding, columns, to))) = (&self.input, &self.coding) {
-            coding.queue(*columns, from, to)?;
+            coding.queue(*columns, from, to, stream)?;
         }
         for job in &self.jobs {
             let input = if job.coded {
@@ -726,7 +769,7 @@ impl<'a> Planes<'a> {
             args.extend(job.words.iter().map(|&word| Arg::U32(word)));
             args.extend(job.table.as_ref().map(Arg::View));
             job.program
-                .launch(&job.launch, &args, None)
+                .launch(&job.launch, &args, stream)
                 .map_err(|e| EngineError(e.to_string()))?;
         }
         Ok(())
@@ -850,40 +893,80 @@ impl NanoFeedForward {
         Ok((routes, latent))
     }
 
-    /// `route_on_card` for the decode rows of a pass, whose shared branch it queues too. `choose` gets the router's planes
-    /// and the place of the packet of the reduction. Only `expand_rows` for the same layer and pass may follow.
-    pub(in crate::nano_arena) fn route_rows_on_card(
+    /// `queue_router` for the decode rows of a pass. Return the router's planes and the packet of the reduction.
+    pub(in crate::nano_arena) fn queue_router_rows(
         &mut self,
         layer: usize,
         pass: NanoTurn,
-        choose: impl FnOnce([&DeviceView<'_>; 2]) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
+        stream: Option<&Stream>,
+    ) -> Result<[DeviceView<'_>; 2], EngineError> {
         let tokens = pass.tokens();
         let router = self
             .projections
             .get(&(layer, Projection::Router))
             .filter(|m| self.admits(pass) && shaped(m, WIDTH, &ROUTER_ROWS))
             .ok_or("invalid Nano routed pass")?;
+        let arena = &self.arenas.buffers[0];
+        let block = &self.several[pass.place()];
+        let (kept, at) = (Input::Beside(kept_at(tokens)), tokens * ROUTED_AT);
+        let router = Planes::resolve(&router.list, arena, block, kept, at, tokens)?;
+        let [.., packet] = beside_places(tokens);
+        let packet = block.scratch.view(packet, tokens * NANO_PACKET_BYTES)?;
+        self.failed = true;
+        router.submit_on(stream)?;
+        self.failed = false;
+        self.routed = Some(layer);
+        Ok([router.output, packet])
+    }
+
+    /// `queue_shared` for the decode rows of a pass.
+    pub(in crate::nano_arena) fn queue_shared_rows(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+    ) -> Result<usize, EngineError> {
+        let tokens = pass.tokens();
         let [up, down] = self
             .blocks
             .get(&layer)
             .map(|pair| pair.each_ref().map(|m| &m.list[0]))
-            .filter(|[up, _]| up.rows == SHARED_ROWS)
+            .filter(|[up, _]| self.admits(pass) && up.rows == SHARED_ROWS)
             .ok_or("invalid Nano routed pass")?;
-        let arena = &self.arenas.buffers[0];
+        let [mid, last, ..] = routed_places(tokens);
         let block = &self.several[pass.place()];
-        let (kept, at) = (Input::Rows(kept_at(tokens)), tokens * ROUTED_AT);
-        let router = Planes::resolve(&router.list, arena, block, kept, at, tokens)?;
-        let [mid, last, _, _, packet] = routed_places(tokens);
-        let [up, down] = pair([up, down], arena, block, [mid, last], tokens)?;
-        let packet = block.scratch.view(packet, tokens * NANO_PACKET_BYTES)?;
+        let [up, down] = pair(
+            [up, down],
+            &self.arenas.buffers[0],
+            block,
+            [mid, last],
+            tokens,
+        )?;
         self.failed = true;
-        router.submit()?;
-        choose([&router.output, &packet])?;
         up.submit()?;
         down.submit()?;
-        self.several[pass.place()].staged = Some((layer, Projection::Router, tokens));
-        Ok(())
+        self.failed = false;
+        Ok(last)
+    }
+
+    /// Where [`Self::expand_beside`] leaves the expanded rows of a pass.
+    pub(in crate::nano_arena) fn expanded(&self, pass: NanoTurn) -> usize {
+        let [_, expanded, _] = beside_places(pass.tokens());
+        expanded
+    }
+
+    /// `expand` for the decode rows of a pass, after the caller queued the reduced latent rows.
+    pub(in crate::nano_arena) fn expand_beside(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+        stream: Option<&Stream>,
+    ) -> Result<usize, EngineError> {
+        if !self.admits(pass) || self.routed.take() != Some(layer) {
+            return Err("unrouted Nano latent rows".into());
+        }
+        let [latent, expanded, _] = beside_places(pass.tokens());
+        self.queue_expansion(layer, pass, (Input::Beside(latent), expanded), stream)?;
+        Ok(expanded)
     }
 
     /// Queue the scores of every row at the scratch start and return where they lie, `[tokens, vocabulary]`.
@@ -940,7 +1023,16 @@ impl NanoFeedForward {
         pass: NanoTurn,
     ) -> Result<[DeviceView<'_>; 2], EngineError> {
         let tokens = pass.tokens();
-        let [.., latent, _, packet] = routed_places(tokens);
+        let [latent, packet] = match pass {
+            NanoTurn::Rows(_) => {
+                let [latent, _, packet] = beside_places(tokens);
+                [latent, packet]
+            }
+            NanoTurn::Row | NanoTurn::Block(_) => {
+                let [.., latent, _, packet] = routed_places(tokens);
+                [latent, packet]
+            }
+        };
         let scratch = &self.several[pass.place()].scratch;
         Ok([
             scratch.view(packet, tokens * NANO_PACKET_BYTES)?,
@@ -958,25 +1050,31 @@ impl NanoFeedForward {
         if self.several[pass.place()].staged.take() != Some((layer, Projection::Router, tokens)) {
             return Err("unstaged Nano shared block".into());
         }
+        let [_, shared, latent, expanded, _] = routed_places(tokens);
+        self.queue_expansion(layer, pass, (Input::Rows(latent), expanded), None)?;
+        Ok([shared, expanded])
+    }
+
+    fn queue_expansion(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+        (latent, expanded): (Input, usize),
+        stream: Option<&Stream>,
+    ) -> Result<(), EngineError> {
         let matrices = self
             .projections
             .get(&(layer, Projection::Expand))
             .filter(|m| shaped(m, LATENT_ROW as usize, &[WIDTH as u32]))
             .ok_or("missing Nano product group")?;
         let arena = &self.arenas.buffers[0];
-        let [_, shared, latent, expanded, _] = routed_places(tokens);
-        let latent = Input::Rows(latent);
-        Planes::resolve(
-            &matrices.list,
-            arena,
-            &self.several[pass.place()],
-            latent,
-            expanded,
-            tokens,
-        )?
-        .submit()?;
+        let block = &self.several[pass.place()];
+        let tokens = pass.tokens();
+        let planes = Planes::resolve(&matrices.list, arena, block, latent, expanded, tokens)?;
+        self.failed = true;
+        planes.submit_on(stream)?;
         self.failed = false;
-        Ok([shared, expanded])
+        Ok(())
     }
 
     /// `stage_gdp` for a block. Only `finish_gdp_rows` for the same layer and row count may follow, after
@@ -1274,6 +1372,13 @@ mod tests {
             );
             let [.., packet] = routed_places(tokens);
             assert!(packet + tokens * NANO_PACKET_BYTES <= kept_at(tokens));
+            assert!(packet.is_multiple_of(16));
+        }
+        for tokens in 1..=PromptShape::ROWS.rows {
+            let [latent, expanded, packet] = beside_places(tokens);
+            assert_eq!([latent, expanded - latent], [BESIDE_AT, tokens * 3_072]);
+            assert_eq!(packet - expanded, tokens * ROW_BYTES);
+            assert!(packet + tokens * NANO_PACKET_BYTES <= BESIDE_CODES_AT);
             assert!(packet.is_multiple_of(16));
         }
     }

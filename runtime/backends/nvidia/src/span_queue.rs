@@ -15,7 +15,7 @@
 //! waits 25 ms for its next round takes 0.4 ms to wake, and the card has nothing to do until then.
 
 use crate::engine::EngineError;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -434,8 +434,75 @@ impl<P> Passes<P> {
     }
 }
 
-/// **What a decode pass of each row count takes on each stage**, in milliseconds, timed once when the span was loaded. No
-/// row's bits depend on the cut of a round, so the cut follows the times.
+/// The rounds that a cut is judged by. The middle one counts, so a round that waited for the host does not.
+const JUDGED: usize = 5;
+/// A cut that was not run for so many rounds of its rows is not judged by what it took then.
+const FORGOTTEN: usize = 1_000;
+
+/// What a round takes beside its passes, in milliseconds: for each pass of its slowest stage, and for each stage that a group
+/// crosses. With them the load's times put the 17 cuts seen on three RTX 3090s, of 3 to 32 rows, in the order that they were
+/// seen in; without them 7, 15, 16, 31 and 32 rows started in a cut that took 3 to 12 % longer
+/// (`evidence/TF-P02-142/nvidia-round-cuts-20261224.md`).
+const BETWEEN: f32 = 0.85;
+const CROSSING: f32 = 0.4;
+
+/// The last rounds of a cut.
+#[derive(Default)]
+struct Cut {
+    took: VecDeque<f32>,
+    /// The number of the last one among the rounds of its rows.
+    seen: usize,
+}
+
+/// **What rounds took while the span served**, each queued behind another of as many rows in as many groups, by the clock of
+/// the last card. The pass times of the load say nothing of what lies between two passes, so a cut that has run is judged by
+/// its own rounds, and a wrong time of the load is put right by the first cut that it chose.
+#[derive(Default)]
+pub(crate) struct RoundTimes {
+    /// By the rows of the round and its groups.
+    cuts: BTreeMap<(usize, usize), Cut>,
+    /// The rounds of so many rows so far, and the groups of the last one.
+    last: BTreeMap<usize, (usize, usize)>,
+}
+
+impl RoundTimes {
+    /// A round of `rows` rows in `count` groups ended `took` milliseconds behind one like it.
+    pub(crate) fn told(&mut self, rows: usize, count: usize, took: f32) {
+        let last = self.last.entry(rows).or_default();
+        *last = (last.0 + 1, count);
+        let cut = self.cuts.entry((rows, count)).or_default();
+        if last.0 - cut.seen > FORGOTTEN {
+            cut.took.clear();
+        }
+        cut.seen = last.0;
+        if cut.took.len() == JUDGED {
+            cut.took.pop_front();
+        }
+        cut.took.push_back(took);
+    }
+
+    /// Whether any cut of so many rows has run.
+    fn knows(&self, rows: usize) -> bool {
+        self.last.contains_key(&rows)
+    }
+
+    /// What such a round takes, once enough were seen. The groups of the last one count for a thirtieth less: rows that
+    /// change their groups wait for each other once.
+    fn of(&self, rows: usize, count: usize) -> Option<f32> {
+        let (rounds, last) = *self.last.get(&rows)?;
+        let cut = self.cuts.get(&(rows, count))?;
+        if cut.took.len() < JUDGED || rounds - cut.seen > FORGOTTEN {
+            return None;
+        }
+        let mut took: Vec<_> = cut.took.iter().copied().collect();
+        took.sort_unstable_by(f32::total_cmp);
+        let kept = if last == count { 29.0 / 30.0 } else { 1.0 };
+        took.get(JUDGED / 2).map(|took| took * kept)
+    }
+}
+
+/// **What a decode pass of each row count takes on each stage**, in milliseconds, timed when the span was loaded. No row's
+/// bits depend on the cut of a round, so the cut follows the times, and those of [`RoundTimes`] before these.
 #[derive(Default)]
 pub(crate) struct PassTimes {
     /// For each stage, by the rows less one. Empty where nothing was timed.
@@ -468,8 +535,8 @@ impl PassTimes {
 
     /// How long a round of `rows` rows in `count` groups takes. One that stands alone has crossed every stage with its last
     /// group. With the next round queued behind it, it takes as long as its slowest stage works, or as a group needs to
-    /// come round, whichever is longer.
-    fn round(&self, rows: usize, count: usize, chained: bool) -> Option<f32> {
+    /// come round, whichever is longer. `gaps` adds what lies between the passes to that.
+    fn round(&self, rows: usize, count: usize, chained: bool, gaps: bool) -> Option<f32> {
         let (size, larger) = (rows / count, rows % count);
         let widest = size + usize::from(larger > 0);
         let (mut across, mut slowest, mut behind) = (0.0, 0.0_f32, 0.0_f32);
@@ -485,7 +552,10 @@ impl PassTimes {
             behind = behind.max(work - wide);
         }
         Some(if chained {
-            slowest.max(across)
+            let gaps = if gaps { 1.0 } else { 0.0 };
+            let between = gaps * BETWEEN * count as f32;
+            let crossing = gaps * CROSSING * self.stages.len() as f32;
+            (slowest + between).max(across + crossing)
         } else {
             across + behind
         })
@@ -493,23 +563,30 @@ impl PassTimes {
 
     /// The groups of a round of `rows` rows over `stages` stages: from as few as a pass of `widest` rows allows to `most`.
     /// One stage runs its groups one after another, so it takes the fewest. Where nothing was timed, a round with another
-    /// behind it keeps every stage at work, and one that stands alone takes the fewest.
+    /// behind it keeps every stage at work, and one that stands alone takes the fewest. A round with another behind it is
+    /// given what such rounds took, `None` one that stands alone.
     pub(crate) fn groups(
         &self,
         (rows, widest): (usize, usize),
         (stages, most): (usize, usize),
-        chained: bool,
+        chained: Option<&RoundTimes>,
     ) -> usize {
         let fewest = rows.div_ceil(widest).max(1);
         if stages == 1 {
             return fewest;
         }
         let counts = fewest..=most.min(rows).max(fewest);
-        let timed = counts.filter_map(|count| Some((count, self.round(rows, count, chained)?)));
+        // beside a cut that has run, one that has not is judged by its passes alone, so one that might be better is tried
+        let gaps = !chained.is_some_and(|rounds| rounds.knows(rows));
+        let timed = counts.filter_map(|count| {
+            let seen = chained.and_then(|rounds| rounds.of(rows, count));
+            let took = seen.or_else(|| self.round(rows, count, chained.is_some(), gaps))?;
+            Some((count, took))
+        });
         let best = (!self.stages.is_empty())
             .then(|| timed.min_by(|a, b| a.1.total_cmp(&b.1)))
             .flatten();
-        let untimed = if chained {
+        let untimed = if chained.is_some() {
             stages.min(rows).max(fewest)
         } else {
             fewest
@@ -844,7 +921,9 @@ mod tests {
     #[test]
     fn a_round_is_cut_by_what_the_cards_take() {
         let times = measured();
-        let groups = |rows, chained| times.groups((rows, 32), (3, 4), chained);
+        let nothing = RoundTimes::default();
+        let behind = |chained: bool| chained.then_some(&nothing);
+        let groups = |rows, chained| times.groups((rows, 32), (3, 4), behind(chained));
         // two groups of four come round sooner than the last stage runs three and three and two
         assert_eq!(
             [1, 2, 4, 8, 16, 32].map(|n| groups(n, true)),
@@ -854,9 +933,101 @@ mod tests {
         for chained in [false, true] {
             assert!((33..=128).all(|rows| groups(rows, chained) >= rows.div_ceil(32)));
             // one card has nothing to win
-            let alone = |rows| times.groups((rows, 32), (1, 4), chained);
+            let alone = |rows| times.groups((rows, 32), (1, 4), behind(chained));
             assert_eq!([1, 32, 33, 128].map(alone), [1, 1, 2, 4]);
         }
+    }
+
+    /// **The first round of a row count already runs the cut that its rounds were fastest in.** The pass times are those of one
+    /// start on three RTX 3090s; each row count's best cut is the one that its served rounds took least in, of the cuts seen.
+    ///
+    /// **Mutation caught.** Without what lies between the passes (`BETWEEN` and `CROSSING` zero), 7, 15, 16, 31 and 32 rows
+    /// start in three groups.
+    #[test]
+    fn the_first_cut_counts_what_lies_between_the_passes() {
+        let rows = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 20, 26, 32];
+        let stages = [
+            [
+                3.7, 3.8, 4.2, 4.8, 5.3, 5.5, 6.0, 6.4, 7.0, 7.3, 7.7, 7.9, 8.6, 10.2, 11.5, 12.8,
+            ],
+            [
+                3.3, 3.3, 3.8, 4.4, 4.6, 5.0, 5.3, 5.5, 6.1, 6.3, 6.5, 6.9, 7.0, 8.4, 9.3, 10.2,
+            ],
+            [
+                4.5, 4.7, 5.2, 5.6, 5.9, 6.3, 6.6, 6.8, 7.6, 7.8, 7.9, 8.4, 8.9, 10.7, 11.8, 13.3,
+            ],
+        ];
+        let times = PassTimes::of(&rows, &stages.map(Vec::from));
+        let nothing = RoundTimes::default();
+        let cuts = [7, 8, 15, 16, 31, 32].map(|n| times.groups((n, 32), (3, 4), Some(&nothing)));
+        assert_eq!(cuts, [2; 6]);
+    }
+
+    /// **A start whose pass times are wrong runs the best cut within a few rounds.** One start of 13 on three RTX 3090s ran 8
+    /// clients at 354 tokens a second where the others ran 457: its rounds took 22.5 ms and not 17.6 (TF-P02-142). Here a pass
+    /// of three or four rows was timed a third too long, so four groups of two look best.
+    ///
+    /// **Mutation caught.** Judging a cut by the pass times alone (`RoundTimes::of` answering nothing) keeps the four groups.
+    #[test]
+    fn a_cut_is_judged_by_what_its_rounds_took() {
+        let rows = [1, 2, 3, 4, 5, 6, 7, 8];
+        let right = [
+            vec![3.5, 3.6, 5.1, 5.2, 6.7, 7.1, 7.5, 7.8],
+            vec![3.1, 3.2, 4.5, 4.6, 5.7, 6.2, 6.5, 6.6],
+            vec![4.8, 4.6, 6.6, 6.2, 8.4, 8.9, 9.2, 9.1],
+        ];
+        // what a round of eight rows takes in one to four groups
+        let took = |count: usize| [25.0, 17.6, 19.5, 22.5][count - 1];
+        let run = |stages: &[Vec<f32>]| {
+            let times = PassTimes::of(&rows, stages);
+            let mut rounds = RoundTimes::default();
+            let mut before = 0;
+            let cuts = (0..60).map(|round| {
+                let count = times.groups((8, 32), (3, 4), Some(&rounds));
+                // a round behind one of another cut tells nothing, and every seventh waits for the host
+                if count == before {
+                    let late = if round % 7 == 0 { 30.0 } else { 0.0 };
+                    rounds.told(8, count, took(count) + late);
+                }
+                before = count;
+                count
+            });
+            cuts.collect::<Vec<_>>()
+        };
+        assert_eq!(run(&right), [2; 60]);
+        let wrong = right.map(|mut stage| {
+            stage[2] *= 1.33;
+            stage[3] *= 1.33;
+            stage
+        });
+        let cuts = run(&wrong);
+        assert_eq!(cuts[0], 4);
+        assert_eq!(cuts[20..], [2; 40], "{cuts:?}");
+    }
+
+    /// Two cuts that take the same do not take turns, and one that was slow long ago is tried again.
+    #[test]
+    fn the_last_cut_stays_unless_another_is_better() {
+        let times = PassTimes::of(&[1, 2, 3, 4], &vec![vec![1.0, 1.9, 2.9, 3.7]; 3]);
+        let groups = |rounds: &RoundTimes| times.groups((4, 32), (3, 2), Some(rounds));
+        let mut rounds = RoundTimes::default();
+        let tell = |rounds: &mut RoundTimes, count, took, times| {
+            for _ in 0..times {
+                rounds.told(4, count, took);
+            }
+        };
+        tell(&mut rounds, 1, 12.1, JUDGED);
+        tell(&mut rounds, 2, 12.0, JUDGED);
+        assert_eq!(groups(&rounds), 2);
+        tell(&mut rounds, 1, 12.3, JUDGED);
+        assert_eq!(groups(&rounds), 1);
+        tell(&mut rounds, 1, 13.0, JUDGED);
+        assert_eq!(groups(&rounds), 2);
+        // the pass times foretell 5.7 ms in two groups, whose last round is ten rounds back
+        tell(&mut rounds, 1, 9.0, FORGOTTEN - 10);
+        assert_eq!(groups(&rounds), 1);
+        tell(&mut rounds, 1, 9.0, 1);
+        assert_eq!(groups(&rounds), 2);
     }
 
     #[test]
@@ -869,11 +1040,11 @@ mod tests {
         assert_eq!(ahead, [0, 4_000, 6_500, 0].map(Duration::from_micros));
         let nothing = PassTimes::default();
         assert_eq!(
-            [1, 2, 8].map(|n| nothing.groups((n, 32), (3, 4), true)),
+            [1, 2, 8].map(|n| nothing.groups((n, 32), (3, 4), Some(&RoundTimes::default()))),
             [1, 2, 3]
         );
         assert_eq!(
-            [1, 8, 40].map(|n| nothing.groups((n, 32), (3, 4), false)),
+            [1, 8, 40].map(|n| nothing.groups((n, 32), (3, 4), None)),
             [1, 1, 2]
         );
     }

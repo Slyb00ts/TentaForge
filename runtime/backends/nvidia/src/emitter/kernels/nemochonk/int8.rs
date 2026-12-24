@@ -54,6 +54,7 @@ pub use weights::Int8Weights;
 mod grids;
 mod nibbles;
 mod six;
+mod walk;
 mod weights;
 
 /// Rows of one warp, the height of an `mma`.
@@ -106,6 +107,9 @@ pub enum Int8Form {
     /// code the row themselves while their first weights are on the way, so a lone row waits for no launch before its
     /// product.
     Lone { parts: u32 },
+    /// The same launch by the program whose threads keep their columns and go down the rows, for weights that no table
+    /// spells.
+    Walk { parts: u32 },
 }
 
 /// Most matrices of a [`Int8Form::Lone`] launch.
@@ -182,7 +186,9 @@ impl Int8Matrix {
     /// Blocks of rows that a block of a launch multiplies one after the other.
     const fn rounds(self, columns: u32) -> u32 {
         let spans = match (self.form, self.codes) {
-            (Int8Form::Dense { .. } | Int8Form::Lone { .. }, _) => return 1,
+            (Int8Form::Dense { .. } | Int8Form::Lone { .. } | Int8Form::Walk { .. }, _) => {
+                return 1;
+            }
             (Int8Form::Routed, Int8Codes::Eight) => LONG,
             (Int8Form::Routed, Int8Codes::Sixteen) => SHORT,
         };
@@ -194,7 +200,8 @@ impl Int8Matrix {
         match (self.form, self.codes) {
             (Int8Form::Dense { tiles, .. }, _) => tiles,
             (Int8Form::Routed, Int8Codes::Eight) => ROUTED_WIDE,
-            (Int8Form::Routed, Int8Codes::Sixteen) | (Int8Form::Lone { .. }, _) => 1,
+            (Int8Form::Routed, Int8Codes::Sixteen)
+            | (Int8Form::Lone { .. } | Int8Form::Walk { .. }, _) => 1,
         }
     }
 
@@ -256,7 +263,10 @@ impl Int8Matrix {
 
     /// Shared memory of a block, static and dynamic. Only a lone row's takes more for more `columns`.
     const fn shared(self, columns: u32) -> [u32; 2] {
-        let bytes = self.grid_at(columns) + self.weights.grid()[1];
+        let bytes = match (self.form, walk::Walk::of(self.weights, columns)) {
+            (Int8Form::Walk { .. }, Some(walk)) => walk.shared(),
+            _ => self.grid_at(columns) + self.weights.grid()[1],
+        };
         if bytes > SHARED {
             [0, bytes]
         } else {
@@ -302,6 +312,30 @@ pub fn int8_dense_grid(
     )
 }
 
+/// The program that a lone row's launch over matrices of `columns` and each of `rows` takes on a card: the faster one of
+/// each encoding and size as the RTX 3090 ran them, and [`Int8Form::Lone`] on the others. Both leave the same bits.
+#[must_use]
+pub fn int8_lone_form(
+    target: Target,
+    weights: Int8Weights,
+    columns: u32,
+    rows: &[u32],
+) -> Int8Form {
+    let parts = rows.len() as u32;
+    let stride = u64::from(weights.stride(columns).unwrap_or(0));
+    let bytes = stride * rows.iter().copied().map(u64::from).sum::<u64>();
+    let walks = match weights {
+        Int8Weights::Q6K => true,
+        Int8Weights::Q8_0 => columns >= 3072 && bytes < 5 << 20,
+        _ => !weights.tabled() && bytes >= 16 << 20,
+    };
+    if target == Target::Sm86 && walks {
+        Int8Form::Walk { parts }
+    } else {
+        Int8Form::Lone { parts }
+    }
+}
+
 /// The launch of a lone row over matrices of `columns` and each of `rows`, and the block that each matrix starts at.
 /// `None` where a matrix has fewer than sixteen rows or the program takes another number of them.
 #[must_use]
@@ -309,24 +343,32 @@ pub fn int8_lone_grid(
     matrix: Int8Matrix,
     columns: u32,
     rows: &[u32],
-) -> Option<(LaunchConfig, Vec<u32>)> {
-    let Int8Form::Lone { parts } = matrix.form else {
-        return None;
+    units: u32,
+) -> Option<(LaunchConfig, Vec<u32>, Option<u32>)> {
+    let (parts, height, warps, turns) = match matrix.form {
+        Int8Form::Lone { parts } => (parts, ROWS * WARPS, WARPS, None),
+        Int8Form::Walk { parts } => {
+            let walk = walk::Walk::of(matrix.weights, columns)?;
+            let turns = walk.turns(rows, units);
+            (parts, walk.side * turns, walk.warps(), Some(turns))
+        }
+        _ => return None,
     };
     let mut blocks = 0u32;
     let mut starts = Vec::with_capacity(rows.len());
     for &rows in rows {
         starts.push(blocks);
-        blocks = blocks.checked_add(rows.div_ceil(ROWS * WARPS))?;
+        blocks = blocks.checked_add(rows.div_ceil(height))?;
     }
     let holds = rows.len() == parts as usize && rows.iter().all(|&rows| rows >= ROWS);
     (holds && blocks <= i32::MAX as u32).then_some((
         LaunchConfig {
             grid: [blocks, 1, 1],
-            block: [32, WARPS, 1],
+            block: [32, warps, 1],
             dynamic_shared_bytes: matrix.shared(columns)[1],
         },
         starts,
+        turns,
     ))
 }
 
@@ -809,7 +851,7 @@ impl Lane {
     fn read(k: &mut KernelBuilder, form: Int8Form, rounds: u32) -> Result<Self, EmitError> {
         let axis = match form {
             Int8Form::Dense { .. } => "y",
-            Int8Form::Routed | Int8Form::Lone { .. } => "x",
+            Int8Form::Routed | Int8Form::Lone { .. } | Int8Form::Walk { .. } => "x",
         };
         let rows = k.ld_param("rows")?;
         let block = k.reg(RegClass::B32);
@@ -1553,6 +1595,9 @@ pub fn int8_product(
     columns: u32,
     out: Int8Out,
 ) -> Result<PtxKernel, EmitError> {
+    if let Int8Form::Walk { .. } = matrix.form {
+        return walk::program(target, matrix, columns, out);
+    }
     let Int8Matrix {
         weights: own,
         form,
@@ -1575,7 +1620,9 @@ pub fn int8_product(
             format!("nano_int{bits}_{}_{}{ahead}", own.name(), matrix.tokens())
         }
         Int8Form::Routed => format!("nano_int{bits}_{}_routed", own.name()),
-        Int8Form::Lone { parts } => format!("nano_int{bits}_{}_row_{parts}", own.name()),
+        Int8Form::Lone { parts } | Int8Form::Walk { parts } => {
+            format!("nano_int{bits}_{}_row_{parts}", own.name())
+        }
     };
     let up = if out == Int8Out::Activated { "_up" } else { "" };
     let mut builder = KernelBuilder::new(target, &format!("{family}{up}_{columns}"))?;
@@ -1601,7 +1648,7 @@ pub fn int8_product(
     }
     let ahead = match form {
         Int8Form::Dense { ahead, .. } => ahead,
-        Int8Form::Routed => false,
+        Int8Form::Routed | Int8Form::Walk { .. } => false,
         Int8Form::Lone { .. } => target == Target::Sm121a,
     };
     let read = int8_row_bytes(columns as usize) as u32;

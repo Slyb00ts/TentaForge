@@ -171,6 +171,23 @@ fn compute(op: &str, a: [u64; 4]) -> u64 {
         "min.u32" => low(0).min(low(1)),
         "max.u32" => low(0).max(low(1)),
         "rem.u32" => low(0) % low(1),
+        "div.u32" => low(0) / low(1),
+        "mul.lo.s32" => u64::from((a[0] as i32).wrapping_mul(a[1] as i32) as u32),
+        "mad.lo.s32" => u64::from(
+            (a[0] as i32)
+                .wrapping_mul(a[1] as i32)
+                .wrapping_add(a[2] as i32) as u32,
+        ),
+        "dp4a.s32.s32" => {
+            let [x, y] = [0, 1].map(|i| {
+                (a[i] as u32)
+                    .to_le_bytes()
+                    .map(|byte| i32::from(byte as i8))
+            });
+            let sum: i32 = x.iter().zip(y).map(|(x, y)| x * y).sum();
+            u64::from(sum.wrapping_add(a[2] as i32) as u32)
+        }
+        "cvt.rn.f32.s32" => bits(a[0] as i32 as f32),
         "and.b32" | "and.b64" | "and.pred" => a[0] & a[1],
         "or.b32" => a[0] | a[1],
         "xor.b32" => a[0] ^ a[1],
@@ -224,7 +241,7 @@ fn compute(op: &str, a: [u64; 4]) -> u64 {
 /// Bytes of a load's or a store's element.
 fn element(op: &str) -> usize {
     match op.rsplit('.').next().unwrap() {
-        "u8" => 1,
+        "u8" | "s8" => 1,
         "b16" | "u16" => 2,
         _ => 4,
     }
@@ -338,6 +355,9 @@ impl Warp {
                         let mut word = [0; 8];
                         word[..bytes].copy_from_slice(one);
                         loaded[i][lane] = u64::from_le_bytes(word);
+                        if op.ends_with("s8") {
+                            loaded[i][lane] = u64::from(one[0] as i8 as i32 as u32);
+                        }
                     }
                 }
                 for (&to, word) in to.iter().zip(loaded) {

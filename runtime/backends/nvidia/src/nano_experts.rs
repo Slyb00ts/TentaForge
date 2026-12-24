@@ -4,6 +4,7 @@
 // Example: let rows = experts.run(layer, &selection, &latent)?;
 // =============================================================================
 
+use super::side::{SideRoad, forks_early};
 use super::tables::{LaneTable, LaneTables};
 use super::{
     NanoArenas,
@@ -232,15 +233,13 @@ struct Cache {
     slots: crate::nano_cache::Bound<DeviceBuffer>,
 }
 
-/// What a decode row runs where one card holds every expert: the choice of its experts and their pairs, on a stream of
-/// their own behind the router's `scored`. The default stream takes their results up behind `done`. In a recorded row those
-/// two events alone order them, so they start while the shared branch still drains, and no launch of either waits for memory
-/// alone. Launched one by one they are in order with everything on the default stream, for the stream is a blocking one:
-/// a row that fails between the two events leaves nothing that a wait for the card would miss.
+/// What a decode row runs where one card holds every expert: the choice of its experts and their pairs, on a road beside the
+/// other operators.
 struct Beside {
-    scored: Event,
-    done: Event,
-    stream: std::sync::Mutex<Stream>,
+    side: SideRoad,
+    /// Whether the branch starts before the attention, with its router, the sum of its experts and the expansion on the
+    /// road too.
+    early: bool,
     exact: Choice,
     /// For banks that read codes.
     coded: Option<Choice>,
@@ -253,6 +252,9 @@ struct Choice {
     /// The choice whose rows share their experts, and what cuts it into tiles.
     shared: [Arc<LoadedKernel>; 2],
 }
+
+/// What a branch of a target that lets the host pick is refused with.
+const UNROUTED: &str = "no Nano row is routed here";
 
 /// Whether the picks of a decode pass are read in codes where its plan has them. Their arithmetic is most of the time on the
 /// RTX 3090, and on the GB10 the reads of the weights are.
@@ -285,11 +287,9 @@ impl Beside {
                 ],
             })
         };
-        let stream = card.create_stream(crate::driver::StreamKind::blocking())?;
         Ok(Self {
-            scored: card.create_event()?,
-            done: card.create_event()?,
-            stream: std::sync::Mutex::new(stream),
+            side: SideRoad::new(card)?,
+            early: forks_early(target_of(card)?),
             exact: choice(None)?,
             coded: codes.map(|codes| choice(Some(codes))).transpose()?,
         })
@@ -770,10 +770,20 @@ impl NanoExperts {
         self.beside.is_some()
     }
 
-    /// Queue the choice of the experts of a pass of `rows` decode rows and the ten pairs of each beside the work already
-    /// queued. Bind the router's planes, the correction of every expert and the heads of the reduction's packet. The
-    /// default stream waits for the pairs from [`Self::join`] on. A row with a value that is no number gets gate weights
-    /// that are none.
+    /// Whether the expert branch of a decode pass starts before the attention.
+    pub(super) fn early(&self) -> bool {
+        self.beside.as_ref().is_some_and(|beside| beside.early)
+    }
+
+    /// The road beside a decode pass's other operators, where its experts run.
+    pub(super) fn side(&self) -> Result<&SideRoad, EngineError> {
+        let beside = self.beside.as_ref().ok_or(UNROUTED)?;
+        Ok(&beside.side)
+    }
+
+    /// Queue the choice of the experts of a pass of `rows` decode rows and the ten pairs of each on [`Self::side`],
+    /// between its fork and its end. Bind the router's planes, the correction of every expert and the heads of the reduction's
+    /// packet. A row with a value that is no number gets gate weights that are none.
     ///
     /// Several rows read an expert that they share once, where both banks have a program for that. A row's bits are those
     /// of its own pair.
@@ -785,7 +795,7 @@ impl NanoExperts {
         let invalid = || EngineError::from("invalid Nano expert choice");
         let results = self.results();
         let (Some(beside), [rank], [arena], false) = (
-            &mut self.beside,
+            &self.beside,
             self.ranks.as_slice(),
             self.arenas.buffers.as_slice(),
             self.failed,
@@ -837,12 +847,9 @@ impl NanoExperts {
         ];
         let views = [scores, correction, &packet, gates].map(Arg::View);
         let args = [views.as_slice(), &strides.map(Arg::U64)].concat();
-        let stream = beside.stream.get_mut();
-        let stream: &Stream = stream.map_err(|_| "poisoned Nano expert stream")?;
-        self.failed = true;
+        let side = beside.side.stream()?;
+        let stream = side.as_deref();
         let queued = (|| -> Result<(), EngineError> {
-            beside.scored.record(None)?;
-            stream.wait_event(&beside.scored)?;
             let grid = route_grid(rows as u32);
             let choice = match coded {
                 Some(_) => beside.coded.as_ref().ok_or_else(invalid)?,
@@ -850,14 +857,14 @@ impl NanoExperts {
             };
             let [route, tiles] = &choice.shared;
             let route = if shares { route } else { &choice.own };
-            let route = route.launch(&grid, &args, Some(stream));
+            let route = route.launch(&grid, &args, stream);
             route.map_err(super::error)?;
             if shares {
                 // A tile's offsets are 32 bits wide, so the bytes of one expert are too.
                 let mut args = [&packet, gates].map(Arg::View).to_vec();
                 args.extend(strides.map(|bytes| Arg::U32(bytes as u32)));
                 args.push(Arg::U32(rows as u32));
-                let cut = tiles.launch(&shared_grid(), &args, Some(stream));
+                let cut = tiles.launch(&shared_grid(), &args, stream);
                 cut.map_err(super::error)?;
             }
             for (((bank, grid), (input, output)), width) in banks
@@ -886,19 +893,13 @@ impl NanoExperts {
                 let table = bank.table.as_ref().filter(|_| tabled);
                 let table = table.map(LaneTable::view).transpose()?;
                 args.extend(table.as_ref().map(Arg::View));
-                function
-                    .launch(grid, &args, Some(stream))
-                    .map_err(super::error)?;
+                function.launch(grid, &args, stream).map_err(super::error)?;
             }
-            Ok(beside.done.record(Some(stream))?)
+            Ok(())
         })();
+        drop(side);
+        self.failed = true;
         self.settle(queued)
-    }
-
-    /// Make the default stream wait for the rows of the last [`Self::choose`].
-    pub(super) fn join(&self) -> Result<(), EngineError> {
-        let beside = self.beside.as_ref().ok_or("no Nano row is routed here")?;
-        Ok(beside.done.hold_default()?)
     }
 
     /// Whether the banks of a layer read coded latent rows in a prompt block.
@@ -1217,7 +1218,7 @@ impl NanoExperts {
             if let Latents::Card(plane, coding) = latent {
                 let work = &self.ranks[0].work;
                 let own = work.view(placed.start, placed.len())?;
-                coding.queue(EXPERT_WIDTH, plane, &own)?;
+                coding.queue(EXPERT_WIDTH, plane, &own, None)?;
                 let own = work.alias(placed.start, placed.len())?;
                 for (peer, passes) in self.ranks.iter().zip(&packets).skip(1) {
                     if !passes.is_empty() {

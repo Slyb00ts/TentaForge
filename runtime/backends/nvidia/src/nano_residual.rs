@@ -7,7 +7,7 @@
 use super::super::error;
 use super::super::products::{NanoTurn, ROW_AT, shortcut_at};
 use super::{Gains, MODEL, NanoOperators, RowToken, Update, WIDTH};
-use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH as LATENT, NANO_KEEP, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES,
     nano_latent, nano_latent_grid, nano_residual, nano_residual_grid,
@@ -277,13 +277,14 @@ impl Residual {
         &self,
         id: usize,
         [target, local, out]: [&DeviceView<'_>; 3],
+        stream: Option<&Stream>,
     ) -> Result<(), EngineError> {
         let gain = self.gains.get(id).copied().flatten().ok_or_else(invalid)?;
         let gain = self.work.view(gain, 4 * LATENT)?;
         let views = [target, local, &gain, out];
         let grid = nano_latent_grid(views.map(|v| v.len())).ok_or_else(invalid)?;
         self.latent
-            .launch(&grid, &views.map(Arg::View), None)
+            .launch(&grid, &views.map(Arg::View), stream)
             .map_err(error)
     }
 }
@@ -350,13 +351,16 @@ impl NanoOperators {
                         Some(row) => self.queue_turn(index, pass, [&row; 2], 0)?,
                         None => self.resume(pass)?,
                     }
+                    self.queue_ahead(index, part, pass)?;
                     continue;
                 }
                 Some((id, true)) => match pass {
-                    NanoTurn::Row => self.queue_feed_forward(id)?,
+                    NanoTurn::Row => self.finish_feed_forward(id)?,
                     _ => self.queue_feed_forward_pass(id, pass)?,
                 },
                 Some((id, false)) if nemochonk_branches(id).is_some_and(|(sparse, _)| sparse) => {
+                    // The attention stood between the shortcut row and this part.
+                    self.lead_experts(id, pass)?;
                     self.output(id, pass)?
                 }
                 Some((id, false)) => match pass {
@@ -365,8 +369,34 @@ impl NanoOperators {
                 },
             };
             self.follow(index, pass, &update)?;
+            self.queue_ahead(index, part, pass)?;
         }
         Ok(())
+    }
+
+    /// Queue the experts of a layer ahead of the rest of its feed-forward branch.
+    fn lead_experts(&mut self, id: usize, pass: NanoTurn) -> Result<(), EngineError> {
+        match pass {
+            NanoTurn::Row => self.queue_experts(id),
+            NanoTurn::Rows(_) => self.queue_experts_rows(id, pass),
+            NanoTurn::Block(_) => Err(invalid()),
+        }
+    }
+
+    /// Start the experts of a decode pass behind the turn that read their rows, where the same part goes on with the layer's
+    /// attention operator. They need nothing of it.
+    fn queue_ahead(
+        &mut self,
+        index: usize,
+        part: &Range<usize>,
+        pass: NanoTurn,
+    ) -> Result<(), EngineError> {
+        let next = index + 1;
+        let source = self.residual.steps.get(next).and_then(|step| step.source);
+        match source {
+            Some((id, false)) if part.contains(&next) => self.lead_experts(id, pass),
+            _ => Ok(()),
+        }
     }
 
     /// Queue the turn that takes the update of the operator before it.
@@ -855,7 +885,7 @@ mod tests {
             local.write(&own).unwrap();
             let packet = [heads, peers].concat();
             target.write(&packet).unwrap();
-            residual.reduce(id, [&target, &local, &out]).unwrap();
+            residual.reduce(id, [&target, &local, &out], None).unwrap();
             assert!(same(&read(&out), &expected), "latent {id} of {tokens}");
         }
     }

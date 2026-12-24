@@ -53,7 +53,7 @@ fn half(k: &mut KernelBuilder, at: Reg, behind: u32) -> Reg {
 }
 
 /// The byte `i` of `word` less `bias`, times `factor`.
-fn scaled(k: &mut KernelBuilder, word: Reg, i: usize, bias: u32, factor: Reg) -> Reg {
+pub(super) fn scaled(k: &mut KernelBuilder, word: Reg, i: usize, bias: u32, factor: Reg) -> Reg {
     let scale = k.reg(RegClass::F32);
     let select = 0x7650 + i;
     k.line(format!(
@@ -69,7 +69,7 @@ fn scaled(k: &mut KernelBuilder, word: Reg, i: usize, bias: u32, factor: Reg) ->
 
 /// The six-bit numbers of blocks 0 to 3 are the low bits of `low`'s bytes. Those of blocks 4 to 7 have their low four
 /// bits in `rest`, moved down by `shift`, and their top two in `low`'s. `second` says which four a stage has.
-fn sixes(k: &mut KernelBuilder, [low, rest]: [Reg; 2], shift: u32, second: Reg) -> Reg {
+pub(super) fn sixes(k: &mut KernelBuilder, [low, rest]: [Reg; 2], shift: u32, second: Reg) -> Reg {
     let [last, tops, own] = regs(k);
     k.line(format!("shr.u32 {tops}, {low}, 2;"));
     k.line(format!("shr.u32 {last}, {rest}, {shift};"));
@@ -137,7 +137,7 @@ pub(super) fn read(
 }
 
 /// The levels that the four nibbles in the lowest bits of `picks` name.
-fn levels(k: &mut KernelBuilder, picks: Reg) -> Reg {
+pub(super) fn levels(k: &mut KernelBuilder, picks: Reg) -> Reg {
     let [others, low, high, mask, levels] = regs(k);
     // the third bit of a selector would answer a byte's sign: the lower table's turn it into ones that the mask drops
     k.line(format!("xor.b32 {others}, {picks}, 0x8888;"));

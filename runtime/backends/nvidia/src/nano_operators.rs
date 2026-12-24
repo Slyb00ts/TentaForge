@@ -4,7 +4,7 @@
 // Example: operators.open(&tokens, pass, &mut uploads)?;
 // =============================================================================
 
-use super::products::{NanoTurn, ROW_AT, SHORTCUT_AT};
+use super::products::{EXPANDED_AT, NanoTurn, ROW_AT, SHORTCUT_AT};
 use super::routed::Latents;
 use super::tables::{self, LaneTable, LaneTables};
 use super::{NanoArenas, NanoExperts, NanoFeedForward, error};
@@ -400,10 +400,111 @@ impl NanoOperators {
 
     /// Queue one feed-forward branch and leave its update on the coordinator.
     /// The row at the scratch start feeds the dense or the shared branch, and
-    /// the shortcut row feeds the router. One card with every expert picks
-    /// them itself. Elsewhere the router's scores and latent row and the peers'
-    /// expert rows cross to the host, which picks them.
+    /// the shortcut row feeds the router.
     fn queue_feed_forward(&mut self, id: usize) -> Result<Update, EngineError> {
+        self.queue_experts(id)?;
+        self.finish_feed_forward(id)
+    }
+
+    /// Queue the expert branch of a routed layer from the shortcut row before its attention, where one card with every expert
+    /// picks them itself and forks so early. Nothing is queued for any other layer or target.
+    fn queue_experts(&mut self, id: usize) -> Result<(), EngineError> {
+        let routed = nemochonk_branches(id).is_some_and(|(_, branch)| branch == 2);
+        if !routed || !self.experts.early() {
+            return Ok(());
+        }
+        self.fork_experts(id)
+    }
+
+    /// Queue the choice of the experts and their pairs beside what the default stream runs next, and with an early fork the
+    /// rest of the branch too.
+    fn fork_experts(&mut self, id: usize) -> Result<(), EngineError> {
+        let target = self.residual.packet()?;
+        let correction = self.residual.correction(id)?;
+        let head = target.part(0, NANO_PACKET_HEAD)?;
+        let scores = if self.experts.early() {
+            let side = self.experts.side()?;
+            side.fork()?;
+            self.products.queue_router(id, side.stream()?.as_deref())?
+        } else {
+            let scores = self.products.queue_router(id, None)?;
+            self.experts.side()?.fork()?;
+            scores
+        };
+        self.experts
+            .choose((id, 1), [&scores, &correction, &head])?;
+        if self.experts.early() {
+            self.sum_experts(id)?;
+        }
+        self.experts.side()?.end()
+    }
+
+    /// Queue the sum of the experts' rows and its expansion where the branch runs.
+    fn sum_experts(&mut self, id: usize) -> Result<(), EngineError> {
+        let (target, latent) = (self.residual.packet()?, self.products.latent()?);
+        let local = self.experts.local(1)?;
+        let side = if self.experts.early() {
+            self.experts.side()?.stream()?
+        } else {
+            None
+        };
+        self.residual
+            .reduce(id, [&target, &local, &latent], side.as_deref())?;
+        self.products.expand(id, side.as_deref())?;
+        Ok(())
+    }
+
+    /// [`Self::queue_experts`] for the decode rows of a pass.
+    fn queue_experts_rows(&mut self, id: usize, pass: NanoTurn) -> Result<(), EngineError> {
+        let routed = nemochonk_branches(id).is_some_and(|(_, branch)| branch == 2);
+        if !routed || !self.experts.early() {
+            return Ok(());
+        }
+        self.fork_experts_rows(id, pass)
+    }
+
+    /// [`Self::fork_experts`] for the decode rows of a pass.
+    fn fork_experts_rows(&mut self, id: usize, pass: NanoTurn) -> Result<(), EngineError> {
+        let rows = pass.tokens();
+        let correction = self.residual.correction(id)?;
+        let [scores, packet] = if self.experts.early() {
+            let side = self.experts.side()?;
+            side.fork()?;
+            let stream = side.stream()?;
+            self.products
+                .queue_router_rows(id, pass, stream.as_deref())?
+        } else {
+            let router = self.products.queue_router_rows(id, pass, None)?;
+            self.experts.side()?.fork()?;
+            router
+        };
+        let heads = packet.part(0, rows * NANO_PACKET_HEAD)?;
+        self.experts
+            .choose((id, rows), [&scores, &correction, &heads])?;
+        if self.experts.early() {
+            self.sum_experts_rows(id, pass)?;
+        }
+        self.experts.side()?.end()
+    }
+
+    /// [`Self::sum_experts`] for the decode rows of a pass.
+    fn sum_experts_rows(&mut self, id: usize, pass: NanoTurn) -> Result<(), EngineError> {
+        let local = self.experts.local(pass.tokens())?;
+        let [target, latents] = self.products.reduction(pass)?;
+        let side = if self.experts.early() {
+            self.experts.side()?.stream()?
+        } else {
+            None
+        };
+        self.residual
+            .reduce(id, [&target, &local, &latents], side.as_deref())?;
+        self.products.expand_beside(id, pass, side.as_deref())?;
+        Ok(())
+    }
+
+    /// Queue the rest of a feed-forward branch behind [`Self::queue_experts`]. Where the host picks the experts, the
+    /// router's scores and latent row and the peers' expert rows cross to it.
+    fn finish_feed_forward(&mut self, id: usize) -> Result<Update, EngineError> {
         let invalid = || EngineError::from("invalid Nano branch input");
         match nemochonk_branches(id).ok_or_else(invalid)?.1 {
             1 => {
@@ -413,26 +514,27 @@ impl NanoOperators {
             2 => {}
             _ => return Err(invalid()),
         }
-        let target = self.residual.packet()?;
-        if self.experts.chooses() {
-            let correction = self.residual.correction(id)?;
-            let head = target.part(0, NANO_PACKET_HEAD)?;
-            let experts = &mut self.experts;
-            self.products.route_on_card(id, |scores| {
-                experts.choose((id, 1), [scores, &correction, &head])
-            })?;
-            // The shared branch has run beside them.
-            self.experts.join()?;
+        let (at, expanded) = if self.experts.chooses() {
+            let early = self.experts.early();
+            if !early {
+                self.fork_experts(id)?;
+            }
+            let shared = self.products.queue_shared(id)?;
+            self.experts.side()?.join()?;
+            if !early {
+                self.sum_experts(id)?;
+            }
+            (shared, EXPANDED_AT)
         } else {
+            let target = self.residual.packet()?;
             let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
-            let ((order, weights), latent) = self.products.route(id, bias)?;
+            let ((order, weights), latent, shared) = self.products.route(id, bias)?;
             let latent = latent.as_slice().try_into().map_err(|_| invalid())?;
             target.write(&self.experts.gather(id, &order, latent, &weights)?)?;
-        }
-        let local = self.experts.local(1)?;
-        let latent = self.products.latent()?;
-        self.residual.reduce(id, [&target, &local, &latent])?;
-        let [at, expanded] = self.products.expand(id)?;
+            let (local, latent) = (self.experts.local(1)?, self.products.latent()?);
+            self.residual.reduce(id, [&target, &local, &latent], None)?;
+            (shared, self.products.expand(id, None)?)
+        };
         Ok(Update {
             at,
             extra: Some(expanded),
@@ -495,7 +597,8 @@ impl NanoOperators {
             .gather_block(&target, id, &routes, &latent, &weights)?;
         let local = self.experts.local(tokens)?;
         target.write(&packet)?;
-        self.residual.reduce(id, [&target, &local, &latents])?;
+        self.residual
+            .reduce(id, [&target, &local, &latents], None)?;
         let [at, expanded] = self.products.expand_rows(id, pass)?;
         Ok(Update {
             at,
@@ -503,7 +606,7 @@ impl NanoOperators {
         })
     }
 
-    /// `queue_feed_forward` for the decode rows of a pass on one card with every expert, which picks those of each row.
+    /// `finish_feed_forward` for the decode rows of a pass on one card with every expert, which picks those of each row.
     fn queue_feed_forward_pass(
         &mut self,
         id: usize,
@@ -518,19 +621,16 @@ impl NanoOperators {
             2 if self.experts.chooses() => {}
             _ => return Err(invalid()),
         }
-        let rows = pass.tokens();
-        let correction = self.residual.correction(id)?;
-        let experts = &mut self.experts;
-        self.products
-            .route_rows_on_card(id, pass, |[scores, packet]| {
-                let heads = packet.part(0, rows * NANO_PACKET_HEAD)?;
-                experts.choose((id, rows), [scores, &correction, &heads])
-            })?;
-        self.experts.join()?;
-        let [target, latents] = self.products.reduction(pass)?;
-        let local = self.experts.local(rows)?;
-        self.residual.reduce(id, [&target, &local, &latents])?;
-        let [at, expanded] = self.products.expand_rows(id, pass)?;
+        let early = self.experts.early();
+        if !early {
+            self.fork_experts_rows(id, pass)?;
+        }
+        let at = self.products.queue_shared_rows(id, pass)?;
+        self.experts.side()?.join()?;
+        if !early {
+            self.sum_experts_rows(id, pass)?;
+        }
+        let expanded = self.products.expanded(pass);
         Ok(Update {
             at,
             extra: Some(expanded),
